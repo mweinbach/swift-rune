@@ -33,6 +33,10 @@ public struct MaskCache: Sendable, Equatable {
         public var skew: UInt8
         public var bold: Bool
         public var color: Bool
+        /// Packed display-profile discriminator (subpixel layout, FIR filter mode, OLED mode,
+        /// and quantized gamma/contrast bucket). Encoded in the two formerly reserved bytes
+        /// (offsets `38...39`, little-endian), keeping full binary compatibility when `0`.
+        public var displayProfileBits: UInt16
 
         public init(
             font: UInt64,
@@ -46,7 +50,8 @@ public struct MaskCache: Sendable, Equatable {
             apple: UInt8 = 0,
             skew: UInt8 = 0,
             bold: Bool = false,
-            color: Bool = false
+            color: Bool = false,
+            displayProfileBits: UInt16 = 0
         ) {
             self.font = font
             self.index = index
@@ -60,6 +65,7 @@ public struct MaskCache: Sendable, Equatable {
             self.skew = skew
             self.bold = bold
             self.color = color
+            self.displayProfileBits = displayProfileBits
         }
 
         /// Stable cross-launch key for a monochrome `SVGIcon` at packed `size` word (canvas, shortfall,
@@ -98,7 +104,8 @@ public struct MaskCache: Sendable, Equatable {
                 apple: 0,
                 skew: 0,
                 bold: false,
-                color: false
+                color: false,
+                displayProfileBits: 0
             )
         }
 
@@ -115,8 +122,8 @@ public struct MaskCache: Sendable, Equatable {
             out.append(skew)
             out.append(bold ? 1 : 0)
             out.append(color ? 1 : 0)
-            out.append(0)
-            out.append(0)
+            out.append(UInt8(truncatingIfNeeded: displayProfileBits))
+            out.append(UInt8(truncatingIfNeeded: displayProfileBits >> 8))
         }
 
         internal static func decode(from slice: ArraySlice<UInt8>) -> StableKey? {
@@ -134,23 +141,48 @@ public struct MaskCache: Sendable, Equatable {
                 apple: slice[base + 34],
                 skew: slice[base + 35],
                 bold: slice[base + 36] != 0,
-                color: slice[base + 37] != 0
+                color: slice[base + 37] != 0,
+                displayProfileBits: UInt16(slice[base + 38]) | (UInt16(slice[base + 39]) << 8)
             )
         }
     }
 
     /// Stored mask metadata and offset inside `data`.
+    ///
+    /// `width` and `height` are **packed atlas texel dimensions**:
+    /// - Grayscale (`!lcd && !color`): `width × height` R8 bytes (`1` byte/texel).
+    /// - Horizontal LCD (`lcd && !verticalLcd`): `width = 3 * logicalWidth`, `height = logicalHeight`
+    ///   R8 bytes in spatial `[left, center, right]` order.
+    /// - Vertical LCD (`lcd && verticalLcd`): `width = logicalWidth`, `height = 3 * logicalHeight`
+    ///   R8 bytes in spatial `[top, center, bottom]` order.
+    /// - Color (`color`): `width × height × 4` RGBA8 bytes.
     public struct Entry: Sendable, Equatable {
         public var width: UInt32
         public var height: UInt32
         public var left: Int32
         public var top: Int32
         public var lcd: Bool
+        /// True when `lcd` is packed 3× vertically (`width × 3*logicalHeight`, VRGB/VBGR) instead
+        /// of 3× horizontally (`3*logicalWidth × height`, RGB/BGR). Stored in bit 31 of the
+        /// serialized `height` word (`0` for all legacy horizontal/grayscale/color entries).
+        public var verticalLcd: Bool
         public var color: Bool
         public var offset: Int
 
+        /// Logical pixel width (dividing packed `width` by 3 for horizontal LCD masks).
+        public var logicalWidth: UInt32 {
+            (lcd && !verticalLcd) ? (width / 3) : width
+        }
+
+        /// Logical pixel height (dividing packed `height` by 3 for vertical LCD masks).
+        public var logicalHeight: UInt32 {
+            (lcd && verticalLcd) ? (height / 3) : height
+        }
+
         /// Byte length of this entry's rasterized mask, saturated to avoid arithmetic overflow
-        /// on corrupt cache files (`mask_cache.rs::Entry::len`).
+        /// on corrupt cache files (`mask_cache.rs::Entry::len`). Because `width` and `height`
+        /// store packed atlas texel dimensions (already 3× on the subpixel axis for LCD entries),
+        /// the R8 payload size is `width * height`, and RGBA color payload size is `width * height * 4`.
         public var byteCount: Int {
             let (texels, of1) = Int(width).multipliedReportingOverflow(by: Int(height))
             if of1 { return Int.max }
@@ -164,6 +196,7 @@ public struct MaskCache: Sendable, Equatable {
             left: Int32,
             top: Int32,
             lcd: Bool = false,
+            verticalLcd: Bool = false,
             color: Bool = false,
             offset: Int = 0
         ) {
@@ -172,12 +205,15 @@ public struct MaskCache: Sendable, Equatable {
             self.left = left
             self.top = top
             self.lcd = lcd
+            self.verticalLcd = verticalLcd
             self.color = color
             self.offset = offset
         }
     }
 
     /// Input entry used when serializing a snapshot.
+    ///
+    /// `width` and `height` use the same packed atlas texel dimensions as `Entry`.
     public struct SnapshotEntry: Sendable, Equatable {
         public var key: StableKey
         public var width: UInt32
@@ -185,6 +221,7 @@ public struct MaskCache: Sendable, Equatable {
         public var left: Int32
         public var top: Int32
         public var lcd: Bool
+        public var verticalLcd: Bool
         public var color: Bool
         public var bytes: [UInt8]
 
@@ -195,6 +232,7 @@ public struct MaskCache: Sendable, Equatable {
             left: Int32,
             top: Int32,
             lcd: Bool = false,
+            verticalLcd: Bool = false,
             color: Bool = false,
             bytes: [UInt8]
         ) {
@@ -204,8 +242,65 @@ public struct MaskCache: Sendable, Equatable {
             self.left = left
             self.top = top
             self.lcd = lcd
+            self.verticalLcd = verticalLcd
             self.color = color
             self.bytes = bytes
+        }
+
+        /// Validated constructor for a horizontal 3×-wide LCD mask (`3 * logicalWidth × logicalHeight` R8 bytes).
+        public static func horizontalLCD(
+            key: StableKey,
+            logicalWidth: UInt32,
+            logicalHeight: UInt32,
+            left: Int32,
+            top: Int32,
+            bytes: [UInt8]
+        ) -> SnapshotEntry? {
+            let (packedW, ofW) = logicalWidth.multipliedReportingOverflow(by: 3)
+            guard !ofW, packedW <= UInt32(GlyphAtlas.atlasSize), logicalHeight <= UInt32(GlyphAtlas.atlasSize) else {
+                return nil
+            }
+            let (expected, ofLen) = Int(packedW).multipliedReportingOverflow(by: Int(logicalHeight))
+            guard !ofLen, bytes.count == expected else { return nil }
+            return SnapshotEntry(
+                key: key,
+                width: packedW,
+                height: logicalHeight,
+                left: left,
+                top: top,
+                lcd: true,
+                verticalLcd: false,
+                color: false,
+                bytes: bytes
+            )
+        }
+
+        /// Validated constructor for a vertical 3×-tall LCD mask (`logicalWidth × 3 * logicalHeight` R8 bytes).
+        public static func verticalLCD(
+            key: StableKey,
+            logicalWidth: UInt32,
+            logicalHeight: UInt32,
+            left: Int32,
+            top: Int32,
+            bytes: [UInt8]
+        ) -> SnapshotEntry? {
+            let (packedH, ofH) = logicalHeight.multipliedReportingOverflow(by: 3)
+            guard !ofH, logicalWidth <= UInt32(GlyphAtlas.atlasSize), packedH <= UInt32(GlyphAtlas.atlasSize) else {
+                return nil
+            }
+            let (expected, ofLen) = Int(logicalWidth).multipliedReportingOverflow(by: Int(packedH))
+            guard !ofLen, bytes.count == expected else { return nil }
+            return SnapshotEntry(
+                key: key,
+                width: logicalWidth,
+                height: packedH,
+                left: left,
+                top: top,
+                lcd: true,
+                verticalLcd: true,
+                color: false,
+                bytes: bytes
+            )
         }
     }
 
@@ -277,12 +372,17 @@ public struct MaskCache: Sendable, Equatable {
             }
             let metaBase = recStart + keyBytes
             let wl = readU32LE(bytes[...], at: metaBase)
-            let h = readU32LE(bytes[...], at: metaBase + 4)
+            let hl = readU32LE(bytes[...], at: metaBase + 4)
             let left = Int32(bitPattern: readU32LE(bytes[...], at: metaBase + 8))
             let top = Int32(bitPattern: readU32LE(bytes[...], at: metaBase + 12))
             let w = wl & 0x3FFF_FFFF
             let lcd = (wl >> 31) != 0
             let color = ((wl >> 30) & 1) != 0
+            let h = hl & 0x7FFF_FFFF
+            let verticalLcd = (hl >> 31) != 0
+            guard !(verticalLcd && !lcd), !(lcd && color) else {
+                return nil
+            }
             // A mask wider or taller than an atlas page is no cache, whatever the file claims.
             guard w <= UInt32(GlyphAtlas.atlasSize), h <= UInt32(GlyphAtlas.atlasSize) else {
                 return nil
@@ -294,6 +394,7 @@ public struct MaskCache: Sendable, Equatable {
                 left: left,
                 top: top,
                 lcd: lcd,
+                verticalLcd: verticalLcd,
                 color: color,
                 offset: offset
             )
@@ -333,25 +434,38 @@ public struct MaskCache: Sendable, Equatable {
             left: Int32,
             top: Int32,
             lcd: Bool,
+            verticalLcd: Bool,
             color: Bool,
             bytes: ArraySlice<UInt8>
         ) {
+            guard !(verticalLcd && !lcd), !(lcd && color) else { return }
+            guard width <= UInt32(GlyphAtlas.atlasSize), height <= UInt32(GlyphAtlas.atlasSize) else { return }
             guard data.count + bytes.count <= budget else { return }
             guard seen.insert(key).inserted else { return }
             key.encode(into: &table)
-            let wFlags = width
+            let wFlags = (width & 0x3FFF_FFFF)
                 | (lcd ? (UInt32(1) << 31) : 0)
                 | (color ? (UInt32(1) << 30) : 0)
+            let hFlags = (height & 0x7FFF_FFFF)
+                | (verticalLcd ? (UInt32(1) << 31) : 0)
             appendLE(wFlags, to: &table)
-            appendLE(height, to: &table)
+            appendLE(hFlags, to: &table)
             appendLE(UInt32(bitPattern: left), to: &table)
             appendLE(UInt32(bitPattern: top), to: &table)
             data.append(contentsOf: bytes)
         }
 
         for item in items {
-            let expectedLen = Int(item.width) * Int(item.height) * (item.color ? 4 : 1)
-            guard item.bytes.count == expectedLen else { continue }
+            let expectedLen = Entry(
+                width: item.width,
+                height: item.height,
+                left: item.left,
+                top: item.top,
+                lcd: item.lcd,
+                verticalLcd: item.verticalLcd,
+                color: item.color
+            ).byteCount
+            guard expectedLen != Int.max, item.bytes.count == expectedLen else { continue }
             add(
                 key: item.key,
                 width: item.width,
@@ -359,6 +473,7 @@ public struct MaskCache: Sendable, Equatable {
                 left: item.left,
                 top: item.top,
                 lcd: item.lcd,
+                verticalLcd: item.verticalLcd,
                 color: item.color,
                 bytes: item.bytes[...]
             )
@@ -374,6 +489,7 @@ public struct MaskCache: Sendable, Equatable {
                     left: e.left,
                     top: e.top,
                     lcd: e.lcd,
+                    verticalLcd: e.verticalLcd,
                     color: e.color,
                     bytes: slice
                 )

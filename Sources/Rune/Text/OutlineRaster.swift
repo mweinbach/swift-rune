@@ -29,7 +29,17 @@ public struct GlyphOutline: Sendable, Hashable {
     public var hint: UInt32
     /// Dilation radius in rest pixels.
     public var radius: Float
-    /// Coverage function selector (`0` Windfoil box filter, `1` Slug rays).
+    /// Coverage function selector:
+    /// - `0`: Windfoil grayscale box filter
+    /// - `1`: Slug 2-ray grayscale
+    /// - `2`: Direct outline subpixel (RGB/BGR/VRGB/VBGR + box3/fir5/light5)
+    /// - `3`: Horizontal 3×-wide R8 atlas fill, box-3 (`[1/3, 1/3, 1/3]`)
+    /// - `4`: Composite native multi-glyph tile
+    /// - `5`: Horizontal 3×-wide R8 atlas fill, 5-tap FIR FreeType (`(8, 77, 86, 77, 8) / 256`)
+    /// - `6`: Horizontal 3×-wide R8 atlas fill, 5-tap FIR Light/Gibson (`(1, 2, 3, 2, 1) / 9`)
+    /// - `7`: Vertical 3×-tall R8 atlas fill, box-3 (`[1/3, 1/3, 1/3]`)
+    /// - `8`: Vertical 3×-tall R8 atlas fill, 5-tap FIR FreeType (`(8, 77, 86, 77, 8) / 256`)
+    /// - `9`: Vertical 3×-tall R8 atlas fill, 5-tap FIR Light/Gibson (`(1, 2, 3, 2, 1) / 9`)
     public var coverage: UInt32
 
     public init(
@@ -50,17 +60,130 @@ public struct GlyphOutline: Sendable, Hashable {
         self.coverage = coverage
     }
 
+    /// Extra rest-pixel mask bbox padding `(padX, padY)` needed so 5-tap LCD FIR filter
+    /// tails (`±2/3 px` from outer subpixels) never clip at glyph mask edges.
+    public static func firPadding(forCoverage coverage: UInt32) -> (padX: Float, padY: Float) {
+        switch coverage {
+        case 5, 6: return (1.0, 0.0)
+        case 8, 9: return (0.0, 1.0)
+        default: return (0.0, 0.0)
+        }
+    }
+
     /// Device-pixel bounding rect `[x, y, w, h]` holding every pixel touched by `bbox` (in font units, y up).
     public func rect(bbox: SIMD4<Float>) -> SIMD4<Float> {
+        rect(bbox: bbox, padX: 0, padY: 0)
+    }
+
+    /// Device-pixel bounding rect `[x, y, w, h]` with optional extra rest-pixel padding `(padX, padY)`
+    /// (for example `(1, 0)` or `(0, 1)` when using a 5-tap LCD FIR filter).
+    public func rect(bbox: SIMD4<Float>, padX: Float, padY: Float) -> SIMD4<Float> {
         let s = scale
         let r = radius
         let z = zoom
         let reach: Float = hint != 0 ? Self.hintReach : 0
-        let x0 = bbox[0] * s - r - 1.0
-        let x1 = bbox[2] * s + r + 1.0
-        let y0 = bbox[1] * s - reach - 1.0
-        let y1 = bbox[3] * s + 2.0 * r + reach + 1.0
+        let px = max(0, padX)
+        let py = max(0, padY)
+        let x0 = bbox[0] * s - r - 1.0 - px
+        let x1 = bbox[2] * s + r + 1.0 + px
+        let y0 = bbox[1] * s - reach - 1.0 - py
+        let y1 = bbox[3] * s + 2.0 * r + reach + 1.0 + py
         return SIMD4<Float>(pen[0] + x0 * z, pen[1] - y1 * z, (x1 - x0) * z, (y1 - y0) * z)
+    }
+}
+
+/// Luminance- and panel-aware outline stem-darkening helpers reusing Windfoil's monotone
+/// directional dilation (`GlyphOutline.radius`) without rebuilding outline curves.
+public enum OutlineDilation: Sendable {
+    /// Hard safety cap in rest pixels so thin dark strokes gain legibility on bright OLEDs
+    /// without closing small counters.
+    public static let maxOLEDRadius: Double = 0.16
+
+    /// Subtle FreeType CFF/autofit-inspired stem-darkening radius (in rest pixels) for OLED
+    /// grayscale rendering:
+    /// - Bright ink (`inkLinearLuma >= 0.5`, e.g. white-on-black OLED) returns `0.0` to avoid
+    ///   amplifying emissive OLED halation and blooming.
+    /// - Dark ink (`inkLinearLuma < 0.5`, e.g. dark-on-light OLED) adds modest small-ppem stem
+    ///   darkening (~`0.10–0.13 px` at 9–16 ppem, `scale = 1.0`), tapering smoothly to `0.0` by
+    ///   `32 ppem` and scaling down at HiDPI (`scale >= 2.0`).
+    public static func oledRadius(
+        ppem: Float,
+        inkLinearLuma: Double,
+        scale: Float = 1.0,
+        enabled: Bool = true
+    ) -> Double {
+        guard enabled, ppem.isFinite, ppem > 0, inkLinearLuma.isFinite, scale.isFinite, scale > 0 else {
+            return 0.0
+        }
+        let luma = min(1.0, max(0.0, inkLinearLuma))
+        guard luma < 0.5 else { return 0.0 }
+        let p = Double(ppem)
+        guard p < 32.0 else { return 0.0 }
+
+        let base: Double
+        if p < 8.0 {
+            base = 0.12 * (p / 8.0)
+        } else if p <= 16.0 {
+            let u = (p - 12.0) / 4.0
+            base = 0.13 - 0.01 * u * u
+        } else {
+            let t = (p - 16.0) / 16.0
+            let smooth = 1.0 - t * t * (3.0 - 2.0 * t)
+            base = 0.12 * smooth
+        }
+
+        let darkness = 1.0 - luma * 2.0
+        let s = Double(scale)
+        let scaleFactor = s <= 1.0 ? 1.0 : max(0.35, 1.0 / s.squareRoot())
+        return min(maxOLEDRadius, max(0.0, base * darkness * scaleFactor))
+    }
+
+    /// Convenience overload mapping Rune's 5-level ink luminance bucket (`0...4`) to linear luma.
+    public static func oledRadius(
+        ppem: Float,
+        inkBucket: UInt8,
+        scale: Float = 1.0,
+        enabled: Bool = true
+    ) -> Double {
+        oledRadius(ppem: ppem, inkLinearLuma: Double(min(4, inkBucket)) * 0.25, scale: scale, enabled: enabled)
+    }
+
+    /// Windfoil `.windfoil` dilation radius with optional OLED halation damping:
+    /// when `oledHalationCompensation` is enabled, suppresses macOS's 2.7× bright-ink over-dilation
+    /// (`bucket >= 2 -> 0.0`) and bounds dark-ink dilation to the smaller of macOS classic dark
+    /// dilation and the OLED stem-darkening curve.
+    public static func appleDilation(
+        ppem: Float,
+        inkBucket: UInt8,
+        ttHinted: Bool = false,
+        oledHalationCompensation: Bool = false,
+        scale: Float = 1.0
+    ) -> Double {
+        guard oledHalationCompensation else {
+            return GlyphOutline.dilation(ppem: ppem, inkBucket: inkBucket, ttHinted: ttHinted)
+        }
+        let bucket = min(4, inkBucket)
+        guard bucket < 2 else { return 0.0 }
+        let darkClassic = GlyphOutline.dilation(ppem: ppem, inkBucket: 0, ttHinted: ttHinted)
+        let oled = oledRadius(ppem: ppem, inkBucket: bucket, scale: scale, enabled: true)
+        return min(darkClassic, oled)
+    }
+
+    /// CoreGraphics / `AppleClassicGlyph` dilation radius with optional OLED halation damping
+    /// (without Windfoil's `0.93` curve-integration factor).
+    public static func appleClassicRadius(
+        ppem: Float,
+        inkBucket: UInt8,
+        oledHalationCompensation: Bool = false,
+        scale: Float = 1.0
+    ) -> Double {
+        let bucket = min(4, inkBucket)
+        let standard = min(Double(Float(0.3)), Double(ppem) * (0.0058 + Double(bucket) * 0.0025))
+        guard oledHalationCompensation else { return standard }
+        guard bucket < 2 else { return 0.0 }
+        let darkClassic = min(Double(Float(0.3)), Double(ppem) * 0.0058)
+        let oled = oledRadius(ppem: ppem, inkBucket: bucket, scale: scale, enabled: true)
+        return min(darkClassic, oled)
     }
 }
 

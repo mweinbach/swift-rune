@@ -407,8 +407,10 @@ class RunCollector final : public IDWriteTextRenderer {
     LONG refs = 1;
     MaskRun **tail = &runs;
     bool chromiumMask;
+    int32_t pixelGeometry;
 public:
-    explicit RunCollector(bool chromiumMask = false) : chromiumMask(chromiumMask) {}
+    explicit RunCollector(bool chromiumMask = false, int32_t pixelGeometry = RUNE_WINDOWS_PIXEL_GEOMETRY_RGB)
+        : chromiumMask(chromiumMask), pixelGeometry(pixelGeometry) {}
     MaskRun *runs = nullptr;
     RECT ink{};
     bool hasColor = false;
@@ -484,7 +486,7 @@ public:
         const DWRITE_GLYPH_RUN *glyphs, const DWRITE_COLOR_F *color) {
         std::unique_ptr<MaskRun> run(new (std::nothrow) MaskRun);
         if (!run) return E_OUTOFMEMORY;
-        const bool lcd = chromiumMask && !color;
+        const bool lcd = chromiumMask && pixelGeometry != RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT && !color;
         DWRITE_GLYPH_RUN raster = *glyphs;
         const auto rendering = lcd ? chromiumRenderingMode(raster) : DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
         run->texture = lcd ? DWRITE_TEXTURE_CLEARTYPE_3x1 : DWRITE_TEXTURE_ALIASED_1x1;
@@ -674,6 +676,9 @@ std::unique_ptr<UnitEdges[]> buildHitCache(IDWriteTextLayout *layout, UINT32 len
 
 struct RuneDesktopLine {
     bool chromiumMask = false;
+    int32_t pixelGeometry = RUNE_WINDOWS_PIXEL_GEOMETRY_RGB;
+    float requestedGamma = 0.0f;
+    float requestedContrast = -1.0f;
     ComPtr<IDWriteTextLayout> layout;
     ComPtr<RunCollector> collector;
     std::unique_ptr<WCHAR[]> text;
@@ -698,7 +703,7 @@ struct RuneDesktopLine {
         UINT32 rows = 0;
         if (FAILED(target->GetLineMetrics(&row, 1, &rows)) || rows != 1) return false;
         ComPtr<RunCollector> updated;
-        updated.Attach(new (std::nothrow) RunCollector(chromiumMask));
+        updated.Attach(new (std::nothrow) RunCollector(chromiumMask, pixelGeometry));
         if (!updated || FAILED(target->Draw(nullptr, updated.Get(), 0, 0))) return false;
         const RECT &ink = updated->ink;
         int64_t width = int64_t(ink.right) - ink.left, height = int64_t(ink.bottom) - ink.top;
@@ -843,6 +848,9 @@ extern "C" RuneDesktopLine *rune_desktop_line_extract_ink(const RuneDesktopLine 
     std::unique_ptr<RuneDesktopLine> owned(new (std::nothrow) RuneDesktopLine);
     if (!owned) return nullptr;
     owned->chromiumMask = line->chromiumMask;
+    owned->pixelGeometry = line->pixelGeometry;
+    owned->requestedGamma = line->requestedGamma;
+    owned->requestedContrast = line->requestedContrast;
     owned->metrics = line->metrics;
     if (start <= 0 && end >= line->byteCount) {
         owned->collector = line->collector;
@@ -850,7 +858,7 @@ extern "C" RuneDesktopLine *rune_desktop_line_extract_ink(const RuneDesktopLine 
         owned->inkEnd = line->position(line->byteCount);
         return owned.release();
     }
-    owned->collector.Attach(new (std::nothrow) RunCollector(line->chromiumMask));
+    owned->collector.Attach(new (std::nothrow) RunCollector(line->chromiumMask, line->pixelGeometry));
     if (!owned->collector) return nullptr;
     const UINT32 first = line->firstUnitAtOrAfter(start), last = line->firstUnitAtOrAfter(end);
     if (first < last) {
@@ -1128,10 +1136,28 @@ static bool configureLine(RuneDesktopLine &line, const WCHAR *text, UINT32 units
 RuneDesktopLine *rune_windows_line_create_configured(const char *utf8, int32_t length, const char *family,
     float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction, int32_t chromium_mask,
     const char *language, const char *features, const char *variations) {
+    const int32_t geometry = chromium_mask ? RUNE_WINDOWS_PIXEL_GEOMETRY_RGB : RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT;
+    return rune_windows_line_create_display(utf8, length, family, size_px, weight, italic, mono,
+        direction, chromium_mask, geometry, 0.0f, -1.0f, language, features, variations);
+}
+
+RuneDesktopLine *rune_windows_line_create_display(const char *utf8, int32_t length, const char *family,
+    float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction, int32_t chromium_mask,
+    int32_t pixel_geometry, float gamma, float enhanced_contrast,
+    const char *language, const char *features, const char *variations) {
     if (length < 0 || (!utf8 && length) || !std::isfinite(size_px) || size_px <= 0 || !textFactory()) return nullptr;
     std::unique_ptr<RuneDesktopLine> line(new (std::nothrow) RuneDesktopLine);
     if (!line) return nullptr;
-    line->chromiumMask = chromium_mask != 0;
+    const int32_t normalizedGeometry =
+        pixel_geometry == RUNE_WINDOWS_PIXEL_GEOMETRY_BGR ? RUNE_WINDOWS_PIXEL_GEOMETRY_BGR :
+        pixel_geometry == RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT ? RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT :
+        RUNE_WINDOWS_PIXEL_GEOMETRY_RGB;
+    line->chromiumMask = chromium_mask != 0 && normalizedGeometry != RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT;
+    line->pixelGeometry = normalizedGeometry;
+    line->requestedGamma = (std::isfinite(gamma) && gamma > 0.0f) ? std::max(1.0f, std::min(3.0f, gamma)) : 0.0f;
+    line->requestedContrast = (std::isfinite(enhanced_contrast) && enhanced_contrast >= 0.0f)
+        ? std::max(0.0f, std::min(1.0f, enhanced_contrast))
+        : -1.0f;
     int units = 0;
     auto text = toWide(utf8, length, units);
     if (!text) return nullptr;
@@ -1336,9 +1362,69 @@ int32_t rune_desktop_line_mask(const RuneDesktopLine *line, int32_t x, int32_t y
     return drawTile(line, x, y, width, height, pixels, false);
 }
 
+int32_t rune_windows_line_blend_params(const RuneDesktopLine *line, float *gamma,
+    float *enhanced_contrast, int32_t *pixel_geometry) {
+    if (!line || !textFactory()) return 0;
+    ComPtr<IDWriteRenderingParams> defaults;
+    const bool hasDefaults = SUCCEEDED(textFactory()->CreateRenderingParams(defaults.GetAddressOf())) && defaults;
+    float resolvedGamma = line->requestedGamma > 0.0f
+        ? line->requestedGamma
+        : (hasDefaults ? defaults->GetGamma() : 1.8f);
+    float resolvedContrast = line->requestedContrast >= 0.0f
+        ? line->requestedContrast
+        : (hasDefaults ? defaults->GetEnhancedContrast() : 0.5f);
+    const bool flat = line->pixelGeometry == RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT || !line->chromiumMask;
+    const float clearTypeLevel = flat ? 0.0f : (hasDefaults ? defaults->GetClearTypeLevel() : 1.0f);
+    const DWRITE_PIXEL_GEOMETRY dwGeometry = flat
+        ? DWRITE_PIXEL_GEOMETRY_FLAT
+        : (line->pixelGeometry == RUNE_WINDOWS_PIXEL_GEOMETRY_BGR ? DWRITE_PIXEL_GEOMETRY_BGR : DWRITE_PIXEL_GEOMETRY_RGB);
+    const DWRITE_RENDERING_MODE dwMode = flat
+        ? DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+        : (hasDefaults ? defaults->GetRenderingMode() : DWRITE_RENDERING_MODE_DEFAULT);
+
+    ComPtr<IDWriteRenderingParams> custom;
+    if (SUCCEEDED(textFactory()->CreateCustomRenderingParams(
+            resolvedGamma, resolvedContrast, clearTypeLevel, dwGeometry, dwMode, custom.GetAddressOf())) && custom) {
+        if (line->collector) {
+            for (auto *run = line->collector->runs; run; run = run->next) {
+                if (!run->colored && run->analysis) {
+                    FLOAT blendGamma = resolvedGamma;
+                    FLOAT blendContrast = resolvedContrast;
+                    FLOAT blendClearType = clearTypeLevel;
+                    if (SUCCEEDED(run->analysis->GetAlphaBlendParams(
+                            custom.Get(), &blendGamma, &blendContrast, &blendClearType))) {
+                        resolvedGamma = blendGamma;
+                        resolvedContrast = blendContrast;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (gamma) *gamma = resolvedGamma;
+    if (enhanced_contrast) *enhanced_contrast = resolvedContrast;
+    if (pixel_geometry) *pixel_geometry = line->pixelGeometry;
+    return 1;
+}
+
 int32_t rune_windows_line_lcd(const RuneDesktopLine *line, int32_t x, int32_t y,
     int32_t width, int32_t height, uint8_t *rgb) {
-    return line && line->chromiumMask && drawTile(line, x, y, width, height, rgb, false, true);
+    return rune_windows_line_lcd_ordered(line, x, y, width, height, 0, rgb);
+}
+
+int32_t rune_windows_line_lcd_ordered(const RuneDesktopLine *line, int32_t x, int32_t y,
+    int32_t width, int32_t height, int32_t swap_rb, uint8_t *rgb) {
+    if (!line || !line->chromiumMask || line->pixelGeometry == RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT) return 0;
+    if (!drawTile(line, x, y, width, height, rgb, false, true)) return 0;
+    if (swap_rb != 0) {
+        const size_t pixelCount = size_t(width) * size_t(height);
+        for (size_t i = 0; i < pixelCount; ++i) {
+            const uint8_t tmp = rgb[i * 3];
+            rgb[i * 3] = rgb[i * 3 + 2];
+            rgb[i * 3 + 2] = tmp;
+        }
+    }
+    return 1;
 }
 
 int32_t rune_desktop_line_has_color(const RuneDesktopLine *line) {

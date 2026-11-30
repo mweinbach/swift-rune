@@ -16,14 +16,37 @@ void rune_windows_segmenter_start(void);
 void rune_windows_segmenter_presented(void);
 int32_t rune_windows_word_ends(const uint16_t *text, int32_t units, int32_t *ends);
 int32_t rune_windows_visual_word_breaks(const uint16_t *text, int32_t units, uint8_t *flags);
+enum {
+    RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT = 0,
+    RUNE_WINDOWS_PIXEL_GEOMETRY_RGB = 1,
+    RUNE_WINDOWS_PIXEL_GEOMETRY_BGR = 2
+};
 RuneDesktopLine *rune_windows_line_create(const char *utf8, int32_t length, const char *family,
     float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction, int32_t chromium_mask);
 RuneDesktopLine *rune_windows_line_create_configured(const char *utf8, int32_t length, const char *family,
     float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction, int32_t chromium_mask,
     const char *language, const char *features, const char *variations);
-// Packed RGB coverage, with the same geometry as rune_desktop_line_mask.
+// Extended display-aware line constructor.
+// pixel_geometry: RUNE_WINDOWS_PIXEL_GEOMETRY_{FLAT,RGB,BGR}. FLAT forces grayscale 1x1 rasterization
+// even when chromium_mask is non-zero (for OLED / HiDPI / non-ClearType displays).
+// gamma <= 0 and enhanced_contrast < 0 defer to DirectWrite's default rendering parameters.
+RuneDesktopLine *rune_windows_line_create_display(const char *utf8, int32_t length, const char *family,
+    float size_px, int32_t weight, int32_t italic, int32_t mono, int32_t direction, int32_t chromium_mask,
+    int32_t pixel_geometry, float gamma, float enhanced_contrast,
+    const char *language, const char *features, const char *variations);
+// Queries effective DirectWrite alpha-blend parameters using IDWriteFactory::CreateCustomRenderingParams
+// and IDWriteGlyphRunAnalysis::GetAlphaBlendParams. Any output pointer may be NULL. Returns 1 on success.
+int32_t rune_windows_line_blend_params(const RuneDesktopLine *line, float *gamma,
+    float *enhanced_contrast, int32_t *pixel_geometry);
+// Packed 3x1 ClearType coverage in spatial [left, center, right] subpixel order, with the same
+// logical geometry as rune_desktop_line_mask. Matches Rune's 3x-wide R8 atlas ABI for both RGB
+// and BGR panels (the compositor applies the BGR swizzle for BGR subpixel mode).
 int32_t rune_windows_line_lcd(const RuneDesktopLine *line, int32_t x, int32_t y,
     int32_t width, int32_t height, uint8_t *rgb);
+// Same as rune_windows_line_lcd, with optional R<->B channel swap when swap_rb != 0
+// (outputs [right, center, left] for callers expecting pre-swizzled BGR channel order).
+int32_t rune_windows_line_lcd_ordered(const RuneDesktopLine *line, int32_t x, int32_t y,
+    int32_t width, int32_t height, int32_t swap_rb, uint8_t *rgb);
 #endif
 #if defined(__wasi__)
 // Browser raster platform: 0 other/standalone, 1 desktop Mac, 2 iOS/iPadOS, 3 Windows.

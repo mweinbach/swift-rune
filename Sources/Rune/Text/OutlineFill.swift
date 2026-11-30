@@ -199,6 +199,21 @@ public enum OutlineCover {
         return L.select(L.le(t.1, t.0), zero, acc)
     }
 
+    /// Symmetric 5-tap LCD FIR filter weights `(w2, w1, w0)` for `coverage` modes `5, 6, 8, 9`,
+    /// where `w2` weights taps `±2`, `w1` weights taps `±1`, and `w0` weights the center tap `0`.
+    /// - Modes `5, 8`: FreeType default 5-tap FIR `(8, 77, 86, 77, 8) / 256`.
+    /// - Modes `6, 9`: Light / Gibson 5-tap FIR `(1, 2, 3, 2, 1) / 9`.
+    public static func firWeights(forCoverage coverage: UInt32) -> (w2: Float, w1: Float, w0: Float)? {
+        switch coverage {
+        case 5, 8:
+            return (8.0 / 256.0, 77.0 / 256.0, 86.0 / 256.0)
+        case 6, 9:
+            return (1.0 / 9.0, 2.0 / 9.0, 3.0 / 9.0)
+        default:
+            return nil
+        }
+    }
+
     /// Closed-form box-filtered coverage in `[0, 1]` at `local` (rest px from pen, y up).
     public static func coverage(
         store: OutlineStore,
@@ -209,11 +224,64 @@ public enum OutlineCover {
         radius r: Float = 0,
         halfWidth hw: Float = 0.5
     ) -> Float {
-        coverage(store: store, record: record, hint: hint, local: local, scale: scale, radius: r, halfWidth: hw, slug: false)
+        coverage(store: store, record: record, hint: hint, local: local, scale: scale, radius: r, halfWidthX: hw, halfHeightY: hw, slug: false)
+    }
+
+    /// Closed-form anisotropic box-filtered coverage in `[0, 1]` over
+    /// `[local.x - hx, local.x + hx] × [local.y - hy, local.y + hy]` (rest px from pen, y up).
+    public static func coverage(
+        store: OutlineStore,
+        record: UInt32,
+        hint: UInt32 = 0,
+        local: SIMD2<Float>,
+        scale: Float,
+        radius r: Float = 0,
+        halfWidthX hx: Float,
+        halfHeightY hy: Float
+    ) -> Float {
+        coverage(store: store, record: record, hint: hint, local: local, scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: false)
+    }
+
+    /// Evaluates one subpixel's coverage at `local` for a packed LCD or grayscale `coverage` mode
+    /// (`0, 1, 3, 5, 6, 7, 8, 9`), matching Metal/OpenGL `outline_glyph` and CPU `OutlineMaskFiller`.
+    public static func subpixelCoverage(
+        store: OutlineStore,
+        record: UInt32,
+        hint: UInt32 = 0,
+        local: SIMD2<Float>,
+        scale: Float,
+        radius r: Float = 0,
+        halfWidth hw: Float = 0.5,
+        coverage mode: UInt32
+    ) -> Float {
+        if mode == 1 {
+            return coverage(store: store, record: record, hint: hint, local: local, scale: scale, radius: r, halfWidth: hw, slug: true)
+        }
+        guard let weights = firWeights(forCoverage: mode) else {
+            return coverage(store: store, record: record, hint: hint, local: local, scale: scale, radius: r, halfWidthX: hw, halfHeightY: hw, slug: false)
+        }
+        let vertical = (mode == 8 || mode == 9)
+        let subH = hw / 3.0
+        let step = (2.0 * hw) / 3.0
+        let hx = vertical ? hw : subH
+        let hy = vertical ? subH : hw
+        let axis = vertical ? SIMD2<Float>(0, step) : SIMD2<Float>(step, 0)
+        let cM2 = coverage(store: store, record: record, hint: hint, local: local - axis * 2, scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: false)
+        let cM1 = coverage(store: store, record: record, hint: hint, local: local - axis, scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: false)
+        let c0  = coverage(store: store, record: record, hint: hint, local: local, scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: false)
+        let cP1 = coverage(store: store, record: record, hint: hint, local: local + axis, scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: false)
+        let cP2 = coverage(store: store, record: record, hint: hint, local: local + axis * 2, scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: false)
+        let sum = weights.w2 * (cM2 + cP2) + weights.w1 * (cM1 + cP1) + weights.w0 * c0
+        return min(1.0, max(0.0, sum))
     }
 
     static func coverage(store: OutlineStore, record: UInt32, hint: UInt32, local: SIMD2<Float>,
                          scale: Float, radius r: Float, halfWidth hw: Float, slug: Bool) -> Float {
+        coverage(store: store, record: record, hint: hint, local: local, scale: scale, radius: r, halfWidthX: hw, halfHeightY: hw, slug: slug)
+    }
+
+    static func coverage(store: OutlineStore, record: UInt32, hint: UInt32, local: SIMD2<Float>,
+                         scale: Float, radius r: Float, halfWidthX hx: Float, halfHeightY hy: Float, slug: Bool) -> Float {
         @inline(__always) func f(_ bits: UInt32) -> Float { Float(bitPattern: bits) }
         let head = store.texel(record)
         let count = head[1]
@@ -228,7 +296,7 @@ public enum OutlineCover {
                 SIMD4<Float>(f(store.texel(hint + 2)[0]), f(store.texel(hint + 2)[1]), f(store.texel(hint + 2)[2]), f(store.texel(hint + 2)[3]))
             )
             : nil
-        func hy(_ y: Float) -> Float {
+        func hintMapY(_ y: Float) -> Float {
             guard let (a, b, c) = hintData else { return y }
             return hintY(y, a, b, c)
         }
@@ -240,8 +308,8 @@ public enum OutlineCover {
             func band(_ u: Float) -> UInt32 {
                 UInt32(min(max(floor((u / scale - y0) * invH), 0), last))
             }
-            b0 = band(local.y - hw - 2 * r - reach)
-            b1 = band(local.y + hw + reach)
+            b0 = band(local.y - hy - 2 * r - reach)
+            b1 = band(local.y + hy + reach)
         } else {
             b0 = 0
             b1 = 0
@@ -257,20 +325,20 @@ public enum OutlineCover {
             for k in 0..<entry[1] {
                 let t0 = store.texel(entry[0] &+ 2 * k)
                 let t1 = store.texel(entry[0] &+ 2 * k + 1)
-                if f(t1[3]) * scale + r - local.x <= -hw {
+                if f(t1[3]) * scale + r - local.x <= -hx {
                     if sorted { break }
                     continue
                 }
                 let code = t1[2]
                 let oa = moved(code & 15, radius: r)
                 let ob = moved((code >> 4) & 15, radius: r)
-                let p0 = SIMD2<Float>(f(t0[0]) * scale + oa.x, hy(f(t0[1]) * scale + oa.y))
-                var p1 = SIMD2<Float>(f(t0[2]) * scale + oa.x, hy(f(t0[3]) * scale + oa.y))
-                let p2 = SIMD2<Float>(f(t1[0]) * scale + ob.x, hy(f(t1[1]) * scale + ob.y))
-                var wlo = -hw
-                var whi = hw
-                let be0 = hy(e0 + oa.y)
-                let be1 = hy(e1 + oa.y)
+                let p0 = SIMD2<Float>(f(t0[0]) * scale + oa.x, hintMapY(f(t0[1]) * scale + oa.y))
+                var p1 = SIMD2<Float>(f(t0[2]) * scale + oa.x, hintMapY(f(t0[3]) * scale + oa.y))
+                let p2 = SIMD2<Float>(f(t1[0]) * scale + ob.x, hintMapY(f(t1[1]) * scale + ob.y))
+                var wlo = -hy
+                var whi = hy
+                let be0 = hintMapY(e0 + oa.y)
+                let be1 = hintMapY(e1 + oa.y)
                 if (code & OutlineBuilder.connectorBit) != 0 {
                     p1 = (p0 + p2) * 0.5
                 } else {
@@ -283,26 +351,26 @@ public enum OutlineCover {
                 if slug {
                     let connector = code & OutlineBuilder.connectorBit != 0
                     slugCrossings(q1, q2, q3, low: connector ? -.greatestFiniteMagnitude : be0 - local.y,
-                                  high: connector ? .greatestFiniteMagnitude : be1 - local.y, halfWidth: hw, into: &rays)
+                                  high: connector ? .greatestFiniteMagnitude : be1 - local.y, halfWidth: hx, into: &rays)
                     continue
                 }
                 let lo = max(wlo, min(q1.y, q3.y))
                 let hi = min(whi, max(q1.y, q3.y))
-                if hi <= lo || max(q1.x, q3.x) <= -hw {
+                if hi <= lo || max(q1.x, q3.x) <= -hx {
                     continue
                 }
-                if min(q1.x, q3.x) >= hw {
+                if min(q1.x, q3.x) >= hx {
                     let cy3 = min(max(q3.y, wlo), whi)
                     let cy1 = min(max(q1.y, wlo), whi)
-                    acc += 2.0 * hw * (cy3 - cy1)
+                    acc += 2.0 * hx * (cy3 - cy1)
                     continue
                 }
                 let ty = yLanes(q1: q1.y, q2: q2.y, q3: q3.y, lo: lo, hi: hi)
-                acc += integrateX(q1: (q1.x, q1.y), q2: (q2.x, q2.y), q3: (q3.x, q3.y), t: ty, hx: hw)
+                acc += integrateX(q1: (q1.x, q1.y), q2: (q2.x, q2.y), q3: (q3.x, q3.y), t: ty, hx: hx)
             }
         }
         if slug { return 0.5 * (min(abs(rays.x), 1) + min(abs(rays.y + rays.z), 1)) }
-        return min(1.0, abs(acc) / (4.0 * hw * hw))
+        return min(1.0, abs(acc) / (4.0 * hx * hy))
     }
 
     /// The shader's two-ray Slug test is needed at cell fringes even though its
@@ -465,7 +533,52 @@ public enum OutlineMaskFiller {
         var stretch: Stretch
     }
 
+    private struct CoverageSpec {
+        let across: Float
+        let down: Float
+        let hx: Float
+        let hy: Float
+        let fir: (w2: Float, w1: Float, w0: Float)?
+        let firHorizontal: Bool
+        let firVertical: Bool
+        let rowStartOffset: Int
+        let rowExtra: Int
+        let colStartOffset: Int
+        let colExtra: Int
+
+        init(_ coverage: UInt32) {
+            let hw: Float = 0.5
+            let subH: Float = hw / 3.0
+            switch coverage {
+            case 3:
+                across = 3.0; down = 1.0; hx = hw; hy = hw
+                fir = nil; firHorizontal = false; firVertical = false
+                rowStartOffset = 0; rowExtra = 0; colStartOffset = 0; colExtra = 0
+            case 5, 6:
+                across = 3.0; down = 1.0; hx = subH; hy = hw
+                fir = OutlineCover.firWeights(forCoverage: coverage)
+                firHorizontal = true; firVertical = false
+                rowStartOffset = 0; rowExtra = 0; colStartOffset = -2; colExtra = 4
+            case 7:
+                across = 1.0; down = 3.0; hx = hw; hy = hw
+                fir = nil; firHorizontal = false; firVertical = false
+                rowStartOffset = 0; rowExtra = 0; colStartOffset = 0; colExtra = 0
+            case 8, 9:
+                across = 1.0; down = 3.0; hx = hw; hy = subH
+                fir = OutlineCover.firWeights(forCoverage: coverage)
+                firHorizontal = false; firVertical = true
+                rowStartOffset = -2; rowExtra = 4; colStartOffset = 0; colExtra = 0
+            default:
+                // Modes 0 (Windfoil box), 1 (Slug software box fallback), 2 (direct subpixel R8 fallback).
+                across = 1.0; down = 1.0; hx = hw; hy = hw
+                fir = nil; firHorizontal = false; firVertical = false
+                rowStartOffset = 0; rowExtra = 0; colStartOffset = 0; colExtra = 0
+            }
+        }
+    }
+
     private struct RowTable {
+        var coverage: UInt32 = 0
         var starts: [Int] = []
         var rows: [RowPiece] = []
         var byMin: [Int] = []
@@ -484,6 +597,7 @@ public enum OutlineMaskFiller {
         width w: UInt32,
         height h: UInt32
     ) -> [UInt8] {
+        guard w > 0 && h > 0 else { return [] }
         if fill.coverage == 4 {
             return fillTile(store: store, record: fill.record, width: w, height: h)
         }
@@ -515,7 +629,7 @@ public enum OutlineMaskFiller {
             let base = record &+ 1 &+ 3 * i
             let r = store.texel(base), p = store.texel(base &+ 1), g = store.texel(base &+ 2)
             guard r.x < width, r.y < height, r.z > 0, r.w > 0,
-                  r.z <= width - r.x, r.w <= height - r.y, g.z <= 1 else { continue }
+                  r.z <= width - r.x, r.w <= height - r.y, g.z != 4, g.z <= 9 else { continue }
             let pen = SIMD2(Float(bitPattern: p.x) - Float(r.x), Float(bitPattern: p.y) - Float(r.y))
             let part = OutlineFillParams(record: g.x, hint: g.y, scale: Float(bitPattern: p.z),
                                          radius: Float(bitPattern: p.w), pen: pen, coverage: g.z)
@@ -535,6 +649,7 @@ public enum OutlineMaskFiller {
     /// Query a tile's cell bounds with exactly the solver and byte rounding used to
     /// paint the full mask. A fringe query builds a single row at its original pen.
     static func hasInk(store: OutlineStore, fill: OutlineFillParams, columns: Range<Int>, row: Int) -> Bool {
+        guard !columns.isEmpty else { return false }
         var rows = RowTable(), out: [UInt8] = []
         var census: OutlineFillCensus?
         buildRows(OutlineF4.self, store: store, fill: fill, atY: UInt32(row), height: 1,
@@ -605,9 +720,17 @@ public enum OutlineMaskFiller {
             let y = q.rect[1]
             let w = q.rect[2]
             let h = q.rect[3]
+            if w == 0 || h == 0 {
+                outs[idx].removeAll(keepingCapacity: true)
+                continue
+            }
+            let spec = CoverageSpec(q.fill.coverage)
             let penY = Float(y) + q.fill.pen.y
-            let same = hasRows && table.ly.count == Int(h) && (0..<Int(h)).allSatisfy { row in
-                (penY - (Float(y + UInt32(row)) + 0.5)) == table.ly[row]
+            let expectedRows = Int(h) + spec.rowExtra
+            let same = hasRows && table.coverage == q.fill.coverage && table.ly.count == expectedRows && (0..<expectedRows).allSatisfy { row in
+                let rawY = penY - (Float(Int(y) + spec.rowStartOffset + row) + 0.5)
+                let ly = spec.down == 1.0 ? rawY : (rawY / spec.down)
+                return ly == table.ly[row]
             }
             if !same {
                 buildRows(lanes, store: store, fill: q.fill, atY: y, height: h, into: &table)
@@ -643,10 +766,15 @@ public enum OutlineMaskFiller {
         into table: inout RowTable
     ) {
         @inline(__always) func f(_ bits: UInt32) -> Float { Float(bitPattern: bits) }
+        let spec = CoverageSpec(fill.coverage)
         let rec = fill.record
         let scale = fill.scale
         let r = fill.radius
-        let hw: Float = 0.5
+        let hx = spec.hx
+        let hyVal = spec.hy
+        let down = spec.down
+        let rowStartOffset = spec.rowStartOffset
+        let rowCount = Int(h) + spec.rowExtra
         let penY = absolutePenY ?? (Float(atY) + fill.pen.y)
         let head = store.texel(rec)
         let count = head[1]
@@ -660,7 +788,7 @@ public enum OutlineMaskFiller {
                 SIMD4<Float>(f(store.texel(fill.hint + 2)[0]), f(store.texel(fill.hint + 2)[1]), f(store.texel(fill.hint + 2)[2]), f(store.texel(fill.hint + 2)[3]))
             )
             : nil
-        func hy(_ y: Float) -> Float {
+        func hintMapY(_ y: Float) -> Float {
             guard let (a, b, c) = hintData else { return y }
             return OutlineCover.hintY(y, a, b, c)
         }
@@ -672,26 +800,27 @@ public enum OutlineMaskFiller {
             func band(_ u: Float) -> UInt32 {
                 UInt32(min(max(floor((u / scale - y0) * invH), 0), last))
             }
-            return (band(ly - hw - 2 * r - reach), band(ly + hw + reach))
+            return (band(ly - hyVal - 2 * r - reach), band(ly + hyVal + reach))
         }
 
-        func lyOf(_ row: UInt32) -> Float {
-            penY - (Float(atY + row) + 0.5)
+        @inline(__always) func lyOf(_ row: Int) -> Float {
+            let raw = penY - (Float(Int(atY) + rowStartOffset + row) + 0.5)
+            return down == 1.0 ? raw : (raw / down)
         }
 
         func firstRow(near: Float, test: (Float, Float) -> Bool, y: Float) -> UInt32 {
-            var row = UInt32(min(max(near, 0), Float(h)))
-            while row > 0 && test(y, lyOf(row - 1)) { row -= 1 }
-            while row < h && !test(y, lyOf(row)) { row += 1 }
+            var row = UInt32(min(max(near, 0), Float(rowCount)))
+            while row > 0 && test(y, lyOf(Int(row) - 1)) { row -= 1 }
+            while Int(row) < rowCount && !test(y, lyOf(Int(row))) { row += 1 }
             return row
         }
 
-        let firstBand = rowBands(lyOf(h > 0 ? h - 1 : 0)).0
+        let firstBand = rowBands(lyOf(rowCount > 0 ? rowCount - 1 : 0)).0
         let lastBand = rowBands(lyOf(0)).1
-        let top = penY - Float(atY) - 0.5
+        let top = penY - Float(Int(atY) + rowStartOffset) - 0.5
 
         var pieces: [Piece] = []
-        if count > 0 {
+        if count > 0 && rowCount > 0 {
             for band in firstBand...max(firstBand, lastBand) {
                 let e0: Float = count > 1 ? (y0 + Float(band) / invH) * scale : -3.0e38
                 let e1: Float = count > 1 ? (y0 + Float(band + 1) / invH) * scale : 3.0e38
@@ -702,11 +831,11 @@ public enum OutlineMaskFiller {
                     let code = t1[2]
                     let oa = OutlineCover.moved(code & 15, radius: r)
                     let ob = OutlineCover.moved((code >> 4) & 15, radius: r)
-                    let p0 = SIMD2<Float>(f(t0[0]) * scale + oa.x, hy(f(t0[1]) * scale + oa.y))
-                    var p1 = SIMD2<Float>(f(t0[2]) * scale + oa.x, hy(f(t0[3]) * scale + oa.y))
-                    let p2 = SIMD2<Float>(f(t1[0]) * scale + ob.x, hy(f(t1[1]) * scale + ob.y))
-                    let be0 = hy(e0 + oa.y)
-                    let be1 = hy(e1 + oa.y)
+                    let p0 = SIMD2<Float>(f(t0[0]) * scale + oa.x, hintMapY(f(t0[1]) * scale + oa.y))
+                    var p1 = SIMD2<Float>(f(t0[2]) * scale + oa.x, hintMapY(f(t0[3]) * scale + oa.y))
+                    let p2 = SIMD2<Float>(f(t1[0]) * scale + ob.x, hintMapY(f(t1[1]) * scale + ob.y))
+                    let be0 = hintMapY(e0 + oa.y)
+                    let be1 = hintMapY(e1 + oa.y)
                     let connector = (code & OutlineBuilder.connectorBit) != 0
                     if connector {
                         p1 = (p0 + p2) * 0.5
@@ -717,8 +846,8 @@ public enum OutlineMaskFiller {
                     let yBoundHi = connector ? yhi : min(yhi, be1)
                     let xMin = min(p0.x, p2.x)
                     let xMax = max(p0.x, p2.x)
-                    let rStart = firstRow(near: top - yBoundHi - hw, test: { $0 - $1 > -0.5 }, y: yBoundHi)
-                    let rEnd = firstRow(near: top - yBoundLo + hw, test: { $0 - $1 >= 0.5 }, y: yBoundLo)
+                    let rStart = firstRow(near: top - down * (yBoundHi + hyVal), test: { $0 - $1 > -hyVal }, y: yBoundHi)
+                    let rEnd = firstRow(near: top - down * (yBoundLo - hyVal), test: { $0 - $1 >= hyVal }, y: yBoundLo)
                     pieces.append(Piece(
                         band: band,
                         p0: p0, p1: p1, p2: p2,
@@ -733,15 +862,15 @@ public enum OutlineMaskFiller {
         }
         table.pieceCount = pieces.count
 
-        let rowBandsList = (0..<h).map { rowBands(lyOf($0)) }
+        let rowBandsList = (0..<rowCount).map { rowBands(lyOf($0)) }
         var cands: [Cand] = []
         for (i, pc) in pieces.enumerated() where pc.rowStart < pc.rowEnd {
             for row in pc.rowStart..<pc.rowEnd {
                 let (b0, b1) = rowBandsList[Int(row)]
                 guard pc.band >= b0 && pc.band <= b1 else { continue }
-                let ly = lyOf(row)
-                var wlo = -hw
-                var whi = hw
+                let ly = lyOf(Int(row))
+                var wlo = -hyVal
+                var whi = hyVal
                 if !pc.connector {
                     wlo = max(wlo, pc.be0 - ly)
                     whi = min(whi, pc.be1 - ly)
@@ -786,7 +915,7 @@ public enum OutlineMaskFiller {
             idx += laneN
         }
 
-        var starts = [Int](repeating: 0, count: Int(h) + 2)
+        var starts = [Int](repeating: 0, count: rowCount + 2)
         for c in cands {
             starts[Int(c.row) + 2] += 1
         }
@@ -802,7 +931,7 @@ public enum OutlineMaskFiller {
         )
         for c in cands {
             let pc = pieces[c.piece]
-            let right = 2.0 * hw * (min(max(c.q2, c.wlo), c.whi) - min(max(c.q0, c.wlo), c.whi))
+            let right = 2.0 * hx * (min(max(c.q2, c.wlo), c.whi) - min(max(c.q0, c.wlo), c.whi))
             let stretch: Stretch
             if c.ty1 <= c.ty0 {
                 stretch = .empty
@@ -813,7 +942,7 @@ public enum OutlineMaskFiller {
                 let a1y = 2.0 * (c.q1 - c.q0)
                 let d = max(0, c.ty1 - c.ty0)
                 let tm = 0.5 * (c.ty0 + c.ty1)
-                let rVal = d * (2.0 * a2y * tm + a1y) * (2.0 * hw)
+                let rVal = d * (2.0 * a2y * tm + a1y) * (2.0 * hx)
                 let a2x = pc.p0.x - 2.0 * pc.p1.x + pc.p2.x
                 let a1x = 2.0 * (pc.p1.x - pc.p0.x)
                 let xa = (a2x * c.ty0 + a1x) * c.ty0 + pc.p0.x
@@ -833,9 +962,9 @@ public enum OutlineMaskFiller {
         var byMin: [Int] = []
         byMin.reserveCapacity(rows.count)
         var tailStarts: [Int] = []
-        tailStarts.reserveCapacity(Int(h))
+        tailStarts.reserveCapacity(rowCount)
         var tails: [Float] = []
-        for row in 0..<Int(h) {
+        for row in 0..<rowCount {
             let a = starts[row]
             let b = starts[row + 1]
             var rowOrder = Array(0..<(b - a))
@@ -855,12 +984,13 @@ public enum OutlineMaskFiller {
             }
         }
 
+        table.coverage = fill.coverage
         table.starts = starts
         table.rows = rows
         table.byMin = byMin
         table.tailStarts = tailStarts
         table.tails = tails
-        table.ly = (0..<h).map(lyOf)
+        table.ly = (0..<rowCount).map(lyOf)
     }
 
     private struct Job {
@@ -868,6 +998,141 @@ public enum OutlineMaskFiller {
         var lane: Int
         var rowPieceIdx: Int
         var lx: Float
+    }
+
+    private static func evalRowCoverage<L: OutlineCoverageLanes>(
+        _: L.Type,
+        table: RowTable,
+        row: Int,
+        spec: CoverageSpec,
+        pen: Float,
+        atX: UInt32,
+        colStartOffset: Int,
+        evalWidth: Int,
+        into dst: inout [Float],
+        integrals: inout UInt64
+    ) -> Int {
+        let a = table.starts[row]
+        let b = table.starts[row + 1]
+        let n = b - a
+        if n == 0 {
+            for i in 0..<evalWidth { dst[i] = 0 }
+            return 0
+        }
+
+        let across = spec.across
+        let hxVal = spec.hx
+        let area = 4.0 * spec.hx * spec.hy
+        @inline(__always) func lxOf(_ col: Int) -> Float {
+            let raw = Float(Int(atX) + colStartOffset + col) + 0.5 - pen
+            return across == 1.0 ? raw : (raw / across)
+        }
+
+        let zero = L.splat(0.0)
+        let one = L.splat(1.0)
+        let halfX = L.splat(hxVal)
+        let laneN = L.laneCount
+
+        let ly = table.ly[row]
+        let tailBase = table.tailStarts[row]
+        let groups = (evalWidth + laneN - 1) / laneN
+        var slots = [SIMD4<Float>](repeating: .zero, count: groups * n)
+        var startedList: [SIMD4<Float>] = []
+        startedList.reserveCapacity(groups)
+        var jobs: [Job] = []
+
+        for g in 0..<groups {
+            let c0 = g * laneN
+            let activeLanes = min(laneN, evalWidth - c0)
+            var lxs = SIMD4<Float>.zero
+            for k in 0..<laneN {
+                lxs[k] = lxOf(c0 + min(k, activeLanes - 1))
+            }
+            let lx = L.load(lxs)
+            var started = zero
+            for k in 0..<n {
+                let rowPieceIdx = a + table.byMin[a + k]
+                let rp = table.rows[rowPieceIdx]
+                let begun = L.lt(L.sub(L.splat(rp.xMin), lx), halfX)
+                started = L.add(started, L.select(begun, one, zero))
+                let spans = L.and(begun, L.gt(L.sub(L.splat(rp.xMax), lx), L.neg(halfX)))
+
+                let constant: L
+                let integral: L.LaneMask
+                switch rp.stretch {
+                case .empty:
+                    continue
+                case .within(let lo, let hi, let right):
+                    let rightOf = L.ge(L.sub(L.splat(lo), lx), halfX)
+                    let leftOf = L.le(L.sub(L.splat(hi), lx), L.neg(halfX))
+                    constant = L.select(L.and(spans, rightOf), L.splat(right), zero)
+                    integral = L.andNot(L.andNot(spans, rightOf), leftOf)
+                case .bent:
+                    constant = zero
+                    integral = spans
+                }
+                let slot = g * n + k
+                slots[slot] = L.store(constant)
+                var wanted = L.bits(integral) & UInt32((1 << activeLanes) - 1)
+                while wanted != 0 {
+                    let lane = wanted.trailingZeroBitCount
+                    wanted &= wanted - 1
+                    jobs.append(Job(slot: slot, lane: lane, rowPieceIdx: rowPieceIdx, lx: lxs[lane]))
+                }
+            }
+            startedList.append(L.store(started))
+        }
+
+        var jobIdx = 0
+        while jobIdx < jobs.count {
+            var v = [SIMD4<Float>](repeating: .zero, count: 8)
+            let countChunk = min(laneN, jobs.count - jobIdx)
+            for k in 0..<laneN {
+                let j = jobs[jobIdx + min(k, countChunk - 1)]
+                let rp = table.rows[j.rowPieceIdx]
+                v[0][k] = rp.p0.x - j.lx
+                v[1][k] = rp.p0.y - ly
+                v[2][k] = rp.p1.x - j.lx
+                v[3][k] = rp.p1.y - ly
+                v[4][k] = rp.p2.x - j.lx
+                v[5][k] = rp.p2.y - ly
+                v[6][k] = rp.ty0
+                v[7][k] = rp.ty1
+            }
+            let cov = L.store(OutlineCover.integrateX(
+                q1: (L.load(v[0]), L.load(v[1])),
+                q2: (L.load(v[2]), L.load(v[3])),
+                q3: (L.load(v[4]), L.load(v[5])),
+                t: (L.load(v[6]), L.load(v[7])),
+                hx: halfX
+            ))
+            for k in 0..<countChunk {
+                let j = jobs[jobIdx + k]
+                slots[j.slot][j.lane] = cov[k]
+            }
+            jobIdx += laneN
+        }
+
+        integrals += UInt64(jobs.count)
+
+        for g in 0..<groups {
+            let c0 = g * laneN
+            let activeLanes = min(laneN, evalWidth - c0)
+            var tailVec = SIMD4<Float>.zero
+            for k in 0..<laneN {
+                let tailOffset = min(n, max(0, Int(startedList[g][k])))
+                tailVec[k] = table.tails[tailBase + tailOffset]
+            }
+            var acc = L.load(tailVec)
+            for k in 0..<n {
+                acc = L.add(acc, L.load(slots[g * n + k]))
+            }
+            let final = L.store(acc)
+            for k in 0..<activeLanes {
+                dst[c0 + k] = min(1.0, abs(final[k]) / area)
+            }
+        }
+        return n
     }
 
     private static func fillTexels<L: OutlineCoverageLanes>(
@@ -882,27 +1147,121 @@ public enum OutlineMaskFiller {
         out: inout [UInt8],
         census: inout OutlineFillCensus?
     ) {
-        let hw: Float = 0.5
-        let across: Float = coverage == 3 ? 3.0 : 1.0
+        let spec = CoverageSpec(coverage)
         let pen = absolutePenX ?? (Float(atX) + penX)
-        @inline(__always) func lxOf(_ col: UInt32) -> Float {
-            across == 1.0
-                ? (Float(atX + col) + 0.5 - pen)
-                : ((Float(atX + col) + 0.5 - pen) / across)
+        let widthInt = Int(w)
+        let heightInt = Int(h)
+
+        if let weights = spec.fir, spec.firVertical {
+            let rawRows = heightInt + 4
+            var ring = [[Float]](repeating: [Float](repeating: 0, count: widthInt), count: 5)
+            var ringHasInk = [Bool](repeating: false, count: 5)
+            var integrals: UInt64 = 0
+            for rawRow in 0..<rawRows {
+                let slot = rawRow % 5
+                let n = evalRowCoverage(
+                    L.self, table: table, row: rawRow, spec: spec, pen: pen,
+                    atX: atX, colStartOffset: 0, evalWidth: widthInt,
+                    into: &ring[slot], integrals: &integrals
+                )
+                ringHasInk[slot] = (n != 0)
+                if var c = census {
+                    c.rowPieces += UInt64(n)
+                    census = c
+                }
+                guard rawRow >= 4 else { continue }
+                let baseOut = out.count
+                out.append(contentsOf: repeatElement(0, count: widthInt))
+                let s0 = (rawRow - 4) % 5
+                let s1 = (rawRow - 3) % 5
+                let s2 = (rawRow - 2) % 5
+                let s3 = (rawRow - 1) % 5
+                let s4 = slot
+                if !ringHasInk[s0] && !ringHasInk[s1] && !ringHasInk[s2] && !ringHasInk[s3] && !ringHasInk[s4] {
+                    if var c = census {
+                        c.texels += UInt64(w)
+                        c.clear += UInt64(w)
+                        census = c
+                    }
+                    continue
+                }
+                let w2 = weights.w2, w1 = weights.w1, w0 = weights.w0
+                for col in 0..<widthInt {
+                    let sum = w2 * (ring[s0][col] + ring[s4][col])
+                        + w1 * (ring[s1][col] + ring[s3][col])
+                        + w0 * ring[s2][col]
+                    let norm = min(1.0, max(0.0, sum)) * 255.0
+                    out[baseOut + col] = UInt8(clamping: Int(norm.rounded(.toNearestOrEven)))
+                }
+                if var c = census {
+                    c.texels += UInt64(w)
+                    for col in 0..<widthInt {
+                        let b = out[baseOut + col]
+                        if b == 0 { c.clear += 1 }
+                        if b == 255 { c.solid += 1 }
+                    }
+                    census = c
+                }
+            }
+            if var c = census {
+                c.integrals += integrals
+                census = c
+            }
+            return
         }
 
-        let zero = L.splat(0.0)
-        let one = L.splat(1.0)
-        let half = L.splat(hw)
-        let laneN = L.laneCount
+        if let weights = spec.fir, spec.firHorizontal {
+            let evalWidth = widthInt + 4
+            var raw = [Float](repeating: 0, count: evalWidth)
+            let w2 = weights.w2, w1 = weights.w1, w0 = weights.w0
+            for row in 0..<heightInt {
+                let baseOut = out.count
+                out.append(contentsOf: repeatElement(0, count: widthInt))
+                let a = table.starts[row]
+                let b = table.starts[row + 1]
+                if b == a {
+                    if var c = census {
+                        c.texels += UInt64(w)
+                        c.clear += UInt64(w)
+                        census = c
+                    }
+                    continue
+                }
+                var integrals: UInt64 = 0
+                let n = evalRowCoverage(
+                    L.self, table: table, row: row, spec: spec, pen: pen,
+                    atX: atX, colStartOffset: -2, evalWidth: evalWidth,
+                    into: &raw, integrals: &integrals
+                )
+                for col in 0..<widthInt {
+                    let sum = w2 * (raw[col] + raw[col + 4])
+                        + w1 * (raw[col + 1] + raw[col + 3])
+                        + w0 * raw[col + 2]
+                    let norm = min(1.0, max(0.0, sum)) * 255.0
+                    out[baseOut + col] = UInt8(clamping: Int(norm.rounded(.toNearestOrEven)))
+                }
+                if var c = census {
+                    c.integrals += integrals
+                    c.texels += UInt64(w)
+                    c.rowPieces += UInt64(n)
+                    for col in 0..<widthInt {
+                        let byte = out[baseOut + col]
+                        if byte == 0 { c.clear += 1 }
+                        if byte == 255 { c.solid += 1 }
+                    }
+                    census = c
+                }
+            }
+            return
+        }
 
-        for row in 0..<Int(h) {
+        var rowBuf = [Float](repeating: 0, count: widthInt)
+        for row in 0..<heightInt {
+            let baseOut = out.count
+            out.append(contentsOf: repeatElement(0, count: widthInt))
             let a = table.starts[row]
             let b = table.starts[row + 1]
-            let n = b - a
-            let baseOut = out.count
-            out.append(contentsOf: repeatElement(0, count: Int(w)))
-            if n == 0 {
+            if b == a {
                 if var c = census {
                     c.texels += UInt64(w)
                     c.clear += UInt64(w)
@@ -910,118 +1269,24 @@ public enum OutlineMaskFiller {
                 }
                 continue
             }
-
-            let ly = table.ly[row]
-            let tailBase = table.tailStarts[row]
-            let groups = (Int(w) + laneN - 1) / laneN
-            var slots = [SIMD4<Float>](repeating: .zero, count: groups * n)
-            var startedList: [SIMD4<Float>] = []
-            startedList.reserveCapacity(groups)
-            var jobs: [Job] = []
-
-            for g in 0..<groups {
-                let c0 = g * laneN
-                let activeLanes = min(laneN, Int(w) - c0)
-                var lxs = SIMD4<Float>.zero
-                for k in 0..<laneN {
-                    lxs[k] = lxOf(UInt32(c0 + min(k, activeLanes - 1)))
-                }
-                let lx = L.load(lxs)
-                var started = zero
-                for k in 0..<n {
-                    let rowPieceIdx = a + table.byMin[a + k]
-                    let rp = table.rows[rowPieceIdx]
-                    let begun = L.lt(L.sub(L.splat(rp.xMin), lx), half)
-                    started = L.add(started, L.select(begun, one, zero))
-                    let spans = L.and(begun, L.gt(L.sub(L.splat(rp.xMax), lx), L.neg(half)))
-
-                    let constant: L
-                    let integral: L.LaneMask
-                    switch rp.stretch {
-                    case .empty:
-                        continue
-                    case .within(let lo, let hi, let right):
-                        let rightOf = L.ge(L.sub(L.splat(lo), lx), half)
-                        let leftOf = L.le(L.sub(L.splat(hi), lx), L.neg(half))
-                        constant = L.select(L.and(spans, rightOf), L.splat(right), zero)
-                        integral = L.andNot(L.andNot(spans, rightOf), leftOf)
-                    case .bent:
-                        constant = zero
-                        integral = spans
-                    }
-                    let slot = g * n + k
-                    slots[slot] = L.store(constant)
-                    var wanted = L.bits(integral) & UInt32((1 << activeLanes) - 1)
-                    while wanted != 0 {
-                        let lane = wanted.trailingZeroBitCount
-                        wanted &= wanted - 1
-                        jobs.append(Job(slot: slot, lane: lane, rowPieceIdx: rowPieceIdx, lx: lxs[lane]))
-                    }
-                }
-                startedList.append(L.store(started))
+            var integrals: UInt64 = 0
+            let n = evalRowCoverage(
+                L.self, table: table, row: row, spec: spec, pen: pen,
+                atX: atX, colStartOffset: 0, evalWidth: widthInt,
+                into: &rowBuf, integrals: &integrals
+            )
+            for col in 0..<widthInt {
+                let norm = rowBuf[col] * 255.0
+                out[baseOut + col] = UInt8(clamping: Int(norm.rounded(.toNearestOrEven)))
             }
-
-            var jobIdx = 0
-            while jobIdx < jobs.count {
-                var v = [SIMD4<Float>](repeating: .zero, count: 8)
-                let countChunk = min(laneN, jobs.count - jobIdx)
-                for k in 0..<laneN {
-                    let j = jobs[jobIdx + min(k, countChunk - 1)]
-                    let rp = table.rows[j.rowPieceIdx]
-                    v[0][k] = rp.p0.x - j.lx
-                    v[1][k] = rp.p0.y - ly
-                    v[2][k] = rp.p1.x - j.lx
-                    v[3][k] = rp.p1.y - ly
-                    v[4][k] = rp.p2.x - j.lx
-                    v[5][k] = rp.p2.y - ly
-                    v[6][k] = rp.ty0
-                    v[7][k] = rp.ty1
-                }
-                let cov = L.store(OutlineCover.integrateX(
-                    q1: (L.load(v[0]), L.load(v[1])),
-                    q2: (L.load(v[2]), L.load(v[3])),
-                    q3: (L.load(v[4]), L.load(v[5])),
-                    t: (L.load(v[6]), L.load(v[7])),
-                    hx: half
-                ))
-                for k in 0..<countChunk {
-                    let j = jobs[jobIdx + k]
-                    slots[j.slot][j.lane] = cov[k]
-                }
-                jobIdx += laneN
-            }
-
             if var c = census {
-                c.integrals += UInt64(jobs.count)
-                census = c
-            }
-
-            for g in 0..<groups {
-                let c0 = g * laneN
-                let activeLanes = min(laneN, Int(w) - c0)
-                var tailVec = SIMD4<Float>.zero
-                for k in 0..<laneN {
-                    let tailOffset = min(n, max(0, Int(startedList[g][k])))
-                    tailVec[k] = table.tails[tailBase + tailOffset]
-                }
-                var acc = L.load(tailVec)
-                for k in 0..<n {
-                    acc = L.add(acc, L.load(slots[g * n + k]))
-                }
-                let final = L.store(acc)
-                for k in 0..<activeLanes {
-                    let norm = min(1.0, abs(final[k]) / (4.0 * hw * hw)) * 255.0
-                    out[baseOut + c0 + k] = UInt8(clamping: Int(norm.rounded(.toNearestOrEven)))
-                }
-            }
-
-            if var c = census {
+                c.integrals += integrals
                 c.texels += UInt64(w)
                 c.rowPieces += UInt64(n)
-                for col in 0..<Int(w) {
-                    let b = out[baseOut + col]
-                    if b == 0 { c.clear += 1 }
-                    if b == 255 { c.solid += 1 }
+                for col in 0..<widthInt {
+                    let byte = out[baseOut + col]
+                    if byte == 0 { c.clear += 1 }
+                    if byte == 255 { c.solid += 1 }
                 }
                 census = c
             }
