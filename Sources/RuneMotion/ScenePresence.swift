@@ -22,15 +22,12 @@ extension Scene {
             nodes[existing].transition = transition
             let exiting = nodes[existing].presence.isExiting
             if exiting && mount == .initial {
-                let acts = nodes[existing].phaseStep(.land(transition: transition))
-                applyPhaseActs(existing, acts)
+                triggerPresentNow(existing)
                 setFrame(id, spec.frame, LayoutAnim.instant)
                 return
             }
             if exiting {
-                let p = presenceNow(id)
-                let acts = nodes[existing].phaseStep(.revive(transition: transition, p: p))
-                applyPhaseActs(existing, acts)
+                revive(existing)
             }
             if nodes[existing].frame != spec.frame && nodes[existing].path == nil {
                 setFrame(id, spec.frame, LayoutAnim(MotionTokens.REFLOW))
@@ -42,13 +39,26 @@ extension Scene {
         let i = allocNodeSlot(id: id, parent: parentIdx, spec: spec)
         linkNodeSlot(i, parent: parentIdx)
 
-        let ins = transition.insertion.kitRules(removal: false)
-        let plain = delay <= 0.0 && transition.insertion == Transition.opacity.insertion
+        let baseEnter: Anim<Float>
+        if !transitionMotion.isEmpty, let pair = transitionMotion[id.rawValue] {
+            baseEnter = pair.enter
+        } else {
+            baseEnter = Anim(curve: Curve.from(transition.enterSpring))
+        }
+        let baseDelay: Float = baseEnter.delay.isFinite ? max(0.0, baseEnter.delay) : 0.0
+        let extraDelay: Float = delay.isFinite ? max(0.0, delay) : 0.0
+        let totalDelay = baseDelay + extraDelay
+        let plain = totalDelay <= 0.0 && transition.insertion == Transition.opacity.insertion
         let ridesParent = hasEnteringAncestorBelowHalf(parentIdx, plain: plain)
+        let ins = transition.insertion.kitRules(removal: false)
         let shouldAnimate = (mount == .animated) && !ridesParent && !ins.showsNothing
 
-        let clampedDelay = delay.isFinite ? max(0.0, delay) : 0.0
-        let acts = nodes[i].phaseStep(.mount(transition: transition, animate: shouldAnimate, delay: clampedDelay))
+        var entrance = baseEnter
+        entrance.delay = totalDelay
+        let acts = nodes[i].phaseStep(
+            exiting: &exitingNodes,
+            .mount(ins: ins, animate: shouldAnimate, entrance: entrance)
+        )
         applyPhaseActs(i, acts)
     }
 
@@ -60,12 +70,73 @@ extension Scene {
         }
     }
 
+    /// Overrides the enter and exit curves for `id`'s presence transitions, accepting any
+    /// `Anim<Float>` (including timed curves) in place of `Transition.springs`.
+    ///
+    /// Call before `insert` / `insertDelayed` so the initial entrance uses `enter`, or on a
+    /// present node so its next exit or revive uses them. An entrance or exit already running is
+    /// left undisturbed. Reduce Motion continues to apply to presence tracks as usual.
+    public mutating func setTransitionMotion(_ id: NodeId, enter: Anim<Float>, exit: Anim<Float>) {
+        transitionMotion[id.rawValue] = (enter: enter, exit: exit)
+    }
+
+    /// Convenience overload accepting `AnimConvertible` values (`Curve`, `Spring`, `SpringPair`).
+    public mutating func setTransitionMotion<E: AnimConvertible, X: AnimConvertible>(
+        _ id: NodeId,
+        enter: E,
+        exit: X
+    ) {
+        transitionMotion[id.rawValue] = (enter: enter.intoAnim(Float.self), exit: exit.intoAnim(Float.self))
+    }
+
+    /// Convenience overload accepting `Anim<Float>` for enter and `AnimConvertible` for exit.
+    public mutating func setTransitionMotion<X: AnimConvertible>(
+        _ id: NodeId,
+        enter: Anim<Float>,
+        exit: X
+    ) {
+        transitionMotion[id.rawValue] = (enter: enter, exit: exit.intoAnim(Float.self))
+    }
+
+    /// Convenience overload accepting `AnimConvertible` for enter and `Anim<Float>` for exit.
+    public mutating func setTransitionMotion<E: AnimConvertible>(
+        _ id: NodeId,
+        enter: E,
+        exit: Anim<Float>
+    ) {
+        transitionMotion[id.rawValue] = (enter: enter.intoAnim(Float.self), exit: exit)
+    }
+
+    /// Removes any curve override installed by `setTransitionMotion` for `id`, falling back to
+    /// `Transition.springs`.
+    public mutating func clearTransitionMotion(_ id: NodeId) {
+        if !transitionMotion.isEmpty {
+            transitionMotion.removeValue(forKey: id.rawValue)
+        }
+    }
+
+    internal func enterAnim(_ i: Int) -> Anim<Float> {
+        if !transitionMotion.isEmpty, let pair = transitionMotion[nodes[i].id.rawValue] {
+            return pair.enter
+        }
+        return Anim(curve: Curve.from(nodes[i].transition.enterSpring))
+    }
+
+    internal func exitAnim(_ i: Int) -> Anim<Float> {
+        if !transitionMotion.isEmpty, let pair = transitionMotion[nodes[i].id.rawValue] {
+            return pair.exit
+        }
+        return Anim(curve: Curve.from(nodes[i].transition.exitSpring))
+    }
+
     /// Keyed node leaves; stays mounted and drawn until its exit settles (or fades invisible).
     public mutating func remove(_ id: NodeId) {
         guard let i = slot(id) else { return }
         if !nodes[i].alive || nodes[i].presence.isExiting { return }
         let p = presenceNow(id)
-        let acts = nodes[i].phaseStep(.exit(transition: nodes[i].transition, p: p))
+        let rem = nodes[i].transition.removal.kitRules(removal: true)
+        let exit = exitAnim(i)
+        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .exit(rem: rem, exit: exit, p: p))
         if nodes[i].presence.isExiting { exitingSlot = UInt32(i) }
         applyPhaseActs(i, acts)
     }
@@ -79,8 +150,7 @@ extension Scene {
     /// Lands an entering node at rest immediately (`enter_now`).
     public mutating func enterNow(_ id: NodeId) {
         guard let i = slot(id), nodes[i].presence.isEntering else { return }
-        let acts = nodes[i].phaseStep(.land(transition: nodes[i].transition))
-        applyPhaseActs(i, acts)
+        triggerPresentNow(i)
     }
 
     /// Lands an entrance only if it is still waiting at the start (`p < 1e-3`).
@@ -88,26 +158,32 @@ extension Scene {
         guard let i = slot(id), nodes[i].presence.isEntering else { return }
         let p = presenceNow(id)
         guard p < 1e-3 else { return }
-        let acts = nodes[i].phaseStep(.land(transition: nodes[i].transition))
-        applyPhaseActs(i, acts)
+        triggerPresentNow(i)
     }
 
     /// Re-runs an already present node's entrance from `0 -> 1`.
     public mutating func reenter(_ id: NodeId) {
         guard let i = slot(id), nodes[i].alive, nodes[i].presence.isPresent else { return }
         trackSet(i, Props.PRESENCE, 0.0)
-        let acts = nodes[i].phaseStep(.revive(transition: nodes[i].transition, p: 0.0))
+        let ins = nodes[i].transition.insertion.kitRules(removal: false)
+        let entrance = enterAnim(i)
+        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .revive(ins: ins, entrance: entrance, p: 0.0))
         applyPhaseActs(i, acts)
     }
 
     // MARK: - Internal Presence Helpers
 
-    internal func presentNow(_ i: Int) {
-        // Not used mutatingly on external callers directly; PhaseEvent.land handles it.
+    internal mutating func revive(_ i: Int) {
+        let p = presenceNow(nodes[i].id)
+        let ins = nodes[i].transition.insertion.kitRules(removal: false)
+        let entrance = enterAnim(i)
+        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .revive(ins: ins, entrance: entrance, p: p))
+        applyPhaseActs(i, acts)
     }
 
     internal mutating func triggerPresentNow(_ i: Int) {
-        let acts = nodes[i].phaseStep(.land(transition: nodes[i].transition))
+        let ins = nodes[i].transition.insertion.kitRules(removal: false)
+        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .land(ins: ins))
         applyPhaseActs(i, acts)
     }
 
@@ -186,8 +262,7 @@ extension Scene {
                 if !hasTrack(i, Props.PRESENCE) && nodes[i].tracks[Int(Props.PRESENCE.id.rawValue)] == nil {
                     trackSet(i, Props.PRESENCE, 1.0)
                 }
-            case let .run(target, spring, delay):
-                let anim = Anim<Float>(curve: Curve.from(spring), delay: delay)
+            case let .run(target, anim):
                 trackAnimate(i, Props.PRESENCE, target, anim)
             case .dirty:
                 nodes[i].dirty = true

@@ -212,6 +212,20 @@ public struct Carry<T: Sendable>: Sendable {
         reported = 0
     }
 
+    internal mutating func shrink() {
+        let cap = max(storage.count * 2, 16)
+        if storage.capacity > cap {
+            if storage.isEmpty {
+                storage = []
+            } else {
+                var compacted: [T] = []
+                compacted.reserveCapacity(cap)
+                compacted.append(contentsOf: storage)
+                storage = compacted
+            }
+        }
+    }
+
     /// What the last frame reported, and anything pushed since.
     public var items: [T] {
         storage

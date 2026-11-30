@@ -185,6 +185,7 @@ public final class MotionTrace: @unchecked Sendable {
     private var buffer: String
     private var sharedBuffer: SharedBuffer?
     private var fileHandle: FileHandle?
+    private var nextId: UInt32 = 1
     private var ids: [UInt64: UInt32] = [:]
     private var states: [UInt32: [Float]] = [:]
     private var lastT: Double?
@@ -295,11 +296,20 @@ public final class MotionTrace: @unchecked Sendable {
         }
     }
 
+    internal var debugStateCounts: (ids: Int, described: Int, states: Int, names: Int, namespaces: Int, nextId: UInt32) {
+        lock.withLock {
+            (ids.count, described.count, states.count, names.count, namespaces.count, nextId)
+        }
+    }
+
     private func idFor(_ node: NodeId) -> UInt32 {
         if let existing = ids[node.rawValue] { return existing }
-        let next = UInt32(ids.count + 1)
-        ids[node.rawValue] = next
-        return next
+        let id = nextId
+        let (next, overflow) = nextId.addingReportingOverflow(1)
+        precondition(!overflow, "motion trace element id overflow")
+        nextId = next
+        ids[node.rawValue] = id
+        return id
     }
 
     /// Writes one JSONL frame line. `t` is animation time in seconds.
@@ -410,12 +420,19 @@ public final class MotionTrace: @unchecked Sendable {
             if !elems.isEmpty { line += ",\"e\":[\(elems.joined(separator: ","))]" }
 
             if !gone.isEmpty {
-                let goneIds = gone.map { node -> String in
-                    let id = idFor(node)
+                var removed: [String] = []
+                removed.reserveCapacity(gone.count)
+                for node in gone {
+                    described.removeValue(forKey: node.rawValue)
+                    names.removeValue(forKey: node.rawValue)
+                    namespaces.removeValue(forKey: node.rawValue)
+                    guard let id = ids.removeValue(forKey: node.rawValue) else { continue }
                     states.removeValue(forKey: id)
-                    return "\(id)"
+                    removed.append("\(id)")
                 }
-                line += ",\"g\":[\(goneIds.joined(separator: ","))]"
+                if !removed.isEmpty {
+                    line += ",\"g\":[\(removed.joined(separator: ","))]"
+                }
             }
 
             channels.writeJSON(into: &line)

@@ -921,7 +921,7 @@ struct SceneParityTests {
                                         let cur = lerpFx(old0, old1, pNow)
                                         let q = max(1.0 - pNow, 1e-3)
                                         var nextA = old0
-                                        for k in 0..<8 { nextA[k] = (cur[k] - identityFx[k] * pNow) / q }
+                                        for k in 0..<9 { nextA[k] = (cur[k] - identityFx[k] * pNow) / q }
                                         fxA = nextA
                                     }
                                     fxB = identityFx
@@ -964,7 +964,7 @@ struct SceneParityTests {
                                 } else {
                                     let cur = lerpFx(oldA, oldB, pNow)
                                     fxA = target
-                                    for k in 0..<8 { fxB[k] = target[k] + (cur[k] - target[k]) / max(pNow, 1e-3) }
+                                    for k in 0..<9 { fxB[k] = target[k] + (cur[k] - target[k]) / max(pNow, 1e-3) }
                                 }
                                 if rem.zeroScale != Vec2(1, 1) { anchor = rem.anchor }
                                 if rem.reveal != nil { reveal = rem.reveal }
@@ -1035,7 +1035,14 @@ struct SceneParityTests {
                         }
                     }
                     #expect(sc.contains(id) == alive, "contains mismatch after \(steps)")
-                    if alive { #expect(sc.phase(id) == phase, "phase mismatch after \(steps)") }
+                    if !alive {
+                        #expect(sc.phase(id) == nil, "phase mismatch after \(steps)")
+                        #expect(sc.exiting.isEmpty, "exiting mismatch after \(steps)")
+                    } else {
+                        #expect(sc.phase(id) == phase, "phase mismatch after \(steps)")
+                        let wantExiting: [NodeId] = { if case .exiting = phase { return [id] }; return [] }()
+                        #expect(sc.exiting == wantExiting, "exiting mismatch after \(steps)")
+                    }
                 }
             }
 

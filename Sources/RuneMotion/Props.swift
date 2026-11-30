@@ -77,18 +77,27 @@ public enum PropClass: Sendable, Hashable, Codable {
         return (pos, pos * 10.0)
     }
 
-    /// Maps an authored curve when `reducedMotion` is enabled:
-    /// spatial/scale/rotation/shape/blur cut instantly; opacity/color/presence cross-fade gently;
-    /// direct gesture/scroll flings and custom `.other` values stay untouched.
+    /// Maps an authored curve when `reducedMotion` is enabled: instant and zero-duration curves
+    /// stay instant; spatial/scale/rotation/shape/blur cut instantly; opacity/color/presence take
+    /// a short fade (capped at `REDUCED_FADE`, never lengthened); direct gesture/scroll flings
+    /// and custom `.other` values stay untouched.
     @inlinable
     public func forReducedMotion(_ curve: Curve) -> Curve {
-        if case .instant = curve { return curve }
+        if curve.isInstant { return .instant }
         if case .decay = curve { return curve }
         switch self {
         case .spatial, .scale, .rotation, .shape, .blur:
             return .instant
         case .opacity, .color, .presence:
-            return .REDUCED_FADE
+            switch curve {
+            case .tween(let duration, _), .hermite(let duration, _):
+                if duration < 0.18 {
+                    return .tween(duration: duration, easing: .easeInOut)
+                }
+                return .REDUCED_FADE
+            default:
+                return .REDUCED_FADE
+            }
         case .gesture, .other:
             return curve
         }

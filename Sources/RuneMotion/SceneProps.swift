@@ -41,6 +41,9 @@ extension Scene {
         if frame.width != old.width {
             rebaseTrailing(i, dw: frame.width - old.width)
         }
+        if frame.height != old.height {
+            rebaseVertical(i, dh: frame.height - old.height)
+        }
         endPath(i)
         nodes[i].frame = frame
         // Only update an existing FRAME track; resting nodes read `nodes[i].frame` directly
@@ -197,7 +200,7 @@ extension Scene {
         let pid = Int(propId.rawValue)
         nodes[i].tracks[pid] = tid
         if changed {
-            nodes[i].dirty = true
+            nodes[i].changed(propId)
         }
     }
 

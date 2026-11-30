@@ -95,6 +95,22 @@ public enum Curve: Sendable, Hashable {
         }
     }
 
+    /// Whether this curve lands immediately with no motion (`.instant`, `.spring(.none)`, or a
+    /// non-positive/NaN tween or Hermite duration).
+    @inlinable
+    public var isInstant: Bool {
+        switch self {
+        case .instant:
+            return true
+        case .spring(let s):
+            return s == .none
+        case .tween(let duration, _), .hermite(let duration, _):
+            return duration <= 0.0 || duration.isNaN
+        case .decay:
+            return false
+        }
+    }
+
     /// How retargeting blends by default: springs, decays, and keyframes merge; tweens add.
     @inlinable
     public var defaultBlend: Blend {
@@ -264,6 +280,11 @@ public struct Anim<T: Animatable>: Sendable, Hashable {
 
     public static var instant: Anim<T> {
         Anim(curve: .instant, blend: .snap)
+    }
+
+    @inlinable
+    public var isInstant: Bool {
+        (delay <= 0.0 || delay.isNaN) && curve.isInstant
     }
 }
 

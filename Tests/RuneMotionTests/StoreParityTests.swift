@@ -522,7 +522,7 @@ struct StoreParityTests {
             .cubic(20.0, duration: 0.2)
             .cubic(40.0, duration: 0.2)
             .spring(0.0, MotionTokens.SETTLE)
-        s.playKeyframes(N, X, kf)
+        #expect(s.playKeyframes(N, X, kf) != nil)
 
         func at(_ t: Double) -> (Float, Float) {
             s.tickAt(t)
@@ -820,11 +820,11 @@ struct StoreParityTests {
         m.setScale(0.5, realNow: 102.0)
         m.pause(realNow: 103.0)
         m.resume(realNow: 200.0)
-        #expect(abs(m.step() - 0.5 / 60.0) < 1e-12)
+        #expect(abs(m.stepManual() - 0.5 / 60.0) < 1e-12)
         #expect(m.timeAt(realNow: 300.0) == m.now)
 
         var m2 = Clock.manual(hz: 120.0)
-        for _ in 0..<120 { _ = m2.step() }
+        for _ in 0..<120 { _ = m2.stepManual() }
         #expect(abs(m2.now - 1.0) < 1e-9)
     }
 
@@ -996,15 +996,15 @@ struct StoreParityTests {
         #expect(slide.sample(at: 0.37, reduced: false) == 1.0)
 
         let rot = LoopTrack(spec: LoopSpec.rotation(period: 0.9), now: 0.0)
-        var clk = Clock.manual(hz: 120.0)
-        for _ in 0..<17 { _ = clk.step() }
+        var clk = ManualClock(120.0)
+        for _ in 0..<17 { clk.step() }
         let first = rot.sample(at: clk.now, reduced: false)
-        clk.pause(realNow: 0.0)
-        for _ in 0..<40 { _ = clk.step() }
+        clk.pause()
+        for _ in 0..<40 { clk.step() }
         #expect(rot.sample(at: clk.now, reduced: false) == first)
-        clk.resume(realNow: 0.0)
-        clk.setScale(0.25, realNow: 0.0)
-        _ = clk.step()
+        clk.resume()
+        clk.setScale(0.25)
+        clk.step()
         let reference = Float((17.0 / 120.0 + 0.25 / 120.0) / 0.9) * (.pi * 2.0)
         #expect(abs(rot.sample(at: clk.now, reduced: false) - reference) < 1e-6)
         clk.seek(to: 0.45)

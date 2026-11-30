@@ -1,10 +1,10 @@
 import Foundation
 
-/// Packed 9-lane visual look at one endpoint of a transition:
-/// `[0] opacity, [1] scale, [2] offset.x, [3] offset.y, [4] frac.x, [5] frac.y, [6] blur, [7] hidden, [8] draw`.
-internal typealias Fx = (Float, Float, Float, Float, Float, Float, Float, Float, Float)
+/// Packed 11-lane visual look at one endpoint of a transition:
+/// `[0] opacity, [1] scale, [2] offset.x, [3] offset.y, [4] frac.x, [5] frac.y, [6] blur, [7] hidden, [8] draw, [9] opacityWindow.0, [10] opacityWindow.1`.
+internal typealias Fx = (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float)
 
-internal let fxIdentity: Fx = (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+internal let fxIdentity: Fx = (1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
 
 @inline(__always)
 internal func fxOf(_ e: TransitionEffect) -> Fx {
@@ -17,7 +17,9 @@ internal func fxOf(_ e: TransitionEffect) -> Fx {
         e.relativeOffset.y,
         e.zeroBlur,
         e.reveal != nil ? 1.0 : 0.0,
-        e.draw
+        e.draw,
+        e.opacityWindow.0,
+        e.opacityWindow.1
     )
 }
 
@@ -33,6 +35,8 @@ internal func fxAt(_ f: Fx, _ k: Int) -> Float {
     case 6: return f.6
     case 7: return f.7
     case 8: return f.8
+    case 9: return f.9
+    case 10: return f.10
     default: return 0.0
     }
 }
@@ -49,15 +53,32 @@ internal func fxSet(_ f: inout Fx, _ k: Int, _ v: Float) {
     case 6: f.6 = v
     case 7: f.7 = v
     case 8: f.8 = v
+    case 9: f.9 = v
+    case 10: f.10 = v
     default: break
     }
 }
 
+/// Exact at both ends: `a` at p = 0, `b` at p = 1. Lane 0 uses `a`'s opacity window when set.
 @inline(__always)
 internal func lerpFx(_ a: Fx, _ b: Fx, _ p: Float) -> Fx {
     let q = 1.0 - p
+    var out0 = a.0 * q + b.0 * p
+    let lo = a.9
+    let hi = a.10
+    if hi - lo >= minOpacityWindow && (lo > 0.0 || hi < 1.0) {
+        if p <= 0.0 {
+            out0 = a.0
+        } else if p >= 1.0 {
+            out0 = b.0
+        } else {
+            let t = ((p - lo) / (hi - lo)).clamped(to: 0.0...1.0)
+            let s = t * t * (3.0 - 2.0 * t)
+            out0 = a.0 * (1.0 - s) + b.0 * s
+        }
+    }
     return (
-        a.0 * q + b.0 * p,
+        out0,
         a.1 * q + b.1 * p,
         a.2 * q + b.2 * p,
         a.3 * q + b.3 * p,
@@ -65,14 +86,28 @@ internal func lerpFx(_ a: Fx, _ b: Fx, _ p: Float) -> Fx {
         a.5 * q + b.5 * p,
         a.6 * q + b.6 * p,
         a.7 * q + b.7 * p,
-        a.8 * q + b.8 * p
+        a.8 * q + b.8 * p,
+        a.9 * q + b.9 * p,
+        a.10 * q + b.10 * p
     )
+}
+
+/// The look at presence `p`. Under Reduce Motion only the fade plays (linear crossfade).
+@inline(__always)
+internal func sampleFx(_ a: Fx, _ b: Fx, _ p: Float, reduced: Bool) -> Fx {
+    if reduced {
+        return (a.0 * (1.0 - p) + b.0 * p, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+    } else {
+        return lerpFx(a, b, p)
+    }
 }
 
 internal enum PresenceState: Sendable {
     case entering(at0: Fx, at1: Fx)
     case present(at0: Fx, at1: Fx)
     case exiting(at0: Fx, at1: Fx)
+
+    static let landed: PresenceState = .present(at0: fxIdentity, at1: fxIdentity)
 
     @inline(__always)
     func `public`(_ generation: UInt32) -> ScenePhase {
@@ -125,12 +160,12 @@ internal enum PresenceState: Sendable {
 }
 
 internal enum PhaseEvent {
-    case mount(transition: Transition, animate: Bool, delay: Float)
-    case revive(transition: Transition, p: Float)
-    case land(transition: Transition)
-    case appear(transition: Transition)
-    case fadeIn(transition: Transition)
-    case exit(transition: Transition, p: Float)
+    case mount(ins: TransitionEffect, animate: Bool, entrance: Anim<Float>)
+    case revive(ins: TransitionEffect, entrance: Anim<Float>, p: Float)
+    case land(ins: TransitionEffect)
+    case appear
+    case fadeIn(entrance: Anim<Float>)
+    case exit(rem: TransitionEffect, exit: Anim<Float>, p: Float)
     case settle
     case faded(p: Float)
 }
@@ -139,7 +174,7 @@ internal enum PhaseAct {
     case land(Float)
     case landIfNeeded(Float)
     case ensure
-    case run(target: Float, spring: Spring, delay: Float)
+    case run(target: Float, anim: Anim<Float>)
     case dirty
     case anchor(Vec2)
     case reveal(Reveal?)
@@ -155,8 +190,7 @@ internal func stepPhase(
 ) -> [PhaseAct] {
     var acts: [PhaseAct] = []
     switch event {
-    case let .mount(transition, animate, delay):
-        let ins = transition.insertion.kitRules(removal: false)
+    case let .mount(ins, animate, entrance):
         let at0 = fxOf(ins)
         generation = 0
         acts.append(.anchor(ins.anchor))
@@ -164,40 +198,40 @@ internal func stepPhase(
         if animate {
             state = .entering(at0: at0, at1: fxIdentity)
             acts.append(.land(0.0))
-            let sp = transition.enterSpring
-            acts.append(.run(target: 1.0, spring: sp, delay: delay))
-            acts.append(.intent(seconds: Curve.spring(sp).logicalDuration))
+            acts.append(.run(target: 1.0, anim: entrance))
+            acts.append(.intent(seconds: entrance.curve.logicalDuration))
         } else {
             state = .present(at0: at0, at1: fxIdentity)
             acts.append(.landIfNeeded(1.0))
         }
         acts.append(.dirty)
 
-    case let .revive(transition, p):
-        let (_, old1) = state.pair
-        let old0 = state.pair.0
+    case let .revive(ins, entrance, p):
+        let (old0, old1) = state.pair
         generation &+= 1
         let at0: Fx
         if p <= 0.001 {
-            at0 = fxOf(transition.insertion.kitRules(removal: false))
+            at0 = fxOf(ins)
         } else {
+            // Keep the current look at p, land exactly on identity at 1. The fade window
+            // (lanes 9..=10) isn't re-solved: it resets to linear, which the re-solved opacity
+            // lane assumes.
             let cur = lerpFx(old0, old1, p)
             let q = max(1.0 - p, 1e-3)
             var solved = fxIdentity
-            for k in 0..<8 {
+            for k in 0..<9 {
                 fxSet(&solved, k, (fxAt(cur, k) - fxAt(fxIdentity, k) * p) / q)
             }
-            fxSet(&solved, 8, old0.8)
+            solved.9 = 0.0
+            solved.10 = 1.0
             at0 = solved
         }
         state = .entering(at0: at0, at1: fxIdentity)
-        let sp = transition.enterSpring
-        acts.append(.run(target: 1.0, spring: sp, delay: 0.0))
         acts.append(.dirty)
-        acts.append(.intent(seconds: Curve.spring(sp).logicalDuration))
+        acts.append(.run(target: 1.0, anim: entrance))
+        acts.append(.intent(seconds: entrance.curve.logicalDuration))
 
-    case let .land(transition):
-        let ins = transition.insertion.kitRules(removal: false)
+    case let .land(ins):
         generation &+= 1
         state = .present(at0: fxOf(ins), at1: fxIdentity)
         acts.append(.anchor(ins.anchor))
@@ -211,15 +245,14 @@ internal func stepPhase(
         acts.append(.land(1.0))
         acts.append(.dirty)
 
-    case let .fadeIn(transition):
+    case let .fadeIn(entrance):
         let (at0, at1) = state.pair
         state = .entering(at0: at0, at1: at1)
         acts.append(.land(0.0))
-        let sp = transition.enterSpring
-        acts.append(.run(target: 1.0, spring: sp, delay: 0.0))
+        acts.append(.run(target: 1.0, anim: entrance))
         acts.append(.dirty)
 
-    case let .exit(transition, p):
+    case let .exit(rem, exitAnim, p):
         if case .exiting = state {
             return []
         }
@@ -229,8 +262,7 @@ internal func stepPhase(
             acts.append(.unmount)
             return acts
         }
-        let rem = transition.removal.kitRules(removal: true)
-        let target = fxOf(rem)
+        var target = fxOf(rem)
         generation &+= 1
         let new1: Fx
         if p >= 0.999 {
@@ -238,12 +270,19 @@ internal func stepPhase(
         } else if unplayed {
             new1 = lerpFx(old0, old1, p)
         } else {
+            // Mid-entrance: keep the current look at p, land exactly on the removal effect
+            // at 0. The fade window (lanes 9..=10) isn't re-solved: it resets to linear,
+            // which the re-solved opacity lane assumes.
             let cur = lerpFx(old0, old1, p)
-            var solved = old1
+            target.9 = 0.0
+            target.10 = 1.0
+            var solved = fxIdentity
             let denom = max(p, 1e-3)
-            for k in 0..<8 {
+            for k in 0..<9 {
                 fxSet(&solved, k, fxAt(target, k) + (fxAt(cur, k) - fxAt(target, k)) / denom)
             }
+            solved.9 = 0.0
+            solved.10 = 1.0
             new1 = solved
         }
         state = .exiting(at0: target, at1: new1)
@@ -253,14 +292,14 @@ internal func stepPhase(
         if rem.reveal != nil {
             acts.append(.reveal(rem.reveal))
         }
-        acts.append(.ensure)
+        acts.append(.dirty)
         if unplayed {
             acts.append(.land(1.0))
+        } else {
+            acts.append(.ensure)
         }
-        let sp = transition.exitSpring
-        acts.append(.run(target: 0.0, spring: sp, delay: 0.0))
-        acts.append(.dirty)
-        acts.append(.intent(seconds: Curve.spring(sp).logicalDuration))
+        acts.append(.run(target: 0.0, anim: exitAnim))
+        acts.append(.intent(seconds: exitAnim.curve.logicalDuration))
 
     case .settle:
         switch state {

@@ -57,6 +57,10 @@ public struct Reveal: Sendable, Hashable, Codable {
     }
 }
 
+/// Minimum non-degenerate width for `TransitionEffect.opacityWindow`, shared by
+/// `Transition.fadeLast`, `TransitionEffect.kitRules`, and the scene's opacity window sampler.
+internal let minOpacityWindow: Float = 1e-3
+
 /// Composable visual state at `presence == 0` (the unmounted endpoint of an enter/exit transition).
 public struct TransitionEffect: Sendable, Hashable {
     /// Opacity when unmounted (`nil` means opacity is unaffected, i.e., `1.0`).
@@ -79,6 +83,9 @@ public struct TransitionEffect: Sendable, Hashable {
     public var smallScale: Bool
     /// How much of the node's own shape is drawn when absent (1.0 = whole).
     public var draw: Float
+    /// Presence range `(start, end)` over which opacity smoothly transitions between absent
+    /// (`zeroOpacity`) and present (`1.0`). Defaults to `(0.0, 1.0)` (linear with presence).
+    public var opacityWindow: (Float, Float)
 
     public init(
         zeroOpacity: Float? = nil,
@@ -90,7 +97,8 @@ public struct TransitionEffect: Sendable, Hashable {
         spring: Spring? = nil,
         anchor: Vec2 = Vec2(0.5, 0.5),
         smallScale: Bool = false,
-        draw: Float = 1.0
+        draw: Float = 1.0,
+        opacityWindow: (Float, Float) = (0.0, 1.0)
     ) {
         self.zeroOpacity = zeroOpacity
         self.zeroScale = zeroScale
@@ -102,6 +110,37 @@ public struct TransitionEffect: Sendable, Hashable {
         self.anchor = anchor
         self.smallScale = smallScale
         self.draw = draw
+        self.opacityWindow = opacityWindow
+    }
+
+    public static func == (lhs: TransitionEffect, rhs: TransitionEffect) -> Bool {
+        lhs.zeroOpacity == rhs.zeroOpacity &&
+            lhs.zeroScale == rhs.zeroScale &&
+            lhs.relativeOffset == rhs.relativeOffset &&
+            lhs.pointOffset == rhs.pointOffset &&
+            lhs.zeroBlur == rhs.zeroBlur &&
+            lhs.reveal == rhs.reveal &&
+            lhs.spring == rhs.spring &&
+            lhs.anchor == rhs.anchor &&
+            lhs.smallScale == rhs.smallScale &&
+            lhs.draw == rhs.draw &&
+            lhs.opacityWindow.0 == rhs.opacityWindow.0 &&
+            lhs.opacityWindow.1 == rhs.opacityWindow.1
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(zeroOpacity)
+        hasher.combine(zeroScale)
+        hasher.combine(relativeOffset)
+        hasher.combine(pointOffset)
+        hasher.combine(zeroBlur)
+        hasher.combine(reveal)
+        hasher.combine(spring)
+        hasher.combine(anchor)
+        hasher.combine(smallScale)
+        hasher.combine(draw)
+        hasher.combine(opacityWindow.0)
+        hasher.combine(opacityWindow.1)
     }
 
     public static let identity = TransitionEffect()
@@ -126,7 +165,8 @@ public struct TransitionEffect: Sendable, Hashable {
     }
 
     public var showsNothing: Bool {
-        zeroOpacity == nil &&
+        // A fade window changes nothing when there is no fade.
+        (zeroOpacity == nil || zeroOpacity == 1.0) &&
             zeroScale == Vec2(1, 1) &&
             relativeOffset == .zero &&
             pointOffset == .zero &&
@@ -135,6 +175,8 @@ public struct TransitionEffect: Sendable, Hashable {
             draw == 1.0
     }
 
+    /// Both effects at once: opacities and scales multiply, offsets add, blur takes the max.
+    /// The first non-default `opacityWindow` wins (`self`'s when both set one).
     public func combined(with other: TransitionEffect) -> TransitionEffect {
         let mergedOpacity: Float?
         switch (zeroOpacity, other.zeroOpacity) {
@@ -143,6 +185,9 @@ public struct TransitionEffect: Sendable, Hashable {
         case let (nil, b?): mergedOpacity = b
         case (nil, nil): mergedOpacity = nil
         }
+        let mergedWindow = (opacityWindow.0 != 0.0 || opacityWindow.1 != 1.0)
+            ? opacityWindow
+            : other.opacityWindow
         return TransitionEffect(
             zeroOpacity: mergedOpacity,
             zeroScale: Vec2(zeroScale.x * other.zeroScale.x, zeroScale.y * other.zeroScale.y),
@@ -153,13 +198,16 @@ public struct TransitionEffect: Sendable, Hashable {
             spring: other.spring ?? spring,
             anchor: zeroScale != Vec2(1, 1) ? anchor : other.anchor,
             smallScale: smallScale || other.smallScale,
-            draw: draw * other.draw
+            draw: draw * other.draw,
+            opacityWindow: mergedWindow
         )
     }
 
     /// Enforces Rune Kit's tasteful motion guardrails on one direction (`insertion` or `removal`):
     /// scale clamped to `[0.9, 1.1]` (or `[0.5, 1.1]` with `smallScale`), blur <= 4.0 (0 when travelling),
-    /// opacity clamped to `0...1`, draw clamped to `0...1`, and `removal` always fades to `0.0`.
+    /// opacity clamped to `0...1`, draw clamped to `0...1`, and `removal` always fades to `0.0`
+    /// (following `opacityWindow`; use `Transition.fadeLast` to hold a travelling exit's fade
+    /// until the end of its travel).
     public func kitRules(removal: Bool, small: Bool = false) -> TransitionEffect {
         var out = self
         let minScale: Float = (small || out.smallScale) ? Transition.smallScaleFloor : 0.9
@@ -170,16 +218,34 @@ public struct TransitionEffect: Sendable, Hashable {
         out.zeroBlur = out.travels ? 0.0 : out.zeroBlur.clamped(to: 0.0...4.0)
         out.zeroOpacity = removal ? 0.0 : out.zeroOpacity.map { $0.clamped(to: 0.0...1.0) }
         out.draw = out.draw.clamped(to: 0.0...1.0)
+        let (rawLo, rawHi) = out.opacityWindow
+        let (finLo, finHi): (Float, Float) = (rawLo.isFinite && rawHi.isFinite) ? (rawLo, rawHi) : (0.0, 1.0)
+        let lo = finLo.clamped(to: 0.0...1.0)
+        let hi = finHi.clamped(to: lo...1.0)
+        out.opacityWindow = (hi - lo < minOpacityWindow) ? (0.0, 1.0) : (lo, hi)
         return out
     }
 
-    /// Evaluates `(opacityMultiplier, scale, offset, blur, clip)` at `presence` (typically `[0, 1]`,
+    /// Evaluates `(opacityMultiplier, scale, offset, blur)` at `presence` (typically `[0, 1]`,
     /// though bouncy springs may slightly overshoot `1.0`).
     public func evaluate(presence: Float, size: Vec2) -> (opacity: Float, scale: Vec2, offset: Vec2, blur: Float) {
         let t = 1.0 - presence
         let op: Float
         if let z = zeroOpacity {
-            op = (z + (1.0 - z) * presence).clamped(to: 0...1)
+            let (lo, hi) = opacityWindow
+            if hi - lo >= minOpacityWindow && (lo > 0.0 || hi < 1.0) {
+                if presence <= 0.0 {
+                    op = z.clamped(to: 0...1)
+                } else if presence >= 1.0 {
+                    op = 1.0
+                } else {
+                    let u = ((presence - lo) / (hi - lo)).clamped(to: 0...1)
+                    let s = u * u * (3.0 - 2.0 * u)
+                    op = (z * (1.0 - s) + s).clamped(to: 0...1)
+                }
+            } else {
+                op = (z + (1.0 - z) * presence).clamped(to: 0...1)
+            }
         } else {
             op = 1.0
         }
@@ -310,17 +376,27 @@ public struct Transition: Sendable, Hashable {
         Transition(symmetric: TransitionEffect(zeroOpacity: 0, zeroScale: Vec2(factor, factor), anchor: anchor))
     }
 
-    /// Moves in from `edge` and exits back toward `edge` by the element's size.
+    /// Moves in from `edge` at full opacity and exits back toward `edge` by the element's size.
+    ///
+    /// The exit also fades linearly to `0.0` as it travels (every removal fades under
+    /// `TransitionEffect.kitRules`). Chain `.fadeLast(0.01)` to keep the exiting node opaque
+    /// while it leaves its footprint and fade only over the final sliver.
     public static func move(edge: MotionEdge) -> Transition {
         Transition(symmetric: TransitionEffect(relativeOffset: edge.unitVector))
     }
 
-    /// Translates by fixed `(dx, dy)` points.
+    /// Translates by fixed `(dx, dy)` points: enters at full opacity and exits back to `(x, y)`.
+    ///
+    /// The exit also fades linearly to `0.0` while it travels. Chain `.fadeLast(0.01)` to keep
+    /// a travelling exit opaque until it is nearly out of view.
     public static func offset(x: Float = 0, y: Float = 0) -> Transition {
         Transition(symmetric: TransitionEffect(pointOffset: Vec2(x, y)))
     }
 
     /// Slides in from `leading` and exits toward `trailing`.
+    ///
+    /// The exit also fades linearly to `0.0` while it travels. Chain `.fadeLast(0.01)` to keep
+    /// the exiting node opaque until it is nearly out of view.
     public static let slide = Transition(
         insertion: TransitionEffect(relativeOffset: MotionEdge.leading.unitVector),
         removal: TransitionEffect(relativeOffset: MotionEdge.trailing.unitVector)
@@ -332,6 +408,23 @@ public struct Transition: Sendable, Hashable {
             insertion: TransitionEffect(zeroOpacity: 0, relativeOffset: edge.unitVector),
             removal: TransitionEffect(zeroOpacity: 0, relativeOffset: edge.opposite.unitVector)
         )
+    }
+
+    /// Vertical/horizontal counter roll: like `push`, but the outgoing element dissolves over the
+    /// first part of its exit (`p: 1.0 -> 0.30`) while the incoming element stays hidden until
+    /// `p = 0.45`, so old and new glyphs never read on top of each other.
+    public static func roll(edge: MotionEdge) -> Transition {
+        let insertion = TransitionEffect(
+            zeroOpacity: 0,
+            relativeOffset: edge.unitVector,
+            opacityWindow: (0.45, 1.0)
+        )
+        let removal = TransitionEffect(
+            zeroOpacity: 0,
+            relativeOffset: edge.opposite.unitVector,
+            opacityWindow: (0.30, 1.0)
+        )
+        return Transition(insertion: insertion, removal: removal)
     }
 
     /// Blur + subtle scale + fade replacement (`blurReplace`).
@@ -392,9 +485,28 @@ public struct Transition: Sendable, Hashable {
         return copy
     }
 
+    /// Keep an exiting in-flow child of a non-wrapping flex container in flow: its main-axis slot
+    /// collapses analytically to the seam between its surviving siblings instead of popping out.
+    /// Out-of-flow elements, wrapping flex containers, grid containers, growth stacks and Reduce
+    /// Motion fall back to the default `popLayout` behaviour.
     public func holdLayout() -> Transition {
         var copy = self
         copy.popLayout = false
+        return copy
+    }
+
+    /// Hold the removal's exit fade until the final `fraction` of presence (`0.001...1.0`).
+    ///
+    /// Sets `removal.opacityWindow` to `(0.0, hi)`, clamping `fraction` to `[0.001, 1.0]`
+    /// (`NaN` falls back to `1.0`). Because `TransitionEffect.kitRules` forces every removal to
+    /// fade to `0.0`, travelling presets like `move(edge:)`, `slide` and `offset(x:y:)` fade
+    /// linearly across their exit by default. Calling `.fadeLast(0.01)` keeps opacity at `1.0`
+    /// while `presence >= 0.01` and fades smoothly to `0.0` over the final sliver as the node
+    /// leaves view. Under Reduce Motion, the exit still crossfades linearly in place.
+    public func fadeLast(_ fraction: Float) -> Transition {
+        let hi: Float = fraction.isNaN ? 1.0 : fraction.clamped(to: minOpacityWindow...1.0)
+        var copy = self
+        copy.removal.opacityWindow = (0.0, hi)
         return copy
     }
 

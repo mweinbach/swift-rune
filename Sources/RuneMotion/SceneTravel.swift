@@ -4,44 +4,147 @@ extension Scene {
     // MARK: - Matched Geometry & Screen Travel
 
     /// Shared-element handoff: `from` exits immediately while `to` flies from `from`'s exact
-    /// root-space rect, corner radius, and fill to its own layout on a straight screen-space path.
+    /// root-space rect, corner radius, fill, and rotation to its own layout on a straight
+    /// screen-space path.
     public mutating func matchGeometry(_ from: NodeId, _ to: NodeId, _ anim: LayoutAnim) {
-        matchGeometryOffset(from, to, anim, drawnOffset: .zero, drawnVelocity: .zero)
+        matchGeometryScaled(from, to, scale: 1.0, anchor: .zero, anchorTo: .zero, offset: .zero, anim)
     }
 
-    /// `matchGeometry` starting from where `from` was drawn if shifted by scroll/gesture velocity.
+    /// `matchGeometry` starting from where `from` was drawn if shifted by scroll/gesture offset
+    /// (and optional velocity).
     public mutating func matchGeometryOffset(
         _ from: NodeId,
         _ to: NodeId,
         _ anim: LayoutAnim,
         drawnOffset: Vec2,
-        drawnVelocity: Vec2
+        drawnVelocity: Vec2 = .zero
     ) {
-        guard let f = slot(from), let t = slot(to) else { return }
-        if store.reducedMotion {
-            remove(from)
-            let acts = nodes[t].phaseStep(.fadeIn(transition: nodes[t].transition))
-            applyPhaseActs(t, acts)
-            return
-        }
-        let (fe, fv) = exactWorld(f)
-        var start = MotionRect.fromEdges(fe.0, fe.1, fe.2, fe.3)
-        start = start.translated(drawnOffset)
-        let vStart: (Float, Float, Float, Float) = (
+        guard let f = slot(from) else { return }
+        let (fe, fv) = exactShown(f)
+        let start: (Float, Float, Float, Float) = (
+            fe.0 + drawnOffset.x,
+            fe.1 + drawnOffset.y,
+            fe.2 + drawnOffset.x,
+            fe.3 + drawnOffset.y
+        )
+        let vel: (Float, Float, Float, Float) = (
             fv.0 + drawnVelocity.x,
             fv.1 + drawnVelocity.y,
             fv.2 + drawnVelocity.x,
             fv.3 + drawnVelocity.y
         )
-        let radius: Corners = currentValue(f, Props.CORNERS) ?? nodes[f].radius
+        finishMatch(from, to, start: start, vel: vel, radiusScale: 1.0, anim: anim)
+    }
+
+    /// Upstream parameter-order overload for `match_geometry_offset`.
+    public mutating func matchGeometryOffset(
+        _ from: NodeId,
+        _ to: NodeId,
+        offset: Vec2,
+        _ anim: LayoutAnim
+    ) {
+        matchGeometryScaled(from, to, scale: 1.0, anchor: .zero, anchorTo: .zero, offset: offset, anim)
+    }
+
+    /// `matchGeometry` for a `from` drawn with `offset` added to its scene rect and scaled by
+    /// `scale` about `anchor` (mapping `anchor` to `anchorTo`): a scroll offset and ancestor zoom
+    /// the renderer applies outside the scene.
+    public mutating func matchGeometryScaled(
+        _ from: NodeId,
+        _ to: NodeId,
+        scale: Float,
+        anchor: Vec2,
+        anchorTo: Vec2,
+        offset: Vec2,
+        _ anim: LayoutAnim
+    ) {
+        guard let a = slot(from) else { return }
+        let (fe, fv) = exactShown(a)
+        let start: (Float, Float, Float, Float) = (
+            anchorTo.x + (fe.0 + offset.x - anchor.x) * scale,
+            anchorTo.y + (fe.1 + offset.y - anchor.y) * scale,
+            anchorTo.x + (fe.2 + offset.x - anchor.x) * scale,
+            anchorTo.y + (fe.3 + offset.y - anchor.y) * scale
+        )
+        let vel: (Float, Float, Float, Float) = (
+            fv.0 * scale,
+            fv.1 * scale,
+            fv.2 * scale,
+            fv.3 * scale
+        )
+        finishMatch(from, to, start: start, vel: vel, radiusScale: scale, anim: anim)
+    }
+
+    /// `matchGeometry` for a `from` that was mid-flight with renderer edge delta `delta` blended
+    /// by `travel` (moving at `travelVelocity`) and drawn radius scale `radiusScale`.
+    public mutating func matchGeometryFromFlight(
+        _ from: NodeId,
+        _ to: NodeId,
+        delta: [Float],
+        travel: Vec2,
+        travelVelocity: Vec2,
+        radiusScale: Float,
+        _ anim: LayoutAnim
+    ) {
+        precondition(delta.count >= 4, "matchGeometryFromFlight requires 4 edge deltas")
+        guard let a = slot(from) else { return }
+        let (fe, fv) = exactShown(a)
+        let start: (Float, Float, Float, Float) = (
+            fe.0 + delta[0] * travel.x,
+            fe.1 + delta[1] * travel.y,
+            fe.2 + delta[2] * travel.x,
+            fe.3 + delta[3] * travel.y
+        )
+        let vel: (Float, Float, Float, Float) = (
+            fv.0 + delta[0] * travelVelocity.x,
+            fv.1 + delta[1] * travelVelocity.y,
+            fv.2 + delta[2] * travelVelocity.x,
+            fv.3 + delta[3] * travelVelocity.y
+        )
+        finishMatch(from, to, start: start, vel: vel, radiusScale: radiusScale, anim: anim)
+    }
+
+    private mutating func finishMatch(
+        _ from: NodeId,
+        _ to: NodeId,
+        start: (Float, Float, Float, Float),
+        vel: (Float, Float, Float, Float),
+        radiusScale: Float,
+        anim: LayoutAnim
+    ) {
+        guard let f = slot(from), let t = slot(to) else { return }
+        if store.reducedMotion && !anim.isInstant {
+            remove(from)
+            let entrance = enterAnim(t)
+            let acts = nodes[t].phaseStep(exiting: &exitingNodes, .fadeIn(entrance: entrance))
+            applyPhaseActs(t, acts)
+            return
+        }
+        let rawRadius: Corners = currentValue(f, Props.CORNERS) ?? nodes[f].radius
+        let radius: Corners
+        if abs(radiusScale - 1.0) > 1e-5 {
+            radius = Corners(
+                rawRadius.topLeft * radiusScale,
+                rawRadius.topRight * radiusScale,
+                rawRadius.bottomRight * radiusScale,
+                rawRadius.bottomLeft * radiusScale
+            )
+        } else {
+            radius = rawRadius
+        }
         let fill: MotionColor = currentValue(f, Props.FILL) ?? nodes[f].fill
+        let fromRot = shownRotation(f)
         let toRadius = nodes[t].radius
         let toFill = nodes[t].fill
 
-        let acts = nodes[t].phaseStep(.appear(transition: nodes[t].transition))
+        // `to` is the one surface from now on: fully present, no presence effect.
+        let acts = nodes[t].phaseStep(exiting: &exitingNodes, .appear)
         applyPhaseActs(t, acts)
 
-        startPath(t, start: start, velocity: vStart, anim: anim)
+        let startRect = MotionRect.fromEdges(start.0, start.1, start.2, start.3)
+        startPath(t, start: startRect, velocity: vel, anim: anim)
+        nodes[t].path?.startRotation = fromRot
+
         trackSet(t, Props.CORNERS, radius)
         trackAnimate(
             t,
@@ -69,13 +172,30 @@ extension Scene {
             )
         )
         intent(to, TraceIntent.position | TraceIntent.size | TraceIntent.shape, anim.y.curve.logicalDuration)
+        let own = currentValue(t, Props.OFFSET) ?? nodes[t].baseOffset
+        let endRect = nodes[t].frame.translated(parentTargetOrigin(t)).translated(own)
+        handovers.append(Handover(from: from, to: to, start: startRect, end: endRect))
         removeNow(f)
+    }
+
+    /// Drains the matched-geometry handovers completed since the last call.
+    public mutating func takeHandovers() -> [Handover] {
+        let taken = handovers
+        handovers.removeAll(keepingCapacity: true)
+        return taken
+    }
+
+    /// Where node `id`'s screen path ends in scene root space (`endLocal + parentTargetOrigin`),
+    /// or `nil` when `id` is not on a screen path.
+    public func pathEnd(_ id: NodeId) -> MotionRect? {
+        guard let i = slot(id), let path = nodes[i].path else { return nil }
+        return path.endLocal.translated(parentTargetOrigin(i))
     }
 
     /// Launches `id` on a straight screen-space flight from root-space rect `from` to its current frame.
     public mutating func launch(_ id: NodeId, from: MotionRect, anim: LayoutAnim) {
         guard let i = slot(id), !store.reducedMotion else { return }
-        let acts = nodes[i].phaseStep(.appear(transition: nodes[i].transition))
+        let acts = nodes[i].phaseStep(exiting: &exitingNodes, .appear)
         applyPhaseActs(i, acts)
         startPath(i, start: from, velocity: (0, 0, 0, 0), anim: anim)
         intent(id, TraceIntent.position, anim.y.curve.logicalDuration)
@@ -94,11 +214,20 @@ extension Scene {
 
     /// How far node `id`'s screen path draws its top-left corner from where its layout under
     /// its parent's presented origin would, and how much faster it moves it (root space).
-    /// Returns `nil` without a path, or while the path still draws it at another size.
+    /// Returns `nil` without a path, or while the path still draws it at another size or rotation.
     public func pathLead(_ id: NodeId) -> [Vec2]? {
         guard let i = slot(id), let path = nodes[i].path else { return nil }
         let on = pathDual(i, path: path, origin: path.origin)
-        let laid = laidDual(i)
+        let rawLaid = laidDual(i)
+        let base = nodes[i].baseOffset
+        var off = [SceneDual.c(base.x), SceneDual.c(base.y)]
+        lanesDual(i, Props.OFFSET.id, into: &off)
+        let laid = (
+            rawLaid.0.add(off[0]),
+            rawLaid.1.add(off[1]),
+            rawLaid.2.add(off[0]),
+            rawLaid.3.add(off[1])
+        )
         let q = 1.0 / (64.0 * store.pixelScale)
         let wOn = on.2.x - on.0.x
         let hOn = on.3.x - on.1.x
@@ -106,6 +235,22 @@ extension Scene {
         let hLaid = laid.3.x - laid.1.x
         if abs(wOn - wLaid) > q || abs(hOn - hLaid) > q {
             return nil
+        }
+        if let sr = path.startRotation {
+            let ownRot = values(i, Props.ROTATE.id)?.first ?? nodes[i].baseRotate
+            let tp: (Float, Float)
+            if let vals = values(i, Props.TRAVEL.id), vals.count >= 2 {
+                let b = vals.startIndex
+                tp = (vals[b], vals[b + 1])
+            } else {
+                tp = (1.0, 1.0)
+            }
+            let curRot = blendRotation(from: sr, to: ownRot, t: 0.5 * (tp.0 + tp.1))
+            let rem = abs(shortestAngleDelta(from: curRot, to: ownRot))
+            let radius = 0.5 * hypotf(laid.2.x - laid.0.x, laid.3.x - laid.1.x)
+            if rem * max(radius, 1.0) > q {
+                return nil
+            }
         }
         var relativeVelocity = Vec2(on.0.v - laid.0.v, on.1.v - laid.1.v)
         if let endpoint = launchEndpoints[id], let travel = get(id, Props.TRAVEL) {
@@ -134,9 +279,10 @@ extension Scene {
     ) {
         let origin = parentTargetOrigin(i)
         let endLocal = nodes[i].frame
-        let endWorld = endLocal.translated(origin)
+        let own = currentValue(i, Props.OFFSET) ?? nodes[i].baseOffset
+        let endWorld = endLocal.translated(origin).translated(own)
         let isNew = nodes[i].path == nil
-        nodes[i].path = ScreenPath(start: start, endLocal: endLocal, origin: origin)
+        nodes[i].path = ScreenPath(start: start, endLocal: endLocal, origin: origin, startRotation: nil)
         if isNew {
             travelling.append(UInt32(i))
         }
@@ -148,28 +294,7 @@ extension Scene {
         let tid = store.idOf(Int(ti))
         recordTrack(i, Props.TRAVEL.id, tid, changed: true)
 
-        store.animateRaw(
-            Int(ti),
-            targets: MotionLanes(1.0, 0.0),
-            count: 2,
-            curve: anim.x.curve,
-            blend: anim.x.blend,
-            delay: anim.x.delay,
-            velocityRule: .inherit,
-            token: anim.x.token,
-            laneVelocities: MotionLanes(vProg.x, 0.0)
-        )
-        store.animateRaw(
-            Int(ti),
-            targets: MotionLanes(1.0, 1.0),
-            count: 2,
-            curve: anim.y.curve,
-            blend: anim.y.blend,
-            delay: anim.y.delay,
-            velocityRule: .inherit,
-            token: anim.y.token,
-            laneVelocities: MotionLanes(vProg.x, vProg.y)
-        )
+        store.animateAxes2(Int(ti), targets: (1.0, 1.0), anims: (anim.x, anim.y), vels: (vProg.x, vProg.y))
         if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] != nil {
             trackSet(i, Props.FRAME, endLocal)
         }
@@ -194,10 +319,9 @@ extension Scene {
         if p == Self.noneIdx {
             parentOrigin = (.c(0), .c(0))
         } else {
-            let po = originDual(Int(p))
-            parentOrigin = po
+            parentOrigin = originDual(Int(p))
         }
-        var local: (SceneDual, SceneDual, SceneDual, SceneDual)
+        let local: (SceneDual, SceneDual, SceneDual, SceneDual)
         if let tid = nodes[i].tracks[Int(Props.FRAME.id.rawValue)], let (x, v) = sample(tid) {
             local = (SceneDual(x: x[0], v: v[0]), SceneDual(x: x[1], v: v[1]),
                      SceneDual(x: x[2], v: v[2]), SceneDual(x: x[3], v: v[3]))
@@ -207,7 +331,7 @@ extension Scene {
         }
         let trail = trailDual(i)
         let poX = parentOrigin.0.add(SceneDual(x: trail.x, v: trail.v))
-        let poY = parentOrigin.1
+        let poY = parentOrigin.1.add(trailYDual(i))
         return (
             local.0.add(poX),
             local.1.add(poY),
@@ -216,15 +340,14 @@ extension Scene {
         )
     }
 
-    internal func startPathDual(start: MotionRect, end: MotionRect, progress: (SceneDual, SceneDual)) -> (SceneDual, SceneDual, SceneDual, SceneDual) {
-        let s = start.edges
-        let e = end.edges
-        return (
-            SceneDual.c(s.0).add(SceneDual.c(e.0 - s.0).mul(progress.0)),
-            SceneDual.c(s.1).add(SceneDual.c(e.1 - s.1).mul(progress.1)),
-            SceneDual.c(s.2).add(SceneDual.c(e.2 - s.2).mul(progress.0)),
-            SceneDual.c(s.3).add(SceneDual.c(e.3 - s.3).mul(progress.1))
-        )
+    /// Node `i`'s presented rotation (radians) at `now`, including any active matched-flight blend.
+    internal func shownRotation(_ i: Int) -> Float {
+        let own = currentValue(i, Props.ROTATE) ?? nodes[i].baseRotate
+        if let path = nodes[i].path, let sr = path.startRotation {
+            let p = currentValue(i, Props.TRAVEL) ?? Vec2(1.0, 1.0)
+            return blendRotation(from: sr, to: own, t: 0.5 * (p.x + p.y))
+        }
+        return own
     }
 
     internal func axisProgressVelocity(
@@ -243,4 +366,29 @@ extension Scene {
             axisRate(s0: start.top, s1: start.bottom, e0: end.top, e1: end.bottom, v0: vel.1, v1: vel.3)
         )
     }
+}
+
+/// Signed shortest angular difference `to - from` in `(-pi, pi]`.
+@inline(__always)
+internal func shortestAngleDelta(from: Float, to: Float) -> Float {
+    let tau = Float.pi * 2.0
+    var d = (to - from).truncatingRemainder(dividingBy: tau)
+    if d < 0 {
+        d += tau
+    }
+    if d > Float.pi {
+        d -= tau
+    }
+    return d
+}
+
+/// Interpolates from `from` to `to` along the shortest angular arc, returning `from` at `t = 0`
+/// and `to` at `t = 1`.
+@inline(__always)
+internal func blendRotation(from: Float, to: Float, t: Float) -> Float {
+    if from == to {
+        return to
+    }
+    let delta = shortestAngleDelta(from: from, to: to)
+    return (to - delta) + delta * t
 }

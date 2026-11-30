@@ -45,7 +45,7 @@ public struct AnimationStore: Sendable {
     @usableFromInline internal static let none: UInt32 = UInt32.max
     @usableFromInline internal static let maxAdditive: Int = 8
 
-    private struct Key: Hashable, Sendable {
+    internal struct Key: Hashable, Sendable {
         var node: UInt64
         var prop: UInt16
     }
@@ -101,7 +101,7 @@ public struct AnimationStore: Sendable {
     internal var lMore: [UInt32] = []
     internal var lPending: [UInt32] = []
     internal var lCurve: [Curve] = []
-    private var laneFree: [[UInt32]] = Array(repeating: [], count: MotionLanes.maxLanes + 1)
+    internal var laneFree: [[UInt32]] = Array(repeating: [], count: MotionLanes.maxLanes + 1)
 
     // Per-track SoA arrays
     internal var tLane0: [UInt32] = []
@@ -113,11 +113,11 @@ public struct AnimationStore: Sendable {
     /// `0` means store clock; otherwise 1-based index into `clocks`.
     internal var tClock: [UInt32] = []
     internal var tHeld: [Bool] = []
-    private var trackFree: [UInt32] = []
+    internal var trackFree: [UInt32] = []
 
     // Per-node sub-clocks
     internal var clocks: [SubClock] = []
-    private var clockFree: [UInt32] = []
+    internal var clockFree: [UInt32] = []
     internal var nodeClock: [UInt64: UInt32] = [:]
 
     // Active / touched / started tracking
@@ -129,13 +129,13 @@ public struct AnimationStore: Sendable {
 
     // Intrusive pools
     internal var extra: [Extra] = []
-    private var extraFree: UInt32 = none
+    internal var extraFree: UInt32 = none
     internal var pending: [Pending] = []
-    private var pendingFree: UInt32 = none
+    internal var pendingFree: UInt32 = none
 
-    private var index: [Key: UInt32] = [:]
-    private var countsByProperty: [PropId: Int] = [:]
-    private var nodeHead: [UInt64: UInt32] = [:]
+    internal var index: [Key: UInt32] = [:]
+    internal var countsByProperty: [PropId: Int] = [:]
+    internal var nodeHead: [UInt64: UInt32] = [:]
 
     internal var eventCarry = Carry<MotionEvent>()
     private var auditMode: AuditMode = .disabled
@@ -672,22 +672,24 @@ public struct AnimationStore: Sendable {
                 let l = l0 + i
                 let x = curLanes[i]
                 let v = velLanes[i]
+                // Bounds given the wrong way round still mean the range between them.
+                let loBound = min(lo[i], hi[i])
+                let hiBound = max(lo[i], hi[i])
                 cancelPending(l)
-                if x < lo[i] || x > hi[i] {
-                    let bound = min(max(x, lo[i]), hi[i])
+                if x < loBound || x > hiBound {
+                    let bound = min(max(x, loBound), hiBound)
                     startLane(l, at: trackNow, target: bound, curve: Curve.from(spring), blend: .merge, vel: v, eps: eps)
                     continue
                 }
                 let proj = x + v / k
                 startLane(l, at: trackNow, target: x, curve: .decay(decay), blend: .merge, vel: v, eps: eps)
-                let bound: Float? = proj > hi[i] ? hi[i] : (proj < lo[i] ? lo[i] : nil)
+                let bound: Float? = proj > hiBound ? hiBound : (proj < loBound ? loBound : nil)
                 if let b = bound {
-                    // x + (v/k)(1 - e^{-k*tau}) = b -> tau = -ln(1 - (b - x)*k/v) / k
-                    let tau = -log(Double(1.0 - (b - x) * k / v)) / Double(k)
+                    let tau = decayReaches(x: x, v: v, b: b, k: k, eps: eps.pos)
                     pushPending(
                         l,
                         Pending(
-                            at: trackNow + max(0.0, tau),
+                            at: trackNow + tau,
                             target: b,
                             velocity: .nan,
                             curve: Curve.from(spring),
@@ -805,13 +807,47 @@ public struct AnimationStore: Sendable {
         return tSlot[Int(t)] != Self.none
     }
 
+    /// True when `prop` on `node` is actively moving now (not settled, frozen on a stopped clock,
+    /// or waiting on a delayed start).
     public func isMoving(_ node: NodeId, _ prop: PropId) -> Bool {
         guard let t = index[Key(node: node.rawValue, prop: prop.rawValue)] else { return false }
-        return tSlot[Int(t)] != Self.none
+        let ti = Int(t)
+        return tSlot[ti] != Self.none && !mode(ti).holds
     }
 
     public func isMoving<T>(_ node: NodeId, _ prop: Prop<T>) -> Bool {
         isMoving(node, prop.id)
+    }
+
+    /// True when lane `lane` of `prop` on `node` is currently animating (running, stacked or
+    /// waiting on a delayed start). Out-of-range lanes return `false`.
+    public func isLaneAnimating<T>(_ node: NodeId, _ prop: Prop<T>, lane: Int) -> Bool {
+        isLaneAnimating(node, prop.id, lane: lane)
+    }
+
+    public func isLaneAnimating(_ node: NodeId, _ prop: PropId, lane: Int) -> Bool {
+        guard lane >= 0, let t = index[Key(node: node.rawValue, prop: prop.rawValue)] else { return false }
+        let ti = Int(t)
+        if tSlot[ti] == Self.none || lane >= Int(tN[ti]) {
+            return false
+        }
+        let l = Int(tLane0[ti]) + lane
+        if lPending[l] != Self.none {
+            return true
+        }
+        let trackNow = timeOf(ti)
+        if lLayer[l].kind != .rest && lLayer[l].end > trackNow {
+            return true
+        }
+        var m = lMore[l]
+        while m != Self.none {
+            let mi = Int(m)
+            if extra[mi].layer.end > trackNow {
+                return true
+            }
+            m = extra[mi].next
+        }
+        return false
     }
 
     public func isNodeAnimating(_ node: NodeId) -> Bool {
@@ -1295,6 +1331,56 @@ public struct AnimationStore: Sendable {
         return changed
     }
 
+    /// Animates a 2-lane track (`Props.TRAVEL`) with independent per-axis curves and starting
+    /// velocities in one pass, avoiding double-starting lane 0 when `animX` and `animY` are
+    /// additive tweens or differ by axis.
+    internal mutating func animateAxes2(
+        _ t: Int,
+        targets: (Float, Float),
+        anims: (Anim<Float>, Anim<Float>),
+        vels: (Float, Float)
+    ) {
+        let trackNow = timeOf(t)
+        if tNextDue[t] <= trackNow {
+            applyDue(t, now: trackNow)
+        }
+        let propClass = tMeta[t].propClass
+        let eps = propClass.eps(pixelScale: _pixelScale)
+        let l0 = Int(tLane0[t])
+        var end = trackNow
+        let targetArr = [targets.0, targets.1]
+        let animArr = [anims.0, anims.1]
+        let velArr = [vels.0, vels.1]
+        for i in 0..<2 {
+            var anim = animArr[i]
+            if reducedMotion {
+                anim.curve = propClass.forReducedMotion(anim.curve)
+            }
+            let blend = anim.resolvedBlend
+            let l = l0 + i
+            let delay = max(0, anim.delay)
+            cancelPending(l)
+            if delay > 0.0 {
+                pushPending(
+                    l,
+                    Pending(
+                        at: trackNow + Double(delay),
+                        target: targetArr[i],
+                        velocity: velArr[i],
+                        curve: anim.curve,
+                        blend: blend,
+                        next: Self.none
+                    )
+                )
+            } else {
+                startLane(l, at: trackNow, target: targetArr[i], curve: anim.curve, blend: blend, vel: velArr[i], eps: eps)
+            }
+            end = max(end, trackNow + Double(delay) + Double(anim.curve.logicalDuration))
+        }
+        let token = anims.1.token != 0 ? anims.1.token : anims.0.token
+        commitScheduled(t, logicalAt: end, token: token)
+    }
+
     internal mutating func startLane(
         _ l: Int,
         at: Double,
@@ -1335,7 +1421,7 @@ public struct AnimationStore: Sendable {
                     velocity: vel.map { $0 - v } ?? 0.0,
                     eps: eps
                 )
-                pushLayer(l, layer: layer, at: at)
+                pushLayer(l, layer: layer, at: at, eps: eps)
             } else {
                 freeExtra(l)
                 lTarget[l] = target
@@ -1350,7 +1436,7 @@ public struct AnimationStore: Sendable {
         }
     }
 
-    private mutating func pushLayer(_ l: Int, layer: Layer, at: Double) {
+    private mutating func pushLayer(_ l: Int, layer: Layer, at: Double, eps: Eps) {
         if layer.kind == .rest { return }
         if lLayer[l].kind == .rest || lLayer[l].end <= at {
             lLayer[l] = layer
@@ -1373,7 +1459,7 @@ public struct AnimationStore: Sendable {
                 at: at,
                 offset: (x + o) - target,
                 velocity: v + ov,
-                eps: Eps(pos: 1e-4, vel: 1e-3)
+                eps: eps
             )
             return
         }
@@ -1666,6 +1752,19 @@ public struct AnimationStore: Sendable {
         tMeta[t].alive = false
         trackFree.append(UInt32(t))
     }
+}
+
+/// When a decay from `x` at `v` (rate `k`) reaches `b`, short of where it stops:
+/// `x + (v/k)(1 - e^{-k*tau}) = b`, so `tau = -ln(1 - (b - x)k/v) / k`. With `b` within rounding
+/// of the stop, `Float` can leave the log non-finite or noisy; the decay hands over by the time
+/// it settles within `eps` of the stop, `ln(|v| / (k * eps)) / k`, which is then within `eps` of
+/// `b`. Always finite and non-negative.
+private func decayReaches(x: Float, v: Float, b: Float, k: Float, eps: Float) -> Double {
+    let settles = log(Double(abs(v)) / (Double(k) * Double(eps))) / Double(k)
+    let arg = 1.0 - (b - x) * k / v
+    let reaches = (arg > 0.0 && arg.isFinite) ? (-log(Double(arg)) / Double(k)) : Double.infinity
+    let tau = min(reaches, settles)
+    return tau.isFinite ? max(0.0, tau) : 0.0
 }
 
 extension PropClass {

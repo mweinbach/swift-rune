@@ -35,7 +35,7 @@ public enum LoopKind: Sendable, Equatable {
     case opacity(low: Float, high: Float)
     /// Piecewise-linear, wall-clock opacity sampled at display rate or a fixed cadence.
     case opacityCycle(Cycle)
-    /// Finite opacity/scale choreography; holds its last pose at rest.
+    /// Finite opacity/scale/translate/rotate choreography; holds its last pose at rest.
     case sequence(MotionSequence)
     case rotation
     /// An eased one-way sweep that wraps, in fractions of the node's own size.
@@ -99,22 +99,34 @@ public struct LoopSpec: Sendable, Equatable {
     }
 }
 
-/// Live clock-driven loop track with smooth cooling (`enabled(_:at:)`) and phase-preserving `retime`.
+private func isSlideKind(_ kind: LoopKind) -> Bool {
+    switch kind {
+    case .slide, .slideEased: return true
+    default: return false
+    }
+}
+
+/// Live clock-driven loop track with smooth cooling (`setEnabled(_:at:)`) and phase-preserving `retime`.
 public struct LoopTrack: Sendable {
     private enum PhaseState: Sendable, Equatable {
         case playing(since: Double)
-        /// A finite sequence that played out: it holds its last pose, and enabling it again leaves
+        /// A finite track that played out: it holds its end pose, and enabling it again leaves
         /// it there. It does not replay.
         case done
     }
 
     public private(set) var spec: LoopSpec
+    /// Finite repetition count for slide loops (`.slide` / `.slideEased`); `nil` repeats forever.
+    public private(set) var times: UInt32?
     private var phaseState: PhaseState
     private var phase0: Double
     private var amplitude: Animated<Float>
 
     public init(spec: LoopSpec, now: Double) {
+        precondition(spec.period.isFinite && spec.period > 0.0, "LoopTrack period must be finite and positive")
+        precondition(spec.delay.isFinite && spec.delay >= 0.0, "LoopTrack delay must be finite and non-negative")
         self.spec = spec
+        self.times = nil
         self.phaseState = .playing(since: now + spec.delay)
         self.phase0 = 0.0
         var amp = Animated<Float>(1.0, propClass: .opacity)
@@ -122,9 +134,41 @@ public struct LoopTrack: Sendable {
         self.amplitude = amp
     }
 
-    private var isFiniteSequence: Bool {
-        if case .sequence = spec.kind { return true }
-        return false
+    /// Starts a track whose slide loop (`.slide` or `.slideEased`) plays `times` periods and then
+    /// rests at its end pose (`to`), matching CSS `animation-iteration-count` with
+    /// `animation-fill-mode: forwards`. Non-slide loop kinds ignore `times`.
+    public init(spec: LoopSpec, times: UInt32, now: Double) {
+        precondition(spec.period.isFinite && spec.period > 0.0, "LoopTrack period must be finite and positive")
+        precondition(spec.delay.isFinite && spec.delay >= 0.0, "LoopTrack delay must be finite and non-negative")
+        self.spec = spec
+        let effectiveTimes: UInt32? = isSlideKind(spec.kind) ? times : nil
+        self.times = effectiveTimes
+        self.phaseState = (effectiveTimes == 0) ? .done : .playing(since: now + spec.delay)
+        self.phase0 = 0.0
+        var amp = Animated<Float>(1.0, propClass: .opacity)
+        amp.set(1.0)
+        self.amplitude = amp
+    }
+
+    /// Static constructor matching `LoopTrack::with_times`.
+    public static func withTimes(_ spec: LoopSpec, times: UInt32, now: Double) -> LoopTrack {
+        LoopTrack(spec: spec, times: times, now: now)
+    }
+
+    /// Whether this track has an end: a one-shot `MotionSequence` or a slide with a finite `times`
+    /// count plays out and then rests.
+    public var isFinite: Bool {
+        if case let .sequence(frames) = spec.kind, !frames.isRepeating {
+            return true
+        }
+        return isSlideKind(spec.kind) && times != nil
+    }
+
+    private var totalDuration: Double {
+        if let n = times, isSlideKind(spec.kind) {
+            return spec.period * Double(n)
+        }
+        return spec.period
     }
 
     /// Normalized phase in `[0, 1]` at `now`.
@@ -134,7 +178,18 @@ public struct LoopTrack: Sendable {
         case .playing(let s): since = s
         case .done: return 1.0
         }
-        if isFiniteSequence {
+        if isFinite {
+            if isSlideKind(spec.kind) {
+                let n = times ?? 0
+                if n == 0 { return 1.0 }
+                let elapsed = now - since
+                if elapsed <= 0.0 { return 0.0 }
+                let total = spec.period * Double(n)
+                if elapsed >= total { return 1.0 }
+                let raw = elapsed / spec.period
+                let frac = raw.truncatingRemainder(dividingBy: 1.0)
+                return frac < 0 ? frac + 1.0 : frac
+            }
             return min(max((now - since) / spec.period, 0.0), 1.0)
         }
         let elapsed = max(0.0, now - since)
@@ -148,11 +203,28 @@ public struct LoopTrack: Sendable {
 
     /// Preserves the presented phase when changing speed; an unchanged spec is a no-op.
     public mutating func retime(spec newSpec: LoopSpec, at now: Double) {
-        if spec == newSpec { return }
-        let newIsSeq: Bool
-        if case .sequence = newSpec.kind { newIsSeq = true } else { newIsSeq = false }
-        if isFiniteSequence || newIsSeq {
-            self = LoopTrack(spec: newSpec, now: now)
+        retimeWithTimes(spec: newSpec, times: times, at: now)
+    }
+
+    /// Like `retime`, also updating a slide's finite repetition count (`nil` for infinite).
+    /// An unchanged `(spec, times)` is a no-op; switching to, from, or between finite specs
+    /// restarts the track from `now`.
+    public mutating func retimeWithTimes(spec newSpec: LoopSpec, times newTimes: UInt32?, at now: Double) {
+        precondition(newSpec.period.isFinite && newSpec.period > 0.0, "LoopTrack period must be finite and positive")
+        let effectiveTimes: UInt32? = isSlideKind(newSpec.kind) ? newTimes : nil
+        if spec == newSpec && times == effectiveTimes { return }
+        let newFinite: Bool
+        if case let .sequence(frames) = newSpec.kind, !frames.isRepeating {
+            newFinite = true
+        } else {
+            newFinite = effectiveTimes != nil
+        }
+        if isFinite || newFinite {
+            if let n = effectiveTimes {
+                self = LoopTrack(spec: newSpec, times: n, now: now)
+            } else {
+                self = LoopTrack(spec: newSpec, now: now)
+            }
             return
         }
         phase0 = phase(at: now)
@@ -160,10 +232,11 @@ public struct LoopTrack: Sendable {
             phaseState = .playing(since: max(now, since))
         }
         spec = newSpec
+        times = nil
     }
 
     /// Cools to rest without stopping or resetting phase. Reversal inherits envelope velocity.
-    /// A finite sequence that cooled mid-play carries on from where its phase had reached; one
+    /// A finite track that cooled mid-play carries on from where its phase had reached; one
     /// that played out stays `.done` and does not replay.
     public mutating func setEnabled(_ enabled: Bool, at now: Double) {
         amplitude.animateTo(enabled ? 1.0 : 0.0, anim: Anim(curve: .spring(Spring(duration: 0.18, bounce: 0.0))), at: now)
@@ -177,16 +250,16 @@ public struct LoopTrack: Sendable {
         amplitude.shift(delta)
     }
 
-    /// Moves a periodic loop `dt` further along its rhythm; finite sequences keep their place.
+    /// Moves a periodic loop `dt` further along its rhythm; finite tracks keep their place.
     public mutating func advance(by dt: Double) {
-        if !isFiniteSequence, case let .playing(since) = phaseState {
+        if !isFinite, case let .playing(since) = phaseState {
             phaseState = .playing(since: since - dt)
         }
     }
 
-    /// Explicit settle/reduced motion lands finite sequences; periodic loops keep their phase.
+    /// Explicit settle/reduced motion lands finite tracks; periodic loops keep their phase.
     public mutating func finish() {
-        if isFiniteSequence {
+        if isFinite {
             phaseState = .done
         }
     }
@@ -196,8 +269,8 @@ public struct LoopTrack: Sendable {
         switch phaseState {
         case .done:
             return false
-        case .playing(let since) where isFiniteSequence:
-            return amplitude.target > 0.0 && now >= since && now < since + spec.period
+        case .playing(let since) where isFinite:
+            return amplitude.target > 0.0 && now >= since && now < since + totalDuration
         case .playing(let since):
             if case let .count(n) = spec.mode, now >= since + Double(n) * spec.period {
                 return !amplitude.isSettled(at: now)
@@ -261,7 +334,12 @@ public struct LoopTrack: Sendable {
         default:
             return nil
         }
-        let t = reduced ? Float(0.5) : easing.sample(Float(phase(at: now)))
+        let t: Float
+        if reduced {
+            t = times != nil ? easing.sample(1.0) : 0.5
+        } else {
+            t = easing.sample(Float(phase(at: now)))
+        }
         let a = amplitude.sample(at: now)
         return Vec2(
             x: (from.x + (to.x - from.x) * t) * a,
@@ -269,14 +347,35 @@ public struct LoopTrack: Sendable {
         )
     }
 
+    /// A moving `MotionSequence`'s translate (points) and rotate (radians) now; `nil` for other
+    /// kinds and for sequences that only fade and scale. Once the element drops the sequence
+    /// (`setEnabled(false, at:)`) it lets go at once, one-shot or repeating, so the element's
+    /// own offset and rotation spring it home.
+    public func motion(at now: Double, reduced: Bool) -> (translate: Vec2, rotate: Float)? {
+        guard case let .sequence(frames) = spec.kind else { return nil }
+        if !frames.moves || amplitude.target <= 0.0 { return nil }
+        return pose(at: now, reduced: reduced).map { ($0.translate, $0.rotate) }
+    }
+
     public func pose(at now: Double, reduced: Bool) -> Beat? {
         guard case let .sequence(frames) = spec.kind else { return nil }
-        let atTime: Double
-        if reduced || phaseState == .done {
-            atTime = frames.duration
-        } else {
-            atTime = phase(at: now) * frames.duration
+        switch frames.mode {
+        case .repeating:
+            let atTime = reduced ? 0.0 : phase(at: now) * frames.duration
+            var p = frames.sample(elapsed: atTime)
+            let a = amplitude.sample(at: now)
+            if a < 1.0 {
+                p.opacity = 1.0 + (p.opacity - 1.0) * a
+                p.scale = max(0.0, 1.0 + (p.scale - 1.0) * a)
+                p.translate = Vec2(p.translate.x * a, p.translate.y * a)
+                p.rotate *= a
+            }
+            return p
+        case .release where reduced || !isActive(at: now):
+            return frames.rest()
+        case .hold, .release:
+            let atTime = (reduced || phaseState == .done) ? frames.duration : phase(at: now) * frames.duration
+            return frames.sample(elapsed: atTime)
         }
-        return frames.sample(elapsed: atTime)
     }
 }

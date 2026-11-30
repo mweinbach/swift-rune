@@ -282,22 +282,25 @@ public struct Keyframes<T: Animatable>: Sendable, Equatable {
         frames.reduce(0) { $0 + $1.duration }
     }
 
+    public var isEmpty: Bool {
+        frames.isEmpty
+    }
+
     internal var lastValue: T? { frames.last?.value }
 }
 
 extension AnimationStore {
     /// Plays `keyframes` on a property from its current value (canceling any scheduled segments).
+    /// Returns `nil` without creating or modifying a track when `kf` is empty.
     /// Under Reduce Motion, spatial tracks cut cleanly and opacity/color/presence take the short fade.
     @discardableResult
     public mutating func playKeyframes<T: Animatable>(
         _ node: NodeId,
         _ prop: Prop<T>,
         _ kf: Keyframes<T>
-    ) -> TrackId {
+    ) -> TrackId? {
         guard let last = kf.lastValue else {
-            return trackId(node, prop) ?? {
-                preconditionFailure("empty keyframes on a new property")
-            }()
+            return nil
         }
         let first = kf.frames[0].value
         let start = sample(node, prop) ?? first
@@ -306,11 +309,32 @@ extension AnimationStore {
         let n = T.laneCount
         if reducedMotion && prop.propClass.forReducedMotion(.spring(MotionTokens.SMOOTH)) != .spring(MotionTokens.SMOOTH) {
             let targetLanes = last.toLanes()
+            let hasSpring = kf.frames.contains { frame in
+                if case let .spring(_, _, spring) = frame {
+                    return spring != .none
+                }
+                return false
+            }
+            let curve: Curve
+            if hasSpring {
+                curve = .spring(MotionTokens.SMOOTH)
+            } else {
+                let timed: Float = kf.frames.reduce(0.0) { acc, frame in
+                    switch frame {
+                    case let .linear(_, duration, _), let .cubic(_, duration):
+                        return acc + max(0.0, duration)
+                    case .spring, .move:
+                        return acc
+                    }
+                }
+                let total = timed * Float(kf.repeatCount)
+                curve = total > 0.0 ? .easeInOut(total) : .instant
+            }
             _ = animateRaw(
                 t,
                 targets: targetLanes,
                 count: n,
-                curve: .spring(MotionTokens.SMOOTH),
+                curve: curve,
                 blend: .auto,
                 delay: kf.delaySeconds,
                 velocityRule: .inherit,
