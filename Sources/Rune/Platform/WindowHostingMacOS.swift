@@ -521,15 +521,18 @@ public enum RuneMacWindowConfig {
     }
 
     @MainActor
-    public static func titlebarDoubleClick(_ window: NSWindow) {
+    @discardableResult
+    public static func titlebarDoubleClick(_ window: NSWindow) -> Bool {
         let setting = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")
         switch MacOSChromeLogic.doubleClickAction(setting: setting, isPanel: window is NSPanel) {
         case .minimize:
             window.miniaturize(nil)
+            return false
         case .none:
-            break
+            return false
         case .zoom:
             window.zoom(nil)
+            return true
         }
     }
 
@@ -1034,6 +1037,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
     private var trackingAreaRef: NSTrackingArea?
     private var didSignalReady = false
     private var didRunOnReady = false
+    private var zoomPressGuard = MacOSZoomPressGuard()
     private var shadowResample = ShadowResampleState()
     private var drawableCounter: UInt64 = 0
     private let popupPresenter = MacOSPopupMenuPresenter()
@@ -1570,15 +1574,21 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if zoomPressGuard.shouldDropPress(eventTimestamp: event.timestamp) {
+            return
+        }
         let pt = localPoint(for: event)
         if entry.copyTitlebarDragHits(runtimeObj: runtime, point: pt), let win = window {
             if event.clickCount >= 2 {
-                RuneMacWindowConfig.titlebarDoubleClick(win)
+                if RuneMacWindowConfig.titlebarDoubleClick(win) {
+                    zoomPressGuard.markZoomCompleted(at: ProcessInfo.processInfo.systemUptime)
+                }
                 return
             }
             win.performDrag(with: event)
             return
         }
+        displayLinkDriver.markUrgent()
         arrived(.pointer, event) { entry.pointerDown(runtimeObj: runtime, at: pt, button: .primary, mods: mods(for: event), at: nowSeconds()) }
         requestRender()
     }

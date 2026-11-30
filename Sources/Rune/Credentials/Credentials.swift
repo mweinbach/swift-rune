@@ -109,10 +109,17 @@ public struct Credentials: Sendable, CustomStringConvertible, CustomDebugStringC
     }
 
     private static func isRunningUnderXCTest(environment: [String: String]) -> Bool {
-        environment["XCTestConfigurationFilePath"] != nil
+        if environment["XCTestConfigurationFilePath"] != nil
             || environment["XCTestBundlePath"] != nil
-            || environment["SWIFTPM_TEST_RUN"] != nil
-            || NSClassFromString("XCTestCase") != nil
+            || environment["SWIFTPM_TEST_RUN"] != nil {
+            return true
+        }
+        #if canImport(ObjectiveC)
+        if NSClassFromString("XCTestCase") != nil {
+            return true
+        }
+        #endif
+        return false
     }
 
     /// The platform's credential store (Keychain on macOS/iOS, Credential Manager on Windows,

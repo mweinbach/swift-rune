@@ -335,13 +335,22 @@ public final class MacOSDisplayLinkDriver: NSObject {
         earlyTickDeadline = nil
         // An early tick has already passed the target checks. Claim this target once,
         // then enforce the actual submission deadline after preparing its pixels.
-        let opportunity = paced ? pacer.nextFrame(now: max(now, deadline ?? now)) : .now
+        let urgent = urgentPending
+        urgentPending = false
+        let opportunity: DisplayLinkOpportunity
+        if !paced {
+            opportunity = .now
+        } else {
+            let next = pacer.nextFrame(now: max(now, deadline ?? now))
+            // Urgent input/interaction bypasses coasting/wait once (`#2531`).
+            opportunity = (next == .wait && urgent) ? .now : next
+        }
         guard opportunity != .wait else {
             start(in: view)
             return .wait
         }
         rendering = true
-        preparation.begin(at: now, earliestSubmission: paced ? deadline : nil)
+        preparation.begin(at: now, earliestSubmission: (paced && !urgent) ? deadline : nil)
         return opportunity
     }
 
@@ -1083,6 +1092,7 @@ public enum MacOSMetalLayerSurface {
     }
 
     /// Configures swapchain vsync (`displaySyncEnabled`) and frame latency (`maximumDrawableCount`, `#2251`, `#2773`).
+    /// Upstream `platform/macos/surface.rs`: `frameLatency` is clamped to `1...2` where `1` -> 2 drawables and `2` (default) -> 3 drawables.
     @MainActor
     public static func configurePresent(
         _ layer: CAMetalLayer,
@@ -1090,7 +1100,7 @@ public enum MacOSMetalLayerSurface {
         frameLatency: UInt8
     ) {
         layer.displaySyncEnabled = vsync
-        let count = max(2, min(3, Int(frameLatency)))
+        let count = Int(min(max(frameLatency, 1), 2)) + 1
         if layer.maximumDrawableCount != count {
             layer.maximumDrawableCount = count
         }

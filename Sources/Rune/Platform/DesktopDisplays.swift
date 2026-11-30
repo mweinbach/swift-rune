@@ -129,11 +129,16 @@ public struct DisplayWatch: Sendable {
 /// Native macOS screen parameter change observer (`window/displays/macos.rs`).
 public final class MacDisplayWatch: @unchecked Sendable {
     private let lock = NSLock()
+    private let center: NotificationCenter
     private var observer: NSObjectProtocol?
     private var queued = false
 
-    public init(onChanged: @escaping @Sendable () -> Void) {
-        self.observer = NotificationCenter.default.addObserver(
+    public init(
+        notificationCenter: NotificationCenter = .default,
+        onChanged: @escaping @Sendable () -> Void
+    ) {
+        self.center = notificationCenter
+        self.observer = notificationCenter.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: nil
@@ -162,7 +167,7 @@ public final class MacDisplayWatch: @unchecked Sendable {
             return t
         }
         if let token {
-            NotificationCenter.default.removeObserver(token)
+            center.removeObserver(token)
         }
     }
 

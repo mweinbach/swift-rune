@@ -1,5 +1,9 @@
 import Foundation
 import Testing
+#if os(macOS)
+import AppKit
+import QuartzCore
+#endif
 @testable import Rune
 
 @Suite("Sync2921AppServicesWindowOverlayTests")
@@ -465,4 +469,70 @@ struct Sync2921AppServicesWindowOverlayTests {
         handle.update { s in s.clicks += 1 }
         #expect(handle.readState { $0.clicks } == 0)
     }
+
+    // MARK: - frameLatency + MacOSLaunchDrawables + MacDisplayWatch regression tests
+
+    @Test("App.frameLatency clamps to 1...2; latency 1 stays at 2 drawables before/after settle and default/2 caps 2 -> 3")
+    @MainActor
+    func frameLatencyAndLaunchDrawablesCap() {
+        struct S {}
+        let base = App(state: S()) { _, _ in el() }
+        #expect(base.frameLatencyValue == nil)
+        #expect(base.frameLatency(0).frameLatencyValue == 1)
+        #expect(base.frameLatency(1).frameLatencyValue == 1)
+        #expect(base.frameLatency(2).frameLatencyValue == 2)
+        #expect(base.frameLatency(5).frameLatencyValue == 2)
+
+        #if os(macOS)
+        // frameLatency(1): configurePresent -> 2 drawables, launch cap keeps 2, settle keeps 2.
+        let lowLatencyLayer = CAMetalLayer()
+        var lowLaunch = MacOSLaunchDrawables()
+        MacOSMetalLayerSurface.configurePresent(lowLatencyLayer, vsync: true, frameLatency: 1)
+        #expect(lowLatencyLayer.maximumDrawableCount == 2)
+        lowLaunch.cap(lowLatencyLayer)
+        #expect(lowLatencyLayer.maximumDrawableCount == 2)
+        lowLaunch.submitted(to: lowLatencyLayer, visible: true, idle: true, at: 1.0)
+        #expect(lowLatencyLayer.maximumDrawableCount == 2)
+
+        // Default / frameLatency(2): configurePresent -> 3 drawables, launch cap -> 2, settle restores -> 3.
+        let defaultLayer = CAMetalLayer()
+        var defaultLaunch = MacOSLaunchDrawables()
+        MacOSMetalLayerSurface.configurePresent(defaultLayer, vsync: false, frameLatency: 2)
+        #expect(defaultLayer.displaySyncEnabled == false)
+        #expect(defaultLayer.maximumDrawableCount == 3)
+        defaultLaunch.cap(defaultLayer)
+        #expect(defaultLayer.maximumDrawableCount == 2)
+        defaultLaunch.submitted(to: defaultLayer, visible: true, idle: false, at: 1.0)
+        #expect(defaultLayer.maximumDrawableCount == 2)
+        defaultLaunch.submitted(to: defaultLayer, visible: true, idle: true, at: 1.1)
+        #expect(defaultLayer.maximumDrawableCount == 3)
+        #endif
+    }
+
+    #if os(macOS)
+    @Test("MacDisplayWatch coalesces until clearQueued and delivers multiple notifications across clearQueued cycles")
+    func macDisplayWatchMultipleDeliveries() {
+        let center = NotificationCenter()
+        let lock = NSLock()
+        nonisolated(unsafe) var deliveries = 0
+        let watch = MacDisplayWatch(notificationCenter: center) {
+            lock.withLock { deliveries += 1 }
+        }
+        defer { watch.stop() }
+
+        // Two rapid notifications coalesce to one callback while queued.
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #expect(lock.withLock { deliveries } == 1)
+
+        // Clearing queued right before sampling re-arms the watch for subsequent display changes.
+        watch.clearQueued()
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #expect(lock.withLock { deliveries } == 2)
+
+        watch.clearQueued()
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #expect(lock.withLock { deliveries } == 3)
+    }
+    #endif
 }

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Dispatch)
+import Dispatch
+#endif
 
 // MARK: - System Power & Session Lock Lifecycle (`crates/rune/src/power.rs`)
 

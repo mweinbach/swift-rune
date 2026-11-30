@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Dispatch)
+import Dispatch
+#endif
 
 // MARK: - Attachment State Machine (shortcuts/service/machine.rs)
 

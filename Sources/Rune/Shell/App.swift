@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Dispatch)
+import Dispatch
+#endif
 
 // MARK: - App Window / Activation Request Coalescing (app.rs)
 
@@ -1738,7 +1741,7 @@ public struct App<State> {
     }
 
     public func frameLatency(_ frames: UInt32) -> App<State> {
-        var copy = self; copy.frameLatencyValue = frames; return copy
+        var copy = self; copy.frameLatencyValue = min(max(frames, 1), 2); return copy
     }
 
     public func aspectRatio(_ width: Float, _ height: Float) -> App<State> {

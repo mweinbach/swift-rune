@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Dispatch)
+import Dispatch
+#endif
 #if os(Android)
 import Android
 #endif
@@ -625,7 +628,7 @@ public final class Clipboard: @unchecked Sendable {
         if let ttl = ttlSeconds, ttl > 0 {
             #if os(WASI)
             WASIEventLoop.schedule(after: ttl) { _ = handle.clearNow() }
-            #else
+            #elseif canImport(Dispatch)
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + ttl) {
                 _ = handle.clearNow()
             }

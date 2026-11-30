@@ -138,7 +138,7 @@ public final class RuneMacView<State>: NSView {
             colorSpace: appBuilder.macosWindowValue.colorSpace,
             wideColor: appBuilder.wideColorEnabled,
             vsync: appBuilder.vsyncEnabled,
-            frameLatency: UInt8(clamping: appBuilder.frameLatencyValue ?? 3),
+            frameLatency: UInt8(clamping: appBuilder.frameLatencyValue ?? 2),
             resizeAnchor: appBuilder.resizeAnchorValue,
             acceptsFirstMouseFlag: appBuilder.macosWindowValue.acceptsFirstMouse ?? false
         )

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Dispatch)
+import Dispatch
+#endif
 #if os(macOS)
 import AppKit
 #endif
@@ -134,14 +137,21 @@ public enum OpenPathValidation {
 
 /// Native and headless dispatcher for `PathRequest`s (`open_path.rs`).
 public final class OpenPathDispatcher: @unchecked Sendable {
+    #if canImport(Dispatch) && (os(macOS) || os(Linux))
     private static let workerQueue = DispatchQueue(label: "rune-open-path", qos: .userInitiated)
+    #endif
 
     private let lock = NSLock()
     private var recordedRequests: [PathRequest] = []
-    public var headless: Bool
+    private var headlessFlag: Bool
+
+    public var headless: Bool {
+        get { lock.withLock { headlessFlag } }
+        set { lock.withLock { headlessFlag = newValue } }
+    }
 
     public init(headless: Bool = true) {
-        self.headless = headless
+        self.headlessFlag = headless
     }
 
     /// Dispatches `requests`: records them when `headless == true`, otherwise invokes `launch`.
@@ -150,9 +160,14 @@ public final class OpenPathDispatcher: @unchecked Sendable {
         launch: (PathRequest) -> Result<Void, OpenPathError> = OpenPathDispatcher.dispatchNative
     ) {
         for req in requests {
-            if headless {
-                lock.withLock { recordedRequests.append(req) }
-            } else {
+            let isHeadless = lock.withLock { () -> Bool in
+                if headlessFlag {
+                    recordedRequests.append(req)
+                    return true
+                }
+                return false
+            }
+            if !isHeadless {
                 if case .failure(let err) = launch(req) {
                     let message = "rune: \(req.action.verb)(\(req.path)): \(err)\n"
                     if let data = message.data(using: .utf8) {

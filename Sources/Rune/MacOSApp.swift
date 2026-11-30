@@ -248,7 +248,7 @@ public enum MacOSApp {
             colorSpace: appBuilder.macosWindowValue.colorSpace,
             wideColor: appBuilder.wideColorEnabled,
             vsync: appBuilder.vsyncEnabled,
-            frameLatency: UInt8(clamping: appBuilder.frameLatencyValue ?? 3),
+            frameLatency: UInt8(clamping: appBuilder.frameLatencyValue ?? 2),
             resizeAnchor: appBuilder.resizeAnchorValue,
             acceptsFirstMouseFlag: appBuilder.macosWindowValue.acceptsFirstMouse ?? false,
             ambientFps: appBuilder.ambientFpsValue.map { UInt32(max(1, $0.rounded())) },
@@ -294,13 +294,15 @@ public enum MacOSApp {
         let macDisplayWatch: MacDisplayWatch?
         if appBuilder.onDisplaysHook != nil {
             hostView.seedDisplayWatch((try? DesktopDisplays.connected()) ?? [])
-            macDisplayWatch = MacDisplayWatch { [weak hostView] in
+            let watch = MacDisplayWatch { [weak hostView] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         hostView?.deliverDisplayChange()
                     }
                 }
             }
+            hostView.attachDisplayWatch(watch)
+            macDisplayWatch = watch
         } else {
             macDisplayWatch = nil
         }
@@ -355,6 +357,7 @@ public enum MacOSApp {
                 }
                 if appBuilder.openAs.isMaximized {
                     window.zoom(nil)
+                    hostView.noteZoomCompleted()
                 }
                 if appBuilder.openAs.isFullScreen {
                     window.toggleFullScreen(nil)
@@ -455,6 +458,9 @@ public enum MacOSApp {
                 } else {
                     IncomingFilesInbox.shared.receive(urls)
                 }
+            },
+            onZoom: { [weak hostView] in
+                hostView?.noteZoomCompleted()
             }
         )
         app.delegate = delegate
@@ -507,6 +513,7 @@ public enum MacOSApp {
             }
             if appBuilder.openAs.isMaximized {
                 window.zoom(nil)
+                hostView.noteZoomCompleted()
             }
             if appBuilder.openAs.isFullScreen {
                 window.toggleFullScreen(nil)
@@ -533,6 +540,7 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private let onReopen: (Bool) -> Bool
     private let onOpenUrl: (String) -> Void
     private let onOpenFiles: ([URL]) -> Void
+    private let onZoom: () -> Void
 
     init(
         keepRunning: Bool = false,
@@ -542,7 +550,8 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         onTerminate: @escaping () -> Void = {},
         onReopen: @escaping (Bool) -> Bool = { _ in false },
         onOpenUrl: @escaping (String) -> Void = { _ in },
-        onOpenFiles: @escaping ([URL]) -> Void = { _ in }
+        onOpenFiles: @escaping ([URL]) -> Void = { _ in },
+        onZoom: @escaping () -> Void = {}
     ) {
         self.keepRunning = keepRunning
         self.onFocusChange = onFocusChange
@@ -552,6 +561,7 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         self.onReopen = onReopen
         self.onOpenUrl = onOpenUrl
         self.onOpenFiles = onOpenFiles
+        self.onZoom = onZoom
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -598,6 +608,11 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         onShouldClose()
+    }
+
+    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool {
+        onZoom()
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -720,6 +735,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     private var placementWatch = PlacementWatch()
     private var geometryWatch = GeometryWatch()
     private var displayWatch = DisplayWatch()
+    private weak var macDisplayWatch: MacDisplayWatch?
     private let onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)?
     private let onWindowGeometry: ((WindowGeometry) -> Void)?
     private let onPower: ((inout State, PowerEvent, inout Tx) -> Void)?
@@ -749,7 +765,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         colorSpace: MacColorSpace = .srgb,
         wideColor: Bool = false,
         vsync: Bool = true,
-        frameLatency: UInt8 = 3,
+        frameLatency: UInt8 = 2,
         resizeAnchor: ResizeAnchor = .topLeft,
         acceptsFirstMouseFlag: Bool = false,
         ambientFps: UInt32? = nil,
@@ -808,7 +824,6 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
             self.syncAccessibilityTree()
         }
         self.wantsLayer = true
-        launchDrawables.cap(metalLayer)
         metalLayer.device = renderer.device
         metalLayer.pixelFormat = wideColor ? .rgba16Float : (runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb)
         metalLayer.framebufferOnly = false
@@ -825,6 +840,8 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
             vsync: vsync,
             frameLatency: frameLatency
         )
+        // Cap drawables at 2 for launch AFTER `configurePresent` sets the steady-state count (2 for latency 1, 3 for latency 2).
+        launchDrawables.cap(metalLayer)
         registerForDraggedTypes(MacOSDropReader.draggedTypes)
         if runtime.boundClipboard == nil {
             runtime.useClipboard(.shared)
@@ -879,7 +896,18 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         _ = displayWatch.seedFromFirstRead(initial: nil, firstRead: initial)
     }
 
+    func attachDisplayWatch(_ watch: MacDisplayWatch) {
+        macDisplayWatch = watch
+    }
+
+    func noteZoomCompleted(at timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        zoomPressGuard.markZoomCompleted(at: timestamp)
+    }
+
     func deliverDisplayChange() {
+        // Clear `queued` immediately before sampling displays so any screen change arriving
+        // during `DesktopDisplays.connected()` re-arms a fresh delivery (`display_watch.rs`).
+        macDisplayWatch?.clearQueued()
         guard let onDisplays, let current = try? DesktopDisplays.connected() else { return }
         let events = displayWatch.applySnapshot(current)
         guard !events.isEmpty else { return }
@@ -1480,6 +1508,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         if zoomPressGuard.shouldDropPress(eventTimestamp: event.timestamp) {
             return
         }
+        displayLinkDriver.markUrgent()
         arrived(.pointer, event) { runtime.pointerDown(at: localPoint(for: event), button: .primary, mods: mods(for: event), at: nowSeconds()) }
         renderTick()
     }
@@ -1490,6 +1519,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        displayLinkDriver.markUrgent()
         arrived(.pointer, event) { runtime.pointerDown(at: localPoint(for: event), button: .secondary, mods: mods(for: event), at: nowSeconds()) }
         renderTick()
     }
@@ -1500,6 +1530,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     }
 
     override func otherMouseDown(with event: NSEvent) {
+        displayLinkDriver.markUrgent()
         arrived(.pointer, event) {
             runtime.pointerDown(
                 at: localPoint(for: event),
@@ -1600,6 +1631,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     }
 
     override func keyDown(with event: NSEvent) {
+        displayLinkDriver.markUrgent()
         let focused = window?.isKeyWindow ?? true
         let imeAllowed = runtime.hasImeTarget && !runtime.hasSecureFocus && focused
         let optionAsAlt = imeAllowed && runtime.effectiveImeOptionAsAlt
