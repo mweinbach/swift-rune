@@ -711,22 +711,41 @@ public enum CpuBootShade {
         )
     }
 
+    /// Saturating `Float -> Int` clamped to `Int32.min...Int32.max`, mirroring Rust `f32 as i32`.
+    @inline(__always)
+    private static func saturatingInt32(_ v: Float) -> Int {
+        if v.isNaN { return 0 }
+        if v >= 2_147_483_648.0 { return Int(Int32.max) }
+        if v <= -2_147_483_648.0 { return Int(Int32.min) }
+        return Int(v)
+    }
+
+    /// Saturating `Float -> UInt32`, mirroring Rust `f32 as u32`.
+    @inline(__always)
+    private static func saturatingUInt32(_ v: Float) -> UInt32 {
+        if v.isNaN || v <= 0.0 { return 0 }
+        if v >= 4_294_967_296.0 { return UInt32.max }
+        return UInt32(v)
+    }
+
     /// Wraps integer texel index `k` into `[0, n)` (`n >= 1`), mirroring `shader.wgsl::wrap_texel`.
     @inline(__always)
     public static func wrapTexel(_ k: Int, count n: Int, mode: UInt32) -> Int {
         guard n > 0 else { return 0 }
+        let k64 = Int64(k)
+        let n64 = Int64(n)
         if mode == 3 { // IMAGE_WRAP_REPEAT
-            var m = k % n
-            if m < 0 { m += n }
-            return m
+            var m = k64 % n64
+            if m < 0 { m += n64 }
+            return Int(m)
         }
         if mode == 4 { // IMAGE_WRAP_MIRROR
-            let p = 2 * n
-            var m = k % p
+            let p = 2 * n64
+            var m = k64 % p
             if m < 0 { m += p }
-            return m >= n ? (p - 1 - m) : m
+            return Int(m >= n64 ? (p - 1 - m) : m)
         }
-        return min(max(k, 0), n - 1)
+        return Int(min(max(k64, 0), n64 - 1))
     }
 
     public static func image(_ i: RenderInstance, page: CpuBootImage, p: SIMD2<Float>) -> SIMD4<Float> {
@@ -738,11 +757,11 @@ public enum CpuBootShade {
 
         let half = SIMD2<Float>(i.rect.z * 0.5, i.rect.w * 0.5)
         let d = sdRounded(SIMD2<Float>(p.x - i.rect.x - half.x, p.y - i.rect.y - half.y), half: half, radii: i.radii)
-        let flags: UInt32 = i.params.z.isFinite ? UInt32(max(0.0, i.params.z) + 0.5) : 0
+        let flags: UInt32 = i.params.z.isFinite ? saturatingUInt32(max(0.0, i.params.z) + 0.5) : 0
         let pm = (flags & IMAGE_FLAG_PREMULTIPLIED) != 0
         let tinted = (flags & IMAGE_FLAG_TINT) != 0
         let nearest = (flags & IMAGE_FLAG_NEAREST) != 0
-        let wrap: UInt32 = i.params.w.isFinite ? UInt32(max(0.0, i.params.w) + 0.5) : 0
+        let wrap: UInt32 = i.params.w.isFinite ? saturatingUInt32(max(0.0, i.params.w) + 0.5) : 0
 
         let c: SIMD4<Float>
         if wrap <= 1 {
@@ -762,8 +781,8 @@ public enum CpuBootShade {
             let rx = clampRange(start: i.uv.x, span: i.uv.z, lowerBound: i.border.x, upperBound: i.border.z, count: page.width)
             let ry = clampRange(start: i.uv.y, span: i.uv.w, lowerBound: i.border.y, upperBound: i.border.w, count: page.height)
             if nearest {
-                let tx = min(rx.hi, max(rx.lo, Int(floorf(i.uv.x + uCoord * i.uv.z))))
-                let ty = min(ry.hi, max(ry.lo, Int(floorf(i.uv.y + vCoord * i.uv.w))))
+                let tx = min(rx.hi, max(rx.lo, saturatingInt32(floorf(i.uv.x + uCoord * i.uv.z))))
+                let ty = min(ry.hi, max(ry.lo, saturatingInt32(floorf(i.uv.y + vCoord * i.uv.w))))
                 c = imageTexel(page, x: tx, y: ty, premultiplied: pm)
             } else {
                 let pxF = min(Float(rx.hi), max(Float(rx.lo), i.uv.x + uCoord * i.uv.z - 0.5))
@@ -783,12 +802,14 @@ public enum CpuBootShade {
         } else if i.border.z > 0.0 && i.border.w > 0.0
                     && i.border.x.isFinite && i.border.y.isFinite
                     && i.border.z.isFinite && i.border.w.isFinite {
-            let loX = Int(i.uv.x)
-            let loY = Int(i.uv.y)
-            let hiX = loX + max(Int(i.uv.z) - 1, 0)
-            let hiY = loY + max(Int(i.uv.w) - 1, 0)
-            let dimX = max(hiX - loX + 1, 1)
-            let dimY = max(hiY - loY + 1, 1)
+            let loX32 = Int32(clamping: saturatingInt32(i.uv.x))
+            let loY32 = Int32(clamping: saturatingInt32(i.uv.y))
+            let hiX32 = Int32(clamping: Int64(loX32) + Int64(max(saturatingInt32(i.uv.z) - 1, 0)))
+            let hiY32 = Int32(clamping: Int64(loY32) + Int64(max(saturatingInt32(i.uv.w) - 1, 0)))
+            let loX = Int(loX32)
+            let loY = Int(loY32)
+            let dimX = max(Int(Int64(hiX32) - Int64(loX32) + 1), 1)
+            let dimY = max(Int(Int64(hiY32) - Int64(loY32) + 1), 1)
             var uvX = (p.x - i.border.x) * i.uv.z / i.border.z
             var uvY = (p.y - i.border.y) * i.uv.w / i.border.w
             guard uvX.isFinite, uvY.isFinite else { return .zero }
@@ -799,12 +820,18 @@ public enum CpuBootShade {
                 let scale: Float = wrap == 4 ? 2.0 : 1.0
                 let periodX = Float(dimX) * scale
                 let periodY = Float(dimY) * scale
-                if abs(uvX) > 1_048_576.0 { uvX -= periodX * floorf(uvX / periodX) }
-                if abs(uvY) > 1_048_576.0 { uvY -= periodY * floorf(uvY / periodY) }
+                if periodX > 0.0 && periodX.isFinite && abs(uvX) > 1_048_576.0 {
+                    uvX = fmodf(uvX, periodX)
+                    if uvX < 0.0 { uvX += periodX }
+                }
+                if periodY > 0.0 && periodY.isFinite && abs(uvY) > 1_048_576.0 {
+                    uvY = fmodf(uvY, periodY)
+                    if uvY < 0.0 { uvY += periodY }
+                }
             }
             if nearest {
-                let tx = loX + wrapTexel(Int(floorf(uvX)), count: dimX, mode: wrap)
-                let ty = loY + wrapTexel(Int(floorf(uvY)), count: dimY, mode: wrap)
+                let tx = loX &+ wrapTexel(saturatingInt32(floorf(uvX)), count: dimX, mode: wrap)
+                let ty = loY &+ wrapTexel(saturatingInt32(floorf(uvY)), count: dimY, mode: wrap)
                 c = imageTexel(page, x: tx, y: ty, premultiplied: pm)
             } else {
                 let localX = uvX - 0.5
@@ -813,12 +840,14 @@ public enum CpuBootShade {
                 let baseY = floorf(localY)
                 let fx = localX - baseX
                 let fy = localY - baseY
-                let bx = Int(baseX)
-                let by = Int(baseY)
-                let tx0 = loX + wrapTexel(bx, count: dimX, mode: wrap)
-                let ty0 = loY + wrapTexel(by, count: dimY, mode: wrap)
-                let tx1 = loX + wrapTexel(bx &+ 1, count: dimX, mode: wrap)
-                let ty1 = loY + wrapTexel(by &+ 1, count: dimY, mode: wrap)
+                let bx = saturatingInt32(baseX)
+                let by = saturatingInt32(baseY)
+                let bx1 = bx == Int(Int32.max) ? Int(Int32.max) : bx + 1
+                let by1 = by == Int(Int32.max) ? Int(Int32.max) : by + 1
+                let tx0 = loX &+ wrapTexel(bx, count: dimX, mode: wrap)
+                let ty0 = loY &+ wrapTexel(by, count: dimY, mode: wrap)
+                let tx1 = loX &+ wrapTexel(bx1, count: dimX, mode: wrap)
+                let ty1 = loY &+ wrapTexel(by1, count: dimY, mode: wrap)
                 let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm),
                                imageTexel(page, x: tx1, y: ty0, premultiplied: pm), fx)
                 let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm),

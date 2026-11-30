@@ -14,21 +14,6 @@ public let MAX_NATIVE_MATERIALS_CAP: Int = 64
 /// Minimum effective element opacity required to remain in a Wayland compositor blur region (`WAYLAND_BLUR_MIN_OPACITY`).
 public let WAYLAND_BLUR_MIN_OPACITY: Float = 0.10
 
-/// Per-frame physical-pixel geometry and ancestor clip for one `El.systemMaterial` participating in Wayland blur.
-public struct WaylandMaterialBlur: Sendable, Equatable {
-    public var rect: SIMD4<Float>
-    public var radius: Float
-    public var clip: SIMD4<Float>
-    public var opacity: Float
-
-    public init(rect: SIMD4<Float>, radius: Float, clip: SIMD4<Float>, opacity: Float) {
-        self.rect = rect
-        self.radius = radius
-        self.clip = clip
-        self.opacity = opacity
-    }
-}
-
 /// Clamps a configured per-window native material cap to `[0, MAX_NATIVE_MATERIALS_CAP]` (`clamp_max_native_materials`).
 public func clampMaxNativeMaterials(_ max: Int) -> Int {
     min(Swift.max(0, max), MAX_NATIVE_MATERIALS_CAP)

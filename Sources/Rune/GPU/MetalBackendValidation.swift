@@ -674,9 +674,11 @@ public enum MetalWriteCheck {
         size: GpuExtent3D,
         length: UInt64
     ) -> Result<Span, WriteError> {
-        let (bw, bh) = format.blockDimensions
-        let widthBlocks = UInt64((size.width + bw - 1) / bw)
-        let heightBlocks = UInt64((size.height + bh - 1) / bh)
+        let (bw32, bh32) = format.blockDimensions
+        let bw = UInt64(bw32)
+        let bh = UInt64(bh32)
+        let widthBlocks = (UInt64(size.width) + bw - 1) / bw
+        let heightBlocks = (UInt64(size.height) + bh - 1) / bh
         let layers = UInt64(size.depthOrArrayLayers)
 
         let (lastRow, lrOv) = widthBlocks.multipliedReportingOverflow(by: UInt64(block))

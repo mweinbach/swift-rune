@@ -355,5 +355,58 @@ struct Sync2921GpuRenderShadersAndGpuTests {
         #expect(GpuBackendPolicy.gate(backend: .metal, osMajor: 14, unavailable: false, isIOS: false) == .metal)
         #expect(GpuBackendPolicy.gate(backend: .metal, osMajor: 15, unavailable: false, isIOS: true) == .webGpu)
         #expect(GpuBackendPolicy.gate(backend: .metal, osMajor: 17, unavailable: false, isIOS: true) == .metal)
+
+        // Block-compressed near-UInt32.max dimensions must not overflow UInt32 in MetalWriteCheck.linear
+        let hugeTarget = MetalWriteCheck.Target(
+            format: .bc7RgbaUnorm,
+            dimension: .d2,
+            size: GpuExtent3D(width: UInt32.max, height: UInt32.max),
+            mips: 1,
+            samples: 1
+        )
+        let hugeAligned = MetalWriteCheck.checkWrite(
+            place: MetalWriteCheck.Place(target: hugeTarget, usage: [.copyDst], mip: 0, aspect: .all, origin: .zero),
+            size: GpuExtent3D(width: UInt32.max - 3, height: 4),
+            layout: GpuTexelCopyLayout(offset: 0, bytesPerRow: nil, rowsPerImage: nil),
+            dataLength: 16
+        )
+        #expect(hugeAligned == .failure(.dataTooShort))
+        let hugeUnaligned = MetalWriteCheck.checkWrite(
+            place: MetalWriteCheck.Place(target: hugeTarget, usage: [.copyDst], mip: 0, aspect: .all, origin: .zero),
+            size: GpuExtent3D(width: UInt32.max - 1, height: 4),
+            layout: GpuTexelCopyLayout(offset: 0, bytesPerRow: nil, rowsPerImage: nil),
+            dataLength: 16
+        )
+        #expect(hugeUnaligned == .failure(.unaligned))
+    }
+
+    @Test("CpuBootShade.image wrapped path saturates huge float coordinates without trapping")
+    func cpuBootImageWrappedHugeFloatNoTrap() {
+        let page = CpuBootImage(
+            width: 4,
+            height: 4,
+            data: [UInt8](repeating: 255, count: 4 * 4 * 4)
+        )
+        for wrapMode: Float in [2.0, 3.0, 4.0] {
+            for flags: Float in [0.0, Float(IMAGE_FLAG_NEAREST), 1e30] {
+                var inst = RenderInstance(
+                    rect: SIMD4<Float>(0, 0, 100, 100),
+                    radii: .zero,
+                    fill: SIMD4<Float>(1, 1, 1, 1),
+                    border: SIMD4<Float>(0, 0, 1e-35, 1e-35),
+                    params: SIMD4<Float>(Float(RenderPrimitiveKind.image.rawValue), 0, flags, wrapMode),
+                    uv: SIMD4<Float>(0, 0, 4, 4),
+                    clip: SIMD4<Float>(0, 0, 100, 100)
+                )
+                let c1 = CpuBootShade.image(inst, page: page, p: SIMD2<Float>(50.5, 50.5))
+                #expect(c1.x.isFinite && c1.y.isFinite && c1.z.isFinite && c1.w.isFinite)
+
+                // Huge uv origin/size values also must saturate cleanly without trapping
+                inst.uv = SIMD4<Float>(1e30, -1e30, 1e30, 1e30)
+                inst.border = SIMD4<Float>(0, 0, 10, 10)
+                let c2 = CpuBootShade.image(inst, page: page, p: SIMD2<Float>(50.5, 50.5))
+                #expect(c2.x.isFinite && c2.y.isFinite && c2.z.isFinite && c2.w.isFinite)
+            }
+        }
     }
 }

@@ -251,6 +251,39 @@ public enum VulkanICD {
         return .library(resolveLibraryPath(libPath, manifestDir: manifestDir))
     }
 
+    /// Reads at most `maxManifestBytes` from a regular file (following symlinks), mirroring
+    /// `vulkan_icd::read_bounded_manifest`. Returns `nil` if the file cannot be opened, is not
+    /// a regular file, or exceeds `maxManifestBytes`.
+    private static func readBoundedManifest(at path: String) -> Data? {
+        let resolvedURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let fileSize = values.fileSize,
+              fileSize >= 0,
+              UInt64(fileSize) <= maxManifestBytes
+        else {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: resolvedURL) else { return nil }
+        defer { try? handle.close() }
+        let limit = Int(maxManifestBytes) + 1
+        var data = Data()
+        data.reserveCapacity(min(fileSize, Int(maxManifestBytes)))
+        do {
+            while data.count < limit {
+                let remaining = limit - data.count
+                guard let chunk = try handle.read(upToCount: remaining), !chunk.isEmpty else {
+                    break
+                }
+                data.append(chunk)
+            }
+        } catch {
+            return nil
+        }
+        guard UInt64(data.count) <= maxManifestBytes else { return nil }
+        return data
+    }
+
     /// Bounded directory scan for JSON manifests matching `kernelDriver`.
     public static func scanCandidateLibraries(
         kernelDriver: String,
@@ -276,14 +309,7 @@ public enum VulkanICD {
                 if stats.manifestsRead >= maxManifestFiles { return nil }
                 stats.manifestsRead += 1
                 let path = URL(fileURLWithPath: dir).appendingPathComponent(name).path
-                guard let attrs = try? fm.attributesOfItem(atPath: path),
-                      let fileType = attrs[.type] as? FileAttributeType,
-                      fileType == .typeRegular,
-                      let size = attrs[.size] as? UInt64,
-                      size <= maxManifestBytes,
-                      let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                      UInt64(data.count) <= maxManifestBytes
-                else {
+                guard let data = readBoundedManifest(at: path) else {
                     return nil
                 }
                 switch parseManifestJSON(data, manifestDir: dir, targetPointerWidth: targetPointerWidth) {

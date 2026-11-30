@@ -1,9 +1,15 @@
 import Foundation
 import RuneMotion
-#if os(Windows)
-import CRuneWin32
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
 #elseif os(Android)
 import Android
+#elseif os(Windows)
+import CRuneWin32
 #endif
 
 // MARK: - Frame Outcome, Encoded & Reports (frame/encoded.rs)

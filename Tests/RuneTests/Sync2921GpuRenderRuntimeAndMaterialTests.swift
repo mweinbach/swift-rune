@@ -443,6 +443,115 @@ struct Sync2921GpuRenderRuntimeAndMaterialTests {
             Issue.record("Expected failure")
         }
     }
+
+    @Test("compileAcrylicRecipes stops immediately on partial failure and closes prior handles in reverse order")
+    func compileAcrylicRecipesPartialFailureStopsAndCleansUp() {
+        struct MockSeam: AcrylicFactorySeam {
+            var events: [String] = []
+            var nextBrushId: Int = 1
+            var failOnCall: Int
+            var createCalls: Int = 0
+
+            mutating func windowsBuild() -> UInt32? { 22631 }
+            mutating func dwmCompositionEnabled() -> Result<Bool, WindowsMaterialError> { .success(true) }
+            mutating func ensureDispatcherQueue() -> Result<Void, WindowsMaterialError> {
+                events.append("dq")
+                return .success(())
+            }
+            mutating func createCompositor() -> Result<Int, WindowsMaterialError> {
+                events.append("createComp")
+                return .success(100)
+            }
+            mutating func closeCompositor(_ compositor: Int) {
+                events.append("closeComp(\(compositor))")
+            }
+            mutating func createHostBackdropBrush(compositor: Int) -> Result<Int, WindowsMaterialError> {
+                events.append("createBackdrop(\(compositor))")
+                return .success(200)
+            }
+            mutating func closeBackdropBrush(_ brush: Int) {
+                events.append("closeBackdrop(\(brush))")
+            }
+            mutating func createAcrylicBrush(
+                compositor: Int,
+                backdrop: Int,
+                recipe: AcrylicRecipe
+            ) -> Result<Int, WindowsMaterialError> {
+                createCalls += 1
+                events.append("createBrush#\(createCalls)")
+                if createCalls == failOnCall {
+                    return .failure(WindowsMaterialError("recipe-\(failOnCall)"))
+                }
+                let id = nextBrushId
+                nextBrushId += 1
+                return .success(id)
+            }
+            mutating func closeEffectBrush(_ brush: Int) {
+                events.append("closeBrush(\(brush))")
+            }
+        }
+
+        let recipes = [
+            AcrylicRecipe.forMaterial(.popover, dark: true),
+            AcrylicRecipe.forMaterial(.sidebar, dark: true),
+            AcrylicRecipe.forMaterial(.glass, dark: true),
+            AcrylicRecipe.forMaterial(.popover, dark: false),
+        ]
+        var seam = MockSeam(failOnCall: 3)
+        let res = compileAcrylicRecipes(seam: &seam, recipes: recipes)
+        #expect(res == .failure(WindowsMaterialError("recipe-3")))
+        #expect(seam.createCalls == 3)
+        #expect(seam.events == [
+            "dq",
+            "createComp",
+            "createBackdrop(100)",
+            "createBrush#1",
+            "createBrush#2",
+            "createBrush#3",
+            "closeBrush(2)",
+            "closeBrush(1)",
+            "closeBackdrop(200)",
+            "closeComp(100)",
+        ])
+    }
+
+    @Test("VulkanICD.scanCandidateLibraries follows symlinked manifests and rejects oversized files")
+    func vulkanICDSymlinkAndSizeBound() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("rune-vulkan-icd-\(UUID().uuidString)")
+        let storeDir = root.appendingPathComponent("store")
+        let icdDir = root.appendingPathComponent("icd.d")
+        try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: icdDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let targetManifest = storeDir.appendingPathComponent("real_radeon.json")
+        let json = #"{"ICD":{"library_path":"/usr/lib/libvulkan_radeon.so","api_version":"1.3.0"}}"#
+        try Data(json.utf8).write(to: targetManifest)
+        let symlinkPath = icdDir.appendingPathComponent("radeon_icd.x86_64.json")
+        try fm.createSymbolicLink(at: symlinkPath, withDestinationURL: targetManifest)
+
+        let scanned = VulkanICD.scanCandidateLibraries(
+            kernelDriver: "amdgpu",
+            dirs: [icdDir.path],
+            targetPointerWidth: "64"
+        )
+        #expect(scanned != nil)
+        #expect(scanned?.libraries == ["/usr/lib/libvulkan_radeon.so"])
+        #expect(scanned?.stats.manifestsRead == 1)
+
+        // Oversized manifest (> maxManifestBytes) must be rejected cleanly
+        let bigDir = root.appendingPathComponent("big.d")
+        try fm.createDirectory(at: bigDir, withIntermediateDirectories: true)
+        let bigFile = bigDir.appendingPathComponent("radeon_icd.x86_64.json")
+        try Data(repeating: 0x20, count: Int(VulkanICD.maxManifestBytes) + 1).write(to: bigFile)
+        let rejected = VulkanICD.scanCandidateLibraries(
+            kernelDriver: "amdgpu",
+            dirs: [bigDir.path],
+            targetPointerWidth: "64"
+        )
+        #expect(rejected == nil)
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

@@ -849,12 +849,12 @@ public func compileAcrylicRecipes<S: AcrylicFactorySeam>(
     var brushes: [S.EffectBrushHandle] = []
     brushes.reserveCapacity(recipes.count)
     var failure: WindowsMaterialError? = nil
-    for recipe in recipes {
+    recipeLoop: for recipe in recipes {
         switch seam.createAcrylicBrush(compositor: compositor, backdrop: backdrop, recipe: recipe) {
         case .success(let brush): brushes.append(brush)
         case .failure(let err):
             failure = err
-            break
+            break recipeLoop
         }
     }
     let compiled = brushes.count
