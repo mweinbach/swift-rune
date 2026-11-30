@@ -340,7 +340,10 @@ let package = Package(
                 "RuneHighlights",
                 "RuneMermaid",
             ],
-            path: "Sources/RuneKit"
+            path: "Sources/RuneKit",
+            resources: [
+                .copy("Resources/Math"),
+            ]
         ),
         .target(name: "CRuneNotify", dependencies: [
             .target(name: "CGtk3", condition: .when(platforms: [.linux])),
