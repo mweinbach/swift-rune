@@ -204,6 +204,14 @@ final class LiveSource: @unchecked Sendable {
         return (sequence, lanes, lastOp)
     }
 
+    /// Current resting scalar value for a non-tween `Float` binding (`Bound::peek_f32`).
+    func peekF32() -> Float? {
+        guard linearSpec == nil else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return lanes.l0
+    }
+
     func publish(_ newLanes: MotionLanes, snap: Bool) -> Bool {
         var toWake: [Waker] = []
         var wakesToNotify: [LiveWake] = []
@@ -321,7 +329,17 @@ public struct Live<T: LiveValue>: Sendable {
 
     /// Smooths changes with an interruptible `RuneMotion` spring while keeping `get()` exact.
     public func smooth(_ spring: Spring) -> Binding<T> {
-        Binding(live: self, spring: spring, restSpring: nil)
+        smoothWith(Anim<Float>(curve: Curve.from(spring)))
+    }
+
+    /// Smooths changes with any `RuneMotion` animation (`rune_core::live::Live::smooth_with`).
+    public func smoothWith(_ anim: Anim<Float>) -> Binding<T> {
+        Binding(live: self, enter: anim, leave: nil)
+    }
+
+    /// Smooths changes with a `RuneMotion` curve (`rune_core::live::Live::smooth_with`).
+    public func smoothWith(_ curve: Curve) -> Binding<T> {
+        smoothWith(Anim<Float>(curve: curve))
     }
 
     public var binding: Binding<T> {
@@ -333,22 +351,112 @@ public struct Live<T: LiveValue>: Sendable {
     }
 }
 
-/// Property binding carrying a `Live<T>` source and optional smoothing spring(s).
+extension Live where T == Float {
+    /// Current resting scalar value for a non-tween `Float` source (`Bound::peek_f32`).
+    public func peekF32() -> Float? {
+        source.peekF32()
+    }
+}
+
+/// Property targeted by a `Live` binding (`rune_core::live::Property`).
+public enum LiveProperty: String, Sendable, Hashable, Codable {
+    case opacity
+    case offset
+    case scale
+    case rotation
+    case fill
+    case rect
+    case blur
+    case trim
+    case textColor
+    case border
+    case shadow
+    case gradientTop
+    case gradientBottom
+    case rangeValue
+
+    /// A color property: moves paint only, never geometry (`Property::is_color`).
+    public var isColor: Bool {
+        switch self {
+        case .fill, .textColor, .border, .shadow, .gradientTop, .gradientBottom:
+            return true
+        case .opacity, .offset, .scale, .rotation, .rect, .blur, .trim, .rangeValue:
+            return false
+        }
+    }
+}
+
+/// Property binding carrying a `Live<T>` source and optional smoothing animation(s).
 public struct Binding<T: LiveValue>: Sendable {
     public let live: Live<T>
-    public var spring: Spring?
-    public var restSpring: Spring?
+    /// Smoothing animation used when moving to a new value (`Binding::enter`).
+    public var enter: Anim<Float>?
+    /// Smoothing animation used when returning to a pulse's resting value or moving downward (`Binding::leave`).
+    public var leave: Anim<Float>?
+
+    /// Backward-compatible view onto `enter` when it is a spring or instant (`Spring.none`) curve.
+    public var spring: Spring? {
+        get {
+            guard let enter else { return nil }
+            switch enter.curve {
+            case .spring(let s): return s
+            case .instant: return Spring.none
+            default: return nil
+            }
+        }
+        set {
+            enter = newValue.map { Anim<Float>(curve: Curve.from($0)) }
+        }
+    }
+
+    /// Backward-compatible view onto `leave` when it is a spring or instant (`Spring.none`) curve.
+    public var restSpring: Spring? {
+        get {
+            guard let leave else { return nil }
+            switch leave.curve {
+            case .spring(let s): return s
+            case .instant: return Spring.none
+            default: return nil
+            }
+        }
+        set {
+            leave = newValue.map { Anim<Float>(curve: Curve.from($0)) }
+        }
+    }
 
     public init(live: Live<T>, spring: Spring? = nil, restSpring: Spring? = nil) {
         self.live = live
-        self.spring = spring
-        self.restSpring = restSpring
+        self.enter = spring.map { Anim<Float>(curve: Curve.from($0)) }
+        self.leave = restSpring.map { Anim<Float>(curve: Curve.from($0)) }
+    }
+
+    public init(live: Live<T>, enter: Anim<Float>?, leave: Anim<Float>? = nil) {
+        self.live = live
+        self.enter = enter
+        self.leave = leave
     }
 
     public func rest(_ leaveSpring: Spring) -> Binding<T> {
+        restWith(Anim<Float>(curve: Curve.from(leaveSpring)))
+    }
+
+    /// Uses `anim` when returning to a `Live.pulse`'s resting value or moving downward (`Binding::rest_with`).
+    public func restWith(_ anim: Anim<Float>) -> Binding<T> {
         var copy = self
-        copy.restSpring = leaveSpring
+        copy.leave = anim
         return copy
+    }
+
+    /// Uses `curve` when returning to a `Live.pulse`'s resting value or moving downward (`Binding::rest_with`).
+    public func restWith(_ curve: Curve) -> Binding<T> {
+        restWith(Anim<Float>(curve: curve))
+    }
+}
+
+extension Binding where T == Float {
+    /// Current resting scalar value for a non-tween `Float` binding (`Bound::peek_f32`).
+    public func peekF32() -> Float? {
+        live.source.peekF32()
     }
 }
 

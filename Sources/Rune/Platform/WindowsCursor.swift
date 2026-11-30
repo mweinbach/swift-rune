@@ -7,14 +7,14 @@ enum Win32Cursor {
     static func apply(_ cursor: Cursor, dpi: UInt32, window: OpaquePointer) {
         let native: RuneWinCursor
         switch cursor {
-        case .default: native = RUNE_CURSOR_ARROW
+        case .default, .alias, .copy, .help, .progress, .wait: native = RUNE_CURSOR_ARROW
         case .text: native = RUNE_CURSOR_TEXT
         case .pointer, .grab: native = RUNE_CURSOR_HAND
-        case .move, .grabbing: native = RUNE_CURSOR_MOVE
+        case .move, .grabbing, .allScroll: native = RUNE_CURSOR_MOVE
         case .notAllowed: native = RUNE_CURSOR_DENIED
-        case .resizeColumn: native = RUNE_CURSOR_COLUMN
-        case .resizeRow: native = RUNE_CURSOR_ROW
-        case .crosshair, .cell, .zoomIn, .zoomOut: native = RUNE_CURSOR_CROSS
+        case .resizeColumn, .resizeEw, .resizeE, .resizeW: native = RUNE_CURSOR_COLUMN
+        case .resizeRow, .resizeNs, .resizeN, .resizeS: native = RUNE_CURSOR_ROW
+        case .crosshair, .cell, .zoomIn, .zoomOut, .resizeNwse, .resizeNesw: native = RUNE_CURSOR_CROSS
         case .hidden: native = RUNE_CURSOR_HIDDEN
         case let .image(spec):
             if applyImage(spec, dpi: dpi, window: window) { return }

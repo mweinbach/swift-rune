@@ -53,6 +53,7 @@ enum TaffyBridge {
         case .fraction(let f): return .percent(max(0, f))
         case .minContent: return .minContent
         case .maxContent: return .maxContent
+        case .fitContent: return .fitContent
         case .fitContentPx(let v): return .fitContentPx(max(0, v))
         case .fitContentPercent(let p): return .fitContentPercent(max(0, p))
         }
@@ -260,7 +261,16 @@ enum TaffyBridge {
         ts.alignContent = style.alignContent.map(mapJustifyContent)
 
         if style.displayMode == .grid, let g = style.grid {
-            ts.gridTemplateColumns = g.templateColumns.map { .single(mapTrack($0)) }
+            if let autoMode = g.autoColumnsMode {
+                switch autoMode {
+                case .autoFit(let minW):
+                    ts.setAutoFitColumns(minW)
+                case .autoFill(let minW):
+                    ts.setAutoFillColumns(minW)
+                }
+            } else {
+                ts.gridTemplateColumns = g.templateColumns.map { .single(mapTrack($0)) }
+            }
             ts.gridTemplateRows = g.templateRows.map { .single(mapTrack($0)) }
             ts.gridAutoColumns = g.autoColumns.map(mapTrack)
             ts.gridAutoRows = g.autoRows.map(mapTrack)

@@ -118,6 +118,53 @@ public struct Color: Animatable, Hashable, Codable, Sendable {
         hasher.combine(Self.hashBits(a))
     }
 
+    /// Sign-preserving sRGB transfer decode (CSS Color 4 extended sRGB / Display P3; unclamped).
+    @inlinable
+    public static func extendedSrgbDecode(_ c: Float) -> Float {
+        let a = abs(c)
+        let linear: Float = a <= 0.04045 ? (a / 12.92) : powf((a + 0.055) / 1.055, 2.4)
+        return c < 0.0 ? -linear : linear
+    }
+
+    /// Sign-preserving sRGB transfer encode (CSS Color 4 extended sRGB / Display P3; unclamped).
+    @inlinable
+    public static func extendedSrgbEncode(_ c: Float) -> Float {
+        let a = abs(c)
+        let encoded: Float = a <= 0.0031308 ? (a * 12.92) : (1.055 * powf(a, 1.0 / 2.4) - 0.055)
+        return c < 0.0 ? -encoded : encoded
+    }
+
+    /// Display P3 (sRGB transfer curve, D65 white point) to extended-range linear sRGB (`rune::Color::p3`).
+    @inlinable
+    public static func p3(_ r: Float, _ g: Float, _ b: Float) -> Color {
+        p3a(r, g, b, 1.0)
+    }
+
+    /// Display P3 (sRGB transfer curve, D65 white point) with straight alpha to extended-range linear sRGB (`rune::Color::p3a`).
+    @inlinable
+    public static func p3a(_ r: Float, _ g: Float, _ b: Float, _ a: Float) -> Color {
+        let lr = extendedSrgbDecode(r)
+        let lg = extendedSrgbDecode(g)
+        let lb = extendedSrgbDecode(b)
+        // CSS Color 4 linear Display P3 -> linear sRGB (D65; shared blue primary).
+        return Color(
+            r: 1.224_940_2 * lr - 0.224_940_18 * lg,
+            g: -0.042_056_955 * lr + 1.042_057 * lg,
+            b: -0.019_637_555 * lr - 0.078_636_05 * lg + 1.098_273_6 * lb,
+            a: a.clamped(to: 0...1)
+        )
+    }
+
+    /// Converts this linear sRGB color into Display P3 components `[r, g, b, a]` using the sRGB transfer curve (`rune::Color::to_p3`).
+    @inlinable
+    public func toP3() -> [Float] {
+        // CSS Color 4 linear sRGB -> linear Display P3 (D65; shared blue primary).
+        let pr = 0.822_461_96 * r + 0.177_538_04 * g
+        let pg = 0.033_194_2 * r + 0.966_805_8 * g
+        let pb = 0.017_082_63 * r + 0.072_397_44 * g + 0.910_519_9 * b
+        return [Self.extendedSrgbEncode(pr), Self.extendedSrgbEncode(pg), Self.extendedSrgbEncode(pb), a]
+    }
+
     /// Perceptual OKLCH constructor (`L in [0, 1]`, `C >= 0`, `hueDegrees in [0, 360)`).
     public static func oklch(_ l: Float, _ c: Float, _ hueDegrees: Float) -> Color {
         oklcha(l, c, hueDegrees, 1.0)
@@ -129,6 +176,19 @@ public struct Color: Animatable, Hashable, Codable, Sendable {
         let okA = c * cosf(rad)
         let okB = c * sinf(rad)
         return fromOKLab([l, okA, okB, alpha])
+    }
+
+    /// OKLCH to extended-range linear sRGB without clamping RGB channels to `[0, 1]` (`rune::oklch_wide`).
+    public static func oklchWide(_ l: Float, _ c: Float, _ hueDegrees: Float) -> Color {
+        oklchaWide(l, c, hueDegrees, 1.0)
+    }
+
+    /// OKLCH with alpha to extended-range linear sRGB without clamping RGB channels to `[0, 1]` (`rune::oklcha_wide`).
+    public static func oklchaWide(_ l: Float, _ c: Float, _ hueDegrees: Float, _ alpha: Float) -> Color {
+        let rad = hueDegrees * (.pi / 180.0)
+        let okA = c * cosf(rad)
+        let okB = c * sinf(rad)
+        return fromOKLabUnclamped([l, okA, okB, alpha])
     }
 
     public func toOKLab() -> [Float] {
@@ -145,6 +205,25 @@ public struct Color: Animatable, Hashable, Codable, Sendable {
             b: lin.b.clamped(to: 0...1),
             a: lab[3].clamped(to: 0...1)
         )
+    }
+
+    /// OKLab `[L, a, b]` or `[L, a, b, alpha]` to extended-range linear sRGB without clamping RGB channels (`rune::Color::from_oklab_unclamped`).
+    public static func fromOKLabUnclamped(_ lab: [Float]) -> Color {
+        guard lab.count >= 3 else { return .transparent }
+        let lin = MotionColor.oklabToLinear(L: lab[0], a: lab[1], b: lab[2])
+        let alpha: Float = lab.count >= 4 ? lab[3].clamped(to: 0...1) : 1.0
+        return Color(
+            r: lin.r,
+            g: lin.g,
+            b: lin.b,
+            a: alpha
+        )
+    }
+
+    /// Alias for `fromOKLabUnclamped(_:)` matching Swift camelCase spelling.
+    @inlinable
+    public static func fromOklabUnclamped(_ lab: [Float]) -> Color {
+        fromOKLabUnclamped(lab)
     }
 
     /// Relative WCAG luminance `Y` in linear light.
@@ -315,6 +394,27 @@ public func oklch(_ l: Float, _ c: Float, _ hueDegrees: Float) -> Color {
 @inlinable
 public func oklcha(_ l: Float, _ c: Float, _ hueDegrees: Float, _ alpha: Float) -> Color {
     Color.oklcha(l, c, hueDegrees, alpha)
+}
+
+/// Top-level wide-gamut OKLCH convenience matching `rune::oklch_wide` / `rune::oklcha_wide`.
+@inlinable
+public func oklchWide(_ l: Float, _ c: Float, _ hueDegrees: Float) -> Color {
+    Color.oklchWide(l, c, hueDegrees)
+}
+
+@inlinable
+public func oklchaWide(_ l: Float, _ c: Float, _ hueDegrees: Float, _ alpha: Float) -> Color {
+    Color.oklchaWide(l, c, hueDegrees, alpha)
+}
+
+@inlinable
+public func oklch_wide(_ l: Float, _ c: Float, _ hueDegrees: Float) -> Color {
+    Color.oklchWide(l, c, hueDegrees)
+}
+
+@inlinable
+public func oklcha_wide(_ l: Float, _ c: Float, _ hueDegrees: Float, _ alpha: Float) -> Color {
+    Color.oklchaWide(l, c, hueDegrees, alpha)
 }
 
 /// Parses `#rgb`, `#rrggbb`, or `#rrggbbaa` (sRGB) to linear `Color` (`rune::color::hex`).

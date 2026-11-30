@@ -10,12 +10,104 @@ extension El {
     }
 
     /// Allow shrinking below intrinsic content size along the parent's main axis
-    /// (CSS `flex-shrink: 1; min-width: 0`).
+    /// (CSS `flex-shrink: 1; min-width: 0` unless an explicit `minWidth` was already set).
     public func shrink() -> Self {
         var copy = self
-        copy.layout.flexShrink = 1.0
-        copy.layout.minWidth = .points(0)
+        copy.setShrink()
         return copy
+    }
+
+    @discardableResult
+    public mutating func setShrink() -> Self {
+        layout.flexShrink = 1.0
+        if layout.minWidth == .auto {
+            layout.minWidth = .points(0)
+        }
+        return self
+    }
+
+    /// Size width to fit-content (`width: fit-content`, `El::w_fit`).
+    public func wFit() -> Self { var copy = self; copy.setWFit(); return copy }
+    @discardableResult public mutating func setWFit() -> Self { layout.width = .fitContent; return self }
+
+    /// Size height to fit-content (`height: fit-content`, `El::h_fit`).
+    public func hFit() -> Self { var copy = self; copy.setHFit(); return copy }
+    @discardableResult public mutating func setHFit() -> Self { layout.height = .fitContent; return self }
+
+    /// Mutating twin of `hFrac` (`El::set_h_frac`).
+    @discardableResult public mutating func setHFrac(_ f: Float) -> Self { layout.height = .fraction(f); return self }
+
+    /// Clear `align-self` back to `auto` (`El::self_auto`).
+    public func selfAuto() -> Self { var copy = self; copy.setSelfAuto(); return copy }
+    @discardableResult public mutating func setSelfAuto() -> Self { layout.alignSelf = nil; return self }
+
+    /// CSS Grid `repeat(auto-fit, minmax(minWidth, 1fr))` (`El::auto_fit_columns`).
+    public func autoFitColumns(_ minWidth: Float) -> Self { var copy = self; copy.setAutoFitColumns(minWidth); return copy }
+    @discardableResult
+    public mutating func setAutoFitColumns(_ minWidth: Float) -> Self {
+        layout.displayMode = .grid
+        var g = layout.grid ?? GridContainerStyle()
+        g.autoColumnsMode = .autoFit(minWidth)
+        layout.grid = g
+        return self
+    }
+
+    /// CSS Grid `repeat(auto-fill, minmax(minWidth, 1fr))` (`El::auto_fill_columns`).
+    public func autoFillColumns(_ minWidth: Float) -> Self { var copy = self; copy.setAutoFillColumns(minWidth); return copy }
+    @discardableResult
+    public mutating func setAutoFillColumns(_ minWidth: Float) -> Self {
+        layout.displayMode = .grid
+        var g = layout.grid ?? GridContainerStyle()
+        g.autoColumnsMode = .autoFill(minWidth)
+        layout.grid = g
+        return self
+    }
+
+    // Mutating `set*` twins matching `crates/rune/src/el/layout/*.rs`
+    @discardableResult public mutating func setHFull() -> Self { layout.height = .fraction(1.0); return self }
+    @discardableResult public mutating func setWFull() -> Self { layout.width = .fraction(1.0); return self }
+    @discardableResult public mutating func setGrow(_ g: Float) -> Self { layout.flexGrow = max(0, g); return self }
+    @discardableResult public mutating func setPadding(_ p: Float) -> Self { layout.padding = .all(max(0, p)); return self }
+    @discardableResult public mutating func setPx(_ p: Float) -> Self { let v = max(0, p); layout.padding.left = v; layout.padding.right = v; return self }
+    @discardableResult public mutating func setPy(_ p: Float) -> Self { let v = max(0, p); layout.padding.top = v; layout.padding.bottom = v; return self }
+    @discardableResult public mutating func setPt(_ p: Float) -> Self { layout.padding.top = max(0, p); return self }
+    @discardableResult public mutating func setPb(_ p: Float) -> Self { layout.padding.bottom = max(0, p); return self }
+    @discardableResult public mutating func setPl(_ p: Float) -> Self { layout.padding.left = max(0, p); return self }
+    @discardableResult public mutating func setPr(_ p: Float) -> Self { layout.padding.right = max(0, p); return self }
+    @discardableResult public mutating func setMx(_ m: Float) -> Self { layout.margin.left = m; layout.margin.right = m; return self }
+    @discardableResult public mutating func setMy(_ m: Float) -> Self { layout.margin.top = m; layout.margin.bottom = m; return self }
+    @discardableResult public mutating func setMt(_ m: Float) -> Self { layout.margin.top = m; return self }
+    @discardableResult public mutating func setMb(_ m: Float) -> Self { layout.margin.bottom = m; return self }
+    @discardableResult public mutating func setMl(_ m: Float) -> Self { layout.margin.left = m; return self }
+    @discardableResult public mutating func setMr(_ m: Float) -> Self { layout.margin.right = m; return self }
+    @discardableResult public mutating func setGap(_ g: Float) -> Self { let v = max(0, g); layout.rowGap = v; layout.columnGap = v; return self }
+    @discardableResult public mutating func setGaps(_ row: Float, _ column: Float) -> Self { layout.rowGap = max(0, row); layout.columnGap = max(0, column); return self }
+    @discardableResult public mutating func setMinW(_ w: Float) -> Self { layout.minWidth = .points(max(0, w)); return self }
+    @discardableResult public mutating func setMaxW(_ w: Float) -> Self { layout.maxWidth = .points(max(0, w)); return self }
+    @discardableResult public mutating func setMinH(_ h: Float) -> Self { layout.minHeight = .points(max(0, h)); return self }
+    @discardableResult public mutating func setMaxH(_ h: Float) -> Self { layout.maxHeight = .points(max(0, h)); return self }
+    @discardableResult public mutating func setCenter() -> Self { layout.alignItems = .center; layout.justifyContent = .center; return self }
+    @discardableResult public mutating func setCenterY() -> Self { layout.alignItems = .center; return self }
+    @discardableResult public mutating func setJustifyStart() -> Self { layout.justifyContent = .start; return self }
+    @discardableResult public mutating func setJustifyCenter() -> Self { layout.justifyContent = .center; return self }
+    @discardableResult public mutating func setJustifyEnd() -> Self { layout.justifyContent = .end; return self }
+    @discardableResult public mutating func setJustifyBetween() -> Self { layout.justifyContent = .spaceBetween; return self }
+    @discardableResult public mutating func setJustifyAround() -> Self { layout.justifyContent = .spaceAround; return self }
+    @discardableResult public mutating func setJustifyEvenly() -> Self { layout.justifyContent = .spaceEvenly; return self }
+    @discardableResult public mutating func setFlexWrap() -> Self { layout.wrap = true; return self }
+    @discardableResult public mutating func setItemsStart() -> Self { layout.alignItems = .start; return self }
+    @discardableResult public mutating func setItemsCenter() -> Self { layout.alignItems = .center; return self }
+    @discardableResult public mutating func setItemsEnd() -> Self { layout.alignItems = .end; return self }
+    @discardableResult public mutating func setItemsStretch() -> Self { layout.alignItems = .stretch; return self }
+    @discardableResult public mutating func setSelfStart() -> Self { layout.alignSelf = .start; return self }
+    @discardableResult public mutating func setSelfCenter() -> Self { layout.alignSelf = .center; return self }
+    @discardableResult public mutating func setSelfEnd() -> Self { layout.alignSelf = .end; return self }
+    @discardableResult public mutating func setSelfStretch() -> Self { layout.alignSelf = .stretch; return self }
+    @discardableResult public mutating func setAbsolute(_ left: Float, _ top: Float) -> Self {
+        layout.isAbsolute = true; layout.pinLeft = left; layout.pinTop = top; return self
+    }
+    @discardableResult public mutating func setPin(left: Float? = nil, top: Float? = nil, right: Float? = nil, bottom: Float? = nil) -> Self {
+        layout.isAbsolute = true; layout.pinLeft = left; layout.pinTop = top; layout.pinRight = right; layout.pinBottom = bottom; return self
     }
 
     /// Reverse horizontal flex item order (`flex-direction: row-reverse`).

@@ -419,6 +419,26 @@ public struct Path: Sendable, Equatable {
         Path()
     }
 
+    /// Parses an SVG 2 path data (`d`) string into a flattened `Path` (`rune_core::shape::Path::from_svg`).
+    public static func fromSvg(_ d: String) -> Path {
+        SvgPathParser.parseIntoPath(d)
+    }
+
+    /// Adds the closed polygon through `points` as its own subpath (`rune_core::shape::Path::polygon`).
+    public func polygon(_ points: [Vec2]) -> Path {
+        guard points.count >= 2 else { return self }
+        var copy = self
+        if let last = copy.subpaths.last, last.points.count == 1 && !last.closed {
+            copy.subpaths.removeLast()
+        }
+        copy.subpaths.append(Subpath(points: points, closed: true))
+        return copy
+    }
+
+    public func polygon(_ points: [[Float]]) -> Path {
+        polygon(points.compactMap { $0.count >= 2 ? Vec2($0[0], $0[1]) : nil })
+    }
+
     private func lastPoint() -> Vec2 {
         subpaths.last?.points.last ?? .zero
     }
@@ -549,6 +569,10 @@ public struct Shape: Sendable, Equatable {
     public enum Op: Sendable, Equatable {
         case stroke(points: [Vec2], closed: Bool, width: Float, cap: LineCap, color: Color)
         case fill(points: [Vec2], color: Color)
+        case fillCompound(contours: [[Vec2]], rule: FillRule, color: Color)
+        case fillArea(area: Area, color: Color)
+        case rect(rect: [Float], radii: [Float], color: Color)
+        case tris(points: [Vec2], colors: [Color])
     }
 
     public enum Style: Sendable, Equatable {
@@ -568,6 +592,14 @@ public struct Shape: Sendable, Equatable {
     public var path: VectorPath {
         if let legacyPath { return legacyPath }
         var vp = VectorPath()
+        func addClosedContour(_ pts: [Vec2]) {
+            guard let first = pts.first else { return }
+            vp.moveTo(first.x, first.y)
+            for p in pts.dropFirst() {
+                vp.lineTo(p.x, p.y)
+            }
+            vp.close()
+        }
         for op in ops {
             switch op {
             case let .stroke(points, closed, _, _, _):
@@ -578,12 +610,24 @@ public struct Shape: Sendable, Equatable {
                 }
                 if closed { vp.close() }
             case let .fill(points, _):
-                guard let first = points.first else { continue }
-                vp.moveTo(first.x, first.y)
-                for p in points.dropFirst() {
-                    vp.lineTo(p.x, p.y)
+                addClosedContour(points)
+            case let .fillCompound(contours, _, _):
+                for c in contours { addClosedContour(c) }
+            case let .fillArea(area, _):
+                for c in area.contours { addClosedContour(c) }
+            case let .rect(r, _, _):
+                guard r.count >= 4 else { continue }
+                addClosedContour([
+                    Vec2(r[0], r[1]),
+                    Vec2(r[0] + r[2], r[1]),
+                    Vec2(r[0] + r[2], r[1] + r[3]),
+                    Vec2(r[0], r[1] + r[3]),
+                ])
+            case let .tris(points, _):
+                let count = points.count / 3
+                for t in 0..<count {
+                    addClosedContour([points[t * 3], points[t * 3 + 1], points[t * 3 + 2]])
                 }
-                vp.close()
             }
         }
         return vp
@@ -595,6 +639,14 @@ public struct Shape: Sendable, Equatable {
             switch op {
             case let .fill(_, color):
                 return .fill(color)
+            case let .fillCompound(_, _, color):
+                return .fill(color)
+            case let .fillArea(_, color):
+                return .fill(color)
+            case let .rect(_, _, color):
+                return .fill(color)
+            case let .tris(_, colors):
+                return .fill(colors.first ?? .transparent)
             case let .stroke(_, _, width, cap, color):
                 return .stroke(color: color, width: width, roundCap: cap == .round)
             }
@@ -716,13 +768,86 @@ public struct Shape: Sendable, Equatable {
         return copy
     }
 
-    /// Fills every subpath of `path` on its own (no holes between subpaths).
-    public func fillPath(_ path: Path, color: Color) -> Shape {
+    /// Paints ready-made triangles: every 3 points form one triangle (`rune_core::shape::Shape::triangles`).
+    public func triangles(_ points: [Vec2], colors: [Color]) -> Shape {
         var copy = self
-        for sub in path.subpaths {
-            copy = copy.fill(sub.points, color: color)
+        let count = points.count / 3
+        if count > 0 && !colors.isEmpty {
+            let trimmedPoints = Array(points.prefix(count * 3))
+            let trimmedColors = colors.count > count ? Array(colors.prefix(count)) : colors
+            copy.ops.append(.tris(points: trimmedPoints, colors: trimmedColors))
+            copy.legacyPath = nil
         }
         return copy
+    }
+
+    public func triangles(_ points: [[Float]], colors: [Color]) -> Shape {
+        triangles(points.compactMap { $0.count >= 2 ? Vec2($0[0], $0[1]) : nil }, colors: colors)
+    }
+
+    /// Fills the axis-aligned rectangle `[x, y, width, height]` (`rune_core::shape::Shape::rect`).
+    public func rect(_ rect: [Float], color: Color) -> Shape {
+        roundedRectCorners(rect, radii: [0, 0, 0, 0], color: color)
+    }
+
+    /// Like `rect`, with uniform corner radius (`rune_core::shape::Shape::rounded_rect`).
+    public func roundedRect(_ rect: [Float], radius: Float, color: Color) -> Shape {
+        roundedRectCorners(rect, radii: [radius, radius, radius, radius], color: color)
+    }
+
+    /// Like `rect`, with per-corner radii `[topLeft, topRight, bottomRight, bottomLeft]` (`rune_core::shape::Shape::rounded_rect_corners`).
+    public func roundedRectCorners(_ rect: [Float], radii: [Float], color: Color) -> Shape {
+        var copy = self
+        if rect.count >= 4 && rect.prefix(4).allSatisfy(\.isFinite) && rect[2] > 0 && rect[3] > 0 {
+            let r4: [Float] = (0..<4).map { idx in
+                let v = idx < radii.count ? radii[idx] : 0
+                return v.isFinite ? max(0, v) : 0
+            }
+            copy.ops.append(.rect(rect: Array(rect.prefix(4)), radii: r4, color: color))
+            copy.legacyPath = nil
+        }
+        return copy
+    }
+
+    /// Fills `path` under `FillRule.nonZero` (`rune_core::shape::Shape::fill_path`).
+    public func fillPath(_ path: Path, color: Color) -> Shape {
+        fillPathWith(path, rule: .nonZero, color: color)
+    }
+
+    /// Fills all subpaths of `path` together as one compound region under `rule` (`rune_core::shape::Shape::fill_path_with`).
+    public func fillPathWith(_ path: Path, rule: FillRule, color: Color) -> Shape {
+        let contours: [[Vec2]] = path.subpaths
+            .filter { $0.points.count >= 3 }
+            .map(\.points)
+        guard !contours.isEmpty else { return self }
+        var copy = self
+        copy.ops.append(.fillCompound(contours: contours, rule: rule, color: color))
+        copy.legacyPath = nil
+        return copy
+    }
+
+    /// Fills a pre-triangulated `Area` (`rune_core::shape::Shape::fill_area`).
+    public func fillArea(_ area: Area, color: Color) -> Shape {
+        guard !area.isEmpty else { return self }
+        var copy = self
+        copy.ops.append(.fillArea(area: area, color: color))
+        copy.legacyPath = nil
+        return copy
+    }
+
+    /// Parses SVG 2 path data `d` and fills it under `FillRule.nonZero` (`rune_core::shape::Shape::fill_svg`).
+    public func fillSvg(_ d: String, color: Color) -> Shape {
+        fillSvgWith(d, rule: .nonZero, color: color)
+    }
+
+    /// Parses SVG 2 path data `d` and fills all subpaths together under `rule` (`rune_core::shape::Shape::fill_svg_with`).
+    public func fillSvgWith(_ d: String, rule: FillRule, color: Color) -> Shape {
+        fillPathWith(Path.fromSvg(d), rule: rule, color: color)
+    }
+
+    /// Parses SVG 2 path data `d` and strokes every subpath (`rune_core::shape::Shape::stroke_svg`).
+    public func strokeSvg(_ d: String, width: Float, cap: LineCap = .round, color: Color) -> Shape {
+        strokePath(Path.fromSvg(d), width: width, cap: cap, color: color)
     }
 
     public func fillPath(_ path: VectorPath, color: Color) -> Shape {
@@ -750,7 +875,7 @@ public struct Shape: Sendable, Equatable {
             switch op {
             case let .stroke(points, closed, _, _, _):
                 return sum + (closed ? points.count : max(0, points.count - 1))
-            case .fill:
+            case .fill, .fillCompound, .fillArea, .rect, .tris:
                 return sum + 1
             }
         }
@@ -801,6 +926,18 @@ public struct Shape: Sendable, Equatable {
         var done: Float = 0
         var outOps: [Op] = []
 
+        @inline(__always)
+        func fillFadeAlpha() -> Float {
+            if total <= 0 {
+                return t
+            } else if done <= 0 {
+                return 1.0
+            } else {
+                let ramp = min(Self.drawRamp, done)
+                return ((at - (done - ramp)) / ramp).clamped(to: 0...1)
+            }
+        }
+
         for op in ops {
             switch op {
             case let .stroke(points, closed, width, cap, color):
@@ -821,17 +958,29 @@ public struct Shape: Sendable, Equatable {
                 }
                 done += l
             case let .fill(points, color):
-                let a: Float
-                if total <= 0 {
-                    a = t
-                } else if done <= 0 {
-                    a = 1.0
-                } else {
-                    let ramp = min(Self.drawRamp, done)
-                    a = ((at - (done - ramp)) / ramp).clamped(to: 0...1)
-                }
+                let a = fillFadeAlpha()
                 if a > 0 {
                     outOps.append(.fill(points: points, color: color.scaleAlpha(a)))
+                }
+            case let .fillCompound(contours, rule, color):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.fillCompound(contours: contours, rule: rule, color: color.scaleAlpha(a)))
+                }
+            case let .fillArea(area, color):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.fillArea(area: area, color: color.scaleAlpha(a)))
+                }
+            case let .rect(r, radii, color):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.rect(rect: r, radii: radii, color: color.scaleAlpha(a)))
+                }
+            case let .tris(points, colors):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.tris(points: points, colors: colors.map { $0.scaleAlpha(a) }))
                 }
             }
         }
@@ -842,6 +991,14 @@ public struct Shape: Sendable, Equatable {
         copy.trimStart = s
         copy.trimEnd = t
         return copy
+    }
+
+    /// Compound polygon triangulation forwarding to `ShapeTriangulate.triangulateCompound`.
+    public static func triangulateCompound(
+        _ contours: [[Vec2]],
+        rule: FillRule = .nonZero
+    ) -> (vertices: [Vec2], triangles: [([Int], UInt8)]) {
+        ShapeTriangulate.triangulateCompound(contours, rule: rule)
     }
 
     private static func slicePolyline(_ points: [Vec2], from: Float, to: Float) -> [Vec2] {

@@ -383,16 +383,17 @@ public struct GrowTrack: Sendable, Equatable {
             let foldLeft = abs(target - h)
             let riding: Bool
             if case .riding = lift { riding = true } else { riding = false }
+            let depth = linearEdge ? 2.5 * foldLeft : 1.5 * foldLeft
             let foldAim: Float = (foldLeft > 0.25 && !riding)
-                ? Swift.min(featherOpt ?? edge.maskMax, 1.5 * foldLeft)
+                ? Swift.min(featherOpt ?? edge.maskMax, depth)
                 : 0.0
-            if foldAim > mask {
-                mask = Swift.min(mask + Growth.foldFeatherGrow * dt, foldAim)
-            } else {
+            if foldAim <= mask || linearEdge {
                 mask = foldAim
+            } else {
+                mask = Swift.min(mask + Growth.foldFeatherGrow * dt, foldAim)
             }
         } else if aimMask > mask {
-            mask = Swift.min(mask + Growth.Caps.maskGrow * dt, aimMask)
+            mask = linearEdge ? aimMask : Swift.min(mask + Growth.Caps.maskGrow * dt, aimMask)
         } else {
             mask = Swift.max(mask - edge.shrink * dt, aimMask)
         }

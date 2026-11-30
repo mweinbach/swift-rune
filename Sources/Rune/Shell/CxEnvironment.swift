@@ -72,6 +72,7 @@ public struct ViewDefaults: Sendable, Equatable {
     internal var textForeground: Color { foreground ?? .white }
     public var focusRing: Outline?
     public var help: HelpLook?
+    public var pressCursor: Cursor?
     public var webFocus: Bool = false
     public var forceFocusRings: Bool = false
 
@@ -79,12 +80,14 @@ public struct ViewDefaults: Sendable, Equatable {
         foreground: Color? = nil,
         focusRing: Outline? = nil,
         help: HelpLook? = nil,
+        pressCursor: Cursor? = nil,
         webFocus: Bool = false,
         forceFocusRings: Bool = false
     ) {
         self.foreground = foreground
         self.focusRing = focusRing
         self.help = help
+        self.pressCursor = pressCursor
         self.webFocus = webFocus
         self.forceFocusRings = forceFocusRings
     }
@@ -170,6 +173,7 @@ public enum PrimaryPointer: Sendable, Equatable, Hashable {
 
 struct CxEnvironmentState {
     var titlebarInset: Float = 0.0
+    var fullScreenTopInset: Float = 0.0
     var chrome: ChromeInsets = .zero
     var captionColor: Color? = nil
     var defaults: ViewDefaults = ViewDefaults()
@@ -177,15 +181,29 @@ struct CxEnvironmentState {
     var systemAccent: SystemAccent = .default
     var systemContrast: SystemContrast? = nil
     var systemIncreasedContrast: Bool = false
+    var systemReducedTransparency: Bool = false
+    var systemTextScale: Float = 1.0
     var systemScrollBars: SystemScrollBars = .default
     var systemReducedMotion: Bool = false
+    var systemLanguages: [String] = []
+    var locale: String? = nil
     var safeAreaInsets: SIMD4<Float> = .zero
+    var keyboardInset: Float = 0.0
     var primaryPointer: PrimaryPointer = .hover
+    var pointerLocked: Bool = false
+    var isMaximized: Bool = false
+    var isFullScreen: Bool = false
+    var windowBackdrop: WindowBackdrop = .none
+    var supportedBackdrops: Set<WindowBackdrop> = []
+    var rendererKind: RendererKind = .gpu
+    var wmState: WindowManagerState = .default
     var reducedMotionOverride: Bool? = nil
     var timeScale: Float = 1.0
     var zoom: Float = 1.0
     var caret: (keyPath: String, rect: [Float])? = nil
     var selectionRects: [[Float]] = []
+    var fieldSelectionRects: [String: [[Float]]] = [:]
+    var anchorPlacements: [String: (side: Side, align: Align)] = [:]
     var markedTexts: [SelectionMark] = []
     var reads = CxReadsLog()
 }
@@ -203,6 +221,7 @@ struct RuntimeShellSettings {
     var viewDefaults: ViewDefaults = ViewDefaults()
     var captionColor: Color? = nil
     var titlebarInset: Float = 0.0
+    var fullScreenTopInset: Float = 0.0
     /// What the native window's controls take of the titlebar, in window points, as the host
     /// last set it (`Runtime::set_chrome_insets`); `nil` until a host sets it, when the
     /// headless derivation from `App::titlebar` stands in (`Runtime::headless_chrome`).
@@ -215,14 +234,28 @@ struct RuntimeShellSettings {
     var systemAccent: SystemAccent = .default
     var systemContrast: SystemContrast? = nil
     var systemIncreasedContrast: Bool = false
+    var systemReducedTransparency: Bool = false
+    var systemTextScale: Float = 1.0
+    var systemLanguages: [String] = []
+    var languagesGen: UInt64 = 0
     var scrollBarsState: SystemScrollBars = .default
     var safeAreaInsets: SIMD4<Float> = .zero
+    var keyboardInset: Float = 0.0
     var primaryPointer: PrimaryPointer = .hover
+    var pointerLocked: Bool = false
+    var isMaximized: Bool = false
+    var isFullScreen: Bool = false
+    var windowBackdrop: WindowBackdrop = .none
+    var supportedBackdrops: Set<WindowBackdrop> = []
+    var rendererKind: RendererKind = .gpu
+    var wmState: WindowManagerState = .default
     var fullKeyboardAccess: Bool = true
     var caretReadByView: Bool = false
     var lastCommittedCaret: (keyPath: String, rect: [Float])? = nil
     var selectionRectsReadByView: Bool = false
     var lastCommittedSelectionRects: [[Float]] = []
+    var lastCommittedFieldSelectionRects: [String: [[Float]]] = [:]
+    var lastCommittedAnchorPlacements: [String: (side: Side, align: Align)] = [:]
 
     init(viewport: Vec2 = .zero, pixelScale: Float = 2.0, reducedMotion: Bool = false) {
         self.zoomState = ZoomState(k: 1.0, window: viewport, windowScale: max(pixelScale, 0.5))
@@ -470,6 +503,94 @@ extension Cx {
     public mutating func zoom(_ k: Float) {
         envState.zoom = ZoomState.clamp(k)
     }
+
+    /// Top inset reserved in macOS fullscreen for the menu bar/notch (`Cx::full_screen_top_inset`).
+    public func fullScreenTopInset() -> Float {
+        envState.fullScreenTopInset
+    }
+
+    /// Negotiated window decoration mode (`Cx::decoration_mode`).
+    public func decorationMode() -> DecorationMode {
+        envState.wmState.decorationMode
+    }
+
+    /// Which window edges are tiled by the window manager, if reported (`Cx::tiled_edges`).
+    public func tiledEdges() -> TiledEdges? {
+        envState.wmState.tiledEdges
+    }
+
+    /// Advertised window manager capabilities (`Cx::window_actions`).
+    public func windowActions() -> WindowActions {
+        envState.wmState.actions
+    }
+
+    /// Whether the window is currently maximized (`Cx::is_maximized`).
+    public func isMaximized() -> Bool {
+        envState.isMaximized
+    }
+
+    /// Whether the window is currently fullscreen (`Cx::is_full_screen`).
+    public func isFullScreen() -> Bool {
+        envState.isFullScreen
+    }
+
+    /// Current behind-window backdrop material (`Cx::window_backdrop`).
+    public func windowBackdrop() -> WindowBackdrop {
+        envState.windowBackdrop
+    }
+
+    /// Whether the active platform/window supports `backdrop` (`Cx::window_backdrop_supported`).
+    public func windowBackdropSupported(_ backdrop: WindowBackdrop) -> Bool {
+        backdrop == .none || envState.supportedBackdrops.contains(backdrop)
+    }
+
+    /// Active renderer backend (`.gpu` or `.cpu`, `Cx::renderer_kind`).
+    public func rendererKind() -> RendererKind {
+        envState.rendererKind
+    }
+
+    /// Default cursor shown over pressable elements that do not set `.cursor(...)` (`Cx::press_cursor`).
+    public mutating func pressCursor(_ cursor: Cursor) {
+        envState.defaults.pressCursor = cursor
+    }
+
+    /// Soft keyboard inset from the bottom of the window in points (`Cx::keyboard_inset`).
+    public func keyboardInset() -> Float {
+        envState.keyboardInset
+    }
+
+    /// System "Reduce transparency" accessibility preference (`Cx::system_reduced_transparency`).
+    public func systemReducedTransparency() -> Bool {
+        envState.systemReducedTransparency
+    }
+
+    /// System preferred font scale multiplier (`Cx::system_text_scale`, `1.0` default).
+    public func systemTextScale() -> Float {
+        envState.systemTextScale
+    }
+
+    /// Whether pointer lock is currently active (`Cx::pointer_locked`).
+    public func pointerLocked() -> Bool {
+        envState.pointerLocked
+    }
+
+    /// Ordered BCP-47 system preferred languages (`Cx::system_languages`).
+    public func systemLanguages() -> [String] {
+        envState.systemLanguages
+    }
+
+    /// Active primary BCP-47 locale tag, if known (`Cx::locale`).
+    public func locale() -> String? {
+        envState.locale ?? envState.systemLanguages.first
+    }
+
+    /// Selection highlight rects for the text input `key` in window points (`Cx::field_selection_rects`).
+    public func fieldSelectionRects(_ key: String) -> [[Float]] {
+        let local = envState.fieldSelectionRects[key] ?? []
+        let boxes = MemoScope.isInsideMemo ? MemoScope.readFieldSelectionRects(key, fallback: local) : local
+        envState.reads.layoutReads.append(.fieldSelectionRects(key: key, boxes: boxes))
+        return boxes
+    }
 }
 
 /// Checks whether `key` matches any segment of the focused field's `keyPath` (`cx::caret_of`).
@@ -704,4 +825,130 @@ extension Runtime {
 
     /// Last committed `Cx::set_titlebar` / `Cx::titlebar_height`.
     public var viewTitlebarOverride: TitlebarSet { cxSettings.titlebarOverride }
+
+    /// Updates the host's BCP-47 preferred language list (`Runtime::set_system_languages`).
+    public func setSystemLanguages(_ languages: [String]) {
+        if languages != cxSettings.systemLanguages {
+            cxSettings.systemLanguages = languages
+            cxSettings.languagesGen &+= 1
+            markNeedsCommit()
+        }
+    }
+
+    public func systemLanguages() -> [String] { cxSettings.systemLanguages }
+
+    /// Updates the system preferred text scale multiplier (`Runtime::set_system_text_scale`).
+    public func setSystemTextScale(_ scale: Float) {
+        let clamped = (scale.isFinite && scale > 0) ? scale : 1.0
+        if clamped != cxSettings.systemTextScale {
+            cxSettings.systemTextScale = clamped
+            markNeedsCommit()
+        }
+    }
+
+    public func systemTextScale() -> Float { cxSettings.systemTextScale }
+
+    /// Updates the system "Reduce transparency" preference (`Runtime::set_system_reduced_transparency`).
+    public func setSystemReducedTransparency(_ reduced: Bool) {
+        if reduced != cxSettings.systemReducedTransparency {
+            cxSettings.systemReducedTransparency = reduced
+            markNeedsCommit()
+        }
+    }
+
+    public func systemReducedTransparency() -> Bool { cxSettings.systemReducedTransparency }
+
+    /// Updates reported fullscreen state (`Runtime::set_full_screen`).
+    public func setFullScreenState(_ fullScreen: Bool) {
+        if fullScreen != cxSettings.isFullScreen {
+            cxSettings.isFullScreen = fullScreen
+            markNeedsCommit()
+        }
+    }
+
+    public func isFullScreen() -> Bool { cxSettings.isFullScreen }
+
+    /// Updates reported maximized state (`Runtime::set_maximized`).
+    public func setMaximizedState(_ maximized: Bool) {
+        if maximized != cxSettings.isMaximized {
+            cxSettings.isMaximized = maximized
+            markNeedsCommit()
+        }
+    }
+
+    public func isMaximized() -> Bool { cxSettings.isMaximized }
+
+    /// Updates macOS fullscreen top menu bar/notch inset (`Runtime::set_full_screen_top_inset`).
+    public func setFullScreenTopInset(_ points: Float) {
+        let clamped = points.isFinite ? max(0, points) : 0
+        if clamped != cxSettings.fullScreenTopInset {
+            cxSettings.fullScreenTopInset = clamped
+            markNeedsCommit()
+        }
+    }
+
+    public func fullScreenTopInset() -> Float { cxSettings.fullScreenTopInset }
+
+    /// Updates negotiated window manager decoration/tiling/action state (`Runtime::set_wm_state`).
+    public func setWindowManagerState(_ state: WindowManagerState) {
+        if state != cxSettings.wmState {
+            cxSettings.wmState = state
+            markNeedsCommit()
+        }
+    }
+
+    public func windowManagerState() -> WindowManagerState { cxSettings.wmState }
+
+    /// Updates active window backdrop material (`Runtime::set_window_backdrop`).
+    public func setWindowBackdrop(_ backdrop: WindowBackdrop) {
+        if backdrop != cxSettings.windowBackdrop {
+            cxSettings.windowBackdrop = backdrop
+            markNeedsCommit()
+        }
+    }
+
+    public func windowBackdrop() -> WindowBackdrop { cxSettings.windowBackdrop }
+
+    /// Updates supported window backdrop set advertised by the host.
+    public func setSupportedWindowBackdrops(_ backdrops: Set<WindowBackdrop>) {
+        if backdrops != cxSettings.supportedBackdrops {
+            cxSettings.supportedBackdrops = backdrops
+            markNeedsCommit()
+        }
+    }
+
+    public func windowBackdropSupported(_ backdrop: WindowBackdrop) -> Bool {
+        backdrop == .none || cxSettings.supportedBackdrops.contains(backdrop)
+    }
+
+    /// Updates active renderer backend kind (`.gpu` or `.cpu`, `Runtime::set_renderer_kind`).
+    public func setRendererKind(_ kind: RendererKind) {
+        if kind != cxSettings.rendererKind {
+            cxSettings.rendererKind = kind
+            markNeedsCommit()
+        }
+    }
+
+    public func rendererKind() -> RendererKind { cxSettings.rendererKind }
+
+    /// Updates soft keyboard bottom inset in points (`Runtime::set_keyboard_inset`).
+    public func setKeyboardInset(_ points: Float) {
+        let clamped = points.isFinite ? max(0, points) : 0
+        if clamped != cxSettings.keyboardInset {
+            cxSettings.keyboardInset = clamped
+            markNeedsCommit()
+        }
+    }
+
+    public func keyboardInset() -> Float { cxSettings.keyboardInset }
+
+    /// Updates pointer-lock state (`Runtime::set_pointer_locked`).
+    public func setPointerLocked(_ locked: Bool) {
+        if locked != cxSettings.pointerLocked {
+            cxSettings.pointerLocked = locked
+            markNeedsCommit()
+        }
+    }
+
+    public func pointerLocked() -> Bool { cxSettings.pointerLocked }
 }

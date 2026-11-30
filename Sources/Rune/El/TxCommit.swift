@@ -109,19 +109,28 @@ public struct ScrollRevealRequest: Sendable, Equatable {
     }
 }
 
-/// Offset or anchored scroll request (`Tx.scrollTo`, `Tx.scrollToX`, `Tx.scrollKeyTo`, etc.).
+/// Offset or anchored scroll request (`Tx.scrollTo`, `Tx.scrollToX`, `Tx.scrollKeyTo`, `Tx.scrollKeyCenterAt`, etc.).
 public struct ScrollOffsetRequest: Sendable, Equatable {
     public var key: String
     public var x: Float?
     public var y: Float?
     public var glide: Spring?
     public var anchor: Bool
+    public var centerAnchor: Bool
 
-    public init(key: String, x: Float? = nil, y: Float? = nil, glide: Spring? = nil, anchor: Bool = false) {
+    public init(
+        key: String,
+        x: Float? = nil,
+        y: Float? = nil,
+        glide: Spring? = nil,
+        anchor: Bool = false,
+        centerAnchor: Bool = false
+    ) {
         self.key = key
         self.x = x
         self.y = y
         self.glide = glide
         self.anchor = anchor
+        self.centerAnchor = centerAnchor
     }
 }

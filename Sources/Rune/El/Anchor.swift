@@ -28,6 +28,8 @@ public struct Anchor: Sendable, Equatable, Codable {
     public var unscaled: Bool
     /// `El.anchoredRound`: round placed coordinates to whole points.
     public var round: Bool
+    /// `El.anchoredIn`: optional boundary container key to keep the overlay inside instead of the full window.
+    public var boundaryKey: String?
 
     public init(
         key: String,
@@ -36,7 +38,8 @@ public struct Anchor: Sendable, Equatable, Codable {
         gap: Float = 0,
         fit: Bool = false,
         unscaled: Bool = false,
-        round: Bool = false
+        round: Bool = false,
+        boundaryKey: String? = nil
     ) {
         self.key = key
         self.side = side
@@ -45,6 +48,7 @@ public struct Anchor: Sendable, Equatable, Codable {
         self.fit = fit
         self.unscaled = unscaled
         self.round = round
+        self.boundaryKey = boundaryKey
     }
 }
 
@@ -192,6 +196,46 @@ public func anchorRect(
         align: align,
         gap: gap,
         window: (window.x, window.y)
+    )
+    return MotionRect(left: r[0], top: r[1], right: r[2], bottom: r[3])
+}
+
+/// Pure anchor placement bounded to an arbitrary rectangle `bounds` (`[x0, y0, x1, y1]`)
+/// instead of `[0, 0, windowW, windowH]` (`crates/rune/src/el/anchor.rs::anchor_rect_in`).
+public func anchorRectIn(
+    _ trigger: [Float],
+    size: (Float, Float),
+    side: Side,
+    align: Align,
+    gap: Float,
+    bounds: [Float]
+) -> [Float] {
+    precondition(trigger.count >= 4 && bounds.count >= 4, "anchorRectIn requires 4-component rects [x0, y0, x1, y1]")
+    let ox = bounds[0]
+    let oy = bounds[1]
+    let bw = max(0, bounds[2] - bounds[0])
+    let bh = max(0, bounds[3] - bounds[1])
+    let shiftedTrigger = [trigger[0] - ox, trigger[1] - oy, trigger[2] - ox, trigger[3] - oy]
+    let local = anchorRect(shiftedTrigger, size: size, side: side, align: align, gap: gap, window: (bw, bh))
+    return [local[0] + ox, local[1] + oy, local[2] + ox, local[3] + oy]
+}
+
+/// `MotionRect` / `Vec2` overload of `anchorRectIn`.
+public func anchorRectIn(
+    trigger: MotionRect,
+    size: Vec2,
+    side: Side,
+    align: Align,
+    gap: Float,
+    bounds: MotionRect
+) -> MotionRect {
+    let r = anchorRectIn(
+        [trigger.left, trigger.top, trigger.right, trigger.bottom],
+        size: (size.x, size.y),
+        side: side,
+        align: align,
+        gap: gap,
+        bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom]
     )
     return MotionRect(left: r[0], top: r[1], right: r[2], bottom: r[3])
 }

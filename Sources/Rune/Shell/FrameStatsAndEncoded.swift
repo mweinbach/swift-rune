@@ -1014,6 +1014,10 @@ public struct WindowOptions: Sendable, Equatable {
     public var visible: Bool
     public var position: (Int32, Int32)?
     public var physicalSize: (UInt32, UInt32)?
+    public var aspectRatio: (Float, Float)?
+    public var resizeAnchor: ResizeAnchor
+    public var colorScheme: ColorScheme
+    public var windowBackdrop: WindowBackdrop
 
     public init(
         minSize: Vec2? = nil,
@@ -1028,7 +1032,11 @@ public struct WindowOptions: Sendable, Equatable {
         clickThrough: Bool = false,
         visible: Bool = true,
         position: (Int32, Int32)? = nil,
-        physicalSize: (UInt32, UInt32)? = nil
+        physicalSize: (UInt32, UInt32)? = nil,
+        aspectRatio: (Float, Float)? = nil,
+        resizeAnchor: ResizeAnchor = .topLeft,
+        colorScheme: ColorScheme = .system,
+        windowBackdrop: WindowBackdrop = .none
     ) {
         self.minSize = minSize
         self.maxSize = maxSize
@@ -1043,6 +1051,10 @@ public struct WindowOptions: Sendable, Equatable {
         self.visible = visible
         self.position = position
         self.physicalSize = physicalSize
+        self.aspectRatio = aspectRatio
+        self.resizeAnchor = resizeAnchor
+        self.colorScheme = colorScheme
+        self.windowBackdrop = windowBackdrop
     }
 
     public static func == (lhs: WindowOptions, rhs: WindowOptions) -> Bool {
@@ -1060,7 +1072,12 @@ public struct WindowOptions: Sendable, Equatable {
             lhs.position?.0 == rhs.position?.0 &&
             lhs.position?.1 == rhs.position?.1 &&
             lhs.physicalSize?.0 == rhs.physicalSize?.0 &&
-            lhs.physicalSize?.1 == rhs.physicalSize?.1
+            lhs.physicalSize?.1 == rhs.physicalSize?.1 &&
+            lhs.aspectRatio?.0 == rhs.aspectRatio?.0 &&
+            lhs.aspectRatio?.1 == rhs.aspectRatio?.1 &&
+            lhs.resizeAnchor == rhs.resizeAnchor &&
+            lhs.colorScheme == rhs.colorScheme &&
+            lhs.windowBackdrop == rhs.windowBackdrop
     }
 
     /// A hidden, retained launcher (`WindowOptions::launcher_panel`).
@@ -1080,6 +1097,11 @@ public struct WindowOptions: Sendable, Equatable {
     /// Attach AppKit-specific window properties.
     public func macos(_ native: MacWindowOptions) -> ConfiguredWindowOptions {
         ConfiguredWindowOptions(options: self, native: native)
+    }
+
+    /// Attach Windows-specific window properties (`WindowOptions::windows`).
+    public func windows(_ windows: WindowsWindowOptions) -> ConfiguredWindowOptions {
+        ConfiguredWindowOptions(options: self, native: MacWindowOptions(), windows: windows)
     }
 
     /// One transparent, borderless, topmost, click-through overlay covering `display`.
@@ -1157,6 +1179,11 @@ public struct MacWindowOptions: Sendable, Equatable, Codable {
     public var launcher: Bool
     public var cornerRadius: Float?
     public var isCornerCurveCircular: Bool
+    public var colorSpace: MacColorSpace
+    public var acceptsFirstMouse: Bool?
+    public var representedFile: String?
+    public var titleFromFile: Bool?
+    public var documentEdited: Bool?
 
     public init(
         fullSizeContentView: Bool = false,
@@ -1171,7 +1198,12 @@ public struct MacWindowOptions: Sendable, Equatable, Codable {
         nonactivatingPanel: Bool = false,
         launcher: Bool = false,
         cornerRadius: Float? = nil,
-        isCornerCurveCircular: Bool = false
+        isCornerCurveCircular: Bool = false,
+        colorSpace: MacColorSpace = .srgb,
+        acceptsFirstMouse: Bool? = nil,
+        representedFile: String? = nil,
+        titleFromFile: Bool? = nil,
+        documentEdited: Bool? = nil
     ) {
         self.fullSizeContentView = fullSizeContentView
         self.titlebarAppearsTransparent = titlebarAppearsTransparent
@@ -1186,6 +1218,11 @@ public struct MacWindowOptions: Sendable, Equatable, Codable {
         self.launcher = launcher
         self.cornerRadius = cornerRadius
         self.isCornerCurveCircular = isCornerCurveCircular
+        self.colorSpace = colorSpace
+        self.acceptsFirstMouse = acceptsFirstMouse
+        self.representedFile = representedFile
+        self.titleFromFile = titleFromFile
+        self.documentEdited = documentEdited
     }
 
     public func nonactivatingPanel(_ enabled: Bool) -> MacWindowOptions {
@@ -1232,20 +1269,50 @@ public struct MacWindowOptions: Sendable, Equatable, Codable {
         copy.isCornerCurveCircular = true
         return copy
     }
+
+    public func colorSpace(_ space: MacColorSpace) -> MacWindowOptions {
+        var copy = self; copy.colorSpace = space; return copy
+    }
+
+    public func acceptsFirstMouse(_ enabled: Bool) -> MacWindowOptions {
+        var copy = self; copy.acceptsFirstMouse = enabled; return copy
+    }
+
+    public func representedFile(_ path: String?) -> MacWindowOptions {
+        var copy = self; copy.representedFile = path; return copy
+    }
+
+    public func titleFromFile(_ enabled: Bool) -> MacWindowOptions {
+        var copy = self; copy.titleFromFile = enabled; return copy
+    }
+
+    public func documentEdited(_ edited: Bool) -> MacWindowOptions {
+        var copy = self; copy.documentEdited = edited; return copy
+    }
 }
 
-/// Combined window + macOS options (`rune::ConfiguredWindowOptions`).
+/// Combined window + macOS + Windows options (`rune::ConfiguredWindowOptions`).
 public struct ConfiguredWindowOptions: Sendable, Equatable {
     public var options: WindowOptions
     public var native: MacWindowOptions
+    public var windows: WindowsWindowOptions
 
-    public init(options: WindowOptions = WindowOptions(), native: MacWindowOptions = MacWindowOptions()) {
+    public init(
+        options: WindowOptions = WindowOptions(),
+        native: MacWindowOptions = MacWindowOptions(),
+        windows: WindowsWindowOptions = .default
+    ) {
         self.options = options
         self.native = native
+        self.windows = windows
     }
 
     public func macos(_ amend: (MacWindowOptions) -> MacWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions(options: options, native: amend(native))
+        ConfiguredWindowOptions(options: options, native: amend(native), windows: windows)
+    }
+
+    public func windows(_ amend: (WindowsWindowOptions) -> WindowsWindowOptions) -> ConfiguredWindowOptions {
+        ConfiguredWindowOptions(options: options, native: native, windows: amend(windows))
     }
 }
 

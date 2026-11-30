@@ -2057,6 +2057,7 @@ public struct MaterialDraw: Sendable, Equatable {
     public var radius: Float
     public var continuous: Bool
     public var opacity: Float
+    public var params: MaterialParams
 
     public init(
         id: UInt64,
@@ -2065,7 +2066,8 @@ public struct MaterialDraw: Sendable, Equatable {
         rect: MotionRect,
         radius: Float = 0,
         continuous: Bool = true,
-        opacity: Float = 1.0
+        opacity: Float = 1.0,
+        params: MaterialParams = .default
     ) {
         self.id = id
         self.material = material
@@ -2074,6 +2076,7 @@ public struct MaterialDraw: Sendable, Equatable {
         self.radius = radius
         self.continuous = continuous
         self.opacity = opacity
+        self.params = params
     }
 
     /// Converts physical-pixel `rect` and `radius` to logical points for AppKit hosting.
@@ -2091,7 +2094,8 @@ public struct MaterialDraw: Sendable, Equatable {
             ),
             radius: radius / s,
             continuous: continuous,
-            opacity: opacity
+            opacity: opacity,
+            params: params
         )
     }
 
@@ -2341,9 +2345,25 @@ public struct AppDirs: Sendable, Equatable {
         return resolveWithHome(appId: appId, homeURL: homeURL, lookup: nonEmpty, isRooted: false)
     }
 
-    /// Resolves the `config` base directory (`crate::dirs::config_base`), honoring `RUNE_DIRS_ROOT` even without `HOME`.
+    /// An absolute `XDG_CONFIG_HOME` from `lookup`, ignoring empty or relative values as the XDG spec requires (`rune_core::dirs::xdg_config_home`).
+    public static func xdgConfigHome(lookup: (String) -> String?) -> URL? {
+        guard let raw = lookup("XDG_CONFIG_HOME"), !raw.isEmpty, raw.hasPrefix("/") else {
+            return nil
+        }
+        return URL(fileURLWithPath: raw, isDirectory: true)
+    }
+
+    /// Resolves the `config` base directory (`crate::dirs::config_base`), honoring `RUNE_DIRS_ROOT` even without `HOME`,
+    /// and falling back to an absolute `XDG_CONFIG_HOME` on Linux/BSD when `HOME` is unset.
     internal static func configBase(lookup: (String) -> String?) -> URL? {
-        fromEnv(appId: "app", lookup: lookup)?.config.deletingLastPathComponent()
+        if let dir = fromEnv(appId: "app", lookup: lookup)?.config.deletingLastPathComponent() {
+            return dir
+        }
+        #if !os(macOS) && !os(iOS) && !os(Windows) && !os(WASI)
+        return xdgConfigHome(lookup: lookup)
+        #else
+        return nil
+        #endif
     }
 
     public static func resolve(appId: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> AppDirs {
@@ -2454,8 +2474,14 @@ public final class Prefs: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     public let path: URL?
+    private let keyedStore: KeyedStringStore?
 
-    public var isPersistent: Bool { path != nil }
+    public var isPersistent: Bool { path != nil || keyedStore != nil }
+
+    /// Key used by `StringStore`-backed `Prefs` (`rune.prefs.<sanitized app id>`).
+    public static func storeKey(forAppId appId: String) -> String {
+        "rune.prefs.\(AppDirs.sanitize(appId))"
+    }
 
     /// Resolves the root preferences directory via `lookup` (`prefs::config_dir`), returning `nil` if unconfigured.
     public static func configDir(lookup: (String) -> String?) -> URL? {
@@ -2466,24 +2492,38 @@ public final class Prefs: @unchecked Sendable {
     }
 
     public static func open(appId: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> Prefs {
+        #if os(WASI)
+        if let storage = LocalStorage.available() {
+            return inStore(storage, appId: appId)
+        }
+        #endif
         guard let dir = configDir(lookup: { environment[$0] }) else {
             return memory()
         }
         return at(dir.appendingPathComponent("\(AppDirs.sanitize(appId))/prefs.json"))
     }
 
+    /// Creates a `Prefs` backed by a `StringStore` under `rune.prefs.<appId>` (`rune_core::prefs::Prefs::in_store`).
+    public static func inStore(_ store: any StringStore, appId: String) -> Prefs {
+        let keyed = KeyedStringStore(store: store, appId: appId)
+        let prefs = Prefs(path: nil, keyedStore: keyed)
+        prefs.values = keyed.load()
+        return prefs
+    }
+
     public static func at(_ url: URL) -> Prefs {
-        let prefs = Prefs(path: url)
+        let prefs = Prefs(path: url, keyedStore: nil)
         prefs.loadFromDisk()
         return prefs
     }
 
     public static func memory() -> Prefs {
-        Prefs(path: nil)
+        Prefs(path: nil, keyedStore: nil)
     }
 
-    private init(path: URL?) {
+    private init(path: URL?, keyedStore: KeyedStringStore?) {
         self.path = path
+        self.keyedStore = keyedStore
     }
 
     private func loadFromDisk() {
@@ -2596,6 +2636,10 @@ public final class Prefs: @unchecked Sendable {
     }
 
     private func persist(_ snapshot: [String: Data]) throws {
+        if let keyedStore {
+            try keyedStore.save(snapshot)
+            return
+        }
         #if os(WASI)
         guard path == nil else { throw PrefsError.io("prefs files are unsupported on web") }
         #else
@@ -3254,7 +3298,10 @@ public struct OverlayOptions: Sendable, Equatable {
         self.macosLevel = nil
         self.modifierKeys = false
         self.animateReveal = false
+        self.contentSizing = .fixed
     }
+
+    public var contentSizing: ContentSizing = .fixed
 
     public init(
         placement: OverlayPlacement? = nil,
@@ -3273,7 +3320,8 @@ public struct OverlayOptions: Sendable, Equatable {
         srgbBlend: Bool = true,
         macosLevel: Int? = nil,
         modifierKeys: Bool = false,
-        animateReveal: Bool = false
+        animateReveal: Bool = false,
+        contentSizing: ContentSizing = .fixed
     ) {
         self.placement = placement ?? .edge(.top, margin: 16)
         self.legacyPlacement = placement
@@ -3293,6 +3341,7 @@ public struct OverlayOptions: Sendable, Equatable {
         self.macosLevel = macosLevel
         self.modifierKeys = modifierKeys
         self.animateReveal = animateReveal
+        self.contentSizing = contentSizing
     }
 
     public var resolvedPlacement: OverlayPlacement? {

@@ -563,6 +563,7 @@ public enum HTMLCSSExporter {
         case .fraction(let f): return "\(num(f * 100.0))%"
         case .minContent: return "min-content"
         case .maxContent: return "max-content"
+        case .fitContent: return "fit-content"
         case .fitContentPx, .fitContentPercent: return nil
         }
     }
@@ -997,6 +998,31 @@ public enum HTMLCSSExporter {
                 let capName = (cap == .round) ? "round" : "butt"
                 out +=
                     "<\(tag) fill=\"none\" stroke=\"\(color(c))\" stroke-width=\"\(num(width))\" stroke-linecap=\"\(capName)\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"\(pointsStr(pts))\"/>"
+            case let .fillCompound(contours, rule, c):
+                flushFill()
+                let ruleAttr = rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
+                let d = contours.map { "M" + pointsStr($0).replacingOccurrences(of: " ", with: "L") + "Z" }.joined()
+                out += "<path fill=\"\(color(c))\"\(ruleAttr) d=\"\(d)\"/>"
+            case let .fillArea(area, c):
+                flushFill()
+                let ruleAttr = area.rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
+                let d = area.contours.map { "M" + pointsStr($0).replacingOccurrences(of: " ", with: "L") + "Z" }.joined()
+                out += "<path fill=\"\(color(c))\"\(ruleAttr) d=\"\(d)\"/>"
+            case let .rect(r, radii, c):
+                flushFill()
+                if r.count >= 4 {
+                    let rx = radii.first ?? 0
+                    let rAttr = rx > 0 ? " rx=\"\(num(rx))\"" : ""
+                    out += "<rect x=\"\(num(r[0]))\" y=\"\(num(r[1]))\" width=\"\(num(r[2]))\" height=\"\(num(r[3]))\"\(rAttr) fill=\"\(color(c))\"/>"
+                }
+            case let .tris(pts, colors):
+                flushFill()
+                let count = pts.count / 3
+                for t in 0..<count {
+                    let c = colors[min(t, colors.count - 1)]
+                    let triPts = [pts[t * 3], pts[t * 3 + 1], pts[t * 3 + 2]]
+                    out += "<polygon fill=\"\(color(c))\" points=\"\(pointsStr(triPts))\"/>"
+                }
             }
         }
         flushFill()

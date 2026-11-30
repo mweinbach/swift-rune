@@ -60,17 +60,33 @@ public struct MemoElementGeometry: Sendable, Equatable {
     public var windowRect: MotionRect
     public var caretRect: MotionRect?
     public var selectionBoxes: [[Float]]?
+    public var anchorPlacement: (side: Side, align: Align)?
+    public var fieldSelectionBoxes: [[Float]]?
 
     public init(
         rect: MotionRect,
         windowRect: MotionRect? = nil,
         caretRect: MotionRect? = nil,
-        selectionBoxes: [[Float]]? = nil
+        selectionBoxes: [[Float]]? = nil,
+        anchorPlacement: (side: Side, align: Align)? = nil,
+        fieldSelectionBoxes: [[Float]]? = nil
     ) {
         self.rect = rect
         self.windowRect = windowRect ?? rect
         self.caretRect = caretRect
         self.selectionBoxes = selectionBoxes
+        self.anchorPlacement = anchorPlacement
+        self.fieldSelectionBoxes = fieldSelectionBoxes
+    }
+
+    public static func == (lhs: MemoElementGeometry, rhs: MemoElementGeometry) -> Bool {
+        lhs.rect == rhs.rect
+            && lhs.windowRect == rhs.windowRect
+            && lhs.caretRect == rhs.caretRect
+            && lhs.selectionBoxes == rhs.selectionBoxes
+            && lhs.anchorPlacement?.side == rhs.anchorPlacement?.side
+            && lhs.anchorPlacement?.align == rhs.anchorPlacement?.align
+            && lhs.fieldSelectionBoxes == rhs.fieldSelectionBoxes
     }
 }
 
@@ -84,28 +100,61 @@ final class MemoGeometry {
 
     private let resolve: (Query) -> MotionRect?
     private let selection: () -> [[Float]]?
+    private let resolveAnchor: (String) -> (Side, Align)?
+    private let resolveFieldSelection: (String) -> [[Float]]?
     private var answers: [Query: MotionRect?] = [:]
+    private var anchorAnswers: [String: (Side, Align)?] = [:]
+    private var fieldSelectionAnswers: [String: [[Float]]?] = [:]
     private lazy var selectionAnswer = selection()
 
-    init(resolve: @escaping (Query) -> MotionRect?, selection: @escaping () -> [[Float]]?) {
+    init(
+        resolve: @escaping (Query) -> MotionRect?,
+        selection: @escaping () -> [[Float]]?,
+        anchorPlacement: @escaping (String) -> (Side, Align)? = { _ in nil },
+        fieldSelection: @escaping (String) -> [[Float]]? = { _ in nil }
+    ) {
         self.resolve = resolve
         self.selection = selection
+        self.resolveAnchor = anchorPlacement
+        self.resolveFieldSelection = fieldSelection
     }
 
     convenience init(_ geometry: [String: MemoElementGeometry] = [:]) {
-        self.init(resolve: { query in
-            switch query {
-            case .layout(let key): return geometry[key]?.rect
-            case .window(let key): return geometry[key]?.windowRect
-            case .caret(let key): return geometry[key]?.caretRect
-            }
-        }, selection: { geometry[MemoScope.selectionRectsKey]?.selectionBoxes })
+        self.init(
+            resolve: { query in
+                switch query {
+                case .layout(let key): return geometry[key]?.rect
+                case .window(let key): return geometry[key]?.windowRect
+                case .caret(let key): return geometry[key]?.caretRect
+                }
+            },
+            selection: { geometry[MemoScope.selectionRectsKey]?.selectionBoxes },
+            anchorPlacement: { key in
+                guard let p = geometry[key]?.anchorPlacement else { return nil }
+                return (p.side, p.align)
+            },
+            fieldSelection: { key in geometry[key]?.fieldSelectionBoxes }
+        )
     }
 
     subscript(_ query: Query) -> MotionRect? {
         if let answer = answers[query] { return answer }
         let answer = resolve(query)
         answers.updateValue(answer, forKey: query)
+        return answer
+    }
+
+    func anchorPlacement(for key: String) -> (Side, Align)? {
+        if let answer = anchorAnswers[key] { return answer }
+        let answer = resolveAnchor(key)
+        anchorAnswers.updateValue(answer, forKey: key)
+        return answer
+    }
+
+    func fieldSelection(for key: String) -> [[Float]]? {
+        if let answer = fieldSelectionAnswers[key] { return answer }
+        let answer = resolveFieldSelection(key)
+        fieldSelectionAnswers.updateValue(answer, forKey: key)
         return answer
     }
 
@@ -119,8 +168,10 @@ public enum MemoRead: Sendable, Equatable {
     case windowLayout(key: String, rect: MotionRect?)
     case windowLayoutWith(key: String, tag: UInt64, matchesRect: @Sendable (MotionRect?) -> Bool)
     case layoutSize(key: String, size: Vec2?)
+    case anchorPlacement(key: String, side: Side?, align: Align?)
     case caret(key: String, rect: MotionRect?)
     case selectionRects(boxes: [[Float]])
+    case fieldSelectionRects(key: String, boxes: [[Float]])
     case tracked(cellId: UInt32, version: UInt64)
 
     public static func == (lhs: MemoRead, rhs: MemoRead) -> Bool {
@@ -130,8 +181,10 @@ public enum MemoRead: Sendable, Equatable {
         case let (.windowLayout(k1, r1), .windowLayout(k2, r2)): return k1 == k2 && r1 == r2
         case let (.windowLayoutWith(k1, t1, _), .windowLayoutWith(k2, t2, _)): return k1 == k2 && t1 == t2
         case let (.layoutSize(k1, s1), .layoutSize(k2, s2)): return k1 == k2 && s1 == s2
+        case let (.anchorPlacement(k1, s1, a1), .anchorPlacement(k2, s2, a2)): return k1 == k2 && s1 == s2 && a1 == a2
         case let (.caret(k1, r1), .caret(k2, r2)): return k1 == k2 && r1 == r2
         case let (.selectionRects(b1), .selectionRects(b2)): return b1 == b2
+        case let (.fieldSelectionRects(k1, b1), .fieldSelectionRects(k2, b2)): return k1 == k2 && b1 == b2
         case let (.tracked(c1, v1), .tracked(c2, v2)): return c1 == c2 && v1 == v2
         default: return false
         }
@@ -153,10 +206,16 @@ public enum MemoRead: Sendable, Equatable {
             return matchesRect(geometry[.window(key)])
         case .layoutSize(let key, let prev):
             return prev == geometry[.layout(key)]?.size
+        case .anchorPlacement(let key, let side, let align):
+            let cur = geometry.anchorPlacement(for: key)
+            return cur?.0 == side && cur?.1 == align
         case .caret(let key, let prev):
             return prev == geometry[.caret(key)]
         case .selectionRects(let boxes):
             let next = geometry.selectionBoxes ?? []
+            return !SelectionRectsMath.boxesMoved(boxes, next)
+        case .fieldSelectionRects(let key, let boxes):
+            let next = geometry.fieldSelection(for: key) ?? []
             return !SelectionRectsMath.boxesMoved(boxes, next)
         case .tracked(let cellId, let recordedVer):
             return TrackedIDGenerator.version(for: cellId) == recordedVer
@@ -184,8 +243,10 @@ public enum MemoRead: Sendable, Equatable {
         case let (.windowLayout(k1, _), .windowLayout(k2, _)): return k1 == k2
         case let (.windowLayoutWith(k1, _, _), .windowLayoutWith(k2, _, _)): return k1 == k2
         case let (.layoutSize(k1, _), .layoutSize(k2, _)): return k1 == k2
+        case let (.anchorPlacement(k1, _, _), .anchorPlacement(k2, _, _)): return k1 == k2
         case let (.caret(k1, _), .caret(k2, _)): return k1 == k2
         case (.selectionRects, .selectionRects): return true
+        case let (.fieldSelectionRects(k1, _), .fieldSelectionRects(k2, _)): return k1 == k2
         case let (.tracked(c1, _), .tracked(c2, _)): return c1 == c2
         default: return false
         }
@@ -245,7 +306,8 @@ enum MemoRegionWarningsStore {
         let keySeg = el.keyId ?? "#"
         let path = "\(parent)/\(keySeg)"
         let txtColorHex = el.textColor?.hex() ?? "default"
-        let txtDesc = el.plainText.map { "\"\($0)\"(\(txtColorHex),\(el.textStyle.size)/\(el.textStyle.weight))" } ?? "none"
+        let shownPlain = el.isSecure ? el.plainText.map { _ in "[redacted]" } : el.plainText
+        let txtDesc = shownPlain.map { "\"\($0)\"(\(txtColorHex),\(el.textStyle.size)/\(el.textStyle.weight))" } ?? "none"
         let roleDesc = el.role.rawValue
         out.append("\(path) \(roleDesc) bg=\(el.background.hex()) op=\(el.opacity) size=(\(el.layout.width),\(el.layout.height)) txt=\(txtDesc)")
         for child in el.children {
@@ -329,12 +391,16 @@ public enum MemoScope {
         scrollerOverlay: Bool = true,
         hoverNone: Bool = false,
         touchControls: Bool = false,
-        safeAreaInsets: SIMD4<Float> = .zero
+        safeAreaInsets: SIMD4<Float> = .zero,
+        reducedTransparency: Bool = false,
+        languagesGen: UInt64 = 0
     ) -> UInt64 {
         var h = Hasher()
         h.combine(systemDark)
         h.combine(pixelScale.bitPattern)
         h.combine(reducedMotion)
+        h.combine(reducedTransparency)
+        h.combine(languagesGen)
         h.combine(srgbBlend)
         h.combine(accent)
         h.combine(focusColor)
@@ -543,10 +609,55 @@ public enum MemoScope {
 
     static let selectionRectsKey = "\u{1}selection"
 
+    /// Builds a subtree-scoped lookup key (`layout_read::scoped_key`).
+    public static func scopedKey(_ scope: String, _ key: String) -> String {
+        scope.isEmpty ? key : "\(scope)\u{0}\(key)"
+    }
+
     static func readSelectionRects(fallback: [[Float]]) -> [[Float]] {
         let boxes = current?.geometry.selectionBoxes ?? fallback
         current?.record(.selectionRects(boxes: boxes))
         return boxes
+    }
+
+    static func readAnchorPlacement(_ key: String) -> (Side, Align)? {
+        let placement = current?.geometry.anchorPlacement(for: key)
+        current?.record(.anchorPlacement(key: key, side: placement?.0, align: placement?.1))
+        return placement
+    }
+
+    static func readFieldSelectionRects(_ key: String, fallback: [[Float]]) -> [[Float]] {
+        let boxes = current?.geometry.fieldSelection(for: key) ?? fallback
+        current?.record(.fieldSelectionRects(key: key, boxes: boxes))
+        return boxes
+    }
+
+    static func readLayoutIn(_ scope: String, _ key: String) -> [Float]? {
+        readLayout(scopedKey(scope, key))
+    }
+
+    static func readLayoutInWith<T: Equatable & Sendable>(
+        _ scope: String,
+        _ key: String,
+        _ transform: @escaping @Sendable ([Float]) -> T
+    ) -> T? {
+        readLayoutWith(scopedKey(scope, key), transform)
+    }
+
+    static func readLayoutSizeIn(_ scope: String, _ key: String) -> [Float]? {
+        readLayoutSize(scopedKey(scope, key))
+    }
+
+    static func readWindowLayoutIn(_ scope: String, _ key: String) -> [Float]? {
+        readWindowLayout(scopedKey(scope, key))
+    }
+
+    static func readWindowLayoutInWith<T: Equatable & Sendable>(
+        _ scope: String,
+        _ key: String,
+        _ transform: @escaping @Sendable ([Float]) -> T
+    ) -> T? {
+        readWindowLayoutWith(scopedKey(scope, key), transform)
     }
 }
 
@@ -601,6 +712,44 @@ public func windowLayoutWith<T: Equatable & Sendable>(
     _ transform: @escaping @Sendable ([Float]) -> T
 ) -> T? {
     MemoScope.readWindowLayoutWith(key, transform)
+}
+
+/// Subtree-scoped `layout(_:)` outside `Cx` (`rune::memo::layout_in`).
+public func layoutIn(_ scope: String, _ key: String) -> [Float]? {
+    MemoScope.readLayoutIn(scope, key)
+}
+
+/// Subtree-scoped `layoutWith(_:_:)` outside `Cx` (`rune::memo::layout_in_with`).
+public func layoutInWith<T: Equatable & Sendable>(
+    _ scope: String,
+    _ key: String,
+    _ transform: @escaping @Sendable ([Float]) -> T
+) -> T? {
+    MemoScope.readLayoutInWith(scope, key, transform)
+}
+
+/// Subtree-scoped `layoutSize(_:)` outside `Cx` (`rune::memo::layout_size_in`).
+public func layoutSizeIn(_ scope: String, _ key: String) -> [Float]? {
+    MemoScope.readLayoutSizeIn(scope, key)
+}
+
+/// Subtree-scoped `windowLayout(_:)` outside `Cx` (`rune::memo::window_layout_in`).
+public func windowLayoutIn(_ scope: String, _ key: String) -> [Float]? {
+    MemoScope.readWindowLayoutIn(scope, key)
+}
+
+/// Subtree-scoped `windowLayoutWith(_:_:)` outside `Cx` (`rune::memo::window_layout_in_with`).
+public func windowLayoutInWith<T: Equatable & Sendable>(
+    _ scope: String,
+    _ key: String,
+    _ transform: @escaping @Sendable ([Float]) -> T
+) -> T? {
+    MemoScope.readWindowLayoutInWith(scope, key, transform)
+}
+
+/// Resolved `(Side, Align)` placement of an anchored overlay outside `Cx` (`rune::memo::anchor_placement`).
+public func anchorPlacement(_ key: String) -> (Side, Align)? {
+    MemoScope.readAnchorPlacement(key)
 }
 
 public func caretRect(_ key: String) -> [Float]? {

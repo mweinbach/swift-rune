@@ -781,14 +781,14 @@ final class LinuxWindowSession<State> {
         appliedCursor = wanted
         let kind: Int
         switch wanted {
-        case .default: kind = RuneLinuxCursorDefault
+        case .default, .alias, .copy, .help, .progress, .wait: kind = RuneLinuxCursorDefault
         case .pointer, .grab, .grabbing: kind = RuneLinuxCursorHand
         case .text: kind = RuneLinuxCursorText
         case .notAllowed: kind = RuneLinuxCursorNo
-        case .move: kind = RuneLinuxCursorMove
-        case .resizeColumn: kind = RuneLinuxCursorColumn
-        case .resizeRow: kind = RuneLinuxCursorRow
-        case .crosshair, .cell, .zoomIn, .zoomOut: kind = RuneLinuxCursorCross
+        case .move, .allScroll: kind = RuneLinuxCursorMove
+        case .resizeColumn, .resizeEw, .resizeE, .resizeW: kind = RuneLinuxCursorColumn
+        case .resizeRow, .resizeNs, .resizeN, .resizeS: kind = RuneLinuxCursorRow
+        case .crosshair, .cell, .zoomIn, .zoomOut, .resizeNwse, .resizeNesw: kind = RuneLinuxCursorCross
         case .hidden: kind = RuneLinuxCursorHidden
         case .image(let image):
             if let metrics = try? image.decodedMetrics(),

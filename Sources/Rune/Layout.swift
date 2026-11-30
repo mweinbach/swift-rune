@@ -30,13 +30,14 @@ public enum Dimension: Sendable, Hashable, Codable {
     case fraction(Float)
     case minContent
     case maxContent
+    case fitContent
     case fitContentPx(Float)
     case fitContentPercent(Float)
 
     @inlinable
     public func resolve(against available: Float?) -> Float? {
         switch self {
-        case .auto, .minContent, .maxContent, .fitContentPx, .fitContentPercent:
+        case .auto, .minContent, .maxContent, .fitContent, .fitContentPx, .fitContentPercent:
             return nil
         case .points(let pt):
             return max(0, pt)

@@ -12,6 +12,22 @@ public struct ScrollSpec: Sendable, Hashable {
     }
 
     public static let `default` = ScrollSpec(stickBottom: false)
+
+    /// Vertical scroll viewport that starts and stays pinned to its bottom (`ScrollSpec::stick_bottom`).
+    public static func stickBottom() -> ScrollSpec {
+        ScrollSpec(stickBottom: true)
+    }
+}
+
+/// Interior stop `(t, alpha)` for `ScrollFade.stops(...)` (`crates/rune/src/el/scroll.rs`).
+public struct ScrollFadeStop: Sendable, Hashable, Codable {
+    public var t: Float
+    public var alpha: Float
+
+    public init(_ t: Float, _ alpha: Float) {
+        self.t = t.clamped(to: 0...1)
+        self.alpha = alpha.clamped(to: 0...1)
+    }
 }
 
 /// How the end edge (bottom or right) fades when customized via `ScrollFade.withEnd`.
@@ -19,11 +35,13 @@ public struct ScrollFadeEnd: Sendable, Hashable {
     public var width: Float
     public var linear: Bool
     public var fullAt: Float
+    public var stops: [ScrollFadeStop]?
 
-    public init(width: Float, linear: Bool = false, fullAt: Float = 0) {
+    public init(width: Float, linear: Bool = false, fullAt: Float = 0, stops: [ScrollFadeStop]? = nil) {
         self.width = max(0, width)
         self.linear = linear
         self.fullAt = fullAt
+        self.stops = stops
     }
 }
 
@@ -34,6 +52,7 @@ public struct ScrollFadeStyle: Sendable, Hashable {
     public var belowSticky: Bool
     public var endOnly: Bool
     public var fullAt: Float
+    public var stops: [ScrollFadeStop]?
     public var end: ScrollFadeEnd?
 
     public init(
@@ -42,6 +61,7 @@ public struct ScrollFadeStyle: Sendable, Hashable {
         belowSticky: Bool = false,
         endOnly: Bool = false,
         fullAt: Float = 0,
+        stops: [ScrollFadeStop]? = nil,
         end: ScrollFadeEnd? = nil
     ) {
         self.feather = feather
@@ -49,6 +69,7 @@ public struct ScrollFadeStyle: Sendable, Hashable {
         self.belowSticky = belowSticky
         self.endOnly = endOnly
         self.fullAt = fullAt
+        self.stops = stops
         self.end = end
     }
 
@@ -59,6 +80,7 @@ public struct ScrollFadeStyle: Sendable, Hashable {
             var next = self
             next.linear = e.linear
             next.fullAt = e.fullAt
+            next.stops = e.stops
             next.end = nil
             return (next, e.width)
         }
@@ -102,6 +124,18 @@ public struct ScrollFade: Sendable, Hashable {
         return copy
     }
 
+    /// Piecewise-linear fade ramp defined by up to 3 interior `(t, alpha)` stops (`ScrollFade::stops`).
+    public func stops(_ stops: [(Float, Float)]) -> ScrollFade {
+        var copy = self
+        let clamped = stops
+            .filter { $0.0.isFinite && $0.1.isFinite }
+            .prefix(3)
+            .map { ScrollFadeStop($0.0, $0.1) }
+            .sorted { $0.t < $1.t }
+        copy.style.stops = clamped.isEmpty ? nil : clamped
+        return copy
+    }
+
     public func belowSticky() -> ScrollFade {
         var copy = self
         copy.style.belowSticky = true
@@ -110,7 +144,12 @@ public struct ScrollFade: Sendable, Hashable {
 
     public func withEnd(_ end: ScrollFade) -> ScrollFade {
         var copy = self
-        copy.style.end = ScrollFadeEnd(width: end.width, linear: end.style.linear, fullAt: end.style.fullAt)
+        copy.style.end = ScrollFadeEnd(
+            width: end.width,
+            linear: end.style.linear,
+            fullAt: end.style.fullAt,
+            stops: end.style.stops
+        )
         return copy
     }
 }
@@ -122,19 +161,22 @@ public struct ScrollPos: Sendable, Equatable {
     public var viewport: Vec2
     public var drawn: Vec2
     public var direction: TextBaseDirection
+    public var source: ScrollSource
 
     public init(
         offset: Vec2 = .zero,
         max: Vec2 = .zero,
         viewport: Vec2 = .zero,
         drawn: Vec2 = .zero,
-        direction: TextBaseDirection = .ltr
+        direction: TextBaseDirection = .ltr,
+        source: ScrollSource = .none
     ) {
         self.offset = offset
         self.max = max
         self.viewport = viewport
         self.drawn = drawn
         self.direction = direction
+        self.source = source
     }
 }
 

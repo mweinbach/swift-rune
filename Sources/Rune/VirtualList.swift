@@ -926,6 +926,43 @@ public final class VirtualListState: @unchecked Sendable {
         }
         return lo
     }
+
+    /// Clamps and validates `(overscan, edge)` multiplier pairs (`el/virtual_list.rs::clamp_virtual_overscan`).
+    /// Returns `nil` for non-finite inputs; guarantees `edge <= min(overscan - 0.05, overscan * 0.95)`.
+    public static func clampVirtualOverscan(_ overscan: Float, _ edge: Float) -> (overscan: Float, edge: Float)? {
+        guard overscan.isFinite, edge.isFinite else { return nil }
+        let clampedOverscan = max(0.0, min(overscan, 8.0))
+        let maxEdge = max(0.0, min(clampedOverscan - 0.05, clampedOverscan * 0.95))
+        let clampedEdge = max(0.0, min(edge, maxEdge))
+        return (clampedOverscan, clampedEdge)
+    }
+
+    /// Returns the row index covering `yInList` (`VirtualList::row_at`).
+    public func rowAt(yInList: Float) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !heights.isEmpty, yInList.isFinite, yInList >= 0 else { return nil }
+        rebuildPrefixSumsIfNeeded()
+        let total = prefixSums.last ?? 0
+        guard yInList <= total else { return nil }
+        let idx = lowerBound(offset: yInList)
+        return idx < heights.count ? idx : nil
+    }
+
+    /// Whether the viewport at `offset` is uncovered by the currently mounted range (`VirtualList::viewport_uncovered`).
+    public func viewportUncovered(offset: Float, pinned: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !heights.isEmpty else { return false }
+        if mountedRangeCached.isEmpty { return true }
+        rebuildPrefixSumsIfNeeded()
+        let visStart = lowerBound(offset: max(0, offset))
+        let visEnd = upperBound(offset: max(0, offset) + max(0, lastViewportHeight))
+        if pinned {
+            return mountedRangeCached.upperBound < heights.count
+        }
+        return visStart < mountedRangeCached.lowerBound || visEnd > mountedRangeCached.upperBound
+    }
 }
 
 public enum ScrollAlignment: Sendable, Hashable {

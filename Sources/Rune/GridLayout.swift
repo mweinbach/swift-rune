@@ -69,6 +69,12 @@ public enum GridPlacement: Sendable, Hashable, Codable {
     case area(String)
 }
 
+/// Responsive auto-repeat column specification (`El.autoFitColumns` / `El.autoFillColumns`).
+public enum GridAutoColumnsMode: Sendable, Hashable, Codable {
+    case autoFit(Float)
+    case autoFill(Float)
+}
+
 /// Grid container properties stored on `LayoutStyle.grid`.
 public struct GridContainerStyle: Sendable, Hashable {
     public var templateColumns: [GridTrack] = []
@@ -80,6 +86,7 @@ public struct GridContainerStyle: Sendable, Hashable {
     public var justifyItems: AlignItems = .stretch
     public var justifyContent: JustifyContent = .start
     public var alignContent: JustifyContent = .start
+    public var autoColumnsMode: GridAutoColumnsMode? = nil
 
     public init(
         templateColumns: [GridTrack] = [],
@@ -90,7 +97,8 @@ public struct GridContainerStyle: Sendable, Hashable {
         templateAreas: [[String]] = [],
         justifyItems: AlignItems = .stretch,
         justifyContent: JustifyContent = .start,
-        alignContent: JustifyContent = .start
+        alignContent: JustifyContent = .start,
+        autoColumnsMode: GridAutoColumnsMode? = nil
     ) {
         self.templateColumns = templateColumns
         self.templateRows = templateRows
@@ -101,6 +109,7 @@ public struct GridContainerStyle: Sendable, Hashable {
         self.justifyItems = justifyItems
         self.justifyContent = justifyContent
         self.alignContent = alignContent
+        self.autoColumnsMode = autoColumnsMode
     }
 }
 
@@ -1205,6 +1214,43 @@ public struct TerminalGridRow: Sendable {
                         hasher.combine(p.x.bitPattern)
                         hasher.combine(p.y.bitPattern)
                     }
+                case let .fillCompound(contours, rule, color):
+                    hasher.combine(UInt8(2))
+                    hasher.combine(rule)
+                    hasher.combine(color)
+                    hasher.combine(contours.count)
+                    for c in contours {
+                        hasher.combine(c.count)
+                        for p in c {
+                            hasher.combine(p.x.bitPattern)
+                            hasher.combine(p.y.bitPattern)
+                        }
+                    }
+                case let .fillArea(area, color):
+                    hasher.combine(UInt8(3))
+                    hasher.combine(area.rule)
+                    hasher.combine(color)
+                    hasher.combine(area.contours.count)
+                    for c in area.contours {
+                        hasher.combine(c.count)
+                        for p in c {
+                            hasher.combine(p.x.bitPattern)
+                            hasher.combine(p.y.bitPattern)
+                        }
+                    }
+                case let .rect(r, radii, color):
+                    hasher.combine(UInt8(4))
+                    hasher.combine(color)
+                    for v in r { hasher.combine(v.bitPattern) }
+                    for v in radii { hasher.combine(v.bitPattern) }
+                case let .tris(points, colors):
+                    hasher.combine(UInt8(5))
+                    hasher.combine(points.count)
+                    for p in points {
+                        hasher.combine(p.x.bitPattern)
+                        hasher.combine(p.y.bitPattern)
+                    }
+                    for c in colors { hasher.combine(c) }
                 }
             }
             for cmd in over.path.commands {

@@ -24,20 +24,6 @@ struct WebCursorProjection {
         previous = cursor
         var value = Update()
         switch cursor {
-        case .default: value.css = "default"
-        case .pointer: value.css = "pointer"
-        case .text: value.css = "text"
-        case .grab: value.css = "grab"
-        case .grabbing: value.css = "grabbing"
-        case .notAllowed: value.css = "not-allowed"
-        case .move: value.css = "move"
-        case .resizeColumn: value.css = "col-resize"
-        case .resizeRow: value.css = "row-resize"
-        case .crosshair: value.css = "crosshair"
-        case .cell: value.css = "cell"
-        case .zoomIn: value.css = "zoom-in"
-        case .zoomOut: value.css = "zoom-out"
-        case .hidden: value.css = "none"
         case .image(let image):
             if let index = images.firstIndex(where: { $0.image == image }) {
                 let entry = images.remove(at: index)
@@ -56,6 +42,8 @@ struct WebCursorProjection {
                     value.error = "Rune cursor image (\(image.bytes.count) bytes) shows the arrow: \(error)"
                 }
             }
+        default:
+            value.css = cursor.cssName ?? "default"
         }
         return try? JSONEncoder().encode(value)
     }

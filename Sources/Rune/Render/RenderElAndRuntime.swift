@@ -3208,6 +3208,99 @@ extension Runtime {
                             ))
                             marks.append(0)
                         }
+                    case let .fillCompound(contours, rule, color):
+                        let (verts, tris) = Shape.triangulateCompound(contours, rule: rule)
+                        let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
+                        for (indices, aaMask) in tris {
+                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
+                            let v0 = SIMD2<Float>(ox + p0.x * sx, oy + p0.y * sy)
+                            let v1 = SIMD2<Float>(ox + p1.x * sx, oy + p1.y * sy)
+                            let v2 = SIMD2<Float>(ox + p2.x * sx, oy + p2.y * sy)
+                            let minX = min(v0.x, min(v1.x, v2.x))
+                            let minY = min(v0.y, min(v1.y, v2.y))
+                            let maxX = max(v0.x, max(v1.x, v2.x))
+                            let maxY = max(v0.y, max(v1.y, v2.y))
+                            instances.append(RenderInstance(
+                                rect: SIMD4<Float>(minX, minY, maxX - minX, maxY - minY),
+                                radii: SIMD4<Float>(v0.x, v0.y, v1.x, v1.y),
+                                fill: col,
+                                border: .zero,
+                                params: SIMD4<Float>(Float(aaMask), KIND_TRIANGLE, 0, 1.0),
+                                uv: SIMD4<Float>(v2.x, v2.y, 0, 0),
+                                clip: activeClip,
+                                fade: activeFade
+                            ))
+                            marks.append(0)
+                        }
+                    case let .fillArea(area, color):
+                        let (verts, tris) = area.triangles()
+                        let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
+                        for (indices, aaMask) in tris {
+                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
+                            let v0 = SIMD2<Float>(ox + p0.x * sx, oy + p0.y * sy)
+                            let v1 = SIMD2<Float>(ox + p1.x * sx, oy + p1.y * sy)
+                            let v2 = SIMD2<Float>(ox + p2.x * sx, oy + p2.y * sy)
+                            let minX = min(v0.x, min(v1.x, v2.x))
+                            let minY = min(v0.y, min(v1.y, v2.y))
+                            let maxX = max(v0.x, max(v1.x, v2.x))
+                            let maxY = max(v0.y, max(v1.y, v2.y))
+                            instances.append(RenderInstance(
+                                rect: SIMD4<Float>(minX, minY, maxX - minX, maxY - minY),
+                                radii: SIMD4<Float>(v0.x, v0.y, v1.x, v1.y),
+                                fill: col,
+                                border: .zero,
+                                params: SIMD4<Float>(Float(aaMask), KIND_TRIANGLE, 0, 1.0),
+                                uv: SIMD4<Float>(v2.x, v2.y, 0, 0),
+                                clip: activeClip,
+                                fade: activeFade
+                            ))
+                            marks.append(0)
+                        }
+                    case let .rect(r, radii, color):
+                        guard r.count >= 4 else { continue }
+                        let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
+                        let r4 = SIMD4<Float>(
+                            (radii.count > 0 ? radii[0] : 0) * swScale,
+                            (radii.count > 1 ? radii[1] : 0) * swScale,
+                            (radii.count > 2 ? radii[2] : 0) * swScale,
+                            (radii.count > 3 ? radii[3] : 0) * swScale
+                        )
+                        instances.append(RenderInstance(
+                            rect: SIMD4<Float>(ox + r[0] * sx, oy + r[1] * sy, r[2] * sx, r[3] * sy),
+                            radii: r4,
+                            fill: col,
+                            border: .zero,
+                            params: SIMD4<Float>(0, KIND_RECT, 0, 1.0),
+                            uv: .zero,
+                            clip: activeClip,
+                            fade: activeFade
+                        ))
+                        marks.append(0)
+                    case let .tris(points, colors):
+                        let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
+                        for t in 0..<masks.count {
+                            let color = colors[min(t, colors.count - 1)]
+                            let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
+                            let p0 = points[t * 3], p1 = points[t * 3 + 1], p2 = points[t * 3 + 2]
+                            let v0 = SIMD2<Float>(ox + p0.x * sx, oy + p0.y * sy)
+                            let v1 = SIMD2<Float>(ox + p1.x * sx, oy + p1.y * sy)
+                            let v2 = SIMD2<Float>(ox + p2.x * sx, oy + p2.y * sy)
+                            let minX = min(v0.x, min(v1.x, v2.x))
+                            let minY = min(v0.y, min(v1.y, v2.y))
+                            let maxX = max(v0.x, max(v1.x, v2.x))
+                            let maxY = max(v0.y, max(v1.y, v2.y))
+                            instances.append(RenderInstance(
+                                rect: SIMD4<Float>(minX, minY, maxX - minX, maxY - minY),
+                                radii: SIMD4<Float>(v0.x, v0.y, v1.x, v1.y),
+                                fill: col,
+                                border: .zero,
+                                params: SIMD4<Float>(Float(masks[t]), KIND_TRIANGLE, 0, 1.0),
+                                uv: SIMD4<Float>(v2.x, v2.y, 0, 0),
+                                clip: activeClip,
+                                fade: activeFade
+                            ))
+                            marks.append(0)
+                        }
                     }
                 }
             }

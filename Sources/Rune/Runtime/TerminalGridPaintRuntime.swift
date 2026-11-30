@@ -370,6 +370,68 @@ extension Runtime {
                                 clip: devClip
                             ))
                         }
+                    case let .fillCompound(contours, rule, col):
+                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
+                        if c4.w <= 0.0005 { continue }
+                        let (verts, tris) = Shape.triangulateCompound(contours, rule: rule)
+                        for (indices, aaMask) in tris {
+                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
+                            primitives.append(.triangle(
+                                v0: SIMD2<Float>(atX + p0.x * s, atY + p0.y * s),
+                                v1: SIMD2<Float>(atX + p1.x * s, atY + p1.y * s),
+                                v2: SIMD2<Float>(atX + p2.x * s, atY + p2.y * s),
+                                aaMask: aaMask,
+                                color: c4,
+                                clip: devClip
+                            ))
+                        }
+                    case let .fillArea(area, col):
+                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
+                        if c4.w <= 0.0005 { continue }
+                        let (verts, tris) = area.triangles()
+                        for (indices, aaMask) in tris {
+                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
+                            primitives.append(.triangle(
+                                v0: SIMD2<Float>(atX + p0.x * s, atY + p0.y * s),
+                                v1: SIMD2<Float>(atX + p1.x * s, atY + p1.y * s),
+                                v2: SIMD2<Float>(atX + p2.x * s, atY + p2.y * s),
+                                aaMask: aaMask,
+                                color: c4,
+                                clip: devClip
+                            ))
+                        }
+                    case let .rect(r, radii, col):
+                        guard r.count >= 4 else { continue }
+                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
+                        if c4.w <= 0.0005 { continue }
+                        let r4 = SIMD4<Float>(
+                            (radii.count > 0 ? radii[0] : 0) * s,
+                            (radii.count > 1 ? radii[1] : 0) * s,
+                            (radii.count > 2 ? radii[2] : 0) * s,
+                            (radii.count > 3 ? radii[3] : 0) * s
+                        )
+                        primitives.append(.roundedRect(
+                            rect: SIMD4<Float>(atX + r[0] * s, atY + r[1] * s, r[2] * s, r[3] * s),
+                            radii: r4,
+                            fill: c4,
+                            clip: devClip
+                        ))
+                    case let .tris(points, colors):
+                        let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
+                        for t in 0..<masks.count {
+                            let col = colors[min(t, colors.count - 1)]
+                            let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgb)
+                            if c4.w <= 0.0005 { continue }
+                            let p0 = points[t * 3], p1 = points[t * 3 + 1], p2 = points[t * 3 + 2]
+                            primitives.append(.triangle(
+                                v0: SIMD2<Float>(atX + p0.x * s, atY + p0.y * s),
+                                v1: SIMD2<Float>(atX + p1.x * s, atY + p1.y * s),
+                                v2: SIMD2<Float>(atX + p2.x * s, atY + p2.y * s),
+                                aaMask: masks[t],
+                                color: c4,
+                                clip: devClip
+                            ))
+                        }
                     }
                 }
             }

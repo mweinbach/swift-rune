@@ -54,12 +54,26 @@ public struct PointerEvent: Sendable, Equatable {
     public var y: Float
     public var windowX: Float
     public var windowY: Float
+    public var w: Float
+    public var h: Float
+    public var pressing: Bool
 
-    public init(x: Float = 0, y: Float = 0, windowX: Float = 0, windowY: Float = 0) {
+    public init(
+        x: Float = 0,
+        y: Float = 0,
+        windowX: Float = 0,
+        windowY: Float = 0,
+        w: Float = 0,
+        h: Float = 0,
+        pressing: Bool = false
+    ) {
         self.x = x
         self.y = y
         self.windowX = windowX
         self.windowY = windowY
+        self.w = w
+        self.h = h
+        self.pressing = pressing
     }
 
     /// Window-space coordinates matching `PointerPress` (`PointerEvent::window`).
@@ -67,7 +81,7 @@ public struct PointerEvent: Sendable, Equatable {
         PointerPress(
             window: Vec2(windowX, windowY),
             local: Vec2(x, y),
-            elementSize: .zero
+            elementSize: Vec2(w, h)
         )
     }
 }
@@ -100,6 +114,10 @@ public struct Drag: Sendable, Equatable {
     public var isCancelled: Bool
     /// Pointer in desktop pixels when hosted in a native window (`Drag::screen_point`).
     public var screen: (Int32, Int32)?
+    /// Edge that started an `onEdgeDrag` gesture, if any (`Drag::edge`).
+    public var edge: SwipeEdge?
+    /// Resolved reading direction of the element handling this drag (`Drag::direction`).
+    public var direction: Direction
 
     public init(
         window: Vec2,
@@ -111,7 +129,9 @@ public struct Drag: Sendable, Equatable {
         mods: Mods = .none,
         phase: DragPhase = .move,
         isCancelled: Bool = false,
-        screen: (Int32, Int32)? = nil
+        screen: (Int32, Int32)? = nil,
+        edge: SwipeEdge? = nil,
+        direction: Direction = .ltr
     ) {
         self.window = window
         self.local = local
@@ -123,6 +143,8 @@ public struct Drag: Sendable, Equatable {
         self.phase = phase
         self.isCancelled = isCancelled
         self.screen = screen
+        self.edge = edge
+        self.direction = direction
     }
 
     public static func == (lhs: Drag, rhs: Drag) -> Bool {
@@ -137,6 +159,8 @@ public struct Drag: Sendable, Equatable {
             && lhs.isCancelled == rhs.isCancelled
             && lhs.screen?.0 == rhs.screen?.0
             && lhs.screen?.1 == rhs.screen?.1
+            && lhs.edge == rhs.edge
+            && lhs.direction == rhs.direction
     }
 
     /// True on gesture termination when aborted without a drop (`Drag::cancelled`).
@@ -168,6 +192,8 @@ public struct WheelEvent: Sendable, Equatable {
     public var momentum: Bool
     public var x: Float
     public var y: Float
+    /// True when produced by a touch-screen scroll gesture (`WheelEvent::touch`).
+    public var touch: Bool
 
     public init(
         dx: Float = 0,
@@ -178,7 +204,8 @@ public struct WheelEvent: Sendable, Equatable {
         mods: Mods = .none,
         momentum: Bool = false,
         x: Float = 0,
-        y: Float = 0
+        y: Float = 0,
+        touch: Bool = false
     ) {
         self.dx = dx
         self.dy = dy
@@ -189,6 +216,7 @@ public struct WheelEvent: Sendable, Equatable {
         self.momentum = momentum
         self.x = x
         self.y = y
+        self.touch = touch
     }
 
     public func notch(_ value: Bool) -> WheelEvent {
@@ -238,6 +266,57 @@ internal struct TxPickRead {
     let y: Float
     let pick: Pick
     let invoke: (_ stateBox: inout Any, _ picked: Picked?, _ tx: inout Tx) -> Bool
+}
+
+internal struct TxMultiPickRead {
+    let within: String?
+    let x: Float
+    let y: Float
+    let pick: Pick
+    let invoke: (_ stateBox: inout Any, _ picked: [Picked], _ tx: inout Tx) -> Bool
+}
+
+internal struct TxElementsRead {
+    let invoke: (_ stateBox: inout Any, _ elements: [ElementInfo], _ tx: inout Tx) -> Bool
+}
+
+internal struct TxLayoutRead {
+    let key: String
+    let invoke: (_ stateBox: inout Any, _ rect: [Float]?, _ tx: inout Tx) -> Bool
+}
+
+internal struct TxPresentedRead {
+    let key: String
+    let invoke: (_ stateBox: inout Any, _ presented: (rect: [Float], opacity: Float)?, _ tx: inout Tx) -> Bool
+}
+
+internal struct TxTextOffsetRead {
+    let key: String
+    let x: Float
+    let y: Float
+    let invoke: (_ stateBox: inout Any, _ offset: Int?, _ tx: inout Tx) -> Bool
+}
+
+internal struct TxTextLineRead {
+    let key: String
+    let byteOffset: Int
+    let invoke: (_ stateBox: inout Any, _ line: TextLine?, _ tx: inout Tx) -> Bool
+}
+
+internal struct TxOpenUrlThenRequest {
+    let url: String
+    let sameTab: Bool
+    let invoke: (_ stateBox: inout Any, _ result: Result<Void, OpenUrlError>, _ tx: inout Tx) -> Bool
+}
+
+internal struct TxOpenFilesRequest {
+    let options: FileDialogOptions
+    let invoke: (_ stateBox: inout Any, _ result: FileDialogFilesResult, _ tx: inout Tx) -> Bool
+}
+
+internal struct TxCopyImageRequest {
+    let image: Pixels
+    let invoke: ((_ stateBox: inout Any, _ result: Result<Void, CopyImageError>, _ tx: inout Tx) -> Bool)?
 }
 
 /// Transaction handle passed into every event handler (`rune::Tx`).
@@ -317,8 +396,57 @@ public struct Tx {
     public internal(set) var shortcutActivationToken: String? = nil
     internal var minimizeOrder: UInt64? = nil
     internal var pickReads: [TxPickRead] = []
+    internal var multiPickReads: [TxMultiPickRead] = []
+    internal var elementsReads: [TxElementsRead] = []
+    internal var layoutReads: [TxLayoutRead] = []
+    internal var presentedReads: [TxPresentedRead] = []
+    internal var textOffsetReads: [TxTextOffsetRead] = []
+    internal var textLineReads: [TxTextLineRead] = []
     /// `Tx.readClipboard` callbacks (`Tx::clipboard_reads`).
     internal var clipboardReads: [TxClipboardRead] = []
+    internal var openUrlThenRequests: [TxOpenUrlThenRequest] = []
+    internal var openFilesRequests: [TxOpenFilesRequest] = []
+    internal var copyImageRequests: [TxCopyImageRequest] = []
+
+    // Read-only handler context fields populated by Runtime (Wave 1A/1B)
+    public internal(set) var linkRectValue: [Float]? = nil
+    public internal(set) var pressingValue: Bool = false
+    public internal(set) var pressPointValue: PointerEvent? = nil
+    public internal(set) var hoveredKeyPath: String? = nil
+    public internal(set) var hoveredPathChain: [String] = []
+    public internal(set) var focusPathChain: [String] = []
+    public internal(set) var scaleValue: Float = 1.0
+    public internal(set) var windowVisibleValue: Bool = true
+    public internal(set) var windowMaximizedValue: Bool = false
+    public internal(set) var dragPathsValue: [URL] = []
+    public internal(set) var dragModsValue: Mods = .none
+    public internal(set) var dragOperationsValue: DragOperations = []
+    public internal(set) var dropOperationValue: DragOperation? = nil
+    public internal(set) var keyDirectionValue: Direction = .ltr
+
+    // Mutation request fields (merged in Tx.merge)
+    public internal(set) var cancelPointerRequested: Bool = false
+    public internal(set) var stopScrollKeys: [String] = []
+    public internal(set) var fieldMenuResolution: (resolved: Bool, picked: String?)? = nil
+    public internal(set) var dropOperationOverride: DragOperation?? = nil
+    public internal(set) var dropDescriptionOverride: DropDescription?? = nil
+    public internal(set) var requestPollRequested: Bool = false
+    public internal(set) var requestUrgentFrameRequested: Bool = false
+    public internal(set) var holdFrameMaxSeconds: Double? = nil
+    public internal(set) var hapticRequests: [Haptic] = []
+    public internal(set) var pathRequests: [PathRequest] = []
+    public internal(set) var addedFonts: [Data] = []
+    public internal(set) var emojiFamilyOverride: String?? = nil
+    public internal(set) var colorSchemeRequest: ColorScheme? = nil
+    public internal(set) var windowBackdropRequest: WindowBackdrop? = nil
+    public internal(set) var resizeAnchorRequest: ResizeAnchor? = nil
+    public internal(set) var windowSizeLimitsRequest: (min: (Float, Float)?, max: (Float, Float)?)? = nil
+    public internal(set) var windowAspectRatioRequest: (Float, Float)?? = nil
+    public internal(set) var dragResizeWindowEdge: ResizeEdge? = nil
+    public internal(set) var setFullScreenRequest: Bool? = nil
+    public internal(set) var documentEditedRequest: Bool? = nil
+    public internal(set) var representedFileRequest: URL?? = nil
+
     internal var runtimeActions: [String: Any] = [:]
 
     public init() {}
@@ -598,7 +726,39 @@ public struct Tx {
             minimizeOrder = max(minimizeOrder ?? 0, otherMinimizeOrder)
         }
         pickReads.append(contentsOf: one.pickReads)
+        multiPickReads.append(contentsOf: one.multiPickReads)
+        elementsReads.append(contentsOf: one.elementsReads)
+        layoutReads.append(contentsOf: one.layoutReads)
+        presentedReads.append(contentsOf: one.presentedReads)
+        textOffsetReads.append(contentsOf: one.textOffsetReads)
+        textLineReads.append(contentsOf: one.textLineReads)
         clipboardReads.append(contentsOf: one.clipboardReads)
+        openUrlThenRequests.append(contentsOf: one.openUrlThenRequests)
+        openFilesRequests.append(contentsOf: one.openFilesRequests)
+        copyImageRequests.append(contentsOf: one.copyImageRequests)
+        cancelPointerRequested = cancelPointerRequested || one.cancelPointerRequested
+        stopScrollKeys.append(contentsOf: one.stopScrollKeys)
+        if let fmr = one.fieldMenuResolution { fieldMenuResolution = fmr }
+        if let dOp = one.dropOperationOverride { dropOperationOverride = dOp }
+        if let dDesc = one.dropDescriptionOverride { dropDescriptionOverride = dDesc }
+        requestPollRequested = requestPollRequested || one.requestPollRequested
+        requestUrgentFrameRequested = requestUrgentFrameRequested || one.requestUrgentFrameRequested
+        if let hold = one.holdFrameMaxSeconds {
+            holdFrameMaxSeconds = max(holdFrameMaxSeconds ?? 0, hold)
+        }
+        hapticRequests.append(contentsOf: one.hapticRequests)
+        pathRequests.append(contentsOf: one.pathRequests)
+        addedFonts.append(contentsOf: one.addedFonts)
+        if let emoji = one.emojiFamilyOverride { emojiFamilyOverride = emoji }
+        if let scheme = one.colorSchemeRequest { colorSchemeRequest = scheme }
+        if let backdrop = one.windowBackdropRequest { windowBackdropRequest = backdrop }
+        if let anchor = one.resizeAnchorRequest { resizeAnchorRequest = anchor }
+        if let limits = one.windowSizeLimitsRequest { windowSizeLimitsRequest = limits }
+        if let ratio = one.windowAspectRatioRequest { windowAspectRatioRequest = ratio }
+        if let edge = one.dragResizeWindowEdge { dragResizeWindowEdge = edge }
+        if let fs = one.setFullScreenRequest { setFullScreenRequest = fs }
+        if let edited = one.documentEditedRequest { documentEditedRequest = edited }
+        if let file = one.representedFileRequest { representedFileRequest = file }
         traceEvents.append(contentsOf: one.traceEvents)
         traceChannels.append(contentsOf: one.traceChannels)
         if let ann = one.announcement { announcement = ann }
@@ -1015,6 +1175,10 @@ struct BoundLiveProperty: Sendable {
     var source: LiveSource
     var spring: Spring?
     var restSpring: Spring?
+
+    func peekF32() -> Float? {
+        source.peekF32()
+    }
 }
 
 /// Type-erased event handlers parameterized on app `State`.
@@ -1126,6 +1290,35 @@ public struct ElementHandlers<State> {
     public var onSpellcheckEnabled: Bool? = nil
     public var onSpellcheck: ((inout State, Bool, inout Tx) -> Void)?
     public var onSpellcheckLanguages: ((inout State, [String], inout Tx) -> Void)?
+
+    // Wave 1A/1B handler slots
+    public var onFocusLost: ((inout State, inout Tx) -> Void)?
+    public var onFocusChange: ((inout State, Bool, inout Tx) -> Void)?
+    public var onFocusChangeAny: ((Bool, inout Tx) -> Void)?
+    public var onFocusWithinChange: ((inout State, Bool, inout Tx) -> Void)?
+    public var onFocusWithinChangeAny: ((Bool, inout Tx) -> Void)?
+    public var onKeyPreview: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    public var onKeyAny: ((KeyEvent, inout Tx) -> Bool)?
+    public var onLayoutAny: (([Float], inout Tx) -> Void)?
+    public var onVisibleAny: ((Bool, inout Tx) -> Void)?
+    public var onPressTxAny: ((inout Tx) -> Void)?
+    public var onAnyPress: ((inout State, PointerButton, PointerPress, inout Tx) -> Bool)?
+    public var onDragAny: ((inout Drag, inout Tx) -> Void)?
+    public var onWheelAny: ((WheelEvent, inout Tx) -> Bool)?
+    public var onMagnifyAny: ((MagnifyEvent, inout Tx) -> Bool)?
+    public var onPointerMoveAny: ((PointerEvent, inout Tx) -> Void)?
+    public var onHoverChangeAny: ((Bool, inout Tx) -> Void)?
+    public var onEdgeDrag: (edge: SwipeEdge, width: Float, handler: (inout State, inout Drag, inout Tx) -> Void)?
+    public var onMount: ((inout State, inout Tx) -> Void)?
+    public var onSetValue: ((inout State, Double, inout Tx) -> Void)?
+    public var onInputCopy: ((inout State, Range<Int>, String, inout Tx) -> String?)?
+    public var onInputSelection: ((inout State, inout Tx) -> Void)?
+    public var onPillPress: ((inout State, String, PointerPress, inout Tx) -> Bool)?
+    public var onLinkHover: ((inout State, String?, inout Tx) -> Void)?
+    public var onFieldMenu: ((inout State, FieldMenuContext, inout PopupMenu) -> Void)?
+    public var onA11yActions: [(name: String, label: String, handler: (inout State, inout Tx) -> Void)] = []
+    public var pointerLockHandler: ((inout State, PointerInput, inout Tx) -> Bool)?
+    public var onPathBind: ((String) -> Void)?
 
     public init() {}
 }
@@ -1366,6 +1559,104 @@ final class ElColdData<State> {
     var liveBindings: [BoundLiveProperty]? = nil
     var kitFilterKeys: [String]? = nil
     var drawMark: UInt32?
+
+    // Wave 1A/1B stored fields (all cloned in copy*Fields)
+    // Paint / visual / icon / image / scroll / virtual
+    var cutoutCircles: [(center: Vec2, inner: Float, outer: Float)]? = nil
+    var iconStrokeScale: Float? = nil
+    var effectAppliesOpacity: Bool = false
+    var lineFills: [LineFill]? = nil
+    var inlineBoxes: [(offset: Int, slot: InlineBox, child: El<State>)]? = nil
+    var spanBoxes: [(range: Range<Int>, style: SpanBox)]? = nil
+    var overlines: [(range: Range<Int>, color: Color?)]? = nil
+    var textIndent: Float = 0
+    var textAlignY: Align? = nil
+    var linkCursor: Cursor? = nil
+    var linkMenuEnabled: Bool = true
+    var selectionEnabled: Bool? = nil
+    var pixelsTint: Color? = nil
+    var imageFilter: ImageFilter = .linear
+    var pixelsWrap: (rect: [Float], mode: PixelsWrap)? = nil
+    var webImageUrl: String? = nil
+    var imageMenu: ImageMenu? = nil
+    var hoverFill: Color? = nil
+    var pressFill: Color? = nil
+    var hoverBorder: Color? = nil
+    var pressBorder: Color? = nil
+    var hoverTracksBounds: Bool = false
+    var hoverGroupPointer: Bool = false
+    var noScrollAnchor: Bool = false
+    var virtualOverscan: (overscan: Float, edge: Float)? = nil
+    var virtualRowsAppendOnly: Bool = false
+    var virtualSelectedRow: String? = nil
+    var virtualItemsSource: AnyVirtualItems<State>? = nil
+    @ElColdOptional var positionedTextPayload: PositionedText? = nil
+    var shapeBuilder: ((Vec2, Float) -> Shape)? = nil
+    var isHairline: Bool = false
+    @ElColdOptional var systemMaterialParams: MaterialParams? = nil
+    var windowResizeEdge: ResizeEdge? = nil
+    var optionAsAltMode: OptionAsAlt = .none
+    var userData: (any Sendable)? = nil
+    var rideBottomMinTop: Float? = nil
+
+    // Motion
+    var liveRotationBinding: Binding<Float>? = nil
+    var liveRangeValueBinding: Binding<Float>? = nil
+    var pressOffset: Vec2? = nil
+    var loopTimesCount: UInt32? = nil
+    @ElColdOptional var frameMotionAnim: Anim<Float>? = nil
+    @ElColdOptional var transitionMotionAnims: (enter: Anim<Float>, exit: Anim<Float>)? = nil
+    @ElColdOptional var matchedMotionAnim: Anim<Float>? = nil
+    @ElColdOptional var pressMotionAnims: (down: Anim<Float>, up: Anim<Float>)? = nil
+    var pressMotionIsDefault: Bool = false
+    @ElColdOptional var groupMotionAnims: (enter: Anim<Float>, exit: Anim<Float>)? = nil
+    var groupFocusKey: String? = nil
+    var hoverMotionIsDefault: Bool = false
+    var enterInInstant: Bool = false
+    var matchedInPlace: Bool = false
+
+    // Input / focus / touch / tooltip / modal
+    var directionalFocus: Bool = false
+    @ElColdOptional var focusRingFor: (key: String, width: Float, offset: Float, color: Color)? = nil
+    var focusRingRadius: Float? = nil
+    var keyboardFocusOnly: Bool = false
+    var focusBorderColor: Color? = nil
+    var pressOnReturn: Bool = false
+    var hoverPassesBelow: Bool = false
+    var wheelDismissBelow: Bool = false
+    var touchDragHorizontal: Bool? = nil
+    var caretBrowsing: Bool? = nil
+    var modalWheelOutside: Bool = false
+    var modalSecondaryRepost: Bool = false
+    var modalTrap: Bool = false
+    var helpDelaySeconds: Double? = nil
+    var helpKeyChips: [HelpKey]? = nil
+    var revealCaretOnFocus: Bool = true
+    var lineHomeEnd: Bool = false
+    var inputMode: InputMode? = nil
+    var autofill: Autofill? = nil
+    var pillImageLookup: ((String) -> Pixels?)? = nil
+    var pillInlineImageLookup: ((String) -> InlineImage?)? = nil
+    var pillCopyTextLookup: ((String) -> String?)? = nil
+
+    // ARIA / A11y
+    var a11yRoleDescriptionStorage: CowText? = nil
+    var a11yAriaDisabled: Bool = false
+    var a11yMultiselectable: Bool = false
+    var a11yRequired: Bool = false
+    var a11yHasPopup: HasPopup? = nil
+    var a11yOrientation: Orientation? = nil
+    var a11yAutoComplete: AutoComplete? = nil
+    var a11yCurrent: Current? = nil
+    var a11yControls: String? = nil
+    var a11yOwns: String? = nil
+    var a11yListStart: UInt64? = nil
+    var a11yRowCount: Int? = nil
+    var a11yColumnCount: Int? = nil
+    var a11yRowIndex: Int? = nil
+    var a11yColumnIndex: Int? = nil
+    var a11yUnselectable: Bool = false
+
     var handlersBox: ElHandlersBox<State>? = nil
     fileprivate var _runtimeExtras: [String: Any]? = nil
     var runtimeExtras: [String: Any] {
@@ -1385,7 +1676,100 @@ final class ElColdData<State> {
         copyFocusAndA11yFields(to: c)
         copyTextAndMediaFields(to: c)
         copyStyleAndHandlerFields(to: c)
+        copyWave1AFields(to: c)
         return c
+    }
+
+    @inline(never)
+    private func copyWave1AFields(to c: ElColdData<State>) {
+        c.cutoutCircles = cutoutCircles
+        c.iconStrokeScale = iconStrokeScale
+        c.effectAppliesOpacity = effectAppliesOpacity
+        c.lineFills = lineFills
+        c.inlineBoxes = inlineBoxes
+        c.spanBoxes = spanBoxes
+        c.overlines = overlines
+        c.textIndent = textIndent
+        c.textAlignY = textAlignY
+        c.linkCursor = linkCursor
+        c.linkMenuEnabled = linkMenuEnabled
+        c.selectionEnabled = selectionEnabled
+        c.pixelsTint = pixelsTint
+        c.imageFilter = imageFilter
+        c.pixelsWrap = pixelsWrap
+        c.webImageUrl = webImageUrl
+        c.imageMenu = imageMenu
+        c.hoverFill = hoverFill
+        c.pressFill = pressFill
+        c.hoverBorder = hoverBorder
+        c.pressBorder = pressBorder
+        c.hoverTracksBounds = hoverTracksBounds
+        c.hoverGroupPointer = hoverGroupPointer
+        c.noScrollAnchor = noScrollAnchor
+        c.virtualOverscan = virtualOverscan
+        c.virtualRowsAppendOnly = virtualRowsAppendOnly
+        c.virtualSelectedRow = virtualSelectedRow
+        c.virtualItemsSource = virtualItemsSource
+        c._positionedTextPayload = _positionedTextPayload
+        c.shapeBuilder = shapeBuilder
+        c.isHairline = isHairline
+        c._systemMaterialParams = _systemMaterialParams
+        c.windowResizeEdge = windowResizeEdge
+        c.optionAsAltMode = optionAsAltMode
+        c.userData = userData
+        c.rideBottomMinTop = rideBottomMinTop
+        c.liveRotationBinding = liveRotationBinding
+        c.liveRangeValueBinding = liveRangeValueBinding
+        c.pressOffset = pressOffset
+        c.loopTimesCount = loopTimesCount
+        c._frameMotionAnim = _frameMotionAnim
+        c._transitionMotionAnims = _transitionMotionAnims
+        c._matchedMotionAnim = _matchedMotionAnim
+        c._pressMotionAnims = _pressMotionAnims
+        c.pressMotionIsDefault = pressMotionIsDefault
+        c._groupMotionAnims = _groupMotionAnims
+        c.groupFocusKey = groupFocusKey
+        c.hoverMotionIsDefault = hoverMotionIsDefault
+        c.enterInInstant = enterInInstant
+        c.matchedInPlace = matchedInPlace
+        c.directionalFocus = directionalFocus
+        c._focusRingFor = _focusRingFor
+        c.focusRingRadius = focusRingRadius
+        c.keyboardFocusOnly = keyboardFocusOnly
+        c.focusBorderColor = focusBorderColor
+        c.pressOnReturn = pressOnReturn
+        c.hoverPassesBelow = hoverPassesBelow
+        c.wheelDismissBelow = wheelDismissBelow
+        c.touchDragHorizontal = touchDragHorizontal
+        c.caretBrowsing = caretBrowsing
+        c.modalWheelOutside = modalWheelOutside
+        c.modalSecondaryRepost = modalSecondaryRepost
+        c.modalTrap = modalTrap
+        c.helpDelaySeconds = helpDelaySeconds
+        c.helpKeyChips = helpKeyChips
+        c.revealCaretOnFocus = revealCaretOnFocus
+        c.lineHomeEnd = lineHomeEnd
+        c.inputMode = inputMode
+        c.autofill = autofill
+        c.pillImageLookup = pillImageLookup
+        c.pillInlineImageLookup = pillInlineImageLookup
+        c.pillCopyTextLookup = pillCopyTextLookup
+        c.a11yRoleDescriptionStorage = a11yRoleDescriptionStorage
+        c.a11yAriaDisabled = a11yAriaDisabled
+        c.a11yMultiselectable = a11yMultiselectable
+        c.a11yRequired = a11yRequired
+        c.a11yHasPopup = a11yHasPopup
+        c.a11yOrientation = a11yOrientation
+        c.a11yAutoComplete = a11yAutoComplete
+        c.a11yCurrent = a11yCurrent
+        c.a11yControls = a11yControls
+        c.a11yOwns = a11yOwns
+        c.a11yListStart = a11yListStart
+        c.a11yRowCount = a11yRowCount
+        c.a11yColumnCount = a11yColumnCount
+        c.a11yRowIndex = a11yRowIndex
+        c.a11yColumnIndex = a11yColumnIndex
+        c.a11yUnselectable = a11yUnselectable
     }
 
     @inline(never)
@@ -1577,9 +1961,9 @@ indirect enum ElementKeyOrigin {
 
 /// Declarative UI element returned from pure view functions `(State, inout Cx<State>) -> El<State>`.
 public struct El<State> {
-    private var _cold: ElColdData<State>? = nil
+    internal var _cold: ElColdData<State>? = nil
 
-    private mutating func ensureCold() -> ElColdData<State> {
+    internal mutating func ensureCold() -> ElColdData<State> {
         if _cold == nil {
             _cold = ElColdData<State>()
         } else if !isKnownUniquelyReferenced(&_cold) {
@@ -4524,6 +4908,12 @@ public struct InputSpec: Sendable, Equatable {
     }
     public var singleLine: Bool
     public var spellcheck: Bool
+    public var readOnly: Bool
+    public var revealCaretOnFocus: Bool
+    public var lineHomeEnd: Bool
+    public var inputMode: InputMode?
+    public var autofill: Autofill?
+    public var nowrap: Bool
 
     public init(
         animateLayout: Bool = false,
@@ -4533,7 +4923,13 @@ public struct InputSpec: Sendable, Equatable {
         caret: Color? = nil,
         selection: Color? = nil,
         singleLine: Bool = false,
-        spellcheck: Bool = false
+        spellcheck: Bool = false,
+        readOnly: Bool = false,
+        revealCaretOnFocus: Bool = true,
+        lineHomeEnd: Bool = false,
+        inputMode: InputMode? = nil,
+        autofill: Autofill? = nil,
+        nowrap: Bool = false
     ) {
         self.animateLayout = animateLayout
         self.placeholder = placeholder
@@ -4543,6 +4939,12 @@ public struct InputSpec: Sendable, Equatable {
         self.authoredSelection = selection
         self.singleLine = singleLine
         self.spellcheck = spellcheck
+        self.readOnly = readOnly
+        self.revealCaretOnFocus = revealCaretOnFocus
+        self.lineHomeEnd = lineHomeEnd
+        self.inputMode = inputMode
+        self.autofill = autofill
+        self.nowrap = nowrap
     }
 }
 
@@ -4599,6 +5001,12 @@ public func textInput<State>(
         if spec.singleLine { node = node.singleLine(true) }
         if spec.spellcheck { node = node.spellcheck(true) }
         if spec.animateLayout { node = node.animateEditLayout(true) }
+        if spec.readOnly { node = node.readOnly(true) }
+        if !spec.revealCaretOnFocus { node = node.revealCaretOnFocus(false) }
+        if spec.lineHomeEnd { node = node.lineHomeEnd(true) }
+        if let inputMode = spec.inputMode { node = node.inputMode(inputMode) }
+        if let autofill = spec.autofill { node = node.autofill(autofill) }
+        if spec.nowrap { node = node.nowrap() }
     }
     return node
 }

@@ -1,0 +1,1123 @@
+import Foundation
+import RuneMotion
+
+// =============================================================================
+// Wave 1A Core El Constructors, Modifiers & Cold-Data Accessors
+// =============================================================================
+
+// MARK: - Free Element Constructors (`crates/rune/src/el.rs`)
+
+/// A 1-point horizontal hairline rule that snaps cleanly to 1 device pixel (`rune::hairline`).
+public func hairline<State>(_ color: Color) -> El<State> {
+    El<State>(direction: .row).h(1.0).bg(color).hairline()
+}
+
+/// Pre-positioned glyph run element (`rune::positioned_text`).
+public func positionedText<State>(_ text: PositionedText) -> El<State> {
+    var node = El<State>(direction: .row)
+    node.role = .text
+    node.ensureCold().positionedTextPayload = text
+    node = node.cursor(.text)
+    return node
+}
+
+/// Vector canvas built lazily from laid-out `(size, scale)` (`rune::canvas_with`).
+public func canvasWith<State>(_ build: @escaping (Vec2, Float) -> Shape) -> El<State> {
+    var node = El<State>(direction: .row).shapeWith(build)
+    node.role = .image
+    return node
+}
+
+// MARK: - El Cold-Data Internal/Public Accessors & Core Modifiers
+
+extension El {
+    // MARK: Identity & Key Inspection
+
+    /// Returns this element's authored key, if set (`El::key_ref`).
+    public func keyRef() -> String? {
+        keyId
+    }
+
+    /// Constrains an anchored popup's flip/clamping within `boundaryKey` (`El::anchored_in`).
+    public func anchoredIn(_ boundaryKey: String) -> Self {
+        var copy = self
+        if var existing = copy.anchor {
+            existing.boundaryKey = boundaryKey
+            copy.anchor = existing
+        }
+        return copy
+    }
+
+    // MARK: Virtual Lists & Items
+
+    /// Lazily materialized variable-height virtual item source (`El::virtual_items`).
+    public func virtualItems(_ source: AnyVirtualItems<State>) -> Self {
+        var copy = self
+        copy.ensureCold().virtualItemsSource = source
+        return copy
+    }
+
+    /// Typed convenience overload for `virtualItems(_:)` (`El::virtual_items`).
+    public func virtualItems<Source: VirtualItems>(_ source: Source) -> Self where Source.State == State {
+        virtualItems(AnyVirtualItems(source))
+    }
+
+    /// Configures virtual-list overscan and preload edge margins in viewports (`El::virtual_overscan`).
+    public func virtualOverscan(_ overscan: Float, _ edge: Float = 0) -> Self {
+        guard let clamped = VirtualListState.clampVirtualOverscan(overscan, edge) else { return self }
+        var copy = self
+        copy.ensureCold().virtualOverscan = clamped
+        return copy
+    }
+
+    /// Marks this virtual-rows container as append-only so existing keys stay stable (`El::virtual_rows_append_only`).
+    public func virtualRowsAppendOnly(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().virtualRowsAppendOnly = enabled
+        return copy
+    }
+
+    /// Identifies the selected virtual row key even while unrealized (`El::virtual_selected_row`).
+    public func virtualSelectedRow(_ key: String?) -> Self {
+        var copy = self
+        copy.ensureCold().virtualSelectedRow = key
+        return copy
+    }
+
+    // MARK: Visuals, Pixel Snap, Icons, Cutouts & Effects
+
+    /// Snaps this element to a 1-device-pixel hairline (`El::hairline`).
+    public func hairline(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().isHairline = enabled
+        return copy
+    }
+
+    /// Circular feathered alpha cutout `(center, innerRadius, outerRadius)` (`El::cutout_circle`).
+    public func cutoutCircle(_ center: Vec2, inner: Float, outer: Float) -> Self {
+        cutoutCircles([(center: center, inner: inner, outer: outer)])
+    }
+
+    /// Multiple circular feathered alpha cutouts (`El::cutout_circles`).
+    public func cutoutCircles(_ circles: [(center: Vec2, inner: Float, outer: Float)]) -> Self {
+        guard !circles.isEmpty else { return self }
+        var copy = self
+        var existing = copy._cold?.cutoutCircles ?? []
+        existing.append(contentsOf: circles)
+        copy.ensureCold().cutoutCircles = existing
+        return copy
+    }
+
+    /// Multiplies an icon's stroke widths by `scale` (`El::icon_stroke_scale`).
+    public func iconStrokeScale(_ scale: Float) -> Self {
+        guard scale.isFinite, scale > 0 else { return self }
+        var copy = self
+        copy.ensureCold().iconStrokeScale = scale
+        return copy
+    }
+
+    /// Declares whether a custom GPU effect shader folds the element's opacity itself (`El::effect_applies_opacity`).
+    public func effectAppliesOpacity(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().effectAppliesOpacity = on
+        return copy
+    }
+
+    /// Attaches a lazy `(size, scale) -> Shape` builder to this element (`El::shape_with`).
+    public func shapeWith(_ build: @escaping (Vec2, Float) -> Shape) -> Self {
+        var copy = self
+        copy.ensureCold().shapeBuilder = build
+        return copy
+    }
+
+    /// Native system material with per-element `MaterialParams` overrides (`El::system_material_with`).
+    public func systemMaterialWith(
+        _ material: SystemMaterial,
+        _ params: MaterialParams,
+        blending: MaterialBlendingMode = .behindWindow
+    ) -> Self {
+        var copy = systemMaterial(material, blending: blending)
+        copy.ensureCold().systemMaterialParams = params
+        return copy
+    }
+
+    // MARK: Images, Pixels & Web Images
+
+    /// Tints this element's `pixels` image as an alpha mask in `color` (`El::pixels_tint`).
+    public func pixelsTint(_ color: Color) -> Self {
+        var copy = self
+        copy.ensureCold().pixelsTint = color
+        return copy
+    }
+
+    /// Sampling filter (`.linear` or `.nearest`) for scaled pixel/surface/web images (`El::image_filter`).
+    public func imageFilter(_ filter: ImageFilter) -> Self {
+        var copy = self
+        if filter != .linear || copy._cold != nil {
+            copy.ensureCold().imageFilter = filter
+        }
+        return copy
+    }
+
+    /// Places `pixels` at `rect` (`[x, y, w, h]`) and fills the rest via `wrap` (`El::pixels_wrap`).
+    public func pixelsWrap(_ pixels: Pixels, rect: [Float], _ wrap: PixelsWrap) -> Self {
+        var copy = self
+        copy.pixelsPayload = pixels
+        copy.pixelsFitMode = nil
+        copy.ensureCold().pixelsWrap = (rect.count == 4 ? rect : [0, 0, 0, 0], wrap)
+        copy.ensureCold().webImageUrl = nil
+        return copy
+    }
+
+    /// Tiles `pixels` across the element at `tile` (`[w, h]`) points per repeat (`El::pixels_tile`).
+    public func pixelsTile(_ pixels: Pixels, tile: [Float]) -> Self {
+        let w = tile.count >= 1 ? tile[0] : 0
+        let h = tile.count >= 2 ? tile[1] : 0
+        return pixelsWrap(pixels, rect: [0, 0, w, h], .repeat)
+    }
+
+    /// Displays a browser-hosted DOM image URL on WebAssembly targets (`El::web_image`).
+    public func webImage(_ url: String, fit: SurfaceFit? = nil) -> Self {
+        var copy = self
+        copy.role = .image
+        copy.pixelsPayload = nil
+        copy.pixelsFitMode = fit
+        copy.ensureCold().pixelsWrap = nil
+        copy.ensureCold().webImageUrl = url
+        return copy
+    }
+
+    /// Opts this image element in to a context menu (Copy Image, Save Image As, Copy Address) (`El::image_menu`).
+    public func imageMenu(_ menu: ImageMenu) -> Self {
+        var copy = self
+        copy.ensureCold().imageMenu = menu
+        return copy
+    }
+
+    // MARK: Text, Spans, Line Fills, Inline Boxes & Pills
+
+    /// Adds a full-width background/accent bar spanning a byte range of lines (`El::line_fill`).
+    public func lineFill(_ fill: LineFill) -> Self {
+        lineFills([fill])
+    }
+
+    /// Adds multiple `LineFill` bands (`El::line_fills`).
+    public func lineFills(_ fills: [LineFill]) -> Self {
+        guard !fills.isEmpty else { return self }
+        var copy = self
+        var list = copy._cold?.lineFills ?? []
+        list.append(contentsOf: fills)
+        copy.ensureCold().lineFills = list
+        return copy
+    }
+
+    /// Draws an inline styled background/border box around UTF-8 byte range `range` (`El::span_box`).
+    public func spanBox(_ range: Range<Int>, _ style: SpanBox) -> Self {
+        spanBoxes([(range, style)])
+    }
+
+    /// Batch overload for `spanBox` (`El::span_boxes`).
+    public func spanBoxes(_ items: [(Range<Int>, SpanBox)]) -> Self {
+        let valid = items.filter { $0.0.lowerBound < $0.0.upperBound }
+        guard !valid.isEmpty else { return self }
+        var copy = self
+        var list = copy._cold?.spanBoxes ?? []
+        list.append(contentsOf: valid.map { (range: $0.0, style: $0.1) })
+        copy.ensureCold().spanBoxes = list
+        return copy
+    }
+
+    /// Adds an overline decoration across UTF-8 byte range `range` (`El::overline`).
+    public func overline(_ range: Range<Int>, _ color: Color? = nil) -> Self {
+        overlines([(range, color)])
+    }
+
+    /// Batch overload for `overline` (`El::overlines`).
+    public func overlines(_ items: [(Range<Int>, Color?)]) -> Self {
+        let valid = items.filter { $0.0.lowerBound < $0.0.upperBound }
+        guard !valid.isEmpty else { return self }
+        var copy = self
+        var list = copy._cold?.overlines ?? []
+        list.append(contentsOf: valid.map { (range: $0.0, color: $0.1) })
+        copy.ensureCold().overlines = list
+        return copy
+    }
+
+    /// Embeds a child `El` inline at UTF-8 byte `at` using `slot` dimensions (`El::inline`).
+    public func inline(at byteOffset: Int, slot: InlineBox, child: El<State>) -> Self {
+        var copy = self
+        var list = copy._cold?.inlineBoxes ?? []
+        list.append((offset: max(0, byteOffset), slot: slot, child: child))
+        copy.ensureCold().inlineBoxes = list
+        return copy
+    }
+
+    /// Renders a pill chip backed by a raster `Pixels` thumbnail (`El::pill_with_image`).
+    public func pillWithImage(_ byteRange: Range<Int>, _ style: PillStyle, _ image: Pixels) -> Self {
+        let chip = PillChip(byteRange, style: style, pillPixels: image)
+        return pills([chip])
+    }
+
+    /// Replaces UTF-8 byte range `range` visually with an `InlineImage` while keeping copied text intact (`El::inline_image`).
+    public func inlineImage(_ range: Range<Int>, _ image: InlineImage) -> Self {
+        let chip = PillChip(range, style: .default, inlineImage: image, label: image.label)
+        return pills([chip])
+    }
+
+    /// Provides a raster `Pixels` lookup by pill id for inline pills inside a text field (`El::pill_image`).
+    public func pillImage(_ lookup: @escaping (String) -> Pixels?) -> Self {
+        var copy = self
+        copy.ensureCold().pillImageLookup = lookup
+        return copy
+    }
+
+    /// Provides an `InlineImage` lookup by pill id for inline pills inside a text field (`El::pill_inline_image`).
+    public func pillInlineImage(_ lookup: @escaping (String) -> InlineImage?) -> Self {
+        var copy = self
+        copy.ensureCold().pillInlineImageLookup = lookup
+        return copy
+    }
+
+    /// Customizes the plain-text string copied for a pill by pill id (`El::pill_copy_text`).
+    public func pillCopyText(_ lookup: @escaping (String) -> String?) -> Self {
+        var copy = self
+        copy.ensureCold().pillCopyTextLookup = lookup
+        return copy
+    }
+
+    /// Indents the first line of wrapped text by `points` (`El::text_indent`).
+    public func textIndent(_ points: Float) -> Self {
+        var copy = self
+        copy.setTextIndent(points)
+        return copy
+    }
+
+    /// Mutating twin of `textIndent(_:)` (`El::set_text_indent`).
+    @discardableResult
+    public mutating func setTextIndent(_ points: Float) -> Self {
+        ensureCold().textIndent = points.isFinite ? points : 0
+        return self
+    }
+
+    /// Vertically aligns text lines within a taller box (`El::align_y`).
+    public func alignY(_ align: Align) -> Self {
+        var copy = self
+        copy.setAlignY(align)
+        return copy
+    }
+
+    /// Mutating twin of `alignY(_:)` (`El::set_align_y`).
+    @discardableResult
+    public mutating func setAlignY(_ align: Align) -> Self {
+        ensureCold().textAlignY = align
+        return self
+    }
+
+    /// Keeps text on a single unwrapped line without shrinking (`El::nowrap`).
+    public func nowrap() -> Self {
+        var copy = self
+        copy.setNowrap()
+        return copy
+    }
+
+    /// Mutating twin of `nowrap()` (`El::set_nowrap`).
+    @discardableResult
+    public mutating func setNowrap() -> Self {
+        textStyle.wrap = .noWrap
+        return self
+    }
+
+    /// Sets multi-line or single-line elision mode to middle (`El::elide_middle`).
+    public func elideMiddle() -> Self {
+        var copy = self
+        copy.textStyle.elide = .middle
+        return copy
+    }
+
+    /// Sets multi-line or single-line elision mode to head (`El::elide_head`).
+    public func elideHead() -> Self {
+        var copy = self
+        copy.textStyle.elide = .head
+        return copy
+    }
+
+    /// Recursively applies dynamic `TextHighlight` ranges to every text element in this subtree (`El::highlight_texts`).
+    public func highlightTexts(_ makeHighlights: (String) -> [TextHighlight]) -> Self {
+        func walk(_ node: inout El<State>) {
+            if let text = node.plainText {
+                let extra = makeHighlights(text)
+                if !extra.isEmpty {
+                    var existing = node.textHighlights ?? []
+                    existing.append(contentsOf: extra)
+                    node.textHighlights = existing
+                }
+            } else if let spans = node.richSpans {
+                let joined = spans.map(\.text).joined()
+                let extra = makeHighlights(joined)
+                if !extra.isEmpty {
+                    var existing = node.textHighlights ?? []
+                    existing.append(contentsOf: extra)
+                    node.textHighlights = existing
+                }
+            }
+            for i in node.children.indices {
+                walk(&node.children[i])
+            }
+        }
+        var copy = self
+        walk(&copy)
+        return copy
+    }
+
+    /// Enables or disables drag text selection within this subtree (`El::selection_enabled`).
+    public func selectionEnabled(_ on: Bool) -> Self {
+        var copy = self
+        copy.ensureCold().selectionEnabled = on
+        return copy
+    }
+
+    /// Overrides the cursor shown over links inside this text element (`El::link_cursor`).
+    public func linkCursor(_ cursor: Cursor) -> Self {
+        var copy = self
+        copy.ensureCold().linkCursor = cursor
+        return copy
+    }
+
+    /// Controls whether secondary-clicking a link opens the built-in link context menu (`El::link_menu`).
+    public func linkMenu(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.ensureCold().linkMenuEnabled = enabled
+        return copy
+    }
+
+    // MARK: Hover, Press, Scroll Anchor & Ride Bottom
+
+    /// Background fill applied while hovered (`El::hover_fill`).
+    public func hoverFill(_ color: Color) -> Self {
+        var copy = self
+        copy.ensureCold().hoverFill = color
+        return copy
+    }
+
+    /// Background fill applied while pressed (`El::press_fill`).
+    public func pressFill(_ color: Color) -> Self {
+        var copy = self
+        copy.ensureCold().pressFill = color
+        return copy
+    }
+
+    /// Border color applied while hovered (`El::hover_border`).
+    public func hoverBorder(_ color: Color) -> Self {
+        var copy = self
+        copy.ensureCold().hoverBorder = color
+        return copy
+    }
+
+    /// Border color applied while pressed (`El::press_border`).
+    public func pressBorder(_ color: Color) -> Self {
+        var copy = self
+        copy.ensureCold().pressBorder = color
+        return copy
+    }
+
+    /// Re-checks hover when this element's bounds move under a stationary pointer (`El::hover_tracks_bounds`).
+    public func hoverTracksBounds(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().hoverTracksBounds = enabled
+        return copy
+    }
+
+    /// Opts this hover group in to pointer-only hover tracking (excluding keyboard focus) (`El::hover_group_pointer`).
+    public func hoverGroupPointer(_ enabled: Bool = true) -> Self {
+        var copy = hoverGroup()
+        copy.ensureCold().hoverGroupPointer = enabled
+        return copy
+    }
+
+    /// Opts this element out of automatic scroll-anchor pinning (`El::no_scroll_anchor`).
+    public func noScrollAnchor(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().noScrollAnchor = enabled
+        return copy
+    }
+
+    /// Keeps this element riding the bottom of a growing container down to `minTop` (`El::ride_bottom`).
+    public func rideBottom(_ minTop: Float) -> Self {
+        var copy = self
+        copy.ensureCold().rideBottomMinTop = minTop.isFinite ? minTop : 0
+        return copy
+    }
+
+    // MARK: Motion & Live Bindings
+
+    /// Binds this element's rotation (radians) to a `Live<Float>` or `Binding<Float>` (`El::live_rotation`).
+    public func liveRotation(_ binding: Binding<Float>) -> Self {
+        var copy = self
+        copy.ensureCold().liveRotationBinding = binding
+        return copy
+    }
+
+    /// Convenience overload accepting a bare `Live<Float>` (`El::live_rotation`).
+    public func liveRotation(_ live: Live<Float>) -> Self {
+        liveRotation(Binding(live: live))
+    }
+
+    /// Binds this element's accessibility range value to a `Live<Float>` or `Binding<Float>` (`El::live_range_value`).
+    public func liveRangeValue(_ binding: Binding<Float>) -> Self {
+        var copy = self
+        copy.ensureCold().liveRangeValueBinding = binding
+        return copy
+    }
+
+    /// Convenience overload accepting a bare `Live<Float>` (`El::live_range_value`).
+    public func liveRangeValue(_ live: Live<Float>) -> Self {
+        liveRangeValue(Binding(live: live))
+    }
+
+    /// Visual translation offset applied while pressed (`El::press_offset`).
+    public func pressOffset(_ x: Float, _ y: Float) -> Self {
+        var copy = self
+        copy.ensureCold().pressOffset = Vec2(x.isFinite ? x : 0, y.isFinite ? y : 0)
+        return copy
+    }
+
+    /// Caps the number of cycles played by `looping(...)` (`El::loop_times`).
+    public func loopTimes(_ times: UInt32) -> Self {
+        var copy = self
+        copy.ensureCold().loopTimesCount = times
+        return copy
+    }
+
+    /// Curve used when this element's frame rect changes (`El::frame_motion`).
+    public func frameMotion(_ anim: Anim<Float>) -> Self {
+        var copy = self
+        copy.ensureCold().frameMotionAnim = anim
+        return copy
+    }
+
+    /// Curve overload for `frameMotion` accepting a `Spring`.
+    public func frameMotion(_ spring: Spring, delay: Float = 0) -> Self {
+        frameMotion(Anim<Float>(curve: .spring(spring), delay: delay))
+    }
+
+    /// Enter/exit curves for `transition(...)` (`El::transition_motion`).
+    public func transitionMotion(_ enter: Anim<Float>, _ exit: Anim<Float>) -> Self {
+        var copy = self
+        copy.ensureCold().transitionMotionAnims = (enter, exit)
+        return copy
+    }
+
+    /// Spring overload for `transitionMotion`.
+    public func transitionMotion(_ enter: Spring, _ exit: Spring) -> Self {
+        transitionMotion(Anim<Float>(curve: .spring(enter)), Anim<Float>(curve: .spring(exit)))
+    }
+
+    /// Curve used for matched-geometry flights (`El::matched_motion`).
+    public func matchedMotion(_ anim: Anim<Float>) -> Self {
+        var copy = self
+        copy.ensureCold().matchedMotionAnim = anim
+        return copy
+    }
+
+    /// Spring overload for `matchedMotion`.
+    public func matchedMotion(_ spring: Spring, delay: Float = 0) -> Self {
+        matchedMotion(Anim<Float>(curve: .spring(spring), delay: delay))
+    }
+
+    /// Token-default hover motion (does not override an explicit `.hoverMotion(...)`) (`El::token_hover_motion`).
+    public func tokenHoverMotion(_ enter: Anim<Float>, _ exit: Anim<Float>) -> Self {
+        var copy = self
+        if copy._cold?.hoverMotion == nil || copy._cold?.hoverMotionIsDefault == true {
+            copy.ensureCold().hoverMotion = (enter, exit)
+            copy.ensureCold().hoverMotionIsDefault = true
+        }
+        return copy
+    }
+
+    /// Returns the configured `(enter, exit)` hover motion curves, if any (`El::hover_motion_curves`).
+    public func hoverMotionCurves() -> (enter: Anim<Float>, exit: Anim<Float>)? {
+        _cold?.hoverMotion
+    }
+
+    /// Curves used for press down/up transitions (`El::press_motion`).
+    public func pressMotion(_ down: Anim<Float>, _ up: Anim<Float>) -> Self {
+        var copy = self
+        copy.ensureCold().pressMotionAnims = (down, up)
+        copy.ensureCold().pressMotionIsDefault = false
+        return copy
+    }
+
+    /// Spring overload for `pressMotion`.
+    public func pressMotion(_ down: Spring, _ up: Spring) -> Self {
+        pressMotion(Anim<Float>(curve: .spring(down)), Anim<Float>(curve: .spring(up)))
+    }
+
+    /// Token-default press motion (`El::token_press_motion`).
+    public func tokenPressMotion(_ down: Anim<Float>, _ up: Anim<Float>) -> Self {
+        var copy = self
+        if copy._cold?.pressMotionAnims == nil || copy._cold?.pressMotionIsDefault == true {
+            copy.ensureCold().pressMotionAnims = (down, up)
+            copy.ensureCold().pressMotionIsDefault = true
+        }
+        return copy
+    }
+
+    /// Returns the configured `(down, up)` press motion curves, if any (`El::press_motion_curves`).
+    public func pressMotionCurves() -> (down: Anim<Float>, up: Anim<Float>)? {
+        _cold?.pressMotionAnims
+    }
+
+    /// Associates a hover-group descendant with keyboard focus within `key` (`El::group_focus_within`).
+    public func groupFocusWithin(_ key: String) -> Self {
+        var copy = self
+        copy.ensureCold().groupFocusKey = key
+        return copy
+    }
+
+    /// Curves used for group opacity/color transitions (`El::group_motion`).
+    public func groupMotion(_ enter: Anim<Float>, _ exit: Anim<Float>) -> Self {
+        var copy = self
+        copy.ensureCold().groupMotionAnims = (enter, exit)
+        return copy
+    }
+
+    /// Spring overload for `groupMotion`.
+    public func groupMotion(_ enter: Spring, _ exit: Spring) -> Self {
+        groupMotion(Anim<Float>(curve: .spring(enter)), Anim<Float>(curve: .spring(exit)))
+    }
+
+    /// Skips entrance animation when mounting inside an instant commit (`El::enter_in_instant`).
+    public func enterInInstant(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().enterInInstant = enabled
+        return copy
+    }
+
+    /// Runs a matched-geometry flight in place without cross-fading (`El::matched_in_place`).
+    public func matchedInPlace(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().matchedInPlace = enabled
+        return copy
+    }
+
+    // MARK: Focus, Touch, Tooltip, Modal, Input & Window Behavior
+
+    /// Enables 2D arrow-key directional focus navigation inside this container (`El::directional_focus`).
+    public func directionalFocus(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().directionalFocus = enabled
+        return copy
+    }
+
+    /// Draws this element's focus ring whenever the element keyed `key` has keyboard focus (`El::focus_ring_for`).
+    public func focusRingFor(_ key: String, width: Float, offset: Float, color: Color) -> Self {
+        var copy = self
+        copy.ensureCold().focusRingFor = (key, max(0, width), offset, color)
+        return copy
+    }
+
+    /// Positional overload for `focusRingFor`.
+    public func focusRingFor(_ key: String, _ width: Float, _ offset: Float, _ color: Color) -> Self {
+        focusRingFor(key, width: width, offset: offset, color: color)
+    }
+
+    /// Explicit corner radius for the keyboard focus ring (`El::focus_ring_radius`).
+    public func focusRingRadius(_ radius: Float) -> Self {
+        var copy = self
+        copy.ensureCold().focusRingRadius = max(0, radius)
+        return copy
+    }
+
+    /// Restricts focus acquisition on this element to keyboard navigation only (`El::keyboard_focus_only`).
+    public func keyboardFocusOnly(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().keyboardFocusOnly = enabled
+        return copy
+    }
+
+    /// Border color applied while keyboard-focused (`El::focus_border`).
+    public func focusBorder(_ color: Color) -> Self {
+        var copy = self
+        copy.ensureCold().focusBorderColor = color
+        return copy
+    }
+
+    /// Activates this control on Return/Enter in addition to Space (`El::press_on_return`).
+    public func pressOnReturn(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().pressOnReturn = enabled
+        return copy
+    }
+
+    /// Allows hover to pass through this overlay to elements underneath (`El::hover_passes_below`).
+    public func hoverPassesBelow(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().hoverPassesBelow = enabled
+        return copy
+    }
+
+    /// Dismisses an open modal when scrolling outside (`El::wheel_dismiss_below`).
+    public func wheelDismissBelow(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().wheelDismissBelow = enabled
+        return copy
+    }
+
+    /// Constrains touch drag capture to horizontal (`true`) or vertical (`false`) (`El::touch_drag_axis`).
+    public func touchDragAxis(horizontal: Bool) -> Self {
+        var copy = self
+        copy.ensureCold().touchDragHorizontal = horizontal
+        return copy
+    }
+
+    /// Positional overload for `touchDragAxis` (`El::touch_drag_axis`).
+    public func touchDragAxis(_ horizontal: Bool) -> Self {
+        touchDragAxis(horizontal: horizontal)
+    }
+
+    /// Enables or disables keyboard caret browsing inside selectable text (`El::caret_browsing`).
+    public func caretBrowsing(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().caretBrowsing = on
+        return copy
+    }
+
+    /// Controls whether wheel events outside a modal dismiss it (`El::modal_wheel_outside`).
+    public func modalWheelOutside(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().modalWheelOutside = enabled
+        return copy
+    }
+
+    /// Reposts a secondary click that dismissed a modal to the element underneath (`El::modal_secondary_repost`).
+    public func modalSecondaryRepost(_ repost: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().modalSecondaryRepost = repost
+        return copy
+    }
+
+    /// Traps keyboard Tab focus inside this modal container (`El::modal_trap`).
+    public func modalTrap(_ enabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().modalTrap = enabled
+        return copy
+    }
+
+    /// Hover delay in seconds before this element's tooltip opens (`El::help_delay`).
+    public func helpDelay(_ seconds: Double) -> Self {
+        var copy = self
+        copy.ensureCold().helpDelaySeconds = seconds.isFinite ? max(0, seconds) : 0
+        return copy
+    }
+
+    /// Rich keycap chips (with optional icon glyphs) displayed in the tooltip footer (`El::help_keys`).
+    public func helpKeys(_ keys: [HelpKey]) -> Self {
+        var copy = self
+        copy.ensureCold().helpKeyChips = keys
+        let labels = keys.map(\.label).filter { !$0.isEmpty }
+        if !labels.isEmpty {
+            copy = copy.helpKeys(labels)
+        }
+        return copy
+    }
+
+    /// Controls whether focusing a text field scrolls its caret into view (`El::reveal_caret_on_focus`).
+    public func revealCaretOnFocus(_ on: Bool) -> Self {
+        var copy = self
+        copy.ensureCold().revealCaretOnFocus = on
+        return copy
+    }
+
+    /// Controls whether Home/End keys move to visual line ends (`El::line_home_end`).
+    public func lineHomeEnd(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().lineHomeEnd = on
+        return copy
+    }
+
+    /// Virtual keyboard input mode hint for mobile/web text inputs (`El::input_mode`).
+    public func inputMode(_ mode: InputMode) -> Self {
+        var copy = self
+        copy.ensureCold().inputMode = mode
+        return copy
+    }
+
+    /// Browser/OS autofill semantic hint for text inputs (`El::autofill`).
+    public func autofill(_ hint: Autofill) -> Self {
+        var copy = self
+        copy.ensureCold().autofill = hint
+        return copy
+    }
+
+    /// Marks this element as an interactive client-side window resize handle for `edge` (`El::window_resize`).
+    public func windowResize(_ edge: ResizeEdge) -> Self {
+        var copy = self
+        copy.ensureCold().windowResizeEdge = edge
+        return copy
+    }
+
+    /// Sets macOS Option-as-Alt behavior per modifier side (`El::ime_option_as_alt_mode`).
+    public func imeOptionAsAltMode(_ mode: OptionAsAlt) -> Self {
+        var copy = self
+        copy.ensureCold().optionAsAltMode = mode
+        copy.ensureCold().optionAsAlt = (mode != .none)
+        return copy
+    }
+
+    /// Attaches arbitrary typed user metadata inspected via `Picked` / `ElementInfo` (`El::data`).
+    public func data<T: Sendable>(_ value: T) -> Self {
+        var copy = self
+        copy.ensureCold().userData = value
+        return copy
+    }
+
+    /// Retrieves typed metadata attached via `El.data(_:)`.
+    public func userData<T: Sendable>(as type: T.Type = T.self) -> T? {
+        _cold?.userData as? T
+    }
+
+    // MARK: Drop Negotiation & Feedback (`crates/rune/src/el/drop.rs`)
+
+    /// Decides whether this drop zone accepts an incoming OS drag (`El::accepts_drag`).
+    public func acceptsDrag(_ predicate: @escaping (State, DropInfo) -> Bool) -> Self {
+        var copy = self
+        if copy.handlers.drop == nil { copy.handlers.drop = DropSpec() }
+        copy.handlers.drop?.acceptsDrag = predicate
+        return copy
+    }
+
+    /// Stateless convenience overload for `acceptsDrag` (`El::accepts_drag`).
+    public func acceptsDrag(_ predicate: @escaping (DropInfo) -> Bool) -> Self {
+        acceptsDrag { _, info in predicate(info) }
+    }
+
+    /// Negotiates the OS drag cursor operation and badge description (`El::drop_feedback`).
+    public func dropFeedback(_ handler: @escaping (State, DropInfo) -> DropFeedback) -> Self {
+        var copy = self
+        if copy.handlers.drop == nil { copy.handlers.drop = DropSpec() }
+        copy.handlers.drop?.dropFeedback = handler
+        return copy
+    }
+
+    /// Stateless convenience overload for `dropFeedback` (`El::drop_feedback`).
+    public func dropFeedback(_ handler: @escaping (DropInfo) -> DropFeedback) -> Self {
+        dropFeedback { _, info in handler(info) }
+    }
+
+    /// Notifies when an accepted drag enters (`true`) or leaves (`false`) this subtree (`El::on_drop_hover_within`).
+    public func onDropHoverWithin(_ handler: @escaping (inout State, Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        if copy.handlers.drop == nil { copy.handlers.drop = DropSpec() }
+        copy.handlers.drop?.onDropHoverWithin = handler
+        return copy
+    }
+
+    /// Called while an accepted drag moves anywhere within this subtree (`El::on_drop_move_within`).
+    public func onDropMoveWithin(_ handler: @escaping (inout State, PointerEvent, inout Tx) -> Void) -> Self {
+        var copy = self
+        if copy.handlers.drop == nil { copy.handlers.drop = DropSpec() }
+        copy.handlers.drop?.onDropMoveWithin = handler
+        return copy
+    }
+
+    // MARK: ARIA / Accessibility (`crates/rune/src/el/a11y.rs`)
+
+    /// Localized human-readable role description (ARIA `aria-roledescription`, `El::role_description`).
+    public func roleDescription(_ text: String) -> Self {
+        var copy = self
+        copy.ensureCold().a11yRoleDescriptionStorage = .owned(text)
+        return copy
+    }
+
+    /// Zero-copy `roleDescription` from a compile-time `StaticString` (`El::role_description_static`).
+    public func roleDescriptionStatic(_ text: StaticString) -> Self {
+        var copy = self
+        copy.ensureCold().a11yRoleDescriptionStorage = .staticString(text)
+        return copy
+    }
+
+    /// Marks the element `aria-disabled="true"` while keeping it focusable (`El::aria_disabled`).
+    public func ariaDisabled(_ disabled: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().a11yAriaDisabled = disabled
+        return copy
+    }
+
+    /// ARIA `aria-multiselectable` (`El::multiselectable`).
+    public func multiselectable(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().a11yMultiselectable = on
+        return copy
+    }
+
+    /// ARIA `aria-required` (`El::required`).
+    public func required(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.ensureCold().a11yRequired = on
+        return copy
+    }
+
+    /// ARIA `aria-haspopup` (`El::has_popup`).
+    public func hasPopup(_ kind: HasPopup) -> Self {
+        var copy = self
+        copy.ensureCold().a11yHasPopup = kind
+        return copy
+    }
+
+    /// ARIA `aria-orientation` (`El::orientation`).
+    public func orientation(_ orientation: Orientation) -> Self {
+        var copy = self
+        copy.ensureCold().a11yOrientation = orientation
+        return copy
+    }
+
+    /// ARIA `aria-autocomplete` (`El::auto_complete`).
+    public func autoComplete(_ mode: AutoComplete) -> Self {
+        var copy = self
+        copy.ensureCold().a11yAutoComplete = mode
+        return copy
+    }
+
+    /// ARIA `aria-current` (`El::current`).
+    public func current(_ current: Current) -> Self {
+        var copy = self
+        copy.ensureCold().a11yCurrent = current
+        return copy
+    }
+
+    /// ARIA `aria-controls` referencing target element key (`El::controls`).
+    public func controls(_ key: String) -> Self {
+        var copy = self
+        copy.ensureCold().a11yControls = key
+        return copy
+    }
+
+    /// ARIA `aria-owns` referencing owned element key (`El::owns`).
+    public func owns(_ key: String) -> Self {
+        var copy = self
+        copy.ensureCold().a11yOwns = key
+        return copy
+    }
+
+    /// Ordered list starting index (`El::list_start`).
+    public func listStart(_ start: UInt64) -> Self {
+        var copy = self
+        copy.ensureCold().a11yListStart = start
+        return copy
+    }
+
+    /// ARIA `aria-rowcount` (`El::row_count`).
+    public func rowCount(_ count: Int) -> Self {
+        var copy = self
+        copy.ensureCold().a11yRowCount = count
+        return copy
+    }
+
+    /// ARIA `aria-colcount` (`El::column_count`).
+    public func columnCount(_ count: Int) -> Self {
+        var copy = self
+        copy.ensureCold().a11yColumnCount = count
+        return copy
+    }
+
+    /// ARIA `aria-rowindex` (`El::row_index`).
+    public func rowIndex(_ index: Int) -> Self {
+        var copy = self
+        copy.ensureCold().a11yRowIndex = index
+        return copy
+    }
+
+    /// ARIA `aria-colindex` (`El::column_index`).
+    public func columnIndex(_ index: Int) -> Self {
+        var copy = self
+        copy.ensureCold().a11yColumnIndex = index
+        return copy
+    }
+
+    /// Registers a named custom accessibility action (`El::on_a11y_action`).
+    public func onA11yAction(
+        _ name: String,
+        label: String? = nil,
+        _ handler: @escaping (inout State, inout Tx) -> Void
+    ) -> Self {
+        var copy = self
+        copy.handlers.onA11yActions.append((name: name, label: label ?? name, handler: handler))
+        return copy
+    }
+
+    /// Convenience alias for `onA11yAction` (`El::a11y_action`).
+    public func a11yAction(
+        _ name: String,
+        label: String? = nil,
+        _ handler: @escaping (inout State, inout Tx) -> Void
+    ) -> Self {
+        onA11yAction(name, label: label, handler)
+    }
+
+    // MARK: Event Handlers (`crates/rune/src/el/handlers.rs`, `focus.rs`, `input.rs`, `pills.rs`)
+
+    /// Called when this element loses keyboard focus (`El::on_focus_lost`).
+    public func onFocusLost(_ handler: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onFocusLost = handler
+        return copy
+    }
+
+    /// Called when this element gains (`true`) or loses (`false`) focus (`El::on_focus_change`).
+    public func onFocusChange(_ handler: @escaping (inout State, Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onFocusChange = handler
+        return copy
+    }
+
+    /// Stateless variant of `onFocusChange` (`El::on_focus_change_any`).
+    public func onFocusChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onFocusChangeAny = handler
+        return copy
+    }
+
+    /// Called when focus enters (`true`) or leaves (`false`) this subtree (`El::on_focus_within_change`).
+    public func onFocusWithinChange(_ handler: @escaping (inout State, Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onFocusWithinChange = handler
+        return copy
+    }
+
+    /// Stateless variant of `onFocusWithinChange` (`El::on_focus_within_change_any`).
+    public func onFocusWithinChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onFocusWithinChangeAny = handler
+        return copy
+    }
+
+    /// Capturing key preview handler run before descendant key handlers (`El::on_key_preview`).
+    public func onKeyPreview(_ handler: @escaping (inout State, KeyEvent, inout Tx) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.onKeyPreview = handler
+        return copy
+    }
+
+    /// Stateless key handler (`El::on_key_any`).
+    public func onKeyAny(_ handler: @escaping (KeyEvent, inout Tx) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.onKeyAny = handler
+        return copy
+    }
+
+    /// Stateless layout notification (`El::on_layout_any`).
+    public func onLayoutAny(_ handler: @escaping ([Float], inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onLayoutAny = handler
+        return copy
+    }
+
+    /// Stateless visibility notification (`El::on_visible_any`).
+    public func onVisibleAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onVisibleAny = handler
+        return copy
+    }
+
+    /// Stateless press handler receiving only `Tx` (`El::on_press_tx_any`).
+    public func onPressTxAny(_ handler: @escaping (inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onPressTxAny = handler
+        return copy
+    }
+
+    /// Press handler for any mouse button returning `true` when consumed (`El::on_any_press`).
+    public func onAnyPress(_ handler: @escaping (inout State, PointerButton, PointerPress, inout Tx) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.onAnyPress = handler
+        return copy
+    }
+
+    /// Stateless wheel handler (`El::on_wheel_any`).
+    public func onWheelAny(_ handler: @escaping (WheelEvent, inout Tx) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.onWheelAny = handler
+        return copy
+    }
+
+    /// Stateless pinch-magnify handler (`El::on_magnify_any`).
+    public func onMagnifyAny(_ handler: @escaping (MagnifyEvent, inout Tx) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.onMagnifyAny = handler
+        return copy
+    }
+
+    /// Edge-swipe drag handler triggered within `width` points of `edge` (`El::on_edge_drag`).
+    public func onEdgeDrag(
+        _ edge: SwipeEdge,
+        width: Float,
+        _ handler: @escaping (inout State, inout Drag, inout Tx) -> Void
+    ) -> Self {
+        var copy = self
+        copy.handlers.onEdgeDrag = (edge: edge, width: max(0, width), handler: handler)
+        return copy
+    }
+
+    /// Called once when this keyed element mounts (`El::on_mount`).
+    public func onMount(_ handler: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onMount = handler
+        return copy
+    }
+
+    /// Accessibility direct-value setter (e.g. VoiceOver slider adjustment, `El::on_set_value`).
+    public func onSetValue(_ handler: @escaping (inout State, Double, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onSetValue = handler
+        return copy
+    }
+
+    /// Customizes text copied from a `textInput` field (`El::on_input_copy`).
+    public func onInputCopy(_ handler: @escaping (inout State, Range<Int>, String, inout Tx) -> String?) -> Self {
+        var copy = self
+        copy.handlers.onInputCopy = handler
+        return copy
+    }
+
+    /// Called when a `textInput` field's caret or selection changes (`El::on_input_selection`).
+    public func onInputSelection(_ handler: @escaping (inout State, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onInputSelection = handler
+        return copy
+    }
+
+    /// Called when a user primary-clicks an inline pill chip (`El::on_pill_press`).
+    public func onPillPress(_ handler: @escaping (inout State, String, PointerPress, inout Tx) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.onPillPress = handler
+        return copy
+    }
+
+    /// Called when the pointer enters or leaves a link inside this text element (`El::on_link_hover`).
+    public func onLinkHover(_ handler: @escaping (inout State, String?, inout Tx) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onLinkHover = handler
+        return copy
+    }
+
+    /// Customizes a `textInput` field's context menu before it opens (`El::field_menu`).
+    public func fieldMenu(_ handler: @escaping (inout State, FieldMenuContext, inout PopupMenu) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onFieldMenu = handler
+        return copy
+    }
+
+    /// Pointer-lock relative input handler (`El::pointer_lock`).
+    public func pointerLock(_ handler: @escaping (inout State, PointerInput, inout Tx) -> Bool) -> Self {
+        var copy = self
+        copy.handlers.pointerLockHandler = handler
+        return copy
+    }
+
+    /// Observes the element's resolved hierarchical key path when flattened (`El::bind_path`).
+    public func bindPath(_ handler: @escaping (String) -> Void) -> Self {
+        var copy = self
+        copy.handlers.onPathBind = handler
+        return copy
+    }
+}

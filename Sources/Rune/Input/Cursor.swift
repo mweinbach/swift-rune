@@ -153,14 +153,63 @@ public enum Cursor: Sendable, Hashable {
     case grabbing
     case notAllowed
     case move
+    case allScroll
     case resizeColumn
     case resizeRow
+    case resizeEw
+    case resizeNs
+    case resizeNwse
+    case resizeNesw
+    case resizeN
+    case resizeE
+    case resizeS
+    case resizeW
     case crosshair
     case cell
     case zoomIn
     case zoomOut
+    case alias
+    case copy
+    case help
+    case progress
+    case wait
     case hidden
     case image(CursorImage)
+
+    /// CSS `cursor` keyword matching `rune::Cursor` (returns `nil` for `.image`).
+    public var cssName: String? {
+        switch self {
+        case .default: return "default"
+        case .pointer: return "pointer"
+        case .text: return "text"
+        case .grab: return "grab"
+        case .grabbing: return "grabbing"
+        case .notAllowed: return "not-allowed"
+        case .move: return "move"
+        case .allScroll: return "all-scroll"
+        case .resizeColumn: return "col-resize"
+        case .resizeRow: return "row-resize"
+        case .resizeEw: return "ew-resize"
+        case .resizeNs: return "ns-resize"
+        case .resizeNwse: return "nwse-resize"
+        case .resizeNesw: return "nesw-resize"
+        case .resizeN: return "n-resize"
+        case .resizeE: return "e-resize"
+        case .resizeS: return "s-resize"
+        case .resizeW: return "w-resize"
+        case .crosshair: return "crosshair"
+        case .cell: return "cell"
+        case .zoomIn: return "zoom-in"
+        case .zoomOut: return "zoom-out"
+        case .alias: return "alias"
+        case .copy: return "copy"
+        case .help: return "help"
+        case .progress: return "progress"
+        case .wait: return "wait"
+        case .hidden: return "none"
+        case .image: return nil
+        }
+    }
 }
 
 #if os(macOS)
@@ -176,7 +225,7 @@ public final class MacOSCursorCache {
 
     public func cursor(for spec: Cursor) -> NSCursor {
         switch spec {
-        case .default:
+        case .default, .progress, .wait:
             return .arrow
         case .pointer:
             return .pointingHand
@@ -188,16 +237,30 @@ public final class MacOSCursorCache {
             return .closedHand
         case .notAllowed:
             return .operationNotAllowed
-        case .move:
+        case .move, .allScroll:
             return .openHand
-        case .resizeColumn:
+        case .resizeColumn, .resizeEw:
             return .resizeLeftRight
-        case .resizeRow:
+        case .resizeRow, .resizeNs:
             return .resizeUpDown
-        case .crosshair:
+        case .resizeNwse, .resizeNesw:
             return .crosshair
-        case .cell:
+        case .resizeN:
+            return .resizeUp
+        case .resizeE:
+            return .resizeRight
+        case .resizeS:
+            return .resizeDown
+        case .resizeW:
+            return .resizeLeft
+        case .crosshair, .cell:
             return .crosshair
+        case .alias:
+            return .dragLink
+        case .copy:
+            return .dragCopy
+        case .help:
+            return .arrow
         case .zoomIn:
             if #available(macOS 10.15, *), let sel = NSSelectorFromString("_zoomInCursor") as Selector?,
                NSCursor.responds(to: sel),

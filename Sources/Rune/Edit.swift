@@ -549,6 +549,12 @@ public struct TextEdit: Sendable, Equatable {
     public private(set) var cursor: Int
     /// Selection anchor in UTF-8 bytes (`anchor == cursor` when collapsed).
     public private(set) var anchor: Int
+    /// Whether rich-text foreground color formatting is allowed (`TextEdit::allow_color`).
+    public var allowColor: Bool = false
+    /// Whether Home/End jump to visual line boundaries on macOS (`TextEdit::line_home_end`).
+    public var lineHomeEnd: Bool = false
+    /// Secondary carets for multi-caret editing (`TextEdit::carets`).
+    public var extraCarets: [Caret] = []
     // A standalone plain edit accepts paragraphs. A standalone password defaults to one line.
     // Keep the author's choice when the view changes its bound field mode.
     private var authoredMultiline: Bool?

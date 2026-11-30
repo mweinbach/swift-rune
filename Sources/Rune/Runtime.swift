@@ -234,6 +234,34 @@ public struct ElementInfo: Sendable, Equatable {
     public var elision: TextElision? = nil
     /// What the assistive tree reads of the element's editor and stepper (`a11y/node.rs:31,231-240`).
     public var a11yInput: ElementA11yInput? = nil
+    /// Effective static layer opacity (`El.layerOpacity`), multiplied across ancestors.
+    public var layerOpacity: Float = 1.0
+    /// Presented backdrop blur sigma in logical points (`El.backdropBlur`).
+    public var backdropBlur: Float = 0.0
+    /// Per-corner presented radii `[topLeft, topRight, bottomRight, bottomLeft]`.
+    public var cornerRadii: [Float] = [0, 0, 0, 0]
+    /// Presented border color when border width > 0.
+    public var borderColor: Color? = nil
+    /// Resolved typography for text, rich text, and text input elements (`ElementInfo::text_style`).
+    public var textStyle: ResolvedTextStyle? = nil
+    /// Padding plus border `[left, top, right, bottom]` in window points.
+    public var inset: [Float] = [0, 0, 0, 0]
+    /// Laid-out text `[width, height]` in window points (`nil` for non-text and secure text).
+    public var textSize: [Float]? = nil
+    /// Whether this text element wraps lines (`El.wrap`).
+    public var wrap: Bool = false
+    /// Whether this text element truncates or line-clamps (`El.truncate`, `El.truncateFade`, `El.maxLines`).
+    public var truncate: Bool = false
+    /// Whether truncation or line clamping actually cut or faded the text on the last frame.
+    public var textCut: Bool = false
+    /// Whether this element clips descendants.
+    public var clips: Bool = false
+    /// Axes this element scrolls along `[x, y]`.
+    public var scrollAxes: [Bool] = [false, false]
+    /// Whether this element paints above siblings (`El.raise`).
+    public var raised: Bool = false
+    /// True when this visible `El.systemMaterial` fell back to its flat fill due to native material cap.
+    public var materialFallback: Bool = false
 
     /// Synthetic text ranges share their owner's layout coordinate system.
     internal func committedTextTarget(_ box: MotionRect) -> MotionRect {
@@ -9559,6 +9587,53 @@ public final class Runtime<State> {
                                     clip: devClip
                                 ))
                             }
+                        case let .fillCompound(contours, rule, col):
+                            let c4 = applyPressColor(effPressColor, to: col, frac: effPressFrac).scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                            if c4.w <= 0.0005 { continue }
+                            let (verts, tris) = Shape.triangulateCompound(contours, rule: rule)
+                            for (indices, aaMask) in tris {
+                                let v0 = transformPoint(verts[indices[0]])
+                                let v1 = transformPoint(verts[indices[1]])
+                                let v2 = transformPoint(verts[indices[2]])
+                                primitives.append(.triangle(v0: v0, v1: v1, v2: v2, aaMask: aaMask, color: c4, clip: devClip))
+                            }
+                        case let .fillArea(area, col):
+                            let c4 = applyPressColor(effPressColor, to: col, frac: effPressFrac).scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                            if c4.w <= 0.0005 { continue }
+                            let (verts, tris) = area.triangles()
+                            for (indices, aaMask) in tris {
+                                let v0 = transformPoint(verts[indices[0]])
+                                let v1 = transformPoint(verts[indices[1]])
+                                let v2 = transformPoint(verts[indices[2]])
+                                primitives.append(.triangle(v0: v0, v1: v1, v2: v2, aaMask: aaMask, color: c4, clip: devClip))
+                            }
+                        case let .rect(r, radii, col):
+                            guard r.count >= 4 else { continue }
+                            let c4 = applyPressColor(effPressColor, to: col, frac: effPressFrac).scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                            if c4.w <= 0.0005 { continue }
+                            let r4 = SIMD4<Float>(
+                                (radii.count > 0 ? radii[0] : 0) * kPx,
+                                (radii.count > 1 ? radii[1] : 0) * kPx,
+                                (radii.count > 2 ? radii[2] : 0) * kPx,
+                                (radii.count > 3 ? radii[3] : 0) * kPx
+                            )
+                            primitives.append(.roundedRect(
+                                rect: SIMD4<Float>(origin.x + r[0] * k.x, origin.y + r[1] * k.y, r[2] * k.x, r[3] * k.y),
+                                radii: r4,
+                                fill: c4,
+                                clip: devClip
+                            ))
+                        case let .tris(points, colors):
+                            let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
+                            for t in 0..<masks.count {
+                                let col = colors[min(t, colors.count - 1)]
+                                let c4 = applyPressColor(effPressColor, to: col, frac: effPressFrac).scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                                if c4.w <= 0.0005 { continue }
+                                let v0 = transformPoint(points[t * 3])
+                                let v1 = transformPoint(points[t * 3 + 1])
+                                let v2 = transformPoint(points[t * 3 + 2])
+                                primitives.append(.triangle(v0: v0, v1: v1, v2: v2, aaMask: masks[t], color: c4, clip: devClip))
+                            }
                         }
                     }
                 }
@@ -9681,6 +9756,69 @@ public final class Runtime<State> {
                                                 width: strokeW,
                                                 color: c4,
                                                 roundCap: roundCap,
+                                                clip: devClip
+                                            ))
+                                        }
+                                    case let .fillCompound(contours, rule, col):
+                                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                                        if c4.w <= 0.0005 { continue }
+                                        let (verts, tris) = Shape.triangulateCompound(contours, rule: rule)
+                                        for (indices, aaMask) in tris {
+                                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
+                                            primitives.append(.triangle(
+                                                v0: SIMD2<Float>((baseX + p0.x * scaleVec.x) * pxScale, (rowY + p0.y * scaleVec.y) * pxScale),
+                                                v1: SIMD2<Float>((baseX + p1.x * scaleVec.x) * pxScale, (rowY + p1.y * scaleVec.y) * pxScale),
+                                                v2: SIMD2<Float>((baseX + p2.x * scaleVec.x) * pxScale, (rowY + p2.y * scaleVec.y) * pxScale),
+                                                aaMask: aaMask,
+                                                color: c4,
+                                                clip: devClip
+                                            ))
+                                        }
+                                    case let .fillArea(area, col):
+                                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                                        if c4.w <= 0.0005 { continue }
+                                        let (verts, tris) = area.triangles()
+                                        for (indices, aaMask) in tris {
+                                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
+                                            primitives.append(.triangle(
+                                                v0: SIMD2<Float>((baseX + p0.x * scaleVec.x) * pxScale, (rowY + p0.y * scaleVec.y) * pxScale),
+                                                v1: SIMD2<Float>((baseX + p1.x * scaleVec.x) * pxScale, (rowY + p1.y * scaleVec.y) * pxScale),
+                                                v2: SIMD2<Float>((baseX + p2.x * scaleVec.x) * pxScale, (rowY + p2.y * scaleVec.y) * pxScale),
+                                                aaMask: aaMask,
+                                                color: c4,
+                                                clip: devClip
+                                            ))
+                                        }
+                                    case let .rect(r, radii, col):
+                                        guard r.count >= 4 else { continue }
+                                        let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                                        if c4.w <= 0.0005 { continue }
+                                        let kMin = min(scaleVec.x, scaleVec.y) * pxScale
+                                        let r4 = SIMD4<Float>(
+                                            (radii.count > 0 ? radii[0] : 0) * kMin,
+                                            (radii.count > 1 ? radii[1] : 0) * kMin,
+                                            (radii.count > 2 ? radii[2] : 0) * kMin,
+                                            (radii.count > 3 ? radii[3] : 0) * kMin
+                                        )
+                                        primitives.append(.roundedRect(
+                                            rect: SIMD4<Float>((baseX + r[0] * scaleVec.x) * pxScale, (rowY + r[1] * scaleVec.y) * pxScale, r[2] * scaleVec.x * pxScale, r[3] * scaleVec.y * pxScale),
+                                            radii: r4,
+                                            fill: c4,
+                                            clip: devClip
+                                        ))
+                                    case let .tris(points, colors):
+                                        let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
+                                        for t in 0..<masks.count {
+                                            let col = colors[min(t, colors.count - 1)]
+                                            let c4 = col.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                                            if c4.w <= 0.0005 { continue }
+                                            let p0 = points[t * 3], p1 = points[t * 3 + 1], p2 = points[t * 3 + 2]
+                                            primitives.append(.triangle(
+                                                v0: SIMD2<Float>((baseX + p0.x * scaleVec.x) * pxScale, (rowY + p0.y * scaleVec.y) * pxScale),
+                                                v1: SIMD2<Float>((baseX + p1.x * scaleVec.x) * pxScale, (rowY + p1.y * scaleVec.y) * pxScale),
+                                                v2: SIMD2<Float>((baseX + p2.x * scaleVec.x) * pxScale, (rowY + p2.y * scaleVec.y) * pxScale),
+                                                aaMask: masks[t],
+                                                color: c4,
                                                 clip: devClip
                                             ))
                                         }

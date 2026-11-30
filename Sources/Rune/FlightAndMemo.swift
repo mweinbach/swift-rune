@@ -302,6 +302,15 @@ public final class MemoCache: @unchecked Sendable {
         advancePass()
     }
 
+    /// Trims unused scratch/storage capacity at rest (`MemoCache::rest`).
+    public func rest() {
+        lock.lock()
+        if entries.capacity > max(entries.count * 2, 64) {
+            entries = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value) })
+        }
+        lock.unlock()
+    }
+
     /// Evicts entries not touched or built since `minPass` (`memo::keep_since`).
     public func keepSince(_ minPass: UInt64) {
         lock.lock()
@@ -392,10 +401,20 @@ public final class MemoCache: @unchecked Sendable {
             return out
         }
 
-        // Same-pass duplicate memo IDs bypass caching (`memo.rs:1067`).
+        // Same-pass duplicate memo IDs bypass caching (`memo.rs:1067`), but still propagate reads
+        // made inside the colliding build to the enclosing memo.
         if !ignoreDuplicateGuard, let scope, !scope.isVerificationDryRun {
             if !scope.seenScopedIds.insert(scopedId).inserted {
+                let savedTracked = TrackedRecorder.pause()
+                scope.prefixStack.append(rawId)
+                scope.readFrames.append([])
+                scope.nestedFrames.append([])
                 let built = attachMemoKey(build())
+                TrackedRecorder.resume(savedTracked)
+                let capturedReads = scope.readFrames.popLast() ?? []
+                _ = scope.nestedFrames.popLast()
+                _ = scope.prefixStack.popLast()
+                for r in capturedReads { scope.record(r) }
                 return (built, false)
             }
         }
@@ -1087,6 +1106,20 @@ enum TrackedIDGenerator {
         defer { lock.unlock() }
         return versions[id] ?? 0
     }
+
+    /// Checks whether every `(id, version)` pair still matches its cell's current version under
+    /// a single lock acquisition (`rune_core::tracked::all_hold`).
+    static func allHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
+        if reads.isEmpty { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        for entry in reads {
+            if (versions[entry.id] ?? 0) != entry.version {
+                return false
+            }
+        }
+        return true
+    }
 }
 
 /// Hover is a paint input unless a view or virtual row explicitly reads its key.
@@ -1169,6 +1202,17 @@ public final class Tracked<T>: @unchecked Sendable {
         defer { lock.unlock() }
         return _version
     }
+
+    /// Checks whether every `(id, version)` pair still matches its `Tracked` cell's current version
+    /// under a single lock acquisition (`rune_core::tracked::all_hold`).
+    public static func allHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
+        TrackedIDGenerator.allHold(reads)
+    }
+}
+
+/// Top-level convenience matching `rune_core::tracked::all_hold`.
+public func trackedAllHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
+    TrackedIDGenerator.allHold(reads)
 }
 
 /// The `Tracked` values a closure read, at the versions it read them (`trackedReads`),
@@ -1186,9 +1230,14 @@ public struct TrackedReads: Sendable {
 
     var isEmpty: Bool { entries.isEmpty }
 
+    /// Whether every recorded `(id, version)` still holds (`rune_core::tracked::all_hold`).
+    public func allHold() -> Bool {
+        TrackedIDGenerator.allHold(entries)
+    }
+
     /// Whether any value read was written since.
     public func changed() -> Bool {
-        entries.contains { TrackedIDGenerator.version(for: $0.id) != $0.version }
+        !allHold()
     }
 
     /// Counts the values as read again by a `region` building around a caller that reuses what
@@ -1430,72 +1479,326 @@ public final class StatesContainer {
 
 // MARK: - Launch & Quit Marks (`rune::marks`)
 
-/// Records process-level startup/shutdown milestones and pre-first-frame metrics (`rune::marks`).
+/// Records process-level startup/shutdown milestones and pre-first-frame metrics (`rune::marks`),
+/// with optional per-thread `TestScope` isolation (`rune_core::marks::TestScope`).
 public final class LaunchMarks: @unchecked Sendable {
     public static let shared = LaunchMarks()
 
-    private let lock = NSLock()
-    private var recordedMarks: [(name: String, date: Date)] = []
-    private var recordedMetrics: [String: UInt64] = [:]
-    private var recordedNotes: [String: String] = [:]
-    private var totalsDone: Bool = false
+    fileprivate final class Store: @unchecked Sendable {
+        var recordedMarks: [(name: String, date: Date)] = []
+        var recordedMetrics: [(name: String, value: UInt64)] = []
+        var recordedNotes: [(name: String, value: String)] = []
+        var totalsDone: Bool = false
+        var missed: Bool = false
+        var textComplete: Bool = false
+        var inputReady: Bool = false
+        var onDisplayRecorded: Bool = false
+        var keyArrived: Bool = false
+        var keyHandled: Bool = false
+        var pressArrived: Bool = false
+        var pressHandled: Bool = false
 
-    public init() {}
+        func recordMark(_ name: String, at date: Date) {
+            if !recordedMarks.contains(where: { $0.name == name }) {
+                recordedMarks.append((name, date))
+            }
+        }
 
-    public func mark(_ name: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        if !recordedMarks.contains(where: { $0.name == name }) {
-            recordedMarks.append((name, Date()))
+        func addMetric(_ name: String, amount: UInt64) {
+            guard !totalsDone else { return }
+            if let idx = recordedMetrics.firstIndex(where: { $0.name == name }) {
+                recordedMetrics[idx].value &+= amount
+            } else {
+                recordedMetrics.append((name, amount))
+            }
+        }
+
+        func setNote(_ name: String, value: String, overwrite: Bool) {
+            if let idx = recordedNotes.firstIndex(where: { $0.name == name }) {
+                if overwrite {
+                    recordedNotes[idx].value = value
+                }
+            } else {
+                recordedNotes.append((name, value))
+            }
+        }
+
+        func reset() {
+            recordedMarks.removeAll()
+            recordedMetrics.removeAll()
+            recordedNotes.removeAll()
+            totalsDone = false
+            missed = false
+            textComplete = false
+            inputReady = false
+            onDisplayRecorded = false
+            keyArrived = false
+            keyHandled = false
+            pressArrived = false
+            pressHandled = false
         }
     }
 
-    public func marks() -> [(name: String, date: Date)] {
+    /// Isolates launch marks, metrics, notes, and one-shot flags on the current thread for the
+    /// lifetime of the scope (`rune_core::marks::TestScope`).
+    public final class TestScope: @unchecked Sendable {
+        private let previous: Store?
+        private var finished = false
+
+        fileprivate init(previous: Store?) {
+            self.previous = previous
+        }
+
+        /// Restores the enclosing store immediately (also runs automatically in `deinit`).
+        public func end() {
+            guard !finished else { return }
+            finished = true
+            LaunchMarks.restoreLocalStore(previous)
+        }
+
+        deinit {
+            end()
+        }
+    }
+
+    /// RAII timer that records elapsed nanoseconds into `LaunchMarks` on `finish()` / `deinit` (`marks::Timed`).
+    public final class Timed: @unchecked Sendable {
+        private let name: String
+        private let started: TimeInterval?
+        private var recorded = false
+
+        public init(_ name: String) {
+            self.name = name
+            self.started = LaunchMarks.shared.counting() ? ProcessInfo.processInfo.systemUptime : nil
+        }
+
+        public func finish() {
+            guard !recorded, let started else { return }
+            recorded = true
+            let dt = max(0.0, ProcessInfo.processInfo.systemUptime - started)
+            LaunchMarks.shared.addMetric(name, amount: UInt64(dt * 1_000_000_000.0))
+        }
+
+        deinit {
+            finish()
+        }
+    }
+
+    private static let scopeCountLock = NSLock()
+    nonisolated(unsafe) private static var activeTestScopes: Int = 0
+    #if os(WASI)
+    nonisolated(unsafe) private static var wasiLocalStore: Store? = nil
+    #else
+    private static let threadLocalKey = "rune.launchMarks.localStore"
+    #endif
+
+    /// Installs a fresh thread-local launch-marks store until the returned `TestScope` is ended or deinitialized.
+    public static func testScope() -> TestScope {
+        scopeCountLock.lock()
+        activeTestScopes += 1
+        scopeCountLock.unlock()
+        let prev = currentLocalStore()
+        setLocalStore(Store())
+        return TestScope(previous: prev)
+    }
+
+    /// Runs `body` inside an isolated thread-local launch-marks `TestScope`.
+    public static func withTestScope<R>(_ body: () throws -> R) rethrows -> R {
+        let scope = testScope()
+        defer { scope.end() }
+        return try body()
+    }
+
+    private static func currentLocalStore() -> Store? {
+        #if os(WASI)
+        return wasiLocalStore
+        #else
+        return RuneExecutionContext.locals[threadLocalKey] as? Store
+        #endif
+    }
+
+    private static func setLocalStore(_ store: Store?) {
+        #if os(WASI)
+        wasiLocalStore = store
+        #else
+        if let store {
+            RuneExecutionContext.locals[threadLocalKey] = store
+        } else {
+            RuneExecutionContext.locals.removeObject(forKey: threadLocalKey)
+        }
+        #endif
+    }
+
+    private static func restoreLocalStore(_ previous: Store?) {
+        setLocalStore(previous)
+        scopeCountLock.lock()
+        activeTestScopes = max(0, activeTestScopes - 1)
+        scopeCountLock.unlock()
+    }
+
+    private let lock = NSLock()
+    private let globalStore = Store()
+
+    public init() {}
+
+    private func withActiveStore<R>(_ body: (Store) -> R) -> R {
+        if self === LaunchMarks.shared {
+            LaunchMarks.scopeCountLock.lock()
+            let hasScopes = LaunchMarks.activeTestScopes > 0
+            LaunchMarks.scopeCountLock.unlock()
+            if hasScopes, let local = LaunchMarks.currentLocalStore() {
+                return body(local)
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
-        return recordedMarks
+        return body(globalStore)
+    }
+
+    public func mark(_ name: String) {
+        markAt(name, at: Date())
+    }
+
+    /// Records `name` at `date` unless already reached (`rune_core::marks::mark_at`).
+    public func markAt(_ name: String, at date: Date) {
+        withActiveStore { $0.recordMark(name, at: date) }
+    }
+
+    public func marks() -> [(name: String, date: Date)] {
+        withActiveStore { $0.recordedMarks }
+    }
+
+    public func counting() -> Bool {
+        withActiveStore { !$0.totalsDone }
     }
 
     public func addMetric(_ name: String, amount: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !totalsDone else { return }
-        recordedMetrics[name, default: 0] += amount
+        withActiveStore { $0.addMetric(name, amount: amount) }
     }
 
     public func metrics() -> [(name: String, value: UInt64)] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedMetrics.map { ($0.key, $0.value) }.sorted { $0.0 < $1.0 }
+        withActiveStore { $0.recordedMetrics.sorted { $0.name < $1.name } }
     }
 
     public func setNote(_ name: String, value: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        recordedNotes[name] = value
+        withActiveStore { $0.setNote(name, value: value, overwrite: true) }
+    }
+
+    /// Keeps the first `value` recorded for `key` (`rune_core::marks::note`).
+    public func note(_ key: String, _ value: String) {
+        withActiveStore { $0.setNote(key, value: value, overwrite: false) }
+    }
+
+    public func noted(_ key: String) -> Bool {
+        withActiveStore { $0.recordedNotes.contains(where: { $0.name == key }) }
     }
 
     public func notes() -> [(name: String, value: String)] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedNotes.map { ($0.key, $0.value) }.sorted { $0.0 < $1.0 }
+        withActiveStore { $0.recordedNotes.sorted { $0.name < $1.name } }
+    }
+
+    /// Records that a glyph missed the atlas in the current frame (`rune_core::marks::text_missed`).
+    public func textMissed() {
+        withActiveStore { $0.missed = true }
+    }
+
+    /// Records a frame presentation (`rune_core::marks::presented`).
+    @discardableResult
+    public func presented() -> Bool {
+        let now = Date()
+        return withActiveStore { s in
+            let first = !s.totalsDone
+            s.totalsDone = true
+            let wasMissed = s.missed
+            s.missed = false
+            let complete = !wasMissed && !s.textComplete
+            if complete { s.textComplete = true }
+            if first { s.recordMark("frame.first.presented", at: now) }
+            if complete { s.recordMark("text.complete", at: now) }
+            return first
+        }
+    }
+
+    /// Records the first presented drawable's real display time lazily (`rune_core::marks::on_display`).
+    public func onDisplay(_ at: () -> Date) {
+        let shouldRecord = withActiveStore { s -> Bool in
+            guard !s.onDisplayRecorded else { return false }
+            s.onDisplayRecorded = true
+            return true
+        }
+        if shouldRecord {
+            markAt("frame.first.on_display", at: at())
+        }
+    }
+
+    public func inputArrived(key: Bool) {
+        let now = Date()
+        withActiveStore { s in
+            if key {
+                guard !s.keyArrived else { return }
+                s.keyArrived = true
+                s.recordMark("input.key.arrived", at: now)
+            } else {
+                guard !s.pressArrived else { return }
+                s.pressArrived = true
+                s.recordMark("input.press.arrived", at: now)
+            }
+        }
+    }
+
+    public func inputHandled(key: Bool) {
+        let now = Date()
+        withActiveStore { s in
+            if key {
+                guard !s.keyHandled else { return }
+                s.keyHandled = true
+                s.recordMark("input.key.handled", at: now)
+            } else {
+                guard !s.pressHandled else { return }
+                s.pressHandled = true
+                s.recordMark("input.press.handled", at: now)
+            }
+        }
+    }
+
+    public func loopWaits() {
+        let now = Date()
+        withActiveStore { s in
+            guard s.totalsDone, !s.inputReady else { return }
+            s.inputReady = true
+            s.recordMark("input.ready", at: now)
+        }
     }
 
     public func finishTotals() {
-        lock.lock()
-        defer { lock.unlock() }
-        totalsDone = true
+        withActiveStore { $0.totalsDone = true }
     }
 
     public func reset() {
-        lock.lock()
-        defer { lock.unlock() }
-        recordedMarks.removeAll()
-        recordedMetrics.removeAll()
-        recordedNotes.removeAll()
-        totalsDone = false
+        withActiveStore { $0.reset() }
     }
+
+    // Static forwarding conveniences matching `rune::marks::*`
+    public static func mark(_ name: String) { shared.mark(name) }
+    public static func markAt(_ name: String, at date: Date) { shared.markAt(name, at: date) }
+    public static func onDisplay(_ at: () -> Date) { shared.onDisplay(at) }
+    @discardableResult
+    public static func presented() -> Bool { shared.presented() }
+    public static func textMissed() { shared.textMissed() }
+    public static func inputArrived(key: Bool) { shared.inputArrived(key: key) }
+    public static func inputHandled(key: Bool) { shared.inputHandled(key: key) }
+    public static func loopWaits() { shared.loopWaits() }
+    public static func counting() -> Bool { shared.counting() }
+    public static func add(_ name: String, _ amount: UInt64) { shared.addMetric(name, amount: amount) }
+    public static func note(_ key: String, _ value: String) { shared.note(key, value) }
+    public static func noted(_ key: String) -> Bool { shared.noted(key) }
+    public static func marks() -> [(name: String, date: Date)] { shared.marks() }
+    public static func metrics() -> [(name: String, value: UInt64)] { shared.metrics() }
+    public static func notes() -> [(name: String, value: String)] { shared.notes() }
 }
+
+/// Rust-parity alias for `LaunchMarks` (`rune::marks`).
+public typealias Marks = LaunchMarks
 
 // MARK: - Built-in UI Labels & Locale (`rune::labels`)
 
@@ -1514,7 +1817,13 @@ public enum RuneLabel: Sendable, Hashable {
     case language(String)
     case menu(String)
     case minimize
+    case maximize
+    case restore
+    case zoom
     case close
+    case bringAllToFront
+    case startDictation
+    case emojiAndSymbols
     case about(String)
     case services
     case hide(String)
@@ -1523,6 +1832,24 @@ public enum RuneLabel: Sendable, Hashable {
     case quit(String)
     /// A Markdown block's marker before `n` lines nested past the container bound (`Label::MoreNestedLines`, `#1122`).
     case moreNestedLines(Int)
+    case openLink
+    case copyLink
+    case saveImageAs
+    case copyImage
+    case copyImageAddress
+    case key(String)
+    case clear
+    case closeTab
+    case working
+    case needsAttention
+    case unread
+    case failed
+    case loading
+    case search(String?)
+    case zoomIn
+    case zoomOut
+    case zoomToFit
+    case contextMenu
 
     public var englishDefault: String {
         switch self {
@@ -1539,7 +1866,13 @@ public enum RuneLabel: Sendable, Hashable {
         case .language(let tag): return tag
         case .menu(let name): return name
         case .minimize: return "Minimize"
+        case .maximize: return "Maximize"
+        case .restore: return "Restore"
+        case .zoom: return "Zoom"
         case .close: return "Close"
+        case .bringAllToFront: return "Bring All to Front"
+        case .startDictation: return "Start Dictation…"
+        case .emojiAndSymbols: return "Emoji & Symbols"
         case .about(let app): return "About \(app)"
         case .services: return "Services"
         case .hide(let app): return "Hide \(app)"
@@ -1548,6 +1881,26 @@ public enum RuneLabel: Sendable, Hashable {
         case .quit(let app): return "Quit \(app)"
         case .moreNestedLines(1): return "1 more nested line"
         case .moreNestedLines(let n): return "\(n) more nested lines"
+        case .openLink: return "Open Link"
+        case .copyLink: return "Copy Link"
+        case .saveImageAs: return "Save Image As…"
+        case .copyImage: return "Copy Image"
+        case .copyImageAddress: return "Copy Image Address"
+        case .key(let word): return word
+        case .clear: return "Clear"
+        case .closeTab: return "Close tab"
+        case .working: return "Working"
+        case .needsAttention: return "Needs attention"
+        case .unread: return "Unread"
+        case .failed: return "Failed"
+        case .loading: return "Loading"
+        case .search(let name):
+            if let name, !name.isEmpty { return "Search \(name)" }
+            return "Search"
+        case .zoomIn: return "Zoom in"
+        case .zoomOut: return "Zoom out"
+        case .zoomToFit: return "Zoom to fit"
+        case .contextMenu: return "Context menu"
         }
     }
 }
@@ -1642,15 +1995,50 @@ public struct CompositorFrameInfo: Sendable {
     }
 }
 
+/// One `El.effect` slot present in a frame's laid-out instances (`rune::compose::EffectSlot`).
+public struct EffectSlot: Sendable, Equatable {
+    public var index: UInt32
+    public var mark: UInt32
+    public var data: SIMD4<Float>
+    public var rect: SIMD4<Float>
+    public var scale: Float
+    public var opacity: Float
+    public var bleed: Float
+    public var backdrop: Bool
+
+    public init(
+        index: UInt32,
+        mark: UInt32,
+        data: SIMD4<Float> = .zero,
+        rect: SIMD4<Float> = .zero,
+        scale: Float = 1.0,
+        opacity: Float = 1.0,
+        bleed: Float = 0.0,
+        backdrop: Bool = false
+    ) {
+        self.index = index
+        self.mark = mark
+        self.data = data
+        self.rect = rect
+        self.scale = scale
+        self.opacity = opacity
+        self.bleed = bleed
+        self.backdrop = backdrop
+    }
+}
+
 /// Custom compositor hook protocol (`rune::compose::Compositor`).
 public protocol RuneCompositor: AnyObject {
     func render(frame: CompositorFrameInfo)
+    /// Drops GPU resources owned by the compositor right before a lost device is recreated (`Compositor::release_gpu`).
+    func releaseGpu()
     var isAnimating: Bool { get }
     var drawsOwnContent: Bool { get }
     func summary() -> String?
 }
 
 public extension RuneCompositor {
+    func releaseGpu() {}
     var isAnimating: Bool { false }
     var drawsOwnContent: Bool { true }
     func summary() -> String? { nil }

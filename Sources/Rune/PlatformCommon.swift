@@ -1071,3 +1071,93 @@ public final class ReopenHandler: @unchecked Sendable {
         }
     }
 }
+
+// MARK: - 11. Display Queries & Display Queue Watch Stubs (`window/displays.rs`, `window/display_queue.rs`)
+
+internal final class DisplayQueueRegistry: @unchecked Sendable {
+    static let shared = DisplayQueueRegistry()
+    private let lock = NSLock()
+    private var nextId: UInt64 = 1
+    private var entries: [UInt64: (pending: () -> Bool, dispatch: () -> Void)] = [:]
+    private var lastDisplays: [DisplayInfo] = []
+
+    func register(pending: @escaping () -> Bool, dispatch: @escaping () -> Void) -> DisplayQueueWatch {
+        lock.lock()
+        let id = nextId
+        nextId &+= 1
+        entries[id] = (pending, dispatch)
+        lock.unlock()
+        return DisplayQueueWatch(id: id) { [weak self] in
+            self?.unregister(id: id)
+        }
+    }
+
+    func unregister(id: UInt64) {
+        lock.lock()
+        entries.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func hasPending() -> Bool {
+        lock.lock()
+        let list = Array(entries.values)
+        lock.unlock()
+        return list.contains { $0.pending() }
+    }
+
+    func dispatchPending() {
+        lock.lock()
+        let list = Array(entries.values)
+        lock.unlock()
+        for entry in list where entry.pending() {
+            entry.dispatch()
+        }
+    }
+
+    func cachedDisplays() -> [DisplayInfo] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastDisplays
+    }
+
+    func setCachedDisplays(_ displays: [DisplayInfo]) {
+        lock.lock()
+        lastDisplays = displays
+        lock.unlock()
+    }
+}
+
+/// Registers a display-rate producer that wants to drain work on each display tick (`rune::watch_display_queue`).
+/// Wave 1B (`rune-app-services`) hooks `DisplayQueueRegistry` into the native display-link loop.
+public func watchDisplayQueue(
+    pending: @escaping () -> Bool,
+    dispatch: @escaping () -> Void
+) -> DisplayQueueWatch {
+    DisplayQueueRegistry.shared.register(pending: pending, dispatch: dispatch)
+}
+
+/// Known displays attached to the system (`rune::displays`).
+public func displays() -> [DisplayInfo] {
+    let cached = DisplayQueueRegistry.shared.cachedDisplays()
+    if !cached.isEmpty { return cached }
+    #if os(macOS) || os(Linux) || os(Windows)
+    if Thread.isMainThread {
+        let live = MainActor.assumeIsolated { (try? DesktopDisplays.connected()) ?? [] }
+        if !live.isEmpty {
+            DisplayQueueRegistry.shared.setCachedDisplays(live)
+            return live
+        }
+    }
+    #endif
+    return []
+}
+
+/// Scale factor of the primary display, if known (`rune::primary_display_scale`).
+public func primaryDisplayScale() -> Float? {
+    let list = displays()
+    if let primary = list.first(where: { $0.primary }) ?? list.first,
+       primary.scale.isFinite, primary.scale > 0 {
+        return Float(primary.scale)
+    }
+    return nil
+}

@@ -1,6 +1,6 @@
 import Foundation
 
-internal struct FieldMenuContext {
+internal struct ActiveFieldMenuState {
     var path: String
     var misspelledWord: (range: Range<Int>, word: String)?
     var suggestions: [String]
@@ -201,7 +201,7 @@ extension Runtime {
 
         pendingCommitKind = pendingCommitKind.instant()
         logInputEvent("field menu \(path)")
-        let ctx = FieldMenuContext(
+        let ctx = ActiveFieldMenuState(
             path: path,
             misspelledWord: wordInfo,
             suggestions: suggestions,

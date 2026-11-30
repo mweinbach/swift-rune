@@ -98,7 +98,7 @@ internal struct RuntimeInputMachines {
     var traceChannelsActive: Bool = false
     var osDragSupported: Bool = true
     var currentMods: Mods = .none
-    var fieldMenus: [UInt64: FieldMenuContext] = [:]
+    var fieldMenus: [UInt64: ActiveFieldMenuState] = [:]
     var nextFieldMenuId: UInt64 = 1
     var wheelLock = WheelLock()
     var inputScroll: [String: Float] = [:]

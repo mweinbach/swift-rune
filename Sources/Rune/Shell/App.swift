@@ -51,6 +51,9 @@ public struct AppDrainedRequests<State> {
     public var quit: Bool = false
     public var relaunch: Bool = false
     public var dockIcon: AppIcon? = nil
+    public var dockIconVisible: Bool? = nil
+    public var colorScheme: ColorScheme? = nil
+    public var urgent: Bool = false
     public var updates: [(_ state: inout State, _ tx: inout Tx) -> Void] = []
     public var updateIfs: [(_ state: inout State, _ tx: inout Tx) -> Bool] = []
     internal var orderedUpdates: [(_ state: inout State, _ tx: inout Tx) -> Bool] = []
@@ -71,6 +74,9 @@ public struct AppDrainedRequests<State> {
             && !quit
             && !relaunch
             && dockIcon == nil
+            && dockIconVisible == nil
+            && colorScheme == nil
+            && !urgent
             && updates.isEmpty
             && updateIfs.isEmpty
     }
@@ -238,6 +244,35 @@ public final class AppShared<State>: @unchecked Sendable {
         }
     }
 
+    public func requestDockIconVisible(_ visible: Bool) {
+        mutateAndWake { req in
+            req.dockIconVisible = visible
+        }
+    }
+
+    public func requestColorScheme(_ scheme: ColorScheme) {
+        mutateAndWake { req in
+            req.colorScheme = scheme
+        }
+    }
+
+    public func wakeUrgent() {
+        mutateAndWake { req in
+            req.urgent = true
+        }
+    }
+
+    public func enqueueUrgentUpdate(_ update: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
+        mutateAndWake { req in
+            req.urgent = true
+            req.updates.append(update)
+            req.orderedUpdates.append { s, tx in
+                update(&s, &tx)
+                return true
+            }
+        }
+    }
+
     public func enqueueUpdate(_ update: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
         mutateAndWake { req in
             req.updates.append(update)
@@ -338,6 +373,9 @@ public final class AppShared<State>: @unchecked Sendable {
         pending.quit = false
         pending.relaunch = false
         pending.dockIcon = nil
+        pending.dockIconVisible = nil
+        pending.colorScheme = nil
+        pending.urgent = false
         lock.unlock()
 
         if batchMinimizeOrder > out.lastCancelOrder {
@@ -364,6 +402,7 @@ public final class AppHandle<State>: @unchecked Sendable {
     }
 
     public func wake() { shared.wake() }
+    public func wakeUrgent() { shared.wakeUrgent() }
     public func open() { shared.requestOpen() }
     public func show() { shared.requestShow() }
     public func hide() { shared.requestHide() }
@@ -380,12 +419,18 @@ public final class AppHandle<State>: @unchecked Sendable {
     public func quit() { shared.requestQuit() }
     public func relaunch() { shared.requestRelaunch() }
     public func setDockIcon(_ icon: AppIcon) { shared.requestDockIcon(icon) }
+    public func setDockIconVisible(_ visible: Bool) { shared.requestDockIconVisible(visible) }
+    public func setColorScheme(_ scheme: ColorScheme) { shared.requestColorScheme(scheme) }
 
     public var isVisible: Bool { shared.isVisible }
     public var windowError: String? { shared.windowError }
 
     public func update(_ body: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
         shared.enqueueUpdate(body)
+    }
+
+    public func updateUrgent(_ body: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
+        shared.enqueueUrgentUpdate(body)
     }
 
     public func updateIf(_ body: @escaping (_ state: inout State, _ tx: inout Tx) -> Bool) {
@@ -416,6 +461,12 @@ public final class AppHandle<State>: @unchecked Sendable {
     public func takeShortcutErrors() -> [ShortcutError] {
         shared.shortcuts.takeErrors()
     }
+
+    /// Requests dynamic custom URL scheme registration (`AppHandle::register_url_scheme`).
+    /// Wave 1B (`rune-app-services`) implements platform execution.
+    public func registerUrlScheme(_ scheme: String) -> RegisterUrlScheme {
+        RegisterUrlScheme(scheme: scheme)
+    }
 }
 
 // MARK: - Multi-Window Specs (window/spec.rs)
@@ -427,6 +478,7 @@ public struct AppWindowSpec<State> {
     public var appSpec: AppSpec<State>
     public var options: WindowOptions
     public var macosWindow: MacWindowOptions
+    public var windowsWindow: WindowsWindowOptions = .default
     public var chrome: Chrome
     public var titlebar: Titlebar?
     public var openAs: OpenAs
@@ -439,12 +491,40 @@ public struct AppWindowSpec<State> {
     public var onCreated: ((WindowHandle) -> Void)?
     public var onReady: ((WindowHandle) -> Void)?
     public var onQuit: ((inout State, inout Tx) -> Void)?
+    public var onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil
+    public var onCloseRequest: ((inout State, inout Tx) -> CloseResponse)? = nil
+    public var onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil
+    public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
+    public var onFieldMenu: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
+    public var onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil
+    public var onWindowGeometry: ((WindowGeometry) -> Void)? = nil
+    public var onFramePresented: ((FramePresented) -> Void)? = nil
+    public var onFrameStage: ((FrameStageEvent) -> Void)? = nil
+    public var onWindowKey: ((WindowKeyEvent) -> Void)? = nil
+    public var onWindowFocus: ((WindowFocusEvent) -> Void)? = nil
+    public var onGpuFallback: ((GpuFallback) -> Void)? = nil
     public var onReopen: ((inout State, Bool, inout Tx) -> Bool)?
     public var onOpenUrl: ((inout State, String, inout Tx) -> Void)?
     public var onFrameEncoded: ((FrameEncoded) -> Void)?
     public var onFrameDrawn: ((Runtime<State>) -> Void)?
     public var windowless: Bool
     public var fitContentHeight: Bool
+    public var mediaKeys: Bool = false
+    public var vsync: Bool = true
+    public var appId: String? = nil
+    public var gpuMemoryPolicy: GpuMemoryPolicy = .default
+    public var gpuLossPolicy: GpuLossPolicy = .default
+    public var prewarmEffects: PrewarmEffects = .none
+    public var cpuFirst: CpuFirst = .default
+    public var resizeSync: ResizeSync = .default
+    public var keyboardDispatch: KeyboardDispatch = .default
+    public var pointerDispatch: PointerDispatch = .default
+    public var colorScheme: ColorScheme = .default
+    public var windowBackdrop: WindowBackdrop = .default
+    public var wideColor: Bool = false
+    public var maxNativeMaterials: Int = 4
+    public var trimHeapAtRest: Bool = false
+    public var trimCHeapAtRest: Bool = false
     public var menuItems: [NativeMenuItem<State>]
     public var appShared: AppShared<State>?
     public var childWindows: [AnyWindowSpec]
@@ -478,6 +558,7 @@ public struct AppWindowSpec<State> {
         }
         self.options = resolvedOptions
         self.macosWindow = macosWindow ?? app.macosWindowValue
+        self.windowsWindow = app.windowsWindowValue
         self.chrome = app.chromeStyle
         self.titlebar = app.customTitlebar
         self.openAs = app.openAs
@@ -486,6 +567,18 @@ public struct AppWindowSpec<State> {
         self.onCreated = onCreated
         self.onReady = app.onReadyHook
         self.onQuit = app.onQuitHook
+        self.onQuitRequest = app.onQuitRequestHook
+        self.onCloseRequest = app.onCloseRequestHook
+        self.onPower = app.onPowerHook
+        self.onPopupMenu = app.onPopupMenuHook
+        self.onFieldMenu = app.onFieldMenuHook
+        self.onOpenFiles = app.onOpenFilesHook
+        self.onWindowGeometry = app.onWindowGeometryHook
+        self.onFramePresented = app.onFramePresentedHook
+        self.onFrameStage = app.onFrameStageHook
+        self.onWindowKey = app.onWindowKeyHook
+        self.onWindowFocus = app.onWindowFocusHook
+        self.onGpuFallback = app.onGpuFallbackHook
         self.onReopen = app.onReopenHook
         self.onOpenUrl = app.onOpenUrlHook
         self.onFrameEncoded = app.onFrameEncodedHook
@@ -496,6 +589,22 @@ public struct AppWindowSpec<State> {
         #endif
         self.windowless = app.isWindowless
         self.fitContentHeight = app.isFitContentHeight
+        self.mediaKeys = app.mediaKeysEnabled
+        self.vsync = app.vsyncEnabled
+        self.appId = app.appIdValue
+        self.gpuMemoryPolicy = app.gpuMemoryPolicyValue
+        self.gpuLossPolicy = app.gpuLossPolicyValue
+        self.prewarmEffects = app.prewarmEffectsValue
+        self.cpuFirst = app.cpuFirstMode
+        self.resizeSync = app.resizeSyncMode
+        self.keyboardDispatch = app.keyboardDispatchMode
+        self.pointerDispatch = app.pointerDispatchMode
+        self.colorScheme = app.colorSchemeValue
+        self.windowBackdrop = app.windowBackdropValue
+        self.wideColor = app.wideColorEnabled
+        self.maxNativeMaterials = app.maxNativeMaterialsValue
+        self.trimHeapAtRest = app.trimHeapAtRestEnabled
+        self.trimCHeapAtRest = app.trimCHeapAtRestEnabled
         self.menuItems = app.menuItems
         self.appShared = app.sharedHandle.shared
         self.childWindows = app.childWindows
@@ -577,6 +686,7 @@ public struct AppWindowSpec<State> {
         var copy = self
         copy.options = options.options
         copy.macosWindow = options.native
+        copy.windowsWindow = options.windows
         return copy
     }
 
@@ -794,6 +904,34 @@ public struct App<State> {
     public var keepsRunning: Bool = false
     public var releasesGpuWhenClosed: Bool = false
     public var gpuBackendPreference: GpuBackend = .auto
+    public var gpuMemoryPolicyValue: GpuMemoryPolicy = .default
+    public var gpuLossPolicyValue: GpuLossPolicy = .default
+    public var prewarmEffectsValue: PrewarmEffects = .none
+    public var cpuFirstMode: CpuFirst = .default
+    public var resizeSyncMode: ResizeSync = .default
+    public var keyboardDispatchMode: KeyboardDispatch = .default
+    public var pointerDispatchMode: PointerDispatch = .default
+    public var colorSchemeValue: ColorScheme = .default
+    public var windowBackdropValue: WindowBackdrop = .default
+    public var windowsWindowValue: WindowsWindowOptions = .default
+    public var appIdValue: String? = nil
+    public var emojiFamilyName: String? = nil
+    public var maxNativeMaterialsValue: Int = 4
+    public var wideColorEnabled: Bool = false
+    public var vsyncEnabled: Bool = true
+    public var mediaKeysEnabled: Bool = false
+    public var wheelGlideEnabled: Bool = true
+    public var wheelLinePoints: Float? = nil
+    public var revealFpsValue: Float? = nil
+    public var ambientFpsValue: Float? = nil
+    public var unfocusedFpsValue: Float? = nil
+    public var frameLatencyValue: UInt32? = nil
+    public var trimHeapAtRestEnabled: Bool = false
+    public var trimCHeapAtRestEnabled: Bool = false
+    public var contentAspectRatioValue: (Float, Float)? = nil
+    public var layoutSeedValue: LayoutSeed? = nil
+    public var layoutSeedSaver: ((LayoutSeed) -> Void)? = nil
+    public var settleReadyHook: (() -> Bool)? = nil
     public var isAccessory: Bool = false
     public var usesStandardMenus: Bool = false
 
@@ -830,7 +968,21 @@ public struct App<State> {
     public var onRestHook: ((inout State, inout Tx) -> Bool)? = nil
     public var onImeHook: ((inout State, Ime, inout Tx) -> Bool)? = nil
     public var onCloseHook: ((inout State, inout Tx) -> Bool)? = nil
+    public var onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)? = nil
     public var onQuitHook: ((inout State, inout Tx) -> Void)? = nil
+    public var onQuitRequestHook: ((inout State, inout Tx) -> QuitResponse)? = nil
+    public var onPowerHook: ((inout State, PowerEvent, inout Tx) -> Void)? = nil
+    public var onPopupMenuHook: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
+    public var onFieldMenuHook: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
+    public var onOpenFilesHook: ((inout State, [URL], inout Tx) -> Void)? = nil
+    public var onDisplayCloseHook: (() -> Void)? = nil
+    public var onDisplaysHook: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil
+    public var onWindowGeometryHook: ((WindowGeometry) -> Void)? = nil
+    public var onFramePresentedHook: ((FramePresented) -> Void)? = nil
+    public var onFrameStageHook: ((FrameStageEvent) -> Void)? = nil
+    public var onWindowKeyHook: ((WindowKeyEvent) -> Void)? = nil
+    public var onWindowFocusHook: ((WindowFocusEvent) -> Void)? = nil
+    public var onGpuFallbackHook: ((GpuFallback) -> Void)? = nil
     public var turnScopeHook: ((inout State, (inout State) -> Void) -> Void)? = nil
     public var onReopenHook: ((inout State, Bool, inout Tx) -> Bool)? = nil
     public var onOpenUrlHook: ((inout State, String, inout Tx) -> Void)? = nil
@@ -1190,10 +1342,214 @@ public struct App<State> {
         return copy
     }
 
+    public func onCloseRequest(_ hook: @escaping (inout State, inout Tx) -> CloseResponse) -> App<State> {
+        var copy = self
+        copy.onCloseRequestHook = hook
+        return copy
+    }
+
     public func onQuit(_ hook: @escaping (inout State, inout Tx) -> Void) -> App<State> {
         var copy = self
         copy.onQuitHook = hook
         return copy
+    }
+
+    public func onQuitRequest(_ hook: @escaping (inout State, inout Tx) -> QuitResponse) -> App<State> {
+        var copy = self
+        copy.onQuitRequestHook = hook
+        return copy
+    }
+
+    public func onPower(_ hook: @escaping (inout State, PowerEvent, inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onPowerHook = hook
+        return copy
+    }
+
+    public func onPopupMenu(_ hook: @escaping (inout State, PopupMenuRequest, inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onPopupMenuHook = hook
+        return copy
+    }
+
+    public func onFieldMenu(_ hook: @escaping (inout State, FieldMenuRequest, inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onFieldMenuHook = hook
+        return copy
+    }
+
+    public func onOpenFiles(_ hook: @escaping (inout State, [URL], inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onOpenFilesHook = hook
+        return copy
+    }
+
+    public func onDisplayClose(_ hook: @escaping () -> Void) -> App<State> {
+        var copy = self
+        copy.onDisplayCloseHook = hook
+        return copy
+    }
+
+    public func onDisplays(_ hook: @escaping (inout State, [DisplayEvent], inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onDisplaysHook = hook
+        return copy
+    }
+
+    public func onWindowGeometry(_ hook: @escaping (WindowGeometry) -> Void) -> App<State> {
+        var copy = self
+        copy.onWindowGeometryHook = hook
+        return copy
+    }
+
+    public func onFramePresented(_ hook: @escaping (FramePresented) -> Void) -> App<State> {
+        var copy = self
+        copy.onFramePresentedHook = hook
+        return copy
+    }
+
+    public func onFrameStage(_ hook: @escaping (FrameStageEvent) -> Void) -> App<State> {
+        var copy = self
+        copy.onFrameStageHook = hook
+        return copy
+    }
+
+    public func onWindowKey(_ hook: @escaping (WindowKeyEvent) -> Void) -> App<State> {
+        var copy = self
+        copy.onWindowKeyHook = hook
+        return copy
+    }
+
+    public func onWindowFocus(_ hook: @escaping (WindowFocusEvent) -> Void) -> App<State> {
+        var copy = self
+        copy.onWindowFocusHook = hook
+        return copy
+    }
+
+    public func onGpuFallback(_ hook: @escaping (GpuFallback) -> Void) -> App<State> {
+        var copy = self
+        copy.onGpuFallbackHook = hook
+        return copy
+    }
+
+    public func mediaKeys(_ enabled: Bool = true) -> App<State> {
+        var copy = self; copy.mediaKeysEnabled = enabled; return copy
+    }
+
+    public func vsync(_ enabled: Bool) -> App<State> {
+        var copy = self; copy.vsyncEnabled = enabled; return copy
+    }
+
+    public func appId(_ id: String) -> App<State> {
+        var copy = self; copy.appIdValue = id; return copy
+    }
+
+    public func gpuMemoryPolicy(_ policy: GpuMemoryPolicy) -> App<State> {
+        var copy = self; copy.gpuMemoryPolicyValue = policy; return copy
+    }
+
+    public func gpuLossPolicy(_ policy: GpuLossPolicy) -> App<State> {
+        var copy = self; copy.gpuLossPolicyValue = policy; return copy
+    }
+
+    public func prewarmEffects(_ effects: PrewarmEffects) -> App<State> {
+        var copy = self; copy.prewarmEffectsValue = effects; return copy
+    }
+
+    public func cpuFirst(_ mode: CpuFirst) -> App<State> {
+        var copy = self; copy.cpuFirstMode = mode; return copy
+    }
+
+    public func resizeSync(_ mode: ResizeSync) -> App<State> {
+        var copy = self; copy.resizeSyncMode = mode; return copy
+    }
+
+    public func keyboardDispatch(_ mode: KeyboardDispatch) -> App<State> {
+        var copy = self; copy.keyboardDispatchMode = mode; return copy
+    }
+
+    public func pointerDispatch(_ mode: PointerDispatch) -> App<State> {
+        var copy = self; copy.pointerDispatchMode = mode; return copy
+    }
+
+    public func colorScheme(_ scheme: ColorScheme) -> App<State> {
+        var copy = self; copy.colorSchemeValue = scheme; copy.windowOptionsValue.colorScheme = scheme; return copy
+    }
+
+    public func windowBackdrop(_ backdrop: WindowBackdrop) -> App<State> {
+        var copy = self; copy.windowBackdropValue = backdrop; copy.windowOptionsValue.windowBackdrop = backdrop; return copy
+    }
+
+    public func windowsWindow(_ options: WindowsWindowOptions) -> App<State> {
+        var copy = self; copy.windowsWindowValue = options; return copy
+    }
+
+    public func emojiFamily(_ family: String) -> App<State> {
+        var copy = self; copy.emojiFamilyName = family; return copy
+    }
+
+    public func maxNativeMaterials(_ maxCount: Int) -> App<State> {
+        var copy = self; copy.maxNativeMaterialsValue = max(0, maxCount); return copy
+    }
+
+    public func wideColor(_ enabled: Bool) -> App<State> {
+        var copy = self; copy.wideColorEnabled = enabled; return copy
+    }
+
+    public func wheelGlide(_ on: Bool) -> App<State> {
+        var copy = self; copy.wheelGlideEnabled = on; return copy
+    }
+
+    public func wheelLine(_ points: Float) -> App<State> {
+        var copy = self; copy.wheelLinePoints = points; return copy
+    }
+
+    public func revealFps(_ fps: Float) -> App<State> {
+        var copy = self; copy.revealFpsValue = fps; return copy
+    }
+
+    public func ambientFps(_ fps: Float) -> App<State> {
+        var copy = self; copy.ambientFpsValue = fps; return copy
+    }
+
+    public func unfocusedFps(_ fps: Float) -> App<State> {
+        var copy = self; copy.unfocusedFpsValue = fps; return copy
+    }
+
+    public func frameLatency(_ frames: UInt32) -> App<State> {
+        var copy = self; copy.frameLatencyValue = frames; return copy
+    }
+
+    public func aspectRatio(_ width: Float, _ height: Float) -> App<State> {
+        var copy = self
+        copy.contentAspectRatioValue = (width, height)
+        copy.windowOptionsValue.aspectRatio = (width, height)
+        return copy
+    }
+
+    public func maxSize(_ width: Float, _ height: Float) -> App<State> {
+        var copy = self
+        copy.windowOptionsValue.maxSize = Vec2(width, height)
+        return copy
+    }
+
+    public func trimHeapAtRest(_ enabled: Bool) -> App<State> {
+        var copy = self; copy.trimHeapAtRestEnabled = enabled; return copy
+    }
+
+    public func trimCHeapAtRest(_ enabled: Bool) -> App<State> {
+        var copy = self; copy.trimCHeapAtRestEnabled = enabled; return copy
+    }
+
+    public func layoutSeed(_ seed: LayoutSeed?, keep: @escaping (LayoutSeed) -> Void) -> App<State> {
+        var copy = self
+        copy.layoutSeedValue = seed
+        copy.layoutSeedSaver = keep
+        return copy
+    }
+
+    public func settleReady(_ check: @escaping () -> Bool) -> App<State> {
+        var copy = self; copy.settleReadyHook = check; return copy
     }
 
     public func turnScope(_ hook: @escaping (inout State, (inout State) -> Void) -> Void) -> App<State> {

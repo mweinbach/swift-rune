@@ -14,12 +14,24 @@ enum LayoutReadConstants {
     static let movedThreshold: Float = 0.5
     /// Key prefix for post-scroll window-coordinate reads (`Cx.windowLayout`).
     static let windowPrefix: String = "\u{1}window:"
+    /// Key prefix for resolved anchor-placement reads (`Cx.anchorPlacement`).
+    static let anchorPrefix: String = "\u{1}anchor:"
     /// Lookup count threshold above which a key index is built.
     static let scanReads: Int = 8
 
     @inline(__always)
     static func windowKey(_ key: String) -> String {
         windowPrefix + key
+    }
+
+    @inline(__always)
+    static func anchorKey(_ key: String) -> String {
+        anchorPrefix + key
+    }
+
+    @inline(__always)
+    static func scopedKey(_ scope: String, _ key: String) -> String {
+        MemoScope.scopedKey(scope, key)
     }
 
     @inline(__always)
@@ -489,6 +501,55 @@ extension Cx {
         layoutCollector.noteRead(key: winKey, same: LayoutSame.make(token: token, transform))
         envState.reads.layoutReads.append(built.read)
         return built.value
+    }
+
+    /// Laid-out rect `[x, y, w, h]` of the first element keyed `key` inside `scope` (`Cx::layout_in`).
+    public func layoutIn(_ scope: String, _ key: String) -> [Float]? {
+        layout(LayoutReadConstants.scopedKey(scope, key))
+    }
+
+    /// `layoutWith` for the first element keyed `key` inside `scope` (`Cx::layout_in_with`).
+    public func layoutInWith<T: Equatable>(
+        _ scope: String,
+        _ key: String,
+        token: AnyHashable? = nil,
+        _ transform: @escaping ([Float]) -> T
+    ) -> T? {
+        layoutWith(LayoutReadConstants.scopedKey(scope, key), token: token, transform)
+    }
+
+    /// `[width, height]` of `layoutIn(scope, key)` (`Cx::layout_size_in`).
+    public func layoutSizeIn(_ scope: String, _ key: String) -> [Float]? {
+        layoutSize(LayoutReadConstants.scopedKey(scope, key))
+    }
+
+    /// Post-scroll window-coordinate rect `[x, y, w, h]` of `key` inside `scope` (`Cx::window_layout_in`).
+    public func windowLayoutIn(_ scope: String, _ key: String) -> [Float]? {
+        windowLayout(LayoutReadConstants.scopedKey(scope, key))
+    }
+
+    /// Post-scroll `windowLayoutWith` for `key` inside `scope` (`Cx::window_layout_in_with`).
+    public func windowLayoutInWith<T: Equatable>(
+        _ scope: String,
+        _ key: String,
+        token: AnyHashable? = nil,
+        _ transform: @escaping ([Float]) -> T
+    ) -> T? {
+        windowLayoutWith(LayoutReadConstants.scopedKey(scope, key), token: token, transform)
+    }
+
+    /// Resolved `(side, align)` chosen by `Anchor` placement for the anchored element `key` (`Cx::anchor_placement`).
+    public func anchorPlacement(_ key: String) -> (Side, Align)? {
+        let memoPlaced = MemoScope.isInsideMemo ? MemoScope.readAnchorPlacement(key) : nil
+        layoutCollector.noteRead(key: LayoutReadConstants.anchorKey(key), same: nil)
+        let resolved: (Side, Align)?
+        if let p = envState.anchorPlacements[key] {
+            resolved = (p.side, p.align)
+        } else {
+            resolved = memoPlaced
+        }
+        envState.reads.layoutReads.append(.anchorPlacement(key: key, side: resolved?.0, align: resolved?.1))
+        return resolved
     }
 }
 

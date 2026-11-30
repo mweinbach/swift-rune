@@ -10,24 +10,36 @@ import RuneMotion
 /// (`rune::el::DropSpec`).
 public struct DropSpec<State> {
     public var accepts: ((URL) -> Bool)?
+    public var acceptsDrag: ((State, DropInfo) -> Bool)?
+    public var dropFeedback: ((State, DropInfo) -> DropFeedback)?
     public var onDropFiles: ((inout State, [URL], inout Tx) -> Void)?
     public var onDropHover: ((inout State, Bool, inout Tx) -> Void)?
+    public var onDropHoverWithin: ((inout State, Bool, inout Tx) -> Void)?
     public var onDropMove: ((inout State, [URL], inout Tx) -> Void)?
+    public var onDropMoveWithin: ((inout State, PointerEvent, inout Tx) -> Void)?
     public var onDropRejected: ((inout State, [URL], inout Tx) -> Void)?
     public var onDropRejectedHover: ((inout State, Bool, inout Tx) -> Void)?
 
     public init(
         accepts: ((URL) -> Bool)? = nil,
+        acceptsDrag: ((State, DropInfo) -> Bool)? = nil,
+        dropFeedback: ((State, DropInfo) -> DropFeedback)? = nil,
         onDropFiles: ((inout State, [URL], inout Tx) -> Void)? = nil,
         onDropHover: ((inout State, Bool, inout Tx) -> Void)? = nil,
+        onDropHoverWithin: ((inout State, Bool, inout Tx) -> Void)? = nil,
         onDropMove: ((inout State, [URL], inout Tx) -> Void)? = nil,
+        onDropMoveWithin: ((inout State, PointerEvent, inout Tx) -> Void)? = nil,
         onDropRejected: ((inout State, [URL], inout Tx) -> Void)? = nil,
         onDropRejectedHover: ((inout State, Bool, inout Tx) -> Void)? = nil
     ) {
         self.accepts = accepts
+        self.acceptsDrag = acceptsDrag
+        self.dropFeedback = dropFeedback
         self.onDropFiles = onDropFiles
         self.onDropHover = onDropHover
+        self.onDropHoverWithin = onDropHoverWithin
         self.onDropMove = onDropMove
+        self.onDropMoveWithin = onDropMoveWithin
         self.onDropRejected = onDropRejected
         self.onDropRejectedHover = onDropRejectedHover
     }

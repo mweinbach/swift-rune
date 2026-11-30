@@ -50,6 +50,9 @@ public struct PillStyle: Sendable, Hashable {
     public var ring: TextRing?
     public var color: Color?
     public var pad: Float
+    public var padX: Float?
+    public var marginX: Float
+    public var radius: Float?
     public var gap: Float
     public var bold: Bool
     public var italic: Bool
@@ -61,6 +64,9 @@ public struct PillStyle: Sendable, Hashable {
         ring: TextRing? = nil,
         color: Color? = nil,
         pad: Float = 4.0,
+        padX: Float? = nil,
+        marginX: Float = 0.0,
+        radius: Float? = nil,
         gap: Float = 4.0,
         bold: Bool = false,
         italic: Bool = false,
@@ -71,6 +77,9 @@ public struct PillStyle: Sendable, Hashable {
         self.ring = ring
         self.color = color
         self.pad = max(0, pad)
+        self.padX = padX.map { max(0, $0) }
+        self.marginX = max(0, marginX)
+        self.radius = radius.map { max(0, $0) }
         self.gap = max(0, gap)
         self.bold = bold
         self.italic = italic
@@ -93,6 +102,9 @@ public struct PillStyle: Sendable, Hashable {
     public func ring(_ c: Color, width: Float = 1.0) -> PillStyle { var s = self; s.ring = TextRing(color: c, width: width); return s }
     public func color(_ c: Color) -> PillStyle { var s = self; s.color = c; return s }
     public func pad(_ p: Float) -> PillStyle { var s = self; s.pad = max(0, p); return s }
+    public func padX(_ points: Float) -> PillStyle { var s = self; s.padX = max(0, points); return s }
+    public func marginX(_ points: Float) -> PillStyle { var s = self; s.marginX = max(0, points); return s }
+    public func radius(_ points: Float) -> PillStyle { var s = self; s.radius = max(0, points); return s }
     public func gap(_ g: Float) -> PillStyle { var s = self; s.gap = max(0, g); return s }
     public func bold(_ on: Bool = true) -> PillStyle { var s = self; s.bold = on; return s }
     public func italic(_ on: Bool = true) -> PillStyle { var s = self; s.italic = on; return s }
@@ -113,6 +125,10 @@ public struct PillChip: Sendable, Hashable {
     public var bareGap: Float
     public var bareRadius: Float
     public var bareImage: RGBA8Atlas?
+    public var inlineImage: InlineImage?
+    public var pillPixels: Pixels?
+    public var label: String?
+    public var help: String?
 
     public init(
         _ range: Range<Int>,
@@ -121,7 +137,11 @@ public struct PillChip: Sendable, Hashable {
         isBare: Bool = false,
         bareGap: Float = 0.0,
         bareRadius: Float = 0.0,
-        bareImage: RGBA8Atlas? = nil
+        bareImage: RGBA8Atlas? = nil,
+        inlineImage: InlineImage? = nil,
+        pillPixels: Pixels? = nil,
+        label: String? = nil,
+        help: String? = nil
     ) {
         let lower = max(0, range.lowerBound)
         let upper = max(lower, range.upperBound)
@@ -132,6 +152,24 @@ public struct PillChip: Sendable, Hashable {
         self.bareGap = max(0, bareGap)
         self.bareRadius = max(0, bareRadius)
         self.bareImage = bareImage ?? icon?.image
+        self.inlineImage = inlineImage
+        self.pillPixels = pillPixels
+        self.label = label
+        self.help = help
+    }
+
+    public static func == (lhs: PillChip, rhs: PillChip) -> Bool {
+        lhs.range == rhs.range
+            && lhs.style == rhs.style
+            && lhs.icon == rhs.icon
+            && lhs.isBare == rhs.isBare
+            && lhs.bareGap == rhs.bareGap
+            && lhs.bareRadius == rhs.bareRadius
+            && lhs.bareImage == rhs.bareImage
+            && lhs.inlineImage == rhs.inlineImage
+            && lhs.pillPixels === rhs.pillPixels
+            && lhs.label == rhs.label
+            && lhs.help == rhs.help
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -144,6 +182,10 @@ public struct PillChip: Sendable, Hashable {
         hasher.combine(bareImage?.width)
         hasher.combine(bareImage?.height)
         hasher.combine(bareImage?.texels)
+        hasher.combine(inlineImage)
+        hasher.combine(pillPixels.map(ObjectIdentifier.init))
+        hasher.combine(label)
+        hasher.combine(help)
     }
 }
 
