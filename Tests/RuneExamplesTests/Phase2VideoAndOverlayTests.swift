@@ -293,22 +293,26 @@ struct Phase2VideoAndOverlayTests {
         #expect(!defaultApp.isAccessory)
         #expect(defaultApp.keepsRunning)
         #expect(!defaultApp.releasesGpuWhenClosed)
-        #expect(defaultApp.overlayReceivers.map(\.0.name) == ["background-hud", "background-capsule"])
-        #expect(defaultApp.overlayReceivers[0].0.size == Vec2(240, 44))
+        let defaultOverlays = defaultApp.createAttachedOverlays().compactMap { $0 as? OverlayHandle<BackgroundState> }
+        #expect(defaultOverlays.map(\.name) == ["background-hud", "background-capsule"])
+        #expect(defaultApp.overlayReceivers.map(\.0.name) == ["background-capsule"])
+        let hudHandle = try #require(defaultOverlays.first)
+        #expect(hudHandle.size == Vec2(240, 44))
 
         let openApp = RuneBackgroundApp.makeApp(arguments: ["--open", "--accessory", "--release-gpu", "--hud-large"])
         #expect(!openApp.isWindowless)
         #expect(openApp.isAccessory)
         #expect(openApp.releasesGpuWhenClosed)
-        #expect(openApp.overlayReceivers[0].0.size == Vec2(1200, 700))
+        let openOverlays = openApp.createAttachedOverlays().compactMap { $0 as? OverlayHandle<BackgroundState> }
+        let openHud = try #require(openOverlays.first)
+        #expect(openHud.size == Vec2(1200, 700))
 
-        let hudHandle = OverlayHandle(spec: defaultApp.overlayReceivers[0].0)
         hudHandle.setEdge(.bottom)
         #expect(hudHandle.placementSpec.edge == .bottom)
         hudHandle.setEdge(.top)
         #expect(hudHandle.placementSpec.edge == .top)
 
-        let capsuleHandle = OverlayHandle(spec: defaultApp.overlayReceivers[1].0)
+        let capsuleHandle = try #require(defaultOverlays.dropFirst().first)
         capsuleHandle.setAlign(.start, inset: 12.0)
         capsuleHandle.resize(Vec2(320, 48))
         #expect(capsuleHandle.placementSpec.align == .start)

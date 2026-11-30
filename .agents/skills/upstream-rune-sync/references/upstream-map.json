@@ -20011,6 +20011,14 @@
   ],
   "examples": [
     {
+      "upstreamName": "android-gallery",
+      "upstreamPath": "examples/android-gallery",
+      "cargoPackage": "android-gallery",
+      "swiftProduct": "RuneAndroidGallery",
+      "swiftTarget": "RuneAndroidGallery",
+      "swiftPath": "Sources/Examples/RuneAndroidGallery"
+    },
+    {
       "upstreamName": "android-hello",
       "upstreamPath": "examples/android-hello",
       "cargoPackage": "android-hello",
@@ -20618,10 +20626,30 @@
       "note": "The macOS example suite passed \u201crune-kit-layout-text-cost measures Markdown + Kit cold open, resize, and scroll\u201d. See ContentExamplesParityTests.swift, kitLayoutTextCostSmoke."
     },
     {
+      "upstreamPath": "crates/rune-kit/examples/markdown_large_bench",
+      "status": "ported",
+      "swiftTarget": "RuneKitMarkdownLargeBench"
+    },
+    {
+      "upstreamPath": "crates/rune-kit/examples/markdown_math.rs",
+      "status": "ported",
+      "swiftTarget": "RuneKitMarkdownMath"
+    },
+    {
       "upstreamPath": "crates/rune-kit/examples/markdown_resize.rs",
       "status": "partial",
       "swiftTarget": "RuneKitMarkdownResize",
       "note": "The macOS example suite passed \u201crune-kit-markdown-resize measures open, live resize, scroll, highlights, and font switch\u201d. See ContentExamplesParityTests.swift, kitMarkdownResizeSmoke."
+    },
+    {
+      "upstreamPath": "crates/rune-kit/examples/mermaid_snap.rs",
+      "status": "ported",
+      "swiftTarget": "RuneKitMermaidSnap"
+    },
+    {
+      "upstreamPath": "crates/rune-kit/examples/number_field.rs",
+      "status": "ported",
+      "swiftTarget": "RuneKitNumberField"
     },
     {
       "upstreamPath": "crates/rune-kit/examples/rich_editor.rs",

@@ -17,11 +17,11 @@ struct RuneParityV2Tests {
 
         #expect(decoded.version == 2)
         #expect(decoded.upstreamBranch == "dev")
-        #expect(decoded.crates.count == 25)
+        #expect(decoded.crates.count == 26)
         #expect((decoded.themes ?? []).count == 1)
-        #expect(decoded.examples.count == 31)
-        #expect((decoded.crateExamples ?? []).count == 66)
-        #expect((decoded.extraBins ?? []).count == 2)
+        #expect(decoded.examples.count == 36)
+        #expect((decoded.crateExamples ?? []).count == 76)
+        #expect((decoded.extraBins ?? []).count == 4)
         #expect(decoded.swiftOnlyExecutables == ["RuneParityCLI"])
 
         let staging = try #require(decoded.crates.first(where: { $0.upstreamPath == "crates/rune-staging" }))

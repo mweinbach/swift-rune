@@ -1,9 +1,9 @@
 {
   "swiftExecutables" : 99,
   "swiftTargets" : 19,
-  "syncedAt" : "2026-11-20T20:53:08Z",
-  "syncedCommit" : "eff95e80c328943deeeef0355485c06c3d71ecf0",
-  "syncedCommitDate" : "2026-11-20T10:58:23-06:00",
-  "syncedCommitSubject" : "feat(rune-text,rune): animate monochrome SMIL SVG icons with partial damage (#1291)",
+  "syncedAt" : "2026-11-30T13:57:52Z",
+  "syncedCommit" : "596e51e77b307843c018a15f138140d7d60b0740",
+  "syncedCommitDate" : "2026-11-29T20:59:00-06:00",
+  "syncedCommitSubject" : "feat(rune-kit): add opt-in modal_wheel_outside on Menu, Popover, PopupList, Select, and Combobox (#2921)",
   "upstreamRepo" : "https:\/\/github.com\/anomalyco\/rune"
 }
