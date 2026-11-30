@@ -972,9 +972,7 @@ extension El {
 
     /// Stateless variant of `onFocusChange` (`El::on_focus_change_any`).
     public func onFocusChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
-        var copy = self
-        copy.handlers.onFocusChangeAny = handler
-        return copy
+        onFocusChange { _, focused, tx in handler(focused, &tx) }
     }
 
     /// Called when focus enters (`true`) or leaves (`false`) this subtree (`El::on_focus_within_change`).
@@ -986,9 +984,7 @@ extension El {
 
     /// Stateless variant of `onFocusWithinChange` (`El::on_focus_within_change_any`).
     public func onFocusWithinChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
-        var copy = self
-        copy.handlers.onFocusWithinChangeAny = handler
-        return copy
+        onFocusWithinChange { _, within, tx in handler(within, &tx) }
     }
 
     /// Capturing key preview handler run before descendant key handlers (`El::on_key_preview`).
@@ -1000,34 +996,27 @@ extension El {
 
     /// Stateless key handler (`El::on_key_any`).
     public func onKeyAny(_ handler: @escaping (KeyEvent, inout Tx) -> Bool) -> Self {
-        var copy = self
-        copy.handlers.onKeyAny = handler
-        return copy
+        onKey { _, event, tx in handler(event, &tx) }
     }
 
     /// Stateless layout notification (`El::on_layout_any`).
     public func onLayoutAny(_ handler: @escaping ([Float], inout Tx) -> Void) -> Self {
-        var copy = self
-        copy.handlers.onLayoutAny = handler
-        return copy
+        onLayoutTx { _, rect, tx in handler(rect, &tx) }
     }
 
     /// Stateless visibility notification (`El::on_visible_any`).
     public func onVisibleAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
-        var copy = self
-        copy.handlers.onVisibleAny = handler
-        return copy
+        onVisible { _, visible, tx in handler(visible, &tx) }
     }
 
     /// Stateless press handler receiving only `Tx` (`El::on_press_tx_any`).
     public func onPressTxAny(_ handler: @escaping (inout Tx) -> Void) -> Self {
-        var copy = self
-        copy.handlers.onPressTxAny = handler
-        return copy
+        onClick { _, tx in handler(&tx) }
     }
 
-    /// Press handler for any mouse button returning `true` when consumed (`El::on_any_press`).
-    public func onAnyPress(_ handler: @escaping (inout State, PointerButton, PointerPress, inout Tx) -> Bool) -> Self {
+    /// Passively observes any mouse button going down anywhere in the window without consuming
+    /// the press, taking hits, or changing focus or hover (`El::on_any_press`).
+    public func onAnyPress(_ handler: @escaping (inout State, PointerButton, PointerEvent, inout Tx) -> Void) -> Self {
         var copy = self
         copy.handlers.onAnyPress = handler
         return copy
@@ -1035,26 +1024,24 @@ extension El {
 
     /// Stateless wheel handler (`El::on_wheel_any`).
     public func onWheelAny(_ handler: @escaping (WheelEvent, inout Tx) -> Bool) -> Self {
-        var copy = self
-        copy.handlers.onWheelAny = handler
-        return copy
+        onWheel { _, event, tx in handler(event, &tx) }
     }
 
     /// Stateless pinch-magnify handler (`El::on_magnify_any`).
     public func onMagnifyAny(_ handler: @escaping (MagnifyEvent, inout Tx) -> Bool) -> Self {
-        var copy = self
-        copy.handlers.onMagnifyAny = handler
-        return copy
+        onMagnify { _, event, tx in handler(event, &tx) }
     }
 
     /// Edge-swipe drag handler triggered within `width` points of `edge` (`El::on_edge_drag`).
+    /// Multiple edges may be registered independently on the same element.
     public func onEdgeDrag(
         _ edge: SwipeEdge,
         width: Float,
         _ handler: @escaping (inout State, inout Drag, inout Tx) -> Void
     ) -> Self {
         var copy = self
-        copy.handlers.onEdgeDrag = (edge: edge, width: max(0, width), handler: handler)
+        let clampedWidth: Float = width.isFinite ? max(0, width) : 0
+        copy.handlers.edgeDrags[edge] = (width: clampedWidth, handler: handler)
         return copy
     }
 
@@ -1072,8 +1059,10 @@ extension El {
         return copy
     }
 
-    /// Customizes text copied from a `textInput` field (`El::on_input_copy`).
-    public func onInputCopy(_ handler: @escaping (inout State, Range<Int>, String, inout Tx) -> String?) -> Self {
+    /// Intercepts Copy (`cut == false`) and Cut (`cut == true`) on this focused `textInput` field
+    /// (`El::on_input_copy`). Return `ClipboardContent` to override the clipboard write, or `nil`
+    /// to fall back to the default plain/rich copy.
+    public func onInputCopy(_ handler: @escaping (inout State, Bool, inout Tx) -> ClipboardContent?) -> Self {
         var copy = self
         copy.handlers.onInputCopy = handler
         return copy
@@ -1093,31 +1082,50 @@ extension El {
         return copy
     }
 
-    /// Called when the pointer enters or leaves a link inside this text element (`El::on_link_hover`).
-    public func onLinkHover(_ handler: @escaping (inout State, String?, inout Tx) -> Void) -> Self {
+    /// Called when the pointer enters or leaves a link inside this text element, with the link id
+    /// and its laid-out rect `[x, y, w, h]` (`El::on_link_hover`).
+    public func onLinkHover(_ handler: @escaping (inout State, String?, [Float]?, inout Tx) -> Void) -> Self {
         var copy = self
+        guard !copy.hasEditLens, !copy.isSecure else { return copy }
+        guard copy.plainText != nil || copy.richSpans != nil || copy.liveText != nil || copy.role == .text else {
+            return copy
+        }
         copy.handlers.onLinkHover = handler
         return copy
     }
 
-    /// Customizes a `textInput` field's context menu before it opens (`El::field_menu`).
-    public func fieldMenu(_ handler: @escaping (inout State, FieldMenuContext, inout PopupMenu) -> Void) -> Self {
+    /// Customizes a `textInput` field's built-in context menu before it opens (`El::field_menu`).
+    /// `build` returns the customized `PopupMenu`; `onPick` runs when a non-built-in item is selected.
+    public func fieldMenu(
+        _ build: @escaping (inout State, FieldMenuContext, PopupMenu) -> PopupMenu,
+        onPick: @escaping (inout State, String, FieldMenuContext, inout Tx) -> Void
+    ) -> Self {
         var copy = self
-        copy.handlers.onFieldMenu = handler
+        copy.handlers.onFieldMenu = (build: build, onPick: onPick)
         return copy
     }
 
-    /// Pointer-lock relative input handler (`El::pointer_lock`).
-    public func pointerLock(_ handler: @escaping (inout State, PointerInput, inout Tx) -> Bool) -> Self {
+    /// Requests declarative pointer lock on this element for relative mouse-look; receives
+    /// coalesced relative deltas `(dx, dy)` in logical points (`El::pointer_lock`).
+    public func pointerLock(_ handler: @escaping (inout State, Vec2, inout Tx) -> Void) -> Self {
         var copy = self
         copy.handlers.pointerLockHandler = handler
         return copy
     }
 
-    /// Observes the element's resolved hierarchical key path when flattened (`El::bind_path`).
-    public func bindPath(_ handler: @escaping (String) -> Void) -> Self {
+    /// Runs `handler` during flattening once this element's resolved tree path is known,
+    /// merging any handlers and overlay children added to `PathBind`. Multiple calls chain in order
+    /// (`El::bind_path`).
+    public func bindPath(_ handler: @escaping (String, inout PathBind<State>) -> Void) -> Self {
         var copy = self
-        copy.handlers.onPathBind = handler
+        if let prev = copy.handlers.onPathBind {
+            copy.handlers.onPathBind = { path, bind in
+                prev(path, &bind)
+                handler(path, &bind)
+            }
+        } else {
+            copy.handlers.onPathBind = handler
+        }
         return copy
     }
 }

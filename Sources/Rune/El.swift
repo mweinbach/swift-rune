@@ -1294,33 +1294,166 @@ public struct ElementHandlers<State> {
     // Wave 1A/1B handler slots
     public var onFocusLost: ((inout State, inout Tx) -> Void)?
     public var onFocusChange: ((inout State, Bool, inout Tx) -> Void)?
-    public var onFocusChangeAny: ((Bool, inout Tx) -> Void)?
     public var onFocusWithinChange: ((inout State, Bool, inout Tx) -> Void)?
-    public var onFocusWithinChangeAny: ((Bool, inout Tx) -> Void)?
     public var onKeyPreview: ((inout State, KeyEvent, inout Tx) -> Bool)?
-    public var onKeyAny: ((KeyEvent, inout Tx) -> Bool)?
-    public var onLayoutAny: (([Float], inout Tx) -> Void)?
-    public var onVisibleAny: ((Bool, inout Tx) -> Void)?
-    public var onPressTxAny: ((inout Tx) -> Void)?
-    public var onAnyPress: ((inout State, PointerButton, PointerPress, inout Tx) -> Bool)?
-    public var onDragAny: ((inout Drag, inout Tx) -> Void)?
-    public var onWheelAny: ((WheelEvent, inout Tx) -> Bool)?
-    public var onMagnifyAny: ((MagnifyEvent, inout Tx) -> Bool)?
-    public var onPointerMoveAny: ((PointerEvent, inout Tx) -> Void)?
-    public var onHoverChangeAny: ((Bool, inout Tx) -> Void)?
-    public var onEdgeDrag: (edge: SwipeEdge, width: Float, handler: (inout State, inout Drag, inout Tx) -> Void)?
+    public var onAnyPress: ((inout State, PointerButton, PointerEvent, inout Tx) -> Void)?
+    public var edgeDrags: [SwipeEdge: (width: Float, handler: (inout State, inout Drag, inout Tx) -> Void)] = [:]
     public var onMount: ((inout State, inout Tx) -> Void)?
     public var onSetValue: ((inout State, Double, inout Tx) -> Void)?
-    public var onInputCopy: ((inout State, Range<Int>, String, inout Tx) -> String?)?
+    public var onInputCopy: ((inout State, Bool, inout Tx) -> ClipboardContent?)?
     public var onInputSelection: ((inout State, inout Tx) -> Void)?
     public var onPillPress: ((inout State, String, PointerPress, inout Tx) -> Bool)?
-    public var onLinkHover: ((inout State, String?, inout Tx) -> Void)?
-    public var onFieldMenu: ((inout State, FieldMenuContext, inout PopupMenu) -> Void)?
+    public var onLinkHover: ((inout State, String?, [Float]?, inout Tx) -> Void)?
+    public var onFieldMenu: (
+        build: (inout State, FieldMenuContext, PopupMenu) -> PopupMenu,
+        onPick: (inout State, String, FieldMenuContext, inout Tx) -> Void
+    )?
     public var onA11yActions: [(name: String, label: String, handler: (inout State, inout Tx) -> Void)] = []
-    public var pointerLockHandler: ((inout State, PointerInput, inout Tx) -> Bool)?
-    public var onPathBind: ((String) -> Void)?
+    public var pointerLockHandler: ((inout State, Vec2, inout Tx) -> Void)?
+    public var onPathBind: ((String, inout PathBind<State>) -> Void)?
 
     public init() {}
+}
+
+/// What `El.bindPath` can attach once an element's resolved tree path is known: chained
+/// pointer, hover, and scroll-offset handlers, plus overlay children (`rune::PathBind`).
+public final class PathBind<State> {
+    public var onPointerMove: ((PointerEvent, inout Tx) -> Void)?
+    public var onHoverChange: ((Bool, inout Tx) -> Void)?
+    public var onScrollOffset: ((ScrollPos) -> Void)?
+    public var children: [El<State>]
+
+    public init(
+        onPointerMove: ((PointerEvent, inout Tx) -> Void)? = nil,
+        onHoverChange: ((Bool, inout Tx) -> Void)? = nil,
+        onScrollOffset: ((ScrollPos) -> Void)? = nil,
+        children: [El<State>] = []
+    ) {
+        self.onPointerMove = onPointerMove
+        self.onHoverChange = onHoverChange
+        self.onScrollOffset = onScrollOffset
+        self.children = children
+    }
+
+    /// Chains a state-agnostic pointer-move observer (`PathBind::on_pointer_move_any`).
+    @discardableResult
+    public func onPointerMoveAny(_ handler: @escaping (PointerEvent, inout Tx) -> Void) -> Self {
+        if let prev = onPointerMove {
+            onPointerMove = { event, tx in
+                prev(event, &tx)
+                let prevLive = tx.liveOnlyRequested
+                tx.liveOnlyRequested = false
+                handler(event, &tx)
+                tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+            }
+        } else {
+            onPointerMove = handler
+        }
+        return self
+    }
+
+    /// Chains a state-agnostic hover-change observer (`PathBind::on_hover_change_any`).
+    @discardableResult
+    public func onHoverChangeAny(_ handler: @escaping (Bool, inout Tx) -> Void) -> Self {
+        if let prev = onHoverChange {
+            onHoverChange = { inside, tx in
+                prev(inside, &tx)
+                let prevLive = tx.liveOnlyRequested
+                tx.liveOnlyRequested = false
+                handler(inside, &tx)
+                tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+            }
+        } else {
+            onHoverChange = handler
+        }
+        return self
+    }
+
+    /// Chains a scroll-offset observer (`PathBind::on_scroll_offset`).
+    @discardableResult
+    public func onScrollOffset(_ handler: @escaping (ScrollPos) -> Void) -> Self {
+        if let prev = onScrollOffset {
+            onScrollOffset = { pos in
+                prev(pos)
+                handler(pos)
+            }
+        } else {
+            onScrollOffset = handler
+        }
+        return self
+    }
+
+    /// Appends an overlay child to the bound node (`PathBind::child`).
+    @discardableResult
+    public func child(_ child: El<State>) -> Self {
+        children.append(child)
+        return self
+    }
+
+    /// Merges chained pointer, hover, and scroll-offset handlers into `handlers` (`merge_path_handlers`).
+    public func mergeInto(_ handlers: inout ElementHandlers<State>) {
+        if let next = onPointerMove {
+            onPointerMove = nil
+            if let prev = handlers.onPointerMove {
+                handlers.onPointerMove = { state, press, tx in
+                    prev(&state, press, &tx)
+                    let prevLive = tx.liveOnlyRequested
+                    tx.liveOnlyRequested = false
+                    let ev = PointerEvent(
+                        x: press.local.x,
+                        y: press.local.y,
+                        windowX: press.window.x,
+                        windowY: press.window.y,
+                        w: press.elementSize.x,
+                        h: press.elementSize.y,
+                        pressing: tx.pressing()
+                    )
+                    next(ev, &tx)
+                    tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+                }
+            } else {
+                handlers.onPointerMove = { _, press, tx in
+                    let ev = PointerEvent(
+                        x: press.local.x,
+                        y: press.local.y,
+                        windowX: press.window.x,
+                        windowY: press.window.y,
+                        w: press.elementSize.x,
+                        h: press.elementSize.y,
+                        pressing: tx.pressing()
+                    )
+                    next(ev, &tx)
+                }
+            }
+        }
+        if let next = onHoverChange {
+            onHoverChange = nil
+            if let prev = handlers.onHoverChange {
+                handlers.onHoverChange = { state, inside, tx in
+                    prev(&state, inside, &tx)
+                    let prevLive = tx.liveOnlyRequested
+                    tx.liveOnlyRequested = false
+                    next(inside, &tx)
+                    tx.liveOnlyRequested = tx.liveOnlyRequested && prevLive
+                }
+            } else {
+                handlers.onHoverChange = { _, inside, tx in
+                    next(inside, &tx)
+                }
+            }
+        }
+        if let next = onScrollOffset {
+            onScrollOffset = nil
+            if let prev = handlers.onScrollOffset {
+                handlers.onScrollOffset = { pos in
+                    prev(pos)
+                    next(pos)
+                }
+            } else {
+                handlers.onScrollOffset = next
+            }
+        }
+    }
 }
 
 /// The child buffer produced by one memo build. A caller may modify the returned root or
@@ -2134,7 +2267,14 @@ public struct El<State> {
     public var isHoverGroup: Bool { get { _cold?.isHoverGroup ?? false } set { ensureCold().isHoverGroup = newValue } }
     public var hoverGroupShare: String? { get { _cold?.hoverGroupShare } set { ensureCold().hoverGroupShare = newValue } }
     public var isHoverAlone: Bool { get { _cold?.isHoverAlone ?? false } set { ensureCold().isHoverAlone = newValue } }
-    public var hoverMotionSpec: (enter: Anim<Float>, exit: Anim<Float>)? { get { _cold?.hoverMotion } set { ensureCold().hoverMotion = newValue } }
+    public var hoverMotionSpec: (enter: Anim<Float>, exit: Anim<Float>)? {
+        get { _cold?.hoverMotion }
+        set {
+            let cold = ensureCold()
+            cold.hoverMotion = newValue
+            cold.hoverMotionIsDefault = false
+        }
+    }
     public var hoverWithinSpec: (enter: Anim<Float>, exit: Anim<Float>)? { get { _cold?.hoverWithin } set { ensureCold().hoverWithin = newValue } }
     public var groupOpacity: (rest: Float, hovered: Float)? { get { _cold?.groupOpacity } set { ensureCold().groupOpacity = newValue } }
     public var groupColor: Color? { get { _cold?.groupColor } set { ensureCold().groupColor = newValue } }

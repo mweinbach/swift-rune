@@ -226,7 +226,6 @@ struct Sync2921CoreApiElCxTxStubsTests {
             .onFocusLost { s, _ in s.count += 1 }
             .onFocusChange { s, _, _ in s.count += 1 }
             .onInputSelection { s, _ in s.count += 1 }
-            .onLinkHover { s, _, _ in s.count += 1 }
             .onPillPress { _, _, _, _ in true }
             .onEdgeDrag(.left, width: 20) { _, _, _ in }
             .acceptsDrag { _ in true }
@@ -482,5 +481,197 @@ struct Sync2921CoreApiElCxTxStubsTests {
         let watch = watchDisplayQueue(pending: { false }, dispatch: {})
         watch.cancel()
         #expect(watch.id > 0)
+    }
+
+    @Test("hoverMotion clears hoverMotionIsDefault so later tokenHoverMotion does not overwrite it")
+    func hoverMotionOverridesTokenDefault() {
+        let tokenEnter = Anim<Float>(curve: .spring(.smooth))
+        let tokenExit = Anim<Float>(curve: .spring(.smooth))
+        let explicitEnter = Anim<Float>(curve: .spring(.snappy))
+        let explicitExit = Anim<Float>(curve: .spring(.snappy))
+        let laterTokenEnter = Anim<Float>(curve: .instant)
+        let laterTokenExit = Anim<Float>(curve: .instant)
+
+        let e: El<TestState> = el()
+            .tokenHoverMotion(tokenEnter, tokenExit)
+            .hoverMotion(explicitEnter, explicitExit)
+            .tokenHoverMotion(laterTokenEnter, laterTokenExit)
+
+        #expect(e._cold?.hoverMotionIsDefault == false)
+        #expect(e.hoverMotionCurves()?.enter == explicitEnter)
+        #expect(e.hoverMotionCurves()?.exit == explicitExit)
+    }
+
+    @Test("on*Any handlers delegate to primary ElementHandlers slots and preserve activation semantics")
+    func anyHandlersDelegateToPrimarySlots() {
+        var state = TestState()
+        var tx = Tx()
+        var log: [String] = []
+
+        let e: El<TestState> = el()
+            .onFocusChangeAny { focused, _ in log.append("focus:\(focused)") }
+            .onFocusWithinChangeAny { within, _ in log.append("within:\(within)") }
+            .onKeyAny { _, _ in log.append("key"); return true }
+            .onLayoutAny { rect, _ in log.append("layout:\(Int(rect[2]))") }
+            .onVisibleAny { on, _ in log.append("visible:\(on)") }
+            .onPressTxAny { tx in tx.liveOnly(); log.append("press") }
+            .onWheelAny { _, _ in log.append("wheel"); return true }
+            .onMagnifyAny { _, _ in log.append("magnify"); return true }
+
+        #expect(e.role == .button)
+        #expect(e.focusable == true)
+        #expect(e.explicitlyFocusable == false)
+        #expect(e.handlers.hasPress == true)
+        #expect(e.handlers.onFocusChange != nil)
+        #expect(e.handlers.onFocusWithinChange != nil)
+        #expect(e.handlers.onKey != nil)
+        #expect(e.handlers.onLayout != nil)
+        #expect(e.handlers.onVisible != nil)
+        #expect(e.handlers.onClick != nil)
+        #expect(e.handlers.onWheel != nil)
+        #expect(e.handlers.onMagnify != nil)
+
+        e.handlers.onFocusChange?(&state, true, &tx)
+        e.handlers.onFocusWithinChange?(&state, false, &tx)
+        #expect(e.handlers.onKey?(&state, KeyEvent(key: .enter), &tx) == true)
+        e.handlers.onLayout?(&state, [0, 0, 120, 40], &tx)
+        e.handlers.onVisible?(&state, true, &tx)
+        e.handlers.onClick?(&state, &tx)
+        #expect(tx.liveOnlyRequested == true)
+        #expect(e.handlers.onWheel?(&state, WheelEvent(dx: 0, dy: 1), &tx) == true)
+        #expect(e.handlers.onMagnify?(&state, MagnifyEvent(delta: 0.1, x: 0, y: 0), &tx) == true)
+
+        #expect(log == ["focus:true", "within:false", "key", "layout:120", "visible:true", "press", "wheel", "magnify"])
+    }
+
+    @Test("Upstream handler signatures: multi-edge onEdgeDrag, onInputCopy, fieldMenu, onLinkHover, pointerLock, onAnyPress, bindPath")
+    func upstreamHandlerSignaturesAndPathBind() {
+        var state = TestState()
+        var tx = Tx()
+
+        // Multi-edge onEdgeDrag + non-finite width clamping
+        let edgesEl: El<TestState> = el()
+            .onEdgeDrag(.left, width: 20) { s, d, _ in s.count += Int(d.delta.x) }
+            .onEdgeDrag(.right, width: .nan) { s, _, _ in s.count += 10 }
+            .onEdgeDrag(.bottom, width: -5) { s, _, _ in s.count += 100 }
+        #expect(edgesEl.handlers.edgeDrags.count == 3)
+        #expect(edgesEl.handlers.edgeDrags[.left]?.width == 20)
+        #expect(edgesEl.handlers.edgeDrags[.right]?.width == 0)
+        #expect(edgesEl.handlers.edgeDrags[.bottom]?.width == 0)
+
+        // onInputCopy returns ClipboardContent? with cut Bool
+        let copyEl: El<TestState> = el().onInputCopy { _, isCut, _ in
+            ClipboardContent(isCut ? "cut-text" : "copy-text")
+        }
+        #expect(copyEl.handlers.onInputCopy?(&state, true, &tx)?.text == "cut-text")
+        #expect(copyEl.handlers.onInputCopy?(&state, false, &tx)?.text == "copy-text")
+
+        // fieldMenu takes both build and onPick
+        var pickedId: String?
+        let fieldEl: El<TestState> = el().fieldMenu({ _, _, menu in
+            menu.item("custom", "Custom Action")
+        }, onPick: { s, id, _, _ in
+            s.count += 1
+            pickedId = id
+        })
+        let menuCtx = FieldMenuContext(point: PointerPress(window: Vec2(10, 20), local: Vec2(10, 20), elementSize: Vec2(100, 30)), hitOffset: 2, caret: 2, selection: 0..<0, misspelledWord: nil)
+        let builtMenu = fieldEl.handlers.onFieldMenu?.build(&state, menuCtx, PopupMenu())
+        #expect(builtMenu?.entries.count == 1)
+        fieldEl.handlers.onFieldMenu?.onPick(&state, "custom", menuCtx, &tx)
+        #expect(pickedId == "custom")
+        #expect(state.count == 1)
+
+        // onLinkHover takes optional link id + optional [Float] rect on text elements
+        var hoveredLink: (String?, [Float]?) = (nil, nil)
+        let linkText: El<TestState> = text("Open docs").onLinkHover { _, id, rect, _ in
+            hoveredLink = (id, rect)
+        }
+        linkText.handlers.onLinkHover?(&state, "https://example.com", [10, 20, 40, 14], &tx)
+        #expect(hoveredLink.0 == "https://example.com")
+        #expect(hoveredLink.1 == [10, 20, 40, 14])
+
+        // pointerLock takes Vec2 delta and returns Void
+        var lockDelta = Vec2.zero
+        let lockEl: El<TestState> = el().pointerLock { _, delta, _ in
+            lockDelta = delta
+        }
+        lockEl.handlers.pointerLockHandler?(&state, Vec2(12, -3), &tx)
+        #expect(lockDelta == Vec2(12, -3))
+
+        // onAnyPress takes PointerButton + PointerEvent and returns Void
+        var observedBtn: PointerButton?
+        var observedEvent: PointerEvent?
+        let pressEl: El<TestState> = el().onAnyPress { _, btn, ev, _ in
+            observedBtn = btn
+            observedEvent = ev
+        }
+        let sampleEv = PointerEvent(x: 5, y: 6, windowX: 15, windowY: 16, w: 80, h: 40, pressing: true)
+        pressEl.handlers.onAnyPress?(&state, .secondary, sampleEv, &tx)
+        #expect(observedBtn == .secondary)
+        #expect(observedEvent == sampleEv)
+
+        // bindPath chains multiple calls in order and PathBind chains handlers + children + merges into ElementHandlers
+        var trace: [String] = []
+        let boundEl: El<TestState> = el()
+            .bindPath { path, patch in
+                trace.append("first:\(path)")
+                patch
+                    .onPointerMoveAny { ev, tx in
+                        trace.append("move1:\(Int(ev.x))")
+                        tx.liveOnly()
+                    }
+                    .onHoverChangeAny { inside, tx in
+                        trace.append("hover1:\(inside)")
+                        tx.liveOnly()
+                    }
+                    .onScrollOffset { pos in
+                        trace.append("scroll1:\(Int(pos.offset.y))")
+                    }
+                    .child(el().key("overlay-1"))
+            }
+            .bindPath { path, patch in
+                trace.append("second:\(path)")
+                patch
+                    .onPointerMoveAny { ev, tx in
+                        trace.append("move2:\(Int(ev.x))")
+                        tx.liveOnly()
+                    }
+                    .onHoverChangeAny { inside, _ in
+                        trace.append("hover2:\(inside)")
+                        // does NOT set liveOnly -> merged liveOnly becomes false
+                    }
+                    .onScrollOffset { pos in
+                        trace.append("scroll2:\(Int(pos.offset.y))")
+                    }
+                    .child(el().key("overlay-2"))
+            }
+
+        var patch = PathBind<TestState>()
+        boundEl.handlers.onPathBind?("root/area", &patch)
+        #expect(patch.children.map { $0.keyRef() } == ["overlay-1", "overlay-2"])
+
+        var merged = ElementHandlers<TestState>()
+        patch.mergeInto(&merged)
+
+        var moveTx = Tx()
+        merged.onPointerMove?(&state, PointerPress(window: Vec2(20, 30), local: Vec2(7, 8), elementSize: Vec2(100, 50)), &moveTx)
+        #expect(moveTx.liveOnlyRequested == true)
+
+        var hoverTx = Tx()
+        merged.onHoverChange?(&state, true, &hoverTx)
+        #expect(hoverTx.liveOnlyRequested == false)
+
+        merged.onScrollOffset?(ScrollPos(offset: Vec2(0, 42), max: Vec2(0, 200), viewport: Vec2(100, 100)))
+
+        #expect(trace == [
+            "first:root/area",
+            "second:root/area",
+            "move1:7",
+            "move2:7",
+            "hover1:true",
+            "hover2:true",
+            "scroll1:42",
+            "scroll2:42",
+        ])
     }
 }
