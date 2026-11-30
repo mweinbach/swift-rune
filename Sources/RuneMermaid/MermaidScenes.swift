@@ -292,12 +292,20 @@ enum MermaidScenes {
     private final class ThreadState {
         var cache = Cache()
         var builds = 0
+        var restHookRegistered = false
     }
 
     private static let threadKey = "com.rune.mermaid.scenes.state"
 
     private static func threadState() -> ThreadState {
-        runeExecutionLocal(forKey: threadKey, create: ThreadState.init)
+        let state = runeExecutionLocal(forKey: threadKey, create: ThreadState.init)
+        if !state.restHookRegistered {
+            state.restHookRegistered = true
+            RuntimeRestHooks.register {
+                restScenes()
+            }
+        }
+        return state
     }
 
     static var buildCount: Int {
