@@ -664,7 +664,7 @@ public final class OutlineStore: @unchecked Sendable {
     private func push(_ incoming: [SIMD4<UInt32>], relative: Bool) -> UInt32? {
         let at = used
         let end = at + incoming.count
-        guard end <= Int(Self.maxRows * Self.width) else {
+        guard end <= Int(maxTextureRows * Self.width) else {
             full = true
             return nil
         }

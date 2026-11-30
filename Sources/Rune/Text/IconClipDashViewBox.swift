@@ -302,123 +302,484 @@ public enum SVGStrokeScale: Sendable {
         return formatDouble(scaled) + unit
     }
 
-    /// Rewrites an SVG document so stroked elements have their `stroke-width` multiplied by `scale`,
-    /// preserving elements with `vector-effect="non-scaling-stroke"` (`stroke_scale::scale_svg_strokes`).
+    /// Rewrites an SVG document so every stroked element's effective `stroke-width` (explicit
+    /// presentation attribute, inline `style="..."`, `<style>` block, or SVG's default `1`) is
+    /// multiplied by `scale`, while preserving elements with `vector-effect="non-scaling-stroke"` at
+    /// their unscaled (or ancestor-inherited) `stroke-width` (`stroke_scale::scale_svg_strokes`).
     public static func scaleSVGStrokes(_ doc: String, scale: Float) -> String {
         let (_, qScale) = quantize(scale)
         guard qScale != 1.0 else { return doc }
 
+        let bytes = Array(doc.utf8)
+        let n = bytes.count
         var out = ""
-        out.reserveCapacity(doc.utf8.count + 64)
-        var i = doc.startIndex
-        while i < doc.endIndex {
-            guard let lt = doc[i...].firstIndex(of: "<") else {
-                out.append(contentsOf: doc[i...])
+        out.reserveCapacity(n + 64)
+        var inheritedSW: [String?] = []
+        var seenRootSVG = false
+        var i = 0
+
+        func slice(_ lo: Int, _ hi: Int) -> String {
+            guard lo < hi, lo >= 0, hi <= n else { return "" }
+            return String(decoding: bytes[lo..<hi], as: UTF8.self)
+        }
+
+        func hasPrefix(_ pat: [UInt8], at pos: Int) -> Bool {
+            guard pos + pat.count <= n else { return false }
+            for k in 0..<pat.count where bytes[pos + k] != pat[k] { return false }
+            return true
+        }
+
+        func findSequence(_ pat: [UInt8], from pos: Int) -> Int? {
+            guard !pat.isEmpty, pos + pat.count <= n else { return nil }
+            let limit = n - pat.count
+            var p = pos
+            while p <= limit {
+                if bytes[p] == pat[0] {
+                    var ok = true
+                    for k in 1..<pat.count where bytes[p + k] != pat[k] {
+                        ok = false; break
+                    }
+                    if ok { return p }
+                }
+                p += 1
+            }
+            return nil
+        }
+
+        let commentOpen = Array("<!--".utf8), commentClose = Array("-->".utf8)
+        let piOpen = Array("<?".utf8), piClose = Array("?>".utf8)
+        let cdataOpen = Array("<![CDATA[".utf8), cdataClose = Array("]]>".utf8)
+
+        while i < n {
+            var lt = i
+            while lt < n && bytes[lt] != 0x3C { lt += 1 } // '<'
+            if lt >= n {
+                out.append(slice(i, n))
                 break
             }
-            out.append(contentsOf: doc[i..<lt])
+            out.append(slice(i, lt))
             i = lt
-            let rem = doc[i...]
-            if rem.hasPrefix("<!--") {
-                if let end = rem.range(of: "-->")?.upperBound {
-                    out.append(contentsOf: doc[i..<end]); i = end; continue
+
+            if hasPrefix(commentOpen, at: i) {
+                let end = findSequence(commentClose, from: i + 4).map { $0 + 3 } ?? n
+                out.append(slice(i, end)); i = end; continue
+            }
+            if hasPrefix(piOpen, at: i) {
+                let end = findSequence(piClose, from: i + 2).map { $0 + 2 } ?? n
+                out.append(slice(i, end)); i = end; continue
+            }
+            if hasPrefix(cdataOpen, at: i) {
+                let end = findSequence(cdataClose, from: i + 9).map { $0 + 3 } ?? n
+                out.append(slice(i, end)); i = end; continue
+            }
+            if i + 1 < n && bytes[i + 1] == 0x21 { // "<!"
+                var gt = i + 2
+                while gt < n && bytes[gt] != 0x3E { gt += 1 }
+                let end = gt < n ? gt + 1 : n
+                out.append(slice(i, end)); i = end; continue
+            }
+            if i + 1 < n && bytes[i + 1] == 0x2F { // "</"
+                var gt = i + 2
+                while gt < n && bytes[gt] != 0x3E { gt += 1 }
+                let end = gt < n ? gt + 1 : n
+                _ = inheritedSW.popLast()
+                out.append(slice(i, end)); i = end; continue
+            }
+
+            guard let parsed = parseOpenTag(bytes: bytes, start: i) else {
+                out.append("<")
+                i += 1
+                continue
+            }
+
+            let isRootSVG = !seenRootSVG && parsed.tagName == "svg"
+            if isRootSVG { seenRootSVG = true }
+
+            var attrSW: String? = nil
+            var styleSW: String? = nil
+            var nonScaling = false
+            for a in parsed.attrs {
+                if a.name == "stroke-width" {
+                    attrSW = a.value
+                } else if a.name == "vector-effect" {
+                    if a.value.trimmingCharacters(in: .whitespacesAndNewlines) == "non-scaling-stroke" {
+                        nonScaling = true
+                    }
+                } else if a.name == "style" {
+                    if let v = cssDeclValue(a.value, target: "stroke-width") {
+                        styleSW = v
+                    }
+                    if let ve = cssDeclValue(a.value, target: "vector-effect"),
+                       ve.trimmingCharacters(in: .whitespacesAndNewlines) == "non-scaling-stroke" {
+                        nonScaling = true
+                    }
                 }
-                out.append(contentsOf: rem); break
             }
-            if rem.hasPrefix("</") || rem.hasPrefix("<?") || rem.hasPrefix("<!") {
-                if let gt = rem.firstIndex(of: ">") {
-                    let next = doc.index(after: gt)
-                    out.append(contentsOf: doc[i..<next]); i = next; continue
+
+            let parentRaw: String? = inheritedSW.last ?? nil
+            let ownRaw = styleSW ?? attrSW
+            let ownExplicit = ownRaw != nil
+            let ownInheritedVal: String? = ownRaw.flatMap { v in
+                let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                let low = t.lowercased()
+                if low == "inherit" || low == "unset" { return nil }
+                if low == "initial" { return "1" }
+                return t
+            }
+            let effectiveRaw = ownInheritedVal ?? parentRaw
+
+            let closeStart = parsed.selfClosing ? (parsed.tagEnd - 2) : (parsed.tagEnd - 1)
+            var cursor = i
+            for a in parsed.attrs {
+                if !nonScaling && a.name == "stroke-width" {
+                    if let scaled = scaleLengthValue(a.value, scale: qScale) {
+                        out.append(slice(cursor, a.valStart))
+                        out.append(scaled)
+                        cursor = a.valEnd
+                    }
+                } else if !nonScaling && a.name == "style" {
+                    let rewritten = scaleCSSDeclarations(a.value, scale: qScale)
+                    if rewritten != a.value {
+                        out.append(slice(cursor, a.valStart))
+                        out.append(rewritten)
+                        cursor = a.valEnd
+                    }
                 }
-                out.append(contentsOf: rem); break
             }
-            guard let gt = findTagEnd(in: doc, from: i) else {
-                out.append("<"); i = doc.index(after: i); continue
+            out.append(slice(cursor, closeStart))
+
+            if nonScaling && !ownExplicit {
+                out.append(" stroke-width=\"")
+                out.append(parentRaw ?? "1")
+                out.append("\"")
+            } else if isRootSVG && !nonScaling && !ownExplicit {
+                out.append(" stroke-width=\"")
+                out.append(formatDouble(Double(qScale)))
+                out.append("\"")
             }
-            let tagEnd = doc.index(after: gt)
-            let tagSlice = String(doc[i..<tagEnd])
-            out.append(rewriteTagStrokeWidth(tagSlice, scale: qScale))
-            i = tagEnd
+
+            out.append(slice(closeStart, parsed.tagEnd))
+            i = parsed.tagEnd
+
+            if !parsed.selfClosing {
+                if parsed.tagName.lowercased() == "style" {
+                    let closePos = findStyleClose(bytes: bytes, start: i) ?? n
+                    let body = slice(i, closePos)
+                    out.append(scaleStyleElementBody(body, scale: qScale))
+                    i = closePos
+                    if i < n {
+                        var gt = i
+                        while gt < n && bytes[gt] != 0x3E { gt += 1 }
+                        let end = gt < n ? gt + 1 : n
+                        out.append(slice(i, end))
+                        i = end
+                    }
+                } else {
+                    inheritedSW.append(effectiveRaw)
+                }
+            }
         }
         return out
     }
 
-    private static func findTagEnd(in s: String, from start: String.Index) -> String.Index? {
-        var cur = s.index(after: start)
-        var quote: Character? = nil
-        while cur < s.endIndex {
-            let c = s[cur]
-            if let q = quote {
-                if c == q { quote = nil }
-            } else if c == "\"" || c == "'" {
-                quote = c
-            } else if c == ">" {
-                return cur
+    private struct TagAttr {
+        var name: String
+        var value: String
+        var valStart: Int
+        var valEnd: Int
+    }
+
+    private struct ParsedOpenTag {
+        var tagEnd: Int
+        var selfClosing: Bool
+        var tagName: String
+        var attrs: [TagAttr]
+    }
+
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C
+    }
+
+    private static func parseOpenTag(bytes: [UInt8], start: Int) -> ParsedOpenTag? {
+        let n = bytes.count
+        var i = start + 1
+        let nameStart = i
+        while i < n && !isASCIIWhitespace(bytes[i]) && bytes[i] != 0x3E && bytes[i] != 0x2F {
+            i += 1
+        }
+        guard i > nameStart else { return nil }
+        let tagName = String(decoding: bytes[nameStart..<i], as: UTF8.self)
+        var attrs: [TagAttr] = []
+        while true {
+            while i < n && isASCIIWhitespace(bytes[i]) { i += 1 }
+            guard i < n else { return nil }
+            if bytes[i] == 0x3E { // '>'
+                return ParsedOpenTag(tagEnd: i + 1, selfClosing: false, tagName: tagName, attrs: attrs)
             }
-            cur = s.index(after: cur)
+            if bytes[i] == 0x2F && i + 1 < n && bytes[i + 1] == 0x3E { // "/>"
+                return ParsedOpenTag(tagEnd: i + 2, selfClosing: true, tagName: tagName, attrs: attrs)
+            }
+            let attrStart = i
+            while i < n && !isASCIIWhitespace(bytes[i]) && bytes[i] != 0x3D && bytes[i] != 0x3E && bytes[i] != 0x2F {
+                i += 1
+            }
+            if i == attrStart {
+                i += 1
+                continue
+            }
+            let name = String(decoding: bytes[attrStart..<i], as: UTF8.self)
+            while i < n && isASCIIWhitespace(bytes[i]) { i += 1 }
+            if i >= n || bytes[i] != 0x3D { // '='
+                continue
+            }
+            i += 1
+            while i < n && isASCIIWhitespace(bytes[i]) { i += 1 }
+            guard i < n, bytes[i] == 0x22 || bytes[i] == 0x27 else { return nil } // '"' or '\''
+            let quote = bytes[i]
+            i += 1
+            let valStart = i
+            while i < n && bytes[i] != quote { i += 1 }
+            guard i < n else { return nil }
+            let valEnd = i
+            let value = String(decoding: bytes[valStart..<valEnd], as: UTF8.self)
+            i += 1
+            attrs.append(TagAttr(name: name, value: value, valStart: valStart, valEnd: valEnd))
+        }
+    }
+
+    private static func findStyleClose(bytes: [UInt8], start: Int) -> Int? {
+        let n = bytes.count
+        let styleLower: [UInt8] = Array("style".utf8)
+        var i = start
+        while i + 8 <= n {
+            if bytes[i] == 0x3C && bytes[i + 1] == 0x2F {
+                var match = true
+                for k in 0..<5 {
+                    let b = bytes[i + 2 + k]
+                    let low = (b >= 65 && b <= 90) ? (b + 32) : b
+                    if low != styleLower[k] { match = false; break }
+                }
+                if match {
+                    var j = i + 7
+                    while j < n && isASCIIWhitespace(bytes[j]) { j += 1 }
+                    if j < n && bytes[j] == 0x3E { return i }
+                }
+            }
+            i += 1
         }
         return nil
     }
 
-    private static func rewriteTagStrokeWidth(_ tag: String, scale: Float) -> String {
-        let lower = tag.lowercased()
-        if lower.contains("non-scaling-stroke") { return tag }
-        var result = tag
-        // Rewrite presentation attribute `stroke-width="..."` or `stroke-width='...'`.
-        result = rewriteAttr(in: result, name: "stroke-width", scale: scale)
-        // Rewrite inline `style="..."` `stroke-width:` declarations.
-        result = rewriteInlineStyle(in: result, scale: scale)
-        return result
+    private static func scaleStyleElementBody(_ body: String, scale: Float) -> String {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("<![CDATA["), trimmed.hasSuffix("]]>") {
+            let innerStart = trimmed.index(trimmed.startIndex, offsetBy: 9)
+            let innerEnd = trimmed.index(trimmed.endIndex, offsetBy: -3)
+            return "<![CDATA[" + scaleCSSStylesheet(String(trimmed[innerStart..<innerEnd]), scale: scale) + "]]>"
+        }
+        return scaleCSSStylesheet(body, scale: scale)
     }
 
-    private static func rewriteAttr(in tag: String, name: String, scale: Float) -> String {
-        guard let range = tag.range(of: name) else { return tag }
-        var cur = range.upperBound
-        while cur < tag.endIndex && tag[cur].isWhitespace { cur = tag.index(after: cur) }
-        guard cur < tag.endIndex, tag[cur] == "=" else { return tag }
-        cur = tag.index(after: cur)
-        while cur < tag.endIndex && tag[cur].isWhitespace { cur = tag.index(after: cur) }
-        guard cur < tag.endIndex, tag[cur] == "\"" || tag[cur] == "'" else { return tag }
-        let quote = tag[cur]
-        let valStart = tag.index(after: cur)
-        guard let valEnd = tag[valStart...].firstIndex(of: quote) else { return tag }
-        let rawVal = String(tag[valStart..<valEnd])
-        guard let scaled = scaleLengthValue(rawVal, scale: scale) else { return tag }
-        var copy = tag
-        copy.replaceSubrange(valStart..<valEnd, with: scaled)
-        return copy
+    private static func skipCSSComment(_ bytes: [UInt8], from start: Int) -> Int {
+        var i = start + 2
+        while i + 1 < bytes.count {
+            if bytes[i] == 0x2A && bytes[i + 1] == 0x2F { return i + 2 } // "*/"
+            i += 1
+        }
+        return bytes.count
     }
 
-    private static func rewriteInlineStyle(in tag: String, scale: Float) -> String {
-        guard let range = tag.range(of: "style") else { return tag }
-        var cur = range.upperBound
-        while cur < tag.endIndex && tag[cur].isWhitespace { cur = tag.index(after: cur) }
-        guard cur < tag.endIndex, tag[cur] == "=" else { return tag }
-        cur = tag.index(after: cur)
-        while cur < tag.endIndex && tag[cur].isWhitespace { cur = tag.index(after: cur) }
-        guard cur < tag.endIndex, tag[cur] == "\"" || tag[cur] == "'" else { return tag }
-        let quote = tag[cur]
-        let valStart = tag.index(after: cur)
-        guard let valEnd = tag[valStart...].firstIndex(of: quote) else { return tag }
-        let styleBody = String(tag[valStart..<valEnd])
-        var changed = false
-        let rewritten = styleBody.split(separator: ";", omittingEmptySubsequences: false).map { decl -> String in
-            let s = String(decl)
-            guard let colon = s.firstIndex(of: ":") else { return s }
-            let prop = stripCSSComments(String(s[..<colon])).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard prop == "stroke-width" else { return s }
-            let rhs = String(s[s.index(after: colon)...])
-            let (core, imp) = splitCSSImportant(rhs)
-            let cleaned = stripCSSComments(core)
-            guard let scaled = scaleLengthValue(cleaned, scale: scale) else { return s }
-            changed = true
-            let suffix = imp.isEmpty ? "" : " " + imp
-            return "\(s[..<colon]):\(scaled)\(suffix)"
-        }.joined(separator: ";")
-        guard changed else { return tag }
-        var copy = tag
-        copy.replaceSubrange(valStart..<valEnd, with: rewritten)
-        return copy
+    private static func skipCSSString(_ bytes: [UInt8], from start: Int) -> Int {
+        let quote = bytes[start]
+        var i = start + 1
+        while i < bytes.count {
+            if bytes[i] == 0x5C { i = min(bytes.count, i + 2); continue } // '\\'
+            if bytes[i] == quote { return i + 1 }
+            i += 1
+        }
+        return bytes.count
+    }
+
+    private static func scaleCSSStylesheet(_ css: String, scale: Float) -> String {
+        let bytes = Array(css.utf8)
+        let n = bytes.count
+        var out = ""
+        out.reserveCapacity(n + 16)
+        var i = 0
+        var copied = 0
+
+        func slice(_ lo: Int, _ hi: Int) -> String {
+            guard lo < hi, lo >= 0, hi <= n else { return "" }
+            return String(decoding: bytes[lo..<hi], as: UTF8.self)
+        }
+
+        while i < n {
+            let b = bytes[i]
+            if b == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
+                i = skipCSSComment(bytes, from: i)
+            } else if b == 0x22 || b == 0x27 {
+                i = skipCSSString(bytes, from: i)
+            } else if b == 0x7B { // '{'
+                let blockStart = i + 1
+                var depth = 1
+                var nested = false
+                var j = blockStart
+                while j < n && depth > 0 {
+                    let c = bytes[j]
+                    if c == 0x2F && j + 1 < n && bytes[j + 1] == 0x2A {
+                        j = skipCSSComment(bytes, from: j)
+                    } else if c == 0x22 || c == 0x27 {
+                        j = skipCSSString(bytes, from: j)
+                    } else if c == 0x7B {
+                        depth += 1; nested = true; j += 1
+                    } else if c == 0x7D { // '}'
+                        depth -= 1
+                        if depth == 0 { break }
+                        j += 1
+                    } else {
+                        j += 1
+                    }
+                }
+                let inner = slice(blockStart, j)
+                out.append(slice(copied, blockStart))
+                if nested {
+                    out.append(scaleCSSStylesheet(inner, scale: scale))
+                } else {
+                    out.append(scaleCSSDeclarations(inner, scale: scale))
+                }
+                if j < n {
+                    out.append("}")
+                    i = j + 1
+                } else {
+                    i = j
+                }
+                copied = i
+            } else {
+                i += 1
+            }
+        }
+        out.append(slice(copied, n))
+        return out
+    }
+
+    private static func findCSSColon(_ declBytes: [UInt8]) -> Int? {
+        var i = 0
+        while i < declBytes.count {
+            let b = declBytes[i]
+            if b == 0x2F && i + 1 < declBytes.count && declBytes[i + 1] == 0x2A {
+                i = skipCSSComment(declBytes, from: i)
+            } else if b == 0x22 || b == 0x27 {
+                i = skipCSSString(declBytes, from: i)
+            } else if b == 0x3A { // ':'
+                return i
+            } else {
+                i += 1
+            }
+        }
+        return nil
+    }
+
+    private static func scaleCSSDeclarations(_ decls: String, scale: Float) -> String {
+        let bytes = Array(decls.utf8)
+        let n = bytes.count
+        var out = ""
+        out.reserveCapacity(n + 16)
+        var start = 0
+        var i = 0
+
+        while i <= n {
+            let atEnd = (i == n)
+            if !atEnd {
+                if bytes[i] == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
+                    i = skipCSSComment(bytes, from: i); continue
+                }
+                if bytes[i] == 0x22 || bytes[i] == 0x27 {
+                    i = skipCSSString(bytes, from: i); continue
+                }
+                if bytes[i] != 0x3B { // ';'
+                    i += 1; continue
+                }
+            }
+            let declBytes = Array(bytes[start..<i])
+            let declStr = String(decoding: declBytes, as: UTF8.self)
+            if let colon = findCSSColon(declBytes) {
+                let propRaw = String(decoding: declBytes[0..<colon], as: UTF8.self)
+                let prop = stripCSSComments(propRaw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if prop == "stroke-width" {
+                    let valSlice = String(decoding: declBytes[(colon + 1)...], as: UTF8.self)
+                    let (valCore, important) = splitCSSImportant(valSlice)
+                    if let scaled = scaleLengthValue(stripCSSComments(valCore), scale: scale) {
+                        out.append(String(decoding: declBytes[0...colon], as: UTF8.self))
+                        var wsEnd = valSlice.startIndex
+                        while wsEnd < valSlice.endIndex && valSlice[wsEnd].isWhitespace {
+                            wsEnd = valSlice.index(after: wsEnd)
+                        }
+                        out.append(contentsOf: valSlice[..<wsEnd])
+                        out.append(scaled)
+                        if !important.isEmpty {
+                            out.append(" ")
+                            out.append(important)
+                        }
+                    } else {
+                        out.append(declStr)
+                    }
+                } else {
+                    out.append(declStr)
+                }
+            } else {
+                out.append(declStr)
+            }
+            if !atEnd {
+                out.append(";")
+                i += 1
+                start = i
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
+    private static func cssDeclValue(_ decls: String, target: String) -> String? {
+        let bytes = Array(decls.utf8)
+        let n = bytes.count
+        let targetLow = target.lowercased()
+        var start = 0
+        var i = 0
+        var found: String? = nil
+
+        while i <= n {
+            let atEnd = (i == n)
+            if !atEnd {
+                if bytes[i] == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
+                    i = skipCSSComment(bytes, from: i); continue
+                }
+                if bytes[i] == 0x22 || bytes[i] == 0x27 {
+                    i = skipCSSString(bytes, from: i); continue
+                }
+                if bytes[i] != 0x3B {
+                    i += 1; continue
+                }
+            }
+            let declBytes = Array(bytes[start..<i])
+            if let colon = findCSSColon(declBytes) {
+                let propRaw = String(decoding: declBytes[0..<colon], as: UTF8.self)
+                let prop = stripCSSComments(propRaw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if prop == targetLow {
+                    let valSlice = String(decoding: declBytes[(colon + 1)...], as: UTF8.self)
+                    let (valCore, _) = splitCSSImportant(valSlice)
+                    let val = stripCSSComments(valCore).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !val.isEmpty { found = val }
+                }
+            }
+            if !atEnd {
+                i += 1
+                start = i
+            } else {
+                break
+            }
+        }
+        return found
     }
 
     private static func stripCSSComments(_ s: String) -> String {
@@ -652,13 +1013,16 @@ public enum SVGStrokeDash: Sendable {
 
         var phase = (Double(spec.offset) * factor).truncatingRemainder(dividingBy: intervalLen)
         if phase < 0 { phase += intervalLen }
+        if !phase.isFinite || phase >= intervalLen { phase = 0 }
 
-        // Find starting interval index & remaining length in that interval.
+        // Find starting interval index & remaining length in that interval (bounded by `scaled.count` steps).
         var startIdx = 0
         var remPhase = phase
-        while startIdx < scaled.count && remPhase >= Double(scaled[startIdx]) {
+        var steps = 0
+        while steps < scaled.count && remPhase >= Double(scaled[startIdx]) {
             remPhase -= Double(scaled[startIdx])
             startIdx = (startIdx + 1) % scaled.count
+            steps += 1
         }
         let startRemain = max(0.0, Double(scaled[startIdx]) - remPhase)
 

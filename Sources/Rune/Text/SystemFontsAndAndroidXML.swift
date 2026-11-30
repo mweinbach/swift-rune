@@ -796,7 +796,7 @@ public final class WarmSlot<T: Sendable>: @unchecked Sendable {
 public final class OnDemandFontWorker<Job: Sendable>: @unchecked Sendable {
     private let name: String
     private let lock = NSLock()
-    private var jobs: [Job] = []
+    private var jobs: [(job: Job, run: @Sendable (Job) -> Void)] = []
     private var running = false
     private var completedCount: Int = 0
 
@@ -812,11 +812,11 @@ public final class OnDemandFontWorker<Job: Sendable>: @unchecked Sendable {
         lock.withLock { completedCount }
     }
 
-    /// Enqueues `job` and spawns a worker thread if one is not already running.
+    /// Enqueues `job` with its own `run` handler and spawns a worker thread if one is not already running.
     @discardableResult
     public func enqueue(_ job: Job, run: @escaping @Sendable (Job) -> Void) -> Bool {
         let shouldSpawn: Bool = lock.withLock {
-            jobs.append(job)
+            jobs.append((job, run))
             if running { return false }
             running = true
             return true
@@ -825,7 +825,7 @@ public final class OnDemandFontWorker<Job: Sendable>: @unchecked Sendable {
         #if !os(WASI)
         let thread = Thread {
             while true {
-                let next: Job? = self.lock.withLock {
+                let next: (job: Job, run: @Sendable (Job) -> Void)? = self.lock.withLock {
                     if self.jobs.isEmpty {
                         self.running = false
                         return nil
@@ -833,7 +833,7 @@ public final class OnDemandFontWorker<Job: Sendable>: @unchecked Sendable {
                     return self.jobs.removeFirst()
                 }
                 guard let item = next else { return }
-                run(item)
+                item.run(item.job)
                 self.lock.withLock { self.completedCount += 1 }
             }
         }
@@ -842,12 +842,12 @@ public final class OnDemandFontWorker<Job: Sendable>: @unchecked Sendable {
         return true
         #else
         while true {
-            let next: Job? = lock.withLock {
+            let next: (job: Job, run: @Sendable (Job) -> Void)? = lock.withLock {
                 if jobs.isEmpty { running = false; return nil }
                 return jobs.removeFirst()
             }
             guard let item = next else { break }
-            run(item)
+            item.run(item.job)
             lock.withLock { completedCount += 1 }
         }
         return true

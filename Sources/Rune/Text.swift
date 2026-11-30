@@ -1573,6 +1573,15 @@ public final class GlyphAtlas: @unchecked Sendable {
             let dstBase = (i + 1) * pageBytes
             if pageAtlas.width == pageW && pageAtlas.height == pageH && pageAtlas.texels.count == pageBytes {
                 combined.replaceSubrange(dstBase..<(dstBase + pageBytes), with: pageAtlas.texels)
+            } else if !pageAtlas.texels.isEmpty && pageAtlas.width > 0 {
+                let copyRows = min(pageH, pageAtlas.height)
+                let copyCols = min(pageW, pageAtlas.width)
+                for row in 0..<copyRows {
+                    let srcStart = row * pageAtlas.width
+                    guard srcStart + copyCols <= pageAtlas.texels.count else { break }
+                    let dstStart = dstBase + row * pageW
+                    combined.replaceSubrange(dstStart..<(dstStart + copyCols), with: pageAtlas.texels[srcStart..<(srcStart + copyCols)])
+                }
             }
         }
         let result = R8Atlas(width: pageW, height: pageH * total, texels: combined)
@@ -1998,7 +2007,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         for page in 0...overflowPages.count {
             let sheet = page == 0 ? pageZero : overflowPages[page - 1].atlas
             if let origin = browserCoverage[page].origin(fingerprint, pixels: pixels, size: size, page: sheet.texels, stride: sheet.width) {
-                let invW = 1 / Float(sheet.width), invH = 1 / Float(sheet.height)
+                let invW = 1 / Float(max(1, targetWidth)), invH = 1 / Float(max(1, targetHeight))
                 let uv = SIMD4(Float(origin.x) * invW, Float(origin.y) * invH,
                                Float(origin.x + size.x) * invW, Float(origin.y + size.y) * invH)
                 touchLocked(page: UInt16(page), texels: UInt32(pixels.count))

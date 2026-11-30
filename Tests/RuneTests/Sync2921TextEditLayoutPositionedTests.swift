@@ -147,6 +147,39 @@ struct Sync2921TextEditLayoutPositionedTests {
         #expect(!TabularTableVerifier.verifyRunTables(fontData: Data([0, 1, 2]), digitGlyphIDs: [1, 2]))
         #expect(!TabularTableVerifier.verifyRunTables(fontData: Data(), digitGlyphIDs: [1], hasFracOrDligFeature: true))
 
+        // Non-zero-based Data slice with SFNT `kern` table: must not trap and detects digit kern pair.
+        var sfnt = Data()
+        sfnt.append(contentsOf: [0, 1, 0, 0, 0, 1, 0, 16, 0, 0, 0, 0]) // sfnt header: 1 table
+        // Table record: tag "kern", checksum 0, offset 28, length 24
+        sfnt.append(contentsOf: Array("kern".utf8))
+        sfnt.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 24])
+        // Format-0 kern table: version=0, nTables=1, subtable version=0, length=20, coverage=0x0001, nPairs=1, searchRange/entrySel/rangeShift=0, pair (left=5, right=6, value=-10)
+        sfnt.append(contentsOf: [
+            0, 0, 0, 1,
+            0, 0, 0, 20, 0, 1,
+            0, 1, 0, 0, 0, 0, 0, 0,
+            0, 5, 0, 6, 0xFF, 0xF6,
+        ])
+        let prefixed = Data([0xAA, 0xBB, 0xCC, 0xDD]) + sfnt
+        let sliced = prefixed[4...] // non-zero startIndex!
+        #expect(sliced.startIndex == 4)
+        #expect(!TabularTableVerifier.verifyRunTables(fontData: sliced, digitGlyphIDs: [5, 7]))
+        #expect(TabularTableVerifier.verifyRunTables(fontData: sliced, digitGlyphIDs: [10, 11]))
+
+        // PositionedTextGeometry.rangeBoxes selecting leading non-visual chars before firstVisual must not trap.
+        let leadingZeroWidth = PositionedTextGeometry(
+            text: "\u{200B}\u{200B}AB",
+            rects: [
+                [0, 0, 0, 0],     // leading non-visual ZWSP
+                [0, 0, 0, 0],     // leading non-visual ZWSP
+                [10, 0, 10, 14],  // 'A' (firstVisual = 2)
+                [20, 0, 10, 14],  // 'B'
+            ]
+        )
+        #expect(leadingZeroWidth.rangeBoxes(0..<3).isEmpty)
+        #expect(leadingZeroWidth.rangeBoxes(0..<6).isEmpty)
+        #expect(leadingZeroWidth.rangeBoxes(6..<8).count == 1)
+
         // TabularCache key + 2-step activation with monospace style.
         let ts = TextSystem()
         let style = TextStyle(size: 14).mono().tabularNums()

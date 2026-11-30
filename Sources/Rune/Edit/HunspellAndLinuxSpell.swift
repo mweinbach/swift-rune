@@ -943,14 +943,15 @@ public final class LinuxSpellBackend: @unchecked Sendable {
     }
 
     private static func readBounded(_ url: URL) -> Data? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+        let resolved = url.resolvingSymlinksInPath()
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved.path),
               let type = attrs[.type] as? FileAttributeType,
-              type == .typeRegular || type == .typeSymbolicLink,
+              type == .typeRegular,
               let size = attrs[.size] as? NSNumber,
               size.uint64Value <= maxDictFileBytes else {
             return nil
         }
-        return try? Data(contentsOf: url)
+        return try? Data(contentsOf: resolved)
     }
 
     private static func readPair(aff: URL, dic: URL) -> (Data, Data)? {

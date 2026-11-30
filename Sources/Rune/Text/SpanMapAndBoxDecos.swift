@@ -237,7 +237,7 @@ public final class SpanMap<T: Sendable>: @unchecked Sendable {
             if e.end >= range.upperBound { break }
             i += 1
         }
-        cursor = i
+        lock.withLock { cursor = i }
         if pos < range.upperBound {
             visit(pos..<range.upperBound, nil)
         }

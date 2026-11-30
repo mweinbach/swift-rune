@@ -65,7 +65,10 @@ public enum TabularTableVerifier: Sendable {
         }
         // Check legacy `kern` format-0 subtables for any pair involving a digit glyph.
         if let kernRange = tables["kern"] {
-            let bytes = [UInt8](fontData[kernRange])
+            let start = fontData.startIndex + kernRange.lowerBound
+            let end = fontData.startIndex + kernRange.upperBound
+            guard start >= fontData.startIndex, end <= fontData.endIndex, start <= end else { return false }
+            let bytes = [UInt8](fontData[start..<end])
             guard bytes.count >= 4,
                   let version = readU16BE(bytes, at: 0),
                   let nTables = readU16BE(bytes, at: 2) else { return false }

@@ -81,6 +81,54 @@ struct Sync2921TextEditSpellTests {
         backend.learn("wrld")
         #expect(backend.misspelled(generation: 0, active: ["en-US"], text: "hello worlds wrld").isEmpty)
 
+        // Symlink to a regular dictionary succeeds; symlink to a directory is rejected via resolvingSymlinksInPath().
+        let symDir = tmp.appendingPathComponent("sym-dicts", isDirectory: true)
+        let targetDir = tmp.appendingPathComponent("real-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: symDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symDir.appendingPathComponent("en_GB.aff"),
+            withDestinationURL: tmp.appendingPathComponent("en_US.aff")
+        )
+        try FileManager.default.createSymbolicLink(
+            at: symDir.appendingPathComponent("en_GB.dic"),
+            withDestinationURL: tmp.appendingPathComponent("en_US.dic")
+        )
+        try FileManager.default.createSymbolicLink(
+            at: symDir.appendingPathComponent("fr_FR.aff"),
+            withDestinationURL: targetDir
+        )
+        try FileManager.default.createSymbolicLink(
+            at: symDir.appendingPathComponent("fr_FR.dic"),
+            withDestinationURL: targetDir
+        )
+        let symBackend = LinuxSpellBackend(dirs: [symDir], preferred: ["en-GB"])
+        #expect(symBackend.available().contains("en-GB"))
+        #expect(!symBackend.available().contains("fr-FR"))
+        #expect(symBackend.misspelled(generation: 0, active: ["en-GB"], text: "hello").isEmpty)
+        #expect(symBackend.misspelled(generation: 0, active: ["en-GB"], text: "zzzzz").count == 1)
+
+        // Symlink to an oversized regular file (> maxDictFileBytes) must be rejected after resolving symlinks.
+        let bigDir = tmp.appendingPathComponent("big-sym-dicts", isDirectory: true)
+        try FileManager.default.createDirectory(at: bigDir, withIntermediateDirectories: true)
+        let bigTarget = tmp.appendingPathComponent("oversized.dic")
+        FileManager.default.createFile(atPath: bigTarget.path, contents: Data())
+        let fh = try FileHandle(forWritingTo: bigTarget)
+        try fh.truncate(atOffset: LinuxSpellBackend.maxDictFileBytes + 4096)
+        try fh.close()
+        try FileManager.default.createSymbolicLink(
+            at: bigDir.appendingPathComponent("de_DE.aff"),
+            withDestinationURL: tmp.appendingPathComponent("en_US.aff")
+        )
+        try FileManager.default.createSymbolicLink(
+            at: bigDir.appendingPathComponent("de_DE.dic"),
+            withDestinationURL: bigTarget
+        )
+        let bigBackend = LinuxSpellBackend(dirs: [bigDir], preferred: ["de-DE"])
+        #expect(bigBackend.available() == ["de-DE"])
+        // Target exceeds maxDictFileBytes, so readBounded refuses to load it -> no active dicts -> empty misspelled.
+        #expect(bigBackend.misspelled(generation: 0, active: ["de-DE"], text: "zzzzz").isEmpty)
+
         // Locale normalization & preferred language extraction.
         #expect(LinuxSpellBackend.normalizeTag("en_US") == "en-US")
         #expect(LinuxSpellBackend.normalizeTag("zh_hans_cn") == "zh-Hans-CN")

@@ -1852,7 +1852,9 @@ public struct TextEdit: Sendable, Equatable {
                 return .ignored
             }
         } else if ev.mods.primaryCommand {
-            return .ignored
+            if !Self.isNonAppleAltGrText(ev, on: .current) {
+                return .ignored
+            }
         }
 
         if !secondaryCaretsStorage.isEmpty {
@@ -2084,6 +2086,15 @@ public struct TextEdit: Sendable, Equatable {
         default:
             return .ignored
         }
+    }
+
+    /// Returns `true` for non-Apple AltGr text input (`Ctrl+Alt` carrying a printable `.text`
+    /// payload on Windows/Linux without `Cmd`), which must pass through the `primaryCommand`
+    /// guard and reach `.text` insertion.
+    internal static func isNonAppleAltGrText(_ ev: KeyEvent, on platform: KeyPlatform = .current) -> Bool {
+        guard !platform.isMac, ev.mods.ctrl, ev.mods.alt, !ev.mods.cmd else { return false }
+        if case .text = ev.key { return true }
+        return false
     }
 
     /// Target UTF-8 byte offset for `Key.home` (`!end`) or `Key.end` (`end`) on `macos`

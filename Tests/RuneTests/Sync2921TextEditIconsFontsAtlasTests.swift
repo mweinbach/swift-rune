@@ -44,8 +44,23 @@ struct Sync2921TextEditIconsFontsAtlasTests {
 
         let src = #"<svg><path stroke-width="2" d="M0 0L10 0"/><path stroke-width="2" vector-effect="non-scaling-stroke" d="M0 5L10 5"/></svg>"#
         let scaled = SVGStrokeScale.scaleSVGStrokes(src, scale: 1.5)
+        #expect(scaled.contains(#"<svg stroke-width="1.5">"#))
         #expect(scaled.contains(#"stroke-width="3""#))
         #expect(scaled.contains(#"stroke-width="2" vector-effect="non-scaling-stroke""#))
+
+        // Inline style before presentation attr, ancestor stroke-width on non-scaling-stroke, and <style> block.
+        let complex = """
+        <svg stroke-width="2">
+          <style>.a { stroke-width: 4px; }</style>
+          <path style="stroke-width: 2" stroke-width="2" d="M0 0L10 0"/>
+          <path vector-effect="non-scaling-stroke" d="M0 5L10 5"/>
+        </svg>
+        """
+        let scaledComplex = SVGStrokeScale.scaleSVGStrokes(complex, scale: 2.0)
+        #expect(scaledComplex.contains(#"<svg stroke-width="4">"#))
+        #expect(scaledComplex.contains("stroke-width: 8px;"))
+        #expect(scaledComplex.contains(#"style="stroke-width: 4" stroke-width="4""#))
+        #expect(scaledComplex.contains(#"<path vector-effect="non-scaling-stroke" d="M0 5L10 5" stroke-width="2"/>"#))
 
         // Monochrome icon rasterization reflects strokeScale.
         let lineIcon = SVGIcon(viewBox: 24, paths: ["M 2 12 L 22 12"], strokeWidth: 2)
@@ -74,6 +89,11 @@ struct Sync2921TextEditIconsFontsAtlasTests {
         let solidInk = GlyphAtlas.rasterizeIconBitmap(solid, pixelSize: 24).reduce(0) { $0 + Int($1) }
         let dashedInk = GlyphAtlas.rasterizeIconBitmap(dashed, pixelSize: 24).reduce(0) { $0 + Int($1) }
         #expect(dashedInk > 0 && dashedInk < solidInk)
+
+        // Tiny negative stroke-dashoffset must normalize without looping.
+        let tinyNegDash = SVGIcon(viewBox: 24, body: #"<line x1="2" y1="12" x2="22" y2="12" stroke="currentColor" stroke-width="4" stroke-dasharray="4 4" stroke-dashoffset="-1e-20" fill="none"/>"#)
+        let tinyNegInk = GlyphAtlas.rasterizeIconBitmap(tinyNegDash, pixelSize: 24).reduce(0) { $0 + Int($1) }
+        #expect(tinyNegInk > 0 && tinyNegInk < solidInk)
     }
 
     @Test("SVGClipPath clips monochrome icon shapes and handles empty or missing clipPaths")
@@ -137,16 +157,41 @@ struct Sync2921TextEditIconsFontsAtlasTests {
         #expect(atlas.allocatedBackingBytes == GlyphAtlas.atlasSize * 256)
         // GPU-facing `atlas` still reports full 2048×2048 texture dimensions so UVs stay invariant.
         #expect(atlas.atlas.width == GlyphAtlas.atlasSize && atlas.atlas.height == GlyphAtlas.atlasSize)
+
+        // Overflow page compositing preserves non-zero texels from a lazily-grown overflow page (< targetHeight).
+        let overflowAtlas = GlyphAtlas(width: 2048, height: 2048)
+        let quarterMask = [UInt8](repeating: 200, count: 1020 * 1020)
+        for _ in 0..<4 {
+            #expect(overflowAtlas.placeMask(width: 1020, height: 1020, bitmap: quarterMask) != nil)
+        }
+        // Page 0 is now packed across 2×2 shelves (2040 rows); a small mask spills to overflow page 1 (128 rows < 2048).
+        let small = [UInt8](repeating: 177, count: 16 * 16)
+        let spilled = overflowAtlas.placeMask(width: 16, height: 16, bitmap: small)
+        #expect(spilled?.page == 1)
+        let composited = overflowAtlas.compositedAtlas()
+        let pageBytes = 2048 * 2048
+        #expect(composited.texels.count >= 2 * pageBytes)
+        let hasNonZeroOnOverflow = composited.texels[pageBytes..<(2 * pageBytes)].contains { $0 == 177 }
+        #expect(hasNonZeroOnOverflow)
     }
 
     @Test("OutlineStore bounds empty glyph misses and respects maxTextureRows")
     func outlineStoreCaps() {
         let store = OutlineStore()
-        store.setMaxTextureRows(512)
-        #expect(store.maxTextureRows == 512)
+        store.setMaxTextureRows(1)
+        #expect(store.maxTextureRows == 1)
         let k = OutlineStore.Key(font: 1, glyph: 1)
         #expect(store.glyph(k, build: { nil }) == .empty)
         #expect(store.cachedEmptyGlyphCount == 1)
+
+        // Pushing an outline that exceeds maxTextureRows * width returns `.full`.
+        let oversized = BuiltOutline(
+            texels: [SIMD4<UInt32>](repeating: SIMD4<UInt32>(0, 0, 0, 0), count: Int(OutlineStore.width)),
+            bbox: SIMD4<Float>(0, 0, 10, 10),
+            upem: 1000
+        )
+        let k2 = OutlineStore.Key(font: 1, glyph: 2)
+        #expect(store.glyph(k2, build: { oversized }) == .full)
     }
 
     @Test("TextCoreTextMatch Windows mid-grey correction, Linux outline gamma, and respectUserFontSmoothing")
@@ -236,22 +281,31 @@ struct Sync2921TextEditIconsFontsAtlasTests {
         #expect(!SystemFontsSwitch.isDisabledEnvValue("1"))
         #expect(!SystemFontsSwitch.isDisabledEnvValue(nil))
 
-        // OnDemandFontWorker runs enqueued jobs cleanly.
+        // OnDemandFontWorker invokes each job's own distinct closure even when enqueued while running.
         let worker = OnDemandFontWorker<Int>(name: "test-font-worker")
-        let sem = DispatchSemaphore(value: 0)
-        final class SumBox: @unchecked Sendable {
+        let gate = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        final class ResultsBox: @unchecked Sendable {
             let lock = NSLock()
-            var total = 0
+            var values: [Int] = []
         }
-        let sum = SumBox()
-        for v in [10, 20, 30] {
-            worker.enqueue(v) { x in
-                sum.lock.withLock { sum.total += x }
-                sem.signal()
-            }
+        let results = ResultsBox()
+        worker.enqueue(10) { x in
+            _ = gate.wait(timeout: .now() + 2.0)
+            results.lock.withLock { results.values.append(x * 1) }
+            done.signal()
         }
-        for _ in 0..<3 { _ = sem.wait(timeout: .now() + 2.0) }
-        #expect(sum.lock.withLock { sum.total } == 60)
+        worker.enqueue(20) { x in
+            results.lock.withLock { results.values.append(x * 10) }
+            done.signal()
+        }
+        worker.enqueue(30) { x in
+            results.lock.withLock { results.values.append(x * 100) }
+            done.signal()
+        }
+        gate.signal()
+        for _ in 0..<3 { _ = done.wait(timeout: .now() + 2.0) }
+        #expect(results.lock.withLock { results.values } == [10, 200, 3000])
 
         // emojiFamily & withFonts thread isolation (#2075, #1793).
         let ts = TextSystem()

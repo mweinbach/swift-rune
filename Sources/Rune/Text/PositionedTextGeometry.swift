@@ -404,6 +404,7 @@ public final class PositionedTextGeometry: @unchecked Sendable {
             let lv = Int(line.lastVisual)
             let cStart = a <= ls ? fv : min(max(charAtByte(a), fv), lv + 1)
             let cEnd = b >= lve ? (lv + 1) : min(charAtByte(b), lv + 1)
+            guard cStart < cEnd else { continue }
             var cur: SIMD4<Float>? = nil
             for ci in cStart..<cEnd {
                 let cs = Int(charBytes[ci])
