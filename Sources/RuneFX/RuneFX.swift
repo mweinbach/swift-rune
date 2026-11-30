@@ -407,13 +407,15 @@ public struct FxCost: Sendable, Equatable {
     }
 }
 
+/// Motion blur's samples (`MotionSamples`) are boxed in `MotionSamplesBox` so every other
+/// effect, and every `FxLayer`, stays compact.
 public enum Fx: Sendable, Equatable {
     case glow(GlowParams)
     case pulse(PulseParams)
     case electric(ElectricParams)
     case fire(FireParams)
     case distort(DistortParams)
-    case motionBlur(MotionBlurParams, MotionSamples)
+    case motionBlur(MotionBlurParams, MotionSamplesBox)
     case shimmer(ShimmerParams)
     case sparkles(SparkleParams)
     case aurora(AuroraParams)
@@ -421,6 +423,11 @@ public enum Fx: Sendable, Equatable {
     case fill(FillParams)
 
     public static func lens(_ p: LensParams) -> Fx { .distort(.lens(p)) }
+
+    /// Convenience factory boxing `MotionSamples` into `MotionSamplesBox` (matching `Fx::motion_blur`).
+    public static func motionBlur(_ p: MotionBlurParams, _ s: MotionSamples) -> Fx {
+        .motionBlur(p, MotionSamplesBox(s))
+    }
 
     public func on(_ shape: FxShape) -> FxLayer {
         let place: Place
@@ -532,6 +539,26 @@ public struct FxLayer: Sendable, Equatable {
     public func reduced(_ on: Bool) -> FxLayer { var copy = self; copy.reducedMotion = on; return copy }
     public func source(slot: UInt32, rect: FxRect) -> FxLayer { var copy = self; copy.source = Source(slot: slot, rect: rect); return copy }
     public func opacity(_ k: Float) -> FxLayer { var copy = self; copy.opacity = k; return copy }
+
+    /// Replaces the boxed `MotionSamples` of a `.motionBlur` layer in place without reallocating
+    /// the box when uniquely owned. No-op for non-motion-blur layers.
+    public mutating func setMotionSamples(_ samples: MotionSamples) {
+        if case .motionBlur(let params, var box) = fx {
+            fx = .grain(GrainParams(amount: 0.0))
+            box.value = samples
+            fx = .motionBlur(params, box)
+        }
+    }
+
+    /// Mutates the boxed `MotionSamples` of a `.motionBlur` layer in place without reallocating
+    /// the box when uniquely owned. No-op for non-motion-blur layers.
+    public mutating func updateMotionSamples(_ body: (inout MotionSamples) -> Void) {
+        if case .motionBlur(let params, var box) = fx {
+            fx = .grain(GrainParams(amount: 0.0))
+            box.update(body)
+            fx = .motionBlur(params, box)
+        }
+    }
 
     public var isSilent: Bool {
         if !(opacity > 0.0) { return true }

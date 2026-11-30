@@ -230,6 +230,57 @@ struct RuneFXABITests {
             expectedFields: encodingFields
         )
 
+        // 1b. common + distort render pipeline (Globals, Inst, BackdropEncoding) — matches upstream `common+distort.wgsl` check
+        let distortLib = try device.makeLibrary(source: RuneFXShaders.distortShader, options: nil)
+        let distortVs: MTLFunction = try #require(distortLib.makeFunction(name: "fx_vertex"))
+        let distortFs: MTLFunction = try #require(distortLib.makeFunction(name: "fx_distort_fragment"))
+        let distortDesc = MTLRenderPipelineDescriptor()
+        distortDesc.vertexFunction = distortVs
+        distortDesc.fragmentFunction = distortFs
+        distortDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        var distortReflOut: MTLAutoreleasedRenderPipelineReflection?
+        _ = try device.makeRenderPipelineState(
+            descriptor: distortDesc,
+            options: [.bindingInfo, .bufferTypeInfo],
+            reflection: &distortReflOut
+        )
+        let distortRefl = try #require(distortReflOut)
+        try verifyBufferStruct(
+            label: "fx_distort.vertex.Globals",
+            bindings: distortRefl.vertexBindings,
+            bufferIndex: 0,
+            expectedSize: MemoryLayout<FxGlobals>.stride,
+            expectedFields: globalsFields
+        )
+        try verifyBufferStruct(
+            label: "fx_distort.vertex.Inst",
+            bindings: distortRefl.vertexBindings,
+            bufferIndex: 1,
+            expectedSize: MemoryLayout<FxInstRaw>.stride,
+            expectedFields: instFields
+        )
+        try verifyBufferStruct(
+            label: "fx_distort.fragment.Globals",
+            bindings: distortRefl.fragmentBindings,
+            bufferIndex: 0,
+            expectedSize: MemoryLayout<FxGlobals>.stride,
+            expectedFields: globalsFields
+        )
+        try verifyBufferStruct(
+            label: "fx_distort.fragment.Inst",
+            bindings: distortRefl.fragmentBindings,
+            bufferIndex: 1,
+            expectedSize: MemoryLayout<FxInstRaw>.stride,
+            expectedFields: instFields
+        )
+        try verifyBufferStruct(
+            label: "fx_distort.fragment.BackdropEncoding",
+            bindings: distortRefl.fragmentBindings,
+            bufferIndex: 4,
+            expectedSize: MemoryLayout<FxBackdropEncoding>.stride,
+            expectedFields: encodingFields
+        )
+
         // 2. firesim compute kernels (FireSimUniform, FireSimParams)
         let simLib = try device.makeLibrary(source: RuneFXShaders.fireSimShader, options: nil)
         let forcesFn = try #require(simLib.makeFunction(name: "forces"))

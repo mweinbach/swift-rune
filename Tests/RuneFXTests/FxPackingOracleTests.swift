@@ -57,7 +57,7 @@ struct FxPackingOracleTests {
         let url = try #require(Bundle.module.url(forResource: "upstream-fx-packed", withExtension: "json"))
         let oracle = try JSONDecoder().decode(Oracle.self, from: Data(contentsOf: url))
         let cases = effects()
-        #expect(oracle.upstream == "842c28c2ca5dd1506c1e4a67052db61800aed721")
+        #expect(oracle.upstream == "596e51e77b307843c018a15f138140d7d60b0740")
         #expect(Set(oracle.cases.keys) == Set(cases.map { $0.0 }))
         for (name, effect) in cases {
             let expected = try #require(oracle.cases[name])

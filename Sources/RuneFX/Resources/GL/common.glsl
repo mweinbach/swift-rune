@@ -18,19 +18,20 @@ vec4 sampleTopLeft(sampler2D tex, vec2 uv, float lod) {
     return textureLod(tex, vec2(uv.x, 1.0 - uv.y), lod);
 }
 
-float decodeHalf(uint bits) {
-    float signValue = (bits & 0x8000u) == 0u ? 1.0 : -1.0;
-    uint power = (bits >> 10u) & 31u;
-    float mantissa = float(bits & 1023u) / 1024.0;
-    if (power == 31u) return uintBitsToFloat(((bits & 0x8000u) << 16u) | 0x7f800000u | ((bits & 1023u) << 13u));
-    if (power == 0u) return signValue * mantissa * exp2(-14.0);
-    return signValue * (1.0 + mantissa) * exp2(float(power) - 15.0);
+// Pure-u32 IEEE-754 binary16 decoder matching clip.wgsl (works on GLSL 3.30 and GLSL ES 3.00).
+float unpack_f16(uint h) {
+    uint s = (h & 0x8000u) << 16u;
+    uint e = (h >> 10u) & 0x1Fu;
+    uint m = h & 0x03FFu;
+    uint sub = s | floatBitsToUint(float(m) * (1.0 / 16777216.0));
+    uint norm = s | ((e + 112u) << 23u) | (m << 13u);
+    uint inf_nan = s | 0x7F800000u | (m << 13u) | (m != 0u ? 0x00400000u : 0u);
+    uint bits = (e == 0u) ? sub : ((e == 31u) ? inf_nan : norm);
+    return uintBitsToFloat(bits);
 }
 
-vec2 unpackHalfPair(uint bits) { return vec2(decodeHalf(bits), decodeHalf(bits >> 16u)); }
-
-vec4 unpackBytes(uint bits) {
-    return vec4(uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u) / 255.0;
+vec2 unpack_f16x2(uint packed) {
+    return vec2(unpack_f16(packed & 0xFFFFu), unpack_f16(packed >> 16u));
 }
 
 float dat1(uint base, uint i) {
@@ -331,6 +332,32 @@ float ramp(float d, float fade) {
     return x * x * (3.0 - 2.0 * x);
 }
 
+float ramp_stops(float d, float fade, vec4 ts, vec4 ys) {
+    if (fade == 0.0) {
+        return clamp(d + 0.5, 0.0, 1.0);
+    }
+    float w = abs(fade);
+    if (d >= w) { return 1.0; }
+    if (d <= 0.0) { return 0.0; }
+    float x = d / w;
+    float px = 0.0;
+    float py = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        float nx = ts[k];
+        float ny = ys[k];
+        if (x <= nx) {
+            float span = nx - px;
+            if (span > 1e-6) {
+                return mix(py, ny, (x - px) / span);
+            }
+            return ny;
+        }
+        px = nx;
+        py = ny;
+    }
+    return 1.0;
+}
+
 vec4 unpack_clip_radii(uint w) {
     if (w == 0u) { return vec4(0.0); }
     if ((w & 0x60000000u) != 0x60000000u) {
@@ -346,25 +373,72 @@ vec4 unpack_clip_radii(uint w) {
     ) * (step * sgn);
 }
 
-float clip_alpha(vec2 p, vec4 c, uvec4 packedFade) {
-    vec4 f = vec4(vec2(unpackHalfPair(packedFade.x)), vec2(unpackHalfPair(packedFade.y)));
-    vec4 offset = unpackBytes(packedFade.z);
+float clip_alpha_stops(vec2 p, vec4 c, uvec4 packedFade, vec2 stops) {
+    vec4 f = vec4(0.0);
+    if ((packedFade.x | packedFade.y) != 0u) {
+        f = vec4(unpack_f16x2(packedFade.x), unpack_f16x2(packedFade.y));
+    }
     vec4 hard = vec4(p - c.xy, c.zw - p);
     float alpha = 1.0;
-    for (uint edge = 0u; edge < 4u; edge++) {
-        float a = ramp(hard[edge], f[edge]);
-        if (offset[edge] >= 1.0) {
-            a = ramp(hard[edge], 0.0);
-        } else if (offset[edge] > 0.0) {
-            a = min(ramp(hard[edge], 0.0), ramp(hard[edge] + offset[edge] * abs(f[edge]), f[edge]));
+    if (packedFade.z == 0u) {
+        alpha = ramp(hard.x, f.x) * ramp(hard.y, f.y) * ramp(hard.z, f.z) * ramp(hard.w, f.w);
+    } else if ((packedFade.z & 0x80808080u) == 0u) {
+        for (int edge = 0; edge < 4; ++edge) {
+            uint off_u = (packedFade.z >> uint(8 * edge)) & 0x7Fu;
+            float a;
+            if (off_u >= 127u) {
+                a = ramp(hard[edge], 0.0);
+            } else if (off_u > 0u) {
+                float offset = float(off_u) * (1.0 / 127.0);
+                a = min(ramp(hard[edge], 0.0), ramp(hard[edge] + offset * abs(f[edge]), f[edge]));
+            } else {
+                a = ramp(hard[edge], f[edge]);
+            }
+            alpha *= a;
         }
-        alpha *= a;
+    } else {
+        uint lo = uint(stops.x + 0.5);
+        uint hi = uint(stops.y + 0.5);
+        vec4 ts = vec4(
+            float(lo & 0xFFu),
+            float((lo >> 16u) & 0xFFu),
+            float((hi >> 8u) & 0xFFu),
+            200.0
+        ) * (1.0 / 200.0);
+        vec4 ys = vec4(
+            float((lo >> 8u) & 0xFFu),
+            float(hi & 0xFFu),
+            float((hi >> 16u) & 0xFFu),
+            200.0
+        ) * (1.0 / 200.0);
+        for (int edge = 0; edge < 4; ++edge) {
+            uint raw_off = (packedFade.z >> uint(8 * edge)) & 0xFFu;
+            bool is_stops = (raw_off & 0x80u) != 0u;
+            uint off_u = raw_off & 0x7Fu;
+            float a;
+            if (off_u >= 127u) {
+                a = ramp(hard[edge], 0.0);
+            } else if (off_u > 0u) {
+                float shifted = hard[edge] + (float(off_u) * (1.0 / 127.0)) * abs(f[edge]);
+                float r = is_stops ? ramp_stops(shifted, f[edge], ts, ys) : ramp(shifted, f[edge]);
+                a = min(ramp(hard[edge], 0.0), r);
+            } else if (is_stops) {
+                a = ramp_stops(hard[edge], f[edge], ts, ys);
+            } else {
+                a = ramp(hard[edge], f[edge]);
+            }
+            alpha *= a;
+        }
     }
     if (packedFade.w != 0u) {
         vec2 half_size = (c.zw - c.xy) * 0.5;
         alpha *= clamp(0.5 - sd_rounded(p - c.xy - half_size, half_size, unpack_clip_radii(packedFade.w)), 0.0, 1.0);
     }
     return alpha;
+}
+
+float clip_alpha(vec2 p, vec4 c, uvec4 packedFade) {
+    return clip_alpha_stops(p, c, packedFade, vec2(0.0));
 }
 
 uint effective_blend_mode(Inst i, BackdropEncoding enc) {
@@ -424,7 +498,7 @@ vec4 fx_fs(
     sampler2D backdrop,
     BackdropEncoding enc
 ) {
-    float ca = clip_alpha(px, i.clip, i.fade);
+    float ca = clip_alpha_stops(px, i.clip, i.fade, vec2(enc.pad0, enc.pad1));
     if (ca <= 0.0) { return vec4(0.0); }
     vec4 c = shaded * i.shape.z;
     uint mode = effective_blend_mode(i, enc);

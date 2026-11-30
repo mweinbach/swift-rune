@@ -342,6 +342,32 @@ public enum RuneFXShaders: Sendable {
         return x * x * (3.0 - 2.0 * x);
     }
 
+    inline float ramp_stops(float d, float fade, float4 ts, float4 ys) {
+        if (fade == 0.0) {
+            return clamp(d + 0.5, 0.0, 1.0);
+        }
+        float w = abs(fade);
+        if (d >= w) { return 1.0; }
+        if (d <= 0.0) { return 0.0; }
+        float x = d / w;
+        float px = 0.0;
+        float py = 0.0;
+        for (uint k = 0u; k < 4u; k++) {
+            float nx = ts[k];
+            float ny = ys[k];
+            if (x <= nx) {
+                float span = nx - px;
+                if (span > 1e-6) {
+                    return mix(py, ny, (x - px) / span);
+                }
+                return ny;
+            }
+            px = nx;
+            py = ny;
+        }
+        return 1.0;
+    }
+
     inline float4 unpack_clip_radii(uint w) {
         if (w == 0u) { return float4(0.0); }
         if ((w & 0x60000000u) != 0x60000000u) {
@@ -357,25 +383,86 @@ public enum RuneFXShaders: Sendable {
         ) * (step * sgn);
     }
 
-    inline float clip_alpha(float2 p, float4 c, uint4 packed) {
-        float4 f = float4(float2(as_type<half2>(packed.x)), float2(as_type<half2>(packed.y)));
-        float4 offset = unpack_unorm4x8_to_float(packed.z);
+    inline float unpack_f16(uint h) {
+        uint sign = (h & 0x8000u) << 16u;
+        uint exp = (h >> 10u) & 0x1Fu;
+        uint mant = h & 0x03FFu;
+        uint sub = sign | as_type<uint>(float(mant) * (1.0 / 16777216.0));
+        uint norm = sign | ((exp + 112u) << 23u) | (mant << 13u);
+        uint inf_nan = sign | 0x7F800000u | (mant << 13u) | select(0u, 0x00400000u, mant != 0u);
+        return as_type<float>(select(select(norm, inf_nan, exp == 31u), sub, exp == 0u));
+    }
+
+    inline float2 unpack_f16x2(uint packed) {
+        return float2(unpack_f16(packed & 0xFFFFu), unpack_f16(packed >> 16u));
+    }
+
+    inline float clip_alpha_stops(float2 p, float4 c, uint4 packed, float2 stops) {
+        float4 f = float4(0.0);
+        if ((packed.x | packed.y) != 0u) {
+            f = float4(unpack_f16x2(packed.x), unpack_f16x2(packed.y));
+        }
         float4 hard = float4(p - c.xy, c.zw - p);
         float alpha = 1.0;
-        for (uint edge = 0u; edge < 4u; edge++) {
-            float a = ramp(hard[edge], f[edge]);
-            if (offset[edge] >= 1.0) {
-                a = ramp(hard[edge], 0.0);
-            } else if (offset[edge] > 0.0) {
-                a = min(ramp(hard[edge], 0.0), ramp(hard[edge] + offset[edge] * abs(f[edge]), f[edge]));
+        if (packed.z == 0u) {
+            alpha = ramp(hard.x, f.x) * ramp(hard.y, f.y) * ramp(hard.z, f.z) * ramp(hard.w, f.w);
+        } else if ((packed.z & 0x80808080u) == 0u) {
+            for (uint edge = 0u; edge < 4u; edge++) {
+                uint off_u = (packed.z >> (edge * 8u)) & 0x7Fu;
+                float a;
+                if (off_u >= 127u) {
+                    a = ramp(hard[edge], 0.0);
+                } else if (off_u > 0u) {
+                    float offset = float(off_u) * (1.0 / 127.0);
+                    a = min(ramp(hard[edge], 0.0), ramp(hard[edge] + offset * abs(f[edge]), f[edge]));
+                } else {
+                    a = ramp(hard[edge], f[edge]);
+                }
+                alpha *= a;
             }
-            alpha *= a;
+        } else {
+            uint lo = uint(stops.x + 0.5);
+            uint hi = uint(stops.y + 0.5);
+            float4 ts = float4(
+                float(lo & 0xFFu),
+                float((lo >> 16u) & 0xFFu),
+                float((hi >> 8u) & 0xFFu),
+                200.0
+            ) * (1.0 / 200.0);
+            float4 ys = float4(
+                float((lo >> 8u) & 0xFFu),
+                float(hi & 0xFFu),
+                float((hi >> 16u) & 0xFFu),
+                200.0
+            ) * (1.0 / 200.0);
+            for (uint edge = 0u; edge < 4u; edge++) {
+                uint raw_off = (packed.z >> (edge * 8u)) & 0xFFu;
+                bool is_stops = (raw_off & 0x80u) != 0u;
+                uint off_u = raw_off & 0x7Fu;
+                float a;
+                if (off_u >= 127u) {
+                    a = ramp(hard[edge], 0.0);
+                } else if (off_u > 0u) {
+                    float shifted = hard[edge] + (float(off_u) * (1.0 / 127.0)) * abs(f[edge]);
+                    float r = is_stops ? ramp_stops(shifted, f[edge], ts, ys) : ramp(shifted, f[edge]);
+                    a = min(ramp(hard[edge], 0.0), r);
+                } else if (is_stops) {
+                    a = ramp_stops(hard[edge], f[edge], ts, ys);
+                } else {
+                    a = ramp(hard[edge], f[edge]);
+                }
+                alpha *= a;
+            }
         }
         if (packed.w != 0u) {
             float2 half_size = (c.zw - c.xy) * 0.5;
             alpha *= clamp(0.5 - sd_rounded(p - c.xy - half_size, half_size, unpack_clip_radii(packed.w)), 0.0, 1.0);
         }
         return alpha;
+    }
+
+    inline float clip_alpha(float2 p, float4 c, uint4 packed) {
+        return clip_alpha_stops(p, c, packed, float2(0.0));
     }
 
     inline uint effective_blend_mode(Inst i, constant BackdropEncoding& enc) {
@@ -428,7 +515,7 @@ public enum RuneFXShaders: Sendable {
         sampler samp,
         constant BackdropEncoding& enc
     ) {
-        float ca = clip_alpha(px, i.clip, i.fade);
+        float ca = clip_alpha_stops(px, i.clip, i.fade, float2(enc.pad0, enc.pad1));
         if (ca <= 0.0) { return float4(0.0); }
         float4 c = shaded * i.shape.z;
         uint mode = effective_blend_mode(i, enc);
@@ -1259,6 +1346,9 @@ public enum RuneFXShaders: Sendable {
                 }
             }
             col = mix(col, col * i.c0.rgb, i.p2.y * presence);
+            if (i.c0.a > 0.0) {
+                col = mix(col, i.c0.rgb, i.c0.a * presence);
+            }
             float la = i.p2.x;
             float2 L = float2(cos(la), sin(la));
             float facing = max(dot(nrm, L), 0.0);

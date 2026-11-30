@@ -27,6 +27,20 @@ public enum GlowStyle: Sendable, Equatable {
 }
 
 public struct GlowParams: Sendable, Equatable {
+    public enum Defaults {
+        public static let radius: Float = 14.0
+        public static let intensity: Float = 1.0
+        public static let inner: Float = 0.0
+        public static let occlusion: Float = 0.15
+        public static let breathe: Float = 0.0
+        public static let breathePeriod: Float = 2.6
+        public static let heat: Float = 1.0
+        public static let hot: Float = 0.6
+        public static let auraSpeed: Float = 0.12
+        public static let rimWidth: Float = 0.6
+        public static let reach: Float = 4.5
+    }
+
     public var style: GlowStyle
     public var color: Rgb
     public var core: Rgb
@@ -48,17 +62,17 @@ public struct GlowParams: Sendable, Equatable {
         color: Rgb = rgb(0x7c5cff),
         core: Rgb = rgb(0xf4f0ff),
         third: Rgb = rgb(0x22d3ee),
-        radius: Float = 14.0,
-        intensity: Float = 1.0,
-        inner: Float = 0.0,
-        occlusion: Float = 0.15,
-        breathe: Float = 0.0,
-        breathePeriod: Float = 2.6,
-        heat: Float = 1.0,
-        hot: Float = 0.6,
-        auraSpeed: Float = 0.12,
-        rimWidth: Float = 0.6,
-        reach: Float = 4.5
+        radius: Float = Defaults.radius,
+        intensity: Float = Defaults.intensity,
+        inner: Float = Defaults.inner,
+        occlusion: Float = Defaults.occlusion,
+        breathe: Float = Defaults.breathe,
+        breathePeriod: Float = Defaults.breathePeriod,
+        heat: Float = Defaults.heat,
+        hot: Float = Defaults.hot,
+        auraSpeed: Float = Defaults.auraSpeed,
+        rimWidth: Float = Defaults.rimWidth,
+        reach: Float = Defaults.reach
     ) {
         self.style = style
         self.color = color
@@ -78,17 +92,17 @@ public struct GlowParams: Sendable, Equatable {
     }
 
     public static let knobs: [Knob] = [
-        Knob(name: "radius", min: 1.0, max: 64.0, default: 14.0),
-        Knob(name: "intensity", min: 0.0, max: 3.0, default: 1.0),
-        Knob(name: "inner", min: 0.0, max: 1.0, default: 0.0),
-        Knob(name: "occlusion", min: 0.0, max: 1.0, default: 0.15),
-        Knob(name: "breathe", min: 0.0, max: 1.0, default: 0.0),
-        Knob(name: "breathe_period", min: 0.4, max: 8.0, default: 2.6),
-        Knob(name: "heat", min: 0.0, max: 1.0, default: 1.0),
-        Knob(name: "hot", min: 0.0, max: 1.0, default: 0.6),
-        Knob(name: "aura_speed", min: 0.0, max: 1.0, default: 0.12),
-        Knob(name: "rim_width", min: 0.2, max: 3.0, default: 0.6),
-        Knob(name: "reach", min: 2.0, max: 8.0, default: 4.5),
+        Knob(name: "radius", min: 1.0, max: 64.0, default: Defaults.radius),
+        Knob(name: "intensity", min: 0.0, max: 3.0, default: Defaults.intensity),
+        Knob(name: "inner", min: 0.0, max: 1.0, default: Defaults.inner),
+        Knob(name: "occlusion", min: 0.0, max: 1.0, default: Defaults.occlusion),
+        Knob(name: "breathe", min: 0.0, max: 1.0, default: Defaults.breathe),
+        Knob(name: "breathe_period", min: 0.4, max: 8.0, default: Defaults.breathePeriod),
+        Knob(name: "heat", min: 0.0, max: 1.0, default: Defaults.heat),
+        Knob(name: "hot", min: 0.0, max: 1.0, default: Defaults.hot),
+        Knob(name: "aura_speed", min: 0.0, max: 1.0, default: Defaults.auraSpeed),
+        Knob(name: "rim_width", min: 0.2, max: 3.0, default: Defaults.rimWidth),
+        Knob(name: "reach", min: 2.0, max: 8.0, default: Defaults.reach),
     ]
 }
 
@@ -103,6 +117,19 @@ public enum PulseStyle: Sendable, Equatable {
 }
 
 public struct PulseParams: Sendable, Equatable {
+    public enum Defaults {
+        public static let count: UInt32 = 3
+        public static let period: Float = 2.4
+        public static let reach: Float = 36.0
+        public static let width: Float = 1.6
+        public static let intensity: Float = 1.0
+        public static let duration: Float = 0.75
+        public static let repeatInterval: Float = 0.0
+        public static let lag: Float = 0.16
+        public static let headRadius: Float = 2.6
+        public static let occlusion: Float = 0.15
+    }
+
     public var style: PulseStyle
     public var color: Rgb
     public var core: Rgb
@@ -122,17 +149,17 @@ public struct PulseParams: Sendable, Equatable {
         style: PulseStyle = .radar,
         color: Rgb = rgb(0x3b82f6),
         core: Rgb = rgb(0xe8f1ff),
-        count: UInt32 = 3,
-        period: Float = 2.4,
-        reach: Float = 36.0,
-        width: Float = 1.6,
-        intensity: Float = 1.0,
+        count: UInt32 = Defaults.count,
+        period: Float = Defaults.period,
+        reach: Float = Defaults.reach,
+        width: Float = Defaults.width,
+        intensity: Float = Defaults.intensity,
         t0: Float = 0.0,
-        duration: Float = 0.75,
-        repeatInterval: Float = 0.0,
-        lag: Float = 0.16,
-        headRadius: Float = 2.6,
-        occlusion: Float = 0.15
+        duration: Float = Defaults.duration,
+        repeatInterval: Float = Defaults.repeatInterval,
+        lag: Float = Defaults.lag,
+        headRadius: Float = Defaults.headRadius,
+        occlusion: Float = Defaults.occlusion
     ) {
         self.style = style
         self.color = color
@@ -151,16 +178,16 @@ public struct PulseParams: Sendable, Equatable {
     }
 
     public static let knobs: [Knob] = [
-        Knob(name: "count", min: 1.0, max: 6.0, default: 3.0),
-        Knob(name: "period", min: 0.3, max: 6.0, default: 2.4),
-        Knob(name: "reach", min: 4.0, max: 200.0, default: 36.0),
-        Knob(name: "width", min: 0.3, max: 8.0, default: 1.6),
-        Knob(name: "intensity", min: 0.0, max: 3.0, default: 1.0),
-        Knob(name: "duration", min: 0.1, max: 3.0, default: 0.75),
-        Knob(name: "repeat", min: 0.0, max: 6.0, default: 0.0),
-        Knob(name: "lag", min: 0.02, max: 0.5, default: 0.16),
-        Knob(name: "head_radius", min: 0.5, max: 12.0, default: 2.6),
-        Knob(name: "occlusion", min: 0.0, max: 1.0, default: 0.15),
+        Knob(name: "count", min: 1.0, max: 6.0, default: Float(Defaults.count)),
+        Knob(name: "period", min: 0.3, max: 6.0, default: Defaults.period),
+        Knob(name: "reach", min: 4.0, max: 200.0, default: Defaults.reach),
+        Knob(name: "width", min: 0.3, max: 8.0, default: Defaults.width),
+        Knob(name: "intensity", min: 0.0, max: 3.0, default: Defaults.intensity),
+        Knob(name: "duration", min: 0.1, max: 3.0, default: Defaults.duration),
+        Knob(name: "repeat", min: 0.0, max: 6.0, default: Defaults.repeatInterval),
+        Knob(name: "lag", min: 0.02, max: 0.5, default: Defaults.lag),
+        Knob(name: "head_radius", min: 0.5, max: 12.0, default: Defaults.headRadius),
+        Knob(name: "occlusion", min: 0.0, max: 1.0, default: Defaults.occlusion),
     ]
 }
 
@@ -173,6 +200,21 @@ public enum ElectricStyle: Sendable, Equatable {
 }
 
 public struct ElectricParams: Sendable, Equatable {
+    public enum Defaults {
+        public static let amplitude: Float = 5.0
+        public static let frequency: Float = 2.4
+        public static let speed: Float = 3.2
+        public static let coreWidth: Float = 0.6
+        public static let intensity: Float = 1.0
+        public static let glow: Float = 5.0
+        public static let forks: Float = 0.55
+        public static let flicker: Float = 0.45
+        public static let strands: UInt32 = 2
+        public static let gap: Float = 2.0
+        public static let forkLen: Float = 20.0
+        public static let occlusion: Float = 0.12
+    }
+
     public static let zapLife: Float = 0.5
 
     public var style: ElectricStyle
@@ -198,18 +240,18 @@ public struct ElectricParams: Sendable, Equatable {
         color: Rgb = rgb(0x4f8dff),
         core: Rgb = rgb(0xeaf3ff),
         cool: Rgb = rgb(0x7a4dff),
-        amplitude: Float = 5.0,
-        frequency: Float = 2.4,
-        speed: Float = 3.2,
-        coreWidth: Float = 0.6,
-        intensity: Float = 1.0,
-        glow: Float = 5.0,
-        forks: Float = 0.55,
-        flicker: Float = 0.45,
-        strands: UInt32 = 2,
-        gap: Float = 2.0,
-        forkLen: Float = 20.0,
-        occlusion: Float = 0.12,
+        amplitude: Float = Defaults.amplitude,
+        frequency: Float = Defaults.frequency,
+        speed: Float = Defaults.speed,
+        coreWidth: Float = Defaults.coreWidth,
+        intensity: Float = Defaults.intensity,
+        glow: Float = Defaults.glow,
+        forks: Float = Defaults.forks,
+        flicker: Float = Defaults.flicker,
+        strands: UInt32 = Defaults.strands,
+        gap: Float = Defaults.gap,
+        forkLen: Float = Defaults.forkLen,
+        occlusion: Float = Defaults.occlusion,
         zap: Float? = nil
     ) {
         self.style = style
@@ -249,18 +291,18 @@ public struct ElectricParams: Sendable, Equatable {
     }
 
     public static let knobs: [Knob] = [
-        Knob(name: "amplitude", min: 0.0, max: 24.0, default: 5.0),
-        Knob(name: "frequency", min: 0.5, max: 8.0, default: 2.4),
-        Knob(name: "speed", min: 0.0, max: 10.0, default: 3.2),
-        Knob(name: "core_width", min: 0.2, max: 3.0, default: 0.6),
-        Knob(name: "intensity", min: 0.0, max: 3.0, default: 1.0),
-        Knob(name: "glow", min: 1.0, max: 20.0, default: 5.0),
-        Knob(name: "forks", min: 0.0, max: 1.0, default: 0.55),
-        Knob(name: "flicker", min: 0.0, max: 1.0, default: 0.45),
-        Knob(name: "strands", min: 1.0, max: 3.0, default: 2.0),
-        Knob(name: "gap", min: -6.0, max: 12.0, default: 2.0),
-        Knob(name: "fork_len", min: 2.0, max: 60.0, default: 20.0),
-        Knob(name: "occlusion", min: 0.0, max: 1.0, default: 0.12),
+        Knob(name: "amplitude", min: 0.0, max: 24.0, default: Defaults.amplitude),
+        Knob(name: "frequency", min: 0.5, max: 8.0, default: Defaults.frequency),
+        Knob(name: "speed", min: 0.0, max: 10.0, default: Defaults.speed),
+        Knob(name: "core_width", min: 0.2, max: 3.0, default: Defaults.coreWidth),
+        Knob(name: "intensity", min: 0.0, max: 3.0, default: Defaults.intensity),
+        Knob(name: "glow", min: 1.0, max: 20.0, default: Defaults.glow),
+        Knob(name: "forks", min: 0.0, max: 1.0, default: Defaults.forks),
+        Knob(name: "flicker", min: 0.0, max: 1.0, default: Defaults.flicker),
+        Knob(name: "strands", min: 1.0, max: 3.0, default: Float(Defaults.strands)),
+        Knob(name: "gap", min: -6.0, max: 12.0, default: Defaults.gap),
+        Knob(name: "fork_len", min: 2.0, max: 60.0, default: Defaults.forkLen),
+        Knob(name: "occlusion", min: 0.0, max: 1.0, default: Defaults.occlusion),
     ]
 }
 
@@ -274,6 +316,23 @@ public enum FireStyle: Sendable, Equatable {
 }
 
 public struct FireParams: Sendable, Equatable {
+    public enum Defaults {
+        public static let height: Float = 54.0
+        public static let scale: Float = 20.0
+        public static let speed: Float = 1.5
+        public static let intensity: Float = 1.0
+        public static let embers: UInt32 = 16
+        public static let emberRise: Float = 58.0
+        public static let emberSize: Float = 0.8
+        public static let emberLife: Float = 1.5
+        public static let warp: Float = 1.0
+        public static let sides: Float = 0.32
+        public static let baseGlow: Float = 0.5
+        public static let occlusion: Float = 0.25
+        public static let swirl: Float = 0.0
+        public static let smoke: Float = 0.5
+    }
+
     public var style: FireStyle
     public var low: Rgb
     public var mid: Rgb
@@ -298,20 +357,20 @@ public struct FireParams: Sendable, Equatable {
         low: Rgb = rgb(0x8a1405),
         mid: Rgb = rgb(0xff5a14),
         hot: Rgb = rgb(0xffc65a),
-        height: Float = 54.0,
-        scale: Float = 20.0,
-        speed: Float = 1.5,
-        intensity: Float = 1.0,
-        embers: UInt32 = 16,
-        emberRise: Float = 58.0,
-        emberSize: Float = 0.8,
-        emberLife: Float = 1.5,
-        warp: Float = 1.0,
-        sides: Float = 0.32,
-        baseGlow: Float = 0.5,
-        occlusion: Float = 0.25,
-        swirl: Float = 0.0,
-        smoke: Float = 0.5
+        height: Float = Defaults.height,
+        scale: Float = Defaults.scale,
+        speed: Float = Defaults.speed,
+        intensity: Float = Defaults.intensity,
+        embers: UInt32 = Defaults.embers,
+        emberRise: Float = Defaults.emberRise,
+        emberSize: Float = Defaults.emberSize,
+        emberLife: Float = Defaults.emberLife,
+        warp: Float = Defaults.warp,
+        sides: Float = Defaults.sides,
+        baseGlow: Float = Defaults.baseGlow,
+        occlusion: Float = Defaults.occlusion,
+        swirl: Float = Defaults.swirl,
+        smoke: Float = Defaults.smoke
     ) {
         self.style = style
         self.low = low
@@ -372,26 +431,29 @@ public struct FireParams: Sendable, Equatable {
     }
 
     public static let knobs: [Knob] = [
-        Knob(name: "height", min: 4.0, max: 160.0, default: 54.0),
-        Knob(name: "scale", min: 4.0, max: 80.0, default: 20.0),
-        Knob(name: "speed", min: 0.0, max: 5.0, default: 1.5),
-        Knob(name: "intensity", min: 0.0, max: 3.0, default: 1.0),
-        Knob(name: "embers", min: 0.0, max: 40.0, default: 16.0),
-        Knob(name: "ember_rise", min: 0.0, max: 200.0, default: 58.0),
-        Knob(name: "ember_size", min: 0.2, max: 3.0, default: 0.8),
-        Knob(name: "ember_life", min: 0.2, max: 4.0, default: 1.5),
-        Knob(name: "warp", min: 0.0, max: 3.0, default: 1.0),
-        Knob(name: "sides", min: 0.0, max: 1.0, default: 0.32),
-        Knob(name: "base_glow", min: 0.0, max: 2.0, default: 0.5),
-        Knob(name: "occlusion", min: 0.0, max: 1.0, default: 0.25),
-        Knob(name: "swirl", min: 0.0, max: 3.0, default: 0.0),
-        Knob(name: "smoke", min: 0.0, max: 2.0, default: 0.5),
+        Knob(name: "height", min: 4.0, max: 160.0, default: Defaults.height),
+        Knob(name: "scale", min: 4.0, max: 80.0, default: Defaults.scale),
+        Knob(name: "speed", min: 0.0, max: 5.0, default: Defaults.speed),
+        Knob(name: "intensity", min: 0.0, max: 3.0, default: Defaults.intensity),
+        Knob(name: "embers", min: 0.0, max: 40.0, default: Float(Defaults.embers)),
+        Knob(name: "ember_rise", min: 0.0, max: 200.0, default: Defaults.emberRise),
+        Knob(name: "ember_size", min: 0.2, max: 3.0, default: Defaults.emberSize),
+        Knob(name: "ember_life", min: 0.2, max: 4.0, default: Defaults.emberLife),
+        Knob(name: "warp", min: 0.0, max: 3.0, default: Defaults.warp),
+        Knob(name: "sides", min: 0.0, max: 1.0, default: Defaults.sides),
+        Knob(name: "base_glow", min: 0.0, max: 2.0, default: Defaults.baseGlow),
+        Knob(name: "occlusion", min: 0.0, max: 1.0, default: Defaults.occlusion),
+        Knob(name: "swirl", min: 0.0, max: 3.0, default: Defaults.swirl),
+        Knob(name: "smoke", min: 0.0, max: 2.0, default: Defaults.smoke),
     ]
 }
 
 // MARK: - Distort & Lens
 
 public struct LensParams: Sendable, Equatable {
+    /// Default blur sigma in points of a fully frosted lens (`frost = 1.0`).
+    public static let defaultFrostSigma: Float = 18.0
+
     public var bevel: Float
     public var depth: Float
     public var dispersion: Float
@@ -406,6 +468,14 @@ public struct LensParams: Sendable, Equatable {
     public var second: FxShape?
     public var unionK: Float
     public var morph: Float
+    /// Blur sigma in points at `frost = 1.0` (default `LensParams.defaultFrostSigma`, 18.0 pt).
+    ///
+    /// Combined with `frost` via `frostBlurPt()`. The backdrop blur pyramid reaches 64 device
+    /// pixels (32 pt at 2x scale, 64 pt at 1x).
+    public var frostSigma: Float
+    /// 0..1: mixes the glass body toward `tint` after the multiplicative tint and under the rim
+    /// light (default `0.0`).
+    public var veil: Float
 
     public init(
         bevel: Float = 14.0,
@@ -421,7 +491,9 @@ public struct LensParams: Sendable, Equatable {
         tintAmount: Float = 0.0,
         second: FxShape? = nil,
         unionK: Float = 22.0,
-        morph: Float = 0.0
+        morph: Float = 0.0,
+        frostSigma: Float = LensParams.defaultFrostSigma,
+        veil: Float = 0.0
     ) {
         self.bevel = bevel
         self.depth = depth
@@ -437,6 +509,16 @@ public struct LensParams: Sendable, Equatable {
         self.second = second
         self.unionK = unionK
         self.morph = morph
+        self.frostSigma = frostSigma
+        self.veil = veil
+    }
+
+    /// Effective backdrop blur sigma in points (`frost.clamped(0...1) * max(frostSigma, 0)`),
+    /// returning `0.0` if either input is non-finite or non-positive.
+    public func frostBlurPt() -> Float {
+        guard frost.isFinite && frostSigma.isFinite else { return 0.0 }
+        let blur = min(max(frost, 0.0), 1.0) * max(frostSigma, 0.0)
+        return blur.isFinite ? blur : 0.0
     }
 }
 
@@ -468,6 +550,15 @@ public enum BlurMode: Sendable, Equatable {
 }
 
 public struct MotionBlurParams: Sendable, Equatable {
+    public enum Defaults {
+        public static let mode: BlurMode = .shutter
+        public static let shutterAngle: Float = 180.0
+        public static let frameDt: Float = 1.0 / 60.0
+        public static let maxSamples: UInt32 = 48
+        public static let pxPerSample: Float = 1.25
+        public static let smoothShutter: Bool = true
+    }
+
     public var mode: BlurMode
     public var shutterAngle: Float
     public var frameDt: Float
@@ -476,12 +567,12 @@ public struct MotionBlurParams: Sendable, Equatable {
     public var smoothShutter: Bool
 
     public init(
-        mode: BlurMode = .shutter,
-        shutterAngle: Float = 180.0,
-        frameDt: Float = 1.0 / 60.0,
-        maxSamples: UInt32 = 48,
-        pxPerSample: Float = 1.25,
-        smoothShutter: Bool = true
+        mode: BlurMode = Defaults.mode,
+        shutterAngle: Float = Defaults.shutterAngle,
+        frameDt: Float = Defaults.frameDt,
+        maxSamples: UInt32 = Defaults.maxSamples,
+        pxPerSample: Float = Defaults.pxPerSample,
+        smoothShutter: Bool = Defaults.smoothShutter
     ) {
         self.mode = mode
         self.shutterAngle = shutterAngle
@@ -492,9 +583,9 @@ public struct MotionBlurParams: Sendable, Equatable {
     }
 
     public static let knobs: [Knob] = [
-        Knob(name: "shutter_angle", min: 0.0, max: 360.0, default: 180.0),
-        Knob(name: "max_samples", min: 1.0, max: 64.0, default: 48.0),
-        Knob(name: "px_per_sample", min: 0.5, max: 6.0, default: 1.25),
+        Knob(name: "shutter_angle", min: 0.0, max: 360.0, default: Defaults.shutterAngle),
+        Knob(name: "max_samples", min: 1.0, max: 64.0, default: Float(Defaults.maxSamples)),
+        Knob(name: "px_per_sample", min: 0.5, max: 6.0, default: Defaults.pxPerSample),
     ]
 }
 
@@ -564,13 +655,13 @@ public struct MotionSamples: Sendable, Equatable {
         return (ia, ib, ic, idd, -(ia * tx + ic * ty), -(ib * tx + idd * ty))
     }
 
-    public static func fromTrack(
+    public mutating func updateFromTrack(
         _ p: MotionBlurParams,
         rest: FxRect,
         at t: Float,
         scale: Float,
         track: (Float) -> Pose
-    ) -> MotionSamples {
+    ) {
         let open = p.frameDt * p.shutterAngle / 360.0
         let t0 = t - open * 0.5
         let t1 = t + open * 0.5
@@ -578,71 +669,111 @@ public struct MotionSamples: Sendable, Equatable {
         let pb = track(t1)
         let pm = track(t)
 
-        var travel: Float = 0.0
-        for c in rest.corners {
+        let c0 = SIMD2<Float>(rest.x, rest.y)
+        let c1 = SIMD2<Float>(rest.x + rest.w, rest.y)
+        let c2 = SIMD2<Float>(rest.x, rest.y + rest.h)
+        let c3 = SIMD2<Float>(rest.x + rest.w, rest.y + rest.h)
+
+        @inline(__always)
+        func cornerTravel(_ c: SIMD2<Float>) -> Float {
             let a = pa.apply(rest: rest, point: c)
             let m = pm.apply(rest: rest, point: c)
             let b = pb.apply(rest: rest, point: c)
-            let d1 = hypotf(m.x - a.x, m.y - a.y)
-            let d2 = hypotf(b.x - m.x, b.y - m.y)
-            travel = max(travel, d1 + d2)
+            return hypotf(m.x - a.x, m.y - a.y) + hypotf(b.x - m.x, b.y - m.y)
         }
-        let travelPx = travel * scale
-        var xforms = [SIMD4<Float>](repeating: .zero, count: maxMotionSamples * 2)
-        var bounds = rest
-        var count: UInt32 = 1
-        var blur = SIMD2<Float>.zero
+        let travel = max(max(cornerTravel(c0), cornerTravel(c1)), max(cornerTravel(c2), cornerTravel(c3)))
+        let newTravelPx = travel * scale
+
+        let requiredCount = maxMotionSamples * 2
+        if xforms.count != requiredCount {
+            xforms = [SIMD4<Float>](repeating: .zero, count: requiredCount)
+        } else {
+            for idx in 0..<requiredCount {
+                xforms[idx] = .zero
+            }
+        }
+        var newBounds = rest
+        var newCount: UInt32 = 1
+        var newBlur = SIMD2<Float>.zero
 
         func put(_ i: Int, _ pose: Pose, _ w: Float) {
-            let inv = invert(pose.affine(rest: rest))
+            let inv = Self.invert(pose.affine(rest: rest))
             xforms[i * 2] = SIMD4<Float>(inv.0, inv.1, inv.2, inv.3)
             xforms[i * 2 + 1] = SIMD4<Float>(inv.4, inv.5, w * pose.opacity, 0.0)
-            var b: FxRect?
-            for c in rest.corners {
-                let q = pose.apply(rest: rest, point: c)
-                let r = FxRect(x: q.x, y: q.y, w: 0.0, h: 0.0)
-                b = b.map { $0.union(r) } ?? r
-            }
-            if let b {
-                bounds = i == 0 ? b : bounds.union(b)
-            }
+            let q0 = pose.apply(rest: rest, point: c0)
+            let q1 = pose.apply(rest: rest, point: c1)
+            let q2 = pose.apply(rest: rest, point: c2)
+            let q3 = pose.apply(rest: rest, point: c3)
+            let minX = min(min(q0.x, q1.x), min(q2.x, q3.x))
+            let minY = min(min(q0.y, q1.y), min(q2.y, q3.y))
+            let maxX = max(max(q0.x, q1.x), max(q2.x, q3.x))
+            let maxY = max(max(q0.y, q1.y), max(q2.y, q3.y))
+            let b = FxRect(x: minX, y: minY, w: maxX - minX, h: maxY - minY)
+            newBounds = i == 0 ? b : newBounds.union(b)
         }
 
         let maxS = min(max(Int(p.maxSamples), 1), maxMotionSamples)
-        let want = min(max(Int(ceilf(travelPx / max(p.pxPerSample, 0.25))), 1), maxS)
+        let want = min(max(Int(ceilf(newTravelPx / max(p.pxPerSample, 0.25))), 1), maxS)
 
         if want <= 1 || open <= 0.0 {
             put(0, pm, 1.0)
-            return MotionSamples(count: 1, mode: p.mode, xforms: xforms, bounds: bounds, blur: blur, travelPx: travelPx)
+            self.count = 1
+            self.mode = p.mode
+            self.bounds = newBounds
+            self.blur = newBlur
+            self.travelPx = newTravelPx
+            return
         }
 
         switch p.mode {
         case .shutter:
-            var w = [Float](repeating: 0.0, count: want)
             var sum: Float = 0.0
             for i in 0..<want {
                 let u = (Float(i) + 0.5) / Float(want)
                 let wi: Float = p.smoothShutter ? (0.5 - 0.5 * cosf(2.0 * .pi * u)) : 1.0
-                w[i] = wi
                 sum += wi
             }
             for i in 0..<want {
                 let u = (Float(i) + 0.5) / Float(want)
+                let wi: Float = p.smoothShutter ? (0.5 - 0.5 * cosf(2.0 * .pi * u)) : 1.0
                 let pose = track(t0 + (t1 - t0) * u)
-                put(i, pose, w[i] / sum)
+                put(i, pose, wi / sum)
             }
-            count = UInt32(want)
+            newCount = UInt32(want)
         case .directional:
             put(0, pm, 1.0)
-            blur = SIMD2<Float>(pb.x - pa.x, pb.y - pa.y)
-            count = UInt32(min(want, 32))
-            let half = blur * 0.5
-            let a = FxRect(x: bounds.x - half.x, y: bounds.y - half.y, w: bounds.w, h: bounds.h)
-            let b = FxRect(x: bounds.x + half.x, y: bounds.y + half.y, w: bounds.w, h: bounds.h)
-            bounds = a.union(b)
+            newBlur = SIMD2<Float>(pb.x - pa.x, pb.y - pa.y)
+            newCount = UInt32(min(want, 32))
+            let half = newBlur * 0.5
+            let a = FxRect(x: newBounds.x - half.x, y: newBounds.y - half.y, w: newBounds.w, h: newBounds.h)
+            let b = FxRect(x: newBounds.x + half.x, y: newBounds.y + half.y, w: newBounds.w, h: newBounds.h)
+            newBounds = a.union(b)
         }
 
-        return MotionSamples(count: count, mode: p.mode, xforms: xforms, bounds: bounds, blur: blur, travelPx: travelPx)
+        self.count = newCount
+        self.mode = p.mode
+        self.bounds = newBounds
+        self.blur = newBlur
+        self.travelPx = newTravelPx
+    }
+
+    public static func fromTrack(
+        _ p: MotionBlurParams,
+        rest: FxRect,
+        at t: Float,
+        scale: Float,
+        track: (Float) -> Pose
+    ) -> MotionSamples {
+        var samples = MotionSamples(
+            count: 1,
+            mode: p.mode,
+            xforms: [SIMD4<Float>](repeating: .zero, count: maxMotionSamples * 2),
+            bounds: rest,
+            blur: .zero,
+            travelPx: 0.0
+        )
+        samples.updateFromTrack(p, rest: rest, at: t, scale: scale, track: track)
+        return samples
     }
 
     /// Convenience for `RuneMotion.Animated<Transform2D>` / `Spring` curves.
@@ -656,6 +787,58 @@ public struct MotionSamples: Sendable, Equatable {
         fromTrack(p, rest: rest, at: t, scale: scale) { time in
             Pose(transform: sample(time))
         }
+    }
+}
+
+/// Copy-on-write heap box keeping `MotionSamples` out of every `Fx` and `FxLayer` value
+/// (`Box<MotionSamples>` parity) while preserving strict Swift 6 value semantics and
+/// zero-allocation steady-state in-place updates when uniquely referenced.
+public struct MotionSamplesBox: Sendable, Equatable {
+    private final class Storage: @unchecked Sendable {
+        var value: MotionSamples
+
+        init(_ value: MotionSamples) {
+            self.value = value
+        }
+    }
+
+    private var storage: Storage
+
+    public init(_ value: MotionSamples) {
+        self.storage = Storage(value)
+    }
+
+    public var value: MotionSamples {
+        get { storage.value }
+        set {
+            if !isKnownUniquelyReferenced(&storage) {
+                storage = Storage(newValue)
+            } else {
+                storage.value = newValue
+            }
+        }
+    }
+
+    /// Mutates the boxed `MotionSamples` in place without allocating when uniquely owned.
+    public mutating func update(_ body: (inout MotionSamples) -> Void) {
+        if !isKnownUniquelyReferenced(&storage) {
+            storage = Storage(storage.value)
+        }
+        body(&storage.value)
+    }
+
+    public var count: UInt32 { storage.value.count }
+    public var mode: BlurMode { storage.value.mode }
+    public var xforms: [SIMD4<Float>] { storage.value.xforms }
+    public var bounds: FxRect { storage.value.bounds }
+    public var blur: SIMD2<Float> { storage.value.blur }
+    public var travelPx: Float { storage.value.travelPx }
+    public var isMoving: Bool { storage.value.isMoving }
+
+    internal var storageIdentity: ObjectIdentifier { ObjectIdentifier(storage) }
+
+    public static func == (lhs: MotionSamplesBox, rhs: MotionSamplesBox) -> Bool {
+        lhs.storage === rhs.storage || lhs.storage.value == rhs.storage.value
     }
 }
 
@@ -787,12 +970,24 @@ public struct FxGlobals: Sendable, Equatable {
 public struct FxBackdropEncoding: Sendable, Equatable {
     public var encoded: Float
     public var present: Float
-    public var pad0: Float = 0.0
-    public var pad1: Float = 0.0
+    /// Packed lower 24-bit explicit scroll-fade stops (`backdrop_encoding.z`).
+    public var pad0: Float
+    /// Packed upper 24-bit explicit scroll-fade stops (`backdrop_encoding.w`).
+    public var pad1: Float
 
-    public init(encoded: Float, present: Float) {
+    public var fadeStops: SIMD2<Float> {
+        get { SIMD2<Float>(pad0, pad1) }
+        set {
+            pad0 = newValue.x
+            pad1 = newValue.y
+        }
+    }
+
+    public init(encoded: Float, present: Float, fadeStops: SIMD2<Float> = .zero) {
         self.encoded = encoded
         self.present = present
+        self.pad0 = fadeStops.x
+        self.pad1 = fadeStops.y
     }
 }
 
@@ -844,7 +1039,8 @@ public enum FxEffectKind: Int, CaseIterable, Sendable {
 
 public enum FxPackConstants {
     public static let pingLife: Float = 2.2
-    public static let lensFrostSigma: Float = 18.0
+    /// Default blur sigma (pt) of a fully frosted lens (`LensParams.frost = 1`) and fluted glass.
+    public static let lensFrostSigma: Float = LensParams.defaultFrostSigma
     public static let calmT: Float = 2.37
 }
 
@@ -1004,9 +1200,11 @@ extension FxLayer {
                 bounds = FxRect(x: at.x, y: at.y, w: 0.0, h: 0.0).inflate(reach + width * 5.0 + amount)
             case .lens(let l):
                 i.t.z = 2.0
-                i.c0 = l.tint.v4
+                let veil: Float = l.veil.isFinite ? min(max(l.veil, 0.0), 1.0) : 0.0
+                let frost: Float = l.frostBlurPt() > 0.0 ? l.frost : 0.0
+                i.c0 = SIMD4<Float>(l.tint.r, l.tint.g, l.tint.b, veil)
                 i.p0 = SIMD4<Float>(l.bevel, l.depth, l.dispersion, l.magnification)
-                i.p1 = SIMD4<Float>(min(max(l.presence, 0.0), 1.0), l.frost, l.shadow, l.rim)
+                i.p1 = SIMD4<Float>(min(max(l.presence, 0.0), 1.0), frost, l.shadow, l.rim)
                 var b = r
                 if let s2 = l.second {
                     let sr = min(s2.radius, min(s2.rect.w * 0.5, s2.rect.h * 0.5))

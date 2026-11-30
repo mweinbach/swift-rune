@@ -37,9 +37,18 @@ public final class FxGLRenderer {
 
     private var fireSimulation: FxGLFireSimulation?
     private var scratchGraph = FxRenderPassGraph()
+    private var fadeStops: SIMD2<Float> = .zero
 
     public let adapter: String
     public var options: FxOptions
+
+    /// Whether the backdrop blur pyramid is currently allocated.
+    public var hasBlurPyramid: Bool { !down.isEmpty || !up.isEmpty }
+
+    /// Match the frame's explicit scroll-fade stop curve (`EffectSite.fadeStops`) in GL draws.
+    public func setFadeStops(_ stops: SIMD2<Float>) {
+        fadeStops = stops
+    }
 
     /// Supply a host's current GL proc resolver. An optional shader loader can read APK assets.
     public init(resolve: RuneGLResolve, options: FxOptions = FxOptions(),
@@ -278,6 +287,9 @@ public final class FxGLRenderer {
                        backdrop: UInt32? = nil, sources: [UInt32] = [], place: Place? = nil,
                        layer: Int? = nil) throws {
         try validate(viewport)
+        if !graph.hasBackdropBlur && hasBlurPyramid {
+            discardPyramid()
+        }
         if let simulationID = graph.simulationID {
             guard let fireSimulation, fireSimulation.planner.identity == simulationID,
                   graph.simulationFrame == fireSimulation.planner.frame else {
@@ -308,7 +320,7 @@ public final class FxGLRenderer {
             let packed = Uniforms(
                 instance: instance,
                 globals: SIMD4(Float(viewport.x), Float(viewport.y), options.dither ? 1 : 0, options.srgbBlend ? 1 : 0),
-                backdrop: SIMD4(item.backdropSrgb ? 1 : 0, hasBackdrop ? 1 : 0, 0, 0)
+                backdrop: SIMD4(item.backdropSrgb ? 1 : 0, hasBackdrop ? 1 : 0, fadeStops.x, fadeStops.y)
             )
             try draw(program(item.kind.shaderName, effect: true), framebuffer: framebuffer, viewport: viewport,
                      textures: [item.needsBackdrop ? (backdrop ?? 0) : 0, source ?? 0, blurred,

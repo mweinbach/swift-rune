@@ -138,6 +138,9 @@ vec4 shade_distort(
             }
         }
         col = mix(col, col * i.c0.rgb, i.p2.y * presence);
+        if (i.c0.a > 0.0) {
+            col = mix(col, i.c0.rgb, i.c0.a * presence);
+        }
         float la = i.p2.x;
         vec2 L = vec2(cos(la), sin(la));
         float facing = max(dot(nrm, L), 0.0);

@@ -199,8 +199,8 @@ public struct FxRenderPassGraph: Sendable, Equatable {
             }
 
             var blurPx: Float = 0.0
-            if case .distort(.lens(let l)) = layer.fx, l.frost > 0.0 {
-                blurPx = max(min(max(l.frost, 0.0), 1.0) * FxPackConstants.lensFrostSigma * effScale, 0.0)
+            if case .distort(.lens(let l)) = layer.fx {
+                blurPx = max(l.frostBlurPt() * effScale, 0.0)
             } else if case .fill(let f) = layer.fx, case .flutedGlass(let fg) = f.style, fg.frost > 0.0 {
                 blurPx = max(min(max(fg.frost, 0.0), 1.0) * FxPackConstants.lensFrostSigma * effScale, 0.0)
             }
@@ -249,6 +249,13 @@ public struct FxRenderPassGraph: Sendable, Equatable {
         simulationID = fireSim?.identity
         simulationFrame = fireSim?.frame
     }
+
+    internal var hasBackdropBlur: Bool {
+        passes.contains {
+            if case .backdropBlur = $0 { return true }
+            return false
+        }
+    }
 }
 
 private extension FxEffectKind {
@@ -260,6 +267,7 @@ public enum FxRendererError: Error, Sendable {
     case shaderCompileFailed(String)
     case textureCreationFailed
     case bufferUnavailable
+    case unsupported(FxUnsupported)
 }
 
 #if canImport(Metal)
@@ -403,10 +411,12 @@ public final class FxRenderer: @unchecked Sendable {
     private let frameBuffers: FxMetalBuffers
     private var graphBuffers: FxMetalBuffers?
     private var frameUpload: Result<Void, Error> = .success(())
-    private static let blurSlots = 64
+    public static let blurSlots: Int = fxBlurSlots
 
     private var blurPyramid: BlurPyramid?
-    private var blurSlot: Int = 0
+    private var blurCleared: UInt32 = 0
+    /// Fractional crossfade weights allocated in slots `1..=count` this frame (bounded by `blurSlots - 1`).
+    private var blurWeights: [UInt32] = []
     private var lastViewport: SIMD2<UInt32> = .zero
     private var scratchGraph = FxRenderPassGraph()
     private var lastGraph = FxRenderPassGraph()
@@ -414,6 +424,11 @@ public final class FxRenderer: @unchecked Sendable {
     private var lastFrameSources: [MTLTexture?] = []
     private var frameResources = ResourceCache()
     private var graphResources = ResourceCache()
+    /// Packed explicit scroll-fade stops (`EffectSite.fadeStops`) applied into `backdrop_encoding.zw`.
+    private var fadeStops: SIMD2<Float> = .zero
+    private var uploadedFadeStops: SIMD2<Float> = .zero
+    private var lastUploadedGlobals: FxGlobals?
+    private var uploadTelemetry: FxUploadStats?
 
     private struct LayerBinding {
         let index: Int
@@ -440,9 +455,9 @@ public final class FxRenderer: @unchecked Sendable {
             self.encoding = FxBackdropEncoding(encoded: flags & 1 != 0 ? 1 : 0, present: flags & 2 != 0 ? 1 : 0)
         }
 
-        func bind(_ encoder: MTLRenderCommandEncoder) {
+        func bind(_ encoder: MTLRenderCommandEncoder, fadeStops: SIMD2<Float>) {
             encoder.setFragmentTextures(textures, range: 0..<3)
-            var parameters = encoding
+            var parameters = FxBackdropEncoding(encoded: encoding.encoded, present: encoding.present, fadeStops: fadeStops)
             encoder.setFragmentBytes(&parameters, length: MemoryLayout<FxBackdropEncoding>.stride, index: 4)
         }
     }
@@ -486,6 +501,29 @@ public final class FxRenderer: @unchecked Sendable {
         let format: MTLPixelFormat
 
         var bit: UInt32 { kind.pipelineBit(screen: screenBlend) }
+    }
+
+    /// Whether rune-fx can draw on this Metal device (`FxRenderer::supported`).
+    public static func supported(device: MTLDevice) -> Result<Void, FxUnsupported> {
+        fxSupport(downlevel: .default, limits: .default)
+    }
+
+    /// Checks explicit adapter capabilities and device limits (`FxRenderer::supported` / `fx_support`).
+    public static func supported(
+        downlevel: FxDownlevelCapabilities,
+        limits: FxDeviceLimits
+    ) -> Result<Void, FxUnsupported> {
+        fxSupport(downlevel: downlevel, limits: limits)
+    }
+
+    /// Resolves a dynamic blur crossfade weight slot in the bounded 256-slot pool (`alloc_blur_weight`).
+    public static func allocBlurWeight(_ weights: inout [UInt32], frac: Float) -> (slot: Int, needsUpload: Bool)? {
+        RuneFX.allocBlurWeight(&weights, frac: frac)
+    }
+
+    /// Returns `.clear` on the first pass touching `attachment` in a frame and `.load` thereafter (`blur_load`).
+    public static func blurLoad(_ cleared: inout UInt32, attachment: UInt32) -> FxBlurLoadOp {
+        RuneFX.blurLoad(&cleared, attachment: attachment)
     }
 
     public init(device: MTLDevice? = nil, pixelFormat: MTLPixelFormat = .bgra8Unorm_srgb, options: FxOptions = FxOptions()) throws {
@@ -532,9 +570,26 @@ public final class FxRenderer: @unchecked Sendable {
         pipelines.count
     }
 
+    /// Whether the backdrop blur pyramid is currently allocated (`FxRenderer::has_blur_pyramid`).
+    public var hasBlurPyramid: Bool {
+        blurPyramid != nil
+    }
+
+    /// Upload telemetry counters; `nil` before the first `prepare` (`FxRenderer::upload_stats`).
+    public var uploadStats: FxUploadStats? {
+        uploadTelemetry
+    }
+
     public func setSrgbBlend(_ on: Bool) {
         options.srgbBlend = on
         explicitSrgb = on
+    }
+
+    /// Match the frame's explicit scroll-fade stop curve (`RenderFrame.fadeStops` /
+    /// `EffectSite.fadeStops`) so effect slots inside a stops-faded scroller fade along the same
+    /// piecewise-linear curve as surrounding content. Takes effect at the next `prepare`.
+    public func setFadeStops(_ stops: SIMD2<Float>) {
+        fadeStops = stops
     }
 
     private func resolveFormatForSrgb(_ srgb: Bool, format: MTLPixelFormat) -> MTLPixelFormat {
@@ -761,6 +816,26 @@ public final class FxRenderer: @unchecked Sendable {
 
     @discardableResult
     public func prepare(frame: FxFrame, slots: [FxSlot] = []) -> FxRenderPassGraph {
+        prepareFrame(commandBuffer: nil, frame: frame, slots: slots)
+    }
+
+    /// Like `prepare(frame:slots:)`, recording any frame uploads into `commandBuffer` instead of
+    /// submitting them on their own (`FxRenderer::prepare_with_encoder`).
+    @discardableResult
+    public func prepareWithEncoder(
+        commandBuffer: MTLCommandBuffer,
+        frame: FxFrame,
+        slots: [FxSlot] = []
+    ) -> FxRenderPassGraph {
+        prepareFrame(commandBuffer: commandBuffer, frame: frame, slots: slots)
+    }
+
+    private func prepareFrame(
+        commandBuffer: MTLCommandBuffer?,
+        frame: FxFrame,
+        slots: [FxSlot]
+    ) -> FxRenderPassGraph {
+        _ = commandBuffer
         if let srgb = explicitSrgb {
             let resolved = resolveFormatForSrgb(srgb, format: pixelFormat)
             addFormat(resolved)
@@ -782,16 +857,69 @@ public final class FxRenderer: @unchecked Sendable {
         lastViewport = frame.viewport
         let graph = lastGraph
         lastFrameSources = frame.sources
-        blurSlot = 0
+        blurWeights.removeAll(keepingCapacity: true)
+        blurCleared = 0
 
-        if case .backdropBlur = graph.passes.first {
+        let wantsBlur = frame.layers.contains { layer in
+            switch layer.fx {
+            case .distort(.lens(let p)):
+                return p.frostBlurPt() > 0.0
+            case .fill(let f):
+                if case .flutedGlass(let p) = f.style {
+                    return p.frost > 0.0
+                }
+                return false
+            default:
+                return false
+            }
+        }
+        if wantsBlur {
             try? compileBlur()
             if blurPyramid?.size != frame.viewport {
                 blurPyramid = BlurPyramid(device: device, viewport: frame.viewport)
             }
+        } else {
+            // Freed with the last frosted layer: two half-resolution rgba16Float mip chains.
+            blurPyramid = nil
+        }
+
+        if uploadTelemetry == nil {
+            uploadTelemetry = FxUploadStats()
         }
 
         frameUpload = Result { try frameBuffers.upload(graph) }
+        if case .success = frameUpload {
+            if !graph.instances.isEmpty {
+                let bytes = UInt64(graph.instances.count * MemoryLayout<FxInstRaw>.stride)
+                uploadTelemetry?.writes += 1
+                uploadTelemetry?.bytes += bytes
+                uploadTelemetry?.direct += 1
+            }
+            if !graph.tableData.isEmpty {
+                let bytes = UInt64(graph.tableData.count * MemoryLayout<SIMD4<Float>>.stride)
+                uploadTelemetry?.writes += 1
+                uploadTelemetry?.bytes += bytes
+                uploadTelemetry?.direct += 1
+            }
+        }
+
+        let globals = FxGlobals(
+            viewport: SIMD2<Float>(Float(frame.viewport.x), Float(frame.viewport.y)),
+            dither: options.dither ? 1.0 : 0.0,
+            srgb: options.srgbBlend ? 1.0 : 0.0
+        )
+        if lastUploadedGlobals != globals {
+            lastUploadedGlobals = globals
+            uploadTelemetry?.writes += 1
+            uploadTelemetry?.bytes += UInt64(MemoryLayout<FxGlobals>.stride)
+            uploadTelemetry?.direct += 1
+        }
+        if uploadedFadeStops != fadeStops {
+            uploadedFadeStops = fadeStops
+            uploadTelemetry?.writes += 4
+            uploadTelemetry?.bytes += UInt64(4 * MemoryLayout<FxBackdropEncoding>.stride)
+            uploadTelemetry?.direct += 4
+        }
 
         for item in graph.prepared {
             let readsBd = item.needsBackdrop && frame.backdrop != nil
@@ -834,27 +962,39 @@ public final class FxRenderer: @unchecked Sendable {
 
     @discardableResult
     public func blurBackdrop(commandBuffer: MTLCommandBuffer, backdrop: MTLTexture, layer: Int) throws -> Bool {
-        setLayerBackdrop(backdrop, layer: layer)
-        guard let binding = binding(at: layer) else { return false }
-        let item = lastGraph.prepared[binding.index]
-        guard item.blurPx > 0 else { return false }
+        guard let initialBinding = binding(at: layer) else { return false }
+        let item = lastGraph.prepared[initialBinding.index]
+        guard item.blurPx > 0 else {
+            setLayerBackdrop(backdrop, layer: layer)
+            return false
+        }
         if blurDownPipeline == nil || blurUpPipeline == nil {
             try compileBlur()
         }
         if blurPyramid?.size != lastViewport {
             blurPyramid = BlurPyramid(device: device, viewport: lastViewport)
+            blurCleared = 0
         }
+        setLayerBackdrop(backdrop, layer: layer)
         guard let pyr = blurPyramid,
               let downPSO = blurDownPipeline,
               let upPSO = blurUpPipeline else {
             return false
         }
         let mips = pyr.down.count
-        guard mips >= 2, blurSlot + mips <= Self.blurSlots else { return false }
+        guard mips >= 2 else { return false }
 
         let level = min(max(log2f(max(item.blurPx / 2.0, 1.0)), 0.0), Float(mips - 1))
         let n = min(max(Int(ceilf(level)), 1), mips - 1)
         let frac = min(max(level - Float(n - 1), 0.0), 1.0)
+        guard let (_, needsUpload) = Self.allocBlurWeight(&blurWeights, frac: frac) else {
+            return false
+        }
+        if needsUpload {
+            uploadTelemetry?.writes += 1
+            uploadTelemetry?.bytes += UInt64(MemoryLayout<SIMD4<Float>>.stride)
+            uploadTelemetry?.direct += 1
+        }
         let bounds = item.boundsPx
         let instance = lastGraph.instances[Int(item.instanceIndex)]
         let scale = instance.shape.y
@@ -888,14 +1028,15 @@ public final class FxRenderer: @unchecked Sendable {
             downMargins[mip] = downMargins[mip + 1] + 3 * texelSize(mip)
         }
 
-        blurSlot += mips
-
         // Mark the instance as sampling the blurred pyramid and set its strength.
         if let xfOffset = MemoryLayout<FxInstRaw>.offset(of: \FxInstRaw.xf) {
             var xf = SIMD4<Float>(1.0, min(item.blurPx / 3.0, 1.0), 0.0, 0.0)
             let instOffset = Int(item.instanceIndex) * MemoryLayout<FxInstRaw>.stride + xfOffset
             try frameUpload.get()
             try frameBuffers.instances.update(&xf, offset: instOffset)
+            uploadTelemetry?.writes += 1
+            uploadTelemetry?.bytes += UInt64(MemoryLayout<SIMD4<Float>>.stride)
+            uploadTelemetry?.direct += 1
         }
 
         func scissor(_ dst: MTLTexture, margin: Float) -> MTLScissorRect {
@@ -905,38 +1046,42 @@ public final class FxRenderer: @unchecked Sendable {
             let y0 = Int(max(0, floorf((bounds.y - margin) * sy)))
             let x1 = Int(min(Float(dst.width), ceilf((bounds.z + margin) * sx)))
             let y1 = Int(min(Float(dst.height), ceilf((bounds.w + margin) * sy)))
-            return MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+            return MTLScissorRect(x: x0, y: y0, width: max(0, x1 - x0), height: max(0, y1 - y0))
         }
 
         func runPass(pso: MTLRenderPipelineState, src: MTLTexture, fine: MTLTexture,
-                     dst: MTLTexture, mip: Int, margin: Float) {
+                     dst: MTLTexture, mip: Int, margin: Float, attachment: UInt32) {
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = dst
-            // Neighboring taps can cross the scissor at coarser levels. Loading
-            // unwritten float texels can propagate NaNs through the entire blur.
-            rpd.colorAttachments[0].loadAction = .clear
-            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+            let loadAction = Self.blurLoad(&blurCleared, attachment: attachment).mtlLoadAction
+            rpd.colorAttachments[0].loadAction = loadAction
+            if loadAction == .clear {
+                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+            }
             rpd.colorAttachments[0].storeAction = .store
             guard let pass = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
             pass.label = "fx blur"
-            pass.setScissorRect(scissor(dst, margin: margin))
-            pass.setRenderPipelineState(pso)
-            pass.setFragmentTexture(src, index: 0)
-            pass.setFragmentTexture(fine, index: 1)
-            pass.setFragmentSamplerState(samplerLinear, index: 0)
-            var weight = SIMD4<Float>(mip + 1 == n ? frac : 1, 0, 0, 0)
-            pass.setFragmentBytes(&weight, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            pass.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            let rect = scissor(dst, margin: margin)
+            if rect.width > 0 && rect.height > 0 {
+                pass.setScissorRect(rect)
+                pass.setRenderPipelineState(pso)
+                pass.setFragmentTexture(src, index: 0)
+                pass.setFragmentTexture(fine, index: 1)
+                pass.setFragmentSamplerState(samplerLinear, index: 0)
+                var weight = SIMD4<Float>(mip + 1 == n ? frac : 1, 0, 0, 0)
+                pass.setFragmentBytes(&weight, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                pass.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
             pass.endEncoding()
         }
 
         for m in 0...n {
             let src = (m == 0) ? backdrop : pyr.down[m - 1]
-            runPass(pso: downPSO, src: src, fine: dummyTexture, dst: pyr.down[m], mip: m, margin: downMargins[m])
+            runPass(pso: downPSO, src: src, fine: dummyTexture, dst: pyr.down[m], mip: m, margin: downMargins[m], attachment: UInt32(m))
         }
         for m in (0..<n).reversed() {
             let src = (m + 1 == n) ? pyr.down[m + 1] : pyr.up[m + 1]
-            runPass(pso: upPSO, src: src, fine: pyr.down[m], dst: pyr.up[m], mip: m, margin: upMargins[m])
+            runPass(pso: upPSO, src: src, fine: pyr.down[m], dst: pyr.up[m], mip: m, margin: upMargins[m], attachment: 16 + UInt32(m))
         }
         return true
     }
@@ -969,7 +1114,7 @@ public final class FxRenderer: @unchecked Sendable {
         try frameUpload.get()
         bindCommon(encoder, viewport: lastViewport, buffers: frameBuffers)
         encoder.setRenderPipelineState(pso)
-        binding.resources.bind(encoder)
+        binding.resources.bind(encoder, fadeStops: uploadedFadeStops)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
                                instanceCount: 1, baseInstance: binding.index)
         lastDrawStats = DrawStats(draws: 1, pipelineBinds: 1, resourceBinds: 1)
@@ -988,7 +1133,7 @@ public final class FxRenderer: @unchecked Sendable {
 
     public func drawAll(encoder: MTLRenderCommandEncoder, layers: [FxLayer], place: Place? = nil) throws {
         try frameUpload.get()
-        try drawRuns(encoder: encoder, graph: lastGraph, viewport: lastViewport, buffers: frameBuffers) { item in
+        try drawRuns(encoder: encoder, graph: lastGraph, viewport: lastViewport, buffers: frameBuffers, fadeStops: uploadedFadeStops) { item in
             guard layers.indices.contains(item.layerIndex),
                   place == nil || layers[item.layerIndex].place == place else { return nil }
             return self.preparedBindings[item.layerIndex]?.resources
@@ -1013,7 +1158,7 @@ public final class FxRenderer: @unchecked Sendable {
         graphBuffers = buffers
         try buffers.upload(graph)
         try warm(format: pixelFormat, wanted: graph.wantedPipelines)
-        try drawRuns(encoder: encoder, graph: graph, viewport: viewport, buffers: buffers) { item in
+        try drawRuns(encoder: encoder, graph: graph, viewport: viewport, buffers: buffers, fadeStops: fadeStops) { item in
             guard place == nil || item.place == place else { return nil }
             let source = item.fireSimGrid.flatMap { self.fireSim?.finalTexture(at: $0) }
                 ?? item.sourceSlot.flatMap { Int($0) < sources.count ? sources[Int($0)] : nil }
@@ -1045,7 +1190,7 @@ public final class FxRenderer: @unchecked Sendable {
     /// to this invocation: callers may interleave other renderers on a shared encoder.
     private func drawRuns(
         encoder: MTLRenderCommandEncoder, graph: FxRenderPassGraph, viewport: SIMD2<UInt32>,
-        buffers: FxMetalBuffers, resources: (FxPreparedLayer) -> ResourceGroup?
+        buffers: FxMetalBuffers, fadeStops: SIMD2<Float>, resources: (FxPreparedLayer) -> ResourceGroup?
     ) throws {
         var stats = DrawStats()
         defer { lastDrawStats = stats }
@@ -1074,7 +1219,7 @@ public final class FxRenderer: @unchecked Sendable {
                     stats.pipelineBinds += 1
                 }
                 if group !== boundResources {
-                    group.bind(encoder)
+                    group.bind(encoder, fadeStops: fadeStops)
                     boundResources = group
                     stats.resourceBinds += 1
                 }
