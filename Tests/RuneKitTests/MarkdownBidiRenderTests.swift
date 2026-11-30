@@ -59,9 +59,9 @@ import Testing
         #expect(node("Value")?.explicitDir == .ltr)
         #expect(node("שם")?.explicitDir == .rtl)
         #expect(node("مرحبا")?.explicitDir == .rtl)
-        let token = try #require(node(MarkdownInline.openPad + "foo()"))
+        let token = try #require(node(MarkdownInline.openPad + "foo()" + MarkdownInline.closePad))
         #expect(token.explicitDir == nil)
-        #expect(words(token) == [MarkdownInline.openPad + "foo()"])
+        #expect(words(token) == [MarkdownInline.openPad + "foo()" + MarkdownInline.closePad])
     }
 
     @MainActor @Test func runtimeMirrorsListMarkersAndQuoteRuleAndShapesIsolates() throws {

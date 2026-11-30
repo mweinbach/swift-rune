@@ -589,24 +589,22 @@ struct MarkdownFullParityTests {
         let iso = MarkdownBidi.isolateEmbeddedRuns("שלום world שלום", base: .rtl)
         #expect(iso.contains("\u{2066}") && iso.contains("\u{2069}"))
 
-        // #61 (`tests/markdown.rs:49-60`): inline code ending a line leaves no closing \u{2069}
-        let codeEndDoc = MarkdownParser.parseAST("Run `cargo test`\n\n- item `two`\n\n| `c` |\n|---|\n| `d ` |\n")
+        // #1780 (`tests/markdown/markdown.rs:49-60`): closed inline code ending a block keeps its balanced closing pad & isolate end
+        let codeEndDoc = MarkdownParser.parseAST("Run `cargo test`   \n\n- item `two`\n\n| `c` |\n|---|\n| `d ` |\n")
         if case let .para(p) = codeEndDoc[0] {
-            #expect(p.text == "Run \u{202f}\u{202f}\u{2066}cargo test")
-            #expect(!p.text.contains("\u{2069}"))
-            #expect(p.spans.map(\.style) == [.codePad, .code])
+            #expect(p.text == "Run \u{202f}\u{202f}\u{2066}cargo test\u{2069}\u{202f}\u{202f}")
+            #expect(p.spans.map(\.style) == [.codePad, .code, .codePad])
         } else {
             Issue.record("Expected para block for inline code ending line")
         }
         if case let .list(_, items) = codeEndDoc[1], case let .para(itemPara) = items[0][0] {
-            #expect(itemPara.text == "item \u{202f}\u{202f}\u{2066}two")
-            #expect(!itemPara.text.contains("\u{2069}"))
+            #expect(itemPara.text == "item \u{202f}\u{202f}\u{2066}two\u{2069}\u{202f}\u{202f}")
         } else {
             Issue.record("Expected list item para")
         }
         if case let .table(tbl) = codeEndDoc[2] {
-            #expect(tbl.head[0].text == "\u{202f}\u{202f}\u{2066}c")
-            #expect(tbl.rows[0][0].text == "\u{202f}\u{202f}\u{2066}d")
+            #expect(tbl.head[0].text == "\u{202f}\u{202f}\u{2066}c\u{2069}\u{202f}\u{202f}")
+            #expect(tbl.rows[0][0].text == "\u{202f}\u{202f}\u{2066}d \u{2069}\u{202f}\u{202f}")
         } else {
             Issue.record("Expected table block")
         }
@@ -1259,7 +1257,8 @@ struct MarkdownFullParityTests {
         #expect(copyThroughRuntime(copyRT, t: &t) { $0.selectAllText(b2Path) } == "- alpha\n- [x] beta")
         #expect(copyThroughRuntime(copyRT, t: &t) { $0.selectAllText(b3Path) } == "```rust\nfn main() {}\n```")
         #expect(copyThroughRuntime(copyRT, t: &t) { $0.selectText(b1Path, range: 6..<11) } == "world")
-        #expect(copyThroughRuntime(copyRT, t: &t) { $0.selectAllText(alphaPath) } == "alpha")
+        #expect(copyThroughRuntime(copyRT, t: &t) { $0.selectAllText(alphaPath) } == "- alpha")
+        #expect(copyThroughRuntime(copyRT, t: &t) { $0.selectText(alphaPath, range: 0..<3) } == "alp")
 
         // Drag across b1..b4 copies raw markdown slice from b1 onward.
         let b1El = copyRT.elements().first(where: { $0.path == b1Path })!

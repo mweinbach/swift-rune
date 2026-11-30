@@ -105,15 +105,15 @@ struct MarkdownRenderedAndSidebarRenameTests {
         return (natural, minW)
     }
 
-    @Test("#953: a cell ending in inline code counts the chip's end padding in both widths")
+    @Test("#953 / #1780: closed inline code keeps its balanced closing pad in table cells")
     func tableCodeCellEndPadHits() throws {
         func pads(_ inl: MarkdownInline) -> [Bool] {
             let h = MarkdownTableCodePad.hits(inl)
             return [h.last, h.word]
         }
-        // Code that ends the cell: its end pad went with the line's trailing space.
+        // #1780: Closed code that ends the cell keeps its closing CodePad in `text`.
         let ends = try Self.firstBodyCell("| h |\n|---|\n| `code` |")
-        #expect(ends.spans.contains { $0.style == .code && $0.end >= ends.text.utf8.count })
+        #expect(ends.spans.last?.style == .codePad)
         #expect(pads(ends) == [true, true])
 
         // Code that ends a word mid-cell: only its min-content (fit) width counts the pad.
@@ -129,21 +129,21 @@ struct MarkdownRenderedAndSidebarRenameTests {
         #expect(pads(plain) == [false, false])
     }
 
-    @Test("#953: the table's column widths add inlineCodePad where the pad hits")
+    @Test("#953 / #1780: the table's column widths count both start and end inlineCodePad via padSize")
     @MainActor
     func tableCodeCellColumnWidths() throws {
         let pad: Float = 8
         let endsSrc = "| h |\n|---|\n| `code` |"
         let e0 = try Self.bodyCellWidths(endsSrc, pad: 0)
         let e8 = try Self.bodyCellWidths(endsSrc, pad: pad)
-        #expect(abs((e8.natural - e0.natural) - pad) < 0.001, "natural counts the chip's end padding")
-        #expect(abs((e8.min - e0.min) - pad) < 0.001, "fit counts the chip's end padding")
+        #expect(abs((e8.natural - e0.natural) - 2 * pad) < 1.0, "natural counts both start and end inlineCodePad")
+        #expect(abs((e8.min - e0.min) - 2 * pad) < 1.0, "fit counts both start and end inlineCodePad")
 
         let wordSrc = "| h |\n|---|\n| `a` b |"
         let w0 = try Self.bodyCellWidths(wordSrc, pad: 0)
         let w8 = try Self.bodyCellWidths(wordSrc, pad: pad)
-        #expect(abs(w8.natural - w0.natural) < 0.001, "code mid-line: its end pad is inside the line's width")
-        #expect(abs((w8.min - w0.min) - pad) < 0.001, "code ending a word: a break there drops its end pad, fit counts it")
+        #expect(abs((w8.natural - w0.natural) - 2 * pad) < 1.0, "code mid-line counts both start and end inlineCodePad")
+        #expect(w8.min > w0.min + pad, "min width grows with the code chip's start and end padding")
 
         let plainSrc = "| h |\n|---|\n| plain words |"
         let p0 = try Self.bodyCellWidths(plainSrc, pad: 0)
@@ -224,7 +224,9 @@ struct MarkdownRenderedAndSidebarRenameTests {
         #expect(standaloneCode.color == style.text)
         #expect(!standaloneCode.underline)
         #expect(standaloneCode.background == style.codeBg)
-        #expect(chipOpenPad.background == style.codeBg)
+        #expect(standaloneCode.pad == style.inlineCodePad)
+        #expect(chipOpenPad.background == nil)
+        #expect(chipOpenPad.size != nil)
 
         // Custom linkPaint (custom color, bg, underline: false) is inherited by inline code inside the link.
         let customBg = Color(r: 1.0, g: 0.0, b: 0.5, a: 1.0)

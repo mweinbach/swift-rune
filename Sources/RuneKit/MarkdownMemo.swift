@@ -357,12 +357,27 @@ internal struct MarkdownPairHasher {
         for w in theme.weights { writeOptionalFloat(w) }
     }
 
+    mutating func writeAnimPair(_ pair: (enter: Anim<Float>, exit: Anim<Float>)?) {
+        guard let pair else {
+            writeByte(0)
+            return
+        }
+        writeByte(1)
+        writeFloat(pair.enter.delay)
+        writeUInt64(pair.enter.token)
+        writeInt(pair.enter.hashValue)
+        writeFloat(pair.exit.delay)
+        writeUInt64(pair.exit.token)
+        writeInt(pair.exit.hashValue)
+    }
+
     mutating func writeStyle(_ s: MarkdownStyle) {
         writeColor(s.text)
         writeColor(s.muted)
         writeColor(s.accent)
         writeColor(s.linkUnderline)
         writeColor(s.codeBg)
+        writeOptionalColor(s.inlineCodeText)
         writeColor(s.codeBlockFill)
         writeColor(s.codeBlockBorder)
         writeColor(s.quoteRule)
@@ -373,6 +388,7 @@ internal struct MarkdownPairHasher {
         writeTextStyle(s.body)
         writeInt(s.headings.count)
         for h in s.headings { writeTextStyle(h) }
+        writeOptionalColor(s.headingColor)
         writeTextStyle(s.codeBlock)
         writeOptionalColor(s.codeText)
         writeOptionalColor(s.plainCodeText)
@@ -399,11 +415,17 @@ internal struct MarkdownPairHasher {
         writeFloat(s.inlineCodePad)
         writeInt(s.codeBlockPad.count)
         for v in s.codeBlockPad { writeFloat(v) }
+        writeFloat(s.codeBlockRadius)
         writeFloat(s.listIndent)
         writeFloat(s.listGap)
         writeFloat(s.strongWeight)
+        writeOptionalColor(s.strongColor)
         writeOptionalColor(s.tableOutline)
         writeColor(s.tableRule)
+        writeOptionalColor(s.tableColRule)
+        writeOptionalColor(s.tableRowHover)
+        writeAnimPair(s.hoverMotion)
+        writeByte(s.tableShrink == .widestFirst ? 1 : 0)
         writeColor(s.tableHeadFill)
         writeColor(s.tableHeadText)
         writeOptionalColor(s.tableHeadRule)
@@ -444,10 +466,24 @@ internal struct MarkdownPairHasher {
             writeByte(0)
         }
         writeBool(s.tableFullWidth)
+        writeInt(s.paragraphMargin.count)
+        for v in s.paragraphMargin { writeFloat(v) }
+        writeInt(s.headingMargin.count)
+        for pair in s.headingMargin {
+            writeInt(pair.count)
+            for v in pair { writeFloat(v) }
+        }
+        writeInt(s.imageMargin.count)
+        for v in s.imageMargin { writeFloat(v) }
         writeInt(s.tableMargin.count)
         for v in s.tableMargin { writeFloat(v) }
         writeInt(s.codeMargin.count)
         for v in s.codeMargin { writeFloat(v) }
+        writeInt(s.blockMargin.count)
+        for pair in s.blockMargin {
+            writeInt(pair.count)
+            for v in pair { writeFloat(v) }
+        }
         if let tbar = s.tableBar {
             writeByte(1)
             writeInt(tbar.count)
@@ -456,7 +492,11 @@ internal struct MarkdownPairHasher {
             writeByte(0)
         }
         writeOptionalFloat(s.textWidth)
+        writeOptionalFloat(s.proseWidth)
+        writeBool(s.proseCenter)
         writeFloat(s.wideFade)
+        writeFloat(s.tableFade)
+        writeFloat(s.mathScale)
         switch s.linkIcon {
         case nil: writeByte(0)
         case let .leading(g, sz):
@@ -507,9 +547,23 @@ internal struct MarkdownPairHasher {
         writeFloat(s.task.radius)
         writeFloat(s.task.motion.duration)
         writeFloat(s.task.motion.bounce)
+        writeAnimPair(s.task.hoverMotion)
         writeFloat(s.task.size)
-        writeFloat(s.task.left)
+        writeOptionalFloat(s.task.left)
         writeOptionalFloat(s.task.top)
+        if let active = s.task.active {
+            writeByte(1)
+            switch active.mark {
+            case .dot: writeByte(0)
+            case .dash: writeByte(1)
+            case .ring: writeByte(2)
+            }
+            writeColor(active.ink)
+            writeColor(active.fill)
+            writeColor(active.border)
+        } else {
+            writeByte(0)
+        }
         writeColor(s.diagram.text)
         writeColor(s.diagram.muted)
         writeColor(s.diagram.surface)
@@ -523,6 +577,7 @@ internal struct MarkdownPairHasher {
         writeTextStyle(s.diagram.font)
         writeFloat(s.diagram.maxWidth)
         writeFloat(s.diagram.minScale)
+        writeInt(s.diagram.maxItems)
         writeColor(s.diagram.hover)
         writeBool(s.diagram.hoverNeighbours)
     }
@@ -532,6 +587,9 @@ internal struct MarkdownPairHasher {
         writeOptionalColor(hl.fg)
         writeOptionalColor(hl.ringColor)
         writeOptionalFloat(hl.ringWidth)
+        writeOptionalFloat(hl.pad)
+        writeOptionalFloat(hl.radius)
+        writeOptionalFloat(hl.vpad)
         writeBool(hl.current)
         writeOptionalString(hl.key)
     }
@@ -549,6 +607,7 @@ internal struct MarkdownPairHasher {
             case .code: writeByte(3)
             case .codePad: writeByte(4)
             case .link: writeByte(5)
+            case .math: writeByte(6)
             }
         }
         writeInt(inl.links.count)
@@ -613,6 +672,10 @@ internal struct MarkdownPairHasher {
                     writeByte(6)
                     writeInt(lines)
                     writeSpanMap(map)
+                case let .diff(open, map):
+                    writeByte(7)
+                    writeBool(open)
+                    writeSpanMap(map)
                 }
             }
         }
@@ -658,6 +721,9 @@ internal enum MarkdownPreFlags {
     static let hasQuote: UInt8 = 1 << 3
     static let hasOpenTable: UInt8 = 1 << 4
     static let hasInlineCode: UInt8 = 1 << 5
+    /// Inline math: like display math, its block builds every time, asking the math cache.
+    static let hasMath: UInt8 = 1 << 6
+    static let hasDiff: UInt8 = 1 << 7
 }
 
 internal struct MarkdownPreRow: Sendable {
@@ -830,6 +896,9 @@ internal enum MarkdownMemoMeta {
         if inl.spans.contains(where: { $0.style == .code }) {
             flags |= MarkdownPreFlags.hasInlineCode
         }
+        if inl.spans.contains(where: { $0.style == .math }) {
+            flags |= MarkdownPreFlags.hasMath
+        }
         for lk in inl.links {
             links.append(lk.url)
         }
@@ -997,8 +1066,11 @@ internal enum MarkdownMemoMeta {
                         srcN = 1
                         h.writeByte(3)
                         h.writeString(code)
-                    case let (.diff(src), _):
+                    case let (.diff(src), mapVal):
+                        flags |= MarkdownPreFlags.hasDiff
+                        let isOpen: Bool = if case let .diff(open, _) = mapVal { open } else { false }
                         h.writeByte(4)
+                        h.writeBool(isOpen)
                         h.writeString(src)
                     case let (.mermaid(src), _):
                         flags |= MarkdownPreFlags.hasMermaid
@@ -1094,8 +1166,20 @@ internal final class MarkdownTableWidthCaches: @unchecked Sendable {
     private static let widthsBytes: Int = 1 << 20
     private static let rowWidthsBytes: Int = 512 << 10
 
+    private final class RestHookFlag: @unchecked Sendable {
+        var registered = false
+    }
+
     static var shared: MarkdownTableWidthCaches {
-        runeExecutionLocal(forKey: "rune.kit.markdownTableWidths", create: MarkdownTableWidthCaches.init)
+        let flag = runeExecutionLocal(forKey: "rune.kit.markdownTableWidthsRestRegistered", create: RestHookFlag.init)
+        let caches = runeExecutionLocal(forKey: "rune.kit.markdownTableWidths", create: MarkdownTableWidthCaches.init)
+        if !flag.registered {
+            flag.registered = true
+            RuntimeRestHooks.register {
+                MarkdownTableWidthCaches.shared.rest()
+            }
+        }
+        return caches
     }
 
     let widths: BudgetCache<MarkdownDigest128, MarkdownTableColumns>
@@ -1104,6 +1188,11 @@ internal final class MarkdownTableWidthCaches: @unchecked Sendable {
     init() {
         widths = BudgetCache(limitBytes: Self.widthsBytes)
         rowWidths = BudgetCache(limitBytes: Self.rowWidthsBytes)
+    }
+
+    func rest() {
+        widths.rest()
+        rowWidths.rest()
     }
 
     func reset() {

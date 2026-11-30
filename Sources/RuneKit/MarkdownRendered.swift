@@ -21,7 +21,7 @@ public struct MarkdownRendered: Sendable, Hashable {
         let doc = MarkdownDocCache.shared.docCached(src, autolink: true)
         let srcBytes = Array(src.utf8)
         var out: [MarkdownFind.Visible] = []
-        MarkdownFind.eachText(blocks: doc.blocks, maps: doc.maps) { text, map in
+        MarkdownFind.eachText(blocks: doc.blocks, sources: doc.sources, maps: doc.maps) { text, map in
             if let vis = MarkdownFind.visible(srcBytes: srcBytes, text: text, map: map) {
                 out.append(vis)
             }

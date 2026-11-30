@@ -1415,7 +1415,8 @@ struct MarkdownCloseoutParityTests {
         #expect(els.filter { $0.role == .code }.count == 1)
         #expect(els.filter { $0.role == .blockquote }.count == 1)
         #expect(els.filter { $0.role == .table }.count == 1)
-        #expect(!els.contains(where: { !$0.a11yHidden && ($0.text == "•" || $0.text == "1.") }))
+        #expect(!els.contains(where: { !$0.a11yHidden && $0.text == "•" }))
+        #expect(json.contains("\"list-marker\"") && json.contains("\"1.\"") && json.contains("\"2.\""))
 
         let linkEl = els.first(where: { $0.role == .link && $0.key == "https://example.com/guide" })
         #expect(linkEl != nil)

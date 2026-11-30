@@ -41,23 +41,17 @@ public enum Syntax: Int, CaseIterable, Sendable, Hashable {
             return []
         }
         let limitedCode = limitedSource(code)
-        let spans = lexerState.tokens(language: lang, code: limitedCode)
-        var out: [SyntaxHighlight] = []
-        out.reserveCapacity(spans.count)
+        guard !limitedCode.isEmpty else { return [] }
+        return lexerState.highlights(language: lang, code: limitedCode)
+    }
 
-        for span in spans {
-            guard let k = kind(for: span.token) else { continue }
-            if let last = out.last,
-               last.range.upperBound == span.utf8Range.lowerBound,
-               case .kind(let prev) = last.paint,
-               prev == k {
-                out[out.count - 1].range = last.range.lowerBound..<span.utf8Range.upperBound
-                continue
-            }
-            if out.count >= maxTokens { break }
-            out.append(SyntaxHighlight(range: span.utf8Range, paint: .kind(k)))
+    /// Built-in highlights for an already-bounded `code` slice (`syntax::builtin_rc`).
+    fileprivate static func builtinBounded(language: String?, code: String) -> [SyntaxHighlight] {
+        guard let language, let lang = Language.fromName(language), lang != .plain else {
+            return []
         }
-        return out
+        guard !code.isEmpty else { return [] }
+        return lexerState.highlights(language: lang, code: code)
     }
 
     /// Cached built-in syntax highlighting.
@@ -92,10 +86,13 @@ public enum Syntax: Int, CaseIterable, Sendable, Hashable {
 
     // MARK: - Internals
 
-    fileprivate static let maxSourceBytes = 128 * 1024
-    fileprivate static let maxTokens = 32 * 1024
+    internal static let maxSourceBytes = 128 * 1024
+    internal static let maxTokens = 32 * 1024
+    internal static let maxStreams = 4
+    internal static let maxLast = 4
+    internal static let streamCacheBytes = 4 << 20
 
-    fileprivate static func limitedSource(_ code: String) -> String {
+    internal static func limitedSource(_ code: String) -> String {
         let utf8 = code.utf8
         guard utf8.count > maxSourceBytes else { return code }
         let prefixEnd = utf8.index(utf8.startIndex, offsetBy: maxSourceBytes)
@@ -105,31 +102,259 @@ public enum Syntax: Int, CaseIterable, Sendable, Hashable {
         return ""
     }
 
-    private static var lexerState: LexerState {
-        runeExecutionLocal(forKey: "rune.kit.syntaxLexer", create: LexerState.init)
+    private final class RestHookFlag: @unchecked Sendable {
+        var registered = false
     }
 
-    private final class LexerState: @unchecked Sendable {
-        private let whole = Highlighter()
-        private var stream: HighlightStream?
-        private var lastLang: Language?
-        private var lastCode: String = ""
+    internal static func ensureRestHookRegistered() {
+        let flag = runeExecutionLocal(forKey: "rune.kit.syntaxRestRegistered", create: RestHookFlag.init)
+        if !flag.registered {
+            flag.registered = true
+            RuntimeRestHooks.register {
+                Syntax.restSyntaxCache()
+            }
+        }
+    }
 
-        func tokens(language: Language, code: String) -> [HighlightSpan] {
-            if stream?.language == language, stream?.continues(code) == true {
-                return stream!.highlight(code)
+    internal static func restSyntaxCache() {
+        SyntaxHighlighter.restCache()
+        lexerState.rest()
+    }
+
+    private final class MappedTokensBox: @unchecked Sendable {
+        var count: Int = 0
+    }
+
+    private static var mappedTokensBox: MappedTokensBox {
+        runeExecutionLocal(forKey: "rune.kit.syntaxMappedTokens", create: MappedTokensBox.init)
+    }
+
+    internal static func resetLexersAndCount() {
+        lexerState.resetAll()
+        mappedTokensBox.count = 0
+    }
+
+    internal static func takeMappedTokens() -> Int {
+        let box = mappedTokensBox
+        let value = box.count
+        box.count = 0
+        return value
+    }
+
+    internal static func pushHighlights<S: Sequence>(
+        _ out: inout [SyntaxHighlight],
+        capped: inout Bool,
+        runs: S
+    ) where S.Element == HighlightSpan {
+        if capped { return }
+        var mapped = 0
+        for span in runs {
+            mapped += 1
+            guard let k = kind(for: span.token) else { continue }
+            let r = span.utf8Range
+            if let last = out.last,
+               last.range.upperBound == r.lowerBound,
+               case .kind(let prev) = last.paint,
+               prev == k {
+                out[out.count - 1].range = last.range.lowerBound..<r.upperBound
+                continue
             }
-            if let prevLang = lastLang, prevLang == language, code.utf8.count > lastCode.utf8.count, code.utf8.starts(with: lastCode.utf8) {
-                lastLang = nil
-                lastCode = ""
-                var s = HighlightStream(language: language)
-                let res = s.highlight(code)
-                stream = s
-                return res
+            if out.count == maxTokens {
+                capped = true
+                break
             }
-            lastLang = language
-            lastCode = code
-            return whole.highlight(code, language: language)
+            out.append(SyntaxHighlight(range: r, paint: .kind(k)))
+        }
+        if mapped > 0 {
+            mappedTokensBox.count += mapped
+        }
+    }
+
+    /// One active streaming lexer paired with its already-mapped settled highlights (`CachedStream`).
+    internal struct CachedStream: @unchecked Sendable {
+        var stream: HighlightStream
+        var highlights: [SyntaxHighlight] = []
+        var settled: Int = 0
+        var capped: Bool = false
+        var mergedTailEnd: Int? = nil
+        var commit: UInt64
+
+        init(language: Language) {
+            self.stream = HighlightStream(language: language)
+            self.commit = commitGeneration()
+        }
+
+        mutating func update(_ code: String) {
+            commit = commitGeneration()
+            if capped && stream.continues(code) {
+                return
+            }
+            let hadTail = highlights.count > settled || mergedTailEnd != nil
+            let step = stream.highlightRuns(code)
+            if !step.reset && !hadTail && step.newlySettled.isEmpty && step.tail.isEmpty {
+                return
+            }
+            if step.reset {
+                highlights.removeAll(keepingCapacity: true)
+                settled = 0
+                capped = false
+                mergedTailEnd = nil
+            } else {
+                if highlights.count > settled {
+                    highlights.removeSubrange(settled...)
+                }
+                if let end = mergedTailEnd {
+                    mergedTailEnd = nil
+                    if !highlights.isEmpty {
+                        highlights[highlights.count - 1].range = highlights[highlights.count - 1].range.lowerBound..<end
+                    }
+                }
+            }
+            Syntax.pushHighlights(&highlights, capped: &capped, runs: step.newlySettled)
+            settled = highlights.count
+            if !capped && !step.tail.isEmpty {
+                let savedEnd = highlights.last?.range.upperBound
+                var tailCapped = false
+                Syntax.pushHighlights(&highlights, capped: &tailCapped, runs: step.tail)
+                if let orig = savedEnd, settled > 0, settled - 1 < highlights.count {
+                    let curEnd = highlights[settled - 1].range.upperBound
+                    if curEnd != orig {
+                        mergedTailEnd = orig
+                    }
+                }
+            }
+        }
+
+        var estimatedBytes: Int {
+            stream.settledBytes
+                + highlights.capacity * MemoryLayout<SyntaxHighlight>.stride
+                + highlights.count * MemoryLayout<HighlightSpan>.stride
+                + 512 * 1024
+        }
+    }
+
+    internal static var lexerState: LexerState {
+        ensureRestHookRegistered()
+        return runeExecutionLocal(forKey: "rune.kit.syntaxLexer", create: LexerState.init)
+    }
+
+    internal final class LexerState: @unchecked Sendable {
+        private let whole = Highlighter()
+        internal var streams: [CachedStream] = []
+        internal var last: [(Language, String)] = []
+
+        func resetAll() {
+            streams.removeAll()
+            last.removeAll()
+        }
+
+        private func streamFor(language: Language, code: String) -> Int? {
+            // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
+            var bestIdx: Int? = nil
+            var bestSettled = -1
+            for (i, s) in streams.enumerated() {
+                if s.stream.language == language && s.stream.continues(code) {
+                    let sb = s.stream.settledBytes
+                    if sb >= bestSettled {
+                        bestSettled = sb
+                        bestIdx = i
+                    }
+                }
+            }
+            if let i = bestIdx {
+                let back = streams.count - 1
+                if i != back {
+                    let item = streams.remove(at: i)
+                    streams.append(item)
+                }
+                return back
+            }
+
+            // 2. A recent whole source that `code` strictly extends with at least one finished line.
+            if code.utf8.contains(0x0A) {
+                var bestLastIdx: Int? = nil
+                var bestLen = -1
+                for (i, entry) in last.enumerated() {
+                    if entry.0 == language && code.utf8.count > entry.1.utf8.count && code.utf8.starts(with: entry.1.utf8) {
+                        let plen = entry.1.utf8.count
+                        if plen >= bestLen {
+                            bestLen = plen
+                            bestLastIdx = i
+                        }
+                    }
+                }
+                if let i = bestLastIdx {
+                    last.remove(at: i)
+                    streams.append(CachedStream(language: language))
+                    evictStreams()
+                    return streams.count - 1
+                }
+            }
+
+            // 3. One-shot source: remember it in `last` to detect growth on the next chunk.
+            rememberLast(language: language, code: code)
+            return nil
+        }
+
+        private func rememberLast(language: Language, code: String) {
+            var bestIdx: Int? = nil
+            var bestLen = -1
+            for (i, entry) in last.enumerated() {
+                if entry.0 == language && code.utf8.starts(with: entry.1.utf8) {
+                    let plen = entry.1.utf8.count
+                    if plen >= bestLen {
+                        bestLen = plen
+                        bestIdx = i
+                    }
+                }
+            }
+            if let i = bestIdx {
+                let back = last.count - 1
+                if i != back {
+                    let item = last.remove(at: i)
+                    last.append(item)
+                }
+                if code.utf8.count > last[back].1.utf8.count {
+                    last[back].1 = code
+                }
+                return
+            }
+            if last.count >= Syntax.maxLast {
+                last.removeFirst()
+            }
+            last.append((language, code))
+        }
+
+        internal var streamBytes: Int {
+            streams.reduce(0) { $0 + $1.estimatedBytes }
+        }
+
+        private func evictStreams() {
+            while streams.count > Syntax.maxStreams
+                    || (streams.count > 1 && streamBytes > Syntax.streamCacheBytes) {
+                streams.removeFirst()
+            }
+        }
+
+        func highlights(language: Language, code: String) -> [SyntaxHighlight] {
+            if let i = streamFor(language: language, code: code) {
+                streams[i].update(code)
+                let out = streams[i].highlights
+                evictStreams()
+                return out
+            }
+            let tokens = whole.highlight(code, language: language)
+            var out: [SyntaxHighlight] = []
+            out.reserveCapacity(min(tokens.count, Syntax.maxTokens))
+            var capped = false
+            Syntax.pushHighlights(&out, capped: &capped, runs: tokens)
+            return out
+        }
+
+        internal func rest() {
+            let now = commitGeneration()
+            streams.removeAll { !(now > 0 && $0.commit == now) }
+            last.removeAll(keepingCapacity: false)
         }
     }
 
@@ -333,7 +558,7 @@ public struct SyntaxHighlighter: Sendable {
         if let fn {
             result = Self.tidy(fn(language, limited), source: limited)
         } else {
-            result = Syntax.builtin(language: language, code: limited)
+            result = Syntax.builtinBounded(language: language, code: limited)
         }
         let estimatedBytes = limited.utf8.count + result.count * MemoryLayout<SyntaxHighlight>.stride + 96
         cache.insert(cacheKey, value: result, bytes: estimatedBytes)
@@ -347,7 +572,12 @@ public struct SyntaxHighlighter: Sendable {
     }
 
     private static var cache: BudgetCache<CacheKey, [SyntaxHighlight]> {
-        runeExecutionLocal(forKey: "rune.kit.syntaxHighlights", create: { BudgetCache(limitBytes: 4 << 20) })
+        Syntax.ensureRestHookRegistered()
+        return runeExecutionLocal(forKey: "rune.kit.syntaxHighlights", create: { BudgetCache(limitBytes: 4 << 20) })
+    }
+
+    internal static func restCache() {
+        cache.rest()
     }
 
     private static func tidy(_ input: [SyntaxHighlight], source: String) -> [SyntaxHighlight] {

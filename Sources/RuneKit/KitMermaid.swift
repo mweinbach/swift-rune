@@ -7,6 +7,7 @@ public enum KitMermaid {
     public typealias DiagramStyle = MermaidTheme
     public typealias Drawing<State> = MermaidDrawing<State>
     public typealias Hover = MermaidHover
+    public typealias MermaidError = RuneMermaid.MermaidError
 
     /// Re-export of `RuneMermaid`'s searchable prepared layout (`rune_kit::mermaid::DrawingModel`).
     public typealias DrawingModel = MermaidDrawingModel
@@ -14,6 +15,11 @@ public enum KitMermaid {
     /// Whether `source` parses as a supported Mermaid diagram.
     public static func supported(_ source: String) -> Bool {
         supportedMermaid(source)
+    }
+
+    /// Whether `source` parses as a supported Mermaid diagram under `style`'s limits (`rune_kit::mermaid::supported_with`).
+    public static func supportedWith(_ source: String, style: MermaidTheme) -> Bool {
+        RuneMermaid.supportedWith(source, style: style)
     }
 
     /// Whether a partial source may grow into a supported diagram.
@@ -26,19 +32,105 @@ public enum KitMermaid {
         supported(source)
     }
 
+    /// Re-exports of `RuneMermaid` SVG and `try_*` APIs (`rune_kit::mermaid`).
+    public static func renderSvg(_ source: String, style: MermaidTheme = .neutral(dark: false)) -> String? {
+        RuneMermaid.renderSvg(source, style: style)
+    }
+
+    public static func tryRenderSvg(_ source: String, style: MermaidTheme = .neutral(dark: false)) -> Result<String, RuneMermaid.MermaidError> {
+        RuneMermaid.tryRenderSvg(source, style: style)
+    }
+
+    public static func renderSvgBare(_ source: String, style: MermaidTheme = .neutral(dark: false)) -> String? {
+        RuneMermaid.renderSvgBare(source, style: style)
+    }
+
+    public static func tryRenderSvgBare(_ source: String, style: MermaidTheme = .neutral(dark: false)) -> Result<String, RuneMermaid.MermaidError> {
+        RuneMermaid.tryRenderSvgBare(source, style: style)
+    }
+
+    public static func tryPrepareDrawing(
+        _ source: String,
+        style: MermaidTheme,
+        hover: MermaidHover,
+        color: Color
+    ) -> Result<MermaidDrawingModel, RuneMermaid.MermaidError> {
+        RuneMermaid.tryPrepareDrawing(source, style: style, hover: hover, color: color)
+    }
+
+    public static func tryRenderDrawing<State>(
+        _ source: String,
+        style: MermaidTheme,
+        hover: MermaidHover,
+        color: Color
+    ) -> Result<MermaidDrawing<State>, RuneMermaid.MermaidError> {
+        RuneMermaid.tryRenderDrawing(source, style: style, hover: hover, color: color)
+    }
+
+    public static func tryRenderWithHover<State>(
+        _ source: String,
+        style: MermaidTheme,
+        hover: MermaidHover,
+        color: Color
+    ) -> Result<El<State>, RuneMermaid.MermaidError> {
+        RuneMermaid.tryRenderWithHover(source, style: style, hover: hover, color: color)
+    }
+
     /// Prepare the drawn label runs for a viewer that searches and highlights a diagram
     /// (`rune_kit::mermaid::prepare`): `style`'s diagram paint laid out for a card `maxWidth`
     /// points wide, with the same hover as the diagram card.
     public static func prepare(_ source: String, style: MarkdownStyle, maxWidth: Float) -> MermaidDrawingModel? {
+        try? tryPrepare(source, style: style, maxWidth: maxWidth).get()
+    }
+
+    /// Like ``prepare(_:style:maxWidth:)``, returning a ``MermaidError`` explaining why `source`
+    /// produced no diagram (`rune_kit::mermaid::try_prepare`).
+    public static func tryPrepare(
+        _ source: String,
+        style: MarkdownStyle,
+        maxWidth: Float
+    ) -> Result<MermaidDrawingModel, RuneMermaid.MermaidError> {
         let paint = style.diagram
         var full = style.mermaidTheme()
         full.maxWidth = maxWidth
-        return prepareDrawing(source, style: full, hover: hover(paint), color: paint.hover)
+        return RuneMermaid.tryPrepareDrawing(source, style: full, hover: hover(paint), color: paint.hover)
     }
 
     /// Renders a diagram card using the same paint and interaction as a Markdown fence.
     public static func render<State>(_ source: String, style: MarkdownStyle) -> El<State>? {
-        diagram(source, style: style, streaming: false, open: false)
+        try? tryRender(source, style: style).get()
+    }
+
+    /// Like ``render(_:style:)``, returning a ``MermaidError`` explaining why `source`
+    /// produced no diagram (`rune_kit::mermaid::try_render`).
+    public static func tryRender<State>(
+        _ source: String,
+        style: MarkdownStyle
+    ) -> Result<El<State>, RuneMermaid.MermaidError> {
+        let paint = style.diagram
+        return RuneMermaid.tryRenderWithHover(source, style: style.mermaidTheme(), hover: hover(paint), color: paint.hover)
+            .map { figure($0, source: source) }
+    }
+
+    /// Renders `source` as a static framed-card SVG document with `style`'s diagram colours
+    /// (`rune_kit::mermaid::svg`).
+    public static func svg(_ source: String, style: MarkdownStyle) -> String? {
+        try? trySvg(source, style: style).get()
+    }
+
+    /// Like ``svg(_:style:)``, returning a ``MermaidError`` on failure (`rune_kit::mermaid::try_svg`).
+    public static func trySvg(_ source: String, style: MarkdownStyle) -> Result<String, RuneMermaid.MermaidError> {
+        RuneMermaid.tryRenderSvg(source, style: style.mermaidTheme())
+    }
+
+    /// Like ``svg(_:style:)``, without the surrounding card frame or card padding (`rune_kit::mermaid::svg_bare`).
+    public static func svgBare(_ source: String, style: MarkdownStyle) -> String? {
+        try? trySvgBare(source, style: style).get()
+    }
+
+    /// Like ``svgBare(_:style:)``, returning a ``MermaidError`` on failure (`rune_kit::mermaid::try_svg_bare`).
+    public static func trySvgBare(_ source: String, style: MarkdownStyle) -> Result<String, RuneMermaid.MermaidError> {
+        RuneMermaid.tryRenderSvgBare(source, style: style.mermaidTheme())
     }
 
     static func diagram<State>(_ source: String, style: MarkdownStyle, streaming: Bool, open: Bool) -> El<State>? {
@@ -57,17 +149,36 @@ public enum KitMermaid {
 
     /// Renders a frameless diagram with the Markdown paint at the viewer's width.
     public static func drawing<State>(_ source: String, style: MarkdownStyle, maxWidth: Float) -> Drawing<State>? {
+        try? tryDrawing(source, style: style, maxWidth: maxWidth).get()
+    }
+
+    /// Like ``drawing(_:style:maxWidth:)``, returning a ``MermaidError`` on failure (`rune_kit::mermaid::try_drawing`).
+    public static func tryDrawing<State>(
+        _ source: String,
+        style: MarkdownStyle,
+        maxWidth: Float
+    ) -> Result<Drawing<State>, RuneMermaid.MermaidError> {
         var theme = style.mermaidTheme()
         theme.maxWidth = maxWidth
-        return drawing(source, theme: theme, hover: (hover(style.diagram), style.diagram.hover))
+        return tryDrawing(source, theme: theme, hover: (hover(style.diagram), style.diagram.hover))
     }
 
     fileprivate static func drawing<State>(_ source: String, theme: MermaidTheme, hover: (MermaidHover, Color)) -> Drawing<State>? {
-        guard var drawing: Drawing<State> = renderMermaidDrawing(source, theme: theme, hover: hover) else {
-            return nil
+        try? tryDrawing(source, theme: theme, hover: hover).get()
+    }
+
+    fileprivate static func tryDrawing<State>(
+        _ source: String,
+        theme: MermaidTheme,
+        hover: (MermaidHover, Color)
+    ) -> Result<Drawing<State>, RuneMermaid.MermaidError> {
+        let result: Result<Drawing<State>, RuneMermaid.MermaidError> =
+            RuneMermaid.tryRenderMermaidDrawing(source, theme: theme, hover: hover)
+        return result.map { drawing in
+            var copy = drawing
+            copy.el = figure(copy.el, source: source)
+            return copy
         }
-        drawing.el = figure(drawing.el, source: source)
-        return drawing
     }
 
     /// What hovering a node lights up for `paint` (`rune_kit::mermaid::hover`): nothing when the

@@ -239,7 +239,9 @@ struct MarkdownParityTests {
             now += 1.0 / 60.0
             _ = rt.frame(at: now)
         }
-        #expect(bars().allSatisfy { $0.1 > 0.9 }, "Table scroll bars should be visible under the pointer: \(bars())")
+        let shown = bars()
+        #expect(shown.contains { $0.0[0] > 200.0 && $0.1 > 0.9 }, "Right table scroll bar should be visible under the pointer: \(shown)")
+        #expect(shown.contains { $0.0[0] < 200.0 && $0.1 == 0.0 }, "Left table scroll bar should stay hidden when pointer is over the right table (#1799): \(shown)")
 
         // 1. Horizontal wheel over the right table's horizontal scroll bar scrolls only the right table sideways.
         func headerEl(rightSide: Bool) -> ElementInfo? {
