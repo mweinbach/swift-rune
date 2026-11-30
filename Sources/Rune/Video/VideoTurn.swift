@@ -137,8 +137,22 @@ public enum VideoTurn {
                 port.setMuted(muted)
             case .setVolume(let volume):
                 port.setVolume(volume)
+            case .setOutputDevice:
+                port.setOutputDevice(c.outputDevice)
             case .seekTo(let at):
                 port.seekTo(at)
+            case .seekFastTo(let at):
+                port.seekFastTo(at)
+            case .snapForStep(let attempt, let frames):
+                if !port.snapForStep(attempt: attempt, frames: frames) {
+                    phaseSend(&c, port: &port, event: .snapDone(attempt: attempt, finished: false))
+                }
+            case .stepBy(let frames, let fallback):
+                if port.stepBy(frames) {
+                    _ = VideoPhases.phaseStep(&c, .stepped)
+                } else {
+                    port.seekTo(fallback)
+                }
             case .setRate(let rate):
                 port.setRate(rate)
             case .restart(let rate):
@@ -163,6 +177,18 @@ public enum VideoTurn {
     ) {
         if port.alive() {
             phaseSend(&c, port: &port, event: .reconcile(now: now))
+        }
+    }
+
+    /// Delivers snap-before-step seek completion on the main thread (`turn::snap_done`, `#2286`).
+    public static func phaseSnapDone<P: PhasePort>(
+        _ c: inout VideoPhases.PhaseControl,
+        port: inout P,
+        attempt: AttemptToken,
+        finished: Bool
+    ) {
+        if port.alive() {
+            phaseSend(&c, port: &port, event: .snapDone(attempt: attempt, finished: finished))
         }
     }
 
@@ -215,18 +241,20 @@ public enum VideoTurn {
         phaseReconcile(&c, port: &port, now: now)
         switch (c.kind, c.stage.isReady) {
         case (.video, true):
-            let (itemTime, landed) = port.frame(nextId: { c.nextFrameId() })
-            switch landed {
-            case .success(let shown?):
-                _ = VideoPhases.phaseStep(&c, .framed(shown: shown))
-            case .success(nil):
-                break
-            case .failure(let err):
-                c.fail(err)
-                phaseSend(&c, port: &port, event: .release)
-                return .idle
+            if !c.stage.isSnapping {
+                let (itemTime, landed) = port.frame(nextId: { c.nextFrameId() })
+                switch landed {
+                case .success(let shown?):
+                    _ = VideoPhases.phaseStep(&c, .framed(shown: shown))
+                case .success(nil):
+                    break
+                case .failure(let err):
+                    c.fail(err)
+                    phaseSend(&c, port: &port, event: .release)
+                    return .idle
+                }
+                follow(&c, port: &port, frameTime: itemTime, now: now)
             }
-            follow(&c, port: &port, frameTime: itemTime, now: now)
         case (.video, false):
             break
         case (.audio, false):
@@ -253,10 +281,21 @@ public protocol PhasePort {
     func alive() -> Bool
     mutating func setMuted(_ muted: Bool)
     mutating func setVolume(_ volume: Float)
+    mutating func setOutputDevice(_ uid: String?)
     mutating func seekTo(_ at: Double)
+    mutating func seekFastTo(_ at: Double)
+    mutating func snapForStep(attempt: AttemptToken, frames: Int32) -> Bool
+    mutating func stepBy(_ frames: Int32) -> Bool
     mutating func setRate(_ rate: Float)
     mutating func restart(_ rate: Float)
     mutating func frame(nextId: () -> UInt64) -> (Double, Result<Double?, VideoPhases.PhaseError>)
     func current() -> Double
     mutating func stopped() -> Bool
+}
+
+public extension PhasePort {
+    mutating func setOutputDevice(_ uid: String?) {}
+    mutating func seekFastTo(_ at: Double) { seekTo(at) }
+    mutating func snapForStep(attempt: AttemptToken, frames: Int32) -> Bool { false }
+    mutating func stepBy(_ frames: Int32) -> Bool { false }
 }

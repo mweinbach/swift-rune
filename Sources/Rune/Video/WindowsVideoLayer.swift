@@ -43,6 +43,19 @@ internal final class WindowsVideoPublication: @unchecked Sendable {
 }
 
 private final class WindowsVideoPlacement: @unchecked Sendable {
+    private static let nextLayerIdLock = NSLock()
+    private nonisolated(unsafe) static var nextLayerIdValue: UInt64 = 1
+
+    private static func allocateLayerId() -> UInt64 {
+        nextLayerIdLock.withLock {
+            let id = nextLayerIdValue
+            nextLayerIdValue &+= 1
+            return id
+        }
+    }
+
+    /// Monotonic identity so a new layer reusing a closed surface handle value gets a fresh visual (`#1567`).
+    let layerId: UInt64
     let publication: WindowsVideoPublication
     let wake: Win32Wake
     private let lock = NSLock()
@@ -56,6 +69,7 @@ private final class WindowsVideoPlacement: @unchecked Sendable {
     private var attached = false
 
     init(publication: WindowsVideoPublication, wake: Win32Wake) {
+        self.layerId = Self.allocateLayerId()
         self.publication = publication
         self.wake = wake
         publication.add(self)

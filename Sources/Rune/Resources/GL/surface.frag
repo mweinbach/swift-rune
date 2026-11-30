@@ -54,10 +54,21 @@ float maskAt(vec2 p) {
     return mask * clamp(0.5 - boxDistance(p - node.xy - extent, extent, uSurface[3]), 0.0, 1.0);
 }
 
+vec3 bt709Decode(vec3 x) {
+    return mix(pow((x + 0.099) / 1.099, vec3(1.0 / 0.45)), x / 4.5, lessThan(x, vec3(0.081)));
+}
+
+vec3 srgbEncode(vec3 x) {
+    vec3 v = clamp(x, vec3(0.0), vec3(1.0));
+    return mix(1.055 * pow(max(v, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, v * 12.92, lessThanEqual(v, vec3(0.0031308)));
+}
+
 vec3 linearRGB(vec3 rgb, float transfer) {
-    if (transfer > 1.5) return rgb;
-    if (transfer > 0.5) return mix(pow((rgb + 0.099) / 1.099, vec3(1.0 / 0.45)), rgb / 4.5, lessThan(rgb, vec3(0.081)));
-    return mix(pow((rgb + 0.055) / 1.055, vec3(2.4)), rgb / 12.92, lessThanEqual(rgb, vec3(0.04045)));
+    vec3 x = clamp(rgb, vec3(0.0), vec3(1.0));
+    if (transfer > 2.5) return srgbEncode(bt709Decode(x));
+    if (transfer > 1.5) return x;
+    if (transfer > 0.5) return bt709Decode(x);
+    return mix(pow((x + 0.055) / 1.055, vec3(2.4)), x / 12.92, lessThanEqual(x, vec3(0.04045)));
 }
 
 vec4 convertSample(vec4 plane0, vec2 plane1) {

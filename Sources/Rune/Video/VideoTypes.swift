@@ -1,5 +1,8 @@
 import Foundation
 
+/// Fallback seconds per frame for internal snapping when a stream reports no positive rate (`DEFAULT_FRAME`).
+public let VIDEO_DEFAULT_FRAME: Double = 1.0 / 30.0
+
 /// Source location for a `Player` (`rune::video::MediaSource`).
 public enum MediaSource: Sendable, Hashable {
     case file(URL)
@@ -37,6 +40,8 @@ public struct MediaRequest: Sendable, Equatable, CustomStringConvertible, Custom
     public var volume: Float
     public var rate: Float
     public var seek: (time: Double, generation: UInt64)?
+    public var seekExact: Bool
+    public var outputDevice: String?
 
     public var description: String {
         let names = headers.map(\.name)
@@ -56,7 +61,9 @@ public struct MediaRequest: Sendable, Equatable, CustomStringConvertible, Custom
         muted: Bool? = nil,
         volume: Float = 1.0,
         rate: Float = 1.0,
-        seek: (time: Double, generation: UInt64)? = nil
+        seek: (time: Double, generation: UInt64)? = nil,
+        seekExact: Bool = true,
+        outputDevice: String? = nil
     ) {
         self.source = source
         self.kind = kind
@@ -67,6 +74,8 @@ public struct MediaRequest: Sendable, Equatable, CustomStringConvertible, Custom
         self.volume = volume
         self.rate = rate
         self.seek = seek
+        self.seekExact = seekExact
+        self.outputDevice = outputDevice.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public func header(_ name: String, _ value: String) -> MediaRequest {
@@ -90,6 +99,16 @@ public struct MediaRequest: Sendable, Equatable, CustomStringConvertible, Custom
         return Player(copy)
     }
 
+    /// Starts a `ThumbnailRequest` for this source carrying the configured HTTP headers (`MediaRequest::thumbnails`).
+    public func thumbnails() -> ThumbnailRequest {
+        ThumbnailRequest(
+            source: source,
+            headers: headers.map { ($0.name, $0.value) },
+            maxSize: THUMBNAIL_DEFAULT_MAX_SIZE,
+            precision: .exact
+        )
+    }
+
     public static func == (lhs: MediaRequest, rhs: MediaRequest) -> Bool {
         lhs.source == rhs.source &&
         lhs.kind == rhs.kind &&
@@ -101,7 +120,9 @@ public struct MediaRequest: Sendable, Equatable, CustomStringConvertible, Custom
         lhs.volume == rhs.volume &&
         lhs.rate == rhs.rate &&
         lhs.seek?.time == rhs.seek?.time &&
-        lhs.seek?.generation == rhs.seek?.generation
+        lhs.seek?.generation == rhs.seek?.generation &&
+        lhs.seekExact == rhs.seekExact &&
+        lhs.outputDevice == rhs.outputDevice
     }
 }
 
@@ -131,38 +152,69 @@ public struct VideoMeta: Sendable, Equatable {
     public var duration: Double?
     public var size: (UInt32, UInt32)?
     public var hasSound: Bool
+    /// Nominal frame duration in seconds with `1/30` fallback for internal snapping.
     public var frameDuration: Double
+    /// Nominal frame duration reported by the video stream, or `nil` for audio / unknown rate (`Meta::frame`).
+    public var reportedFrameDuration: Double?
 
     public init(
         kind: MediaKind = .video,
         duration: Double? = nil,
         size: (UInt32, UInt32)? = nil,
         hasSound: Bool = false,
-        frameDuration: Double = 1.0 / 30.0
+        frameDuration: Double = VIDEO_DEFAULT_FRAME,
+        reportedFrameDuration: Double? = nil
     ) {
         self.kind = kind
         self.duration = duration
         self.size = size
         self.hasSound = hasSound
-        self.frameDuration = frameDuration > 0 && frameDuration.isFinite ? frameDuration : (1.0 / 30.0)
+        let validReported = reportedFrameDuration.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        self.reportedFrameDuration = (kind == .video) ? validReported : nil
+        let effective = validReported ?? ((frameDuration > 0 && frameDuration.isFinite) ? frameDuration : VIDEO_DEFAULT_FRAME)
+        self.frameDuration = effective
+    }
+
+    public var frameStep: Double {
+        reportedFrameDuration ?? (frameDuration.isFinite && frameDuration > 0 ? frameDuration : VIDEO_DEFAULT_FRAME)
     }
 
     public var frameCount: Int64 {
-        guard let duration, duration > 0, frameDuration.isFinite, frameDuration > 0 else { return 1 }
-        let count = (duration / frameDuration).rounded()
+        guard let duration, duration > 0, frameStep.isFinite, frameStep > 0 else { return 1 }
+        let count = (duration / frameStep).rounded()
         return count < Double(Int64.max) ? max(1, Int64(count)) : .max
     }
 
     public func frameIndex(at time: Double) -> Int64 {
         let last = frameCount - 1
-        guard time > 0, last > 0 else { return 0 }
-        let raw = (time / frameDuration + 1e-6).rounded(.down)
+        guard time.isFinite && time > 0, last > 0 else { return 0 }
+        let raw = (time / frameStep + 1e-6).rounded(.down)
         return raw < Double(last) ? Int64(raw) : last
     }
 
     public func frameTime(for index: Int64) -> Double {
-        let t = (Double(index) + 0.5) * frameDuration
+        let t = (Double(index) + 0.5) * frameStep
         return duration.map { min(t, $0) } ?? t
+    }
+
+    public func frameStart(for index: Int64) -> Double {
+        let t = Double(index) * frameStep
+        return duration.map { min(t, $0) } ?? t
+    }
+
+    /// Target frame index and clamped step delta from `base`, or `nil` when `frames == 0`
+    /// or already at the clamped clip end (`Meta::step_from`, `#2051`).
+    public func stepFrom(_ base: Double, frames: Int32) -> (next: Int64, delta: Int32)? {
+        guard frames != 0 else { return nil }
+        let cur = frameIndex(at: base)
+        let last = frameCount - 1
+        let sum = cur.addingReportingOverflow(Int64(frames))
+        let rawNext = sum.overflow ? (frames > 0 ? Int64.max : Int64.min) : sum.partialValue
+        let next = min(max(0, rawNext), last)
+        guard next != cur else { return nil }
+        let diff = next - cur
+        let delta = Int32(clamping: diff)
+        return (next, delta)
     }
 
     public static func == (lhs: VideoMeta, rhs: VideoMeta) -> Bool {
@@ -171,7 +223,8 @@ public struct VideoMeta: Sendable, Equatable {
         lhs.size?.0 == rhs.size?.0 &&
         lhs.size?.1 == rhs.size?.1 &&
         lhs.hasSound == rhs.hasSound &&
-        lhs.frameDuration == rhs.frameDuration
+        lhs.frameDuration == rhs.frameDuration &&
+        lhs.reportedFrameDuration == rhs.reportedFrameDuration
     }
 }
 

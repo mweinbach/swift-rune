@@ -9,11 +9,14 @@ import CoreVideo
 public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomStringConvertible, CustomDebugStringConvertible {
     public static let parkedPlayerLimit: Int = 4
     public static let posterMaxDimension: CGFloat = 1920.0
+    public static let maxPosterWorkers: Int = 2
     public static let audioTickSeconds: Double = 0.05
 
     #if !os(WASI)
     // A known file error must reach a sleeping window even when the global worker pool is busy.
     private static let fileProbeQueue = DispatchQueue(label: "Rune.media.fileProbe", qos: .userInitiated)
+    // Bounded worker semaphore for poster/metadata background decodes (`MAX_POSTER_WORKERS = 2`, `r456`).
+    private static let posterWorkerGate = DispatchSemaphore(value: maxPosterWorkers)
     #endif
 
     private final class Inner: @unchecked Sendable, SurfaceVideoAttachment, HeadlessVideoDriver {
@@ -26,6 +29,8 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         var orient: Orient = .up
         var state: PlayerState = .loading
         var currentTime: Double = 0.0
+        /// Media presentation timestamp of the picture currently shown on `surface` (`Player::presented_time`, `#2051`).
+        var presentedTime: Double? = nil
         var lastHeadlessClock: Double? = nil
         var nextFrameId: UInt64 = 1
         var seekGen: UInt64 = 0
@@ -40,6 +45,8 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         var didAttemptHeadlessAudioProbe: Bool = false
         var lastNotifiedState: PlayerState? = .loading
         var placeholderPushed: Bool = false
+        var cursor: VideoPhases.FrameCursor = .offBoundary
+        var snapAttemptSeq: UInt64 = 0
 
         #if canImport(AVFoundation) && !os(watchOS)
         weak var player: Player?
@@ -53,6 +60,8 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         var heldImageGenerator: AVAssetImageGenerator?
         var isParked: Bool = false
         var lastParkedUsedAt: ContinuousClock.Instant = .now
+        var shownCM: CMTime? = nil
+        var suppressCM: CMTime? = nil
         #elseif canImport(CRuneMedia)
         var decoder: DesktopMediaDecoder?
         var mediaTimer: DispatchSourceTimer?
@@ -120,6 +129,7 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
             state = .failed(reason)
             request.playing = false
             machine.failed = reason
+            presentedTime = nil
             generation &+= 1
         }
 
@@ -408,7 +418,19 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
     }
 
     public func seek(to seconds: Double) {
-        let clampedInput = max(0.0, seconds)
+        performSeek(to: seconds, exact: true)
+    }
+
+    /// Keyframe-only fast seek for responsive scrubbing (`Player::seek_fast`, `#1940`).
+    ///
+    /// On macOS (`AVPlayer`) seeks with infinite tolerances (`CMTime.positiveInfinity`).
+    /// Headless runs treat it identically to `seek(to:)`. Keeps playing if it was playing.
+    public func seekFast(to seconds: Double) {
+        performSeek(to: seconds, exact: false)
+    }
+
+    private func performSeek(to seconds: Double, exact: Bool) {
+        let clampedInput = seconds.isFinite ? max(0.0, seconds) : 0.0
         var shouldDecodeHeadless = false
         inner.lock.lock()
         if case .failed = inner.state {
@@ -424,7 +446,9 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         inner.currentTime = target
         inner.seekGen &+= 1
         inner.request.seek = (target, inner.seekGen)
-        let seekEffects = inner.machine.apply(.seek(target), at: currentClockLocked())
+        inner.request.seekExact = exact
+        inner.cursor = .offBoundary
+        let seekEffects = inner.machine.apply(exact ? .seek(target) : .seekFast(target), at: currentClockLocked())
         if case .ended = inner.state {
             inner.state = inner.request.playing ? .playing : .ready
         }
@@ -447,11 +471,99 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
                 // The serial transport queue consumes the newest pending seek generation.
                 self?.synchronizePlayback()
                 #else
-                self?.synchronizePlayback(seekTo: target)
+                self?.synchronizePlayback(seekTo: target, exact: exact)
                 #endif
             }
         }
         settleStateWaker()
+    }
+
+    /// Pauses playback and steps by `frames` video pictures (positive forward, negative backward),
+    /// clamped to the clip's first and last frames (`Player::step`, `#2051`, `#2286`).
+    ///
+    /// Stepping by `0` pauses without seeking. No-op for audio clips or failed clips.
+    public func step(by frames: Int32) {
+        inner.lock.lock()
+        if inner.meta.kind == .audio || inner.state.isFailed {
+            inner.lock.unlock()
+            return
+        }
+        let wasPlaying = inner.request.playing || inner.state == .playing
+        if inner.request.playing || inner.state == .playing || inner.state == .ended {
+            inner.request.playing = false
+            inner.state = inner.hasLoadedMeta ? .ready : inner.state
+            inner.machine.playing = false
+            inner.machine.ended = false
+            inner.lastHeadlessClock = nil
+        }
+        guard frames != 0 else {
+            inner.generation &+= 1
+            inner.lock.unlock()
+            if MediaPlaybackGate.isEnabled {
+                schedulePlaybackWork { [weak self] in self?.synchronizePlayback() }
+            }
+            settleStateWaker()
+            return
+        }
+
+        let base = inner.machine.settle.isWaiting ? inner.currentTime : (inner.presentedTime ?? inner.currentTime)
+        let target: Double
+        let clampedDelta: Int32
+        if inner.hasLoadedMeta {
+            guard let (nextIdx, delta) = inner.meta.stepFrom(base, frames: frames) else {
+                // Already at the clamped clip end while paused -> no-op (never enters isSeeking).
+                inner.lock.unlock()
+                if wasPlaying && MediaPlaybackGate.isEnabled {
+                    schedulePlaybackWork { [weak self] in self?.synchronizePlayback() }
+                }
+                return
+            }
+            target = inner.meta.frameTime(for: nextIdx)
+            clampedDelta = delta
+        } else {
+            target = max(0.0, base + Double(frames) * VIDEO_DEFAULT_FRAME)
+            clampedDelta = frames
+        }
+
+        inner.currentTime = target
+        inner.seekGen &+= 1
+        inner.request.seek = (target, inner.seekGen)
+        inner.request.seekExact = true
+        inner.lastDecodedTime = nil
+        inner.machine.time = target
+        if MediaPlaybackGate.isEnabled {
+            inner.machine.settle.seek(to: target, exact: true, now: currentClockLocked())
+        }
+        let shouldDecodeHeadless = !MediaPlaybackGate.isEnabled
+        inner.generation &+= 1
+        inner.lock.unlock()
+
+        if shouldDecodeHeadless {
+            decodeHeadlessFrame(at: target)
+        } else {
+            schedulePlaybackWork { [weak self] in
+                self?.performLiveStep(frames: clampedDelta, fallbackTarget: target)
+            }
+        }
+        settleStateWaker()
+    }
+
+    /// Routes sound to the platform audio output device UID (`Player::set_output_device`, `#1896`).
+    /// `nil` or empty string follows the system output.
+    public func setOutputDevice(_ uid: String?) {
+        let normalized = uid.flatMap { $0.isEmpty ? nil : $0 }
+        let changed: Bool = inner.lock.withLock {
+            guard inner.request.outputDevice != normalized else { return false }
+            inner.request.outputDevice = normalized
+            inner.generation &+= 1
+            return true
+        }
+        guard changed else { return }
+        if MediaPlaybackGate.isEnabled {
+            schedulePlaybackWork { [weak self] in
+                self?.synchronizePlayback()
+            }
+        }
     }
 
     public func setLooping(_ looping: Bool) {
@@ -561,6 +673,8 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         #if canImport(AVFoundation) && !os(watchOS)
         guard MediaPlaybackGate.isEnabled else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Self.posterWorkerGate.wait()
+            defer { Self.posterWorkerGate.signal() }
             guard let self else { return }
             self.inner.lock.lock()
             let t = self.inner.currentTime
@@ -606,11 +720,30 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         return inner.state
     }
 
+    /// Whether a `seek`, `seekFast`, or `step` is still waiting for its picture to land (`Player::is_seeking`, `#1940`).
+    /// Returns `false` in headless runs, on failed clips, or once the picture has landed.
+    public var isSeeking: Bool {
+        guard MediaPlaybackGate.isEnabled else { return false }
+        inner.lock.lock()
+        defer { inner.lock.unlock() }
+        guard !inner.state.isFailed else { return false }
+        return inner.machine.settle.isWaiting
+    }
+
     public var time: Double {
         openHeadlessAudioIfNeeded()
         inner.lock.lock()
         defer { inner.lock.unlock() }
         return inner.currentTime
+    }
+
+    /// Media presentation timestamp (in seconds) of the video picture currently shown on `surface`
+    /// (`Player::presented_time`, `#2051`). `nil` before any picture lands, for audio, or on failed clips.
+    public var presentedTime: Double? {
+        inner.lock.lock()
+        defer { inner.lock.unlock() }
+        guard inner.meta.kind == .video, !inner.state.isFailed else { return nil }
+        return inner.presentedTime
     }
 
     public var duration: Double? {
@@ -620,10 +753,29 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         return inner.meta.duration
     }
 
+    /// Nominal duration of one video frame in seconds, once loaded (`Player::frame_duration`, `#2051`).
+    /// `nil` before loading, for audio clips, or when the video stream reports no valid positive frame rate.
+    public var frameDuration: Double? {
+        inner.lock.lock()
+        defer { inner.lock.unlock() }
+        guard inner.meta.kind == .video, inner.hasLoadedMeta else { return nil }
+        return inner.meta.reportedFrameDuration
+    }
+
     public var size: (UInt32, UInt32)? {
         inner.lock.lock()
         defer { inner.lock.unlock() }
         return inner.meta.size
+    }
+
+    /// Display size in pixels with orientation applied (`Player::natural_size`).
+    public var naturalSize: (UInt32, UInt32)? { size }
+
+    /// The audio output device UID last set, or `nil` when following the system output (`Player::output_device`, `#1896`).
+    public var outputDevice: String? {
+        inner.lock.lock()
+        defer { inner.lock.unlock() }
+        return inner.request.outputDevice
     }
 
     public var orient: Orient {
@@ -842,8 +994,18 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         }
 
         #if canImport(AVFoundation) && !os(watchOS)
+        if url.isFileURL, let host = url.host, !host.isEmpty, host.lowercased() != "localhost" {
+            markFailed("unsupported file URL host: \(url.absoluteString)")
+            return
+        }
         var assetOptions: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
-        if !headers.isEmpty {
+        if source.isFile || url.isFileURL {
+            // Restrict local media files to self-contained container data (`#1307`).
+            assetOptions[AVURLAssetReferenceRestrictionsKey] = AVAssetReferenceRestrictions.forbidAll.rawValue
+            #if os(macOS)
+            assetOptions[AVURLAssetShouldSupportAliasDataReferencesKey] = false
+            #endif
+        } else if !headers.isEmpty {
             var headerDict: [String: String] = [:]
             for h in headers { headerDict[h.name] = h.value }
             assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = headerDict
@@ -894,6 +1056,7 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
             var hasAudio: Bool = false
             var naturalSize: CGSize = .zero
             var preferredTransform: CGAffineTransform = .identity
+            var reportedFrameDuration: Double? = nil
         }
         let box = Box()
         let sem = DispatchSemaphore(value: 0)
@@ -920,6 +1083,16 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
                     box.videoTrack = vt
                     box.naturalSize = try await vt.load(.naturalSize)
                     box.preferredTransform = try await vt.load(.preferredTransform)
+                    let minFD = try await vt.load(.minFrameDuration)
+                    let minSec = CMTimeGetSeconds(minFD)
+                    if minSec.isFinite && minSec > 0 {
+                        box.reportedFrameDuration = minSec
+                    } else {
+                        let nominal = Double(try await vt.load(.nominalFrameRate))
+                        if nominal.isFinite && nominal > 0 {
+                            box.reportedFrameDuration = 1.0 / nominal
+                        }
+                    }
                 }
             } catch {
                 box.error = error
@@ -950,7 +1123,8 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
             kind: kind,
             duration: box.duration,
             size: uprightSize,
-            hasSound: box.hasAudio || kind == .audio
+            hasSound: box.hasAudio || kind == .audio,
+            reportedFrameDuration: kind == .video ? box.reportedFrameDuration : nil
         )
         let (initialTime, shouldDecodePoster) = Self.commitLoadedMetadata(inner, meta: meta, orient: orient) { inner.asset = asset }
 
@@ -1238,12 +1412,28 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
 
         // Decode real CVPixelBuffer via AVAssetReaderTrackOutput (preserving buffer layout + Orient)
         // at requested timestamp, falling back cleanly to AVAssetImageGenerator if needed.
-        if let pb = readCVPixelBuffer(from: asset, at: timeSeconds) {
-            try? surface.pushOriented(CoreVideoPixelBuffer.fromRaw(pb), orient: orient, frameId: frameId)
+        if let (pb, pts) = readCVPixelBufferWithPTS(from: asset, at: timeSeconds) {
+            if (try? surface.pushOriented(CoreVideoPixelBuffer.fromRaw(pb), orient: orient, frameId: frameId)) != nil {
+                inner.lock.withLock {
+                    if !inner.state.isFailed {
+                        let clamped = inner.meta.duration.map { min(max(0.0, pts), $0) } ?? max(0.0, pts)
+                        inner.presentedTime = clamped
+                        inner.machine.settle.framed()
+                    }
+                }
+            }
             return
         }
         if let bgraFrame = generateCGImageFrame(from: asset, at: timeSeconds) {
-            try? surface.pushBytesOriented(bgraFrame, orient: orient, frameId: frameId)
+            if (try? surface.pushBytesOriented(bgraFrame, orient: orient, frameId: frameId)) != nil {
+                inner.lock.withLock {
+                    if !inner.state.isFailed {
+                        let clamped = inner.meta.duration.map { min(max(0.0, timeSeconds), $0) } ?? max(0.0, timeSeconds)
+                        inner.presentedTime = clamped
+                        inner.machine.settle.framed()
+                    }
+                }
+            }
         }
         #elseif canImport(CRuneMedia)
         let (decoder, lastTime, generation) = inner.lock.withLock { (inner.decoder, inner.lastDecodedTime, inner.seekGen) }
@@ -1271,7 +1461,7 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
     }
 
     #if canImport(AVFoundation) && !os(watchOS)
-    private static func readCVPixelBuffer(from asset: AVURLAsset, at timeSeconds: Double) -> CVPixelBuffer? {
+    private static func readCVPixelBufferWithPTS(from asset: AVURLAsset, at timeSeconds: Double) -> (CVPixelBuffer, Double)? {
         guard let reader = try? AVAssetReader(asset: asset) else { return nil }
         // Load tracks safely via blocking helper or cached track
         final class TrackBox: @unchecked Sendable { var track: AVAssetTrack? }
@@ -1299,12 +1489,14 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         reader.add(output)
         guard reader.startReading() else { return nil }
 
-        var chosen: CVPixelBuffer?
+        var chosen: (CVPixelBuffer, Double)?
         while let sample = output.copyNextSampleBuffer() {
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             if let pb = CMSampleBufferGetImageBuffer(sample) {
-                chosen = pb
-                if CMTimeGetSeconds(pts) >= timeSeconds - 0.015 {
+                let sec = CMTimeGetSeconds(pts)
+                let resolvedPts = sec.isFinite ? max(0.0, sec) : max(0.0, timeSeconds)
+                chosen = (pb, resolvedPts)
+                if resolvedPts >= timeSeconds - 0.015 {
                     break
                 }
             }
@@ -1399,7 +1591,7 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
                 #if canImport(AVFoundation) && !os(watchOS)
                 Self.unparkPlayer(self)
                 #endif
-            case .ensurePlayer, .setRate, .seek, .restart:
+            case .ensurePlayer, .setRate, .seek, .restart, .setOutputDevice, .stepBy:
                 break
             }
         }
@@ -1433,29 +1625,56 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         func apply(request: MediaRequest) {
             player.isMuted = request.muted
             player.volume = request.volume
+            #if os(macOS)
+            if player.audioOutputDeviceUniqueID != request.outputDevice {
+                player.audioOutputDeviceUniqueID = request.outputDevice
+            }
+            #endif
         }
         func play() {
             guard let owner else { return }
             owner.inner.lock.lock()
             let r = owner.inner.request.rate
+            owner.inner.suppressCM = nil
+            owner.inner.cursor = .offBoundary
             owner.inner.lock.unlock()
             player.rate = r
         }
         func seek(to time: Double) {
-            let cm = CMTime(seconds: max(0.0, time), preferredTimescale: 600)
-            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            seek(to: time, exact: true)
+        }
+        func seek(to time: Double, exact: Bool) {
+            owner?.inner.lock.withLock {
+                owner?.inner.suppressCM = nil
+                owner?.inner.cursor = .offBoundary
+            }
+            let cm = CMTime(seconds: max(0.0, time), preferredTimescale: 600_000)
+            let tol: CMTime = exact ? .zero : .positiveInfinity
+            player.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol)
         }
         func seekAndPlay(to time: Double) {
+            seekAndPlay(to: time, exact: true)
+        }
+        func seekAndPlay(to time: Double, exact: Bool) {
             guard let owner else { return }
             owner.inner.lock.lock()
             let r = owner.inner.request.rate
+            owner.inner.suppressCM = nil
+            owner.inner.cursor = .offBoundary
             owner.inner.lock.unlock()
-            let cm = CMTime(seconds: max(0.0, time), preferredTimescale: 600)
-            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+            let cm = CMTime(seconds: max(0.0, time), preferredTimescale: 600_000)
+            let tol: CMTime = exact ? .zero : .positiveInfinity
+            player.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol) { _ in
                 player.rate = r
             }
         }
         func setRate(_ rate: Float) {
+            if rate > 0 {
+                owner?.inner.lock.withLock {
+                    owner?.inner.suppressCM = nil
+                    owner?.inner.cursor = .offBoundary
+                }
+            }
             player.rate = rate
         }
         func pause() {
@@ -1472,7 +1691,7 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         }
     }
 
-    private func synchronizePlayback(seekTo: Double? = nil) {
+    private func synchronizePlayback(seekTo: Double? = nil, exact: Bool = true) {
         inner.lock.lock()
         if case .failed = inner.state {
             inner.lock.unlock()
@@ -1485,6 +1704,7 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         let wantsPlay = inner.request.playing
         let req = inner.request
         let targetSeek = seekTo
+        let isExactSeek = exact && req.seekExact
 
         if inner.avPlayer == nil {
             if !wantsPlay && inner.meta.kind == .video {
@@ -1544,11 +1764,75 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
 
         let port = PlayerVideoPort(owner: self, player: player)
         port.apply(request: req)
-        VideoTurn.reconcile(turn: turnSnapshot, seekRequested: seekRequested, wasPlaying: wasPlaying, port: port)
+        if seekRequested && !isExactSeek {
+            if turnSnapshot.playing {
+                port.seekAndPlay(to: turnSnapshot.time, exact: false)
+            } else {
+                port.seek(to: turnSnapshot.time, exact: false)
+                port.pause()
+            }
+        } else {
+            VideoTurn.reconcile(turn: turnSnapshot, seekRequested: seekRequested, wasPlaying: wasPlaying, port: port)
+        }
         if req.playing {
             Self.unparkPlayer(self)
         } else {
             _ = Self.parkPlayerReturningEvicted(self)
+        }
+    }
+
+    /// Steps a live `AVPlayer` by `frames`, snapping an off-boundary player back to `shownCM`
+    /// with zero tolerance before calling `AVPlayerItem.step(byCount:)` (`#2286`).
+    private func performLiveStep(frames: Int32, fallbackTarget: Double) {
+        inner.lock.lock()
+        guard !inner.state.isFailed else {
+            inner.lock.unlock()
+            return
+        }
+        guard let player = inner.avPlayer, let item = inner.avItem, item.status == .readyToPlay else {
+            inner.lock.unlock()
+            synchronizePlayback(seekTo: fallbackTarget, exact: true)
+            return
+        }
+        let canNativeStep = frames > 0 ? item.canStepForward : item.canStepBackward
+        let cursor = inner.cursor
+        let shownCM = inner.shownCM
+        inner.snapAttemptSeq &+= 1
+        let attempt = inner.snapAttemptSeq
+        if canNativeStep && cursor == .offBoundary, let targetCM = shownCM {
+            inner.suppressCM = targetCM
+        }
+        inner.lock.unlock()
+
+        player.pause()
+        guard canNativeStep else {
+            synchronizePlayback(seekTo: fallbackTarget, exact: true)
+            return
+        }
+        if cursor == .aligned {
+            item.step(byCount: Int(frames))
+            inner.lock.withLock { inner.cursor = .aligned }
+            return
+        }
+        guard let targetCM = shownCM else {
+            synchronizePlayback(seekTo: fallbackTarget, exact: true)
+            return
+        }
+        player.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let stillCurrent: Bool = self.inner.lock.withLock {
+                    self.inner.snapAttemptSeq == attempt && !self.inner.state.isFailed
+                }
+                guard stillCurrent else { return }
+                if finished, let currentItem = self.inner.lock.withLock({ self.inner.avItem }),
+                   (frames > 0 ? currentItem.canStepForward : currentItem.canStepBackward) {
+                    currentItem.step(byCount: Int(frames))
+                    self.inner.lock.withLock { self.inner.cursor = .aligned }
+                } else {
+                    self.synchronizePlayback(seekTo: fallbackTarget, exact: true)
+                }
+            }
         }
     }
 
@@ -1630,14 +1914,27 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
             var dispTime = CMTime.invalid
             if output.hasNewPixelBuffer(forItemTime: itemTime),
                let pb = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: &dispTime) {
-                let ft = CMTimeGetSeconds(dispTime.isValid ? dispTime : itemTime)
-                if ft.isFinite && ft >= 0 { frameTime = ft }
-                inner.lock.lock()
-                let fid = inner.nextFrameId
-                inner.nextFrameId &+= 1
-                inner.generation &+= 1
-                inner.lock.unlock()
-                try? surface.pushOriented(CoreVideoPixelBuffer.fromRaw(pb), orient: orient, frameId: fid)
+                let effectiveCM = dispTime.isValid ? dispTime : itemTime
+                let suppressed: Bool = inner.lock.withLock {
+                    guard let prev = inner.suppressCM else { return false }
+                    return CMTimeCompare(effectiveCM, prev) == 0
+                }
+                if !suppressed {
+                    let ft = CMTimeGetSeconds(effectiveCM)
+                    if ft.isFinite && ft >= 0 { frameTime = ft }
+                    let fid: UInt64 = inner.lock.withLock {
+                        inner.suppressCM = nil
+                        inner.shownCM = effectiveCM
+                        if let ft = frameTime {
+                            inner.presentedTime = inner.meta.duration.map { min(ft, $0) } ?? ft
+                        }
+                        let id = inner.nextFrameId
+                        inner.nextFrameId &+= 1
+                        inner.generation &+= 1
+                        return id
+                    }
+                    try? surface.pushOriented(CoreVideoPixelBuffer.fromRaw(pb), orient: orient, frameId: fid)
+                }
             }
         }
 
@@ -1659,12 +1956,20 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         for eff in effects {
             switch eff {
             case .setRate(let r): port.setRate(r)
-            case .seek(let s, _): port.seek(to: s)
+            case .seek(let s, let exact): port.seek(to: s, exact: exact)
             case .restart(let r): port.seekAndPlay(to: 0.0); _ = r
             case .dropPlayer: port.releasePlayer()
             case .fail(let msg): port.fail(msg)
             case .park: _ = Self.parkPlayerReturningEvicted(self)
             case .unpark: Self.unparkPlayer(self)
+            case .setOutputDevice(let uid):
+                #if os(macOS)
+                avp.audioOutputDeviceUniqueID = uid
+                #else
+                _ = uid
+                #endif
+            case .stepBy(let frames, let fallback):
+                performLiveStep(frames: frames, fallbackTarget: fallback)
             case .ensurePlayer, .requestPoster: break
             }
         }
@@ -1830,8 +2135,12 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         }
     }
 
-    private func synchronizePlayback(seekTo: Double? = nil) {
+    private func synchronizePlayback(seekTo: Double? = nil, exact _: Bool = true) {
         Self.synchronizeDesktop(inner, seek: seekTo)
+    }
+
+    private func performLiveStep(frames _: Int32, fallbackTarget: Double) {
+        Self.synchronizeDesktop(inner, seek: fallbackTarget)
     }
 
     private static func synchronizeDesktop(_ inner: Inner, seek requestedSeek: Double?) {
@@ -2177,7 +2486,8 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         settleStateWakerInner(inner)
     }
     #else
-    private func synchronizePlayback(seekTo: Double? = nil) {}
+    private func synchronizePlayback(seekTo: Double? = nil, exact _: Bool = true) {}
+    private func performLiveStep(frames _: Int32, fallbackTarget _: Double) {}
     #endif
 
     private func markFailed(_ message: String) {

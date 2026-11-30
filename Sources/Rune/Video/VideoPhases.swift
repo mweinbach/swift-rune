@@ -21,10 +21,20 @@ public enum VideoPhases {
         case failed(String)
     }
 
+    /// Whether the native player's current time stands on the presented frame's exact start
+    /// (`aligned`, as after native `stepByCount`) or may lie inside a frame (`offBoundary`, `#2286`).
+    public enum FrameCursor: Sendable, Equatable {
+        case offBoundary
+        case aligned
+    }
+
     public struct Settle: Sendable, Equatable {
         public var time: Double = 0.0
         public var pending: Bool = false
         public var holding: Bool = false
+        public var snapping: Bool = false
+        public var snapAttempt: AttemptToken? = nil
+        public var snapFrames: Int32 = 0
         public var generation: UInt64 = 0
         public var deadline: Double? = nil
         public var exact: Bool = false
@@ -32,15 +42,19 @@ public enum VideoPhases {
 
         public init() {}
 
-        public var isStill: Bool { !pending && !holding }
-        public var isPending: Bool { pending || holding }
-        public var isWaiting: Bool { pending }
+        public var isStill: Bool { !pending && !holding && !snapping }
+        public var isPending: Bool { pending || holding || snapping }
+        public var isWaiting: Bool { pending || snapping }
         public var isHolding: Bool { holding }
+        public var isSnapping: Bool { snapping }
 
         public mutating func seek(to time: Double, exact: Bool, now: Double) {
             self.time = max(0.0, time)
             self.pending = true
             self.holding = false
+            self.snapping = false
+            self.snapAttempt = nil
+            self.snapFrames = 0
             self.generation &+= 1
             self.since = now
             self.deadline = now + seekPatienceSeconds
@@ -49,6 +63,9 @@ public enum VideoPhases {
 
         public mutating func seek(to time: Double, sameFrame: Bool, now: Double) {
             self.time = max(0.0, time)
+            self.snapping = false
+            self.snapAttempt = nil
+            self.snapFrames = 0
             self.generation &+= 1
             if sameFrame {
                 self.pending = false
@@ -62,6 +79,20 @@ public enum VideoPhases {
                 self.deadline = now + seekPatienceSeconds
                 self.exact = false
             }
+        }
+
+        /// Starts a snap-before-step seek targeting `time` after stepping by `frames`, fenced by `attempt` (`#2286`).
+        public mutating func snap(attempt: AttemptToken, to time: Double, frames: Int32, now: Double) {
+            self.time = max(0.0, time)
+            self.pending = false
+            self.holding = false
+            self.snapping = true
+            self.snapAttempt = attempt
+            self.snapFrames = frames
+            self.generation &+= 1
+            self.since = now
+            self.deadline = now + seekPatienceSeconds
+            self.exact = true
         }
 
         public mutating func framed() {
@@ -79,8 +110,11 @@ public enum VideoPhases {
         }
 
         public mutating func expire(now: Double) {
-            if pending, let d = deadline, now > d {
+            if (pending || snapping), let d = deadline, now > d {
                 pending = false
+                snapping = false
+                snapAttempt = nil
+                snapFrames = 0
                 deadline = nil
             }
         }
@@ -88,6 +122,9 @@ public enum VideoPhases {
         public mutating func clear() {
             pending = false
             holding = false
+            snapping = false
+            snapAttempt = nil
+            snapFrames = 0
             deadline = nil
         }
     }
@@ -124,10 +161,13 @@ public enum VideoPhases {
         case play
         case pause
         case seek(Double)
+        case seekFast(Double)
+        case step(Int32)
         case setLooping(Bool)
         case setMuted(Bool)
         case setVolume(Float)
         case setRate(Float)
+        case setOutputDevice(String?)
     }
 
     public enum Effect: Sendable, Equatable {
@@ -140,6 +180,8 @@ public enum VideoPhases {
         case park
         case unpark
         case restart(Float)
+        case setOutputDevice(String?)
+        case stepBy(Int32, fallback: Double)
     }
 
     public struct Machine: Sendable, Equatable {
@@ -210,6 +252,45 @@ public enum VideoPhases {
                 } else {
                     effects.append(.ensurePlayer)
                     effects.append(.seek(clamped, exact: true))
+                }
+            case .seekFast(let t):
+                if failed != nil { return [] }
+                let clamped = duration.map { min(max(0.0, t), max(0.0, $0)) } ?? max(0.0, t)
+                time = clamped
+                ended = false
+                settle.seek(to: clamped, exact: false, now: now)
+                if hasPlayer {
+                    effects.append(.seek(clamped, exact: false))
+                } else if !isAudio {
+                    let g = posterSequence.next()
+                    poster = .asked(seq: g, at: clamped)
+                    effects.append(.requestPoster(clamped, generation: g))
+                } else {
+                    effects.append(.ensurePlayer)
+                    effects.append(.seek(clamped, exact: false))
+                }
+            case .step(let frames):
+                if isAudio || failed != nil { return [] }
+                if playing || ended {
+                    playing = false
+                    ended = false
+                    if hasPlayer { effects.append(.setRate(0.0)) }
+                }
+                guard frames != 0 else { return effects }
+                let target = max(0.0, duration.map { min(time + Double(frames) * VIDEO_DEFAULT_FRAME, $0) } ?? (time + Double(frames) * VIDEO_DEFAULT_FRAME))
+                time = target
+                settle.seek(to: target, exact: true, now: now)
+                if hasPlayer {
+                    effects.append(.stepBy(frames, fallback: target))
+                } else {
+                    let g = posterSequence.next()
+                    poster = .asked(seq: g, at: target)
+                    effects.append(.requestPoster(target, generation: g))
+                }
+            case .setOutputDevice(let uid):
+                let normalized = uid.flatMap { $0.isEmpty ? nil : $0 }
+                if hasPlayer {
+                    effects.append(.setOutputDevice(normalized))
                 }
             case .setLooping(let l):
                 looping = l
@@ -415,6 +496,17 @@ public enum VideoPhases {
             min((Double(i) + 0.5) * frame, duration)
         }
 
+        public func stepFrom(_ base: Double, frames deltaFrames: Int32) -> (next: Int64, delta: Int32)? {
+            guard deltaFrames != 0 else { return nil }
+            let cur = frameIndex(base)
+            let last = frames - 1
+            let sum = cur.addingReportingOverflow(Int64(deltaFrames))
+            let rawNext = sum.overflow ? (deltaFrames > 0 ? Int64.max : Int64.min) : sum.partialValue
+            let next = min(max(0, rawNext), last)
+            guard next != cur else { return nil }
+            return (next, Int32(clamping: next - cur))
+        }
+
         public static func == (lhs: PhaseMeta, rhs: PhaseMeta) -> Bool {
             lhs.duration == rhs.duration &&
             lhs.size?.0 == rhs.size?.0 &&
@@ -472,6 +564,11 @@ public enum VideoPhases {
             if case .ready(_, _, _, let rate, _, _) = self { return rate > 0.0 }
             return false
         }
+
+        public var isSnapping: Bool {
+            if case .ready(_, _, _, _, let settle, _) = self { return settle.isSnapping }
+            return false
+        }
     }
 
     public enum PhaseItem: Sendable, Equatable {
@@ -484,6 +581,8 @@ public enum VideoPhases {
         case play
         case pause
         case seek(Double)
+        case seekFast(Double)
+        case step(Int32)
         case rate(Float)
         case open(Result<PhaseMeta, PhaseError>)
         case fail(PhaseError)
@@ -492,10 +591,13 @@ public enum VideoPhases {
         case preload
         case loadAudio
         case posterDone(attempt: AttemptToken, result: Result<PhaseMeta, PhaseError>)
+        case posterShown(Double)
         case pull
         case playerMade(created: Double)
         case item(PhaseItem, now: Double)
         case reconcile(now: Double)
+        case snapDone(attempt: AttemptToken, finished: Bool)
+        case stepped
         case framed(shown: Double)
         case follow(current: Double, stopped: Bool, frameTime: Double?, now: Double)
         case finish(now: Double)
@@ -513,7 +615,11 @@ public enum VideoPhases {
         case readFacts
         case setMuted(Bool)
         case setVolume(Float)
+        case setOutputDevice
         case seekTo(Double)
+        case seekFastTo(Double)
+        case snapForStep(attempt: AttemptToken, frames: Int32)
+        case stepBy(frames: Int32, fallback: Double)
         case setRate(Float)
         case restart(Float)
     }
@@ -524,15 +630,24 @@ public enum VideoPhases {
         public var looping: Bool = false
         public var muted: Bool = true
         public var volume: Float = 1.0
+        public var outputDevice: String? = nil
+        public var outputGeneration: UInt64 = 0
+        public var appliedOutputGeneration: UInt64 = 0
         public var seek: Double? = nil
+        public var seekExact: Bool = true
+        public var pendingStep: Int32? = nil
         public var time: Double = 0.0
+        public var presented: Double? = nil
         public var duration: Double? = nil
         public var size: (UInt32, UInt32)? = nil
         public var meta: PhaseMeta? = nil
         public var run: PhaseRun = .paused
         public var stage: PhaseStage = .unasked
+        public var cursor: FrameCursor = .offBoundary
         public var posters: Seq = Seq()
+        public var snaps: Seq = Seq()
         public var posterAt: Double? = nil
+        public var posterSeeking: AttemptToken? = nil
         public var generation: UInt64 = 0
         public var frameId: UInt64 = 0
         public var shown: Int64? = nil
@@ -599,6 +714,31 @@ public enum VideoPhases {
             stage.isReady && !isActive
         }
 
+        public var isSeekingStage: Bool {
+            if posterSeeking != nil { return true }
+            if case .ready(_, _, _, _, let settle, _) = stage { return settle.isWaiting }
+            return false
+        }
+
+        public var isSeeking: Bool {
+            guard !isFailed else { return false }
+            return seek != nil || pendingStep != nil || isSeekingStage
+        }
+
+        public func clampTime(_ t: Double) -> Double {
+            let safe = t.isFinite ? max(0.0, t) : 0.0
+            if let d = duration, d > 0.0 { return min(safe, d) }
+            return safe
+        }
+
+        public mutating func setOutputDevice(_ uid: String?) {
+            let normalized = uid.flatMap { $0.isEmpty ? nil : $0 }
+            if outputDevice != normalized {
+                outputDevice = normalized
+                outputGeneration &+= 1
+            }
+        }
+
         public mutating func open(_ result: Result<PhaseMeta, PhaseError>) {
             _ = VideoPhases.phaseStep(&self, .open(result))
         }
@@ -659,10 +799,17 @@ public enum VideoPhases {
                 return .none
             case .ended:
                 c.seek = 0.0
+                c.seekExact = true
+                c.pendingStep = nil
                 c.time = 0.0
             case .paused, .playing:
-                break
+                c.pendingStep = nil
             }
+            if case .ready(let cr, let m, let v, let r, var settle, let sh) = c.stage {
+                if settle.isSnapping { settle.clear() }
+                c.stage = .ready(created: cr, muted: m, volume: v, rate: r, settle: settle, shown: sh)
+            }
+            c.cursor = .offBoundary
             c.run = .playing(anchorClock: nil, anchorTime: nil)
 
         case .pause:
@@ -674,7 +821,14 @@ public enum VideoPhases {
             let s = seconds.isFinite ? max(0.0, seconds) : 0.0
             let clamped = c.duration.map { min(s, $0) } ?? s
             c.seek = clamped
+            c.seekExact = true
+            c.pendingStep = nil
             c.time = clamped
+            if case .ready(let cr, let m, let v, let r, var settle, let sh) = c.stage {
+                if settle.isSnapping { settle.clear() }
+                c.stage = .ready(created: cr, muted: m, volume: v, rate: r, settle: settle, shown: sh)
+            }
+            c.cursor = .offBoundary
             switch c.run {
             case .ended:
                 c.run = .paused
@@ -682,6 +836,69 @@ public enum VideoPhases {
                 c.run = .playing(anchorClock: nil, anchorTime: nil)
             case .paused, .failed:
                 break
+            }
+
+        case .seekFast(let seconds):
+            let s = seconds.isFinite ? max(0.0, seconds) : 0.0
+            let clamped = c.duration.map { min(s, $0) } ?? s
+            c.seek = clamped
+            c.seekExact = false
+            c.pendingStep = nil
+            c.time = clamped
+            if case .ready(let cr, let m, let v, let r, var settle, let sh) = c.stage {
+                if settle.isSnapping { settle.clear() }
+                c.stage = .ready(created: cr, muted: m, volume: v, rate: r, settle: settle, shown: sh)
+            }
+            c.cursor = .offBoundary
+            switch c.run {
+            case .ended:
+                c.run = .paused
+            case .playing:
+                c.run = .playing(anchorClock: nil, anchorTime: nil)
+            case .paused, .failed:
+                break
+            }
+
+        case .step(let frames):
+            if c.kind == .audio || c.isFailed {
+                return .none
+            }
+            let wasPlaying = c.isPlaying
+            if case .playing = c.run { c.run = .paused }
+            else if case .ended = c.run { c.run = .paused }
+            if frames == 0 {
+                return .none
+            }
+            if let prev = c.pendingStep {
+                let total = prev.addingReportingOverflow(frames)
+                let clamped = total.overflow ? (frames > 0 ? Int32.max : Int32.min) : total.partialValue
+                c.pendingStep = clamped != 0 ? clamped : nil
+            } else if let pendingSeek = c.seek {
+                if let meta = c.meta {
+                    if let (next, _) = meta.stepFrom(pendingSeek, frames: frames) {
+                        let at = meta.frameTime(next)
+                        c.seek = at
+                        c.seekExact = true
+                        c.time = at
+                    }
+                } else {
+                    let at = max(0.0, pendingSeek + Double(frames) * VIDEO_DEFAULT_FRAME)
+                    c.seek = at
+                    c.seekExact = true
+                    c.time = at
+                }
+            } else {
+                if !wasPlaying && !c.isSeekingStage,
+                   let meta = c.meta,
+                   let shown = c.presented,
+                   meta.stepFrom(shown, frames: frames) == nil {
+                    return .none
+                }
+                if case .ready(let cr, let m, let v, let r, var settle, let sh) = c.stage, settle.isSnapping {
+                    settle.seek(to: settle.time, exact: true, now: settle.since)
+                    c.stage = .ready(created: cr, muted: m, volume: v, rate: r, settle: settle, shown: sh)
+                }
+                c.pendingStep = frames
             }
 
         case .rate(let r):
@@ -726,6 +943,9 @@ public enum VideoPhases {
                     phaseOpened(&c, m)
                 }
                 if current && !phaseOvertaken(c) && c.stage == .poster {
+                    if c.posterSeeking == attempt {
+                        c.posterSeeking = nil
+                    }
                     return .one(.showPoster)
                 }
             case .failure(let e):
@@ -734,17 +954,25 @@ public enum VideoPhases {
                 }
             }
 
+        case .posterShown(let shownAt):
+            if c.kind == .video && !c.isFailed {
+                c.presented = c.clampTime(shownAt)
+            }
+
         case .pull:
             return phasePull(&c)
 
         case .playerMade(let created):
-            if c.time > 0.0 && c.seek == nil {
+            if c.time > 0.0 && c.seek == nil && c.pendingStep == nil {
                 c.seek = c.time
+                c.seekExact = true
             }
             if c.kind == .video {
                 _ = c.posters.next()
                 c.posterAt = nil
+                c.posterSeeking = nil
             }
+            c.appliedOutputGeneration = c.outputDevice != nil ? c.outputGeneration &- 1 : c.outputGeneration
             c.stage = .loading(created: created, muted: false, volume: 1.0)
 
         case .item(let item, let now):
@@ -753,10 +981,32 @@ public enum VideoPhases {
         case .reconcile(let now):
             return phaseReconcile(&c, now)
 
+        case .snapDone(let attempt, let finished):
+            if !c.isFailed,
+               case .ready(let cr, let m, let v, let r, var settle, let sh) = c.stage,
+               settle.isSnapping,
+               settle.snapAttempt == attempt {
+                let to = settle.time
+                let frames = settle.snapFrames
+                let since = settle.since
+                settle.seek(to: to, exact: true, now: since)
+                c.stage = .ready(created: cr, muted: m, volume: v, rate: r, settle: settle, shown: sh)
+                c.cursor = .offBoundary
+                return .one(finished ? .stepBy(frames: frames, fallback: to) : .seekTo(to))
+            }
+
+        case .stepped:
+            if case .ready = c.stage {
+                c.cursor = .aligned
+            }
+
         case .framed(let shownAt):
             if case .ready(let created, let muted, let volume, let rate, var settle, _) = c.stage {
                 settle.framed()
                 c.stage = .ready(created: created, muted: muted, volume: volume, rate: rate, settle: settle, shown: shownAt)
+            }
+            if c.kind == .video && !c.isFailed {
+                c.presented = c.clampTime(shownAt)
             }
 
         case .follow(let current, let stopped, let frameTime, let now):
@@ -789,10 +1039,19 @@ public enum VideoPhases {
     }
 
     private static func phaseOvertaken(_ c: PhaseControl) -> Bool {
-        guard let asked = c.posterAt, let target = c.seek else { return false }
-        let clampedTarget = c.duration.map { min(target, $0) } ?? target
-        let clampedAsked = c.duration.map { min(asked, $0) } ?? asked
-        return clampedTarget != clampedAsked
+        guard let asked = c.posterAt else { return false }
+        let clamp: (Double) -> Double = { t in c.duration.map { min(t, $0) } ?? t }
+        if let target = c.seek {
+            return clamp(target) != clamp(asked)
+        }
+        if let frames = c.pendingStep {
+            guard let meta = c.meta else { return true }
+            if let (next, _) = meta.stepFrom(c.presented ?? c.time, frames: frames) {
+                return next != meta.frameIndex(asked)
+            }
+            return false
+        }
+        return false
     }
 
     private static func phaseOpened(_ c: inout PhaseControl, _ meta: PhaseMeta) {
@@ -801,12 +1060,17 @@ public enum VideoPhases {
         c.size = meta.size
         c.time = min(c.time, meta.duration)
         c.seek = c.seek.map { min($0, meta.duration) }
+        if let frames = c.pendingStep {
+            c.pendingStep = meta.stepFrom(c.presented ?? c.time, frames: frames) != nil ? frames : nil
+        }
         c.generation &+= 1
     }
 
     private static func phaseFailed(_ c: inout PhaseControl, _ error: PhaseError) {
         if !c.isFailed {
             c.run = .failed(error: error, drawn: false)
+            c.posterSeeking = nil
+            c.presented = nil
             c.generation &+= 1
         }
     }
@@ -817,6 +1081,11 @@ public enum VideoPhases {
             c.time = min(t, meta.duration)
             if case .playing = c.run {
                 c.run = .playing(anchorClock: nil, anchorTime: nil)
+            }
+        } else if let frames = c.pendingStep.take() {
+            let base = c.presented ?? c.time
+            if let (next, _) = meta.stepFrom(base, frames: frames) {
+                c.time = meta.frameTime(next)
             }
         }
         guard case .playing(let anchorClock, let anchorTime) = c.run else { return }
@@ -857,8 +1126,33 @@ public enum VideoPhases {
         }
         if !c.isPlaying {
             if c.kind == .video {
-                if let at = c.seek.take() ?? (c.stage == .unasked ? c.time : nil) {
-                    return phaseAskPoster(&c, at: at)
+                if let at = c.seek.take() {
+                    let effects = phaseAskPoster(&c, at: at)
+                    c.posterSeeking = c.posters.currentAttempt
+                    return effects
+                }
+                if let frames = c.pendingStep.take() {
+                    if let meta = c.meta {
+                        let base = c.posterSeeking != nil ? c.time : (c.presented ?? c.time)
+                        if let (next, _) = meta.stepFrom(base, frames: frames) {
+                            let target = meta.frameTime(next)
+                            c.time = target
+                            let effects = phaseAskPoster(&c, at: target)
+                            c.posterSeeking = c.posters.currentAttempt
+                            return effects
+                        }
+                    } else {
+                        c.pendingStep = frames
+                        if c.stage == .unasked {
+                            let effects = phaseAskPoster(&c, at: c.time)
+                            c.posterSeeking = c.posters.currentAttempt
+                            return effects
+                        }
+                        return .none
+                    }
+                }
+                if c.stage == .unasked {
+                    return phaseAskPoster(&c, at: c.time)
                 }
             }
             return .none
@@ -901,6 +1195,7 @@ public enum VideoPhases {
             return .one(.dropPlayer)
         }
         if item == .ready && !c.stage.isReady {
+            c.cursor = .offBoundary
             c.stage = .ready(created: created, muted: muted, volume: volume, rate: 0.0, settle: Settle(), shown: nil)
             var effects = Effects<PhaseEffect>.one(.orient)
             if !c.isOpened {
@@ -923,6 +1218,10 @@ public enum VideoPhases {
                 volume = c.volume
                 effects.push(.setVolume(c.volume))
             }
+            if c.appliedOutputGeneration != c.outputGeneration {
+                c.appliedOutputGeneration = c.outputGeneration
+                effects.push(.setOutputDevice)
+            }
             c.stage = .loading(created: created, muted: muted, volume: volume)
 
         case .ready(let created, var muted, var volume, var rate, var settle, let shown):
@@ -934,17 +1233,61 @@ public enum VideoPhases {
                 volume = c.volume
                 effects.push(.setVolume(c.volume))
             }
+            if c.appliedOutputGeneration != c.outputGeneration {
+                c.appliedOutputGeneration = c.outputGeneration
+                effects.push(.setOutputDevice)
+            }
             let playing = c.isPlaying
             if let t = c.seek.take() {
-                effects.push(.seekTo(t))
+                let exact = c.seekExact
+                c.seekExact = true
+                c.cursor = .offBoundary
+                effects.push(exact ? .seekTo(t) : .seekFastTo(t))
                 let sameFrame = !playing && (c.meta.flatMap { m in
                     shown.map { m.frameIndex($0) == m.frameIndex(t) }
                 } ?? false)
                 settle.seek(to: t, sameFrame: sameFrame, now: now)
+            } else if let frames = c.pendingStep.take() {
+                if rate != 0.0 {
+                    rate = 0.0
+                    c.cursor = .offBoundary
+                    effects.push(.setRate(0.0))
+                }
+                let wasWaiting = settle.isWaiting
+                let base = wasWaiting ? c.time : (shown ?? c.presented ?? c.time)
+                if let meta = c.meta {
+                    if let (next, delta) = meta.stepFrom(base, frames: frames) {
+                        let target = meta.frameTime(next)
+                        c.time = target
+                        if !wasWaiting && shown != nil {
+                            if c.cursor == .aligned {
+                                c.cursor = .offBoundary
+                                effects.push(.stepBy(frames: delta, fallback: target))
+                                settle.seek(to: target, sameFrame: false, now: now)
+                            } else {
+                                _ = c.snaps.next()
+                                let attempt = c.snaps.currentAttempt
+                                settle.snap(attempt: attempt, to: target, frames: delta, now: now)
+                                effects.push(.snapForStep(attempt: attempt, frames: delta))
+                            }
+                        } else {
+                            c.cursor = .offBoundary
+                            effects.push(.seekTo(target))
+                            settle.seek(to: target, sameFrame: false, now: now)
+                        }
+                    }
+                } else {
+                    let target = max(0.0, base + Double(frames) * VIDEO_DEFAULT_FRAME)
+                    c.time = target
+                    c.cursor = .offBoundary
+                    effects.push(.seekTo(target))
+                    settle.seek(to: target, sameFrame: false, now: now)
+                }
             }
             let want = playing ? c.rate : 0.0
             if rate != want {
                 rate = want
+                if want > 0.0 { c.cursor = .offBoundary }
                 effects.push(.setRate(want))
             }
             c.stage = .ready(created: created, muted: muted, volume: volume, rate: rate, settle: settle, shown: shown)

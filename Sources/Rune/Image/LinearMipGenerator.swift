@@ -240,6 +240,195 @@ public enum LinearMipGenerator: Sendable {
         encodePremulLinearToSRGB(linear, alphaByte: 255)
     }
 
+    /// Target dimensions fitting `(width, height)` inside `maxPx` square while preserving aspect ratio.
+    /// Never upscales and never rounds either side below 1 (`mips::scaled_dimensions`).
+    public static func scaledDimensions(width w: UInt32, height h: UInt32, maxPx: UInt32) -> (UInt32, UInt32) {
+        let longest = max(w, h)
+        if maxPx == 0 || longest <= maxPx {
+            return (w, h)
+        }
+        if w >= h {
+            let nh = UInt32(min(max((Double(h) * Double(maxPx) / Double(w)).rounded(), 1.0), Double(maxPx)))
+            return (maxPx, nh)
+        } else {
+            let nw = UInt32(min(max((Double(w) * Double(maxPx) / Double(h)).rounded(), 1.0), Double(maxPx)))
+            return (nw, maxPx)
+        }
+    }
+
+    /// Converts mip 0's linear-premultiplied sRGB RGBA8 back to straight-alpha sRGB RGBA8 (`mips::straight_rgba`).
+    public static func straightRGBA(_ pixels: [UInt8]) -> [UInt8] {
+        var out = pixels
+        let decode = srgbToLinearTable
+        let count = out.count - (out.count % 4)
+        out.withUnsafeMutableBufferPointer { buf in
+            var i = 0
+            while i < count {
+                let alpha = buf[i + 3]
+                if alpha == 255 {
+                    i += 4
+                    continue
+                }
+                if alpha == 0 {
+                    buf[i] = 0; buf[i + 1] = 0; buf[i + 2] = 0; buf[i + 3] = 0
+                    i += 4
+                    continue
+                }
+                let a = Float(alpha) / 255.0
+                buf[i] = encodePremulLinearToSRGB(decode[Int(buf[i])] / a, alphaByte: 255)
+                buf[i + 1] = encodePremulLinearToSRGB(decode[Int(buf[i + 1])] / a, alphaByte: 255)
+                buf[i + 2] = encodePremulLinearToSRGB(decode[Int(buf[i + 2])] / a, alphaByte: 255)
+                i += 4
+            }
+        }
+        return out
+    }
+
+    /// Validates straight-alpha RGBA8 `bytes` and resamples them in linear-premultiplied light to `(nw, nh)` (`mips::downsample_rgba_to`).
+    public static func downsampleRGBATo(
+        width w: UInt32,
+        height h: UInt32,
+        bytes: [UInt8],
+        targetWidth nw: UInt32,
+        targetHeight nh: UInt32
+    ) throws -> (UInt32, UInt32, [UInt8]) {
+        guard w > 0, h > 0, nw > 0, nh > 0,
+              w <= IMAGE_MAX_SIDE, h <= IMAGE_MAX_SIDE,
+              nw <= IMAGE_MAX_SIDE, nh <= IMAGE_MAX_SIDE,
+              bytes.count == Int(w) * Int(h) * 4 else {
+            throw ImageLoadError("RGBA image dimensions or byte length are invalid")
+        }
+        if nw == w && nh == h {
+            return (w, h, bytes)
+        }
+        return (nw, nh, downsampleArea(width: Int(w), height: Int(h), src: bytes, channels: 4, targetWidth: Int(nw), targetHeight: Int(nh)))
+    }
+
+    /// Validates opaque sRGB RGB8 `bytes` and resamples them in linear light directly into opaque
+    /// sRGB RGBA8 (`a = 255`) at `(nw, nh)`, avoiding a full-size RGBA8 intermediate buffer (`#2784`).
+    public static func downsampleRGBToRGBA(
+        width w: UInt32,
+        height h: UInt32,
+        bytes: [UInt8],
+        targetWidth nw: UInt32,
+        targetHeight nh: UInt32
+    ) throws -> (UInt32, UInt32, [UInt8]) {
+        guard w > 0, h > 0, nw > 0, nh > 0,
+              w <= IMAGE_MAX_SIDE, h <= IMAGE_MAX_SIDE,
+              nw <= IMAGE_MAX_SIDE, nh <= IMAGE_MAX_SIDE,
+              bytes.count == Int(w) * Int(h) * 3 else {
+            throw ImageLoadError("RGB image dimensions or byte length are invalid")
+        }
+        if nw == w && nh == h {
+            var out: [UInt8] = []
+            out.reserveCapacity(Int(w) * Int(h) * 4)
+            var i = 0
+            while i < bytes.count {
+                out.append(bytes[i])
+                out.append(bytes[i + 1])
+                out.append(bytes[i + 2])
+                out.append(255)
+                i += 3
+            }
+            return (w, h, out)
+        }
+        return (nw, nh, downsampleArea(width: Int(w), height: Int(h), src: bytes, channels: 3, targetWidth: Int(nw), targetHeight: Int(nh)))
+    }
+
+    /// Downsamples straight-alpha RGBA8 `bytes` to fit `maxPx` if smaller than longest side (`mips::maybe_downsample_rgba`).
+    public static func maybeDownsampleRGBA(
+        width w: UInt32,
+        height h: UInt32,
+        bytes: [UInt8],
+        maxPx: UInt32?
+    ) throws -> (UInt32, UInt32, [UInt8]) {
+        let (nw, nh) = maxPx.map { scaledDimensions(width: w, height: h, maxPx: $0) } ?? (w, h)
+        return try downsampleRGBATo(width: w, height: h, bytes: bytes, targetWidth: nw, targetHeight: nh)
+    }
+
+    private static func downsampleArea(
+        width w: Int,
+        height h: Int,
+        src: [UInt8],
+        channels: Int,
+        targetWidth nw: Int,
+        targetHeight nh: Int
+    ) -> [UInt8] {
+        let decode = srgbToLinearTable
+        let opaque = (channels == 3)
+        let wf = Float(w), hf = Float(h)
+        let nwf = Float(nw), nhf = Float(nh)
+
+        struct ColSpan { let x0, x1: Float; let sxStart, sxEnd: Int }
+        var spans: [ColSpan] = []
+        spans.reserveCapacity(nw)
+        for x in 0..<nw {
+            let x0 = min(Float(x) * wf / nwf, wf)
+            let x1 = min(Float(x + 1) * wf / nwf, wf)
+            spans.append(ColSpan(x0: x0, x1: x1, sxStart: Int(floorf(x0)), sxEnd: min(Int(ceilf(x1)), w)))
+        }
+
+        var out: [UInt8] = []
+        out.reserveCapacity(nw * nh * 4)
+        var rowR = [Float](repeating: 0, count: nw)
+        var rowG = [Float](repeating: 0, count: nw)
+        var rowB = [Float](repeating: 0, count: nw)
+        var rowA = [Float](repeating: 0, count: nw)
+
+        src.withUnsafeBufferPointer { buf in
+            for y in 0..<nh {
+                for x in 0..<nw { rowR[x] = 0; rowG[x] = 0; rowB[x] = 0; rowA[x] = 0 }
+                let y0 = min(Float(y) * hf / nhf, hf)
+                let y1 = min(Float(y + 1) * hf / nhf, hf)
+                let syStart = Int(floorf(y0))
+                let syEnd = min(Int(ceilf(y1)), h)
+                for sy in syStart..<syEnd {
+                    let wy = max(min(Float(sy + 1), y1) - max(Float(sy), y0), 0.0)
+                    if wy == 0.0 { continue }
+                    let rowBase = sy * w * channels
+                    for x in 0..<nw {
+                        let span = spans[x]
+                        var r = rowR[x], g = rowG[x], b = rowB[x], aSum = rowA[x]
+                        for sx in span.sxStart..<span.sxEnd {
+                            let wx = max(min(Float(sx + 1), span.x1) - max(Float(sx), span.x0), 0.0)
+                            let weight = wx * wy
+                            let off = rowBase + sx * channels
+                            let aw = opaque ? weight : (Float(buf[off + 3]) / 255.0) * weight
+                            r += decode[Int(buf[off])] * aw
+                            g += decode[Int(buf[off + 1])] * aw
+                            b += decode[Int(buf[off + 2])] * aw
+                            aSum += aw
+                        }
+                        rowR[x] = r; rowG[x] = g; rowB[x] = b; rowA[x] = aSum
+                    }
+                }
+                let ySpan = max(y1 - y0, Float.ulpOfOne)
+                for x in 0..<nw {
+                    if opaque {
+                        let invW = rowA[x] > 0.0 ? (1.0 / rowA[x]) : 0.0
+                        out.append(encodePremulLinearToSRGB(rowR[x] * invW, alphaByte: 255))
+                        out.append(encodePremulLinearToSRGB(rowG[x] * invW, alphaByte: 255))
+                        out.append(encodePremulLinearToSRGB(rowB[x] * invW, alphaByte: 255))
+                        out.append(255)
+                    } else {
+                        let area = max(spans[x].x1 - spans[x].x0, Float.ulpOfOne) * ySpan
+                        let aByte = quantizeByte(rowA[x] / area)
+                        if aByte == 0 || rowA[x] <= 0.0 {
+                            out.append(0); out.append(0); out.append(0); out.append(0)
+                        } else {
+                            let invA = 1.0 / rowA[x]
+                            out.append(encodePremulLinearToSRGB(rowR[x] * invA, alphaByte: 255))
+                            out.append(encodePremulLinearToSRGB(rowG[x] * invA, alphaByte: 255))
+                            out.append(encodePremulLinearToSRGB(rowB[x] * invA, alphaByte: 255))
+                            out.append(aByte)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     /// Generates all mip levels from `width`x`height` down to `1x1` in linear-light premultiplied space.
     public static func generateChain(
         width: UInt32,

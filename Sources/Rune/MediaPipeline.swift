@@ -76,13 +76,43 @@ public struct DecodedImage: Sendable, Equatable {
     public let frames: [AnimatedImageFrame]
     /// Total plays, with zero denoting continuous playback.
     public let loopCount: Int
+    /// Intrinsic logical dimensions in CSS pixels when distinct from mip 0 (SVG documents, `#1951`).
+    public let intrinsicSize: (width: Float, height: Float)?
+    /// Optional memory-bounded streamed animation handle (`#2789`).
+    public let streamMotion: StreamAnimationMotion?
     private let frameEnds: [Double]
     private let laterMips: [[ImageMipLevel]]
 
-    public var isAnimated: Bool { frames.count > 1 }
+    public static func == (lhs: DecodedImage, rhs: DecodedImage) -> Bool {
+        lhs.id == rhs.id
+            && lhs.width == rhs.width
+            && lhs.height == rhs.height
+            && lhs.mips == rhs.mips
+            && lhs.frames == rhs.frames
+            && lhs.loopCount == rhs.loopCount
+            && lhs.intrinsicSize?.width == rhs.intrinsicSize?.width
+            && lhs.intrinsicSize?.height == rhs.intrinsicSize?.height
+            && lhs.streamMotion?.id == rhs.streamMotion?.id
+    }
+
+    public var isAnimated: Bool { frames.count > 1 || streamMotion != nil }
 
     public var totalAnimationDuration: Double {
-        frameEnds.last ?? 0
+        if let stream = streamMotion, let last = stream.ends.last {
+            return last
+        }
+        return frameEnds.last ?? 0
+    }
+
+    /// CPU bytes retained by this decoded image: mip chains + any kept animation frames (`#2785`).
+    public var decodedBytes: Int {
+        let first = mips.reduce(0) { $0 + $1.rgba.count }
+        if let stream = streamMotion {
+            return first + stream.decodedBytes
+        }
+        return laterMips.reduce(first) { total, chain in
+            chain.reduce(total) { $0 + $1.rgba.count }
+        }
     }
 
     fileprivate var cacheByteCost: Int {
@@ -90,7 +120,7 @@ public struct DecodedImage: Sendable, Equatable {
         let frameBytes = frames.reduce(0) { $0 + $1.rgba.count }
         return laterMips.reduce(mipBytes + frameBytes) { total, chain in
             chain.reduce(total) { $0 + $1.rgba.count }
-        }
+        } + (streamMotion?.decodedBytes ?? 0)
     }
 
     public init(
@@ -99,15 +129,19 @@ public struct DecodedImage: Sendable, Equatable {
         height: UInt32,
         mips: [ImageMipLevel],
         frames: [AnimatedImageFrame] = [],
-        loopCount: Int = 0
+        loopCount: Int = 0,
+        intrinsicSize: (width: Float, height: Float)? = nil,
+        streamMotion: StreamAnimationMotion? = nil
     ) {
         self.id = id
         self.width = width
         self.height = height
+        self.intrinsicSize = intrinsicSize
+        self.streamMotion = streamMotion
         // Hold the composited straight frames for UI clients and the prefiltered
         // chains for the atlas. Large animations retain just their first frame.
         var bytes: UInt64 = 0
-        let canAnimate = frames.count > 1 && frames.allSatisfy { frame in
+        let canAnimate = streamMotion == nil && frames.count > 1 && frames.allSatisfy { frame in
             guard let cost = Self.animationStorage(width: frame.width, height: frame.height),
                   UInt64(frame.rgba.count) == UInt64(frame.width) * UInt64(frame.height) * 4 else { return false }
             bytes += cost
@@ -190,18 +224,37 @@ public struct DecodedImage: Sendable, Equatable {
     }
 
     /// Decodes an image using the host's codecs and builds its GPU mip chain.
-    public static func decode(data: Data, id: String = UUID().uuidString, maxDimension: Int? = nil) throws -> DecodedImage {
+    public static func decode(
+        data: Data,
+        id: String = UUID().uuidString,
+        maxDimension: Int? = nil,
+        limits: ImageLimits = .new(),
+        stillOnly: Bool = false
+    ) throws -> DecodedImage {
         // Rune's native SVG renderer reads vector shapes from the supplied bytes. The
         // platform's general-purpose image loader may resolve additional image resources.
         if ImageCache.isSVGContent(data) {
             do {
-                return try ImageCache.decodeSVGThumbnail(data, id: id, maxDimension: maxDimension)
+                return try ImageCache.decodeSVGThumbnail(data, id: id, maxDimension: maxDimension, limits: limits)
             } catch let error as ImageLoadError {
                 throw ImageError(error.message)
             }
         }
+        // Pre-decode AVIF ISO-BMFF & AV1 header validation before any raster allocation (#1516, #1891, #2641).
+        if AvifLimits.isAvif(data) {
+            do {
+                _ = try AvifLimits.inspect(data, limits: limits)
+            } catch let error as ImageLoadError {
+                throw ImageError(error.message)
+            }
+        }
+        let scaleTargetPx: UInt32? = maxDimension.flatMap { $0 > 0 ? UInt32(min($0, Int(IMAGE_MAX_SIDE))) : nil }
         #if !canImport(ImageIO) || !canImport(CoreGraphics)
-        if let animation = try AnimatedPNG.decodeIfAnimated(data, id: id, maxDimension: maxDimension) {
+        if !stillOnly || limits.streamAnimationsOver != nil,
+           let animation = try AnimatedPNG.decodeIfAnimated(data, id: id, maxDimension: maxDimension) {
+            guard limits.fits(width: animation.width, height: animation.height, bytesPerPixel: 4) else {
+                throw ImageError("image exceeds pixel budget")
+            }
             return animation
         }
         #endif
@@ -212,6 +265,16 @@ public struct DecodedImage: Sendable, Equatable {
         let count = CGImageSourceGetCount(source)
         guard count > 0 else {
             throw ImageError("image contains no frames")
+        }
+
+        // Preflight header dimensions against per-load `ImageLimits` before decoding pixels.
+        if let props0 = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let pw = props0[kCGImagePropertyPixelWidth] as? Int,
+           let ph = props0[kCGImagePropertyPixelHeight] as? Int,
+           pw > 0, ph > 0 {
+            guard limits.fits(width: UInt32(pw), height: UInt32(ph), bytesPerPixel: 4) else {
+                throw ImageError("image exceeds pixel budget")
+            }
         }
 
         var loopCount = 0
@@ -230,9 +293,64 @@ public struct DecodedImage: Sendable, Equatable {
             }
         }
 
+        // GIF `ICCRGBG1` profiles are ignored by ImageIO; extract and apply them explicitly (#1991).
+        let isGif = data.starts(with: [0x47, 0x49, 0x46, 0x38])
+        let gifICCTransform: ImageICCTransform? = isGif
+            ? ImageICCTransform.extractEmbeddedProfile(from: data).flatMap(ImageICCTransform.toSRGB)
+            : nil
+
+        // Check opt-in streaming animation threshold (#2789) before decoding frames 1..
+        let capBytes = min(UInt64(LinearMipGenerator.maxDecodedBytes), limits.effectiveMaxAlloc)
+        let streamThreshold = limits.streamAnimationsOver.map { min($0, capBytes) }
+        if count > 1, let threshold = streamThreshold, let animFmt = AnimationScanner.sniff(data),
+           let scannedEnds = AnimationScanner.scanEnds(data, format: animFmt), scannedEnds.count >= 2 {
+            let firstProps = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let srcW = UInt32(max(1, firstProps?[kCGImagePropertyPixelWidth] as? Int ?? 1))
+            let srcH = UInt32(max(1, firstProps?[kCGImagePropertyPixelHeight] as? Int ?? 1))
+            let (outW, outH) = scaleTargetPx.map { LinearMipGenerator.scaledDimensions(width: srcW, height: srcH, maxPx: $0) } ?? (srcW, srcH)
+            let perFrame = max(1, UInt64(outW) * UInt64(outH) * 16 / 3)
+            let estTotal = UInt64(scannedEnds.count).multipliedReportingOverflow(by: perFrame)
+            if estTotal.overflow || estTotal.partialValue > threshold {
+                guard let img0 = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                    throw ImageError("failed to decode frame 0")
+                }
+                let w0 = img0.width, h0 = img0.height
+                guard w0 > 0, h0 > 0, limits.fits(width: UInt32(w0), height: UInt32(h0), bytesPerPixel: 4) else {
+                    throw ImageError("image exceeds pixel budget")
+                }
+                var raw0 = Array(try straightRGBA(img0, byteCount: w0 * h0 * 4))
+                gifICCTransform?.applyRGBA(&raw0)
+                let (dw, dh, scaled0) = try LinearMipGenerator.maybeDownsampleRGBA(
+                    width: UInt32(w0), height: UInt32(h0), bytes: raw0, maxPx: scaleTargetPx
+                )
+                let firstMips = generateMipChain(width: dw, height: dh, rgba: Data(scaled0))
+                let plays: UInt32? = loopCount > 0 ? UInt32(loopCount) : nil
+                let stream = StreamAnimationMotion(
+                    format: animFmt,
+                    encodedBytes: data,
+                    maxPx: scaleTargetPx,
+                    limits: limits,
+                    iccTransform: gifICCTransform,
+                    ends: scannedEnds,
+                    plays: plays
+                )
+                return DecodedImage(
+                    id: id,
+                    width: dw,
+                    height: dh,
+                    mips: firstMips,
+                    frames: [AnimatedImageFrame(decodedWidth: dw, height: dh, rgba: Data(scaled0), durationSeconds: scannedEnds[0])],
+                    loopCount: loopCount,
+                    streamMotion: stream
+                )
+            }
+        }
+
+        let decodeCount = (stillOnly && streamThreshold == nil) ? 1 : count
         var frames: [AnimatedImageFrame] = []
         var animationBytes: UInt64 = 0
         var thumbnailLimit = maxDimension.flatMap { $0 > 0 ? $0 : nil }
+        let useLinearDownsample = (stillOnly || scaleTargetPx != nil) && count == 1
         if thumbnailLimit == nil, count == 1,
            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
            let orientation = props[kCGImagePropertyOrientation] as? Int, (2...8).contains(orientation),
@@ -242,12 +360,24 @@ public struct DecodedImage: Sendable, Equatable {
             // reflections when the requested size is the original size.
             thumbnailLimit = max(width, height)
         }
-        for idx in 0..<count {
+        let eagerBudget = streamThreshold ?? capBytes
+        for idx in 0..<decodeCount {
             let cgImg: CGImage?
-            if let limit = thumbnailLimit {
+            if let limit = thumbnailLimit, !useLinearDownsample {
                 let options: [CFString: Any] = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceThumbnailMaxPixelSize: limit,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                ]
+                cgImg = CGImageSourceCreateThumbnailAtIndex(source, idx, options as CFDictionary)
+            } else if useLinearDownsample,
+                      let props = CGImageSourceCopyPropertiesAtIndex(source, idx, nil) as? [CFString: Any],
+                      let orientation = props[kCGImagePropertyOrientation] as? Int, (2...8).contains(orientation),
+                      let pw = props[kCGImagePropertyPixelWidth] as? Int,
+                      let ph = props[kCGImagePropertyPixelHeight] as? Int {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(pw, ph),
                     kCGImageSourceCreateThumbnailWithTransform: true,
                 ]
                 cgImg = CGImageSourceCreateThumbnailAtIndex(source, idx, options as CFDictionary)
@@ -260,26 +390,33 @@ public struct DecodedImage: Sendable, Equatable {
             let w = img.width
             let h = img.height
             guard w > 0, h > 0 else { throw ImageError("invalid zero-sized frame") }
-            guard w <= LinearMipGenerator.maxDecodeDimension,
-                  h <= LinearMipGenerator.maxDecodeDimension else {
-                throw ImageError("image dimensions \(w)x\(h) exceed \(LinearMipGenerator.maxDecodeDimension)px cap")
+            guard limits.fits(width: UInt32(w), height: UInt32(h), bytesPerPixel: 4) else {
+                throw ImageError("image dimensions \(w)x\(h) exceed decode limits")
             }
-            let (pixelCount, overflow1) = w.multipliedReportingOverflow(by: h)
-            let (byteCount, overflow2) = pixelCount.multipliedReportingOverflow(by: 4)
-            guard !overflow1, !overflow2, byteCount <= LinearMipGenerator.maxDecodedBytes else {
-                throw ImageError("decoded image buffer exceeds 256 MiB cap")
+            let byteCount = w * h * 4
+            var rgba = try straightRGBA(img, byteCount: byteCount)
+            if let gifICCTransform {
+                var arr = Array(rgba)
+                gifICCTransform.applyRGBA(&arr)
+                rgba = Data(arr)
             }
-            if count > 1, let cost = animationStorage(width: UInt32(w), height: UInt32(h)) {
+            var finalW = UInt32(w), finalH = UInt32(h)
+            if let targetPx = scaleTargetPx, max(finalW, finalH) > targetPx {
+                let (dw, dh, down) = try LinearMipGenerator.maybeDownsampleRGBA(
+                    width: finalW, height: finalH, bytes: Array(rgba), maxPx: targetPx
+                )
+                finalW = dw; finalH = dh; rgba = Data(down)
+            }
+            if decodeCount > 1, let cost = animationStorage(width: finalW, height: finalH) {
                 animationBytes += cost
-                if animationBytes > UInt64(LinearMipGenerator.maxDecodedBytes), let first = frames.first {
+                if animationBytes > eagerBudget, let first = frames.first {
                     frames = [first]
                     break
                 }
             }
 
-            let rgba = try straightRGBA(img, byteCount: byteCount)
             let delay = frameDelaySeconds(source: source, index: idx)
-            frames.append(AnimatedImageFrame(decodedWidth: UInt32(w), height: UInt32(h), rgba: rgba, durationSeconds: delay))
+            frames.append(AnimatedImageFrame(decodedWidth: finalW, height: finalH, rgba: rgba, durationSeconds: delay))
         }
 
         let first = frames[0]
@@ -293,24 +430,43 @@ public struct DecodedImage: Sendable, Equatable {
             loopCount: loopCount
         )
         #elseif canImport(CRuneDesktopImages) && !os(Android)
-        return try DesktopImageCodec.decode(data, id: id, maxDimension: maxDimension)
+        let decoded = try DesktopImageCodec.decode(data, id: id, maxDimension: maxDimension)
+        guard limits.fits(width: decoded.width, height: decoded.height, bytesPerPixel: 4) else {
+            throw ImageError("image exceeds pixel budget")
+        }
+        return decoded
         #else
         #if os(Android) && canImport(CRuneDesktopImages)
         do {
-            return try DesktopImageCodec.decode(data, id: id, maxDimension: maxDimension)
+            let decoded = try DesktopImageCodec.decode(data, id: id, maxDimension: maxDimension)
+            guard limits.fits(width: decoded.width, height: decoded.height, bytesPerPixel: 4) else {
+                throw ImageError("image exceeds pixel budget")
+            }
+            return decoded
         } catch where data.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
             // Android 24–29 can decode a portable PNG before a Java activity attaches.
         }
         #endif
         let decoded: PortablePNG.DecodedImage
         do {
-            decoded = try PortablePNG.decode(data, maxDimension: LinearMipGenerator.maxDecodeDimension)
+            decoded = try PortablePNG.decode(data, maxDimension: Int(limits.effectiveMaxSide))
         } catch {
             throw ImageError("Could not decode image: \(error)")
         }
-        let size = ImageThumbnail.size(width: decoded.width, height: decoded.height, maxDimension: maxDimension)
-        let rgba = ImageThumbnail.resize(Data(decoded.rgba), width: decoded.width, height: decoded.height, to: size)
-        let w = UInt32(size.width), h = UInt32(size.height)
+        guard limits.fits(width: UInt32(decoded.width), height: UInt32(decoded.height), bytesPerPixel: 4) else {
+            throw ImageError("image exceeds pixel budget")
+        }
+        var rawRGBA = decoded.rgba
+        if let icc = ImageICCTransform.extractEmbeddedProfile(from: data) {
+            ImageICCTransform.convertRGBAToSRGB(icc: icc, rgba: &rawRGBA)
+        }
+        let (w, h, scaled) = try LinearMipGenerator.maybeDownsampleRGBA(
+            width: UInt32(decoded.width),
+            height: UInt32(decoded.height),
+            bytes: rawRGBA,
+            maxPx: scaleTargetPx
+        )
+        let rgba = Data(scaled)
         return DecodedImage(id: id, width: w, height: h, mips: generateMipChain(width: w, height: h, rgba: rgba),
                             frames: [AnimatedImageFrame(width: w, height: h, rgba: rgba, durationSeconds: 0.1)])
         #endif

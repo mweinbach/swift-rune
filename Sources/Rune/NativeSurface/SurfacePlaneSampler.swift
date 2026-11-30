@@ -99,6 +99,11 @@ internal struct SurfacePlaneSampler: Sendable {
             let bottom = b + (texel(x: nextX, y: nextY) - b) * tx
             return top + (bottom - top) * ty
         }
+        func nearest(_ uv: SIMD2<Float>) -> SIMD4<Float> {
+            let x = Int(min(max((uv.x * Float(width)).rounded(.down), 0), Float(width - 1)))
+            let y = Int(min(max((uv.y * Float(height)).rounded(.down), 0), Float(height - 1)))
+            return texel(x: x, y: y)
+        }
     }
 
     private let first: Plane
@@ -106,8 +111,10 @@ internal struct SurfacePlaneSampler: Sendable {
     private let format: SurfacePixelFormat
     private let matrix: SurfaceMatrix
     private let transfer: SurfaceTransfer
+    private let srgbBlend: Bool
+    private let filter: ImageFilter
 
-    init(frame: NativeSurfaceVideoFrame, srgbBlend: Bool) throws {
+    init(frame: NativeSurfaceVideoFrame, srgbBlend: Bool, filter: ImageFilter = .linear) throws {
         let planes = try frame.bytePlanes()
         let width = Int(frame.size.0), height = Int(frame.size.1)
         let planar = frame.format == .nv12Video || frame.format == .nv12Full
@@ -115,20 +122,26 @@ internal struct SurfacePlaneSampler: Sendable {
         chroma = planar ? Plane(data: planes[1], width: width / 2, height: height / 2, channels: 2) : nil
         format = frame.format
         matrix = frame.color.matrix
-        transfer = srgbBlend ? .linear : frame.color.transfer
+        transfer = frame.color.transfer
+        self.srgbBlend = srgbBlend
+        self.filter = filter
     }
 
     private func convert(_ primary: SIMD4<Float>, chroma: SIMD4<Float>?) -> SIMD4<Float> {
         if let chroma {
-            return ByteFrame.nv12Sample(y: primary.x, cb: chroma.x, cr: chroma.y, fullRange: format == .nv12Full,
-                                        matrix: matrix, transfer: transfer)
+            let raw = ByteFrame.nv12Sample(y: primary.x, cb: chroma.x, cr: chroma.y, fullRange: format == .nv12Full,
+                                           matrix: matrix, transfer: .linear)
+            return SIMD4(ByteFrame.convertTransfer(raw.x, transfer: transfer, srgbBlend: srgbBlend),
+                         ByteFrame.convertTransfer(raw.y, transfer: transfer, srgbBlend: srgbBlend),
+                         ByteFrame.convertTransfer(raw.z, transfer: transfer, srgbBlend: srgbBlend),
+                         1.0)
         }
         let alpha = primary.w / 255
         let red = format == .bgra ? primary.z : primary.x
         let blue = format == .bgra ? primary.x : primary.z
-        return SIMD4(ByteFrame.transferToLinear(red / 255, transfer) * alpha,
-                     ByteFrame.transferToLinear(primary.y / 255, transfer) * alpha,
-                     ByteFrame.transferToLinear(blue / 255, transfer) * alpha, alpha)
+        return SIMD4(ByteFrame.convertTransfer(red / 255, transfer: transfer, srgbBlend: srgbBlend) * alpha,
+                     ByteFrame.convertTransfer(primary.y / 255, transfer: transfer, srgbBlend: srgbBlend) * alpha,
+                     ByteFrame.convertTransfer(blue / 255, transfer: transfer, srgbBlend: srgbBlend) * alpha, alpha)
     }
 
     /// Coordinates and display size are in buffer orientation, after applying the frame rotation and mirror.
@@ -140,9 +153,12 @@ internal struct SurfacePlaneSampler: Sendable {
             return convert(first.texel(x: x, y: y), chroma: chroma?.texel(x: x / 2, y: y / 2))
         }
         let divisor = SIMD2(max(1, displaySize.x), max(1, displaySize.y))
+        let uv = bufferPixel / divisor
+        if filter == .nearest {
+            return convert(first.nearest(uv), chroma: chroma?.nearest(uv))
+        }
         let tapsX = Int(min(8, max(1, (Float(first.width) / divisor.x).rounded(.up))))
         let tapsY = Int(min(8, max(1, (Float(first.height) / divisor.y).rounded(.up))))
-        let uv = bufferPixel / divisor
         var sum = SIMD4<Float>.zero
         for y in 0..<tapsY {
             for x in 0..<tapsX {

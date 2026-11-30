@@ -327,14 +327,38 @@ public struct ByteFrame: Sendable, Equatable {
 
     /// Exact transfer-to-linear helper matching `video.wgsl` `linear()`.
     public static func transferToLinear(_ c: Float, _ transfer: SurfaceTransfer) -> Float {
+        let x = min(max(c, 0.0), 1.0)
         switch transfer {
         case .linear:
-            return c
+            return x
         case .srgb:
-            return c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+            return x <= 0.04045 ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4)
         case .bt709:
-            return c < 0.081 ? (c / 4.5) : pow((c + 0.099) / 1.099, 1.0 / 0.45)
+            return x < 0.081 ? (x / 4.5) : pow((x + 0.099) / 1.099, 1.0 / 0.45)
         }
+    }
+
+    /// Converts a BT.709-encoded channel `[0, 1]` to sRGB-encoded `[0, 1]` (`srgb_encode(bt709_decode(x))`, `#1927`).
+    public static func bt709ToSRGB(_ c: Float) -> Float {
+        let lin = transferToLinear(c, .bt709)
+        let v = min(max(lin, 0.0), 1.0)
+        if v <= 0.003_130_8 {
+            return v * 12.92
+        }
+        return min(max(1.055 * pow(v, 1.0 / 2.4) - 0.055, 0.0), 1.0)
+    }
+
+    /// Evaluates channel conversion in either linear-blend (`srgbBlend == false`) or sRGB-blend
+    /// (`srgbBlend == true`) working space matching `video.wgsl` (`#1927`).
+    public static func convertTransfer(_ c: Float, transfer: SurfaceTransfer, srgbBlend: Bool) -> Float {
+        let x = min(max(c, 0.0), 1.0)
+        if srgbBlend {
+            switch transfer {
+            case .bt709: return bt709ToSRGB(x)
+            case .srgb, .linear: return x
+            }
+        }
+        return transferToLinear(x, transfer)
     }
 
     /// Synthetic bars, gradient and one-pixel text-like strokes (`native_surface::synthetic`).
@@ -587,16 +611,25 @@ public final class NativeSurface: @unchecked Sendable {
     private let retainedPlayer: Player?
     public let id: UInt64
     public let place: SurfacePlace
+    /// Sampling filter applied when scaling this surface (`ImageFilter.linear` default, `#2826`).
+    public let imageFilter: ImageFilter
 
-    private init(state: State, id: UInt64, place: SurfacePlace, retaining player: Player? = nil) {
+    private init(
+        state: State,
+        id: UInt64,
+        place: SurfacePlace,
+        imageFilter: ImageFilter = .linear,
+        retaining player: Player? = nil
+    ) {
         self.state = state
         self.id = id
         self.place = place
+        self.imageFilter = imageFilter
         self.retainedPlayer = player
     }
 
     public convenience init(id: UInt64 = UInt64.random(in: 1...UInt64.max)) {
-        self.init(state: State(), id: id, place: .centered)
+        self.init(state: State(), id: id, place: .centered, imageFilter: .linear)
     }
 
     /// Stable identity key for cache/signature correlation across `placed` shares.
@@ -604,15 +637,31 @@ public final class NativeSurface: @unchecked Sendable {
         UInt(bitPattern: ObjectIdentifier(state))
     }
 
+    /// Monotonic visible-state stamp `(key, generation)` tracked by `Presented` so quiet timers
+    /// skip unchanged presents (`NativeSurface::stamp`, `#1784`).
+    public var stamp: (UInt, UInt64) {
+        (key, generation)
+    }
+
     /// Returns a view sharing the underlying frame slot with a different placement inside its element box.
     public func placed(_ place: SurfacePlace) -> NativeSurface {
-        NativeSurface(state: state, id: id, place: place, retaining: retainedPlayer)
+        NativeSurface(state: state, id: id, place: place, imageFilter: imageFilter, retaining: retainedPlayer)
+    }
+
+    /// Returns a view sharing the underlying frame slot sampled with `filter` (`NativeSurface::filtered`, `#2826`).
+    public func filtered(_ filter: ImageFilter) -> NativeSurface {
+        NativeSurface(state: state, id: id, place: place, imageFilter: filter, retaining: retainedPlayer)
+    }
+
+    /// Alias for `filtered(_:)` matching `El.imageFilter` / `NativeSurface::with_image_filter` (`#2826`).
+    public func withImageFilter(_ filter: ImageFilter) -> NativeSurface {
+        filtered(filter)
     }
 
     /// A mounted video owns its driver through the view handle. The shared picture
     /// slot and the original handle owned by the player remain independent.
     internal func retaining(_ player: Player) -> NativeSurface {
-        NativeSurface(state: state, id: id, place: place, retaining: player)
+        NativeSurface(state: state, id: id, place: place, imageFilter: imageFilter, retaining: player)
     }
 
     /// Attaches a `Video` controller handle to this surface.

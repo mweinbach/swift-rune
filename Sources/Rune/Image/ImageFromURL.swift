@@ -4,7 +4,7 @@ import RuneRef
 import FoundationNetworking
 #endif
 
-// MARK: - Image URL Fetch, Selection, SVG Rasterization & Single-Flight Cache (`rune::image::from_url`)
+// MARK: - Image URL Fetch, Selection, SVG Rasterization & Single-Flight Cache (`rune::image::from_url`, `rune-image/src/lib.rs`)
 
 /// Decoded or rasterizable image payload returned by a URL loader (`from_url::Fetched`).
 public enum FetchedImage: Sendable, Equatable {
@@ -28,7 +28,8 @@ public final class CachedImageState: @unchecked Sendable {
     public let id: ImageId
     private let lock = NSCondition()
     private var settled = false
-    private var outcome: Result<(UInt32, UInt32), ImageLoadError>?
+    private var decodedImage: DecodedImage?
+    private var failure: DecodeFailure?
 
     init(id: ImageId) {
         self.id = id
@@ -37,8 +38,13 @@ public final class CachedImageState: @unchecked Sendable {
     var error: ImageLoadError? {
         lock.lock()
         defer { lock.unlock() }
-        if case .failure(let err) = outcome { return err }
-        return nil
+        return failure?.error
+    }
+
+    var isNotFound: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return failure?.isNotFound ?? false
     }
 
     var isReady: Bool {
@@ -47,36 +53,65 @@ public final class CachedImageState: @unchecked Sendable {
         return settled
     }
 
-    func resolve(with result: Result<DecodedImage, ImageLoadError>, into pixels: Pixels) {
+    var decoded: DecodedImage? {
         lock.lock()
-        if settled {
-            lock.unlock()
-            return
+        defer { lock.unlock() }
+        return decodedImage
+    }
+
+    /// Publishes decoded pixels BEFORE setting `settled` / waking `wait()` so neither `wait()`
+    /// nor `isReady` can observe empty pixels (`#1741`), and wakes subscribers after publishing.
+    func resolve(with result: Result<DecodedImage, DecodeFailure>, into pixels: Pixels) {
+        var didStoreMips = false
+        if case .success(let decoded) = result {
+            pixels.storeDecodedWithoutNotifying(decoded)
+            didStoreMips = true
         }
-        switch result {
-        case .success(let decoded):
-            pixels.setDecoded(decoded)
-            outcome = .success((decoded.width, decoded.height))
-        case .failure(let err):
-            outcome = .failure(err)
+        var shouldNotify = false
+        lock.lock()
+        if !settled {
+            switch result {
+            case .success(let decoded):
+                decodedImage = decoded
+                shouldNotify = didStoreMips
+            case .failure(let err):
+                failure = err
+            }
+            settled = true
+            lock.broadcast()
         }
-        settled = true
-        lock.broadcast()
         lock.unlock()
+        if shouldNotify {
+            pixels.notifyAll()
+        }
+    }
+
+    func resolve(with result: Result<DecodedImage, ImageLoadError>, into pixels: Pixels) {
+        resolve(with: result.mapError { DecodeFailure($0, isNotFound: false) }, into: pixels)
     }
 
     func wait(timeout: TimeInterval) -> Result<(UInt32, UInt32), ImageLoadError> {
         lock.lock()
         defer { lock.unlock() }
+        func currentResult() -> Result<(UInt32, UInt32), ImageLoadError>? {
+            guard settled else { return nil }
+            if let decoded = decodedImage {
+                return .success((decoded.width, decoded.height))
+            }
+            if let failure {
+                return .failure(failure.error)
+            }
+            return .failure(ImageLoadError("image decode failed"))
+        }
         #if os(WASI)
         // A synchronous wait would prevent the reactor from delivering the image.
-        return outcome ?? .failure(ImageLoadError("image is pending on the browser event loop"))
+        return currentResult() ?? .failure(ImageLoadError("image is pending on the browser event loop"))
         #else
         let deadline = Date().addingTimeInterval(timeout)
         while true {
-            if let outcome { return outcome }
+            if let res = currentResult() { return res }
             if !lock.wait(until: deadline) {
-                return outcome ?? .failure(ImageLoadError("timed out waiting for image"))
+                return currentResult() ?? .failure(ImageLoadError("timed out waiting for image"))
             }
         }
         #endif
@@ -98,16 +133,56 @@ public final class CachedImage: @unchecked Sendable {
     }
 
     public var size: (width: UInt32, height: UInt32)? {
-        let s = pixels.size
-        guard s.width > 0, s.height > 0 else { return nil }
-        return s
+        guard let decoded = state.decoded, let mip = decoded.mips.first else {
+            let s = pixels.size
+            guard s.width > 0, s.height > 0 else { return nil }
+            return s
+        }
+        return (mip.width, mip.height)
+    }
+
+    /// Intrinsic logical dimensions in CSS pixels `(width, height)`, independent of raster supersampling (`Image::intrinsic_size`, `#1951`).
+    public var intrinsicSize: (width: Float, height: Float)? {
+        guard let decoded = state.decoded else { return nil }
+        if let intrinsic = decoded.intrinsicSize {
+            return intrinsic
+        }
+        guard let mip = decoded.mips.first else { return nil }
+        return (Float(mip.width), Float(mip.height))
+    }
+
+    /// CPU bytes retained by this decoded image (mip chains + animation frames, `0` while pending or failed, `#2785`).
+    public var decodedBytes: Int {
+        state.decoded?.decodedBytes ?? 0
+    }
+
+    /// True when this image finished decoding as an animation with more than one frame (`#2785`).
+    public var isAnimated: Bool {
+        state.decoded?.isAnimated ?? false
     }
 
     public var error: ImageLoadError? { state.error }
 
+    /// True when this image finished resolving and failed specifically because the requested icon or file was not found (`#1979`).
+    public var isNotFound: Bool { state.isNotFound }
+
     public var isReady: Bool { state.isReady }
 
+    /// Reads the decoded image back as straight-alpha sRGB RGBA8 (`Image::to_rgba`, `#2315`).
+    public func toRGBA() -> (width: UInt32, height: UInt32, rgba: [UInt8])? {
+        state.decoded?.toRGBA()
+    }
+
+    /// Borrows mip-0 bytes (or straight RGBA for 2× SVGs downsampled to intrinsic size) for clipboard copy (`Image::with_copy_pixels`).
+    public func withCopyPixels<R>(_ body: (CopyPixels) -> R) -> R? {
+        state.decoded?.withCopyPixels(body)
+    }
+
     internal func resolve(with result: Result<DecodedImage, ImageLoadError>) {
+        state.resolve(with: result, into: pixels)
+    }
+
+    internal func resolveFailure(with result: Result<DecodedImage, DecodeFailure>) {
         state.resolve(with: result, into: pixels)
     }
 
@@ -119,7 +194,7 @@ public final class CachedImage: @unchecked Sendable {
     }
 }
 
-/// URL, responsive `srcset`, local file, and HTTP/`URLProtocol` image cache (`rune::ImageCache`).
+/// URL, responsive `srcset`, local file, scaled, limited, themed-icon, and HTTP/`URLProtocol` image cache (`rune::ImageCache`).
 public final class ImageCache: @unchecked Sendable {
     public typealias RemoteLoader = @Sendable (String, UInt32) async throws -> FetchedImage
 
@@ -215,8 +290,8 @@ public final class ImageCache: @unchecked Sendable {
             case .rgba(let width, let height, let data):
                 return try .success(buildMipDecoded(id: url, width: width, height: height, data: data))
             case .svg(let svgData):
-                let (w, h, rgba) = try rasterizeSVG(svgData, targetMaxSide: max(1, pixelSize))
-                return try .success(buildMipDecoded(id: url, width: w, height: h, data: rgba))
+                let (w, h, intrinsic, rgba) = try rasterizeSVGWithIntrinsic(svgData, targetMaxSide: max(1, pixelSize), limits: .new())
+                return try .success(buildMipDecoded(id: url, width: w, height: h, data: rgba, intrinsicSize: intrinsic))
             }
         } catch let err as ImageLoadError {
             if err.message.hasPrefix("\(url): ") {
@@ -251,14 +326,43 @@ public final class ImageCache: @unchecked Sendable {
         )
     }
 
-    /// Straight-alpha sRGB RGBA8, without a `sourceURLString` (`ImageCache::rgba`). Validation,
-    /// premultiplication and mips happen on the decoder threads, except for an image of at most
-    /// `INLINE_RGBA_PIXELS`, which is ready (and wakes the app once) before this returns.
+    /// Straight-alpha sRGB RGBA8, without a `sourceURLString` (`ImageCache::rgba`).
     public func rgba(width: UInt32, height: UInt32, data: [UInt8]) -> CachedImage {
         let raw = Data(data)
-        let id = ImageId.contentHash(raw)
+        var payload = Data("rune-rgba8\0".utf8)
+        var wLE = width.littleEndian, hLE = height.littleEndian
+        withUnsafeBytes(of: &wLE) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &hLE) { payload.append(contentsOf: $0) }
+        payload.append(raw)
+        let id = ImageId.contentHash(payload)
         let key = CacheKey(url: "rgba:\(width)x\(height):\(Self.hex(id))", pixelSize: max(width, height), srcset: nil)
         return requestDecode(key: key, id: id, input: .rgba(width, height, raw))
+    }
+
+    /// Populates an existing `Pixels` handle in place with linear-premultiplied mipmaps from straight RGBA8
+    /// (`ImageCache::rgba_into`, `#1907`). Latest-wins ordering per `Pixels` handle.
+    public func rgbaInto(_ target: Pixels, width: UInt32, height: UInt32, data: [UInt8]) {
+        let (pxCount, ov1) = Int(width).multipliedReportingOverflow(by: Int(height))
+        let (expected, ov2) = pxCount.multipliedReportingOverflow(by: 4)
+        guard !ov1 && !ov2 && data.count == expected else { return }
+        if width == 0 || height == 0 {
+            target.set(width: width, height: height, rgba: [])
+            return
+        }
+        guard width <= IMAGE_MAX_SIDE && height <= IMAGE_MAX_SIDE else { return }
+        let ticket = target.advanceTicket()
+        let raw = Data(data)
+        let input = ImageDecodeInput.rgba(width, height, raw)
+        #if !os(WASI)
+        if UInt64(width) * UInt64(height) <= INLINE_RGBA_PIXELS {
+            if case .success(let decoded) = input.decodeCaught(),
+               target.storeMipsIfCurrent(ticket: ticket, image: decoded) {
+                wake()
+            }
+            return
+        }
+        #endif
+        ImageDecoderPool.shared.submit(.init(pixels: target, ticket: ticket, input: input, wake: wake))
     }
 
     /// Encoded image bytes (PNG, JPEG, GIF, WebP, HEIC, AVIF, ... or SVG content, rasterized at
@@ -270,16 +374,132 @@ public final class ImageCache: @unchecked Sendable {
         return requestDecode(key: CacheKey(url: "encoded:\(Self.hex(id))", pixelSize: 0, srcset: nil), id: id, input: .encoded(bytes))
     }
 
-    /// `ImageCache::request` with an explicit id, for tests that queue a test-only input
-    /// (`Input::Panic`, `Input::Gated`).
+    /// Like `load(_:)`, enforcing caller-supplied per-load `ImageLimits` (`ImageCache::load_with_limits`, `#2641`).
+    public func loadWithLimits(_ bytes: Data, limits: ImageLimits) -> CachedImage {
+        if limits.isDefault {
+            return load(bytes)
+        }
+        var payload = Data("rune-encoded-limited\0".utf8)
+        Self.appendLimits(&payload, limits)
+        payload.append(bytes)
+        let id = ImageId.contentHash(payload)
+        return requestDecode(
+            key: CacheKey(url: "encoded-lim:\(Self.hex(id))", pixelSize: 0, srcset: nil),
+            id: id,
+            input: .encodedLimited(bytes, limits)
+        )
+    }
+
+    /// Like `load(_:)`, downsampling raster images to fit `sizePt * scale` square (first frame only for animations)
+    /// and rasterizing SVGs directly to the target pixel size while preserving `intrinsicSize` (`ImageCache::load_scaled`, `#1951`).
+    public func loadScaled(_ bytes: Data, sizePt: Float, scale: Float) -> CachedImage {
+        let maxPx = Self.scaledPixels(sizePt: sizePt, scale: scale)
+        var payload = Data("rune-encoded-scaled\0".utf8)
+        var pxLE = maxPx.littleEndian
+        withUnsafeBytes(of: &pxLE) { payload.append(contentsOf: $0) }
+        payload.append(bytes)
+        let id = ImageId.contentHash(payload)
+        return requestDecode(
+            key: CacheKey(url: "encoded-scaled:\(Self.hex(id))", pixelSize: maxPx, srcset: nil),
+            id: id,
+            input: .encodedScaled(bytes, maxPx)
+        )
+    }
+
+    /// Like `loadScaled`, enforcing caller-supplied per-load `ImageLimits` (including opt-in `streamAnimationsOver`, `#2641`, `#2789`).
+    public func loadScaledWithLimits(_ bytes: Data, sizePt: Float, scale: Float, limits: ImageLimits) -> CachedImage {
+        if limits.isDefault {
+            return loadScaled(bytes, sizePt: sizePt, scale: scale)
+        }
+        let maxPx = Self.scaledPixels(sizePt: sizePt, scale: scale)
+        var payload = Data("rune-encoded-scaled-limited\0".utf8)
+        var pxLE = maxPx.littleEndian
+        withUnsafeBytes(of: &pxLE) { payload.append(contentsOf: $0) }
+        Self.appendLimits(&payload, limits)
+        payload.append(bytes)
+        let id = ImageId.contentHash(payload)
+        return requestDecode(
+            key: CacheKey(url: "encoded-scaled-lim:\(Self.hex(id))", pixelSize: maxPx, srcset: nil),
+            id: id,
+            input: .encodedScaledLimited(bytes, maxPx, limits)
+        )
+    }
+
+    /// SVG or SVGZ bytes rasterized to fit `sizePt` points square at `scale` (`ImageCache::svg`).
+    public func svg(_ bytes: Data, sizePt: Float, scale: Float) -> CachedImage {
+        let px = Self.iconPixels(sizePt: sizePt, scale: scale)
+        var payload = Data("rune-svg\0".utf8)
+        var pxLE = px.littleEndian
+        withUnsafeBytes(of: &pxLE) { payload.append(contentsOf: $0) }
+        payload.append(bytes)
+        let id = ImageId.contentHash(payload)
+        return requestDecode(
+            key: CacheKey(url: "svg:\(Self.hex(id))", pixelSize: px, srcset: nil),
+            id: id,
+            input: .svg(bytes, px)
+        )
+    }
+
+    /// Bytes with a MIME type: `image/svg+xml` rasterizes like `svg`, anything else decodes like `load` (`ImageCache::load_mime`).
+    public func loadMime(_ bytes: Data, mime: String, sizePt: Float, scale: Float) -> CachedImage {
+        let essence = mime.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) ?? ""
+        if essence.caseInsensitiveCompare("image/svg+xml") == .orderedSame {
+            return svg(bytes, sizePt: sizePt, scale: scale)
+        }
+        return load(bytes)
+    }
+
+    /// Loads an image file off-thread, distinguishing missing files via `CachedImage.isNotFound` (`ImageCache::file`).
+    public func file(_ path: URL, sizePt: Float, scale: Float) -> CachedImage {
+        let px = Self.iconPixels(sizePt: sizePt, scale: scale)
+        var payload = Data("rune-file\0".utf8)
+        payload.append(Data(path.path.utf8))
+        payload.append(0)
+        var pxLE = px.littleEndian
+        withUnsafeBytes(of: &pxLE) { payload.append(contentsOf: $0) }
+        let id = ImageId.contentHash(payload)
+        return requestDecode(
+            key: CacheKey(url: "file:\(Self.hex(id))", pixelSize: px, srcset: nil),
+            id: id,
+            input: .file(path, px),
+            sourceURL: path.path
+        )
+    }
+
+    /// Looks up a Linux freedesktop themed icon by fallback `names` (`ImageCache::themed_icon`, `#1979`).
+    public func themedIcon(names: [String], theme: String? = nil, sizePt: Float, scale: Float) -> CachedImage {
+        let (nominalPx, scaleInt, rasterPx) = FreedesktopIconTheme.dims(sizePt: sizePt, scale: scale)
+        let id = Self.themedIconId(names: names, theme: theme, nominalPx: nominalPx, scaleInt: scaleInt, rasterPx: rasterPx)
+        return requestDecode(
+            key: CacheKey(url: "themed:\(Self.hex(id))", pixelSize: rasterPx, srcset: nil),
+            id: id,
+            input: .themedIcon(names: names, theme: theme, nominalPx: nominalPx, scale: scaleInt, rasterPx: rasterPx, dataDirs: nil)
+        )
+    }
+
+    /// Test helper: `themedIcon` with injected `dataDirs` so freedesktop theme resolution is testable on macOS/Windows.
+    internal func themedIconIn(names: [String], theme: String?, sizePt: Float, scale: Float, dataDirs: [URL]) -> CachedImage {
+        let (nominalPx, scaleInt, rasterPx) = FreedesktopIconTheme.dims(sizePt: sizePt, scale: scale)
+        var payload = Data(Self.themedIconId(names: names, theme: theme, nominalPx: nominalPx, scaleInt: scaleInt, rasterPx: rasterPx).bytes)
+        payload.append(Data("\0dirs\0".utf8))
+        for d in dataDirs {
+            payload.append(Data(d.path.utf8))
+            payload.append(0)
+        }
+        let id = ImageId.contentHash(payload)
+        return requestDecode(
+            key: CacheKey(url: "themed-in:\(Self.hex(id))", pixelSize: rasterPx, srcset: nil),
+            id: id,
+            input: .themedIcon(names: names, theme: theme, nominalPx: nominalPx, scale: scaleInt, rasterPx: rasterPx, dataDirs: dataDirs)
+        )
+    }
+
+    /// `ImageCache::request` with an explicit id, for tests that queue a test-only input (`Panic`, `Gated`, `Hook`).
     internal func request(id: ImageId, input: ImageDecodeInput) -> CachedImage {
         requestDecode(key: CacheKey(url: "id:\(Self.hex(id))", pixelSize: 0, srcset: nil), id: id, input: input)
     }
 
-    /// `ImageCache::request_set` for decoded inputs: a cache hit hands back the live entry and
-    /// does not wake; a small straight RGBA image finishes inline and wakes once before
-    /// returning; anything else queues on the process's decoder threads, which wake on finish.
-    private func requestDecode(key: CacheKey, id: ImageId, input: ImageDecodeInput) -> CachedImage {
+    private func requestDecode(key: CacheKey, id: ImageId, input: ImageDecodeInput, sourceURL: String? = nil) -> CachedImage {
         lock.lock()
         entries = entries.filter { $0.value.state != nil }
         if let existing = entries[key] {
@@ -295,15 +515,13 @@ public final class ImageCache: @unchecked Sendable {
             }
         }
         let pixels = Pixels()
+        if let sourceURL { pixels.setSourceURL(sourceURL) }
         let handle = CachedImage(id: id, pixels: pixels)
         entries[key] = WeakEntry(handle: handle, state: handle.state, pixels: pixels)
-        // A small straight RGBA image (a 16 pt tile at 2x) is ready at once: its mips take
-        // microseconds, less than handing it to a decoder, and the view that asked for it draws it
-        // in the same frame rather than a placeholder first. It still wakes the app once, as a
-        // decoded one does: a caller outside a view's build (an overlay's state, a poll) is
-        // redrawn by that wake alone.
         if let count = input.rgbaPixelCount, count <= INLINE_RGBA_PIXELS {
-            handle.resolve(with: input.decodeCaught())
+            if let result = input.decodeCaught() {
+                handle.resolveFailure(with: result)
+            }
             lock.unlock()
             wake()
             return handle
@@ -317,23 +535,105 @@ public final class ImageCache: @unchecked Sendable {
         id.bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Decodes `ImageCache.load` bytes: SVG content rasterizes at twice its own size, anything
-    /// else through the platform codecs (`image.rs` `decode`).
-    static func decodeEncoded(_ bytes: Data) -> Result<DecodedImage, ImageLoadError> {
+    private static func appendLimits(_ payload: inout Data, _ limits: ImageLimits) {
+        var s = limits.effectiveMaxSide.littleEndian
+        var p = min(limits.maxPixels, IMAGE_MAX_PIXELS).littleEndian
+        var a = limits.effectiveMaxAlloc.littleEndian
+        withUnsafeBytes(of: &s) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &p) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &a) { payload.append(contentsOf: $0) }
+        if let stream = limits.streamAnimationsOver {
+            payload.append(1)
+            var st = min(stream, IMAGE_MAX_ALLOC).littleEndian
+            withUnsafeBytes(of: &st) { payload.append(contentsOf: $0) }
+        } else {
+            payload.append(0)
+        }
+    }
+
+    private static func themedIconId(names: [String], theme: String?, nominalPx: UInt32, scaleInt: UInt32, rasterPx: UInt32) -> ImageId {
+        var payload = Data("rune-themed-icon\0".utf8)
+        var count = UInt64(names.count).littleEndian
+        withUnsafeBytes(of: &count) { payload.append(contentsOf: $0) }
+        for n in names {
+            payload.append(Data(n.utf8)); payload.append(0)
+        }
+        if let theme {
+            payload.append(1); payload.append(Data(theme.utf8)); payload.append(0)
+        } else {
+            payload.append(0)
+        }
+        var nLE = nominalPx.littleEndian, sLE = scaleInt.littleEndian, rLE = rasterPx.littleEndian
+        withUnsafeBytes(of: &nLE) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &sLE) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &rLE) { payload.append(contentsOf: $0) }
+        return ImageId.contentHash(payload)
+    }
+
+    /// Decodes `ImageCache.load*` bytes with optional `maxPx`, `ImageLimits`, and cancellation check.
+    static func decodeEncoded(
+        _ bytes: Data,
+        maxPx: UInt32? = nil,
+        limits: ImageLimits = .new(),
+        alive: () -> Bool = { true }
+    ) -> Result<DecodedImage, DecodeFailure>? {
+        guard alive() else { return nil }
         do {
             if isSVGContent(bytes) {
-                let (w, h, rgba) = try rasterizeSVG(bytes, targetMaxSide: 0)
-                return try .success(buildMipDecoded(id: "image", width: w, height: h, data: rgba))
+                let (w, h, intrinsic, rgba) = try rasterizeSVGWithIntrinsic(bytes, targetMaxSide: maxPx ?? 0, limits: limits)
+                guard alive() else { return nil }
+                return try .success(buildMipDecoded(id: "image", width: w, height: h, data: rgba, intrinsicSize: intrinsic))
             }
-            let decoded = try DecodedImage.decode(data: bytes, id: "image", maxDimension: Int(IMAGE_MAX_SIDE))
-            guard decoded.width <= IMAGE_MAX_SIDE, decoded.height <= IMAGE_MAX_SIDE else {
-                return .failure(ImageLoadError("image dimensions exceed \(IMAGE_MAX_SIDE)"))
+            let stillOnly = (maxPx != nil && limits.streamAnimationsOver == nil)
+            let decoded = try DecodedImage.decode(
+                data: bytes,
+                id: "image",
+                maxDimension: maxPx.map { Int($0) } ?? Int(limits.effectiveMaxSide),
+                limits: limits,
+                stillOnly: stillOnly
+            )
+            guard alive() else { return nil }
+            guard limits.fits(width: decoded.width, height: decoded.height, bytesPerPixel: 4) else {
+                return .failure(DecodeFailure("image dimensions exceed \(limits.effectiveMaxSide)"))
             }
             return .success(decoded)
         } catch let err as ImageLoadError {
-            return .failure(err)
+            return .failure(DecodeFailure(err, isNotFound: false))
         } catch {
-            return .failure(ImageLoadError(String(describing: error)))
+            return .failure(DecodeFailure(String(describing: error), isNotFound: false))
+        }
+    }
+
+    static func decodeLocalFile(_ url: URL, pixelSize: UInt32, alive: () -> Bool) -> Result<DecodedImage, DecodeFailure>? {
+        guard alive() else { return nil }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            return .failure(.notFound("\(url.path): file not found"))
+        }
+        do {
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            guard let fileType = attrs[.type] as? FileAttributeType, fileType == .typeRegular else {
+                return .failure(DecodeFailure("\(url.path): not a regular file", isNotFound: false))
+            }
+            if let fileSize = (attrs[.size] as? NSNumber)?.uint64Value, fileSize > IMAGE_MAX_ALLOC {
+                return .failure(DecodeFailure("\(url.path): file is too large", isNotFound: false))
+            }
+            let data = try Data(contentsOf: url)
+            guard alive() else { return nil }
+            if UInt64(data.count) > IMAGE_MAX_ALLOC {
+                return .failure(DecodeFailure("\(url.path): file is too large", isNotFound: false))
+            }
+            let ext = url.pathExtension.lowercased()
+            if ext == "svg" || ext == "svgz" || isSVGContent(data) {
+                let (w, h, intrinsic, rgba) = try rasterizeSVGWithIntrinsic(data, targetMaxSide: pixelSize, limits: .new())
+                guard alive() else { return nil }
+                return try .success(buildMipDecoded(id: url.path, width: w, height: h, data: rgba, intrinsicSize: intrinsic))
+            }
+            return decodeEncoded(data, maxPx: nil, limits: .new(), alive: alive)
+        } catch let err as ImageLoadError {
+            return .failure(DecodeFailure(err, isNotFound: false))
+        } catch {
+            return .failure(DecodeFailure("\(url.path): \(error.localizedDescription)", isNotFound: false))
         }
     }
 
@@ -439,6 +739,12 @@ public final class ImageCache: @unchecked Sendable {
         switch Self.filePath(for: url) {
         case .success(let path):
             do {
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: path) else {
+                    handle.resolveFailure(with: .failure(.notFound("\(url): file not found")))
+                    wake()
+                    return
+                }
                 let data = try Data(contentsOf: URL(fileURLWithPath: path))
                 #if os(WASI)
                 if BrowserImageCodec.enabled {
@@ -518,7 +824,13 @@ public final class ImageCache: @unchecked Sendable {
         return decoded
     }
 
-    private static func buildMipDecoded(id: String, width: UInt32, height: UInt32, data: Data) throws -> DecodedImage {
+    internal static func buildMipDecoded(
+        id: String,
+        width: UInt32,
+        height: UInt32,
+        data: Data,
+        intrinsicSize: (width: Float, height: Float)? = nil
+    ) throws -> DecodedImage {
         guard width > 0, height > 0 else {
             throw ImageLoadError("image dimensions must be non-zero")
         }
@@ -536,38 +848,32 @@ public final class ImageCache: @unchecked Sendable {
             height: height,
             mips: mips,
             frames: [AnimatedImageFrame(width: width, height: height, rgba: data, durationSeconds: 0)],
-            loopCount: 0
+            loopCount: 0,
+            intrinsicSize: intrinsicSize
         )
     }
 
     /// Media thumbnails use the intrinsic viewport and only shrink it to the requested limit.
-    /// The image cache separately requests its pixel size or the upstream 2× default.
-    static func decodeSVGThumbnail(_ encoded: Data, id: String, maxDimension: Int?) throws -> DecodedImage {
+    static func decodeSVGThumbnail(_ encoded: Data, id: String, maxDimension: Int?, limits: ImageLimits = .new()) throws -> DecodedImage {
         let limit = maxDimension.flatMap { $0 > 0 ? min($0, Int(IMAGE_MAX_SIDE)) : nil } ?? Int(IMAGE_MAX_SIDE)
-        let (w, h, rgba) = try rasterizeSVG(encoded, targetMaxSide: 0, intrinsicScale: 1, intrinsicLimit: limit)
-        return try buildMipDecoded(id: id, width: w, height: h, data: rgba)
+        let (w, h, intrinsic, rgba) = try rasterizeSVGWithIntrinsic(encoded, targetMaxSide: 0, intrinsicScale: 1, intrinsicLimit: limit, limits: limits)
+        return try buildMipDecoded(id: id, width: w, height: h, data: rgba, intrinsicSize: intrinsic)
+    }
+
+    /// Rasterizes an SVG scaled to fit `px` square (`rune_image::svg_rgba`).
+    public static func svgRgba(_ bytes: Data, px: UInt32) throws -> (width: UInt32, height: UInt32, rgba: [UInt8]) {
+        let (w, h, _, data) = try rasterizeSVGWithIntrinsic(bytes, targetMaxSide: px, limits: .new())
+        return (w, h, Array(data))
     }
 
     /// Rasterizes an SVG centre-cropped to fill a `px × px` square (`object-fit: cover`),
     /// returning straight-alpha sRGB RGBA8 bytes (`rune::image::svg_rgba_cover`, `#1162`).
     public static func svgRgbaCover(_ bytes: Data, px: UInt32) throws -> [UInt8] {
-        guard px >= 1 && px <= 4096 else {
+        guard px >= 1 && px <= ImageSVGSecurity.maxSVGSide else {
             throw ImageLoadError("invalid SVG raster size")
         }
-        guard bytes.count <= 32 << 20 else { throw ImageLoadError("SVG is too large") }
-        let data: Data
-        if bytes.starts(with: [0x1f, 0x8b]) {
-            do {
-                data = try PortablePNG.gunzip(bytes, maximumSize: LinearMipGenerator.maxDecodedBytes)
-            } catch {
-                throw ImageLoadError("invalid SVGZ: \(error)")
-            }
-        } else {
-            data = bytes
-        }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw ImageLoadError("SVG is not valid UTF-8")
-        }
+        var subCount = 0
+        let text = try ImageSVGSecurity.prepareSVGText(bytes, maxBytes: ImageSVGSecurity.maxSVGBytes, subDepth: 0, subCount: &subCount)
         guard let rootStart = text.range(of: "<svg"),
               let tagEnd = text[rootStart.upperBound...].firstIndex(of: ">"),
               text[rootStart.lowerBound...tagEnd].hasSuffix("/>") || text[tagEnd...].contains("</svg>") else {
@@ -610,22 +916,15 @@ public final class ImageCache: @unchecked Sendable {
         return SVGIconRenderer.rasterize(drawing, width: Int(px), height: Int(px), transform: transform, currentColor: .black)
     }
 
-    private static func rasterizeSVG(_ encoded: Data, targetMaxSide: UInt32,
-                                     intrinsicScale: Double = 2, intrinsicLimit: Int = 4096) throws -> (UInt32, UInt32, Data) {
-        guard encoded.count <= 32 << 20 else { throw ImageLoadError("SVG is too large") }
-        let data: Data
-        if encoded.starts(with: [0x1f, 0x8b]) {
-            do {
-                data = try PortablePNG.gunzip(encoded, maximumSize: LinearMipGenerator.maxDecodedBytes)
-            } catch {
-                throw ImageLoadError("invalid SVGZ: \(error)")
-            }
-        } else {
-            data = encoded
-        }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw ImageLoadError("SVG is not valid UTF-8")
-        }
+    internal static func rasterizeSVGWithIntrinsic(
+        _ encoded: Data,
+        targetMaxSide: UInt32,
+        intrinsicScale: Double = 2,
+        intrinsicLimit: Int = Int(ImageSVGSecurity.maxSVGSide),
+        limits: ImageLimits = .new()
+    ) throws -> (UInt32, UInt32, (width: Float, height: Float), Data) {
+        var subCount = 0
+        let text = try ImageSVGSecurity.prepareSVGText(encoded, maxBytes: ImageSVGSecurity.maxSVGBytes, subDepth: 0, subCount: &subCount)
         guard let rootStart = text.range(of: "<svg"),
               let tagEnd = text[rootStart.upperBound...].firstIndex(of: ">"),
               text[rootStart.lowerBound...tagEnd].hasSuffix("/>") || text[tagEnd...].contains("</svg>") else {
@@ -655,13 +954,19 @@ public final class ImageCache: @unchecked Sendable {
         guard viewportWidth.isFinite, viewportHeight.isFinite, viewportWidth > 0, viewportHeight > 0 else {
             throw ImageLoadError("invalid SVG dimensions")
         }
+        let intrinsic = (Float(viewportWidth), Float(viewportHeight))
         let longest = max(viewportWidth, viewportHeight)
-        let side = targetMaxSide == 0
+        let cappedTarget = targetMaxSide == 0
             ? min(max((longest * intrinsicScale).rounded(.up), 1), Double(intrinsicLimit))
-            : Double(targetMaxSide)
-        guard side <= Double(IMAGE_MAX_SIDE) else { throw ImageLoadError("SVG rasterized size exceeds \(IMAGE_MAX_SIDE)") }
-        let outW = max(1, Int((viewportWidth / longest * side).rounded()))
-        let outH = max(1, Int((viewportHeight / longest * side).rounded()))
+            : Double(min(targetMaxSide, ImageSVGSecurity.maxSVGSide))
+        guard cappedTarget <= Double(IMAGE_MAX_SIDE) else {
+            throw ImageLoadError("SVG rasterized size exceeds \(IMAGE_MAX_SIDE)")
+        }
+        let outW = max(1, Int((viewportWidth / longest * cappedTarget).rounded()))
+        let outH = max(1, Int((viewportHeight / longest * cappedTarget).rounded()))
+        guard limits.fits(width: UInt32(outW), height: UInt32(outH), bytesPerPixel: 4) else {
+            throw ImageLoadError("SVG exceeds decoded pixel budget")
+        }
         let box = viewBox ?? (0, 0, viewportWidth, viewportHeight)
         let aspect = (attribute("preserveAspectRatio") ?? "").split(whereSeparator: { $0.isWhitespace })
         let align = aspect.first ?? "xMidYMid"
@@ -683,7 +988,7 @@ public final class ImageCache: @unchecked Sendable {
         }
         let drawing = SVGIconRenderer.parseBody(String(text[rootStart.lowerBound...]), defaultFill: "black")
         let bytes = SVGIconRenderer.rasterize(drawing, width: outW, height: outH, transform: transform, currentColor: .black)
-        return (UInt32(outW), UInt32(outH), Data(bytes))
+        return (UInt32(outW), UInt32(outH), intrinsic, Data(bytes))
     }
 
     private static func svgLength(_ raw: String?) -> Double? {
@@ -696,8 +1001,15 @@ public final class ImageCache: @unchecked Sendable {
     }
 
     private static func iconPixels(sizePt: Float, scale: Float) -> UInt32 {
-        let px = (max(1.0, sizePt) * max(1.0, scale)).rounded()
-        return max(1, UInt32(px))
+        let px = (sizePt * scale).rounded(.up)
+        guard px.isFinite else { return 1 }
+        return UInt32(min(max(px, 1.0), 1024.0))
+    }
+
+    private static func scaledPixels(sizePt: Float, scale: Float) -> UInt32 {
+        let px = (sizePt * scale).rounded(.up)
+        guard px.isFinite else { return 1 }
+        return UInt32(min(max(px, 1.0), Float(IMAGE_MAX_SIDE)))
     }
 
     private static func percentDecodeUTF8(_ input: String) -> String? {

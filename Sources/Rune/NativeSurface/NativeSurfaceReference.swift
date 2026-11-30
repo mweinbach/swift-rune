@@ -10,20 +10,25 @@ internal enum NativeSurfaceReference {
         let sampler: SurfacePlaneSampler
     }
 
+    private struct SourceKey: Hashable {
+        let key: UInt
+        let filter: ImageFilter
+    }
+
     static func capture(_ draws: [SurfaceDraw], srgbBlend: Bool) throws -> [RefSurfaceDraw] {
-        var sources: [UInt: Source] = [:]
+        var sources: [SourceKey: Source] = [:]
         var result: [RefSurfaceDraw] = []
         result.reserveCapacity(draws.count)
         for draw in draws where draw.rect.z > 0 && draw.rect.w > 0 {
-            let key = draw.surface.key
+            let sourceKey = SourceKey(key: draw.surface.key, filter: draw.surface.imageFilter)
             let source: Source
-            if let existing = sources[key] {
+            if let existing = sources[sourceKey] {
                 source = existing
             } else {
                 guard let snapshot = draw.surface.renderSnapshot() else { continue }
                 let sampler: SurfacePlaneSampler
                 do {
-                    sampler = try SurfacePlaneSampler(frame: snapshot.frame, srgbBlend: srgbBlend)
+                    sampler = try SurfacePlaneSampler(frame: snapshot.frame, srgbBlend: srgbBlend, filter: draw.surface.imageFilter)
                 } catch {
                     #if os(Windows)
                     if case .shared = snapshot.frame.source {
@@ -37,7 +42,7 @@ internal enum NativeSurfaceReference {
                 if case .shared = snapshot.frame.source { draw.surface.setLastError(nil) }
                 #endif
                 source = Source(frame: snapshot.frame, mirrored: snapshot.mirrored, sampler: sampler)
-                sources[key] = source
+                sources[sourceKey] = source
             }
             let placement = Placement(draw: draw, frame: source.frame, mirrored: source.mirrored)
             let sampler = source.sampler
@@ -73,7 +78,7 @@ internal enum NativeSurfaceReference {
             fade = draw.fade
             fadeOrigin = draw.fadeOrigin
             opacity = draw.opacity
-            let (width, offset) = unpackFade(draw.clipFade)
+            let (width, offset) = unpackSurfaceFade(draw.clipFade)
             let clipRadii = unpackClipRadii(draw.clipFade.w)
             clip = CpuBootShade.Clip(rect: draw.clip, fadeWidth: width, fadeOffset: offset,
                                      radii: clipRadii == .zero ? nil : clipRadii)

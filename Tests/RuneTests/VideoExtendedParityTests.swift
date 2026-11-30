@@ -1683,7 +1683,8 @@ struct VideoRuntimeExtendedParityTests {
         #expect(m.frameIndex(at: 0.25) == 1)
         #expect(m.frameIndex(at: 1.0) == 3)
         #expect(m.frameIndex(at: -1.0) == 0)
-        #expect(m.frameIndex(at: .infinity) == 3)
+        // Upstream `video/mod.rs` sanitizes all non-finite timestamps (.infinity, .nan) to 0.0.
+        #expect(m.frameIndex(at: .infinity) == 0)
         #expect(m.frameIndex(at: .nan) == 0)
         let longClip = VideoMeta(duration: Double.greatestFiniteMagnitude)
         #expect(longClip.frameCount == Int64.max)

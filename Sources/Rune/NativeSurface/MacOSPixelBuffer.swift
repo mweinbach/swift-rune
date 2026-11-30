@@ -163,18 +163,28 @@ public final class CoreVideoPixelBuffer: @unchecked Sendable {
         }
     }
 
+    /// Parses a CoreVideo `kCVImageBufferYCbCrMatrixKey` attachment string into `SurfaceMatrix`.
+    /// Accepts `"YCbCrMatrix#5"` (BT.470BG / BT.601-7 625) and `"YCbCrMatrix#6"` (SMPTE 170M /
+    /// BT.601-7 525) in addition to `kCVImageBufferYCbCrMatrix_ITU_R_601_4` as BT.601 (`#1517`).
+    public static func parseYCbCrMatrixAttachment(_ value: String?, width: Int, height: Int) -> SurfaceMatrix {
+        if let m = value {
+            if m == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
+                || m == "YCbCrMatrix#5"
+                || m == "YCbCrMatrix#6" {
+                return .bt601
+            } else if m == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) {
+                return .bt709
+            }
+        }
+        return (width < 1280 && height < 720) ? .bt601 : .bt709
+    }
+
     public func colorInfo() -> SurfaceColorInfo {
         let w = CVPixelBufferGetWidth(cvBuffer)
         let h = CVPixelBufferGetHeight(cvBuffer)
 
-        var matrix: SurfaceMatrix = (w < 1280 && h < 720) ? .bt601 : .bt709
-        if let m = CVBufferCopyAttachment(cvBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String {
-            if m == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
-                matrix = .bt601
-            } else if m == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) {
-                matrix = .bt709
-            }
-        }
+        let rawMatrix = CVBufferCopyAttachment(cvBuffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        let matrix = Self.parseYCbCrMatrixAttachment(rawMatrix, width: w, height: h)
 
         var transfer: SurfaceTransfer = .bt709
         if CVPixelBufferGetPixelFormatType(cvBuffer) == kCVPixelFormatType_32BGRA {
