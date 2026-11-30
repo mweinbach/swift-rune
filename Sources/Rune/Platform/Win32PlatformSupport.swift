@@ -970,9 +970,13 @@ public enum Win32Placement {
         scale: Double,
         borders: Borders
     ) -> (Int32, Int32) {
-        let cw = Int32(max((Double(size.0) * scale).rounded(), 1.0))
-        let ch = Int32(max((Double(size.1) * scale).rounded(), 1.0))
-        return (max(cw + borders.left + borders.right, 1), max(ch + borders.top + borders.bottom, 1))
+        let s = (scale.isFinite && scale > 0) ? scale : 1.0
+        let rawW = size.0.isFinite ? (Double(size.0) * s).rounded() : 1.0
+        let rawH = size.1.isFinite ? (Double(size.1) * s).rounded() : 1.0
+        let cw = Int32(min(max(rawW, 1.0), Double(Int32.max)))
+        let ch = Int32(min(max(rawH, 1.0), Double(Int32.max)))
+        return (max(cw.addingReportingOverflow(borders.left + borders.right).partialValue, 1),
+                max(ch.addingReportingOverflow(borders.top + borders.bottom).partialValue, 1))
     }
 
     private static func pinsRight(_ anchor: ResizeAnchor) -> Bool {
@@ -999,6 +1003,18 @@ public enum Win32Placement {
         visible: [Int32],
         anchor: ResizeAnchor
     ) -> WindowPosPlan {
+        guard current.count == 4, visible.count == 4 else {
+            let x = current.count > 0 ? current[0] : 0
+            let y = current.count > 1 ? current[1] : 0
+            let cx = current.count > 2 ? max(current[2], 1) : 1
+            let cy = current.count > 3 ? max(current[3], 1) : 1
+            return WindowPosPlan(
+                x: x, y: y, cx: cx, cy: cy,
+                flags: swpNoZOrder | swpNoActivate | swpNoOwnerZOrder | swpNoMove | swpNoSize,
+                moved: false, resized: false,
+                contentSize: nil
+            )
+        }
         let cur = current.map(Float.init)
         let vis = visible.map(Float.init)
         let minO = (Float(max(minOuter.0, 0)), Float(max(minOuter.1, 0)))
@@ -1072,8 +1088,16 @@ public enum Win32Placement {
     }
 
     public static func rescaled(size: (UInt32, UInt32), from: Double, to: Double) -> (UInt32, UInt32) {
-        let w = UInt32((Double(size.0) / from * to).rounded())
-        let h = UInt32((Double(size.1) / from * to).rounded())
+        guard from.isFinite && from > 0 && to.isFinite && to > 0 else {
+            return size
+        }
+        let rawW = (Double(size.0) / from * to).rounded()
+        let rawH = (Double(size.1) / from * to).rounded()
+        guard rawW.isFinite && rawH.isFinite else {
+            return size
+        }
+        let w = UInt32(min(max(rawW, 0.0), Double(UInt32.max)))
+        let h = UInt32(min(max(rawH, 0.0), Double(UInt32.max)))
         return (w, h)
     }
 

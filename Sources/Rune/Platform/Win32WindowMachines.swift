@@ -1299,48 +1299,103 @@ public enum Win32UiaFocus {
         }
     }
 
-    /// Handles re-entrant Win32 focus/activation messages by flagging `reconcilePending`
-    /// while the adapter borrow is busy and draining reconciliations once it exits.
-    public struct ReentrantController: Sendable, Equatable {
-        public private(set) var focus: HostFocus
-        public private(set) var busy: Bool = false
-        public private(set) var reconcilePending: Bool = false
+    /// Handles re-entrant Win32 focus/activation messages (matching upstream `Rc<SharedState>` /
+    /// `RefCell<State>`) by keeping `busy == true` across adapter mutation so any nested focus
+    /// message flags `reconcilePending` and drains via live state reconciliation once the borrow ends.
+    public final class ReentrantController: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _focus: HostFocus
+        private var _busy: Bool = false
+        private var _reconcilePending: Bool = false
+
+        public var focus: HostFocus { lock.withLock { _focus } }
+        public var busy: Bool { lock.withLock { _busy } }
+        public var reconcilePending: Bool { lock.withLock { _reconcilePending } }
 
         public init(initial: NativeFocus) {
-            self.focus = .fromNative(initial)
+            self._focus = .fromNative(initial)
         }
 
-        public mutating func apply(
+        public func apply(
             event: FocusEvent,
             sample: () -> NativeFocus,
             onUpdate: (Bool) -> Void
         ) {
-            if busy {
-                reconcilePending = true
-                return
+            let entered: Bool = lock.withLock {
+                if _busy {
+                    _reconcilePending = true
+                    return false
+                }
+                _busy = true
+                return true
             }
-            busy = true
-            let effects = Win32UiaFocus.step(state: &focus, event: event)
-            busy = false
+            guard entered else { return }
+            let effects = lock.withLock { Win32UiaFocus.step(state: &_focus, event: event) }
+            // Keep `busy == true` during adapter mutation so synchronous nested focus messages
+            // observe the active borrow, record `reconcilePending = true`, and avoid re-entering.
             for eff in effects {
                 if case .updateAdapter(let focused) = eff {
                     onUpdate(focused)
                 }
             }
-            while reconcilePending {
-                reconcilePending = false
-                if busy {
-                    reconcilePending = true
-                    return
+            lock.withLock { _busy = false }
+            flushPending(sample: sample, onUpdate: onUpdate)
+        }
+
+        /// Executes `body` while holding the adapter borrow (`busy == true`, matching upstream
+        /// `update_with` / `adapter.update_if_active`). Any nested `apply(...)` during `body`
+        /// marks `reconcilePending = true` and is reconciled once `body` completes.
+        @discardableResult
+        public func withBusyAdapter(
+            sample: () -> NativeFocus,
+            onUpdate: (Bool) -> Void,
+            body: () -> Void
+        ) -> Bool {
+            let entered: Bool = lock.withLock {
+                if _busy {
+                    _reconcilePending = true
+                    return false
                 }
-                busy = true
-                let recEffects = Win32UiaFocus.step(state: &focus, event: .reconcile(sample()))
-                busy = false
-                for eff in recEffects {
+                _busy = true
+                return true
+            }
+            guard entered else { return false }
+            body()
+            lock.withLock { _busy = false }
+            flushPending(sample: sample, onUpdate: onUpdate)
+            return true
+        }
+
+        public func flushPending(
+            sample: () -> NativeFocus,
+            onUpdate: (Bool) -> Void
+        ) {
+            while true {
+                let pending: Bool = lock.withLock {
+                    guard _reconcilePending else { return false }
+                    _reconcilePending = false
+                    return true
+                }
+                guard pending else { return }
+                let native = sample()
+                let entered: Bool = lock.withLock {
+                    if _busy {
+                        _reconcilePending = true
+                        return false
+                    }
+                    _busy = true
+                    return true
+                }
+                guard entered else { return }
+                let effects = lock.withLock {
+                    Win32UiaFocus.step(state: &_focus, event: .reconcile(native))
+                }
+                for eff in effects {
                     if case .updateAdapter(let focused) = eff {
                         onUpdate(focused)
                     }
                 }
+                lock.withLock { _busy = false }
             }
         }
     }

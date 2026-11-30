@@ -170,6 +170,26 @@ final class Sync2921LinuxWin32Win32Tests: XCTestCase {
         XCTAssertTrue(plan.moved)
         XCTAssertTrue(plan.resized)
 
+        // Malformed placement inputs and non-positive/non-finite scales must never trap.
+        let malformed = Win32Placement.planWindowPos(
+            current: [10, 20],
+            outer: (300, 350),
+            minOuter: (100, 100),
+            center: false,
+            visible: [],
+            anchor: .topLeft
+        )
+        XCTAssertFalse(malformed.moved)
+        XCTAssertFalse(malformed.resized)
+        XCTAssertEqual(malformed.x, 10)
+        XCTAssertEqual(malformed.y, 20)
+        XCTAssertEqual(Win32Placement.rescaled(size: (800, 600), from: 0.0, to: 1.5).0, 800)
+        XCTAssertEqual(Win32Placement.rescaled(size: (800, 600), from: .nan, to: 1.5).1, 600)
+        XCTAssertEqual(Win32Placement.rescaled(size: (800, 600), from: 1.0, to: -2.0).0, 800)
+        XCTAssertEqual(Win32Placement.rescaled(size: (800, 600), from: 1.0, to: .infinity).1, 600)
+        XCTAssertEqual(Win32Placement.rescaled(size: (800, 600), from: 1.0, to: 1.5).0, 1200)
+        XCTAssertEqual(Win32Placement.rescaled(size: (800, 600), from: 1.0, to: 1.5).1, 900)
+
         // Pointer hook overrides stale GetCursorPos within 250ms and expires at 250ms.
         var hook = Win32PointerHook.HookTracker()
         hook.record(point: (500, 300), cursorBefore: (100, 100), at: 1.0)
@@ -308,11 +328,69 @@ final class Sync2921LinuxWin32Win32Tests: XCTestCase {
         XCTAssertEqual(Win32TrayHelpers.andMaskRowStride(width: 16), 2)
         XCTAssertEqual(Win32TrayHelpers.andMaskRowStride(width: 17), 4)
 
-        // UIA focus machine.
+        // UIA focus machine & nested re-entrant reconciliation.
         var uia = Win32UiaFocus.HostFocus.unfocused
         let nf = Win32UiaFocus.NativeFocus.fromHandles(hwnd: 100, foreground: 100, focus: 100)
+        let unfocused = Win32UiaFocus.NativeFocus.fromHandles(hwnd: 100, foreground: 200, focus: 0)
         let ev = Win32UiaFocus.focusEventForMessage(message: Win32UiaFocus.wmActivateApp, wparam: 1) { nf }!
         XCTAssertEqual(Win32UiaFocus.step(state: &uia, event: ev).array, [.updateAdapter(true)])
         XCTAssertEqual(Win32UiaFocus.step(state: &uia, event: .killFocus).array, [.updateAdapter(false)])
+
+        // Re-entrancy during `onUpdate`: nested `apply` observes `busy == true`, sets
+        // `reconcilePending = true` without re-entering, and drains after outer borrow ends.
+        let controller = Win32UiaFocus.ReentrantController(initial: unfocused)
+        var liveFocus = nf
+        var observedUpdates: [Bool] = []
+        var sawBusyDuringNested = false
+        var sawPendingDuringNested = false
+        var injectedNested = false
+        controller.apply(
+            event: .setFocus(nf),
+            sample: { liveFocus },
+            onUpdate: { focused in
+                observedUpdates.append(focused)
+                if focused && !injectedNested {
+                    injectedNested = true
+                    liveFocus = unfocused
+                    sawBusyDuringNested = controller.busy
+                    controller.apply(
+                        event: .killFocus,
+                        sample: { liveFocus },
+                        onUpdate: { observedUpdates.append($0) }
+                    )
+                    sawPendingDuringNested = controller.reconcilePending
+                }
+            }
+        )
+        XCTAssertTrue(sawBusyDuringNested)
+        XCTAssertTrue(sawPendingDuringNested)
+        XCTAssertEqual(observedUpdates, [true, false])
+        XCTAssertEqual(controller.focus, .unfocused)
+        XCTAssertFalse(controller.busy)
+        XCTAssertFalse(controller.reconcilePending)
+
+        // Re-entrancy during `withBusyAdapter` (tree update borrow): nested focus gain is
+        // deferred until `body` returns and then reconciled against live native state.
+        var treeUpdates: [Bool] = []
+        liveFocus = nf
+        let entered = controller.withBusyAdapter(
+            sample: { liveFocus },
+            onUpdate: { treeUpdates.append($0) },
+            body: {
+                XCTAssertTrue(controller.busy)
+                controller.apply(
+                    event: .activateApp(nf),
+                    sample: { liveFocus },
+                    onUpdate: { treeUpdates.append($0) }
+                )
+                XCTAssertTrue(controller.reconcilePending)
+                XCTAssertTrue(treeUpdates.isEmpty)
+            }
+        )
+        XCTAssertTrue(entered)
+        XCTAssertEqual(treeUpdates, [true])
+        XCTAssertEqual(controller.focus, .focused)
+        XCTAssertFalse(controller.busy)
+        XCTAssertFalse(controller.reconcilePending)
     }
 }
