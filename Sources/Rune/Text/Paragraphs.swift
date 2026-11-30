@@ -89,10 +89,96 @@ internal struct ParagraphLineSpan: Sendable, Hashable {
     var isBlank: Bool { start == end }
 }
 
+/// A layout-affecting span descriptor used by `ParagraphKeying.boundBySpans` (`paragraphs/keying.rs`, upstream #2512).
+public struct ParagraphLayoutSpan: Sendable, Equatable {
+    public var start: Int
+    public var end: Int
+    public var attrKey: UInt64
+
+    public init(start: Int, end: Int, attrKey: UInt64) {
+        self.start = start
+        self.end = end
+        self.attrKey = attrKey
+    }
+}
+
+/// Span-bounded paragraph reuse helpers (`crates/rune-text/src/paragraphs/keying.rs`, upstream #2512).
+public enum ParagraphKeying {
+    /// Narrows `(prefix, suffix)` so every paragraph strictly inside `..<prefix` or
+    /// `(len - suffix)..` sees the exact same sequence of layout spans in `oldSpans` and `newSpans`.
+    public static func boundBySpans(
+        oldSpans: [ParagraphLayoutSpan],
+        oldDisjoint: Bool,
+        oldLen: Int,
+        newSpans: [ParagraphLayoutSpan],
+        newDisjoint: Bool,
+        newLen: Int,
+        prefix rawPrefix: Int,
+        suffix rawSuffix: Int
+    ) -> (prefix: Int, suffix: Int) {
+        if oldSpans.isEmpty && newSpans.isEmpty {
+            return (rawPrefix, rawSuffix)
+        }
+        var prefix = rawPrefix
+        var suffix = rawSuffix
+
+        var lo = 0
+        let minCount = min(oldSpans.count, newSpans.count)
+        while lo < minCount,
+              oldSpans[lo].start == newSpans[lo].start,
+              oldSpans[lo].end == newSpans[lo].end,
+              oldSpans[lo].attrKey == newSpans[lo].attrKey {
+            lo += 1
+        }
+
+        var hi = 0
+        let maxHi = min(oldSpans.count - lo, newSpans.count - lo)
+        while hi < maxHi {
+            let a = oldSpans[oldSpans.count - 1 - hi]
+            let b = newSpans[newSpans.count - 1 - hi]
+            guard oldLen >= a.start, newLen >= b.start,
+                  oldLen - a.start == newLen - b.start,
+                  oldLen >= a.end, newLen >= b.end,
+                  oldLen - a.end == newLen - b.end,
+                  a.attrKey == b.attrKey else {
+                break
+            }
+            hi += 1
+        }
+
+        let oldRem = oldSpans.count - hi
+        let newRem = newSpans.count - hi
+        let shifted = oldLen != newLen
+
+        func minStart(_ slice: ArraySlice<ParagraphLayoutSpan>, disjoint: Bool) -> Int? {
+            if disjoint { return slice.first?.start }
+            return slice.map(\.start).min()
+        }
+        func maxEnd(_ slice: ArraySlice<ParagraphLayoutSpan>, disjoint: Bool) -> Int? {
+            if disjoint { return slice.last?.end }
+            return slice.map(\.end).max()
+        }
+
+        let oldPref = shifted ? oldSpans[lo...] : oldSpans[lo..<oldRem]
+        let newPref = shifted ? newSpans[lo...] : newSpans[lo..<newRem]
+        if let s = minStart(oldPref, disjoint: oldDisjoint) { prefix = min(prefix, s) }
+        if let s = minStart(newPref, disjoint: newDisjoint) { prefix = min(prefix, s) }
+
+        let oldSuf = shifted ? oldSpans[..<oldRem] : oldSpans[lo..<oldRem]
+        let newSuf = shifted ? newSpans[..<newRem] : newSpans[lo..<newRem]
+        if let e = maxEnd(oldSuf, disjoint: oldDisjoint) { suffix = min(suffix, max(0, oldLen - e)) }
+        if let e = maxEnd(newSuf, disjoint: newDisjoint) { suffix = min(suffix, max(0, newLen - e)) }
+
+        return (prefix, suffix)
+    }
+}
+
 /// A plain text's content and the key inputs that aren't per paragraph, so an edit keys only the
 /// paragraphs it touched and takes the others' keys as they were.
 internal struct ParagraphKeyed {
     var content: [UInt8]
+    var spans: [ParagraphLayoutSpan] = []
+    var disjointSpans: Bool = true
     var styleKey: UInt64
     var startFlow: TextFlow
 }
@@ -122,6 +208,10 @@ internal final class ParagraphLayout: @unchecked Sendable {
     /// What its lines were broken at (points, as `layoutKeyed` takes it).
     let maxWidth: Float?
     let align: TextAlign
+    /// First-line / hanging indent carried into paragraph rebreaks (`El::text_indent`, upstream #2013).
+    let textIndent: Float
+    /// Font/shaping epoch when this layout was built (`shaped_epoch`, upstream #2020).
+    let shapedEpoch: UInt64
     /// Its text's shape key, which its layouts at other widths are cached under.
     let whole: UInt64
     let keyed: ParagraphKeyed?
@@ -136,7 +226,7 @@ internal final class ParagraphLayout: @unchecked Sendable {
     private let lock = NSLock()
     private var composedCache: ShapedText? = nil
 
-    init(paragraphs: [Paragraph], width: Float, fullWidth: Float, height: Float, maxWidth: Float?, align: TextAlign, whole: UInt64, keyed: ParagraphKeyed?, lazy: LazyFill?, content: [UInt8], style: TextStyle, scale: Float, forced: TextFlow?, baseFont: AnyObject?) {
+    init(paragraphs: [Paragraph], width: Float, fullWidth: Float, height: Float, maxWidth: Float?, align: TextAlign, textIndent: Float = 0, shapedEpoch: UInt64 = 0, whole: UInt64, keyed: ParagraphKeyed?, lazy: LazyFill?, content: [UInt8], style: TextStyle, scale: Float, forced: TextFlow?, baseFont: AnyObject?) {
         self.records = paragraphs
         self.baseFont = baseFont
         self.width = width
@@ -144,6 +234,8 @@ internal final class ParagraphLayout: @unchecked Sendable {
         self.height = height
         self.maxWidth = maxWidth
         self.align = align
+        self.textIndent = textIndent
+        self.shapedEpoch = shapedEpoch
         self.whole = whole
         self.keyed = keyed
         self.lazy = lazy
@@ -530,11 +622,16 @@ internal final class ParagraphState: @unchecked Sendable {
         generation &+= 1
     }
 
-    /// `rest`: drops every layout the last two commits didn't use.
+    /// `rest`: drops every layout the last two commits didn't use and shrinks scratch buffers (`1e56b55d8`).
     func rest() {
         lock.lock()
         defer { lock.unlock() }
         Self.evict(&cache, generation &- 1, budget: 0)
+        lastParagraphs = nil
+        lastDiff = nil
+        lineScan = nil
+        lastBytes = nil
+        ascii.removeAll(keepingCapacity: false)
     }
 
     /// `evict_to`: drops what `cache` hasn't used in the last two commits once it outgrows
@@ -765,17 +862,23 @@ extension TextSystem {
             st.fields[request.field] = (e.layout, g)
             return e.layout
         }
+        let epoch = currentFontEpoch
         // Measuring asks at more than one width: the last text's layout at this one, when it
         // was laid out there too, keeps its paragraphs without breaking them again.
-        let prev: ParagraphLayout? = st.fields[request.field].map { f in
+        // Layouts from an older shaped/font epoch are ignored (`d110d2400`, upstream #2020).
+        let prev: ParagraphLayout? = st.fields[request.field].flatMap { f in
             let p = f.layout
+            guard p.shapedEpoch == epoch else { return nil }
             if p.maxWidth == maxWidth && p.align == style.align { return p }
             let there = Self.paragraphBreakKey(p.whole, maxWidth: maxWidth, align: style.align)
-            return st.cache[there]?.layout ?? p
+            if let hit = st.cache[there]?.layout, hit.shapedEpoch == epoch { return hit }
+            return p
         }
         // This text laid out at another width measuring asked for this commit: a paragraph
         // neither keeps is broken again from it rather than shaped twice.
-        let other = st.lastParagraphs.flatMap { o in (o.whole == whole && (o.maxWidth != maxWidth || o.align != style.align)) ? o : nil }
+        let other = st.lastParagraphs.flatMap { o in
+            (o.shapedEpoch == epoch && o.whole == whole && (o.maxWidth != maxWidth || o.align != style.align)) ? o : nil
+        }
         let (built, fresh) = layOutParagraphs(text: text, style: style, scale: scale, maxWidth: maxWidth, whole: whole, cacheKey: key, request: request, prev: prev, other: other)
         st.lastParagraphs = built
         // It holds what it shaped or broke anew; the paragraphs it kept are its last layout's.
@@ -859,13 +962,14 @@ extension TextSystem {
         var after = 0
         while after < min(n - before, old.count - before), found[n - 1 - after].key == old[old.count - 1 - after].key { after += 1 }
         let rebreak = prev.map { $0.maxWidth != maxWidth || $0.align != style.align } ?? false
+        let rebreakFirst = prev.map { $0.textIndent != style.textIndent } ?? false
         // Each record found with the one the last layout had for it. A waiting one broken at
         // another width is keyed again there: its lines may not all fit any more.
         var items: [(FoundParagraph, Paragraph?)] = []
         items.reserveCapacity(n)
         for (k, f) in found.enumerated() {
             let kept: Paragraph? = k < before ? old[k] : (k >= n - after ? old[old.count - (n - k)] : nil)
-            if let o = kept, !o.shaped, rebreak {
+            if let o = kept, !o.shaped, rebreak || (k == 0 && rebreakFirst) {
                 let m = ascii ?? asciiLine(style: style, scale: scale)
                 var again: [FoundParagraph] = []
                 let from = items.last?.0.flow ?? startFlow
@@ -885,10 +989,12 @@ extension TextSystem {
         for (k, item) in items.enumerated() {
             let (f, kept) = item
             // A waiting record kept at the same width stays as it was; a run found here waits.
+            // First paragraph with non-zero textIndent is shaped eagerly (`3592b1e33`).
             var wait: (Float, Float, UInt32, TextLayoutBox, Bool)? = nil
-            if let o = kept, !o.shaped {
+            let skipDefer = (k == 0 && style.textIndent != 0)
+            if !skipDefer, let o = kept, !o.shaped {
                 wait = (o.height, o.widths.x, o.lines, o.layout, o.run)
-            } else if kept == nil, let r = f.run, let m = ascii ?? asciiLine(style: style, scale: scale) {
+            } else if !skipDefer, kept == nil, let r = f.run, let m = ascii ?? asciiLine(style: style, scale: scale) {
                 wait = (r.height, r.width, r.lines, m.empty, true)
             }
             if let (height, w, lines, layout, run) = wait {
@@ -899,12 +1005,14 @@ extension TextSystem {
                 y += Double(height)
                 continue
             }
+            let paraRebreak = rebreak || (k == 0 && rebreakFirst)
             // The same paragraph at the other width (the same text, so the same index).
             let twin: Paragraph? = other.flatMap { o in k < o.paragraphs.count && o.paragraphs[k].key == f.key && o.paragraphs[k].shaped ? o.paragraphs[k] : nil }
             // A kept paragraph broken at another width, or this text's own paragraph at the
             // other width measuring asks for, breaks again here rather than shaping anew.
-            let again: Paragraph? = kept != nil ? (rebreak ? kept : nil) : twin
-            let pstyle = Self.styled(style, f.flow)
+            let again: Paragraph? = kept != nil ? (paraRebreak ? kept : nil) : twin
+            var pstyle = Self.styled(style, f.flow)
+            pstyle.textIndent = (k == 0) ? style.textIndent : 0
             let textEnd = paragraphTextEnd(content, f.start, f.end)
             let layout: TextLayoutBox
             if let o = again {
@@ -934,7 +1042,7 @@ extension TextSystem {
         #else
         let baseFont: AnyObject? = nil
         #endif
-        return (ParagraphLayout(paragraphs: paragraphs, width: width, fullWidth: fullWidth, height: Float(y), maxWidth: maxWidth, align: style.align, whole: whole, keyed: keyed, lazy: lazy, content: content, style: style, scale: scale, forced: forced, baseFont: baseFont), fresh)
+        return (ParagraphLayout(paragraphs: paragraphs, width: width, fullWidth: fullWidth, height: Float(y), maxWidth: maxWidth, align: style.align, textIndent: style.textIndent, shapedEpoch: currentFontEpoch, whole: whole, keyed: keyed, lazy: lazy, content: content, style: style, scale: scale, forced: forced, baseFont: baseFont), fresh)
     }
 
     /// The paragraphs an edit left whole, with their keys: those before it (`head`) and after it

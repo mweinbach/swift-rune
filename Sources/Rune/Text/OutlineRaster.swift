@@ -498,6 +498,10 @@ public struct RenderOutlineAtlas: Sendable {
 public final class OutlineStore: @unchecked Sendable {
     public static let width: UInt32 = 1024
     public static let maxRows: UInt32 = 4096
+    /// Hard cap on entries in `OutlineStore.glyphs` (outlined glyphs + cached empty misses, upstream `971658ecd`).
+    public static let maxGlyphs: Int = 65_536
+    /// Cap on cached empty/`nil` entries pruned in place without invalidating live GPU outlines (`971658ecd`).
+    public static let maxEmptyGlyphs: Int = 16_384
 
     public struct Key: Hashable, Sendable, Equatable {
         public var font: UInt64
@@ -545,15 +549,36 @@ public final class OutlineStore: @unchecked Sendable {
     private var texels: [SIMD4<UInt32>]
     private var used: Int
     private var glyphs: [Key: Glyph?] = [:]
+    private var emptyGlyphs: Int = 0
     private var hints: [[UInt32]: UInt32] = [:]
     private var dirty: (UInt32, UInt32)?
     private var full: Bool = false
+    /// Runtime maximum texture rows clamped by device texture size (`9d4b4636f`).
+    public private(set) var maxTextureRows: UInt32 = OutlineStore.maxRows
     #if os(Linux) || os(Windows) || os(Android)
     var desktopCoverage = DesktopOutlineCoverageCache()
     #endif
     let storeID = UUID()
     private(set) var generation: UInt64 = 0
     public private(set) var support: OutlineSupport = .untried
+
+    /// Number of cached entries (outlines + empty misses).
+    public var cachedGlyphCount: Int { glyphs.count }
+    /// Number of cached empty (`nil`) entries.
+    public var cachedEmptyGlyphCount: Int { emptyGlyphs }
+
+    /// Clamps the store's row ceiling to a device's maximum 2D texture dimension (`9d4b4636f`).
+    public func setMaxTextureRows(_ rows: UInt32) {
+        maxTextureRows = max(1, min(Self.maxRows, rows))
+    }
+
+    private func pruneEmptyGlyphsIfNeeded() {
+        guard emptyGlyphs >= Self.maxEmptyGlyphs || glyphs.count >= Self.maxGlyphs else { return }
+        if emptyGlyphs > 0 {
+            glyphs = glyphs.filter { $0.value != nil }
+            emptyGlyphs = 0
+        }
+    }
 
     public init() {
         self.texels = Array(repeating: .zero, count: Int(Self.width))
@@ -578,8 +603,16 @@ public final class OutlineStore: @unchecked Sendable {
             return cached.map(Found.outline) ?? .empty
         }
         guard let built = build() else {
-            glyphs[key] = .some(nil)
+            pruneEmptyGlyphsIfNeeded()
+            if glyphs.count < Self.maxGlyphs {
+                glyphs[key] = .some(nil)
+                emptyGlyphs += 1
+            }
             return .empty
+        }
+        pruneEmptyGlyphsIfNeeded()
+        if glyphs.count >= Self.maxGlyphs {
+            return .full
         }
         guard let record = push(built.texels, relative: true) else {
             return .full
@@ -667,6 +700,7 @@ public final class OutlineStore: @unchecked Sendable {
         full = false
         used = 1
         glyphs.removeAll(keepingCapacity: true)
+        emptyGlyphs = 0
         hints.removeAll(keepingCapacity: true)
         return true
     }

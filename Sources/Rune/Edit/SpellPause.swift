@@ -94,8 +94,22 @@ public struct SpellPauseWatch: Sendable, Equatable {
     public var path: String
     public var lastText: String
     private var selection: Range<Int>?
+    private var attemptSeq: UInt64 = 0
+    private var activeAttempt: UInt64 = 0
+    private var pendingWake: (attempt: UInt64, at: Double)? = nil
     public var state: SpellPause.State = .settled
     public var wakeAt: Double? = nil
+
+    public static func == (lhs: SpellPauseWatch, rhs: SpellPauseWatch) -> Bool {
+        lhs.path == rhs.path
+            && lhs.lastText == rhs.lastText
+            && lhs.selection == rhs.selection
+            && lhs.state == rhs.state
+            && lhs.wakeAt == rhs.wakeAt
+            && lhs.activeAttempt == rhs.activeAttempt
+            && lhs.pendingWake?.attempt == rhs.pendingWake?.attempt
+            && lhs.pendingWake?.at == rhs.pendingWake?.at
+    }
 
     public init(path: String, text: String = "") {
         self.path = path
@@ -115,9 +129,12 @@ public struct SpellPauseWatch: Sendable, Equatable {
         }
         let event: SpellPause.Event
         if !lastText.utf8.elementsEqual(text.utf8) {
+            attemptSeq &+= 1
+            activeAttempt = attemptSeq
             event = .typed(caret: range.upperBound, now: now)
         } else if selection != range {
             state = .settled
+            pendingWake = nil
             wakeAt = nil
             selection = range
             return nil
@@ -129,31 +146,38 @@ public struct SpellPauseWatch: Sendable, Equatable {
         let (next, effect) = SpellPause.step(state, event: event)
         state = next
         if case let .schedule(t) = effect {
+            pendingWake = (activeAttempt, t)
             wakeAt = t
         } else if case .clearTimer = effect {
+            pendingWake = nil
             wakeAt = nil
         } else if case .settled = next {
+            pendingWake = nil
             wakeAt = nil
         }
         return range.isEmpty ? SpellPause.waitingCaret(in: state) : nil
     }
 
     /// Advances the timer at `now`, returning `(nextWakeAt, needsRepaint)`.
+    /// Clears stale pending wakes once settled or superseded by a newer typing attempt.
     public mutating func tick(now: Double) -> (wakeAt: Double?, needsRepaint: Bool) {
-        let (next, effect) = SpellPause.step(state, event: .tick(now: now))
-        state = next
-        switch effect {
-        case let .schedule(t):
-            wakeAt = t
-            return (t, false)
-        case .clearTimer:
+        switch state {
+        case .typing:
+            let (next, effect) = SpellPause.step(state, event: .tick(now: now))
+            state = next
+            if effect == .repaint {
+                pendingWake = nil
+                wakeAt = nil
+                return (nil, true)
+            }
+            let due = pendingWake.flatMap { $0.attempt == activeAttempt ? $0.at : nil }
+            pendingWake = nil
+            wakeAt = nil
+            return (due, false)
+        case .settled:
+            pendingWake = nil
             wakeAt = nil
             return (nil, false)
-        case .repaint:
-            wakeAt = nil
-            return (nil, true)
-        case nil:
-            return (wakeAt, false)
         }
     }
 }

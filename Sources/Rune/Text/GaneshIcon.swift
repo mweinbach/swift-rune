@@ -389,6 +389,33 @@ internal enum GaneshArea {
             }
         }
     }
+
+    /// Renders a single shape directly into `out` (used by `SVGClipPath` mask rasterization).
+    static func renderShape(
+        _ shape: Shape,
+        ctm: GTransform,
+        pen: Pen?,
+        evenOdd: Bool,
+        px: Int,
+        out: inout [UInt8]
+    ) {
+        let rule: GAAARule = evenOdd ? .evenOdd : .nonZero
+        let op = op(for: shape, ctm: ctm, pen: pen)
+        switch op {
+        case .hairline(let width):
+            GaneshConvex.hairline(path: elements(of: shape), ctm: ctm, width: width, origin: (0, 0), px: px, out: &out)
+        case .path:
+            renderAAA(shape: shape, pen: pen, fillRule: rule, ctm: ctm, origin: .zero, px: px, out: &out)
+        case .convexStroke:
+            if let p = pen, let mesh = GaneshConvex.stroke(path: elements(of: shape), ctm: ctm, width: p.width, join: p.join, miterLimit: p.miterLimit) {
+                GaneshConvex.fillTriangles(mesh, origin: (0, 0), px: px, out: &out)
+            } else {
+                renderAAA(shape: shape, pen: pen, fillRule: rule, ctm: ctm, origin: .zero, px: px, out: &out)
+            }
+        case .rect, .strokeRect, .quad, .round:
+            op.render(px: px, out: &out)
+        }
+    }
 }
 
 // MARK: - Icon Coverage Rasterizer (`icon.rs`)
@@ -396,7 +423,8 @@ internal enum GaneshArea {
 internal enum GaneshIcon {
     private static let inheritedAttrs: Set<String> = [
         "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
-        "stroke-miterlimit", "fill-rule", "fill-opacity", "stroke-opacity"
+        "stroke-miterlimit", "fill-rule", "fill-opacity", "stroke-opacity",
+        "stroke-dasharray", "stroke-dashoffset"
     ]
     private static let nonRenderingTags: Set<String> = [
         "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient",
@@ -408,6 +436,7 @@ internal enum GaneshIcon {
         var paints: Bool
         var group: String?
         var layer: Bool
+        var clipPathID: String? = nil
     }
 
     private static func attr(_ el: String, _ name: String) -> String? {
@@ -616,27 +645,72 @@ internal enum GaneshIcon {
         union(&into, buf, alpha: alpha)
     }
 
-    static func coverageAt(_ icon: SVGIcon, pixelSize px: Int, drawnSize: Float? = nil, origin: GPoint = .zero) -> [UInt8] {
+    internal static func parseSVGTransform(_ list: String) -> GTransform? {
+        guard !list.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return parseTransform(list)
+    }
+
+    internal static func resolvedShape(_ el: String) -> GaneshArea.Shape? {
+        if let shape = elementShape(el) { return shape }
+        guard let d = elementPath(el), d.utf8.count <= 128 * 1024 else { return nil }
+        return .path(GSVGPathParser.parse(d))
+    }
+
+    internal static func shapeBBox(_ shape: GaneshArea.Shape) -> SVGClipPath.BBox {
+        var box = SVGClipPath.BBox.empty
+        switch shape {
+        case .rounded(let lo, let hi, _):
+            box.include(x: lo.x, y: lo.y)
+            box.include(x: hi.x, y: hi.y)
+        case .oval(let c, let r):
+            box.include(x: c.x - r.x, y: c.y - r.y)
+            box.include(x: c.x + r.x, y: c.y + r.y)
+        case .path(let els):
+            for el in els {
+                switch el {
+                case .move(let p), .line(let p):
+                    box.include(x: p.x, y: p.y)
+                case .quad(let c, let p), .conic(let c, let p, _):
+                    box.include(x: c.x, y: c.y); box.include(x: p.x, y: p.y)
+                case .cubic(let c1, let c2, let p):
+                    box.include(x: c1.x, y: c1.y); box.include(x: c2.x, y: c2.y); box.include(x: p.x, y: p.y)
+                case .close:
+                    break
+                }
+            }
+        }
+        return box
+    }
+
+    static func coverageAt(
+        _ icon: SVGIcon,
+        pixelSize px: Int,
+        drawnSize: Float? = nil,
+        origin: GPoint = .zero,
+        strokeScale: Float = 1.0
+    ) -> [UInt8] {
         guard px > 0 else { return [] }
         let (count, overflow) = px.multipliedReportingOverflow(by: px)
         guard !overflow else { return [] }
         var acc = [UInt8](repeating: 0, count: count)
         let size = drawnSize ?? Float(px)
         guard size.isFinite && size > 0.0,
-              icon.viewBox.isFinite && icon.viewBox > 0.0 && icon.viewBox <= SVGIconAnimLimits.maxViewDim else {
+              let vb = SVGViewBox.resolve(body: icon.body, view: icon.viewBox) else {
             return acc
         }
-        let s = size / max(Float(1), icon.viewBox)
+        let (_, qStrokeScale) = SVGStrokeScale.quantize(strokeScale)
+        let rootCTM = SVGViewBox.transform(vb, size: size)
+        let vbDiagonal = SVGStrokeDash.viewBoxDiagonal(vb)
         var buf = [UInt8](repeating: 0, count: count)
 
         guard let body = icon.body else {
-            let ctm = GTransform.scale(s, s)
             let pen: GaneshArea.Pen? = icon.strokeWidth.flatMap { sw in
-                sw > 0 ? GaneshArea.Pen(width: sw, cap: .round, join: .round, miterLimit: 4.0) : nil
+                let scaled = sw * qStrokeScale
+                return scaled > 0 ? GaneshArea.Pen(width: scaled, cap: .round, join: .round, miterLimit: 4.0) : nil
             }
             for d in icon.paths {
                 let els = GSVGPathParser.parse(d)
-                paintShape(.path(els), ctm: ctm, origin: origin, pen: pen, fill: .nonZero, alpha: 1.0, px: px, buf: &buf, into: &acc)
+                paintShape(.path(els), ctm: rootCTM, origin: origin, pen: pen, fill: .nonZero, alpha: 1.0, px: px, buf: &buf, into: &acc)
             }
             return acc
         }
@@ -655,8 +729,9 @@ internal enum GaneshIcon {
             }
         }
 
-        var layers: [([UInt8], Float)] = []
-        let root = Scope(ctm: .scale(s, s), paints: true, group: nil, layer: false)
+        let clipDefs = SVGClipPath.collectDefs(from: body)
+        var layers: [(buf: [UInt8], alpha: Float, clipID: String?, ctm: GTransform)] = []
+        let root = Scope(ctm: rootCTM, paints: true, group: nil, layer: false, clipPathID: nil)
         var scopes: [Scope] = []
         var elements = 0
 
@@ -666,17 +741,34 @@ internal enum GaneshIcon {
                 union(&acc, top, alpha: alpha)
             } else {
                 let last = layers.count - 1
-                union(&layers[last].0, top, alpha: alpha)
+                union(&layers[last].buf, top, alpha: alpha)
             }
         }
 
         @inline(__always)
-        func paintIntoCurrent(_ shape: GaneshArea.Shape, _ ctm: GTransform, _ pen: GaneshArea.Pen?, _ fill: GAAARule, _ alpha: Float) {
+        func paintIntoCurrent(_ shape: GaneshArea.Shape, _ ctm: GTransform, _ pen: GaneshArea.Pen?, _ fill: GAAARule, _ alpha: Float, clipID: String? = nil) {
+            if let clipID, !clipDefs.isEmpty {
+                var scratch = [UInt8](repeating: 0, count: count)
+                paintShape(shape, ctm: ctm, origin: origin, pen: pen, fill: fill, alpha: 1.0, px: px, buf: &buf, into: &scratch)
+                var visiting = Set<String>()
+                if let mask = SVGClipPath.rasterizeMask(
+                    id: clipID,
+                    defs: clipDefs,
+                    targetBBox: shapeBBox(shape),
+                    ctm: ctm,
+                    px: px,
+                    visiting: &visiting
+                ) {
+                    SVGClipPath.intersect(&scratch, with: mask)
+                }
+                unionToCurrent(scratch, alpha)
+                return
+            }
             if layers.isEmpty {
                 paintShape(shape, ctm: ctm, origin: origin, pen: pen, fill: fill, alpha: alpha, px: px, buf: &buf, into: &acc)
             } else {
                 let last = layers.count - 1
-                paintShape(shape, ctm: ctm, origin: origin, pen: pen, fill: fill, alpha: alpha, px: px, buf: &buf, into: &layers[last].0)
+                paintShape(shape, ctm: ctm, origin: origin, pen: pen, fill: fill, alpha: alpha, px: px, buf: &buf, into: &layers[last].buf)
             }
         }
 
@@ -684,8 +776,22 @@ internal enum GaneshIcon {
             let el = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if el.isEmpty || el.hasPrefix("<!") || el.hasPrefix("<?") { continue }
             if el.hasPrefix("</") {
-                if let sc = scopes.popLast(), sc.layer, let (top, alpha) = layers.popLast() {
-                    unionToCurrent(top, alpha)
+                if let sc = scopes.popLast(), sc.layer, var popped = layers.popLast() {
+                    if let cid = popped.clipID, !clipDefs.isEmpty {
+                        var visiting = Set<String>()
+                        let groupBox = SVGClipPath.BBox(minX: vb.minX, minY: vb.minY, maxX: vb.minX + vb.width, maxY: vb.minY + vb.height)
+                        if let mask = SVGClipPath.rasterizeMask(
+                            id: cid,
+                            defs: clipDefs,
+                            targetBBox: groupBox,
+                            ctm: popped.ctm,
+                            px: px,
+                            visiting: &visiting
+                        ) {
+                            SVGClipPath.intersect(&popped.buf, with: mask)
+                        }
+                    }
+                    unionToCurrent(popped.buf, popped.alpha)
                 }
                 continue
             }
@@ -703,9 +809,12 @@ internal enum GaneshIcon {
             if tag == "g" || tag == "a" || tag == "svg" {
                 if open {
                     let alpha = opacity(attr(el, "opacity"))
-                    let layer = paints && alpha < 1.0 && layers.count < SVGIconAnimLimits.maxLayers
-                    if layer { layers.append(([UInt8](repeating: 0, count: count), alpha)) }
-                    scopes.append(Scope(ctm: ctm, paints: paints, group: el, layer: layer))
+                    let clipID = attr(el, "clip-path").flatMap(SVGClipPath.parseClipURL)
+                    let needsLayer = paints && (alpha < 1.0 || (clipID != nil && !clipDefs.isEmpty)) && layers.count < SVGClipPath.maxLayers
+                    if needsLayer {
+                        layers.append(([UInt8](repeating: 0, count: count), alpha, clipID, ctm))
+                    }
+                    scopes.append(Scope(ctm: ctm, paints: paints, group: el, layer: needsLayer, clipPathID: clipID))
                 }
                 continue
             }
@@ -730,17 +839,20 @@ internal enum GaneshIcon {
             let hasFill = get("fill").map { $0 != "none" } ?? !hasStroke
             let whole = opacity(attr(el, "opacity"))
             let shape = elementShape(el) ?? .path(els)
+            let elClipID = attr(el, "clip-path").flatMap(SVGClipPath.parseClipURL)
 
             if hasFill {
                 let rule: GAAARule = get("fill-rule") == "evenodd" ? .evenOdd : .nonZero
-                paintIntoCurrent(shape, ctm, nil, rule, whole * opacity(get("fill-opacity")))
+                paintIntoCurrent(shape, ctm, nil, rule, whole * opacity(get("fill-opacity")), clipID: elClipID)
             }
             if hasStroke {
                 let wStr = get("stroke-width")
-                let w: Float = wStr.flatMap {
+                let rawW: Float = wStr.flatMap {
                     let s = $0.hasSuffix("px") ? String($0.dropLast(2)) : $0
                     return Float(s)
                 } ?? 1.0
+                let nonScaling = attr(el, "vector-effect")?.trimmingCharacters(in: .whitespaces) == "non-scaling-stroke"
+                let w = nonScaling ? rawW : rawW * qStrokeScale
                 let cap: GLineCap
                 switch get("stroke-linecap") {
                 case "round": cap = .round
@@ -755,11 +867,43 @@ internal enum GaneshIcon {
                 }
                 let miterLimit = get("stroke-miterlimit").flatMap { Float($0) } ?? 4.0
                 let pen = GaneshArea.Pen(width: w, cap: cap, join: join, miterLimit: miterLimit)
-                paintIntoCurrent(shape, ctm, pen, .nonZero, whole * opacity(get("stroke-opacity")))
+
+                // Apply SVG `stroke-dasharray` / `stroke-dashoffset` / `pathLength` when present (`dash.rs`).
+                let dashArr = get("stroke-dasharray").flatMap { SVGStrokeDash.parseDashArray($0, diagonal: vbDiagonal) } ?? .none
+                if !dashArr.isNone {
+                    let dashOffset = get("stroke-dashoffset").flatMap { SVGStrokeDash.parseDashOffset($0, diagonal: vbDiagonal) } ?? 0
+                    let pathLen = attr(el, "pathLength").flatMap(SVGStrokeDash.parsePathLength)
+                    let dashSpec = SVGStrokeDash.Spec(array: dashArr, offset: dashOffset, pathLength: pathLen)
+                    let res = max(0.5, GPathStroker.computeResolutionScale(ctm))
+                    switch SVGStrokeDash.dashPath(els, spec: dashSpec, cap: cap, resScale: res) {
+                    case .solid:
+                        paintIntoCurrent(shape, ctm, pen, .nonZero, whole * opacity(get("stroke-opacity")), clipID: elClipID)
+                    case .empty:
+                        break
+                    case .dashed(let dashedEls):
+                        paintIntoCurrent(.path(dashedEls), ctm, pen, .nonZero, whole * opacity(get("stroke-opacity")), clipID: elClipID)
+                    }
+                } else {
+                    paintIntoCurrent(shape, ctm, pen, .nonZero, whole * opacity(get("stroke-opacity")), clipID: elClipID)
+                }
             }
         }
-        while let (top, alpha) = layers.popLast() {
-            unionToCurrent(top, alpha)
+        while var popped = layers.popLast() {
+            if let cid = popped.clipID, !clipDefs.isEmpty {
+                var visiting = Set<String>()
+                let groupBox = SVGClipPath.BBox(minX: vb.minX, minY: vb.minY, maxX: vb.minX + vb.width, maxY: vb.minY + vb.height)
+                if let mask = SVGClipPath.rasterizeMask(
+                    id: cid,
+                    defs: clipDefs,
+                    targetBBox: groupBox,
+                    ctm: popped.ctm,
+                    px: px,
+                    visiting: &visiting
+                ) {
+                    SVGClipPath.intersect(&popped.buf, with: mask)
+                }
+            }
+            unionToCurrent(popped.buf, popped.alpha)
         }
         return acc
     }

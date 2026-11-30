@@ -198,6 +198,10 @@ public struct InlineIcon: Sendable, Hashable {
     public var color: Color?
     public var gap: Float
     public var radius: Float
+    /// Accessible image name for assistive technology (`InlineIcon::label`, upstream #2215).
+    public var label: String?
+    /// Tooltip text hit-tested on the inline icon's square (`InlineIcon::help`, upstream #2215).
+    public var help: String?
 
     /// Minimum advance reserve for wrapping calculation (`size + gap`).
     public var reserveWidth: Float { size + gap }
@@ -208,7 +212,9 @@ public struct InlineIcon: Sendable, Hashable {
         size: Float = 14.0,
         color: Color? = nil,
         gap: Float = 4.0,
-        radius: Float = 0.0
+        radius: Float = 0.0,
+        label: String? = nil,
+        help: String? = nil
     ) {
         self.byteOffset = max(0, byteOffset)
         self.icon = icon
@@ -217,13 +223,17 @@ public struct InlineIcon: Sendable, Hashable {
         self.color = color
         self.gap = gap.isFinite ? max(0.0, gap) : 0.0
         self.radius = radius.isFinite ? max(0.0, radius) : 0.0
+        self.label = label.flatMap { $0.isEmpty ? nil : $0 }
+        self.help = help.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public init(
         image: RGBA8Atlas,
         size: Float = 14.0,
         gap: Float = 4.0,
-        radius: Float = 0.0
+        radius: Float = 0.0,
+        label: String? = nil,
+        help: String? = nil
     ) {
         self.byteOffset = 0
         self.icon = nil
@@ -232,6 +242,8 @@ public struct InlineIcon: Sendable, Hashable {
         self.color = nil
         self.gap = gap.isFinite ? max(0.0, gap) : 0.0
         self.radius = radius.isFinite ? max(0.0, radius) : 0.0
+        self.label = label.flatMap { $0.isEmpty ? nil : $0 }
+        self.help = help.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public static func glyph(_ svg: SVGIcon) -> InlineIcon {
@@ -266,6 +278,20 @@ public struct InlineIcon: Sendable, Hashable {
         return copy
     }
 
+    /// Names this inline icon for assistive technology (`InlineIcon::label`); empty clears it.
+    public func label(_ text: String) -> InlineIcon {
+        var copy = self
+        copy.label = text.isEmpty ? nil : text
+        return copy
+    }
+
+    /// Sets tooltip text hit-tested on this inline icon's bounds (`InlineIcon::help`); empty clears it.
+    public func help(_ text: String) -> InlineIcon {
+        var copy = self
+        copy.help = text.isEmpty ? nil : text
+        return copy
+    }
+
     public func hash(into hasher: inout Hasher) {
         hasher.combine(byteOffset)
         hasher.combine(icon)
@@ -276,6 +302,8 @@ public struct InlineIcon: Sendable, Hashable {
         hasher.combine(color)
         hasher.combine(gap)
         hasher.combine(radius)
+        hasher.combine(label)
+        hasher.combine(help)
     }
 }
 
@@ -369,6 +397,41 @@ public enum InlineIconLayout {
     }
 
     /// Computes placed inline icon rects and layout size using `TextSystem` (`pills.rs:47-56`).
+    /// Keeps inline icons glued to the following URL/word using U+2060 WORD JOINER (`pill_chips.rs`, upstream #2498).
+    public static func nonBreakingWrappedText(_ text: String, iconOffsets: [Int]) -> String {
+        guard !iconOffsets.isEmpty, !text.isEmpty else { return text }
+        let sorted = Set(iconOffsets.filter { $0 >= 0 && $0 < text.utf8.count && isUTF8Boundary($0, in: text) }).sorted()
+        guard !sorted.isEmpty else { return text }
+        var out = ""
+        out.reserveCapacity(text.utf8.count + sorted.count * 3)
+        var cursor = text.utf8.startIndex
+        var bytePos = 0
+        for off in sorted {
+            let nextIdx = text.utf8.index(cursor, offsetBy: off - bytePos)
+            out.append(contentsOf: text[cursor..<nextIdx])
+            out.unicodeScalars.append("\u{2060}") // WORD JOINER prevents line break between icon & URL
+            cursor = nextIdx
+            bytePos = off
+        }
+        out.append(contentsOf: text[cursor..<text.utf8.endIndex])
+        return out
+    }
+
+    /// Computes fractional device-pixel layout metrics (width, ascent, descent, vertical rise) for a
+    /// replaced `InlineImage` pill (`07bf8c5d3`, `e08594ce7`).
+    public static func inlineImageMetrics(
+        _ image: InlineImage,
+        scale: Float
+    ) -> (widthPx: Float, ascentPx: Float, descentPx: Float, risePx: Float, bleedPx: Float) {
+        let s = max(scale, 0.0625)
+        let widthPx = max(0, image.width * s)
+        let ascentPx = max(0, image.ascent * s)
+        let descentPx = max(0, image.descent * s)
+        let risePx = image.rise * s
+        let bleedPx = max(0, image.bleed * s)
+        return (widthPx, ascentPx, descentPx, risePx, bleedPx)
+    }
+
     public static func layout(
         text: String,
         icons: [InlineIcon],
@@ -568,7 +631,9 @@ extension El {
             isBare: true,
             bareGap: icon.gap,
             bareRadius: icon.radius,
-            bareImage: icon.image
+            bareImage: icon.image,
+            label: icon.label,
+            help: icon.help
         )
         let chipIdx = chips.partitionPoint { $0.range.lowerBound < byteOffset }
         chips.insert(chip, at: chipIdx)

@@ -16,11 +16,33 @@ public func withFontFamilies(sans: String, mono: String, _ body: () throws -> Vo
     try FontFamiliesRegistry.withFamilies(sans: sans, mono: mono, body)
 }
 
+/// Temporarily overrides the font bytes and families used by this thread (`rune_text::measure::with_fonts`, upstream #1793).
+public func withFonts<R>(_ fonts: [Data], sans: String, mono: String, _ body: () throws -> R) rethrows -> R {
+    try FontFamiliesRegistry.withFonts(fonts, sans: sans, mono: mono, body)
+}
+
+/// Normalizes an optional emoji family name: trims whitespace and turns empty strings into `nil` (`families::normalize_emoji_family`).
+public func normalizeEmojiFamily(_ family: String?) -> String? {
+    guard let trimmed = family?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return nil
+    }
+    return trimmed
+}
+
+/// Registers runtime font bytes process-wide (`rune_text::add_font`, upstream #1930) and advances the font epoch.
+@discardableResult
+public func addFont(_ bytes: Data) -> Int {
+    FontFamiliesRegistry.addFont(bytes)
+}
+
 public enum FontFamiliesRegistry {
     internal struct State {
         var sans: String
         var mono: String
+        var emojiFamily: String? = nil
+        var fonts: [Data] = []
         var epoch: UInt64
+        var scope: UInt64 = 0
 
         func matches(sans: String, mono: String) -> Bool {
             TextUTF8Key.equalBytes(self.sans, sans) && TextUTF8Key.equalBytes(self.mono, mono)
@@ -29,18 +51,26 @@ public enum FontFamiliesRegistry {
 
     private final class Storage: @unchecked Sendable {
         let lock = NSLock()
-        var defaults = State(sans: "", mono: "", epoch: 1)
+        var defaults = State(sans: "", mono: "", emojiFamily: nil, fonts: [], epoch: 1, scope: 0)
         var nextEpoch: UInt64 = 1
+        var nextScope: UInt64 = 1
         var settingsEpoch: UInt64 = 1
+        var runtimeFonts: [Data] = []
 
         func allocateEpoch() -> UInt64 {
             nextEpoch &+= 1
             return nextEpoch
         }
+
+        func allocateScope() -> UInt64 {
+            nextScope &+= 1
+            return nextScope
+        }
     }
 
     private static let storage = Storage()
     private static let overrideKey = "rune.fontFamilies.override"
+    private static let threadFontsKey = "rune.fontFamilies.threadFonts"
 
     internal static var threadOverride: State? {
         get { RuneExecutionContext.locals[overrideKey] as? State }
@@ -49,6 +79,17 @@ public enum FontFamiliesRegistry {
                 RuneExecutionContext.locals[overrideKey] = newValue
             } else {
                 RuneExecutionContext.locals.removeObject(forKey: overrideKey)
+            }
+        }
+    }
+
+    internal static var threadFonts: State? {
+        get { RuneExecutionContext.locals[threadFontsKey] as? State }
+        set {
+            if let newValue {
+                RuneExecutionContext.locals[threadFontsKey] = newValue
+            } else {
+                RuneExecutionContext.locals.removeObject(forKey: threadFontsKey)
             }
         }
     }
@@ -64,25 +105,42 @@ public enum FontFamiliesRegistry {
         return storage.settingsEpoch
     }
 
-    internal static func makeState(sans: String, mono: String) -> State {
+    internal static func makeState(sans: String, mono: String, emojiFamily: String? = nil, fonts: [Data] = [], scope: UInt64 = 0) -> State {
         storage.lock.lock()
         defer { storage.lock.unlock() }
-        return State(sans: sans, mono: mono, epoch: storage.allocateEpoch())
+        return State(sans: sans, mono: mono, emojiFamily: normalizeEmojiFamily(emojiFamily), fonts: fonts, epoch: storage.allocateEpoch(), scope: scope)
     }
 
     internal static func chooseWindowFamilies(sans: String, mono: String) {
         if let choice = windowChoice, choice.matches(sans: sans, mono: mono) { return }
-        RuneExecutionContext.locals[windowKey] = makeState(sans: sans, mono: mono)
+        let prevEmoji = windowChoice?.emojiFamily
+        RuneExecutionContext.locals[windowKey] = makeState(sans: sans, mono: mono, emojiFamily: prevEmoji)
+    }
+
+    internal static func chooseWindowEmojiFamily(_ family: String?) {
+        let normalized = normalizeEmojiFamily(family)
+        let current = windowChoice ?? snapshot()
+        if current.emojiFamily == normalized, windowChoice != nil { return }
+        RuneExecutionContext.locals[windowKey] = makeState(sans: current.sans, mono: current.mono, emojiFamily: normalized)
     }
 
     internal static func snapshot() -> State {
         if let threadOverride { return threadOverride }
+        if let threadFonts { return threadFonts }
         storage.lock.lock()
         defer { storage.lock.unlock() }
         return storage.defaults
     }
 
-    public static func currentEpoch() -> UInt64 { snapshot().epoch }
+    /// Monotonic, non-colliding epoch for the active family/emoji/font scope (`measure::font_epoch`).
+    ///
+    /// Every global mutation (`setFamilies`, `setEmojiFamily`, `addFont`, `bumpEpoch`) and every
+    /// thread-scoped override (`withFamilies`, `withFonts`) allocates a fresh strictly-increasing
+    /// epoch from `storage.allocateEpoch()`, guaranteeing zero collisions across threads or scopes
+    /// while staying equal to `TextSystem.currentFontEpoch`.
+    public static func currentEpoch() -> UInt64 {
+        snapshot().epoch
+    }
 
     /// Invalidates font-dependent caches when process-wide settings or registered faces change.
     @discardableResult
@@ -96,6 +154,11 @@ public enum FontFamiliesRegistry {
             threadOverride = state
             return state.epoch
         }
+        if var state = threadFonts {
+            state.epoch = storage.allocateEpoch()
+            threadFonts = state
+            return state.epoch
+        }
         return storage.defaults.epoch
     }
 
@@ -104,16 +167,84 @@ public enum FontFamiliesRegistry {
         return (state.sans, state.mono)
     }
 
+    public static func currentEmojiFamily() -> String? {
+        snapshot().emojiFamily
+    }
+
+    /// Registers runtime font bytes process-wide (`rune_text::add_font`, upstream #1930) and returns total registered count.
+    @discardableResult
+    public static func addFont(_ bytes: Data) -> Int {
+        guard !bytes.isEmpty else {
+            return storage.lock.withLock { storage.runtimeFonts.count }
+        }
+        let count: Int = storage.lock.withLock {
+            storage.runtimeFonts.append(bytes)
+            storage.settingsEpoch = storage.allocateEpoch()
+            storage.defaults.epoch = storage.settingsEpoch
+            return storage.runtimeFonts.count
+        }
+        if var state = threadOverride {
+            state.epoch = storage.lock.withLock { storage.allocateEpoch() }
+            threadOverride = state
+        }
+        if var state = threadFonts {
+            state.epoch = storage.lock.withLock { storage.allocateEpoch() }
+            threadFonts = state
+        }
+        return count
+    }
+
+    public static func registeredRuntimeFonts() -> [Data] {
+        storage.lock.withLock { storage.runtimeFonts }
+    }
+
     @discardableResult
     public static func setFamilies(sans: String, mono: String) -> Bool {
         let scoped = threadOverride
+        let tf = threadFonts
         storage.lock.lock()
         defer { storage.lock.unlock() }
-        let previous = scoped ?? storage.defaults
+        let previous = scoped ?? tf ?? storage.defaults
         guard !previous.matches(sans: sans, mono: mono) else { return false }
-        let state = State(sans: sans, mono: mono, epoch: storage.allocateEpoch())
+        let state = State(
+            sans: sans,
+            mono: mono,
+            emojiFamily: previous.emojiFamily,
+            fonts: previous.fonts,
+            epoch: storage.allocateEpoch(),
+            scope: previous.scope
+        )
         if scoped != nil {
             threadOverride = state
+        } else if tf != nil {
+            threadFonts = state
+        } else {
+            storage.defaults = state
+        }
+        return true
+    }
+
+    @discardableResult
+    public static func setEmojiFamily(_ family: String?) -> Bool {
+        let normalized = normalizeEmojiFamily(family)
+        let scoped = threadOverride
+        let tf = threadFonts
+        storage.lock.lock()
+        defer { storage.lock.unlock() }
+        let previous = scoped ?? tf ?? storage.defaults
+        guard previous.emojiFamily != normalized else { return false }
+        let state = State(
+            sans: previous.sans,
+            mono: previous.mono,
+            emojiFamily: normalized,
+            fonts: previous.fonts,
+            epoch: storage.allocateEpoch(),
+            scope: previous.scope
+        )
+        if scoped != nil {
+            threadOverride = state
+        } else if tf != nil {
+            threadFonts = state
         } else {
             storage.defaults = state
         }
@@ -121,12 +252,18 @@ public enum FontFamiliesRegistry {
     }
 
     public static func withFamilies(sans: String, mono: String, _ body: () throws -> Void) rethrows {
+        try withFonts([], sans: sans, mono: mono, body)
+    }
+
+    public static func withFonts<R>(_ fonts: [Data], sans: String, mono: String, _ body: () throws -> R) rethrows -> R {
         let previous = threadOverride
         let previousWindowChoice = windowChoice
         storage.lock.lock()
         let epoch = storage.allocateEpoch()
+        let scope = storage.allocateScope()
+        let baseEmoji = (previous ?? threadFonts ?? storage.defaults).emojiFamily
         storage.lock.unlock()
-        threadOverride = State(sans: sans, mono: mono, epoch: epoch)
+        threadOverride = State(sans: sans, mono: mono, emojiFamily: baseEmoji, fonts: fonts, epoch: epoch, scope: scope)
         defer {
             threadOverride = previous
             if let previousWindowChoice {
@@ -135,7 +272,7 @@ public enum FontFamiliesRegistry {
                 RuneExecutionContext.locals.removeObject(forKey: windowKey)
             }
         }
-        try body()
+        return try body()
     }
 }
 
@@ -275,6 +412,7 @@ public struct RichSpan: Sendable, Hashable {
     public var monospace: Bool?
     public var underline: Bool?
     public var strikethrough: Bool?
+    public var overline: Bool?
 
     public init(_ byteRange: Range<Int>) {
         self.byteRange = max(0, byteRange.lowerBound)..<max(max(0, byteRange.lowerBound), byteRange.upperBound)
@@ -288,6 +426,7 @@ public struct RichSpan: Sendable, Hashable {
         self.monospace = nil
         self.underline = nil
         self.strikethrough = nil
+        self.overline = nil
     }
 
     public func color(_ c: Color) -> Self { var s = self; s.color = c; return s }
@@ -301,6 +440,7 @@ public struct RichSpan: Sendable, Hashable {
     public func mono(_ on: Bool = true) -> Self { var s = self; s.monospace = on; return s }
     public func underline(_ on: Bool = true) -> Self { var s = self; s.underline = on; return s }
     public func strikethrough(_ on: Bool = true) -> Self { var s = self; s.strikethrough = on; return s }
+    public func overline(_ on: Bool = true) -> Self { var s = self; s.overline = on; return s }
 }
 
 /// Flattens overlapping `RichSpan` slices onto contiguous `TextSpan` chunks ready for `TextSystem.shape`.
@@ -367,6 +507,7 @@ public enum RichSpanFlattener {
             var monospace = (base.family == .monospace)
             var underline = false
             var strikethrough = false
+            var overline = false
             var pad: Float = 0
 
             for sp in snappedSpans where sp.byteRange.lowerBound <= a && b <= sp.byteRange.upperBound {
@@ -378,6 +519,7 @@ public enum RichSpanFlattener {
                 if let mo = sp.monospace { monospace = mo }
                 if let ul = sp.underline { underline = ul }
                 if let st = sp.strikethrough { strikethrough = st }
+                if let ol = sp.overline { overline = ol }
             }
 
             let span = TextSpan(
@@ -389,6 +531,7 @@ public enum RichSpanFlattener {
                 monospace: monospace,
                 underline: underline,
                 strikethrough: strikethrough,
+                overline: overline,
                 size: size,
                 pad: pad
             )
@@ -402,6 +545,7 @@ public enum RichSpanFlattener {
                prev.monospace == span.monospace,
                prev.underline == span.underline,
                prev.strikethrough == span.strikethrough,
+               prev.overline == span.overline,
                prev.pad == span.pad {
                 prev.text.append(span.text)
                 merged[merged.count - 1] = prev
@@ -447,6 +591,8 @@ public struct LinkPaint: Sendable, Hashable {
 public struct TextLink: Sendable, Hashable {
     public var byteRange: Range<Int>
     public var id: String
+    /// Real address behind this link when `id` is an internal key (`Link::href`, upstream #2339).
+    public var href: String?
     public var role: ElementRole
     public var label: String?
     public var hover: LinkPaint
@@ -457,6 +603,7 @@ public struct TextLink: Sendable, Hashable {
     public init(
         _ byteRange: Range<Int>,
         id: String,
+        href: String? = nil,
         role: ElementRole = .link,
         label: String? = nil,
         hover: LinkPaint = LinkPaint(),
@@ -466,12 +613,31 @@ public struct TextLink: Sendable, Hashable {
     ) {
         self.byteRange = max(0, byteRange.lowerBound)..<max(max(0, byteRange.lowerBound), byteRange.upperBound)
         self.id = id
+        self.href = href.flatMap { $0.isEmpty ? nil : $0 }
         self.role = role
         self.label = label
         self.hover = hover
         self.pressed = pressed
         self.focused = focused
         self.help = help.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Sets the real URL behind this link (`Link::href`); empty clears it.
+    public func href(_ url: String) -> Self {
+        var l = self
+        l.href = url.isEmpty ? nil : url
+        return l
+    }
+
+    /// Resolves the link's external URL (`resolved_link_href`, upstream #2339/#2780):
+    /// uses explicit `href` if set, otherwise `id` when `id` carries a real URL scheme.
+    public var resolvedHref: String? {
+        if let href, !href.isEmpty { return href }
+        let lower = id.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:") {
+            return id
+        }
+        return nil
     }
 
     public func role(_ role: ElementRole) -> Self { var l = self; l.role = role; return l }
@@ -507,6 +673,10 @@ public struct TextHighlight: Sendable, Hashable {
     public var fg: Color?
     public var ring: TextRing?
     public var pad: Float
+    /// Corner radius in points (`TextHighlight::radius`, default 4.0, upstream #1319).
+    public var radius: Float
+    /// Vertical padding in points above ascent and below descent (`TextHighlight::vpad`, default 1.0, upstream #1319).
+    public var vpad: Float
     public var key: String?
 
     public init(
@@ -515,6 +685,8 @@ public struct TextHighlight: Sendable, Hashable {
         fg: Color? = nil,
         ring: TextRing? = nil,
         pad: Float = 0,
+        radius: Float = 4.0,
+        vpad: Float = 1.0,
         key: String? = nil
     ) {
         self.byteRange = max(0, byteRange.lowerBound)..<max(max(0, byteRange.lowerBound), byteRange.upperBound)
@@ -522,6 +694,8 @@ public struct TextHighlight: Sendable, Hashable {
         self.fg = fg
         self.ring = ring
         self.pad = max(0, pad)
+        self.radius = radius.isFinite ? max(0, radius) : 4.0
+        self.vpad = vpad.isFinite ? max(0, vpad) : 1.0
         self.key = key
     }
 
@@ -546,6 +720,20 @@ public struct TextHighlight: Sendable, Hashable {
     public func pad(_ p: Float) -> Self {
         var h = self
         h.pad = max(0, p)
+        return h
+    }
+
+    /// Sets corner radius in points (`TextHighlight::radius`, upstream #1319).
+    public func radius(_ r: Float) -> Self {
+        var h = self
+        h.radius = r.isFinite ? max(0, r) : h.radius
+        return h
+    }
+
+    /// Sets vertical padding in points above ascent and below descent (`TextHighlight::vpad`, upstream #1319).
+    public func vpad(_ p: Float) -> Self {
+        var h = self
+        h.vpad = p.isFinite ? max(0, p) : h.vpad
         return h
     }
 
@@ -614,7 +802,6 @@ public enum TextHighlightPainter {
     ) -> [HighlightQuad] {
         guard !highlights.isEmpty, !text.isEmpty else { return [] }
         let len = text.utf8.count
-        let radius = 4.0 * pixelScale
         var out: [HighlightQuad] = []
 
         for h in highlights {
@@ -622,9 +809,12 @@ public enum TextHighlightPainter {
             let rawB = min(h.byteRange.upperBound, len)
             guard rawA < rawB, h.bg.a > 0 || h.ring != nil else { continue }
             let pad = h.pad * pixelScale
+            let radius = h.radius * pixelScale
             let ring = h.ring.map { TextRing(color: $0.color, width: $0.width * pixelScale) }
             let boxes = textSystem.selectionRects(in: shaped, utf8Range: rawA..<rawB, pixelScale: pixelScale)
             for r in boxes where r.z > 0 {
+                // Full line-box fallback (`decorations.rs:348`): `vpad` expands tight glyph-ascent/descent
+                // metrics via `tightVerticalSpan`, not full line boxes (preserving `Runtime.highlightBoxes` parity).
                 let x = origin.x * pixelScale + r.x * pixelScale - pad
                 let y = origin.y * pixelScale + r.y * pixelScale
                 let w = r.z * pixelScale + 2.0 * pad
@@ -634,7 +824,8 @@ public enum TextHighlightPainter {
                 if var prev = out.last,
                    abs(prev.rect.y - rect.y) < 1.0,
                    abs((prev.rect.x + prev.rect.z) - rect.x - 2.0 * pad) < 1.5,
-                   prev.bg == h.bg {
+                   prev.bg == h.bg,
+                   abs(prev.cornerRadius - radius) < 0.01 {
                     let right = rect.x + rect.z
                     prev.rect.z = max(prev.rect.z, right - prev.rect.x)
                     prev.rect.w = max(prev.rect.w, rect.w)

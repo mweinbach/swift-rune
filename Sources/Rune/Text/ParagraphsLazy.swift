@@ -225,6 +225,7 @@ extension TextSystem {
     /// is exact). A run is taken apart into its lines, each keyed as keying would, before its
     /// first line is shaped. Nil when none were waiting (`fill_paragraphs`).
     internal func fillParagraphs(_ laid: ParagraphLayout, budget: Double, rows: (Float, Float), reach: Float, field: UInt64? = nil) -> (ParagraphLayout, Bool)? {
+        guard laid.shapedEpoch == currentFontEpoch else { return nil }
         guard let lazy = laid.lazy, rows.0 <= rows.1, reach >= 0 else { return nil }
         let st = paragraphState
         st.lock.lock()
@@ -263,6 +264,7 @@ extension TextSystem {
             let p = paragraphs[k]
             var pstyle = lazy.style
             pstyle.direction = p.flow
+            pstyle.textIndent = (k == 0) ? laid.textIndent : 0
             st.shapedParagraphs += 1
             let textEnd = paragraphTextEnd(lazy.content, p.start, p.end)
             let l = layoutKeyed(text: String(decoding: lazy.content[p.start..<textEnd], as: UTF8.self), style: pstyle, maxWidth: laid.maxWidth, pixelScale: lazy.scale, emitGlyphs: false, keep: .owned, countAsRebreak: false)
@@ -285,9 +287,10 @@ extension TextSystem {
             fullWidth = max(fullWidth, paragraphs[i].widths.y)
         }
         let left = paragraphs.contains { !$0.shaped }
-        let built = ParagraphLayout(paragraphs: paragraphs, width: width, fullWidth: fullWidth, height: Float(y), maxWidth: laid.maxWidth, align: laid.align, whole: laid.whole, keyed: laid.keyed, lazy: left ? lazy : nil, content: laid.content, style: laid.style, scale: laid.scale, forced: laid.forced, baseFont: laid.baseFont)
+        let built = ParagraphLayout(paragraphs: paragraphs, width: width, fullWidth: fullWidth, height: Float(y), maxWidth: laid.maxWidth, align: laid.align, textIndent: laid.textIndent, shapedEpoch: currentFontEpoch, whole: laid.whole, keyed: laid.keyed, lazy: left ? lazy : nil, content: laid.content, style: laid.style, scale: laid.scale, forced: laid.forced, baseFont: laid.baseFont)
         let g = st.generation
-        st.cache[lazy.cacheKey] = ParagraphCacheEntry(built, used: g, textLen: built.paragraphs.count * ParagraphState.paragraphRecordBytes / 64)
+        let shapedBytes = built.paragraphs.reduce(0) { $0 + ($1.shaped ? ($1.end - $1.start) : 0) }
+        st.cache[lazy.cacheKey] = ParagraphCacheEntry(built, used: g, textLen: shapedBytes + built.paragraphs.count * ParagraphState.paragraphRecordBytes / 64)
         if let l = st.lastParagraphs, l === laid { st.lastParagraphs = built }
         if let field, let f = st.fields[field], f.layout === laid { st.fields[field] = (built, g) }
         return (built, moved)

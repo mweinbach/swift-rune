@@ -1,0 +1,943 @@
+// Port of upstream `crates/rune-text/src/fonts/system_fonts/`:
+// - `switch.rs`: `RUNE_SYSTEM_FONTS=off` / `setSystemFonts(_:)` / `systemFontsEnabled()` (#2425 / 022d773c1)
+// - `installed.rs`: `InstalledFamily` & `installedFamilies()` (#1977 / 4d8df909f)
+// - `android.rs` + `android/xml.rs`: pure-Swift Android `font_fallback.xml` / `fonts.xml` parser (ebcdb4612)
+// - `warm.rs` + `worker.rs`: `WarmSlot<T>`, `OnDemandFontWorker<T>`, `prewarmSystemFonts()` (#2660 / #2679 / cdc8a1325)
+// - `core_text.rs`, `fontconfig.rs`, `synthetic_bold.rs`: `.LastResort` skip (#1508), Linux symbol fallbacks, per-line synthetic bold cache (#1621)
+
+import Foundation
+#if canImport(CoreText)
+import CoreText
+#endif
+
+// MARK: - 1. System Fonts Switch (`fonts/system_fonts/switch.rs`)
+
+public enum SystemFontsSwitch: Sendable {
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        // 0 = undecided, 1 = on, 2 = off
+        var value: UInt8 = 0
+    }
+
+    private static let state = State()
+
+    /// Whether a `RUNE_SYSTEM_FONTS` env value disables system font loading.
+    public static func isDisabledEnvValue(_ value: String?) -> Bool {
+        guard let value else { return false }
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "0", "false", "no":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Turns system font lookup on or off for the whole process (`rune_text::set_system_fonts`).
+    public static func setEnabled(_ enabled: Bool) {
+        state.lock.withLock {
+            state.value = enabled ? 1 : 2
+        }
+    }
+
+    /// Whether system fonts may load (`rune_text::system_fonts_enabled`).
+    public static func isEnabled() -> Bool {
+        state.lock.withLock {
+            if state.value == 1 { return true }
+            if state.value == 2 { return false }
+            let enabled = !isDisabledEnvValue(ProcessInfo.processInfo.environment["RUNE_SYSTEM_FONTS"])
+            state.value = enabled ? 1 : 2
+            return enabled
+        }
+    }
+}
+
+/// Top-level convenience mirror of `rune_text::set_system_fonts` (`switch.rs`).
+public func setSystemFonts(_ enabled: Bool) {
+    SystemFontsSwitch.setEnabled(enabled)
+}
+
+/// Top-level convenience mirror of `rune_text::system_fonts_enabled` (`switch.rs`).
+public func systemFontsEnabled() -> Bool {
+    SystemFontsSwitch.isEnabled()
+}
+
+// MARK: - 2. Installed System Font Families (`fonts/system_fonts/installed.rs`)
+
+/// A public font family installed on the current system (`rune_text::InstalledFamily`).
+public struct InstalledFamily: Sendable, Equatable, Hashable {
+    public let name: String
+    public let monospace: Bool
+    public let weights: [UInt16]
+
+    public init(name: String, monospace: Bool, weights: [UInt16]) {
+        self.name = name
+        self.monospace = monospace
+        self.weights = weights
+    }
+}
+
+public enum InstalledFontsRegistry: Sendable {
+    public struct RawFamily: Sendable {
+        public var name: String
+        public var monospace: Bool
+        public var weights: [UInt16]
+
+        public init(name: String, monospace: Bool, weights: [UInt16]) {
+            self.name = name
+            self.monospace = monospace
+            self.weights = weights
+        }
+    }
+
+    /// Clamps an OpenType/CSS numeric weight into `100...900`, defaulting non-finite values to `400`.
+    public static func clampWeight(_ weight: Float) -> UInt16 {
+        guard weight.isFinite else { return 400 }
+        return UInt16(min(max(weight.rounded(), 100.0), 900.0))
+    }
+
+    /// Appends every hundred-step weight (`100...900`) covered by variable `wght` axis range `[minW, maxW]`.
+    public static func pushWeightRange(into weights: inout [UInt16], min minW: Float, max maxW: Float) {
+        guard minW.isFinite, maxW.isFinite, maxW > minW else { return }
+        var step: UInt16 = 100
+        while step <= 900 {
+            let w = Float(step)
+            if w >= minW && w <= maxW {
+                weights.append(step)
+            }
+            step += 100
+        }
+    }
+
+    /// Maps CoreText normalized `kCTFontWeightTrait` (`-1.0...1.0`) to nearest CSS weight (`100...900`).
+    public static func appleWeightTraitToCSS(_ traitWeight: Double) -> UInt16 {
+        guard traitWeight.isFinite else { return 400 }
+        let stops: [(Double, UInt16)] = [
+            (-0.80, 100),
+            (-0.60, 200),
+            (-0.40, 300),
+            (0.00, 400),
+            (0.23, 500),
+            (0.30, 600),
+            (0.40, 700),
+            (0.56, 800),
+            (0.62, 900),
+        ]
+        var bestWeight: UInt16 = 400
+        var bestDist = Double.infinity
+        for (stop, css) in stops {
+            let d = abs(traitWeight - stop)
+            if d < bestDist {
+                bestDist = d
+                bestWeight = css
+            }
+        }
+        return bestWeight
+    }
+
+    /// Filters hidden (`.`-prefixed) and blank names, merges case-insensitive duplicates, clamps and
+    /// deduplicates weights, and sorts case-insensitively with lexicographic tie-breaking (`installed::finalize`).
+    public static func finalize(_ raw: [RawFamily]) -> [InstalledFamily] {
+        var merged: [String: (name: String, monospace: Bool, weights: [UInt16])] = [:]
+        for item in raw {
+            let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !name.hasPrefix(".") else { continue }
+            let key = name.lowercased()
+            if var existing = merged[key] {
+                existing.monospace = existing.monospace || item.monospace
+                existing.weights.append(contentsOf: item.weights)
+                merged[key] = existing
+            } else {
+                merged[key] = (name, item.monospace, item.weights)
+            }
+        }
+
+        var out: [InstalledFamily] = []
+        out.reserveCapacity(merged.count)
+        for (_, entry) in merged {
+            var weights = entry.weights.map { UInt16(min(max(Int($0), 100), 900)) }
+            if weights.isEmpty { weights = [400] }
+            weights = Array(Set(weights)).sorted()
+            out.append(InstalledFamily(name: entry.name, monospace: entry.monospace, weights: weights))
+        }
+        out.sort { a, b in
+            let la = a.name.lowercased()
+            let lb = b.name.lowercased()
+            if la != lb { return la < lb }
+            return a.name < b.name
+        }
+        return out
+    }
+
+    private static let cachedFamilies: [InstalledFamily] = {
+        guard systemFontsEnabled() else { return [] }
+        return finalize(collectPlatformFamilies())
+    }()
+
+    /// Every public font family installed on the current system, lazily queried once per process.
+    public static func installedFamilies() -> [InstalledFamily] {
+        guard systemFontsEnabled() else { return [] }
+        return cachedFamilies
+    }
+
+    private static func collectPlatformFamilies() -> [RawFamily] {
+        #if canImport(CoreText)
+        let cfNames = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
+        var raw: [RawFamily] = []
+        raw.reserveCapacity(cfNames.count)
+        for name in cfNames {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("."),
+                  trimmed.lowercased() != "lastresort" else {
+                continue
+            }
+            let attrs: [CFString: Any] = [kCTFontFamilyNameAttribute: trimmed]
+            let desc = CTFontDescriptorCreateWithAttributes(attrs as CFDictionary)
+            let matches = (CTFontDescriptorCreateMatchingFontDescriptors(desc, nil) as? [CTFontDescriptor]) ?? []
+            var monospace = false
+            var weights: [UInt16] = []
+            for m in matches {
+                if let traits = CTFontDescriptorCopyAttribute(m, kCTFontTraitsAttribute) as? [CFString: Any] {
+                    if let symbolic = traits[kCTFontSymbolicTrait] as? UInt32,
+                       (symbolic & CTFontSymbolicTraits.traitMonoSpace.rawValue) != 0 {
+                        monospace = true
+                    }
+                    if let w = traits[kCTFontWeightTrait] as? Double {
+                        weights.append(appleWeightTraitToCSS(w))
+                    }
+                }
+            }
+            raw.append(RawFamily(name: trimmed, monospace: monospace, weights: weights))
+        }
+        return raw
+        #elseif os(Android)
+        return AndroidFontConfig.systemDefault().installedRawFamilies()
+        #else
+        return []
+        #endif
+    }
+}
+
+/// Top-level convenience mirror of `rune_text::installed_families` (`installed.rs`).
+public func installedFamilies() -> [InstalledFamily] {
+    InstalledFontsRegistry.installedFamilies()
+}
+
+// MARK: - 3. Android XML Font Config (`fonts/system_fonts/android.rs` + `android/xml.rs`)
+
+public enum AndroidFontConfigXML: Sendable {
+    public enum FamilyVariant: Int, Sendable, Equatable, Comparable {
+        case `default` = 0
+        case compact = 1
+        case elegant = 2
+
+        public static func < (lhs: FamilyVariant, rhs: FamilyVariant) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    public struct LangTag: Sendable, Equatable, Hashable {
+        public var lang: String
+        public var script: String?
+        public var region: String?
+
+        public init(lang: String, script: String? = nil, region: String? = nil) {
+            self.lang = lang
+            self.script = script
+            self.region = region
+        }
+
+        public static func parse(_ raw: String) -> LangTag? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let parts = trimmed.split(whereSeparator: { $0 == "-" || $0 == "_" }).filter { !$0.isEmpty }
+            guard let first = parts.first else { return nil }
+            let lang = String(first).lowercased()
+            var script: String? = nil
+            var region: String? = nil
+            for part in parts.dropFirst() {
+                let lower = String(part).lowercased()
+                if script == nil && lower.count == 4 && lower.utf8.allSatisfy({ $0 >= 97 && $0 <= 122 }) {
+                    script = lower
+                } else if region == nil && (
+                    (lower.count == 2 && lower.utf8.allSatisfy({ $0 >= 97 && $0 <= 122 })) ||
+                    (lower.count == 3 && lower.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }))
+                ) {
+                    region = lower
+                }
+            }
+            return LangTag(lang: lang, script: script, region: region)
+        }
+
+        public var effectiveScript: String? {
+            if let script { return script }
+            switch lang {
+            case "ar", "fa", "ur", "ps": return "arab"
+            case "he", "iw", "yi": return "hebr"
+            case "hi", "mr", "ne", "sa": return "deva"
+            case "bn", "as": return "beng"
+            case "ta": return "taml"
+            case "te": return "telu"
+            case "kn": return "knda"
+            case "ml": return "mlym"
+            case "gu": return "gujr"
+            case "pa": return "guru"
+            case "th": return "thai"
+            case "lo": return "laoo"
+            case "my": return "mymr"
+            case "km": return "khmr"
+            case "ka": return "geor"
+            case "hy": return "armn"
+            case "el": return "grek"
+            case "ru", "uk", "bg", "sr", "be", "mk": return "cyrl"
+            case "ko": return "kore"
+            case "ja": return "jpan"
+            case "zh":
+                if region == "tw" || region == "hk" || region == "mo" { return "hant" }
+                return "hans"
+            default:
+                return nil
+            }
+        }
+    }
+
+    public struct XmlFont: Sendable, Equatable {
+        public var path: String
+        public var fileName: String
+        public var baseStem: String
+        public var weight: UInt16
+        public var italic: Bool
+        public var index: UInt32
+        public var fallbackFor: String?
+        public var wghtAxisValues: [UInt16]
+
+        public init(
+            path: String,
+            fileName: String,
+            baseStem: String,
+            weight: UInt16 = 400,
+            italic: Bool = false,
+            index: UInt32 = 0,
+            fallbackFor: String? = nil,
+            wghtAxisValues: [UInt16] = []
+        ) {
+            self.path = path
+            self.fileName = fileName
+            self.baseStem = baseStem
+            self.weight = weight
+            self.italic = italic
+            self.index = index
+            self.fallbackFor = fallbackFor
+            self.wghtAxisValues = wghtAxisValues
+        }
+    }
+
+    public struct XmlFamily: Sendable, Equatable {
+        public var name: String?
+        public var langs: [LangTag]
+        public var variant: FamilyVariant
+        public var fonts: [XmlFont]
+
+        public init(name: String? = nil, langs: [LangTag] = [], variant: FamilyVariant = .default, fonts: [XmlFont] = []) {
+            self.name = name
+            self.langs = langs
+            self.variant = variant
+            self.fonts = fonts
+        }
+    }
+
+    public struct XmlAlias: Sendable, Equatable {
+        public var name: String
+        public var to: String
+        public var weight: UInt16?
+
+        public init(name: String, to: String, weight: UInt16? = nil) {
+            self.name = name
+            self.to = to
+            self.weight = weight
+        }
+    }
+
+    /// Decodes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#N;`, `&#xH;`).
+    public static func decodeEntities(_ s: String) -> String {
+        guard s.contains("&") else { return s }
+        var out = ""
+        out.reserveCapacity(s.count)
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            guard let amp = s[idx...].firstIndex(of: "&") else {
+                out.append(contentsOf: s[idx...])
+                break
+            }
+            out.append(contentsOf: s[idx..<amp])
+            let afterAmp = s.index(after: amp)
+            if let semi = s[afterAmp...].firstIndex(of: ";") {
+                let entity = String(s[afterAmp..<semi])
+                let decoded: Character?
+                switch entity {
+                case "amp": decoded = "&"
+                case "lt": decoded = "<"
+                case "gt": decoded = ">"
+                case "quot": decoded = "\""
+                case "apos": decoded = "'"
+                default:
+                    if entity.hasPrefix("#x") || entity.hasPrefix("#X"),
+                       let code = UInt32(entity.dropFirst(2), radix: 16),
+                       let scalar = Unicode.Scalar(code) {
+                        decoded = Character(scalar)
+                    } else if entity.hasPrefix("#"),
+                              let code = UInt32(entity.dropFirst(), radix: 10),
+                              let scalar = Unicode.Scalar(code) {
+                        decoded = Character(scalar)
+                    } else {
+                        decoded = nil
+                    }
+                }
+                if let ch = decoded {
+                    out.append(ch)
+                    idx = s.index(after: semi)
+                    continue
+                }
+            }
+            out.append("&")
+            idx = afterAmp
+        }
+        return out
+    }
+
+    /// Parses Android's `font_fallback.xml` (Android 15+) or `fonts.xml` (Android 5+) `<familyset>`.
+    public static func parse(
+        xml: String,
+        resolvePath: (String) -> String? = { "/system/fonts/\($0)" }
+    ) -> (families: [XmlFamily], aliases: [XmlAlias]) {
+        var families: [XmlFamily] = []
+        var aliases: [XmlAlias] = []
+
+        var curFamily: XmlFamily? = nil
+        var curFont: XmlFont? = nil
+        var curFontText = ""
+        var inFont = false
+
+        var i = xml.startIndex
+        while i < xml.endIndex {
+            guard let lt = xml[i...].firstIndex(of: "<") else {
+                if inFont { curFontText.append(contentsOf: xml[i...]) }
+                break
+            }
+            if inFont {
+                curFontText.append(contentsOf: xml[i..<lt])
+            }
+            i = lt
+            let rem = xml[i...]
+            if rem.hasPrefix("<!--") {
+                if let end = rem.range(of: "-->")?.upperBound { i = end; continue }
+                break
+            }
+            if rem.hasPrefix("<?") {
+                if let end = rem.range(of: "?>")?.upperBound { i = end; continue }
+                break
+            }
+            if rem.hasPrefix("<!") {
+                if let gt = rem.firstIndex(of: ">") { i = xml.index(after: gt); continue }
+                break
+            }
+            guard let gt = rem.firstIndex(of: ">") else { break }
+            let rawTag = String(xml[xml.index(after: i)..<gt]).trimmingCharacters(in: .whitespacesAndNewlines)
+            i = xml.index(after: gt)
+            guard !rawTag.isEmpty else { continue }
+
+            if rawTag.hasPrefix("/") {
+                let endName = rawTag.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if endName == "font", var font = curFont {
+                    let fileName = decodeEntities(curFontText).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !fileName.isEmpty, let resolved = resolvePath(fileName) {
+                        font.fileName = fileName
+                        font.path = resolved
+                        font.baseStem = baseStem(of: fileName)
+                        curFamily?.fonts.append(font)
+                    }
+                    curFont = nil
+                    curFontText = ""
+                    inFont = false
+                } else if endName == "family", let fam = curFamily {
+                    if !fam.fonts.isEmpty {
+                        families.append(fam)
+                    }
+                    curFamily = nil
+                }
+                continue
+            }
+
+            let selfClosing = rawTag.hasSuffix("/")
+            let cleanedTag = selfClosing ? String(rawTag.dropLast()) : rawTag
+            let name = cleanedTag.split(whereSeparator: { $0.isWhitespace }).first.map { String($0).lowercased() } ?? ""
+            let attrs = parseTagAttrs(cleanedTag)
+
+            switch name {
+            case "family":
+                let famName = attrs["name"].flatMap { $0.isEmpty ? nil : $0 }
+                let langRaw = attrs["lang"] ?? ""
+                let langs = langRaw
+                    .split(whereSeparator: { $0 == "," || $0 == " " })
+                    .compactMap { LangTag.parse(String($0)) }
+                let variant: FamilyVariant
+                switch attrs["variant"]?.lowercased() {
+                case "compact": variant = .compact
+                case "elegant": variant = .elegant
+                default: variant = .default
+                }
+                if !selfClosing {
+                    curFamily = XmlFamily(name: famName, langs: langs, variant: variant, fonts: [])
+                }
+
+            case "font":
+                let weight = attrs["weight"].flatMap { UInt16($0) } ?? 400
+                let italic = attrs["style"]?.lowercased() == "italic"
+                let index = attrs["index"].flatMap { UInt32($0) } ?? 0
+                let fallbackFor = attrs["fallbackFor"].flatMap { $0.isEmpty ? nil : $0 }
+                if selfClosing {
+                    // Android 15 `font_fallback.xml` may carry `file="..."` on self-closing tags.
+                    if let fileName = attrs["file"], !fileName.isEmpty, let resolved = resolvePath(fileName) {
+                        let f = XmlFont(
+                            path: resolved,
+                            fileName: fileName,
+                            baseStem: baseStem(of: fileName),
+                            weight: weight,
+                            italic: italic,
+                            index: index,
+                            fallbackFor: fallbackFor
+                        )
+                        curFamily?.fonts.append(f)
+                    }
+                } else {
+                    curFont = XmlFont(
+                        path: "",
+                        fileName: "",
+                        baseStem: "",
+                        weight: weight,
+                        italic: italic,
+                        index: index,
+                        fallbackFor: fallbackFor
+                    )
+                    curFontText = ""
+                    inFont = true
+                }
+
+            case "axis":
+                if inFont, attrs["tag"] == "wght",
+                   let val = attrs["stylevalue"].flatMap({ Float($0) }) {
+                    let clamped = InstalledFontsRegistry.clampWeight(val)
+                    curFont?.wghtAxisValues.append(clamped)
+                }
+
+            case "alias":
+                if let aliasName = attrs["name"], !aliasName.isEmpty,
+                   let to = attrs["to"], !to.isEmpty {
+                    let weight = attrs["weight"].flatMap { UInt16($0) }
+                    aliases.append(XmlAlias(name: aliasName, to: to, weight: weight))
+                }
+
+            default:
+                break
+            }
+        }
+
+        return (families, aliases)
+    }
+
+    private static func baseStem(of fileName: String) -> String {
+        let base = (fileName as NSString).deletingPathExtension
+        if let dash = base.firstIndex(of: "-") {
+            return String(base[..<dash])
+        }
+        return base
+    }
+
+    private static func parseTagAttrs(_ tag: String) -> [String: String] {
+        var attrs: [String: String] = [:]
+        guard let firstSpace = tag.firstIndex(where: { $0.isWhitespace }) else { return attrs }
+        var cur = firstSpace
+        while cur < tag.endIndex {
+            while cur < tag.endIndex && tag[cur].isWhitespace { cur = tag.index(after: cur) }
+            guard cur < tag.endIndex else { break }
+            let nameStart = cur
+            while cur < tag.endIndex && !tag[cur].isWhitespace && tag[cur] != "=" { cur = tag.index(after: cur) }
+            let name = String(tag[nameStart..<cur])
+            while cur < tag.endIndex && tag[cur].isWhitespace { cur = tag.index(after: cur) }
+            guard cur < tag.endIndex, tag[cur] == "=" else { break }
+            cur = tag.index(after: cur)
+            while cur < tag.endIndex && tag[cur].isWhitespace { cur = tag.index(after: cur) }
+            guard cur < tag.endIndex, tag[cur] == "\"" || tag[cur] == "'" else { break }
+            let q = tag[cur]
+            cur = tag.index(after: cur)
+            let valStart = cur
+            while cur < tag.endIndex && tag[cur] != q { cur = tag.index(after: cur) }
+            guard cur < tag.endIndex else { break }
+            attrs[name] = decodeEntities(String(tag[valStart..<cur]))
+            cur = tag.index(after: cur)
+        }
+        return attrs
+    }
+}
+
+/// Parsed Android font configuration with named family lookup, alias resolution, and language fallback.
+public struct AndroidFontConfig: Sendable {
+    public static let systemConfigPaths = ["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"]
+    public static let systemFontDirs = ["/system/fonts", "/product/fonts", "/system_ext/fonts"]
+    public static let maxXMLBytes = 4 * 1024 * 1024
+
+    public let families: [AndroidFontConfigXML.XmlFamily]
+    public let aliases: [AndroidFontConfigXML.XmlAlias]
+    private let namedIndex: [String: [Int]]
+    private let aliasIndex: [String: Int]
+
+    public init(families: [AndroidFontConfigXML.XmlFamily], aliases: [AndroidFontConfigXML.XmlAlias]) {
+        self.families = families
+        self.aliases = aliases
+        var nIdx: [String: [Int]] = [:]
+        for (i, fam) in families.enumerated() {
+            if let name = fam.name {
+                nIdx[name.lowercased(), default: []].append(i)
+            }
+        }
+        var aIdx: [String: Int] = [:]
+        for (i, al) in aliases.enumerated() {
+            let key = al.name.lowercased()
+            if aIdx[key] == nil { aIdx[key] = i }
+        }
+        self.namedIndex = nIdx
+        self.aliasIndex = aIdx
+    }
+
+    public static func parse(
+        xml: String,
+        resolvePath: (String) -> String? = { "/system/fonts/\($0)" }
+    ) -> AndroidFontConfig {
+        let parsed = AndroidFontConfigXML.parse(xml: xml, resolvePath: resolvePath)
+        return AndroidFontConfig(families: parsed.families, aliases: parsed.aliases)
+    }
+
+    public static func load(configPaths: [String] = systemConfigPaths, fontDirs: [String] = systemFontDirs) -> AndroidFontConfig {
+        let fm = FileManager.default
+        for path in configPaths {
+            guard let attrs = try? fm.attributesOfItem(atPath: path),
+                  let size = attrs[.size] as? Int, size > 0, size <= maxXMLBytes,
+                  let xml = try? String(contentsOfFile: path, encoding: .utf8) else {
+                continue
+            }
+            let cfg = parse(xml: xml) { fileName in
+                if fileName.hasPrefix("/") {
+                    return fm.fileExists(atPath: fileName) ? fileName : nil
+                }
+                for dir in fontDirs {
+                    let candidate = (dir as NSString).appendingPathComponent(fileName)
+                    if fm.fileExists(atPath: candidate) { return candidate }
+                }
+                return nil
+            }
+            if !cfg.families.isEmpty { return cfg }
+        }
+        return AndroidFontConfig(families: [], aliases: [])
+    }
+
+    public static func systemDefault() -> AndroidFontConfig {
+        guard systemFontsEnabled() else { return AndroidFontConfig(families: [], aliases: []) }
+        return load()
+    }
+
+    /// Resolves a family or alias name (following up to 8 alias hops with cycle protection).
+    public func resolveFamily(_ name: String) -> [AndroidFontConfigXML.XmlFont] {
+        var current = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var targetWeight: UInt16? = nil
+        var seen: Set<String> = []
+        for _ in 0..<8 {
+            guard seen.insert(current).inserted else { break }
+            if let indices = namedIndex[current] {
+                let all = indices.flatMap { families[$0].fonts }
+                if let w = targetWeight {
+                    let filtered = all.filter { $0.weight == w || $0.wghtAxisValues.contains(w) }
+                    return filtered.isEmpty ? all : filtered
+                }
+                return all
+            }
+            if let ai = aliasIndex[current] {
+                let al = aliases[ai]
+                if targetWeight == nil { targetWeight = al.weight }
+                current = al.to.lowercased()
+            } else {
+                break
+            }
+        }
+        return []
+    }
+
+    /// Returns fallback font file paths matching a BCP-47 language tag (or script).
+    public func fallbackPaths(forLanguage tag: String) -> [String] {
+        guard let want = AndroidFontConfigXML.LangTag.parse(tag) else { return [] }
+        let wantScript = want.effectiveScript
+        var ranked: [(score: Int, variant: AndroidFontConfigXML.FamilyVariant, paths: [String])] = []
+        for fam in families where !fam.langs.isEmpty {
+            var best = 0
+            for l in fam.langs {
+                if l.lang == want.lang {
+                    if want.region != nil && l.region == want.region {
+                        best = max(best, 4)
+                    } else if wantScript != nil && l.effectiveScript == wantScript {
+                        best = max(best, 3)
+                    } else {
+                        best = max(best, 2)
+                    }
+                } else if let ws = wantScript, l.effectiveScript == ws {
+                    best = max(best, 1)
+                }
+            }
+            if best > 0 {
+                ranked.append((best, fam.variant, fam.fonts.map(\.path)))
+            }
+        }
+        ranked.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.variant < b.variant
+        }
+        var out: [String] = []
+        var seen: Set<String> = []
+        for r in ranked {
+            for p in r.paths where seen.insert(p).inserted {
+                out.append(p)
+            }
+        }
+        return out
+    }
+
+    /// Converts named Android families into `InstalledFontsRegistry.RawFamily` entries.
+    public func installedRawFamilies() -> [InstalledFontsRegistry.RawFamily] {
+        var out: [InstalledFontsRegistry.RawFamily] = []
+        for fam in families {
+            guard let name = fam.name else { continue }
+            var weights: [UInt16] = []
+            for font in fam.fonts {
+                weights.append(font.weight)
+                weights.append(contentsOf: font.wghtAxisValues)
+            }
+            let lower = name.lowercased()
+            let mono = lower.contains("mono") || lower.contains("courier") || lower == "monospace"
+            out.append(InstalledFontsRegistry.RawFamily(name: name, monospace: mono, weights: weights))
+        }
+        return out
+    }
+}
+
+// MARK: - 4. Async System Font Prewarm & On-Demand Worker (`warm.rs`, `worker.rs`, `async_load.rs`)
+
+/// Process-wide lazily initialized `T` with idempotent background prewarming (`warm.rs`, upstream #2660/#2679).
+public final class WarmSlot<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+    private var started = false
+
+    public init() {}
+
+    public var isInitialized: Bool {
+        lock.withLock { value != nil }
+    }
+
+    /// Runs `body` with mutable access to the shared value, initializing it once with `create` on first use.
+    public func with<R>(create: () -> T, _ body: (inout T) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        if value == nil {
+            value = create()
+        }
+        return body(&value!)
+    }
+
+    /// Starts initializing on a background thread when `enabled()` is true and warm-up has not started.
+    public func prewarm(
+        name: String = "rune-font-warm",
+        enabled: @escaping @Sendable () -> Bool = systemFontsEnabled,
+        create: @escaping @Sendable () -> T,
+        after: (@Sendable () -> Void)? = nil
+    ) {
+        guard enabled() else { return }
+        let shouldStart: Bool = lock.withLock {
+            if started { return false }
+            started = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        #if !os(WASI)
+        let thread = Thread {
+            guard enabled() else {
+                self.lock.withLock { self.started = false }
+                return
+            }
+            self.lock.withLock {
+                if self.value == nil {
+                    self.value = create()
+                }
+            }
+            if enabled() {
+                after?()
+            }
+        }
+        thread.name = name
+        thread.start()
+        #else
+        lock.withLock {
+            if value == nil { value = create() }
+        }
+        after?()
+        #endif
+    }
+}
+
+/// On-demand background worker that spawns a thread when jobs arrive and exits once the queue drains
+/// (`worker.rs`, upstream `cdc8a1325`).
+public final class OnDemandFontWorker<Job: Sendable>: @unchecked Sendable {
+    private let name: String
+    private let lock = NSLock()
+    private var jobs: [Job] = []
+    private var running = false
+    private var completedCount: Int = 0
+
+    public init(name: String = "rune-font-worker") {
+        self.name = name
+    }
+
+    public var isRunning: Bool {
+        lock.withLock { running }
+    }
+
+    public var completedJobs: Int {
+        lock.withLock { completedCount }
+    }
+
+    /// Enqueues `job` and spawns a worker thread if one is not already running.
+    @discardableResult
+    public func enqueue(_ job: Job, run: @escaping @Sendable (Job) -> Void) -> Bool {
+        let shouldSpawn: Bool = lock.withLock {
+            jobs.append(job)
+            if running { return false }
+            running = true
+            return true
+        }
+        guard shouldSpawn else { return true }
+        #if !os(WASI)
+        let thread = Thread {
+            while true {
+                let next: Job? = self.lock.withLock {
+                    if self.jobs.isEmpty {
+                        self.running = false
+                        return nil
+                    }
+                    return self.jobs.removeFirst()
+                }
+                guard let item = next else { return }
+                run(item)
+                self.lock.withLock { self.completedCount += 1 }
+            }
+        }
+        thread.name = name
+        thread.start()
+        return true
+        #else
+        while true {
+            let next: Job? = lock.withLock {
+                if jobs.isEmpty { running = false; return nil }
+                return jobs.removeFirst()
+            }
+            guard let item = next else { break }
+            run(item)
+            lock.withLock { completedCount += 1 }
+        }
+        return true
+        #endif
+    }
+}
+
+/// Starts warming platform system fonts off the UI thread (`rune_text::prewarm_system_fonts`, upstream #2660/#2679).
+/// Safe to call multiple times; respects `setSystemFonts(false)` / `RUNE_SYSTEM_FONTS=off`.
+public func prewarmSystemFonts() {
+    SystemFontPrewarm.prewarm()
+}
+
+public enum SystemFontPrewarm: Sendable {
+    private static let slot = WarmSlot<Bool>()
+
+    public static func prewarm() {
+        slot.prewarm(
+            name: "rune-system-fonts-prewarm",
+            enabled: systemFontsEnabled,
+            create: {
+                _ = InstalledFontsRegistry.installedFamilies()
+                return true
+            }
+        )
+    }
+
+    public static var isWarmed: Bool {
+        slot.isInitialized
+    }
+}
+
+// MARK: - 5. Platform Fallback Rules & Per-Line Synthetic Bold Cache (`core_text.rs`, `fontconfig.rs`, `synthetic_bold.rs`)
+
+public enum SystemFontFallbackRules: Sendable {
+    /// Linux symbol fallback list matching `fontconfig.rs` (`615c0d553`, `e9439dacb`, `5c74a17bf`):
+    /// includes both `"Noto Sans Symbols 2"` and `"Noto Sans Symbols2"`, and `"Noto Sans"` after `"DejaVu Sans"`.
+    public static let linuxSymbolFallbacks: [String] = [
+        "Noto Sans Symbols 2",
+        "Noto Sans Symbols2",
+        "Noto Sans Symbols",
+        "DejaVu Sans",
+        "Noto Sans",
+        "FreeSans",
+        "Symbola",
+    ]
+
+    /// CoreText fallback filter (`core_text.rs`, upstream #1508 / `a033821cb`):
+    /// skips the base system font, `.LastResort` (so uncovered characters never box later symbols),
+    /// and duplicate families before scanning CoreText face descriptors.
+    public static func shouldSkipCoreTextFallback(family: String, baseName: String, seen: Set<String>) -> Bool {
+        if family == baseName || seen.contains(family) { return true }
+        let stripped = family.drop(while: { $0 == "." })
+        if stripped == "LastResort" { return true }
+        return false
+    }
+
+    /// Returns whether a font face should be skipped when matching `targetWeight` (used for DirectWrite
+    /// ASCII weight matching `e6f47804b` and active-font coverage check `9c2e2a31d`).
+    public static func bestWeightMatchIndex(weights: [UInt16], target: Float) -> Int? {
+        guard !weights.isEmpty else { return nil }
+        let want = InstalledFontsRegistry.clampWeight(target)
+        var bestIdx = 0
+        var bestDist = Int.max
+        for (i, w) in weights.enumerated() {
+            let d = abs(Int(w) - Int(want))
+            if d < bestDist {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+}
+
+/// Flattened O(log N) / O(1) per-line synthetic-bold lookup (`raster/synthetic_bold.rs`, upstream #1621).
+public struct SyntheticBoldMap: Sendable, Equatable {
+    private let map: SpanMap<Bool>
+
+    public init(_ ranges: [(Range<Int>, Bool)]) {
+        self.map = SpanMap(ranges)
+    }
+
+    public var isEmpty: Bool { map.isEmpty }
+
+    public func isBold(at byte: Int) -> Bool {
+        map.value(at: byte) ?? false
+    }
+
+    public func isBold(at byte: Int, cursor: inout Int) -> Bool {
+        map.value(at: byte, cursor: &cursor) ?? false
+    }
+}

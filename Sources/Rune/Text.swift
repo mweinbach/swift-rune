@@ -205,6 +205,9 @@ public struct TextStyle: Sendable, Hashable, Codable {
     public var features: String
     public var opticalSize: OpticalSize
     public var direction: TextFlow?
+    /// First-line indent in points (`El::text_indent`, upstream #2013): positive indents the first
+    /// line, negative produces a hanging indent on subsequent lines.
+    public var textIndent: Float = 0.0
     /// A by-paragraph field's text (`TextSpec::by_paragraph`, `text/paragraphs.rs`): set, its
     /// pills' labels are shaped between U+2068 FSI and U+2069 PDI, and with `direction` nil each
     /// paragraph reads the way its first strong character outside them does, else the way the
@@ -247,7 +250,8 @@ public struct TextStyle: Sendable, Hashable, Codable {
         variations: String = "",
         features: String = "",
         opticalSize: OpticalSize = .auto,
-        direction: TextFlow? = nil
+        direction: TextFlow? = nil,
+        textIndent: Float = 0.0
     ) {
         self.size = max(1.0, size)
         self.weight = weight.clamped(to: 100...900)
@@ -266,10 +270,11 @@ public struct TextStyle: Sendable, Hashable, Codable {
         self.features = features
         self.opticalSize = opticalSize
         self.direction = direction
+        self.textIndent = textIndent.isFinite ? textIndent : 0.0
     }
 
     private enum CodingKeys: String, CodingKey {
-        case size, weight, lineHeight, letterSpacing, italic, family, align, wrap, wrapAnywhere, elide, maxLines, exactLines, fontSmoothing, variations, features, opticalSize, direction
+        case size, weight, lineHeight, letterSpacing, italic, family, align, wrap, wrapAnywhere, elide, maxLines, exactLines, fontSmoothing, variations, features, opticalSize, direction, textIndent
     }
 
     public init(from decoder: Decoder) throws {
@@ -291,7 +296,8 @@ public struct TextStyle: Sendable, Hashable, Codable {
             variations: try c.decodeIfPresent(String.self, forKey: .variations) ?? "",
             features: try c.decodeIfPresent(String.self, forKey: .features) ?? "",
             opticalSize: try c.decodeIfPresent(OpticalSize.self, forKey: .opticalSize) ?? .auto,
-            direction: try c.decodeIfPresent(TextFlow.self, forKey: .direction)
+            direction: try c.decodeIfPresent(TextFlow.self, forKey: .direction),
+            textIndent: try c.decodeIfPresent(Float.self, forKey: .textIndent) ?? 0.0
         )
     }
 
@@ -425,6 +431,41 @@ public struct TextStyle: Sendable, Hashable, Codable {
         return copy
     }
 
+    /// Sets first-line (positive) or hanging (negative) text indent in points (`El::text_indent`).
+    public func textIndent(_ points: Float) -> TextStyle {
+        var copy = self
+        copy.textIndent = points.isFinite ? points : 0.0
+        return copy
+    }
+
+    /// Enables or disables OpenType tabular numerals (`'tnum' 1`).
+    public func tabularNums(_ enabled: Bool = true) -> TextStyle {
+        var copy = self
+        let items = features.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { item in
+            let tag = item.split { $0.isWhitespace || $0 == "=" || $0 == "'" || $0 == "\"" }.first
+            return tag != "tnum"
+        }
+        if enabled {
+            copy.features = (items + ["'tnum' 1"]).joined(separator: ", ")
+        } else {
+            copy.features = items.joined(separator: ", ")
+        }
+        return copy
+    }
+
+    /// True when OpenType `'tnum'` is explicitly enabled in `features`.
+    public var isTabularNums: Bool {
+        for item in features.split(separator: ",") {
+            let parts = item.split { $0.isWhitespace || $0 == "=" || $0 == "'" || $0 == "\"" }
+            if parts.first == "tnum" {
+                if parts.count < 2 { return true }
+                if let n = Int(parts[1]) { return n != 0 }
+                return parts[1].lowercased() == "on"
+            }
+        }
+        return false
+    }
+
     public var resolvedLineHeight: Float {
         if let lh = lineHeight, lh > 0 { return lh }
         return size * 1.25
@@ -441,6 +482,7 @@ public struct TextSpan: Sendable, Hashable {
     public var monospace: Bool
     public var underline: Bool
     public var strikethrough: Bool
+    public var overline: Bool
     public var size: Float?
     /// Room (points) its background takes past the text on each side (`Span::bg_pad`).
     public var pad: Float
@@ -454,6 +496,7 @@ public struct TextSpan: Sendable, Hashable {
         monospace: Bool = false,
         underline: Bool = false,
         strikethrough: Bool = false,
+        overline: Bool = false,
         size: Float? = nil,
         pad: Float = 0
     ) {
@@ -466,6 +509,7 @@ public struct TextSpan: Sendable, Hashable {
         self.monospace = monospace
         self.underline = underline
         self.strikethrough = strikethrough
+        self.overline = overline
         self.size = size
     }
 }
@@ -981,6 +1025,11 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     /// Upstream steady-state shelf page size (`atlas.rs:7`, `ATLAS_SIZE`).
     public static let atlasSize: Int = 2048
+    /// Initial CPU backing rows allocated on a 2048-wide page's first mask (2048 × 128 = 256 KiB);
+    /// grows in power-of-two row steps up to `atlasSize` (4 MiB) as shelves fill (`42b39e4c1`, upstream #2260).
+    public static let cpuStartRows: Int = 128
+    /// Minimum initial CPU backing bytes (256 KiB) for lazy page growth.
+    public static let cpuStartBytes: Int = atlasSize * cpuStartRows
     /// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction, `atlas.rs:48`).
     public static let maxSteadyPages: Int = 2
     /// Hard ceiling on total glyph atlas pages (`atlas.rs:50`).
@@ -1098,7 +1147,8 @@ public final class GlyphAtlas: @unchecked Sendable {
         var epoch: UInt64
 
         init(width: Int, height: Int, age: UInt64, epoch: UInt64) {
-            self.atlas = R8Atlas(width: width, height: height)
+            // Grown lazily in power-of-two row steps starting at 256 KiB in `ensureBackingLocked` (`42b39e4c1`).
+            self.atlas = R8Atlas(width: width, height: 0, texels: [])
             self.dirty = nil
             self.shelf = ShelfState(width: width, height: height, age: age)
             self.epoch = epoch
@@ -1140,6 +1190,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         var pixelSize: Int
         var drawnSixtyFourths: UInt8 = 0
         var mirrored: Bool = false
+        var strokeScaleQ: UInt16 = SVGStrokeScale.defaultQ
     }
 
     private let lock = NSLock()
@@ -1168,8 +1219,23 @@ public final class GlyphAtlas: @unchecked Sendable {
     }
 
     private var pageZero: R8Atlas
+    /// Materializes a full `targetWidth × targetHeight` `R8Atlas` for GPU texture upload / callers expecting full height.
+    private func fullPageAtlasLocked(_ page: Int) -> R8Atlas {
+        let raw = (page == 0) ? pageZero : overflowPages[page - 1].atlas
+        if page == 0 && !backingAllocated { return raw }
+        if raw.width == targetWidth && raw.height == targetHeight && raw.texels.count == targetWidth * targetHeight {
+            return raw
+        }
+        var padded = [UInt8](repeating: 0, count: targetWidth * targetHeight)
+        let copyLen = min(padded.count, raw.texels.count)
+        if copyLen > 0 {
+            padded.replaceSubrange(0..<copyLen, with: raw.texels[0..<copyLen])
+        }
+        return R8Atlas(width: targetWidth, height: targetHeight, texels: padded)
+    }
+
     public var atlas: R8Atlas {
-        lock.withLock { maskPagePlanLocked(0)?.cpuAtlas() ?? pageZero }
+        lock.withLock { maskPagePlanLocked(0)?.cpuAtlas() ?? fullPageAtlasLocked(0) }
     }
     /// Cache entries depend on the most recent recycle among the shelves their glyphs sample.
     internal func pageSignature(usedPages: UInt8) -> (size: SIMD2<Int>, epoch: UInt64) {
@@ -1178,7 +1244,8 @@ public final class GlyphAtlas: @unchecked Sendable {
             for (page, reset) in maskPageEpochs where usedPages & (1 << page) != 0 {
                 epoch = max(epoch, reset)
             }
-            return (SIMD2(pageZero.width, pageZero.height), epoch)
+            let sz = backingAllocated ? SIMD2(targetWidth, targetHeight) : SIMD2(pageZero.width, pageZero.height)
+            return (sz, epoch)
         }
     }
 
@@ -1351,7 +1418,7 @@ public final class GlyphAtlas: @unchecked Sendable {
     /// Page-local CPU rasters. Vertically stacked snapshots remain available via compositedAtlas().
     public var atlases: [R8Atlas] {
         lock.withLock {
-            let bases = [pageZero] + overflowPages.map(\.atlas)
+            let bases = (0...overflowPages.count).map { fullPageAtlasLocked($0) }
             let plans = maskPagePlansLocked(bases: bases)
             guard !plans.isEmpty else { return bases }
             return bases.enumerated().map { index, base in plans[index]?.cpuAtlas() ?? base }
@@ -1364,7 +1431,7 @@ public final class GlyphAtlas: @unchecked Sendable {
                 fillQueuedMasksLocked(on: cpuMaskPool)
             }
             if let publishedPages, publishedPages.generation == generation { return publishedPages }
-            let bases = [pageZero] + overflowPages.map(\.atlas)
+            let bases = (0...overflowPages.count).map { fullPageAtlasLocked($0) }
             var revisions: [UInt64] = [], rawRevisions: [UInt64] = [], patches: [GlyphAtlasPatch?] = []
             var rawPatches: [GlyphAtlasPatch?] = []
             for i in bases.indices {
@@ -1380,7 +1447,7 @@ public final class GlyphAtlas: @unchecked Sendable {
                 }
             }
             // A recycled shelf keeps its old texels. Only a fresh page guarantees a zero tail.
-            let baseUsedRows = maskPageEpochs[0] == nil ? (page0Shelf.usedRows()?.1 ?? 0) : pageZero.height
+            let baseUsedRows = maskPageEpochs[0] == nil ? (page0Shelf.usedRows()?.1 ?? 0) : targetHeight
             let snapshot = PageSnapshot(baseUsedRows: baseUsedRows, bases: bases, fills: maskPagePlansLocked(bases: bases),
                                 revisions: revisions, rawRevisions: rawRevisions, patches: patches, rawPatches: rawPatches, generation: generation)
             publishedPages = snapshot
@@ -1408,6 +1475,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             let r = job.rect
             let page = Int(r.y) / targetHeight
             let x = Int(r.x), y = Int(r.y) % targetHeight, w = Int(r.z), h = Int(r.w)
+            ensureBackingLocked(page: page, needRows: y + h + 1)
             if page == 0 {
                 blitWithGutter(into: &pageZero.texels, pageWidth: targetWidth, dstX: x, dstY: y,
                                bw: w, bh: h, bitmap: bytes)
@@ -1448,8 +1516,8 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     private func maskPagePlanLocked(_ page: Int) -> OutlineMaskPlan? {
         guard !outlineMaskFills.isEmpty else { return nil }
-        if overflowPages.isEmpty { return maskPlanLocked(base: pageZero) }
-        let plans = maskPagePlansLocked(bases: [pageZero] + overflowPages.map(\.atlas))
+        if overflowPages.isEmpty { return maskPlanLocked(base: fullPageAtlasLocked(0)) }
+        let plans = maskPagePlansLocked(bases: (0...overflowPages.count).map { fullPageAtlasLocked($0) })
         return plans.indices.contains(page) ? plans[page] : nil
     }
 
@@ -1479,7 +1547,7 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     private func compositedBaseLocked() -> R8Atlas {
         if overflowPages.isEmpty {
-            return pageZero
+            return fullPageAtlasLocked(0)
         }
         if let combinedSnapshot, combinedSnapshot.generation == generation {
             return combinedSnapshot.atlas
@@ -1732,11 +1800,13 @@ public final class GlyphAtlas: @unchecked Sendable {
         return backingAllocated
     }
 
-    /// Allocated CPU backing size in bytes (`0` for measure-only `TextSystem`s, `#830`).
+    /// Allocated CPU backing size in bytes (`0` for measure-only `TextSystem`s, starts at 256 KiB on
+    /// default 2048×2048 pages and doubles in row steps as shelves fill, upstream #2260).
     public var allocatedBackingBytes: Int {
         lock.lock()
         defer { lock.unlock() }
-        return backingAllocated ? pageZero.texels.count : 0
+        guard backingAllocated else { return 0 }
+        return pageZero.texels.count + overflowPages.reduce(0) { $0 + $1.atlas.texels.count }
     }
 
     /// Total cached entries across R8 glyph/icon and RGBA color-glyph tables.
@@ -2315,12 +2385,23 @@ public final class GlyphAtlas: @unchecked Sendable {
     }
     #endif
 
-    public static func rasterizeIconBitmap(_ icon: SVGIcon, pixelSize: Int, drawnSize: Float? = nil) -> [UInt8] {
+    public static func rasterizeIconBitmap(
+        _ icon: SVGIcon,
+        pixelSize: Int,
+        drawnSize: Float? = nil,
+        strokeScale: Float = 1.0
+    ) -> [UInt8] {
         let px = max(1, pixelSize)
-        return GaneshIcon.coverageAt(icon, pixelSize: px, drawnSize: drawnSize, origin: .zero)
+        return GaneshIcon.coverageAt(icon, pixelSize: px, drawnSize: drawnSize, origin: .zero, strokeScale: strokeScale)
     }
 
-    public func rasterizeIconIfPlaced(_ icon: SVGIcon, pixelSize: Int, drawnSize: Float? = nil, mirrored: Bool = false) -> Entry? {
+    public func rasterizeIconIfPlaced(
+        _ icon: SVGIcon,
+        pixelSize: Int,
+        drawnSize: Float? = nil,
+        mirrored: Bool = false,
+        strokeScale: Float = 1.0
+    ) -> Entry? {
         let px = drawnSize != nil ? max(1, pixelSize) : max(4, pixelSize)
         let q: UInt8
         let rasterDrawn: Float?
@@ -2332,7 +2413,8 @@ public final class GlyphAtlas: @unchecked Sendable {
             q = 0
             rasterDrawn = nil
         }
-        let key = IconKey(icon: icon, pixelSize: px, drawnSixtyFourths: q, mirrored: mirrored)
+        let (scaleQ, qScale) = SVGStrokeScale.quantize(strokeScale)
+        let key = IconKey(icon: icon, pixelSize: px, drawnSixtyFourths: q, mirrored: mirrored, strokeScaleQ: scaleQ)
         lock.lock()
         if var cached = iconCache[key] {
             accessCounter &+= 1
@@ -2345,7 +2427,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         }
         lock.unlock()
 
-        var bitmap = Self.rasterizeIconBitmap(icon, pixelSize: px, drawnSize: rasterDrawn)
+        var bitmap = Self.rasterizeIconBitmap(icon, pixelSize: px, drawnSize: rasterDrawn, strokeScale: qScale)
         guard bitmap.contains(where: { $0 != 0 }) else {
             return nil
         }
@@ -2373,9 +2455,15 @@ public final class GlyphAtlas: @unchecked Sendable {
         return entry
     }
 
-    public func rasterizeIcon(_ icon: SVGIcon, pixelSize: Int, drawnSize: Float? = nil, mirrored: Bool = false) -> Entry {
+    public func rasterizeIcon(
+        _ icon: SVGIcon,
+        pixelSize: Int,
+        drawnSize: Float? = nil,
+        mirrored: Bool = false,
+        strokeScale: Float = 1.0
+    ) -> Entry {
         let px = drawnSize != nil ? max(1, pixelSize) : max(4, pixelSize)
-        return rasterizeIconIfPlaced(icon, pixelSize: pixelSize, drawnSize: drawnSize, mirrored: mirrored)
+        return rasterizeIconIfPlaced(icon, pixelSize: pixelSize, drawnSize: drawnSize, mirrored: mirrored, strokeScale: strokeScale)
             ?? Entry(uv: .zero, pixelSize: SIMD2<Int>(px, px), bearingPx: .zero)
     }
 
@@ -2452,8 +2540,9 @@ public final class GlyphAtlas: @unchecked Sendable {
             return nil
         }
         let epoch = pageGenLocked(UInt16(page))
-        let pageW = page == 0 ? pageZero.width : overflowPages[page - 1].atlas.width
-        let pageH = page == 0 ? pageZero.height : overflowPages[page - 1].atlas.height
+        ensureBackingLocked(page: page, needRows: ay + side + 1)
+        let pageW = targetWidth
+        let pageH = targetHeight
         let slot = BorderedSlot(
             page: UInt16(page),
             x: ax,
@@ -2590,10 +2679,32 @@ public final class GlyphAtlas: @unchecked Sendable {
         }
     }
 
-    private func ensureBackingLocked() {
-        if !backingAllocated {
-            pageZero = R8Atlas(width: targetWidth, height: targetHeight)
-            backingAllocated = true
+    private func growCPURowsLocked(needRows: Int) -> Int {
+        let minRows = min(targetHeight, max(1, (Self.cpuStartBytes + targetWidth - 1) / max(1, targetWidth)))
+        let want = min(targetHeight, max(minRows, needRows))
+        var rows = 1
+        while rows < want { rows <<= 1 }
+        return min(rows, targetHeight)
+    }
+
+    private func ensureBackingLocked(page: Int = 0, needRows: Int = 1) {
+        let rows = growCPURowsLocked(needRows: needRows)
+        let neededBytes = rows * targetWidth
+        if page == 0 {
+            if !backingAllocated {
+                pageZero = R8Atlas(width: targetWidth, height: rows, texels: [UInt8](repeating: 0, count: neededBytes))
+                backingAllocated = true
+            } else if pageZero.texels.count < neededBytes {
+                pageZero.texels.append(contentsOf: repeatElement(0, count: neededBytes - pageZero.texels.count))
+                pageZero.height = rows
+            }
+        } else {
+            let idx = page - 1
+            guard idx >= 0 && idx < overflowPages.count else { return }
+            if overflowPages[idx].atlas.texels.count < neededBytes {
+                overflowPages[idx].atlas.texels.append(contentsOf: repeatElement(0, count: neededBytes - overflowPages[idx].atlas.texels.count))
+                overflowPages[idx].atlas.height = rows
+            }
         }
     }
 
@@ -2730,18 +2841,15 @@ public final class GlyphAtlas: @unchecked Sendable {
         publishedPages = nil
         savedMaskPlan = nil
         savedPagePlans = nil
-        let pageW: Int
-        let pageH: Int
+        ensureBackingLocked(page: page, needRows: dstY + bh + 1)
+        let pageW = targetWidth
+        let pageH = targetHeight
         if page == 0 {
-            pageW = pageZero.width
-            pageH = pageZero.height
             if let bitmap { blitWithGutter(into: &pageZero.texels, pageWidth: pageW, dstX: dstX, dstY: dstY, bw: bw, bh: bh, bitmap: bitmap) }
             let d = (dstY - 1, dstY + bh + 1)
             page0Dirty = page0Dirty.map { (min($0.0, d.0), max($0.1, d.1)) } ?? d
         } else {
             let idx = page - 1
-            pageW = overflowPages[idx].atlas.width
-            pageH = overflowPages[idx].atlas.height
             if let bitmap { blitWithGutter(into: &overflowPages[idx].atlas.texels, pageWidth: pageW, dstX: dstX, dstY: dstY, bw: bw, bh: bh, bitmap: bitmap) }
             let d = (dstY - 1, dstY + bh + 1)
             overflowPages[idx].dirty = overflowPages[idx].dirty.map { (min($0.0, d.0), max($0.1, d.1)) } ?? d
@@ -3767,7 +3875,45 @@ public final class TextSystem: @unchecked Sendable {
         }
     }
 
-    public var applePipeline: ApplePipeline { smoothing.pipeline }
+    /// Whether `FontSmoothing.on` honours the host macOS `AppleFontSmoothing` user setting
+    /// (`true` for live windows; `false` for deterministic headless runs / explicit overrides, upstream #2665).
+    private var _respectUserFontSmoothing: Bool = true
+
+    public var respectUserFontSmoothing: Bool {
+        lock.withLock { _respectUserFontSmoothing }
+    }
+
+    /// Controls whether `FontSmoothing.on` honours the host macOS `AppleFontSmoothing` user setting.
+    /// Returns `true` when the active `applePipeline` actually changed (`193336757`).
+    @discardableResult
+    public func setRespectUserFontSmoothing(_ respect: Bool) -> Bool {
+        let prevPipeline = applePipeline
+        let changedSetting: Bool = lock.withLock {
+            guard _respectUserFontSmoothing != respect else { return false }
+            _respectUserFontSmoothing = respect
+            return true
+        }
+        guard changedSetting else { return false }
+        let nextPipeline = applePipeline
+        if prevPipeline != nextPipeline {
+            lock.lock()
+            measureCache.removeAll(keepingCapacity: true)
+            shapeCache.removeAll(keepingCapacity: true)
+            elisionCache.removeAll(keepingCapacity: true)
+            typesetterCache.removeAll(keepingCapacity: true)
+            preparedShapeCache.removeAll(keepingCapacity: true)
+            clearLayoutSlots()
+            lock.unlock()
+            return true
+        }
+        return false
+    }
+
+    public func effectivePipeline(for mode: FontSmoothing) -> ApplePipeline {
+        respectUserFontSmoothing ? mode.pipeline : mode.pipeline(smoothingAllowedByUser: true)
+    }
+
+    public var applePipeline: ApplePipeline { effectivePipeline(for: smoothing) }
 
     private struct CachedShape {
         var shaped: ShapedText
@@ -4487,6 +4633,11 @@ public final class TextSystem: @unchecked Sendable {
         return followWindowFontFamilies()
     }
 
+    internal func chooseWindowEmojiFamily(_ family: String?) -> Bool {
+        FontFamiliesRegistry.chooseWindowEmojiFamily(family)
+        return followWindowFontFamilies()
+    }
+
     internal var windowFontFamiliesBehind: Bool {
         guard let choice = FontFamiliesRegistry.windowChoice else { return false }
         lock.lock()
@@ -4503,20 +4654,28 @@ public final class TextSystem: @unchecked Sendable {
         }
         followedWindowEpoch = choice.epoch
         lock.unlock()
-        return setFamilies(sans: choice.sans, mono: choice.mono)
+        let famChanged = setFamilies(sans: choice.sans, mono: choice.mono)
+        let emojiChanged = setEmojiFamily(choice.emojiFamily)
+        return famChanged || emojiChanged
     }
 
     private func activeFamilies() -> FontFamiliesRegistry.State {
         let settings = FontFamiliesRegistry.settingsEpoch
         lock.lock()
         if lastFontSettingsEpoch != settings {
-            ownFamilies = FontFamiliesRegistry.makeState(sans: ownFamilies.sans, mono: ownFamilies.mono)
+            ownFamilies = FontFamiliesRegistry.makeState(
+                sans: ownFamilies.sans,
+                mono: ownFamilies.mono,
+                emojiFamily: ownFamilies.emojiFamily,
+                fonts: ownFamilies.fonts,
+                scope: ownFamilies.scope
+            )
             lastFontSettingsEpoch = settings
         }
         let own = ownFamilies
         let scoped = usesScopedFamilies
         lock.unlock()
-        return scoped ? FontFamiliesRegistry.threadOverride ?? own : own
+        return scoped ? (FontFamiliesRegistry.threadOverride ?? FontFamiliesRegistry.threadFonts ?? own) : own
     }
 
     /// Preferred BCP-47 language tag used for CJK fallback and `kCTLanguageAttributeName` (`TextSystem::language`).
@@ -4669,13 +4828,61 @@ public final class TextSystem: @unchecked Sendable {
         return (active.sans, active.mono)
     }
 
+    /// Opt-in preferred emoji family (`TextSystem::emoji_family`, upstream #2075).
+    public var emojiFamily: String? {
+        activeFamilies().emojiFamily
+    }
+
+    /// Sets an opt-in preferred emoji font family (or comma-separated list) tried first for emoji
+    /// graphemes (`TextSystem::set_emoji_family`, upstream #2075). Returns `false` if unchanged.
+    @discardableResult
+    public func setEmojiFamily(_ family: String?) -> Bool {
+        let normalized = normalizeEmojiFamily(family)
+        let previous = activeFamilies()
+        guard previous.emojiFamily != normalized else { return false }
+        _ = FontFamiliesRegistry.setEmojiFamily(normalized)
+        let state = FontFamiliesRegistry.makeState(
+            sans: previous.sans,
+            mono: previous.mono,
+            emojiFamily: normalized,
+            fonts: previous.fonts,
+            scope: previous.scope
+        )
+        lock.lock()
+        ownFamilies = state
+        lock.unlock()
+        syncGlobalFamiliesIfNeeded()
+        return true
+    }
+
+    /// Registers runtime font bytes into this text system and process-wide registry (`TextSystem::add_font`, upstream #1930).
+    @discardableResult
+    public func addFont(_ bytes: Data) -> Int {
+        let count = FontFamiliesRegistry.addFont(bytes)
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        if !bytes.isEmpty,
+           let provider = CGDataProvider(data: bytes as CFData),
+           let cgFont = CGFont(provider) {
+            CTFontManagerRegisterGraphicsFont(cgFont, nil)
+        }
+        #endif
+        syncGlobalFamiliesIfNeeded()
+        return count
+    }
+
     /// Updates this text system and the fonts used by free measurement calls.
     @discardableResult
     public func setFamilies(sans: String, mono: String) -> Bool {
         let previous = activeFamilies()
         guard !previous.matches(sans: sans, mono: mono) else { return false }
         _ = FontFamiliesRegistry.setFamilies(sans: sans, mono: mono)
-        let state = FontFamiliesRegistry.makeState(sans: sans, mono: mono)
+        let state = FontFamiliesRegistry.makeState(
+            sans: sans,
+            mono: mono,
+            emojiFamily: previous.emojiFamily,
+            fonts: previous.fonts,
+            scope: previous.scope
+        )
         lock.lock()
         ownFamilies = state
         lock.unlock()

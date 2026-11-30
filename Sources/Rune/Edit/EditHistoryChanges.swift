@@ -13,27 +13,35 @@ extension TextEdit {
     internal struct HistoryMeta: Sendable, Equatable {
         var anchor: Int
         var cursor: Int
+        var secondary: [Caret] = []
         var marks: [TextMark]
         var richMarks: [RichMarkRange]
         var blocks: [Block]
         var softBreaks: [Int]
 
         static func of(_ s: Snapshot) -> HistoryMeta {
-            HistoryMeta(anchor: s.anchor, cursor: s.cursor, marks: s.marks, richMarks: s.richMarks, blocks: s.blocks, softBreaks: s.softBreaks)
+            HistoryMeta(
+                anchor: s.anchor,
+                cursor: s.cursor,
+                secondary: s.secondary,
+                marks: s.marks,
+                richMarks: s.richMarks,
+                blocks: s.blocks,
+                softBreaks: s.softBreaks
+            )
         }
 
-        /// `size_of::<MarkRange>()`, `size_of::<Block>()` and `size_of::<u32>()` upstream (64-bit):
-        /// a `MarkRange` is two `usize`s and a `Mark` (a `String`-sized enum), a `Block` a tag and
-        /// a `u8`, a soft break a `u32`.
+        /// `size_of::<(usize, usize)>()`, `size_of::<MarkRange>()`, `size_of::<Block>()` and
+        /// `size_of::<u32>()` upstream (64-bit).
+        static let secondaryBytes = 16
         static let markRangeBytes = 40
         static let blockBytes = 2
         static let softBreakBytes = 4
 
-        /// `Meta::bytes`: its marks, blocks and soft breaks at upstream's sizes, so a history is
-        /// trimmed to `HISTORY_BYTES` at the same steps. The Swift-only `marks` (`TextMark`, which
-        /// upstream has no counterpart of) aren't counted.
+        /// `Meta::bytes`: secondary carets, marks, blocks and soft breaks at upstream's sizes.
         var byteCost: Int {
-            richMarks.count * Self.markRangeBytes
+            secondary.count * Self.secondaryBytes
+                + richMarks.count * Self.markRangeBytes
                 + blocks.count * Self.blockBytes
                 + softBreaks.count * Self.softBreakBytes
         }
@@ -207,6 +215,7 @@ extension TextEdit {
             let at = { (n: Int) in HistoryText.isBoundary(t, n) }
             let lines = 1 + t.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
             return at(m.anchor) && at(m.cursor)
+                && m.secondary.allSatisfy { at($0.anchor) && at($0.focus) }
                 && m.richMarks.allSatisfy { at($0.start) && at($0.end) && $0.start < $0.end }
                 && m.marks.allSatisfy { at($0.utf8Range.lowerBound) && at($0.utf8Range.upperBound) }
                 && (m.blocks.isEmpty || m.blocks.count == lines)
@@ -237,6 +246,7 @@ extension TextEdit {
             case .code: kind = "c"
             case .link(let url): kind = ["l", url]
             case .pill(let id): kind = ["p", id]
+            case .color(let hex): kind = ["fg", hex]
             }
             return [r.start, r.end, kind]
         }
@@ -249,7 +259,11 @@ extension TextEdit {
             case .numbered(let l): return ["n", Int(l)]
             }
         }
-        return ["a": m.anchor, "f": m.cursor, "m": marksJSON, "k": blocksJSON, "s": m.softBreaks]
+        var out: [String: Any] = ["a": m.anchor, "f": m.cursor, "m": marksJSON, "k": blocksJSON, "s": m.softBreaks]
+        if !m.secondary.isEmpty {
+            out["sc"] = m.secondary.map { [$0.anchor, $0.focus] }
+        }
+        return out
     }
 
     static func historyChangeFrom(_ obj: Any) -> HistoryChange? {
@@ -294,6 +308,9 @@ extension TextEdit {
                 switch tag {
                 case "l": mark = .link(payload)
                 case "p": mark = .pill(payload)
+                case "fg":
+                    guard let norm = HTMLColor.normalizeHex(payload) else { return nil }
+                    mark = .color(norm)
                 default: return nil
                 }
             } else {
@@ -329,7 +346,18 @@ extension TextEdit {
             guard let n = historyInt(item) else { return nil }
             softBreaks.append(n)
         }
-        return HistoryMeta(anchor: anchor, cursor: focus, marks: [], richMarks: richMarks, blocks: blocks, softBreaks: softBreaks)
+        var secondary: [Caret] = []
+        if let rawSecondary = dict["sc"], !(rawSecondary is NSNull) {
+            guard let scArr = rawSecondary as? [Any] else { return nil }
+            secondary.reserveCapacity(scArr.count)
+            for item in scArr {
+                guard let pair = item as? [Any], pair.count >= 2,
+                      let a = historyInt(pair[0]),
+                      let f = historyInt(pair[1]) else { return nil }
+                secondary.append(Caret(anchor: a, focus: f))
+            }
+        }
+        return HistoryMeta(anchor: anchor, cursor: focus, secondary: secondary, marks: [], richMarks: richMarks, blocks: blocks, softBreaks: softBreaks)
     }
 
     /// A version-1 snapshot, when every offset in it is on a character boundary of its text
@@ -337,7 +365,7 @@ extension TextEdit {
     static func historySnapshotFrom(_ obj: Any?) -> Snapshot? {
         guard let dict = obj as? [String: Any], let text = dict["t"] as? String,
               let m = historyMetaFrom(obj), historyMetaHolds(m, text) else { return nil }
-        return Snapshot(text: text, cursor: m.cursor, anchor: m.anchor, marks: m.marks, richMarks: m.richMarks, blocks: m.blocks, softBreaks: m.softBreaks)
+        return Snapshot(text: text, cursor: m.cursor, anchor: m.anchor, secondary: m.secondary, marks: m.marks, richMarks: m.richMarks, blocks: m.blocks, softBreaks: m.softBreaks)
     }
 
     /// Version 2: the document as written, and each step's change (`history::read_v2`).

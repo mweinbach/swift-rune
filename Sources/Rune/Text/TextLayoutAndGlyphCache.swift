@@ -122,7 +122,7 @@ extension TextSpan {
     /// The same font, decoration geometry and line breaking apply throughout a foreground-only run.
     var affectsLayout: Bool {
         !text.isEmpty && (weight != nil || italic || monospace || size != nil || background != nil
-            || underline || strikethrough)
+            || underline || strikethrough || overline)
     }
 
     static func layoutSpans(_ spans: [TextSpan]?) -> [TextSpan]? {
@@ -155,40 +155,58 @@ extension TextSpan {
 
     private func sharesFont(with other: TextSpan) -> Bool {
         background == nil && other.background == nil && !underline && !other.underline
-            && !strikethrough && !other.strikethrough && weight == other.weight && size == other.size
+            && !strikethrough && !other.strikethrough && !overline && !other.overline
+            && weight == other.weight && size == other.size
             && italic == other.italic && monospace == other.monospace
     }
 }
 
 /// Foreground spans are ordered in logical UTF-8 coordinates. The glyph order can be visual (RTL).
+/// Backed by `SpanMap<Color>` for O(N log N) flattening of overlapping ranges and O(log N) / O(1) cursor lookup.
 struct TextSpanInkMap: Sendable {
-    private var ranges: [(bytes: Range<Int>, color: Color)] = []
+    private var map: SpanMap<Color>
 
     init(_ spans: [TextSpan]?) {
-        guard let spans else { return }
+        guard let spans else {
+            self.map = SpanMap()
+            return
+        }
+        var items: [(Range<Int>, Color)] = []
         var byte = 0
         for span in spans {
             let end = byte + span.text.utf8.count
-            if let color = span.color, end > byte { ranges.append((byte..<end, color)) }
+            if let color = span.color, end > byte { items.append((byte..<end, color)) }
             byte = end
         }
+        self.map = SpanMap(items)
     }
 
-    var isEmpty: Bool { ranges.isEmpty }
+    /// Initializes directly from arbitrary (possibly overlapping) UTF-8 byte ranges; later spans win (`04ec41897`).
+    init(ranges: [(Range<Int>, Color)]) {
+        self.map = SpanMap(ranges)
+    }
+
+    var isEmpty: Bool { map.isEmpty }
 
     #if os(Linux)
     /// Native coverage can stay in its measured tiles when the entire row has one foreground.
     func varies(in bytes: Range<Int>) -> Bool {
         guard !bytes.isEmpty else { return false }
-        var index = rangeIndex(at: bytes.lowerBound)
-        guard index < ranges.count else { return false }
-        if ranges[index].bytes.lowerBound > bytes.lowerBound {
-            return ranges[index].bytes.lowerBound < bytes.upperBound
+        let entries = map.entries
+        var lo = 0, hi = entries.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if bytes.lowerBound >= entries[mid].range.upperBound { lo = mid + 1 } else { hi = mid }
         }
-        while ranges[index].bytes.upperBound < bytes.upperBound {
+        guard lo < entries.count else { return false }
+        if entries[lo].range.lowerBound > bytes.lowerBound {
+            return entries[lo].range.lowerBound < bytes.upperBound
+        }
+        var index = lo
+        while entries[index].range.upperBound < bytes.upperBound {
             let next = index + 1
-            guard next < ranges.count, ranges[next].bytes.lowerBound == ranges[index].bytes.upperBound,
-                  ranges[next].color == ranges[index].color else { return true }
+            guard next < entries.count, entries[next].range.lowerBound == entries[index].range.upperBound,
+                  entries[next].value == entries[index].value else { return true }
             index = next
         }
         return false
@@ -196,38 +214,20 @@ struct TextSpanInkMap: Sendable {
     #endif
 
     func drawn(in cut: TextElision) -> Self {
-        var result = Self(nil)
-        for run in ranges {
-            let bytes = cut.mark(run.bytes.lowerBound, run.bytes.upperBound, isLink: false)
-            if !bytes.isEmpty { result.ranges.append((bytes, run.color)) }
+        var clipped: [(Range<Int>, Color)] = []
+        for entry in map.entries {
+            let bytes = cut.mark(entry.range.lowerBound, entry.range.upperBound, isLink: false)
+            if !bytes.isEmpty { clipped.append((bytes, entry.value)) }
         }
-        return result
-    }
-
-    private func rangeIndex(at byte: Int) -> Int {
-        var lo = 0, hi = ranges.count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            if byte >= ranges[mid].bytes.upperBound { lo = mid + 1 } else { hi = mid }
-        }
-        return lo
+        return Self(ranges: clipped)
     }
 
     func color(at byte: Int) -> Color? {
-        let index = rangeIndex(at: byte)
-        guard index < ranges.count, byte >= ranges[index].bytes.lowerBound else { return nil }
-        return ranges[index].color
+        map.value(at: byte)
     }
 
     func color(at byte: Int, cursor: inout Int) -> Color? {
-        if cursor > 0 && byte < ranges[cursor - 1].bytes.upperBound {
-            cursor = rangeIndex(at: byte)
-        } else if cursor < ranges.count && byte >= ranges[cursor].bytes.upperBound {
-            cursor += 1
-            if cursor < ranges.count && byte >= ranges[cursor].bytes.upperBound { cursor = rangeIndex(at: byte) }
-        }
-        guard cursor < ranges.count, byte >= ranges[cursor].bytes.lowerBound else { return nil }
-        return ranges[cursor].color
+        map.value(at: byte, cursor: &cursor)
     }
 }
 

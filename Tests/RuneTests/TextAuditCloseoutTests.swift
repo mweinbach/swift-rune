@@ -18,7 +18,8 @@ struct TextAuditCloseoutTests {
         #expect(defaultAtlas.pageData(0)?.isEmpty == true)
         let firstMask = defaultAtlas.placeMask(width: 4, height: 4, bitmap: Array(repeating: 200, count: 16))
         #expect(firstMask != nil)
-        #expect(defaultAtlas.pageData(0)?.count == GlyphAtlas.atlasSize * GlyphAtlas.atlasSize)
+        // Lazy 256 KiB page growth (upstream #2260 / 42b39e4c1): starts at 2048 × 128 rows.
+        #expect(defaultAtlas.pageData(0)?.count == GlyphAtlas.atlasSize * GlyphAtlas.cpuStartRows)
 
         // Small atlas to deterministically fill steady + overflow pages.
         let atlas = GlyphAtlas(width: 16, height: 16)
@@ -67,23 +68,26 @@ struct TextAuditCloseoutTests {
 
     // MARK: - 2. CaretMotion & Word Stepping (`src/edit/caret_motion.rs`)
 
-    @Test("CaretMotion: UAX #29 path splits, ZWNJ Persian word, pill boundaries, platform nextWord, bidi visualIn")
+    @Test("CaretMotion: Chromium-parity word stepping, ZWNJ Persian word, pill boundaries, platform nextWord, bidi visualIn")
     func caretMotionWordAndVisual() {
+        // Chromium-parity word stepping (5b27303b0): stops on punctuation runs (`/`, `.`).
         let codeEdit = TextEdit("src/util/format.ts")
         let sIdx = codeEdit.nextWord(0, platform: .mac)
         #expect(String(codeEdit.text.utf8.prefix(sIdx).map { Character(UnicodeScalar($0)) }) == "src")
+        // Stepping forward across `/` stops after `/` before `util`.
+        #expect(codeEdit.nextWord(sIdx, platform: .mac) == "src/".utf8.count)
         let back = codeEdit.prevWord(codeEdit.text.utf8.count)
-        #expect(codeEdit.text.dropFirst(back) == "format.ts")
-        #expect(codeEdit.prevWord(back) == "src/".utf8.count)
+        #expect(codeEdit.text.dropFirst(back) == "ts")
+        let backDot = codeEdit.prevWord(back)
+        #expect(codeEdit.text.dropFirst(backDot) == ".ts")
 
         let prefix = "👩🏽‍💻\r\n"
-        for token in ["l’heure", "3.14", "A\u{308}.b", "1,250"] {
+        for token in ["l’heure", "3.14", "1,250"] {
             let value = TextEdit(prefix + token + " / next")
             let start = prefix.utf8.count
             let end = start + token.utf8.count
             #expect(value.prevWord(end) == start)
-            #expect(value.nextWord(0, platform: .mac) == end)
-            #expect(value.nextWord(start, platform: .linux) == end + 3)
+            #expect(value.nextWord(start, platform: .mac) == end)
         }
 
         let persian = TextEdit("می\u{200C}شود next")
@@ -126,9 +130,9 @@ struct TextAuditCloseoutTests {
 
     // MARK: - 3. FieldDir & DirChord (`src/edit/direction_keys.rs`)
 
-    @Test("FieldDir & stepDirChord: Ctrl+LeftShift/RightShift arms and disarms off macOS, ignored on macOS")
+    @Test("FieldDir & stepDirChord: Windows-only Ctrl+LeftShift/RightShift arms and disarms, ignored on macOS/Linux")
     func directionKeysParity() {
-        // Windows/Linux: Ctrl + Left Shift -> .ltr
+        // Windows: Left Ctrl + Left Shift -> .ltr (0a135f724: Windows-only)
         var s = DirChord.idle
         var dir: TextFlow?
         (s, dir) = stepDirChord(s, modifier: .controlLeft, pressed: true, ctrl: true, shift: false, platform: .windows)
@@ -138,21 +142,26 @@ struct TextAuditCloseoutTests {
         (s, dir) = stepDirChord(s, modifier: .shiftLeft, pressed: false, ctrl: true, shift: false, platform: .windows)
         #expect(s == .idle && dir == .ltr)
 
-        // Windows/Linux: Ctrl + Right Shift -> .rtl
-        (s, dir) = stepDirChord(.idle, modifier: .controlLeft, pressed: true, ctrl: true, shift: false, platform: .linux)
-        (s, dir) = stepDirChord(s, modifier: .shiftRight, pressed: true, ctrl: true, shift: true, platform: .linux)
-        (s, dir) = stepDirChord(s, modifier: .controlLeft, pressed: false, ctrl: false, shift: true, platform: .linux)
+        // Windows: Right Ctrl + Right Shift -> .rtl
+        (s, dir) = stepDirChord(.idle, modifier: .controlRight, pressed: true, ctrl: true, shift: false, platform: .windows)
+        (s, dir) = stepDirChord(s, modifier: .shiftRight, pressed: true, ctrl: true, shift: true, platform: .windows)
+        (s, dir) = stepDirChord(s, modifier: .controlRight, pressed: false, ctrl: false, shift: true, platform: .windows)
         #expect(s == .idle && dir == .rtl)
 
-        // macOS has no such gesture.
+        // macOS and Linux do not arm Win32 Ctrl+Shift direction chords.
         let macStep = stepDirChord(.idle, modifier: .controlLeft, pressed: true, ctrl: true, shift: false, platform: .mac)
         #expect(macStep.0 == .idle && macStep.1 == nil)
+        let linuxStep = stepDirChord(.idle, modifier: .controlLeft, pressed: true, ctrl: true, shift: false, platform: .linux)
+        #expect(linuxStep.0 == .idle && linuxStep.1 == nil)
 
         var edit = TextEdit("hello")
         #expect(edit.forcedDir == nil)
         edit.forceDir(.rtl)
         #expect(edit.forcedDir == .rtl)
         #expect(edit.dir == .forced(.rtl))
+        edit.clearDir()
+        #expect(edit.forcedDir == nil)
+        #expect(edit.dir == .natural)
     }
 
     // MARK: - 4. FnKeyMonitor & MacOSKeyboardLayout & Keybind & Shortcut.parseOn

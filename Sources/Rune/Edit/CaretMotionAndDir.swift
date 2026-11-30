@@ -28,8 +28,8 @@ public enum DirChord: Sendable, Equatable {
     case armed(KeySide)
 }
 
-/// Steps the Ctrl+Left/Right Shift field-direction chord (`direction_keys.rs:37`).
-/// macOS has no such gesture and always returns `(.idle, nil)`.
+/// Steps the Ctrl+Left/Right Shift field-direction chord (`direction_keys.rs:36`).
+/// Active on Windows only, matching Chrome (`InputMethodWinBase`).
 public func stepDirChord(
     _ state: DirChord,
     modifier: ModifierKey,
@@ -38,9 +38,10 @@ public func stepDirChord(
     shift: Bool,
     platform: KeyPlatform = .current
 ) -> (DirChord, TextFlow?) {
-    guard !platform.isMac else { return (.idle, nil) }
+    guard platform == .windows else { return (.idle, nil) }
     switch (state, modifier, pressed) {
     case (.idle, .controlLeft, true), (.idle, .controlRight, true):
+        // Shift first, then Ctrl, does not arm it (matching Chrome's InputMethodWinBase).
         return !shift ? (.ctrl, nil) : (.idle, nil)
     case (.ctrl, .shiftLeft, true) where ctrl:
         return (.armed(.left), nil)
@@ -51,14 +52,16 @@ public func stepDirChord(
          (.armed(let side), .controlLeft, false),
          (.armed(let side), .controlRight, false):
         return (.idle, side == .left ? .ltr : .rtl)
-    case (.armed, .shiftLeft, true),
-         (.armed, .shiftRight, true),
-         (.armed, .controlLeft, true),
-         (.armed, .controlRight, true):
+    case (.armed, _, true):
         return (.idle, nil)
     case (.ctrl, .controlLeft, false), (.ctrl, .controlRight, false):
+        return (ctrl ? .ctrl : .idle, nil)
+    case (.ctrl, .controlLeft, true), (.ctrl, .controlRight, true):
+        return (.ctrl, nil)
+    case (.ctrl, _, true):
+        // Any other modifier pressed while Ctrl is held (Alt, Super, Fn) disarms the chord.
         return (.idle, nil)
-    case (.ctrl, _, _):
+    case (.ctrl, _, false):
         return (.ctrl, nil)
     default:
         return (.idle, nil)
@@ -77,6 +80,12 @@ extension TextEdit {
     /// Sets every line's direction, as Ctrl+Shift does (`direction_keys.rs:66`).
     public mutating func forceDir(_ flow: TextFlow) {
         dir = .forced(flow)
+    }
+
+    /// Clears a direction forced by Ctrl+Shift, returning the field to its natural direction
+    /// while keeping its text and undo history (`direction_keys.rs:87`).
+    public mutating func clearDir() {
+        dir = .natural
     }
 }
 
@@ -307,105 +316,418 @@ public enum CaretVisualStepper: Sendable {
     }
 }
 
-// MARK: - UAX #29 Word Segmentation + ZWNJ + Pill Stepping (caret_motion.rs:36-135)
+// MARK: - Chromium-Parity Word Segmentation & Caret Navigation (segmenter.rs + caret_motion.rs)
 
-extension TextEdit {
-    /// Steps back one UAX #29 word segment (respecting ZWNJ joins and treating pills as single words).
-    public func prevWord(_ i: Int, platform: KeyPlatform = .current) -> Int {
-        _ = platform
-        if isSecure && !isRevealed { return 0 }
-        var j = min(max(0, i), text.utf8.count)
-        while true {
-            if let start = pillBefore(j) {
+/// Unicode word segmentation with Chromium's tailoring (`crates/rune-text/src/segmenter.rs`).
+public enum TextSegmenter: Sendable {
+    /// Raw UAX #29 + platform dictionary word ends (UTF-8 byte offsets > 0).
+    public static func words(_ text: String) -> [Int] {
+        guard !text.isEmpty else { return [] }
+        #if canImport(Darwin) || os(Linux) || os(Android)
+        let breaks = NativeWordSegmentation.visualWordBreaks(in: text)
+        #else
+        let standard = Set(text.ranges(of: #/\b/#.wordBoundaryKind(.default)).map {
+            text.utf8.distance(from: text.startIndex, to: $0.lowerBound)
+        })
+        #if os(WASI) && RUNE_BROWSER_TEXT
+        let breaks = BrowserSegmentation.dictionaryBreaks(standard, in: text, words: true)
+        #elseif os(Windows)
+        let breaks = WindowsWordSegmenter.visualWordBreaks(standard, in: text)
+        #else
+        let breaks = standard
+        #endif
+        #endif
+        var sorted = breaks.filter { $0 > 0 }.sorted()
+        let total = text.utf8.count
+        if sorted.last != total {
+            sorted.append(total)
+        }
+        return sorted
+    }
+
+    /// Where each of `text`'s words ends, as Chromium's selection and word motion take them:
+    /// full stop or colon between letters ends a word (`foo.bar` -> `foo`, `.`, `bar`;
+    /// `a:b` -> `a`, `:`, `b`), while a full stop between digits doesn't (`1.5`, `1,000.50`)
+    /// and an apostrophe still joins (`can't`) (`rune_text::segmenter::word_ends`).
+    public static func wordEnds(_ text: String) -> [Int] {
+        guard !text.isEmpty else { return [] }
+        var out: [Int] = []
+        var start = 0
+        for end in words(text) {
+            let segStartIdx = text.utf8.index(text.startIndex, offsetBy: start)
+            let segEndIdx = text.utf8.index(text.startIndex, offsetBy: end)
+            var idx = segStartIdx
+            var relByte = 0
+            while idx < segEndIdx {
+                let sc = text.unicodeScalars[idx]
+                let nextIdx = text.unicodeScalars.index(after: idx)
+                let scLen = sc.utf8.count
+                if relByte > 0 && isChromiumSplitScalar(sc) {
+                    let at = start + relByte
+                    let next = at + scLen
+                    let prevIsDigit: Bool = {
+                        guard idx > text.unicodeScalars.startIndex else { return false }
+                        let prev = text.unicodeScalars[text.unicodeScalars.index(before: idx)]
+                        return prev.properties.numericType != nil
+                    }()
+                    let nextIsDigit: Bool = {
+                        guard nextIdx < text.unicodeScalars.endIndex else { return false }
+                        return text.unicodeScalars[nextIdx].properties.numericType != nil
+                    }()
+                    if !(isFullStopScalar(sc) && prevIsDigit && nextIsDigit) {
+                        if out.last != at { out.append(at) }
+                        if out.last != next { out.append(next) }
+                    }
+                }
+                relByte += scLen
+                idx = nextIdx
+            }
+            if out.last != end { out.append(end) }
+            start = end
+        }
+        return out
+    }
+
+    /// Word start character indices (indices into `lengths`, `< 256`) for `text`, where `lengths`
+    /// partitions `text` into UTF-8 chunks summing to `text.utf8.count`
+    /// (`rune_text::segmenter::word_starts_for_lengths`).
+    public static func wordStartsForLengths(_ text: String, lengths: [UInt8]) -> [UInt8] {
+        let total = text.utf8.count
+        guard total > 0, !lengths.isEmpty else { return [] }
+        let boundaries = text.ranges(of: #/\b/#.wordBoundaryKind(.default)).map {
+            text.utf8.distance(from: text.startIndex, to: $0.lowerBound)
+        }
+        var out: [UInt8] = []
+        var bytePos = 0
+        var charIdx = 0
+        for w in boundaries {
+            if w == 0 || w >= total { continue }
+            while charIdx < lengths.count && bytePos < w {
+                bytePos += Int(lengths[charIdx])
+                charIdx += 1
+            }
+            if bytePos == w && charIdx < lengths.count && charIdx < 256 {
+                out.append(UInt8(charIdx))
+            }
+        }
+        return out
+    }
+
+    private static func isFullStopScalar(_ sc: Unicode.Scalar) -> Bool {
+        switch sc.value {
+        case 0x002E, 0x2024, 0xFE52, 0xFF0E: return true
+        default: return false
+        }
+    }
+
+    private static func isChromiumSplitScalar(_ sc: Unicode.Scalar) -> Bool {
+        if isFullStopScalar(sc) { return true }
+        switch sc.value {
+        case 0x003A, 0xFE13, 0xFE55, 0xFF1A: return true
+        default: return false
+        }
+    }
+}
+
+/// One caret navigation command classified from a `KeyEvent`, shared between read-only `TextEdit`
+/// and selectable-text caret browsing (`rune_edit::CaretMove`).
+public enum CaretMove: Sendable, Equatable, Hashable {
+    case left
+    case right
+    case wordLeft
+    case wordRight
+    case up
+    case down
+    case lineStart
+    case lineEnd
+    case docStart
+    case docEnd
+    case pageUp
+    case pageDown
+}
+
+/// Whether `Home`/`End` with modifiers `mods` on `macos` targets the document ends rather than
+/// visual line edges (`rune_edit::home_end_is_doc`).
+public func homeEndIsDoc(_ mods: Mods, macos: Bool, lineHomeEnd: Bool) -> Bool {
+    mods.ctrl || (macos && (mods.cmd || !lineHomeEnd))
+}
+
+/// Classifies a logical key event into a caret-navigation movement and whether `Shift` extends
+/// the selection (`rune_edit::classify_caret_key`).
+public func classifyCaretKey(_ ev: KeyEvent, macos: Bool, lineHomeEnd: Bool) -> (CaretMove, Bool)? {
+    if case .modifier = ev.key { return nil }
+    let m = ev.mods
+    let platform: KeyPlatform = macos ? .mac : .linux
+    if macos, m.ctrl && !m.alt && !m.cmd && !m.logo, let c = ev.controlBinding {
+        let mov: CaretMove
+        switch c {
+        case "a": mov = .lineStart
+        case "e": mov = .lineEnd
+        case "b": mov = .left
+        case "f": mov = .right
+        case "p": mov = .up
+        case "n": mov = .down
+        default: return nil
+        }
+        return (mov, m.shift)
+    }
+    if ev.isCommandChordOn(platform) || ev.isWindowMenuChordOn(platform) {
+        return nil
+    }
+    let word = m.alt || (m.ctrl && !macos)
+    let line = m.cmd && (macos || !m.ctrl)
+    let mov: CaretMove
+    switch ev.key {
+    case .arrowLeft where line: mov = .lineStart
+    case .arrowLeft where word: mov = .wordLeft
+    case .arrowLeft: mov = .left
+    case .arrowRight where line: mov = .lineEnd
+    case .arrowRight where word: mov = .wordRight
+    case .arrowRight: mov = .right
+    case .arrowUp where line: mov = .docStart
+    case .arrowUp: mov = .up
+    case .arrowDown where line: mov = .docEnd
+    case .arrowDown: mov = .down
+    case .home:
+        mov = homeEndIsDoc(m, macos: macos, lineHomeEnd: lineHomeEnd) ? .docStart : .lineStart
+    case .end:
+        mov = homeEndIsDoc(m, macos: macos, lineHomeEnd: lineHomeEnd) ? .docEnd : .lineEnd
+    case .pageUp where !m.cmd && !m.ctrl && !m.alt && !m.logo:
+        mov = .pageUp
+    case .pageDown where !m.cmd && !m.ctrl && !m.alt && !m.logo:
+        mov = .pageDown
+    default:
+        return nil
+    }
+    return (mov, m.shift)
+}
+
+/// The end of a selection `a..<b` (with `focus`) that plain Left (`!right`) or Right collapses to
+/// (`rune_edit::collapse_edge`).
+public func collapseEdge(
+    layout: ShapedText?,
+    textSystem: TextSystem? = nil,
+    a: Int,
+    b: Int,
+    focus: Int,
+    right: Bool,
+    pixelScale: Float = 1.0
+) -> Int {
+    guard let layout else { return right ? b : a }
+    let ts = textSystem ?? TextSystem()
+    let ca = ts.caretRect(in: layout, utf8Offset: a, affinity: .downstream, pixelScale: pixelScale)
+    let cb = ts.caretRect(in: layout, utf8Offset: b, affinity: .upstream, pixelScale: pixelScale)
+    if abs(ca.y - cb.y) < 1.0 {
+        return (ca.x <= cb.x) != right ? a : b
+    }
+    let row = layout.lineIndex(forUTF8Offset: focus, affinity: .downstream)
+    let isRTL = layout.forcedDirection == .rtl
+        || (layout.lineIsRTL.indices.contains(row) && layout.lineIsRTL[row])
+    let forward = right == !isRTL
+    return forward ? b : a
+}
+
+/// Previous extended grapheme cluster boundary in `s` before UTF-8 offset `i` (`rune_edit::prev_char`).
+public func prevChar(in s: String, before i: Int) -> Int {
+    let clamped = min(max(0, i), s.utf8.count)
+    guard clamped > 0 else { return 0 }
+    let idx = s.utf8.index(s.startIndex, offsetBy: clamped)
+    let aligned = idx.samePosition(in: s) ?? {
+        let lower = s.graphemeByte(atOrBefore: clamped)
+        return s.utf8.index(s.startIndex, offsetBy: lower)
+    }()
+    guard aligned > s.startIndex else { return 0 }
+    let prev = s.index(before: aligned)
+    return s.utf8.distance(from: s.startIndex, to: prev)
+}
+
+/// Next extended grapheme cluster boundary in `s` after UTF-8 offset `i` (`rune_edit::next_char`).
+public func nextChar(in s: String, after i: Int) -> Int {
+    let clamped = min(max(0, i), s.utf8.count)
+    guard clamped < s.utf8.count else { return s.utf8.count }
+    let lower = s.graphemeByte(atOrBefore: clamped)
+    let idx = s.utf8.index(s.startIndex, offsetBy: lower)
+    guard idx < s.endIndex else { return s.utf8.count }
+    let next = s.index(after: idx)
+    return s.utf8.distance(from: s.startIndex, to: next)
+}
+
+private enum WordMotionRun: Equatable {
+    case word
+    case punct
+    case space
+    case lineBreak
+}
+
+private func wordMotionLineStart(in s: String, before j: Int) -> Int {
+    let bytes = Array(s.utf8)
+    var k = min(j, bytes.count)
+    while k > 0 {
+        k -= 1
+        if bytes[k] == 0x0A { return k + 1 }
+    }
+    return 0
+}
+
+private func wordMotionLineEnd(in s: String, from j: Int) -> Int {
+    let bytes = Array(s.utf8)
+    var k = min(j, bytes.count)
+    while k < bytes.count {
+        if bytes[k] == 0x0A { return k }
+        k += 1
+    }
+    return bytes.count
+}
+
+private func wordMotionRuns(in line: String) -> [(Int, Int, WordMotionRun)] {
+    var out: [(Int, Int, WordMotionRun)] = []
+    var start = 0
+    for end in TextSegmenter.wordEnds(line) {
+        let sIdx = line.utf8.index(line.startIndex, offsetBy: start)
+        let eIdx = line.utf8.index(line.startIndex, offsetBy: end)
+        let seg = line[sIdx..<eIdx]
+        let run: WordMotionRun
+        if seg.unicodeScalars.allSatisfy({ Character($0).isWhitespace }) {
+            run = .space
+        } else if seg.unicodeScalars.contains(where: { $0.properties.isAlphabetic || $0.properties.numericType != nil || $0 == "_" }) {
+            run = .word
+        } else {
+            run = .punct
+        }
+        if let last = out.last, last.2 == run && run != .word {
+            out[out.count - 1].1 = end
+        } else {
+            out.append((start, end, run))
+        }
+        start = end
+    }
+    return out
+}
+
+private func wordMotionRunBefore(in s: String, at j: Int) -> (Int, WordMotionRun)? {
+    guard j > 0 else { return nil }
+    let line = wordMotionLineStart(in: s, before: j)
+    if line == j {
+        return (prevChar(in: s, before: j), .lineBreak)
+    }
+    let end = wordMotionLineEnd(in: s, from: j)
+    let rel = j - line
+    let lStart = s.utf8.index(s.startIndex, offsetBy: line)
+    let lEnd = s.utf8.index(s.startIndex, offsetBy: end)
+    for r in wordMotionRuns(in: String(s[lStart..<lEnd])) where r.0 < rel && rel <= r.1 {
+        return (line + r.0, r.2)
+    }
+    return nil
+}
+
+private func wordMotionRunAfter(in s: String, at j: Int) -> (Int, WordMotionRun)? {
+    let total = s.utf8.count
+    guard j < total else { return nil }
+    let end = wordMotionLineEnd(in: s, from: j)
+    if end == j {
+        return (nextChar(in: s, after: j), .lineBreak)
+    }
+    let line = wordMotionLineStart(in: s, before: j)
+    let rel = j - line
+    let lStart = s.utf8.index(s.startIndex, offsetBy: line)
+    let lEnd = s.utf8.index(s.startIndex, offsetBy: end)
+    for r in wordMotionRuns(in: String(s[lStart..<lEnd])) where r.0 <= rel && rel < r.1 {
+        return (line + r.1, r.2)
+    }
+    return nil
+}
+
+/// One word back from UTF-8 offset `i` in `s`, matching Chromium's stops and treating `pills` as
+/// atomic words (`rune_edit::prev_word_in`).
+public func prevWordIn(_ s: String, from i: Int, pills: [(Int, Int)] = []) -> Int {
+    func pillBefore(_ at: Int) -> Int? {
+        pills.first { $0.0 < at && at <= $0.1 }?.0
+    }
+    var j = min(max(0, i), s.utf8.count)
+    while true {
+        if let start = pillBefore(j) {
+            return start
+        }
+        guard let (start, run) = wordMotionRunBefore(in: s, at: j) else { return 0 }
+        switch run {
+        case .space where wordMotionLineStart(in: s, before: start) == start && start > 0:
+            return start
+        case .space, .lineBreak:
+            if pillBefore(start) != nil {
                 return start
             }
-            guard let (start, isWord) = uaxWordSegmentBefore(j) else {
-                return 0
-            }
-            if !isWord {
-                if pillBefore(start) != nil {
-                    return start
-                }
-                j = start
-                continue
-            }
-            let pillEnd = richMarks.filter { $0.mark.isPill && start < $0.end && $0.end < j }
-                .map(\.end)
-                .max()
+            j = start
+        case .word, .punct:
+            let pillEnd = pills.filter { start < $0.1 && $0.1 < j }.map(\.1).max()
             return pillEnd ?? start
         }
     }
+}
 
-    /// Steps forward one UAX #29 word segment (respecting ZWNJ joins, platform word-end conventions, and pills).
-    public func nextWord(_ i: Int, platform: KeyPlatform = .current) -> Int {
-        if isSecure && !isRevealed { return text.utf8.count }
-        let len = text.utf8.count
-        var j = min(max(0, i), len)
-        if !platform.isMac {
-            if let end = pillAfter(j) {
-                j = end
-            } else if case let (end, true)? = uaxWordSegmentAfter(j) {
+/// One word forward from UTF-8 offset `i` in `s`, matching Chromium's per-platform stops and
+/// treating `pills` as atomic words (`rune_edit::next_word_in`).
+public func nextWordIn(_ s: String, from i: Int, pills: [(Int, Int)] = [], platform: KeyPlatform = .current) -> Int {
+    func pillAfter(_ at: Int) -> Int? {
+        pills.first { $0.0 <= at && at < $0.1 }?.1
+    }
+    func clipToPillStart(_ from: Int, _ end: Int) -> Int {
+        pills.filter { from < $0.0 && $0.0 < end }.map(\.0).min() ?? end
+    }
+    let len = s.utf8.count
+    var j = min(max(0, i), len)
+    if !platform.isMac {
+        if let end = pillAfter(j) {
+            j = end
+        } else {
+            guard let (end, run) = wordMotionRunAfter(in: s, at: j) else { return len }
+            switch run {
+            case .word, .punct:
                 j = clipToPillStart(j, end)
-            }
-            while j < len && pillAfter(j) == nil {
-                if case let (end, false)? = uaxWordSegmentAfter(j) {
-                    j = end
-                } else {
-                    break
-                }
-            }
-            return j
-        }
-        while true {
-            if let end = pillAfter(j) {
+            case .space, .lineBreak:
                 return end
             }
-            guard let (end, isWord) = uaxWordSegmentAfter(j) else {
-                return len
-            }
-            if !isWord {
+        }
+        if case let (end, .space)? = wordMotionRunAfter(in: s, at: j) {
+            let afterSpace = wordMotionRunAfter(in: s, at: end)
+            let followedByWordOrPunct: Bool = {
+                guard let (_, r) = afterSpace else { return false }
+                return r == .word || r == .punct
+            }()
+            if pillAfter(end) != nil || followedByWordOrPunct {
                 j = end
-                continue
             }
+        }
+        return j
+    }
+    while true {
+        if let end = pillAfter(j) {
+            return end
+        }
+        guard let (end, run) = wordMotionRunAfter(in: s, at: j) else { return len }
+        switch run {
+        case .space, .lineBreak:
+            j = end
+        case .word, .punct:
             return clipToPillStart(j, end)
         }
     }
+}
 
-    private func clipToPillStart(_ j: Int, _ end: Int) -> Int {
-        richMarks.filter { $0.mark.isPill && j < $0.start && $0.start < end }
-            .map(\.start)
-            .min() ?? end
+extension TextEdit {
+    private var pillRangePairs: [(Int, Int)] {
+        richMarks.compactMap { $0.mark.isPill ? ($0.start, $0.end) : nil }
     }
 
-    /// A hard line break is its own segment, including a two-byte CRLF.
-    private func uaxWordSegmentBefore(_ j: Int) -> (start: Int, isWord: Bool)? {
-        let end = stringIndex(forUTF8Offset: j)
-        guard end > text.startIndex else { return nil }
-        let previous = text.index(before: end)
-        if text[previous].isNewline {
-            return (text.utf8.distance(from: text.startIndex, to: previous), false)
-        }
-        let start = text[..<end].lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
-        return uaxWordSegment(in: text[start..<end], forward: false)
+    /// Steps back one Chromium-parity word/punctuation run (respecting ZWNJ joins and pills).
+    public func prevWord(_ i: Int, platform: KeyPlatform = .current) -> Int {
+        _ = platform
+        if isSecure && !isRevealed { return 0 }
+        return prevWordIn(text, from: i, pills: pillRangePairs)
     }
 
-    private func uaxWordSegmentAfter(_ j: Int) -> (end: Int, isWord: Bool)? {
-        let start = stringIndex(forUTF8Offset: j)
-        guard start < text.endIndex else { return nil }
-        if text[start].isNewline {
-            return (text.utf8.distance(from: text.startIndex, to: text.index(after: start)), false)
-        }
-        let end = text[start...].firstIndex(where: \.isNewline) ?? text.endIndex
-        return uaxWordSegment(in: text[start..<end], forward: true)
-    }
-
-    /// Logical motion uses UAX #29. A segment is a word if it contains a letter or number
-    /// (`edit/caret_motion.rs`), while a visual word follows the shaped line's dictionary.
-    private func uaxWordSegment(in line: Substring, forward: Bool) -> (Int, Bool)? {
-        let boundaries = line.ranges(of: #/\b/#.wordBoundaryKind(.default))
-        guard let edge = (forward ? boundaries.dropFirst().first : boundaries.dropLast().last)?.lowerBound else { return nil }
-        let segment = forward ? line[..<edge] : line[edge...]
-        let isWord = segment.unicodeScalars.contains { $0.properties.isAlphabetic || $0.properties.numericType != nil }
-        return (text.utf8.distance(from: text.startIndex, to: edge), isWord)
+    /// Steps forward one Chromium-parity word/punctuation run (respecting platform conventions and pills).
+    public func nextWord(_ i: Int, platform: KeyPlatform = .current) -> Int {
+        if isSecure && !isRevealed { return text.utf8.count }
+        return nextWordIn(text, from: i, pills: pillRangePairs, platform: platform)
     }
 }

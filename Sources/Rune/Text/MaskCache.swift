@@ -13,6 +13,8 @@ public struct MaskCache: Sendable, Equatable {
     public static let settleInterval: TimeInterval = 3.0
     /// Seconds between subsequent writes when new masks are placed.
     public static let betweenInterval: TimeInterval = 30.0
+    /// Sentinel font identity (`"runeicon"` little-endian) under which cached icon masks are stored (`mask_cache.rs`, upstream #1685).
+    public static let iconFont: UInt64 = 0x6e6f_6369_656e_7572
 
     internal static let keyBytes = 40
     internal static let entryBytes = 56
@@ -58,6 +60,46 @@ public struct MaskCache: Sendable, Equatable {
             self.skew = skew
             self.bold = bold
             self.color = color
+        }
+
+        /// Stable cross-launch key for a monochrome `SVGIcon` at packed `size` word (canvas, shortfall,
+        /// facing, stroke scale) matching `StableKey::icon` (upstream #1685).
+        public static func icon(_ icon: SVGIcon, size: UInt32) -> StableKey {
+            var h: UInt64 = 0xcbf2_9ce4_8422_2325
+            @inline(__always) func mix(_ byte: UInt8) {
+                h ^= UInt64(byte)
+                h &*= 0x0000_0100_0000_01b3
+            }
+            if let body = icon.body {
+                mix(1)
+                for b in body.utf8 { mix(b) }
+            } else {
+                mix(0)
+                for p in icon.paths {
+                    for b in p.utf8 { mix(b) }
+                    mix(0xFF)
+                }
+                if let sw = icon.strokeWidth {
+                    var bits = sw.bitPattern.littleEndian
+                    withUnsafeBytes(of: &bits) { for b in $0 { mix(b) } }
+                }
+            }
+            var vbBits = icon.viewBox.bitPattern.littleEndian
+            withUnsafeBytes(of: &vbBits) { for b in $0 { mix(b) } }
+            return StableKey(
+                font: MaskCache.iconFont,
+                index: 0,
+                glyph: UInt32(truncatingIfNeeded: h >> 32),
+                size: size,
+                coords: h,
+                dilation: 0,
+                subpx: 0,
+                subpy: 0,
+                apple: 0,
+                skew: 0,
+                bold: false,
+                color: false
+            )
         }
 
         internal func encode(into out: inout [UInt8]) {

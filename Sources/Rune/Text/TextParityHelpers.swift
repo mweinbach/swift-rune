@@ -396,7 +396,31 @@ public enum TextCoreTextMatch {
         return (isMac && touchPoints <= 1) ? .on : .off
     }
 
+    /// Chromium's Windows grayscale gamma endpoints `[black, white]`.
+    public static let windowsGamma: (black: Float, white: Float) = (1.12, 0.45)
+    /// Chromium's Linux/ChromeOS grayscale gamma endpoints `[black, white]` (`SK_GAMMA_EXPONENT=1.2, CONTRAST=0.2`).
+    public static let linuxGamma: (black: Float, white: Float) = (1.02, 0.83)
+
+    /// Piecewise-linear mid-grey correction added to `windowsGamma` on Windows (`4bd55ea59`, upstream #976).
+    private static let windowsCorrectionPoints: [(Float, Float)] = [
+        (22.5, 0.0), (48.0, 0.143), (80.0, 0.148), (92.0, 0.177), (112.0, 0.107),
+        (127.5, 0.0), (128.5, 0.0), (144.0, 0.078), (173.5, 0.0),
+    ]
+
+    public static func windowsCorrection(luma255 luma: Float) -> Float {
+        var prev: (Float, Float) = (0.0, 0.0)
+        for (at, by) in windowsCorrectionPoints {
+            if luma <= at {
+                return prev.1 + (by - prev.1) * (luma - prev.0) / (at - prev.0)
+            }
+            prev = (at, by)
+        }
+        return 0.0
+    }
+
     /// Coverage exponent for a grayscale mask drawn with premultiplied ink (`coverage_exponent`).
+    /// Includes Windows mid-grey correction (`4bd55ea59`) and Linux Chromium gamma across `Off` and
+    /// all Chromium-weight outline modes (`7e6ffa31b`, upstream #2727).
     public static func coverageExponent(mode: FontSmoothing, fill: [Float], apple: Bool, windows: Bool) -> Float {
         guard fill.count >= 4 else { return 1 }
         return coverageExponent(mode: mode, premultiplied: SIMD4(fill[0], fill[1], fill[2], fill[3]), apple: apple, windows: windows)
@@ -410,11 +434,10 @@ public enum TextCoreTextMatch {
         if (apple && !chromium) || directWrite || resolved == .on || resolved == .windfoil {
             return 1.0
         }
+        let (black, white) = (windows || apple) ? windowsGamma : linuxGamma
         let luma = ((0.2126 * fill.x + 0.7152 * fill.y + 0.0722 * fill.z) / fill.w).clamped01()
-        if !apple && !windows && resolved == .off {
-            return 1.02 + (0.83 - 1.02) * luma
-        }
-        return 1.12 + (0.45 - 1.12) * luma
+        let line = black + (white - black) * luma
+        return windows ? (line + windowsCorrection(luma255: luma * 255.0)) : line
     }
 }
 
@@ -592,7 +615,13 @@ internal final class ThreadTextMeasurer {
         return current
     }
 
-    private lazy var fallback = TextSystem(forMeasurement: ())
+    private var fallbackStorage: TextSystem?
+    private var fallback: TextSystem {
+        if let existing = fallbackStorage { return existing }
+        let created = TextSystem(forMeasurement: ())
+        fallbackStorage = created
+        return created
+    }
     var lent: TextSystem?
     var inkCache = TextInkCache()
 
@@ -602,8 +631,15 @@ internal final class ThreadTextMeasurer {
             defer { lent = window }
             return try body(window)
         }
-        fallback.followMeasurementFontFamilies()
-        return try body(fallback)
+        let sys = fallback
+        sys.followMeasurementFontFamilies()
+        return try body(sys)
+    }
+
+    /// Trims this thread's fallback measurement `TextSystem` (when one was created) at rest (`measure::rest`).
+    func restFallback() {
+        fallbackStorage?.rest()
+        inkCache = TextInkCache()
     }
 }
 
@@ -616,6 +652,11 @@ public enum TextMeasure {
         measurer.lent = system
         defer { measurer.lent = previous }
         return try body()
+    }
+
+    /// Temporarily overrides font bytes and families for measurement on this thread (`measure::with_fonts`).
+    public static func withFonts<R>(_ fonts: [Data], sans: String, mono: String, _ body: () throws -> R) rethrows -> R {
+        try FontFamiliesRegistry.withFonts(fonts, sans: sans, mono: mono, body)
     }
 
     /// The metrics a cache in a view will use, including a lent window's own family slots.

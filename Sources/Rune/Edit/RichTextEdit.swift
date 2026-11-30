@@ -15,6 +15,8 @@ public enum RichMark: Sendable, Hashable {
     case link(String)
     /// Atomic inline pill (`@file`, `@agent`, attachment) carrying an app id; its text is its label.
     case pill(String)
+    /// Inline text colour stored as lowercase `#rrggbb` (sRGB hex) (`Mark::Color`).
+    case color(String)
 
     public struct AllowMask: OptionSet, Sendable, Hashable {
         public let rawValue: UInt8
@@ -27,13 +29,17 @@ public enum RichMark: Sendable, Hashable {
         public static let code      = AllowMask(rawValue: 1 << 4)
         public static let link      = AllowMask(rawValue: 1 << 5)
         public static let pill      = AllowMask(rawValue: 1 << 6)
-        public static let all       = AllowMask(rawValue: 0x7F)
+        public static let color     = AllowMask(rawValue: 1 << 7)
+        /// Default allowed marks (all except `.color`, matching `TextEdit::DEFAULT_ALLOWED_MARKS`).
+        public static let `default` = AllowMask(rawValue: 0x7F)
+        public static let all       = AllowMask(rawValue: 0xFF)
     }
 
     public func sameKind(_ other: RichMark) -> Bool {
         switch (self, other) {
         case (.bold, .bold), (.italic, .italic), (.underline, .underline),
-             (.strike, .strike), (.code, .code), (.link, .link), (.pill, .pill):
+             (.strike, .strike), (.code, .code), (.link, .link), (.pill, .pill),
+             (.color, .color):
             return true
         default:
             return false
@@ -47,6 +53,12 @@ public enum RichMark: Sendable, Hashable {
 
     public var pillID: String? {
         if case let .pill(id) = self { return id }
+        return nil
+    }
+
+    /// Normalized lowercase `#rrggbb` hex colour when `self` is `.color` (`Mark::color_hex`).
+    public var colorHex: String? {
+        if case let .color(hex) = self { return hex }
         return nil
     }
 
@@ -64,6 +76,7 @@ public enum RichMark: Sendable, Hashable {
         case .code: return 4
         case .link: return 5
         case .pill: return 6
+        case .color: return 7
         }
     }
 
@@ -264,6 +277,7 @@ public enum TextAffinity: Sendable, Hashable {
 
 extension TextEdit {
     /// Constructs a `TextEdit` from raw parts (syncing blocks, pills, and marks invariants).
+    /// Passing any `RichMark.color` enables text colours on the returned field.
     public static func fromRichParts(
         text: String,
         richMarks: [RichMarkRange] = [],
@@ -273,6 +287,10 @@ extension TextEdit {
     ) -> TextEdit {
         var edit = TextEdit(text, multiline: multiline)
         edit.isRichEnabled = true
+        if richMarks.contains(where: { $0.mark.colorHex != nil }) {
+            edit.allowColor = true
+            edit.allowedRichMarks = .all
+        }
         edit.richMarks = richMarks
         edit.blocks = blocks
         edit.softBreaks = softBreaks
@@ -280,6 +298,32 @@ extension TextEdit {
         let end = edit.text.utf8.count
         edit.setSelectionRaw(anchor: end, cursor: end)
         return edit
+    }
+
+    internal static func fromParsedHTML(
+        text: String,
+        richMarks: [RichMarkRange],
+        blocks: [Block],
+        softBreaks: [Int]
+    ) -> TextEdit {
+        var edit = TextEdit(text, multiline: true)
+        edit.isRichEnabled = true
+        edit.allowColor = true
+        edit.allowedRichMarks = .all
+        edit.richMarks = richMarks
+        edit.blocks = blocks
+        edit.softBreaks = softBreaks
+        edit.syncRichInvariants()
+        let end = edit.text.utf8.count
+        edit.setSelectionRaw(anchor: end, cursor: end)
+        return edit
+    }
+
+    internal var effectiveAllowedRichMarks: RichMark.AllowMask {
+        if let mask = allowedRichMarks {
+            return mask.union(.pill)
+        }
+        return allowColor ? .all : .default
     }
 
     /// Replaces the soft-break paragraph flags without recording an undo step (`edit/rich.rs`, `set_soft_breaks`).
@@ -304,10 +348,27 @@ extension TextEdit {
         return copy
     }
 
-    /// Limits which inline `RichMark` kinds may be stored or toggled.
+    /// Limits which inline `RichMark` kinds may be stored or toggled (`.pill` is always allowed).
     public func allowRichMarks(_ mask: RichMark.AllowMask) -> TextEdit {
         var copy = self
+        let withPill = mask.union(.pill)
+        copy.allowedRichMarks = withPill
+        copy.allowColor = withPill.contains(.color)
+        copy.syncRichInvariants()
+        return copy
+    }
+
+    /// Opt into or out of `RichMark.color` inline text colours (`TextEdit::allow_color`).
+    public func allowColor(_ on: Bool) -> TextEdit {
+        var copy = self
+        var mask = copy.allowedRichMarks ?? .default
+        if on {
+            mask.insert(.color)
+        } else {
+            mask.remove(.color)
+        }
         copy.allowedRichMarks = mask
+        copy.allowColor = on
         copy.syncRichInvariants()
         return copy
     }
@@ -322,8 +383,7 @@ extension TextEdit {
 
     public func allowsRichMark(_ mark: RichMark) -> Bool {
         guard isRichEnabled else { return false }
-        guard let allowedRichMarks else { return true }
-        return allowedRichMarks.contains(mark.allowBit)
+        return effectiveAllowedRichMarks.contains(mark.allowBit)
     }
 
     public func allowsBlock(_ block: Block) -> Bool {
@@ -413,6 +473,7 @@ extension TextEdit {
             setSelectionRaw(anchor: clampedA, cursor: clampedC)
         }
         if isSecure {
+            secondaryCaretsStorage.removeAll()
             richMarks.removeAll()
             blocks.removeAll()
             softBreaks.removeAll()
@@ -432,21 +493,21 @@ extension TextEdit {
         }
         softBreaks = Array(Set(softBreaks.filter { $0 > 0 && $0 < lineCount })).sorted()
         normalizeRichMarks()
-        snapToPills()
+        normalizeCarets()
 
         let anchorLine = lineIndexOfUTF8(anchor)
         let anchorInCode = anchorLine < blocks.count && blocks[anchorLine] == .code
         if typingStyle.at(anchor: anchor, cursor: cursor) == nil || anchorInCode {
             typingStyle = .inherited
-        } else if let allowedRichMarks, case let .armed(a, f, ms) = typingStyle {
-            typingStyle = .armed(anchor: a, focus: f, marks: ms.filter { allowedRichMarks.contains($0.allowBit) })
+        } else if case let .armed(a, f, ms) = typingStyle {
+            let allowed = effectiveAllowedRichMarks
+            typingStyle = .armed(anchor: a, focus: f, marks: ms.filter { allowed.contains($0.allowBit) })
         }
     }
 
     internal mutating func normalizeRichMarks() {
-        if let allowedRichMarks {
-            richMarks.removeAll { !allowedRichMarks.contains($0.mark.allowBit) }
-        }
+        let allowed = effectiveAllowedRichMarks
+        richMarks.removeAll { !allowed.contains($0.mark.allowBit) }
         guard !richMarks.isEmpty else { return }
 
         let len = text.utf8.count
@@ -494,9 +555,13 @@ extension TextEdit {
             }
         }
 
-        // Partition by mark kind order `0...6`.
-        var byKind: [[RichMarkRange]] = Array(repeating: [], count: 7)
-        for m in richMarks where m.start < m.end {
+        // Partition by mark kind order `0...7`.
+        var byKind: [[RichMarkRange]] = Array(repeating: [], count: 8)
+        for var m in richMarks where m.start < m.end {
+            if case let .color(raw) = m.mark {
+                guard let norm = HTMLColor.normalizeHex(raw) else { continue }
+                m.mark = .color(norm)
+            }
             byKind[Int(m.mark.kindOrder)].append(m)
         }
 
@@ -516,24 +581,24 @@ extension TextEdit {
                         }
                     }
                 }
-            } else if kindIdx == 5 {
-                // Links: later link overwrites overlapping slice of earlier links, adjacent identical links merge.
+            } else if kindIdx == 5 || kindIdx == 7 {
+                // Links / Colors: later entry overwrites overlapping slice of earlier entries, adjacent equal values merge.
                 var resolved: [RichMarkRange] = []
-                for link in list {
+                for entry in list {
                     var nextResolved: [RichMarkRange] = []
                     for old in resolved {
-                        if old.end <= link.start || old.start >= link.end {
+                        if old.end <= entry.start || old.start >= entry.end {
                             nextResolved.append(old)
                         } else {
-                            if old.start < link.start {
-                                nextResolved.append(RichMarkRange(start: old.start, end: link.start, mark: old.mark))
+                            if old.start < entry.start {
+                                nextResolved.append(RichMarkRange(start: old.start, end: entry.start, mark: old.mark))
                             }
-                            if old.end > link.end {
-                                nextResolved.append(RichMarkRange(start: link.end, end: old.end, mark: old.mark))
+                            if old.end > entry.end {
+                                nextResolved.append(RichMarkRange(start: entry.end, end: old.end, mark: old.mark))
                             }
                         }
                     }
-                    nextResolved.append(link)
+                    nextResolved.append(entry)
                     resolved = nextResolved
                 }
                 resolved.sort { ($0.start, $0.end) < ($1.start, $1.end) }
@@ -585,17 +650,36 @@ extension TextEdit {
         return out
     }
 
+    internal func replacementMarks(for range: Range<Int>) -> [RichMark] {
+        let a = range.lowerBound
+        let b = range.upperBound
+        if a < b {
+            let lineIdx = lineIndexOfUTF8(a)
+            if lineIdx < blocks.count && blocks[lineIdx] == .code {
+                return []
+            }
+            return richMarks.filter { $0.start <= a && a < $0.end }.map(\.mark)
+        }
+        return inheritedRichMarks(at: a)
+    }
+
+    private static func markMatches(_ present: RichMark, query: RichMark) -> Bool {
+        switch (present, query) {
+        case (.link, .link(let u)) where u.isEmpty:
+            return true
+        case (.color, .color(let c)) where c.isEmpty:
+            return true
+        case (.color(let a), .color(let b)):
+            return a == b || HTMLColor.normalizeHex(b) == a
+        default:
+            return present == query
+        }
+    }
+
     private func rangeHasRichMark(_ start: Int, _ end: Int, _ mark: RichMark) -> Bool {
         guard start < end else { return false }
-        let anyLink = (mark == .link(""))
         return richMarks.contains { m in
-            let matches: Bool
-            if anyLink {
-                matches = m.mark.linkURL != nil
-            } else {
-                matches = (m.mark == mark)
-            }
-            return matches && m.start <= start && end <= m.end
+            Self.markMatches(m.mark, query: mark) && m.start <= start && end <= m.end
         }
     }
 
@@ -621,12 +705,10 @@ extension TextEdit {
         return out
     }
 
-    /// Whether `mark` is active at caret or covers whole selection (`RichMark.link("")` checks any link).
+    /// Whether `mark` is active at caret or covers whole selection
+    /// (`RichMark.link("")` checks any link; `RichMark.color("")` checks any colour).
     public func hasRichMark(_ mark: RichMark) -> Bool {
-        let anyLink = (mark == .link(""))
-        return activeRichMarks().contains { existing in
-            anyLink ? (existing.linkURL != nil) : (existing == mark)
-        }
+        activeRichMarks().contains { Self.markMatches($0, query: mark) }
     }
 
     /// Active `RichMark.link` URL at caret or covering whole selection.
@@ -645,6 +727,26 @@ extension TextEdit {
         return richMarks.first(where: { $0.start <= range.lowerBound && range.upperBound <= $0.end && $0.mark.linkURL != nil })?.mark.linkURL
     }
 
+    /// Normalized lowercase `#rrggbb` hex colour of the active `RichMark.color` at the caret
+    /// (including pending typing style) or covering the whole selection, if any (`TextEdit::active_color`).
+    public var activeColor: String? {
+        let range = selectedUTF8Range
+        if range.isEmpty {
+            let lineIdx = lineIndexOfUTF8(range.lowerBound)
+            if lineIdx < blocks.count && blocks[lineIdx] == .code {
+                return nil
+            }
+            if let armed = typingStyle.at(anchor: anchor, cursor: cursor) {
+                return armed.compactMap(\.colorHex).first
+            }
+            if range.lowerBound <= lineRangeUTF8(of: lineIdx).lowerBound {
+                return nil
+            }
+            return richMarks.first(where: { $0.start < range.lowerBound && range.lowerBound <= $0.end && $0.mark.colorHex != nil })?.mark.colorHex
+        }
+        return richMarks.first(where: { $0.start <= range.lowerBound && range.upperBound <= $0.end && $0.mark.colorHex != nil })?.mark.colorHex
+    }
+
     private mutating func editTypingStyle(at pos: Int, _ body: (inout [RichMark]) -> Void) {
         let lineIdx = lineIndexOfUTF8(pos)
         if lineIdx < blocks.count && blocks[lineIdx] == .code { return }
@@ -653,20 +755,31 @@ extension TextEdit {
         typingStyle = .armed(anchor: anchor, focus: cursor, marks: active)
     }
 
-    public mutating func toggleMark(_ mark: RichMark) {
-        guard !isSecure && allowsRichMark(mark) else { return }
+    public mutating func toggleMark(_ rawMark: RichMark) {
+        guard !isSecure && allowsRichMark(rawMark) else { return }
+        let mark: RichMark
+        switch rawMark {
+        case .color(let raw) where raw.isEmpty:
+            mark = rawMark
+        case .color(let raw):
+            guard let norm = HTMLColor.normalizeHex(raw) else { return }
+            mark = .color(norm)
+        default:
+            mark = rawMark
+        }
+        let emptyColor = (mark == .color(""))
         syncRichInvariants()
         let r = selectedUTF8Range
         if r.isEmpty {
             if !mark.isPill {
                 editTypingStyle(at: r.lowerBound) { active in
                     if let idx = active.firstIndex(where: { $0.sameKind(mark) }) {
-                        if active[idx] == mark || mark == .link("") {
+                        if active[idx] == mark || mark == .link("") || emptyColor {
                             active.remove(at: idx)
                         } else {
                             active[idx] = mark
                         }
-                    } else {
+                    } else if !emptyColor {
                         active.append(mark)
                     }
                 }
@@ -675,13 +788,20 @@ extension TextEdit {
         }
         if rangeHasRichMark(r.lowerBound, r.upperBound, mark) {
             removeMark(mark)
-        } else {
+        } else if !emptyColor {
             setMark(mark)
         }
     }
 
-    public mutating func setMark(_ mark: RichMark) {
-        guard !isSecure && allowsRichMark(mark) else { return }
+    public mutating func setMark(_ rawMark: RichMark) {
+        guard !isSecure && allowsRichMark(rawMark) else { return }
+        let mark: RichMark
+        if case let .color(raw) = rawMark {
+            guard let norm = HTMLColor.normalizeHex(raw) else { return }
+            mark = .color(norm)
+        } else {
+            mark = rawMark
+        }
         syncRichInvariants()
         let r = selectedUTF8Range
         if r.isEmpty {
@@ -746,6 +866,56 @@ extension TextEdit {
         } else {
             removeMark(.link(""))
         }
+    }
+
+    /// Apply or remove a `RichMark.color` on the selection (or pending typing style when empty)
+    /// (`TextEdit::set_color`). Accepts `#rgb` or `#rrggbb` in either case; `nil` or `""` removes colour.
+    public mutating func setColor(_ color: String?) {
+        let trimmed = color?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw = trimmed, !raw.isEmpty {
+            if let hex = HTMLColor.normalizeHex(raw) {
+                setMark(.color(hex))
+            }
+        } else {
+            removeMark(.color(""))
+        }
+    }
+
+    /// Return the current selection as plain text, replacing each wholly contained `RichMark.pill`
+    /// with `pillText(id)` when it returns non-nil, and keeping the pill's label otherwise
+    /// (`TextEdit::selected_with_pills`).
+    public func selectedWithPills(_ pillText: (String) -> String?) -> String {
+        let r = selectedUTF8Range
+        let a = r.lowerBound
+        let b = r.upperBound
+        guard a < b && !isSecure else { return "" }
+        var out = ""
+        out.reserveCapacity(b - a)
+        var at = a
+        for pill in pills {
+            if pill.range.upperBound <= a { continue }
+            if pill.range.lowerBound >= b { break }
+            if pill.range.lowerBound < at || pill.range.upperBound > b { continue }
+            if at < pill.range.lowerBound {
+                let sIdx = stringIndex(forUTF8Offset: at)
+                let eIdx = stringIndex(forUTF8Offset: pill.range.lowerBound)
+                out.append(contentsOf: text[sIdx..<eIdx])
+            }
+            if let replacement = pillText(pill.id) {
+                out.append(replacement)
+            } else {
+                let sIdx = stringIndex(forUTF8Offset: pill.range.lowerBound)
+                let eIdx = stringIndex(forUTF8Offset: pill.range.upperBound)
+                out.append(contentsOf: text[sIdx..<eIdx])
+            }
+            at = pill.range.upperBound
+        }
+        if at < b {
+            let sIdx = stringIndex(forUTF8Offset: at)
+            let eIdx = stringIndex(forUTF8Offset: b)
+            out.append(contentsOf: text[sIdx..<eIdx])
+        }
+        return out
     }
 
     /// Inserts an atomic `RichMark.pill(id)` replacing the selection, collapsing caret after it.
@@ -1130,6 +1300,10 @@ extension TextEdit {
                 var sp = RichSpan(r).mono().bg(style.codeBg).pad(2)
                 if let fg = style.codeFg { sp = sp.color(fg) }
                 spans.append(sp)
+            case let .color(hex):
+                if let c = Color.hex(hex) {
+                    spans.append(RichSpan(r).color(c))
+                }
             case let .link(url):
                 spans.append(RichSpan(r).color(style.link).underline())
                 links.append(TextLink(r, id: url))
@@ -1138,14 +1312,24 @@ extension TextEdit {
             }
         }
 
-        for m in richMarks {
+        // Emit non-link marks (including `.color`) before `.link` so link colour & underline win.
+        for m in richMarks where m.mark.linkURL == nil {
+            for mapped in mapRangeToDisplay(m.start, m.end) {
+                appendMark(mapped, m.mark)
+            }
+        }
+        for m in richMarks where m.mark.linkURL != nil {
             for mapped in mapRangeToDisplay(m.start, m.end) {
                 appendMark(mapped, m.mark)
             }
         }
 
         if let preRange, !preRange.isEmpty {
-            for m in activeRichMarks() where !m.isPill {
+            let active = activeRichMarks()
+            for m in active where !m.isPill && m.linkURL == nil {
+                appendMark(preRange, m)
+            }
+            for m in active where m.linkURL != nil {
                 appendMark(preRange, m)
             }
         }
@@ -1466,12 +1650,36 @@ extension TextEdit {
                         remove.append(.strike)
                     }
                 }
+            } else if prop == "color", let hex = HTMLColor.parseCSSColor(String(val)) {
+                add.append(.color(hex))
             }
         }
     }
 
-    /// Parses safe rich HTML (`<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<a href>`, `<span data-pill>`, `<p>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<pre>`, `<br>`) into a `TextEdit`.
+    /// Parses safe rich HTML (`<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<a href>`, `<span data-pill>`,
+    /// `<p>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<pre>`, `<br>`) into a `TextEdit`.
+    /// Text colours (`style="color:..."`, `<font color>`) are stripped by default; use
+    /// `fromHTMLWithColor(_:)` to load saved coloured HTML (`TextEdit::from_html`).
     public static func fromHTML(_ html: String) -> TextEdit {
+        var edit = parseHTMLInternal(html)
+        edit.allowColor = false
+        edit.allowedRichMarks = nil
+        edit.syncRichInvariants()
+        return edit
+    }
+
+    /// Like `fromHTML(_:)`, but opts the returned field into `RichMark.color` (`allowColor(true)`)
+    /// and keeps CSS `style="color:..."` and `<font color>` text colours (`TextEdit::from_html_with_color`).
+    public static func fromHTMLWithColor(_ html: String) -> TextEdit {
+        parseHTMLInternal(html).allowColor(true)
+    }
+
+    /// Alias of `fromHTMLWithColor(_:)` matching upstream camelCase spelling.
+    public static func fromHtmlWithColor(_ html: String) -> TextEdit {
+        fromHTMLWithColor(html)
+    }
+
+    internal static func parseHTMLInternal(_ html: String) -> TextEdit {
         let maxDepth = 512
         var text = ""
         var marks: [RichMarkRange] = []
@@ -1661,12 +1869,27 @@ extension TextEdit {
                         if let id = extractHTMLAttr(attrs, name: "data-pill") {
                             toAdd.append(.pill(id))
                         }
+                    case "font":
+                        if let c = extractHTMLAttr(attrs, name: "color").flatMap(HTMLColor.parseFontColor) {
+                            toAdd.append(.color(c))
+                        }
                     default:
                         break
                     }
                     if let styleAttr = extractHTMLAttr(attrs, name: "style") {
                         parseCSSStyleMarks(styleAttr, add: &toAdd, remove: &toSuppress)
                         toAdd.removeAll { candidate in toSuppress.contains { $0.sameKind(candidate) } }
+                    }
+                    // Keep only the last declaration of each mark kind on the same element
+                    // (`<font color="red" style="color:blue">` or `style="color:red; color:blue"`).
+                    var dedupIdx = 0
+                    while dedupIdx < toAdd.count {
+                        let cur = toAdd[dedupIdx]
+                        if toAdd[(dedupIdx + 1)...].contains(where: { $0.sameKind(cur) }) {
+                            toAdd.remove(at: dedupIdx)
+                        } else {
+                            dedupIdx += 1
+                        }
                     }
 
                     let pos = text.utf8.count
@@ -1841,7 +2064,7 @@ extension TextEdit {
             blocks.removeLast()
         }
 
-        return TextEdit.fromRichParts(text: text, richMarks: marks, blocks: blocks, softBreaks: softBreaks, multiline: true)
+        return TextEdit.fromParsedHTML(text: text, richMarks: marks, blocks: blocks, softBreaks: softBreaks)
     }
 
     /// Pastes rich HTML with plain-text fallback at the selection (`edit/input.rs:433`), dropping pill marks.
@@ -1864,13 +2087,12 @@ extension TextEdit {
             paste(textOnly)
             return
         }
-        var frag = Self.fromHTML(html)
+        var frag = Self.parseHTMLInternal(html)
         if !keepPills {
             frag.richMarks.removeAll { $0.mark.isPill }
         }
-        if let allowedRichMarks {
-            frag.richMarks.removeAll { !allowedRichMarks.contains($0.mark.allowBit) }
-        }
+        let allowed = effectiveAllowedRichMarks
+        frag.richMarks.removeAll { !allowed.contains($0.mark.allowBit) }
         if let allowedBlocks {
             for i in frag.blocks.indices where !allowedBlocks.contains(frag.blocks[i].allowBit) {
                 frag.blocks[i] = .paragraph
@@ -2149,12 +2371,13 @@ extension TextEdit {
         func canonicalOrder(_ m: RichMark) -> UInt8 {
             switch m {
             case .link: return 0
-            case .bold: return 1
-            case .italic: return 2
-            case .underline: return 3
-            case .strike: return 4
-            case .code: return 5
-            case .pill: return 6
+            case .color: return 1
+            case .bold: return 2
+            case .italic: return 3
+            case .underline: return 4
+            case .strike: return 5
+            case .code: return 6
+            case .pill: return 7
             }
         }
         for i in 0..<(sortedBounds.count - 1) {
@@ -2171,6 +2394,10 @@ extension TextEdit {
                 case .underline: out.append("<u>")
                 case .strike: out.append("<s>")
                 case .code: out.append("<code>")
+                case let .color(hex):
+                    out.append("<span style=\"color:")
+                    Self.escapeHTML(hex, into: &out)
+                    out.append("\">")
                 case let .link(url):
                     out.append("<a href=\"")
                     Self.escapeHTML(url, into: &out)
@@ -2188,6 +2415,7 @@ extension TextEdit {
                 case .underline: out.append("</u>")
                 case .strike: out.append("</s>")
                 case .code: out.append("</code>")
+                case .color: out.append("</span>")
                 case .link: out.append("</a>")
                 case .pill: break
                 }
