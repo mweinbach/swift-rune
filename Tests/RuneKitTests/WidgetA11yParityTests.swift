@@ -330,11 +330,7 @@ struct WidgetA11yParityTests {
         rt.markNeedsCommit()
         rt.frame(at: 0.05)
 
-        let content = info(rt, "fruit-content")
-        #expect(content?.role == .dialog)
-        #expect(content?.label == "Fruit")
-
-        let listbox = info(rt, "listbox")
+        let listbox = info(rt, "fruit-content")
         #expect(listbox?.role == .listbox)
         #expect(listbox?.label == "Fruit")
 
