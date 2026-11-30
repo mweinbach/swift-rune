@@ -758,17 +758,37 @@ private func lensCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {
 
     // Liquid glass lens pill
     let lr = lensRect(s.lens)
-    let frost = s.k(.lens, "frost")
+    let params = labLensParams(s)
+    let blurPt = max(2.0, params.frostBlurPt())
+    let bodyFill = params.veil > 0.0
+        ? hx(0x18181b).alpha(0.08 + params.veil * 0.62)
+        : Color.white.alpha(0.08 + params.frost * 0.14)
     v.append(
         rcEl(lr)
             .key("lens")
             .rounded(lr.h * 0.5)
-            .backdropBlur(max(2.0, frost * 22.0))
-            .bg(Color.white.alpha(0.08 + frost * 0.14))
+            .backdropBlur(blurPt)
+            .bg(bodyFill)
             .border(1.2, Color.white.alpha(0.32))
             .shadow(Shadow(y: 8, blur: 24, color: Color.black.alpha(0.45)))
     )
     return v
+}
+
+/// Builds the `LensParams` for the Lab liquid glass scene, matching `examples/lab/src/gfx/scenes.rs`.
+func labLensParams(_ s: LabState) -> LensParams {
+    let veil = s.k(.lens, "veil")
+    return LensParams(
+        bevel: s.k(.lens, "bevel"),
+        depth: s.k(.lens, "depth"),
+        dispersion: s.k(.lens, "dispersion"),
+        magnification: s.k(.lens, "magnification"),
+        frost: s.k(.lens, "frost"),
+        tint: veil > 0.0 ? rgb(0x18181b) : rgb(0xffffff),
+        unionK: 26.0,
+        frostSigma: s.k(.lens, "frost_sigma"),
+        veil: veil
+    )
 }
 
 private func extrasCanvas(_ s: LabState, _ p: StagePalette) -> [El<LabState>] {

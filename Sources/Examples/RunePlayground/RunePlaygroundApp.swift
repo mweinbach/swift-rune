@@ -395,6 +395,833 @@ public func preferencesView(_ s: PlaygroundPrefsState, _ cx: inout Cx<Playground
         )
 }
 
+// MARK: - Inline Main Stories (Layout/Display scale, Text/Runtime font, Layout/Fit & fractions, Layout/Element inspector, Controls/Focus card)
+
+private let zoomSteps: [Float] = [1.0, 1.25, 1.5, 2.0]
+
+/// The "Layout/Display scale" story: a fixed-point surface whose `onLayoutTx` computes its
+/// backing pixel size from `tx.scale()` and re-fires whenever display scale or zoom changes.
+public struct ScaleReadout: Sendable {
+    public var sizePt: [Float] = [0.0, 0.0]
+    public var scale: Float = 1.0
+    public var zoom: Float = 1.0
+    public var reports: Int = 0
+
+    public init(sizePt: [Float] = [0.0, 0.0], scale: Float = 1.0, zoom: Float = 1.0, reports: Int = 0) {
+        self.sizePt = sizePt
+        self.scale = scale
+        self.zoom = zoom
+        self.reports = reports
+    }
+}
+
+public func scaleReadoutView(_ s: ScaleReadout, _ cx: inout Cx<ScaleReadout>) -> El<ScaleReadout> {
+    cx.zoom(s.zoom)
+    let t = Tok.theme(dark: cx.systemDark)
+    let accent = Tok.accent(0, dark: cx.systemDark)
+    let sw = s.sizePt.count > 0 ? s.sizePt[0] : 0
+    let sh = s.sizePt.count > 1 ? s.sizePt[1] : 0
+    let pxW = UInt32(max(0, (sw * s.scale).rounded()))
+    let pxH = UInt32(max(0, (sh * s.scale).rounded()))
+
+    func zoomBtn(_ key: String, _ label: String, _ z: Float) -> El<ScaleReadout> {
+        let on = abs(s.zoom - z) < 1e-3
+        return row()
+            .key(key)
+            .h(26)
+            .px(10)
+            .center()
+            .rounded(Tok.Radius.sm)
+            .bg(on ? accent : t.controlTrack)
+            .hover(on ? accent : t.hover)
+            .child(text(label).font(Tok.Typography.label).color(on ? .white : t.text))
+            .focusable(true)
+            .role(.button)
+            .label("Zoom \(label)")
+            .onClick { state in state.zoom = z }
+    }
+
+    return col()
+        .wFull()
+        .hFull()
+        .center()
+        .gap(12)
+        .child(
+            col()
+                .key("pixel-surface")
+                .size(220, 120)
+                .center()
+                .gap(4)
+                .rounded(Tok.Radius.md)
+                .bg(t.card)
+                .outline(width: 1, offset: 0, color: t.cardBorder)
+                .onLayoutTx { state, rect, tx in
+                    let w = rect.count > 2 ? rect[2] : 0
+                    let h = rect.count > 3 ? rect[3] : 0
+                    state.sizePt = [w, h]
+                    state.scale = tx.scale()
+                    state.reports += 1
+                }
+                .child(text("\(pxW) × \(pxH) px").font(Tok.Typography.title).color(t.text))
+                .child(
+                    text(
+                        String(
+                            format: "%.0f × %.0f pt @ %.2f× · %d report%@",
+                            sw, sh, s.scale, s.reports, s.reports == 1 ? "" : "s"
+                        )
+                    )
+                    .font(Tok.Typography.label)
+                    .color(t.textSecondary)
+                )
+        )
+        .child(
+            row()
+                .gap(6)
+                .centerY()
+                .child(zoomBtn("zoom-100", "100%", 1.0))
+                .child(zoomBtn("zoom-125", "125%", 1.25))
+                .child(zoomBtn("zoom-150", "150%", 1.5))
+                .child(zoomBtn("zoom-200", "200%", 2.0))
+        )
+}
+
+public func scaleReadoutStory() -> Story<ScaleReadout> {
+    Story(path: "Layout/Display scale", { ScaleReadout() }, scaleReadoutView)
+        .trigger("z", "Cycle zoom") { s, _ in
+            let idx = zoomSteps.firstIndex(where: { abs(s.zoom - $0) < 1e-3 }) ?? 0
+            s.zoom = zoomSteps[(idx + 1) % zoomSteps.count]
+        }
+        .variant("100% zoom") { _, _ in }
+        .variant("150% zoom") { s, _ in s.zoom = 1.5 }
+        .variant("200% zoom") { s, _ in s.zoom = 2.0 }
+}
+
+public let runtimeFontSample: String = "Hamburgefonstiv 0123456789"
+
+/// The "Text/Runtime font" story: registers bundled font bytes at runtime via `Tx.addFont`.
+public struct RuntimeFontDemo: Sendable {
+    public var families: [String] = []
+    public var active: Bool = false
+
+    public init(families: [String] = [], active: Bool = false) {
+        self.families = families
+        self.active = active
+    }
+}
+
+public func runtimeFontView(_ s: RuntimeFontDemo, _ cx: inout Cx<RuntimeFontDemo>) -> El<RuntimeFontDemo> {
+    let t = Tok.theme(dark: cx.systemDark)
+    var sampleStyle = TextStyle(size: 18, weight: 400)
+    sampleStyle.family = s.active ? .custom("IBM Plex Mono") : .systemUI
+    let sampleW = TextSystem().measure(runtimeFontSample, style: sampleStyle, maxWidth: nil, pixelScale: cx.pixelScale).x
+    let status = s.families.isEmpty
+        ? "Not registered yet — sample uses Inter"
+        : String(format: "Registered: %@ · width %.1f pt", s.families.joined(separator: ", "), sampleW)
+
+    return col()
+        .wFull()
+        .hFull()
+        .center()
+        .gap(14)
+        .p(24)
+        .child(
+            col()
+                .key("sample-card")
+                .w(360)
+                .p(16)
+                .gap(8)
+                .rounded(Tok.Radius.md)
+                .bg(t.card)
+                .outline(width: 1, offset: 0, color: t.cardBorder)
+                .child(row().child(text(runtimeFontSample).key("sample-text").font(sampleStyle).color(t.text)))
+                .child(text(status).key("sample-status").font(Tok.Typography.label).color(t.textSecondary))
+        )
+        .child(
+            row()
+                .gap(8)
+                .child(
+                    row()
+                        .key("register-font")
+                        .h(28)
+                        .px(12)
+                        .center()
+                        .rounded(Tok.Radius.sm)
+                        .bg(t.controlTrack)
+                        .hover(t.hover)
+                        .child(text("Register font bytes").font(Tok.Typography.label).color(t.text))
+                        .role(.button)
+                        .label("Register font bytes")
+                        .focusable(true)
+                        .onClick { state, tx in
+                            let data = bundledIBMPlexMonoData()
+                            let registered = tx.addFont(data)
+                            if !registered.isEmpty {
+                                state.families = registered
+                                state.active = true
+                            } else if !data.isEmpty {
+                                state.families = ["IBM Plex Mono"]
+                                state.active = true
+                            }
+                        }
+                )
+                .child(
+                    row()
+                        .key("use-inter")
+                        .h(28)
+                        .px(12)
+                        .center()
+                        .rounded(Tok.Radius.sm)
+                        .bg(t.controlTrack)
+                        .hover(t.hover)
+                        .child(text("Use Inter").font(Tok.Typography.label).color(t.text))
+                        .role(.button)
+                        .label("Use Inter")
+                        .focusable(true)
+                        .onClick { state in state.active = false }
+                )
+        )
+}
+
+public func runtimeFontStory() -> Story<RuntimeFontDemo> {
+    Story(path: "Text/Runtime font", { RuntimeFontDemo() }, runtimeFontView)
+        .trigger("l", "Register font bytes") { s, play in
+            s.families = play.tx.addFont(bundledIBMPlexMonoData())
+            s.active = !s.families.isEmpty
+            play.wakeAfter(0.0)
+        }
+        .trigger("r", "Use Inter") { s, _ in s.active = false }
+        .variant("Before load") { _, _ in }
+        .variant("Loaded") { s, tx in
+            s.families = tx.addFont(bundledIBMPlexMonoData())
+            s.active = !s.families.isEmpty
+        }
+}
+
+/// The "Layout/Fit & fractions" story: `wFit`, `hFit`, `selfAuto`, and `hFrac`.
+public struct LayoutDemo: Sendable {
+    public var align: Int
+    public var split: Float
+
+    public init(align: Int = 0, split: Float = 0.4) {
+        self.align = align
+        self.split = split
+    }
+}
+
+public func layoutDemoView(_ s: LayoutDemo, _ cx: inout Cx<LayoutDemo>) -> El<LayoutDemo> {
+    let t = Tok.theme(dark: cx.systemDark)
+    let accent = Tok.accent(0, dark: cx.systemDark)
+    let accent2 = Tok.accent(4, dark: cx.systemDark)
+
+    func pill(_ key: String, _ label: String, bg: Color) -> El<LayoutDemo> {
+        row()
+            .key(key)
+            .wFit()
+            .h(28)
+            .px(12)
+            .centerY()
+            .rounded(14)
+            .bg(bg)
+            .child(text(label).font(Tok.Typography.label).color(.white))
+    }
+
+    let alignLabel: String
+    let fitBox: El<LayoutDemo>
+    switch s.align % 4 {
+    case 0:
+        alignLabel = "col() · default stretch"
+        fitBox = col()
+            .wFull()
+            .gap(8)
+            .child(
+                row()
+                    .h(28)
+                    .px(12)
+                    .centerY()
+                    .rounded(Tok.Radius.sm)
+                    .bg(t.controlTrack)
+                    .child(text("Default child (stretches)").font(Tok.Typography.label).color(t.textSecondary))
+            )
+            .child(pill("fit-pill", "w_fit() pill hugs content", bg: accent))
+            .child(
+                row()
+                    .h(28)
+                    .px(12)
+                    .centerY()
+                    .rounded(Tok.Radius.sm)
+                    .bg(t.controlTrack)
+                    .selfStart()
+                    .selfAuto()
+                    .child(text("self_start().self_auto() restores stretch").font(Tok.Typography.label).color(t.text))
+            )
+    case 1:
+        alignLabel = "col().items_center()"
+        fitBox = col()
+            .wFull()
+            .itemsCenter()
+            .gap(8)
+            .child(pill("fit-pill", "w_fit() centred by col", bg: accent))
+            .child(pill("auto-pill", "self_start().self_auto() centred", bg: accent2).selfStart().selfAuto())
+    case 2:
+        alignLabel = "col().items_end()"
+        fitBox = col()
+            .wFull()
+            .itemsEnd()
+            .gap(8)
+            .child(pill("fit-pill", "w_fit() aligned end", bg: accent))
+            .child(pill("auto-pill", "self_start().self_auto() aligned end", bg: accent2).selfStart().selfAuto())
+    default:
+        alignLabel = "row().center_y()"
+        fitBox = row()
+            .wFull()
+            .h(72)
+            .centerY()
+            .gap(8)
+            .child(pill("fit-pill", "w_fit() centred in row", bg: accent))
+            .child(
+                col()
+                    .hFit()
+                    .px(10)
+                    .py(6)
+                    .rounded(Tok.Radius.sm)
+                    .bg(t.controlTrack)
+                    .child(text("h_fit() chip").font(Tok.Typography.label).color(t.text))
+            )
+    }
+
+    let topPct = Int((s.split * 100.0).rounded())
+    let botPct = 100 - topPct
+    let fracBox: El<LayoutDemo> = row()
+        .wFull()
+        .h(140)
+        .gap(12)
+        .child(
+            col()
+                .grow(1)
+                .hFull()
+                .rounded(Tok.Radius.md)
+                .bg(t.card)
+                .outline(width: 1, offset: 0, color: t.cardBorder)
+                .p(6)
+                .child(
+                    row()
+                        .wFull()
+                        .hFrac(s.split)
+                        .px(10)
+                        .centerY()
+                        .rounded(Tok.Radius.sm)
+                        .bg(accent)
+                        .child(text(String(format: "h_frac(%.2f) · %d%%", s.split, topPct)).font(Tok.Typography.label).color(.white))
+                )
+                .child(
+                    row()
+                        .wFull()
+                        .hFrac(1.0 - s.split)
+                        .px(10)
+                        .centerY()
+                        .rounded(Tok.Radius.sm)
+                        .bg(t.controlTrack)
+                        .child(text(String(format: "h_frac(%.2f) · %d%%", 1.0 - s.split, botPct)).font(Tok.Typography.label).color(t.text))
+                )
+        )
+        .child(
+            row()
+                .w(140)
+                .hFull()
+                .p(8)
+                .gap(6)
+                .rounded(Tok.Radius.md)
+                .bg(t.card)
+                .outline(width: 1, offset: 0, color: t.cardBorder)
+                .child(el().w(8).rounded(4).bg(t.controlTrack))
+                .child(
+                    col()
+                        .hFit()
+                        .px(8)
+                        .py(6)
+                        .rounded(Tok.Radius.sm)
+                        .bg(accent2)
+                        .child(text("h_fit()").font(Tok.Typography.label).color(.white))
+                )
+        )
+
+    return col()
+        .wFull()
+        .hFull()
+        .center()
+        .p(20)
+        .child(
+            col()
+                .w(420)
+                .gap(16)
+                .child(
+                    col()
+                        .wFull()
+                        .gap(6)
+                        .child(text("w_fit / self_auto — \(alignLabel)").font(Tok.Typography.label).color(t.textSecondary))
+                        .child(
+                            col()
+                                .wFull()
+                                .p(12)
+                                .rounded(Tok.Radius.md)
+                                .bg(t.card)
+                                .outline(width: 1, offset: 0, color: t.cardBorder)
+                                .child(fitBox)
+                        )
+                )
+                .child(
+                    col()
+                        .wFull()
+                        .gap(6)
+                        .child(text("h_frac split & h_fit in stretching row").font(Tok.Typography.label).color(t.textSecondary))
+                        .child(fracBox)
+                )
+        )
+}
+
+public func layoutDemoStory() -> Story<LayoutDemo> {
+    Story(path: "Layout/Fit & fractions", { LayoutDemo() }, layoutDemoView)
+        .trigger("a", "Cycle alignment") { s, _ in s.align = (s.align + 1) % 4 }
+        .trigger("s", "Cycle split") { s, _ in
+            s.split = s.split < 0.3 ? 0.4 : (s.split < 0.55 ? 0.65 : 0.25)
+        }
+        .variant("40 / 60 · stretch") { _, _ in }
+        .variant("25 / 75 · centred col") { s, _ in
+            s.align = 1
+            s.split = 0.25
+        }
+        .variant("65 / 35 · row center_y") { s, _ in
+            s.align = 3
+            s.split = 0.65
+        }
+}
+
+/// One sampled element captured by `Tx.readElements` in the "Layout/Element inspector" story.
+public struct InspectedRow: Sendable, Equatable {
+    public var key: String
+    public var fill: Color
+    public var border: Color?
+    public var detail: String
+
+    public init(key: String, fill: Color, border: Color?, detail: String) {
+        self.key = key
+        self.fill = fill
+        self.border = border
+        self.detail = detail
+    }
+}
+
+public let inspectKeys: [String] = ["sample-pill", "sample-card", "sample-trunc", "sample-scroll"]
+
+/// The "Layout/Element inspector" story: inspects the presented frame via `Tx.readElements`
+/// and highlights sample elements' fills, borders, descriptions, text metrics, and clips.
+public struct ElementInspector: Sendable {
+    public var total: Int = 0
+    public var bordered: Int = 0
+    public var clipped: Int = 0
+    public var highlight: Bool = false
+    public var pendingInspect: Bool = false
+    public var rows: [InspectedRow] = []
+
+    public init(
+        total: Int = 0,
+        bordered: Int = 0,
+        clipped: Int = 0,
+        highlight: Bool = false,
+        pendingInspect: Bool = false,
+        rows: [InspectedRow] = []
+    ) {
+        self.total = total
+        self.bordered = bordered
+        self.clipped = clipped
+        self.highlight = highlight
+        self.pendingInspect = pendingInspect
+        self.rows = rows
+    }
+
+    public mutating func capture(_ elements: [ElementInfo]) {
+        self.total = elements.count
+        self.bordered = elements.filter { $0.borderColor != nil }.count
+        self.clipped = elements.filter(\.clips).count
+        self.highlight = true
+        self.rows = inspectKeys.compactMap { key in
+            guard let e = elements.first(where: { $0.key == key }) else { return nil }
+            var parts: [String] = []
+            if let b = e.borderColor {
+                parts.append("border \(b.hex())")
+            }
+            if let d = e.a11yDescription {
+                parts.append("desc '\(d)'")
+            }
+            if let ts = e.textSize, ts.count >= 2 {
+                parts.append(String(format: "text %.0f×%.0f%@", ts[0], ts[1], e.textCut ? " (cut)" : ""))
+            }
+            if e.inset != [0, 0, 0, 0] {
+                parts.append("inset \(e.inset.map { Int($0.rounded()) })")
+            }
+            if e.clips {
+                parts.append("clips axes=\(e.scrollAxes)")
+            }
+            return InspectedRow(
+                key: key,
+                fill: e.fill,
+                border: e.borderColor,
+                detail: parts.isEmpty ? "fill \(e.fill.hex())" : parts.joined(separator: " · ")
+            )
+        }
+    }
+}
+
+private func inspectorPoll(_ s: inout ElementInspector, _ now: Double, _ play: inout Play<ElementInspector>) -> Bool {
+    if s.pendingInspect {
+        s.pendingInspect = false
+        play.tx.readElements { (state: inout ElementInspector, elements: [ElementInfo], _) in
+            state.capture(elements)
+        }
+    }
+    return false
+}
+
+public func inspectorView(_ s: ElementInspector, _ cx: inout Cx<ElementInspector>) -> El<ElementInspector> {
+    let t = Tok.theme(dark: cx.systemDark)
+    let accent = Tok.accent(0, dark: cx.systemDark)
+    let green = Tok.accent(4, dark: cx.systemDark)
+
+    func hi(_ node: El<ElementInspector>) -> El<ElementInspector> {
+        s.highlight ? node.outline(width: 1, offset: 2, color: accent) : node
+    }
+
+    let samples: El<ElementInspector> = row()
+        .wFull()
+        .gap(10)
+        .centerY()
+        .child(
+            hi(
+                row()
+                    .key("sample-pill")
+                    .h(32)
+                    .px(12)
+                    .center()
+                    .rounded(16)
+                    .bg(accent)
+                    .role(.button)
+                    .label("Deploy")
+                    .description("Deploys the active build")
+                    .focusable(true)
+                    .child(text("Deploy").font(Tok.Typography.label).color(.white))
+            )
+        )
+        .child(
+            hi(
+                col()
+                    .key("sample-card")
+                    .size(104, 44)
+                    .p(8)
+                    .center()
+                    .rounded(Tok.Radius.sm)
+                    .bg(t.card)
+                    .border(1.5, green)
+                    .borderLayout()
+                    .child(text("Bordered").font(Tok.Typography.label).color(t.text))
+            )
+        )
+        .child(
+            hi(
+                row()
+                    .key("sample-trunc-wrap")
+                    .w(96)
+                    .h(32)
+                    .px(8)
+                    .centerY()
+                    .rounded(Tok.Radius.sm)
+                    .bg(t.card)
+                    .child(
+                        text("Long label that truncates cleanly")
+                            .key("sample-trunc")
+                            .font(Tok.Typography.label)
+                            .color(t.text)
+                            .truncate()
+                    )
+            )
+        )
+        .child(
+            hi(
+                col()
+                    .key("sample-scroll")
+                    .size(96, 44)
+                    .p(6)
+                    .gap(4)
+                    .rounded(Tok.Radius.sm)
+                    .bg(t.card)
+                    .scroll()
+                    .child(text("Row 1").font(Tok.Typography.label).color(t.text))
+                    .child(text("Row 2").font(Tok.Typography.label).color(t.textSecondary))
+                    .child(text("Row 3").font(Tok.Typography.label).color(t.textSecondary))
+            )
+        )
+
+    let summary = s.rows.isEmpty
+        ? "Press Inspect frame to snapshot ElementInfo via Tx::read_elements"
+        : "\(s.total) elements · \(s.bordered) bordered · \(s.clipped) clipping"
+
+    func swatch(_ c: Color) -> El<ElementInspector> {
+        el().size(12, 12).rounded(3).bg(c).border(1, t.cardBorder)
+    }
+
+    var report: El<ElementInspector> = col()
+        .wFull()
+        .p(12)
+        .gap(6)
+        .rounded(Tok.Radius.md)
+        .bg(t.card)
+        .outline(width: 1, offset: 0, color: t.cardBorder)
+        .child(text(summary).key("inspect-summary").font(Tok.Typography.label).color(t.textSecondary))
+
+    for r in s.rows {
+        var rowEl: El<ElementInspector> = row()
+            .wFull()
+            .gap(8)
+            .centerY()
+            .child(swatch(r.fill))
+        if let border = r.border {
+            rowEl = rowEl.child(swatch(border))
+        }
+        rowEl = rowEl
+            .child(text(r.key).font(Tok.Typography.label).color(t.text))
+            .child(text(r.detail).font(Tok.Typography.label).color(t.textSecondary).truncate())
+        report = report.child(rowEl)
+    }
+
+    return col()
+        .wFull()
+        .hFull()
+        .center()
+        .p(20)
+        .child(
+            col()
+                .w(480)
+                .gap(14)
+                .child(samples)
+                .child(
+                    row()
+                        .gap(8)
+                        .child(
+                            row()
+                                .key("inspect-btn")
+                                .h(28)
+                                .px(12)
+                                .center()
+                                .rounded(Tok.Radius.sm)
+                                .bg(t.controlTrack)
+                                .hover(t.hover)
+                                .role(.button)
+                                .label("Inspect frame")
+                                .description("Reads presented ElementInfo list")
+                                .focusable(true)
+                                .child(text("Inspect frame").font(Tok.Typography.label).color(t.text))
+                                .onClick { _, tx in
+                                    tx.readElements { (state: inout ElementInspector, elements: [ElementInfo], _) in
+                                        state.capture(elements)
+                                    }
+                                }
+                        )
+                        .child(
+                            row()
+                                .key("clear-inspect")
+                                .h(28)
+                                .px(12)
+                                .center()
+                                .rounded(Tok.Radius.sm)
+                                .bg(t.controlTrack)
+                                .hover(t.hover)
+                                .role(.button)
+                                .label("Clear")
+                                .focusable(true)
+                                .child(text("Clear").font(Tok.Typography.label).color(t.text))
+                                .onClick { state in state = ElementInspector() }
+                        )
+                )
+                .child(report)
+        )
+}
+
+public func elementInspectorStory() -> Story<ElementInspector> {
+    Story(path: "Layout/Element inspector", { ElementInspector() }, inspectorView)
+        .poll(inspectorPoll)
+        .trigger("i", "Inspect frame") { s, play in
+            s.pendingInspect = true
+            play.wakeAfter(0.0)
+        }
+        .variant("Idle") { _, _ in }
+        .variant("Inspected") { s, _ in s.pendingInspect = true }
+}
+
+/// The "Controls/Focus card" story: focusable cards styled via `El.onFocusChange`,
+/// `El.onFocusWithinChange`, `El.focusBorder`, `Tx.focusWithin`, and `Tx.focusVisible`.
+public struct FocusCard: Sendable {
+    public var cardAFocused: Bool = false
+    public var cardBFocused: Bool = false
+    public var groupWithin: Bool = false
+    public var focusVisible: Bool = false
+    public var lastWithinGroup: Bool = false
+    public var transitions: Int = 0
+
+    public init(
+        cardAFocused: Bool = false,
+        cardBFocused: Bool = false,
+        groupWithin: Bool = false,
+        focusVisible: Bool = false,
+        lastWithinGroup: Bool = false,
+        transitions: Int = 0
+    ) {
+        self.cardAFocused = cardAFocused
+        self.cardBFocused = cardBFocused
+        self.groupWithin = groupWithin
+        self.focusVisible = focusVisible
+        self.lastWithinGroup = lastWithinGroup
+        self.transitions = transitions
+    }
+}
+
+public func focusCardView(_ s: FocusCard, _ cx: inout Cx<FocusCard>) -> El<FocusCard> {
+    let t = Tok.theme(dark: cx.systemDark)
+    let accent = Tok.accent(0, dark: cx.systemDark)
+
+    func card(_ key: String, _ title: String, _ subtitle: String, focused: Bool, isA: Bool) -> El<FocusCard> {
+        col()
+            .key(key)
+            .w(170)
+            .p(12)
+            .gap(4)
+            .rounded(Tok.Radius.md)
+            .bg(focused ? t.controlTrack : t.card)
+            .border(1.5, t.cardBorder)
+            .focusBorder(accent)
+            .noFocusRing()
+            .focusable(true)
+            .role(.button)
+            .label(title)
+            .onFocusChange { state, on, tx in
+                if isA { state.cardAFocused = on } else { state.cardBFocused = on }
+                state.focusVisible = on && tx.focusVisible()
+                state.lastWithinGroup = tx.focusWithin("focus-group")
+                state.transitions += 1
+            }
+            .child(text(title).font(Tok.Typography.body).color(t.text))
+            .child(text(subtitle).font(Tok.Typography.label).color(t.textSecondary))
+            .child(
+                text(focused ? (s.focusVisible ? "Keyboard focus" : "Pointer focus") : "Idle")
+                    .font(Tok.Typography.label)
+                    .color(focused ? accent : t.textSecondary)
+            )
+    }
+
+    let status = "group within: \(s.groupWithin) · focus_visible: \(s.focusVisible) · transitions: \(s.transitions)"
+
+    return col()
+        .wFull()
+        .hFull()
+        .center()
+        .p(20)
+        .gap(12)
+        .child(
+            col()
+                .key("focus-group")
+                .p(14)
+                .gap(10)
+                .rounded(Tok.Radius.lg)
+                .bg(t.bg)
+                .border(1, s.groupWithin ? accent : t.cardBorder)
+                .onFocusWithinChange { state, within, tx in
+                    state.groupWithin = within
+                    state.lastWithinGroup = tx.focusWithin("focus-group")
+                }
+                .child(
+                    text(s.groupWithin ? "Card group · focus within" : "Card group · click or Tab to focus")
+                        .key("group-header")
+                        .font(Tok.Typography.label)
+                        .color(s.groupWithin ? accent : t.textSecondary)
+                )
+                .child(
+                    row()
+                        .gap(10)
+                        .child(card("card-a", "Primary card", "Tab shows accent border", focused: s.cardAFocused, isA: true))
+                        .child(card("card-b", "Secondary card", "Click keeps rest border", focused: s.cardBFocused, isA: false))
+                )
+        )
+        .child(
+            row()
+                .gap(10)
+                .centerY()
+                .child(
+                    row()
+                        .key("blur-btn")
+                        .h(26)
+                        .px(10)
+                        .center()
+                        .rounded(Tok.Radius.sm)
+                        .bg(t.controlTrack)
+                        .hover(t.hover)
+                        .role(.button)
+                        .label("Blur")
+                        .focusable(true)
+                        .onClick { _, tx in tx.blur() }
+                        .child(text("Blur").font(Tok.Typography.label).color(t.text))
+                )
+                .child(text(status).key("focus-status").font(Tok.Typography.label).color(t.textSecondary))
+        )
+}
+
+public func focusCardStory() -> Story<FocusCard> {
+    Story(path: "Controls/Focus card", { FocusCard() }, focusCardView)
+        .variant("Resting") { _, _ in }
+        .variant("Card focused") { s, _ in
+            s.cardAFocused = true
+            s.groupWithin = true
+            s.focusVisible = true
+        }
+}
+
+// MARK: - CLI & Env FPS Configuration
+
+public func configuredRevealFps(
+    arguments: [String] = ToolingProcessArgs.extraArgs(),
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Float {
+    for (i, arg) in arguments.enumerated() {
+        if arg == "--reveal-fps", i + 1 < arguments.count, let hz = Float(arguments[i + 1]) {
+            return hz
+        }
+        if arg.hasPrefix("--reveal-fps="), let hz = Float(String(arg.dropFirst("--reveal-fps=".count))) {
+            return hz
+        }
+    }
+    if let raw = environment["RUNE_REVEAL_FPS"], let hz = Float(raw) {
+        return hz
+    }
+    return 0.0
+}
+
+public func configuredAmbientFps(
+    arguments: [String] = ToolingProcessArgs.extraArgs(),
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Float {
+    for (i, arg) in arguments.enumerated() {
+        if arg == "--ambient-fps", i + 1 < arguments.count, let hz = Float(arguments[i + 1]) {
+            return hz
+        }
+        if arg.hasPrefix("--ambient-fps="), let hz = Float(String(arg.dropFirst("--ambient-fps=".count))) {
+            return hz
+        }
+    }
+    if let raw = environment["RUNE_AMBIENT_FPS"], let hz = Float(raw) {
+        return hz
+    }
+    return 0.0
+}
+
+// MARK: - Playground Host & App Entry Point
+
 @main
 public enum RunePlaygroundApp {
     public static func makeHost() -> PlaygroundHost<PlaygroundPrefsState> {
@@ -430,6 +1257,9 @@ public enum RunePlaygroundApp {
                     }
                 )
             )
+            .story(scrollAnchorStory())
+            .story(virtualItemsStory())
+            .story(scaleReadoutStory())
             .story(
                 PlaygroundStory(
                     path: "Windows/Preferences",
@@ -474,6 +1304,12 @@ public enum RunePlaygroundApp {
                 s.toastMessage = "Sync failed, retrying"
                 s.toastFailed = true
             }
+            .story(hoverPressStory())
+            .story(anyPressStory())
+            .story(pointerLockStory())
+            .story(pressPointerStory())
+            .story(loopsPressStory())
+            .story(ambientFpsStory())
             .story(
                 PlaygroundStory(
                     path: "Controls/Switches/Toggle",
@@ -496,6 +1332,8 @@ public enum RunePlaygroundApp {
                     view: { s, _, cx in switchStoryView(s, &cx) }
                 )
             )
+            .story(focusCardStory())
+            .story(anyHandlersStory())
             .story(
                 PlaygroundStory(
                     path: "Controls/Rows/Two devices",
@@ -522,6 +1360,17 @@ public enum RunePlaygroundApp {
                     view: { s, _, cx in devicesListView(s, &cx) }
                 )
             )
+            .story(layoutDemoStory())
+            .story(hapticsStory())
+            .story(textIndentStory())
+            .story(positionedPdfStory())
+            .story(inlineBoxStory())
+            .story(emojiFamilyStory())
+            .story(revealFpsStory())
+            .story(runtimeFontStory())
+            .story(elementInspectorStory())
+            .story(mountStory())
+            .story(pickStory())
             .groupOrder(["Controls"])
             .startFolded(true)
             .viewportPresets([
@@ -530,7 +1379,10 @@ public enum RunePlaygroundApp {
             ])
     }
 
-    public static func makeApp() -> App<PlaygroundPrefsState> {
+    public static func makeApp(
+        arguments: [String] = ToolingProcessArgs.extraArgs(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> App<PlaygroundPrefsState> {
         App<PlaygroundPrefsState>(
             title: "Preferences",
             size: Vec2(640, 420),
@@ -549,6 +1401,8 @@ public enum RunePlaygroundApp {
             s.devices.append(contentsOf: ["Kitchen tablet", "Spare phone", "Lab machine", "Old desktop"])
         }
         .poll(uploadPoll)
+        .revealFps(configuredRevealFps(arguments: arguments, environment: environment))
+        .ambientFps(configuredAmbientFps(arguments: arguments, environment: environment))
         .playground(makeHost())
     }
 

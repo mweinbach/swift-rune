@@ -205,6 +205,8 @@ private func buildKnobSpecs(for scene: LabScene) -> [LabKnobSpec] {
             sl("dispersion", "Dispersion", 0, 0.5, 0.14, 2),
             sl("magnification", "Magnification", 0.9, 1.3, 1.04, 2),
             sl("frost", "Frost", 0, 1, 0, 2),
+            sl("frost_sigma", "Frost sigma", 0, 32, LensParams.defaultFrostSigma, 0),
+            sl("veil", "Veil", 0, 1, 0, 2),
             tg("crt", "CRT terminal", true),
         ]
     case .extras:

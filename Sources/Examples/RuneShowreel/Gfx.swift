@@ -5,6 +5,133 @@ import Metal
 import Rune
 import RuneFX
 
+/// Upload telemetry summary exported to tests without requiring `RuneFX` import.
+public struct ShowreelUploadStatsSummary: Sendable, Equatable {
+    public let writes: UInt64
+    public let submits: UInt64
+    public let flushes: UInt64
+    public let direct: UInt64
+}
+
+/// Custom GPU compositor for `RuneShowreel` (`examples/showreel/src/gfx.rs`).
+/// Caches `FxRenderer` keyed by `(DeviceKey, pixelFormat)`, drops it on `releaseGpu()`,
+/// enables simulated fire + `Rgba16Float`, and records uploads via `prepareWithEncoder`.
+final class ShowreelCompositor: Compositor, @unchecked Sendable {
+    typealias State = ShowreelState
+
+    #if canImport(Metal)
+    private struct FxCache {
+        let deviceKey: DeviceKey
+        let format: MTLPixelFormat
+        let fx: FxRenderer
+    }
+
+    private var fxCache: FxCache?
+    #else
+    private struct FxCache {
+        let deviceKey: DeviceKey
+    }
+
+    private var fxCache: FxCache?
+    #endif
+
+    init() {}
+
+    var isAnimating: Bool { true }
+
+    var hasFx: Bool { fxCache != nil }
+
+    var fxDeviceKey: DeviceKey? { fxCache?.deviceKey }
+
+    var uploadStatsSummary: ShowreelUploadStatsSummary? {
+        #if canImport(Metal)
+        guard let stats = fxCache?.fx.uploadStats else { return nil }
+        return ShowreelUploadStatsSummary(
+            writes: stats.writes,
+            submits: stats.submits,
+            flushes: stats.flushes,
+            direct: stats.direct
+        )
+        #else
+        return nil
+        #endif
+    }
+
+    func releaseGpu() {
+        fxCache = nil
+    }
+
+    func render(frame: CompositorFrame<ShowreelState>) {
+        let state = frame.runtime.state
+        let t = Float(state.t)
+        let w = UInt32(max(1, frame.pixelSize.width))
+        let h = UInt32(max(1, frame.pixelSize.height))
+        let wf = Float(w)
+        let hf = Float(h)
+
+        #if canImport(Metal)
+        guard let device = frame.device,
+              let cmd = frame.commandBuffer else {
+            return
+        }
+
+        let deviceKey = frame.deviceKey
+        if fxCache == nil || fxCache?.deviceKey != deviceKey || fxCache?.format != frame.pixelFormat {
+            fxCache = nil
+            if let fx = try? FxRenderer(device: device, pixelFormat: frame.pixelFormat, options: FxOptions(dither: true, srgbBlend: false)) {
+                fx.setFireSim(true)
+                fx.addFormat(.rgba16Float)
+                fxCache = FxCache(deviceKey: deviceKey, format: frame.pixelFormat, fx: fx)
+            }
+        }
+        guard let fx = fxCache?.fx else { return }
+        fx.setSrgbBlend(frame.srgbBlend)
+
+        let shape = FxShape.rounded(x: 24, y: 24, w: max(32, wf - 48), h: max(32, hf - 48), radius: 14)
+        let layers: [FxLayer]
+        switch state.scene {
+        case .fire:
+            layers = [
+                ShowreelGfx.fire(height: 60.0, intensity: 1.2).on(shape).at(t),
+                ShowreelGfx.haze(height: 44.0, amount: 8.0).on(shape).at(t),
+            ]
+        case .glass:
+            layers = [
+                ShowreelGfx.mesh(palette: 1, speed: 0.4, drift: 0.5).on(shape).at(t),
+                ShowreelGfx.fluted().on(shape).at(t),
+            ]
+        default:
+            layers = [
+                ShowreelGfx.mesh(palette: 0).on(shape).at(t),
+            ]
+        }
+
+        let graph = fx.prepareWithEncoder(
+            commandBuffer: cmd,
+            frame: FxFrame(viewport: SIMD2<UInt32>(w, h), scale: 1.0, layers: layers),
+            slots: []
+        )
+        if let target = frame.targetTexture {
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = target
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].storeAction = .store
+            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            if let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) {
+                try? fx.encode(graph: graph, viewport: SIMD2<UInt32>(w, h), encoder: enc)
+                enc.endEncoding()
+            }
+        }
+        #else
+        let deviceKey = frame.deviceKey
+        if fxCache == nil || fxCache?.deviceKey != deviceKey {
+            fxCache = nil
+            fxCache = FxCache(deviceKey: deviceKey)
+        }
+        #endif
+    }
+}
+
 enum ShowreelGfx {
     static let colors: [UInt32] = [
         0xffffff, 0x4f8dff, 0x22d3ee, 0x7c5cff, 0x34d399, 0xffb547, 0xff5ca8, 0xff4d4d,
@@ -217,7 +344,11 @@ enum ShowreelGfx {
         }
 
         let vp = SIMD2<UInt32>(UInt32(pxW), UInt32(pxH))
-        let graph = renderer.prepare(viewport: vp, scale: scale, layers: layers)
+        let graph = renderer.prepareWithEncoder(
+            commandBuffer: cmd,
+            frame: FxFrame(viewport: vp, scale: scale, layers: layers),
+            slots: []
+        )
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = tex

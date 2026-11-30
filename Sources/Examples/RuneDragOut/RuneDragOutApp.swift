@@ -1,21 +1,25 @@
 import Foundation
 import Rune
 
-/// Port of `examples/drag-out`: drag a file, an app bundle, or a line of text out of a Rune window.
+/// Port of `examples/drag-out`: drag a file, an app bundle, text, or a custom MIME payload with
+/// a hotspot drag icon out of a Rune window (`--scene custom-mime` for custom MIME + Copy/Move + hotspot).
 public struct DragOutState: Sendable {
     public var file: URL
     public var app: URL
+    public var customScene: Bool = false
     public var last: (String, DragOutcome)? = nil
     public var dragging: String? = nil
 
     public init(
         file: URL,
         app: URL,
+        customScene: Bool = false,
         last: (String, DragOutcome)? = nil,
         dragging: String? = nil
     ) {
         self.file = file
         self.app = app
+        self.customScene = customScene
         self.last = last
         self.dragging = dragging
     }
@@ -31,6 +35,35 @@ public struct DragOutState: Sendable {
         let app = ProcessInfo.processInfo.environment["DRAG_OUT_APP"].map { URL(fileURLWithPath: $0) } ?? exampleApp
         return DragOutState(file: file, app: app)
     }
+}
+
+public func dragOutBadgeIcon() -> DragImage? {
+    var rgba = Data(count: 32 * 32 * 4)
+    rgba.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for i in stride(from: 0, to: 32 * 32 * 4, by: 4) {
+            base[i] = 0x00
+            base[i + 1] = 0x9F
+            base[i + 2] = 0xFF
+            base[i + 3] = 0xEE
+        }
+    }
+    return DragImage.rgba(width: 32, height: 32, pixels: rgba)?
+        .size(32.0, 32.0)
+        .hotspot(8.0, 8.0)
+}
+
+public func customMimeDragItem(_ s: DragOutState) -> DragItem {
+    var item = DragItem()
+        .file(s.file)
+        .allowMove()
+        .data("x-special/gnome-copied-files", "copy\nfile://\(s.file.path)")
+        .data("application/x-kde-cutselection", Data("0".utf8))
+        .data("application/x-rune-example", Data("custom-payload".utf8))
+    if let icon = dragOutBadgeIcon() {
+        item = item.image(icon)
+    }
+    return item
 }
 
 public func dragOutTile(
@@ -75,8 +108,34 @@ public func dragOutView(_ s: DragOutState, _ cx: inout Cx<DragOutState>) -> El<D
     let t = Tok.theme(dark: true)
     let status: String = if let (key, outcome) = s.last {
         "Last drag: \(key), \(outcome)"
+    } else if s.customScene {
+        "Drag the Copy/Move custom MIME tile (hotspot 8,8)"
     } else {
         "Drag a tile out of the window"
+    }
+
+    let tiles: El<DragOutState> = if s.customScene {
+        row()
+            .gap(12)
+            .child(dragOutTile(s, key: "custom", title: "Custom MIME", detail: "Copy/Move + hotspot", makeItem: customMimeDragItem))
+            .child(dragOutTile(s, key: "file", title: "A file", detail: s.file.lastPathComponent) {
+                DragItem().file($0.file).allowMove()
+            })
+            .child(dragOutTile(s, key: "text", title: "Some text", detail: "Hello from Rune") { _ in
+                DragItem().text("Hello from Rune")
+            })
+    } else {
+        row()
+            .gap(12)
+            .child(dragOutTile(s, key: "file", title: "A file", detail: s.file.lastPathComponent) {
+                DragItem().file($0.file)
+            })
+            .child(dragOutTile(s, key: "app", title: "An app", detail: s.app.lastPathComponent) {
+                DragItem().file($0.app)
+            })
+            .child(dragOutTile(s, key: "text", title: "Some text", detail: "Hello from Rune") { _ in
+                DragItem().text("Hello from Rune")
+            })
     }
 
     return col()
@@ -84,19 +143,7 @@ public func dragOutView(_ s: DragOutState, _ cx: inout Cx<DragOutState>) -> El<D
         .center()
         .gap(24)
         .bg(t.bg)
-        .child(
-            row()
-                .gap(12)
-                .child(dragOutTile(s, key: "file", title: "A file", detail: s.file.lastPathComponent) {
-                    DragItem().file($0.file)
-                })
-                .child(dragOutTile(s, key: "app", title: "An app", detail: s.app.lastPathComponent) {
-                    DragItem().file($0.app)
-                })
-                .child(dragOutTile(s, key: "text", title: "Some text", detail: "Hello from Rune") { _ in
-                    DragItem().text("Hello from Rune")
-                })
-        )
+        .child(tiles)
         .child(text(status).key("status").size(13).color(t.textSecondary))
 }
 
@@ -110,6 +157,7 @@ public enum RuneDragOutApp {
             state: DragOutState.initial(),
             view: dragOutView
         )
+        .scene("custom-mime") { $0.customScene = true }
     }
 
     public static func main() throws {

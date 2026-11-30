@@ -398,7 +398,7 @@ private func sidebarView(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
         )
 }
 
-private func generalPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
+private func generalPage(_ s: CursedState, _ kit: Kit, layer: inout [El<CursedState>]) -> El<CursedState> {
     let p = s.p
     return col()
         .wFull()
@@ -421,14 +421,18 @@ private func generalPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
                 key: "language",
                 title: "Language",
                 desc: "Used for menus and messages.",
-                control: kit.select(
-                    key: "lang",
-                    options: [("English", "English"), ("Japanese", "Japanese"), ("German", "German")],
-                    selected: s.lang,
-                    isOpen: s.langOpen,
-                    onToggleOpen: { st, open in st.langOpen = open },
-                    onSelect: { st, v in st.lang = v; st.langOpen = false }
-                ).w(150)
+                control: Select<CursedState>("lang", options: ["English", "Japanese", "German"])
+                    .label("Language")
+                    .current(s.lang)
+                    .open(s.langOpen)
+                    .width(150)
+                    .onToggle { $0.langOpen.toggle() }
+                    .onClose { $0.langOpen = false }
+                    .onChoose { st, v, _ in
+                        st.lang = v
+                        st.langOpen = false
+                    }
+                    .build(kit: kit, layer: &layer)
             ),
         ]))
         .child(sectionCard(kit, key: "updates", title: "Updates", contrast: p.contrast, rows: [
@@ -438,7 +442,7 @@ private func generalPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
         ]))
 }
 
-private func appearancePage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
+private func appearancePage(_ s: CursedState, _ kit: Kit, layer: inout [El<CursedState>]) -> El<CursedState> {
     let p = s.p
     return col()
         .wFull()
@@ -468,28 +472,36 @@ private func appearancePage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
                 key: "size",
                 title: "Text size",
                 desc: "Used across the app.",
-                control: kit.select(
-                    key: "size-sel",
-                    options: [("12 pt", "12 pt"), ("13 pt", "13 pt"), ("14 pt", "14 pt")],
-                    selected: s.textSize,
-                    isOpen: s.textSizeOpen,
-                    onToggleOpen: { st, open in st.textSizeOpen = open },
-                    onSelect: { st, v in st.textSize = v; st.textSizeOpen = false }
-                ).w(130)
+                control: Select<CursedState>("size-sel", options: ["12 pt", "13 pt", "14 pt"])
+                    .label("Text size")
+                    .current(s.textSize)
+                    .open(s.textSizeOpen)
+                    .width(130)
+                    .onToggle { $0.textSizeOpen.toggle() }
+                    .onClose { $0.textSizeOpen = false }
+                    .onChoose { st, v, _ in
+                        st.textSize = v
+                        st.textSizeOpen = false
+                    }
+                    .build(kit: kit, layer: &layer)
             ),
             settingRow(
                 kit,
                 key: "font",
                 title: "Code font",
                 desc: "Used in diffs and the terminal.",
-                control: kit.select(
-                    key: "font-sel",
-                    options: [("IBM Plex Mono", "IBM Plex Mono"), ("SF Mono", "SF Mono"), ("JetBrains Mono", "JetBrains Mono")],
-                    selected: s.codeFont,
-                    isOpen: s.codeFontOpen,
-                    onToggleOpen: { st, open in st.codeFontOpen = open },
-                    onSelect: { st, v in st.codeFont = v; st.codeFontOpen = false }
-                ).w(168)
+                control: Select<CursedState>("font-sel", options: ["IBM Plex Mono", "SF Mono", "JetBrains Mono"])
+                    .label("Code font")
+                    .current(s.codeFont)
+                    .open(s.codeFontOpen)
+                    .width(168)
+                    .onToggle { $0.codeFontOpen.toggle() }
+                    .onClose { $0.codeFontOpen = false }
+                    .onChoose { st, v, _ in
+                        st.codeFont = v
+                        st.codeFontOpen = false
+                    }
+                    .build(kit: kit, layer: &layer)
             ),
         ]))
 }
@@ -544,9 +556,12 @@ private func networkPage(_ s: CursedState, _ kit: Kit) -> El<CursedState> {
                 key: "ip",
                 title: "IP address",
                 desc: "This Mac's address on the local network.",
-                control: kit.textInputField(key: "ip-field", \CursedState.ip, placeholder: "192.168.1.42")
-                    .w(168)
-                    .opacity(p.staticIP ? 1.0 : 0.45)
+                control: TextInput<CursedState>(key: "ip-field", \CursedState.ip)
+                    .label("IP address")
+                    .placeholder("192.168.1.42")
+                    .width(168)
+                    .disabled(!p.staticIP)
+                    .build(kit)
             ),
         ]))
 }
@@ -708,10 +723,11 @@ func cursedView(_ s: CursedState, _ cx: inout Cx<CursedState>) -> El<CursedState
     let dark = isDarkTheme(s, systemDark: cx.systemDark)
     let kit = OpenCodeTheme.kit(dark: dark)
 
+    var layer: [El<CursedState>] = []
     let pageEl: El<CursedState>
     switch s.page {
-    case .general: pageEl = generalPage(s, kit)
-    case .appearance: pageEl = appearancePage(s, kit)
+    case .general: pageEl = generalPage(s, kit, layer: &layer)
+    case .appearance: pageEl = appearancePage(s, kit, layer: &layer)
     case .network: pageEl = networkPage(s, kit)
     case .security: pageEl = securityPage(s, kit)
     case .accessibility: pageEl = accessibilityPage(s, kit)
@@ -797,6 +813,10 @@ func cursedView(_ s: CursedState, _ cx: inout Cx<CursedState>) -> El<CursedState
                     }
                 )
         )
+    }
+
+    for overlayEl in layer {
+        root = root.child(overlayEl)
     }
 
     return root

@@ -1,3 +1,10 @@
+/// A control window plus one transparent, click-through overlay per display sharing a `Live`
+/// remote cursor (`examples/overlay`).
+///
+/// Note: On macOS, non-activating panels with all-Spaces and full-screen policy are available
+/// through `App.overlay`, `WindowOptions.launcherPanel()`, and
+/// `MacWindowOptions.nonactivatingPanel(true)` (`MacWindowOptions.collectionBehavior` sets
+/// Spaces policy on ordinary windows). This example demonstrates ordinary display overlays.
 import Foundation
 import Rune
 import RuneKit

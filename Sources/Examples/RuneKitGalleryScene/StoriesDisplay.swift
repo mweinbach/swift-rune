@@ -273,6 +273,30 @@ func keybindSymbols(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> E
     return c
 }
 
+func keybindKeepCase(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    func line(_ name: String, _ v: KeybindVariant, keep: Bool) -> El<GalleryState> {
+        func cap(_ keys: [String]) -> El<GalleryState> {
+            let kb = RuneKit.Keybind(keys).variant(v)
+            return keep ? kb.keepCase().build(k) : kb.build(k)
+        }
+        return row()
+            .gap(16.0)
+            .itemsCenter()
+            .child(text(name).w(96.0).font(TextStyle(size: 11.0, weight: 440.0, lineHeight: 16.0)).color(k.c.textFaint))
+            .child(cap(["g"]))
+            .child(cap(["g", "g"]))
+            .child(cap(["G"]))
+            .child(cap(["Shift", "g"]))
+            .child(cap(["Shift", "G"]))
+    }
+    return col()
+        .gap(12.0)
+        .child(line("Default", .neutral, keep: false))
+        .child(line("keep_case", .neutral, keep: true))
+        .child(line("Ghost", .ghost, keep: false))
+        .child(line("Ghost keep_case", .ghost, keep: true))
+}
+
 func spinnerBasic(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
     row().child(k.spinner())
 }
@@ -375,4 +399,409 @@ func scrollViewThumb(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> 
     return col().key("list").w(240).h(180).rounded(k.radius.md).bg(k.c.bgBase).border(1, k.c.borderBase)
         .scroll()
         .child(inner)
+}
+
+func segmentedRich(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let view = min(Int(s.picked("seg-rich", "0")) ?? 0, 3)
+    let iconView = min(Int(s.picked("seg-icons", "0")) ?? 0, 2)
+    let tab = min(Int(s.picked("seg-tabs", "0")) ?? 0, 2)
+    let tabCopy = [
+        "General preferences: language, startup screen and default workspace.",
+        "Network settings: proxy configuration and TLS certificate store.",
+        "Security warning: 1 pending signing key rotation requires review.",
+    ][tab]
+    func dot(_ color: Color) -> El<GalleryState> {
+        el().size(6.0, 6.0).rounded(3.0).bg(color).a11yHidden()
+    }
+
+    return col()
+        .gap(16.0)
+        .itemsStart()
+        .child(
+            col()
+                .gap(6.0)
+                .itemsStart()
+                .child(text("Icons, trailing badge & status dot, shortcut tooltips").font(k.ty.smallMedium).color(k.c.textWeak))
+                .child(
+                    SegmentedControl<GalleryState>(labels: ["Comments", "Checks", "Sound", "Versions"], selected: view)
+                        .label("Inspector view")
+                        .icons([OpenCodeIcons.comment, OpenCodeIcons.circleCheck, KitIcons.mic, OpenCodeIcons.archive])
+                        .trailing(0, Badge("3").build(k))
+                        .trailing(1, dot(k.c.danger.fg))
+                        .help(0, "Review comments")
+                        .shortcut(0, "cmd+1")
+                        .help(1, "CI checks")
+                        .shortcut(1, "cmd+2")
+                        .description(1, "2 failing checks")
+                        .help(2, "Sound alerts")
+                        .shortcut(2, "cmd+3")
+                        .help(3, "Version history")
+                        .shortcut(3, "cmd+4")
+                        .fit()
+                        .onPick { state, i, _ in state.pick["seg-rich"] = "\(i)" }
+                        .build(k, key: "seg-rich")
+                )
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .itemsStart()
+                .child(text("Icon-only segments (tooltip names each segment)").font(k.ty.smallMedium).color(k.c.textWeak))
+                .child(
+                    SegmentedControl<GalleryState>(labels: ["", "", ""], selected: iconView)
+                        .label("Layout mode")
+                        .icons([OpenCodeIcons.bulletList, OpenCodeIcons.code, OpenCodeIcons.terminal])
+                        .help(0, "List")
+                        .shortcut(0, "cmd+1")
+                        .help(1, "Code")
+                        .shortcut(1, "cmd+2")
+                        .help(2, "Terminal")
+                        .shortcut(2, "cmd+3")
+                        .fit()
+                        .onPick { state, i, _ in state.pick["seg-icons"] = "\(i)" }
+                        .build(k, key: "seg-icons")
+                )
+        )
+        .child(
+            col()
+                .w(360.0)
+                .gap(8.0)
+                .itemsStart()
+                .child(text("Tablist mode (.as_tabs() + .controls())").font(k.ty.smallMedium).color(k.c.textWeak))
+                .child(
+                    SegmentedControl<GalleryState>(labels: ["General", "Network", "Security"], selected: tab)
+                        .label("Settings sections")
+                        .icons([OpenCodeIcons.settingsGear, OpenCodeIcons.globe, OpenCodeIcons.shield])
+                        .trailing(2, dot(k.c.warning.fg))
+                        .description(2, "1 security warning")
+                        .controls(0, "seg-tabpanel")
+                        .controls(1, "seg-tabpanel")
+                        .controls(2, "seg-tabpanel")
+                        .asTabs()
+                        .width(nil)
+                        .onPick { state, i, _ in state.pick["seg-tabs"] = "\(i)" }
+                        .build(k, key: "seg-tabs")
+                )
+                .child(
+                    col()
+                        .key("seg-tabpanel")
+                        .role(.region)
+                        .label("Settings section details")
+                        .wFull()
+                        .p(10.0)
+                        .rounded(k.radius.md)
+                        .bg(k.c.layer01)
+                        .border(1.0, k.c.borderWeak)
+                        .child(text(tabCopy).font(k.ty.small).color(k.c.textBase).wrapText())
+                )
+        )
+}
+
+func listDelegatedA11y(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let items: [(id: String, name: String, disabled: Bool)] = [
+        ("opt-readme", "README.md", false),
+        ("opt-cargo", "Cargo.toml", false),
+        ("opt-lib", "src/lib.rs", false),
+        ("opt-locked", "Cargo.lock (locked)", true),
+    ]
+    let rowH: Float = 30.0
+    let selected = s.picked("delegated-a11y", "opt-readme")
+    let selectedLabel = items.first(where: { $0.id == selected })?.name ?? "README.md"
+    let rows: [El<GalleryState>] = items.map { item in
+        let active = selected == item.id
+        let fill: Color = active ? k.c.layer02 : .transparent
+        let fg: Color = item.disabled ? k.c.textFaint : (active ? k.c.textStrong : k.c.textBase)
+        return row()
+            .key(item.id)
+            .role(.option)
+            .label(item.name)
+            .focusSelected(active)
+            .disabled(item.disabled)
+            .wFull()
+            .h(rowH)
+            .px(10.0)
+            .itemsCenter()
+            .rounded(k.radius.sm)
+            .bg(fill)
+            .child(text(item.name).font(k.ty.uiCompact).color(fg))
+    }
+
+    return col()
+        .w(280.0)
+        .gap(8.0)
+        .child(text("Workspace files").key("list-heading").role(.heading).headingLevel(3).font(k.ty.uiMedium).color(k.c.textStrong))
+        .child(
+            col()
+                .key("delegated-list")
+                .role(.listbox)
+                .label("Workspace files")
+                .focusable(true)
+                .activeDescendant(selected)
+                .wFull()
+                .p(4.0)
+                .rounded(k.radius.md)
+                .bg(k.c.bgBase)
+                .border(1.0, k.c.borderWeak)
+                .onDrag { state, drag, _ in
+                    if drag.phase == .up && !drag.cancelled() {
+                        let idx = Int(floor((drag.local.y - 4.0) / rowH))
+                        if idx >= 0 && idx < items.count && !items[idx].disabled {
+                            state.pick["delegated-a11y"] = items[idx].id
+                        }
+                    }
+                }
+                .onKey { state, ev, _ in
+                    let enabled = items.filter { !$0.disabled }.map(\.id)
+                    let cur = enabled.firstIndex(of: state.picked("delegated-a11y", "opt-readme")) ?? 0
+                    switch ev.key {
+                    case .arrowDown:
+                        state.pick["delegated-a11y"] = enabled[min(cur + 1, enabled.count - 1)]
+                        return true
+                    case .arrowUp:
+                        state.pick["delegated-a11y"] = enabled[max(0, cur - 1)]
+                        return true
+                    default:
+                        return false
+                    }
+                }
+                .onA11yAction { state, key, action, _ in
+                    if action == .press && items.contains(where: { $0.id == key && !$0.disabled }) {
+                        state.pick["delegated-a11y"] = key
+                        return true
+                    }
+                    return false
+                }
+                .children(rows)
+        )
+        .child(
+            text("Selected: \(selectedLabel)")
+                .key("delegated-status")
+                .role(.status)
+                .font(k.ty.small)
+                .color(k.c.textWeak)
+        )
+}
+
+func a11yAriaProperties(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let tabs: [(id: String, label: String, body: String)] = [
+        ("tab-overview", "Overview", "aria_disabled keeps a pending button in the Tab order while reading as disabled."),
+        ("tab-relations", "Relations", "controls and owns resolve nearest scope first, falling back to root overlays."),
+        ("tab-lists", "Lists", "multiselectable, required, has_popup and orientation reach AccessKit and web."),
+    ]
+    let fruits: [(id: String, label: String)] = [
+        ("fruit-apple", "Apple"),
+        ("fruit-banana", "Banana"),
+        ("fruit-cherry", "Cherry"),
+    ]
+    let pending = !s.is("aria-ready")
+    let activeTab = s.picked("aria-tab", "tab-overview")
+    let panelCopy = tabs.first(where: { $0.id == activeTab })?.body ?? tabs[0].body
+    let popupOpen = !s.is("aria-popup-closed")
+    let acMode = s.picked("aria-ac", "list")
+    let ac: AutoComplete? = {
+        switch acMode {
+        case "inline": return .inline
+        case "both": return .both
+        case "none": return nil
+        default: return .list
+        }
+    }()
+
+    var pendingBtn: El<GalleryState> = row()
+        .key("aria-pending-save")
+        .role(.button)
+        .h(32.0)
+        .px(12.0)
+        .itemsCenter()
+        .rounded(k.radius.sm)
+        .bg(pending ? k.c.surfaceBase : k.c.layer02)
+        .border(1.0, k.c.borderWeak)
+        .focusable(true)
+        .ariaDisabled(pending)
+        .child(
+            text(pending ? "Saving…" : "Save")
+                .font(k.ty.uiMedium)
+                .color(pending ? k.c.textMuted : k.c.textStrong)
+        )
+    if !pending {
+        pendingBtn = pendingBtn.onClick { $0.flip("aria-ready") }
+    }
+
+    let tabEls: [El<GalleryState>] = tabs.map { tab in
+        let selected = activeTab == tab.id
+        return row()
+            .key(tab.id)
+            .role(.tab)
+            .h(28.0)
+            .px(10.0)
+            .itemsCenter()
+            .rounded(k.radius.sm)
+            .bg(selected ? k.c.layer02 : .transparent)
+            .focusable(true)
+            .focusSelected(selected)
+            .controls("aria-tabpanel")
+            .onClick { $0.pick["aria-tab"] = tab.id }
+            .child(text(tab.label).font(k.ty.uiCompact).color(selected ? k.c.textStrong : k.c.textWeak))
+    }
+
+    var combo: El<GalleryState> = textInput(
+        key: "aria-combo",
+        \.ariaComboEdit,
+        spec: InputSpec(
+            placeholder: "Filter fruit…",
+            placeholderColor: k.c.textFaint,
+            caret: k.c.textBase,
+            selection: k.selection()
+        )
+    )
+    .font(k.ty.uiCompact)
+    .singleLine(true)
+    .role(.combobox)
+    .label("Fruit filter")
+    .color(k.c.textBase)
+    .grow(1.0)
+    .h(32.0)
+    .px(10.0)
+    .rounded(k.radius.sm)
+    .bg(k.c.bgBase)
+    .border(1.0, k.c.borderWeak)
+    .expanded(popupOpen)
+    .hasPopup(.listbox)
+    .controls("aria-popup-list")
+    if let ac {
+        combo = combo.autoComplete(ac)
+    }
+
+    let modeBtns: [El<GalleryState>] = ["list", "inline", "both", "none"].map { m in
+        Button<GalleryState>(key: "aria-ac-\(m)", m)
+            .variant(acMode == m ? .neutral : .ghost)
+            .onPress { $0.pick["aria-ac"] = m }
+            .build(k)
+    }
+
+    let pendingSection: El<GalleryState> = col().gap(6.0)
+        .child(text("Pending vs disabled buttons").font(k.ty.smallMedium).color(k.c.textWeak))
+        .child(
+            row().gap(8.0).itemsCenter()
+                .child(pendingBtn)
+                .child(
+                    Button<GalleryState>(key: "aria-toggle-pending", pending ? "Finish save" : "Start save")
+                        .variant(.ghost)
+                        .onPress { $0.flip("aria-ready") }
+                        .build(k)
+                )
+                .child(
+                    Button<GalleryState>(key: "aria-hard-disabled", "Disabled")
+                        .disabled(true)
+                        .build(k)
+                )
+        )
+
+    let tabListEl: El<GalleryState> = row()
+        .key("aria-tablist")
+        .role(.tabList)
+        .label("ARIA details")
+        .orientation(.horizontal)
+        .focusGroup()
+        .gap(4.0)
+        .p(3.0)
+        .rounded(k.radius.md)
+        .bg(k.c.bgBase)
+        .border(1.0, k.c.borderWeak)
+        .children(tabEls)
+
+    let tabPanelEl: El<GalleryState> = col()
+        .key("aria-tabpanel")
+        .role(.region)
+        .label("ARIA detail panel")
+        .wFull()
+        .p(10.0)
+        .rounded(k.radius.md)
+        .bg(k.c.layer01)
+        .border(1.0, k.c.borderWeak)
+        .child(text(panelCopy).font(k.ty.small).color(k.c.textBase).wrapText())
+
+    let tabSection: El<GalleryState> = col().gap(6.0).child(tabListEl).child(tabPanelEl)
+
+    let comboSection: El<GalleryState> = col().gap(6.0)
+        .child(row().gap(6.0).itemsCenter().child(combo))
+        .child(row().gap(4.0).itemsCenter().children(modeBtns))
+
+    let popupTrigger: El<GalleryState> = row()
+        .key("aria-popup-trigger")
+        .role(.button)
+        .h(32.0)
+        .px(12.0)
+        .itemsCenter()
+        .rounded(k.radius.sm)
+        .bg(k.c.surfaceBase)
+        .border(1.0, k.c.borderWeak)
+        .focusable(true)
+        .expanded(popupOpen)
+        .hasPopup(.listbox)
+        .controls("aria-popup-list")
+        .onClick { $0.flip("aria-popup-closed") }
+        .child(text(popupOpen ? "Hide fruit list" : "Show fruit list").font(k.ty.uiCompact).color(k.c.textBase))
+
+    let popupOwner: El<GalleryState> = row()
+        .key("aria-popup-owner")
+        .role(.group)
+        .label("Fruit picker")
+        .owns("aria-popup-list")
+        .gap(8.0)
+        .itemsCenter()
+        .child(popupTrigger)
+
+    var out: El<GalleryState> = col()
+        .w(360.0)
+        .gap(12.0)
+        .child(pendingSection)
+        .child(tabSection)
+        .child(comboSection)
+        .child(popupOwner)
+
+    if popupOpen {
+        let rows: [El<GalleryState>] = fruits.map { fruit in
+            let selected = s.is(fruit.id) || (fruit.id == "fruit-apple" && !s.is("aria-fruit-touched"))
+            return row()
+                .key(fruit.id)
+                .role(.option)
+                .label(fruit.label)
+                .h(28.0)
+                .wFull()
+                .px(10.0)
+                .itemsCenter()
+                .rounded(k.radius.sm)
+                .bg(selected ? k.c.layer02 : .transparent)
+                .focusable(true)
+                .focusSelected(selected)
+                .onClick { state in
+                    if !state.is("aria-fruit-touched") {
+                        state.on.insert("aria-fruit-touched")
+                        state.on.insert("fruit-apple")
+                    }
+                    state.flip(fruit.id)
+                }
+                .child(text(selected ? "✓ \(fruit.label)" : fruit.label).font(k.ty.uiCompact).color(k.c.textBase))
+        }
+        out = out.child(
+            col()
+                .key("aria-popup-list")
+                .role(.listbox)
+                .label("Fruits")
+                .multiselectable(true)
+                .required(true)
+                .orientation(.vertical)
+                .focusGroup()
+                .wFull()
+                .p(4.0)
+                .gap(2.0)
+                .rounded(k.radius.md)
+                .bg(k.c.bgBase)
+                .border(1.0, k.c.borderWeak)
+                .children(rows)
+        )
+    }
+
+    return out
 }

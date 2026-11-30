@@ -21,6 +21,8 @@ enum RuneKitTreeApp {
     struct State: Sendable {
         var files: TreeModel<FileNode<Change>>
         var query: TextEdit = TextEdit("")
+        var menu: (id: String, press: PointerPress)? = nil
+        var lastAction: String? = nil
     }
 
     static let repoEntries: [(String, UInt32, UInt32, Status)] = [
@@ -105,6 +107,10 @@ enum RuneKitTreeApp {
                 return item.changes(added: change.added, removed: change.removed)
                     .trailing(text(letter).key("status").font(k.ty.textXsmallMedium).color(color).w(10))
             }
+            .scrollBar(true)
+            .onMenu { state, id, press, _ in
+                state.menu = (id: id, press: press)
+            }
             .build(s, cx: cx, kit: k)
             .grow(1)
             .minH(0)
@@ -133,7 +139,7 @@ enum RuneKitTreeApp {
             .child(filter)
             .child(treeEl)
 
-        let detailContent: El<State>
+        var detailContent: El<State>
         if let id = s.files.cursorID {
             let info = totals(for: id, state: s)
             detailContent = col()
@@ -147,13 +153,37 @@ enum RuneKitTreeApp {
         } else {
             detailContent = col().child(text("Select a file").font(k.ty.ui).color(k.c.textMuted))
         }
+        if let action = s.lastAction {
+            detailContent = detailContent.child(
+                text(action).font(k.ty.textSmall).color(k.c.textFaint)
+            )
+        }
 
-        return row()
+        var layer: [El<State>] = []
+        let targetID = s.menu?.id ?? ""
+        let wrappedSidebar = contextMenu("tree-menu", trigger: sidebar, at: s.menu?.press)
+            .item(MenuItem<State>("Copy path").onSelectTx { state, tx in
+                tx.copyText(targetID)
+                state.lastAction = "Copied \(targetID)"
+                state.menu = nil
+            })
+            .item(MenuItem<State>("Reveal in tree").onSelectTx { state, tx in
+                _ = state.files.reveal(targetID, tx: &tx)
+                state.lastAction = "Revealed \(targetID)"
+                state.menu = nil
+            })
+            .onClose { state in
+                state.menu = nil
+            }
+            .build(kit: k, layer: &layer)
+
+        let body: El<State> = row()
             .wFull()
             .hFull()
             .bg(k.c.page)
-            .child(sidebar)
+            .child(wrappedSidebar)
             .child(col().key("detail").grow(1).hFull().p(20).child(detailContent))
+        return root(body, layer)
     }
 
     static func makeApp(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> App<State> {

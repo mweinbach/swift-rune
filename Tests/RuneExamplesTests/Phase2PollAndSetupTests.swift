@@ -41,6 +41,7 @@ struct Phase2PollAndSetupTests {
     }
 
     @Test("playground: PlaygroundHost binds scenes, stories, variants, triggers, and viewport presets")
+    @MainActor
     func playgroundHostStoriesVariantsAndScenes() throws {
         let app = RunePlaygroundApp.makeApp()
         let host = try #require(app.playgroundHost)

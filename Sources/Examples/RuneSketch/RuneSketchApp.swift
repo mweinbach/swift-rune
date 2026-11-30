@@ -2,6 +2,7 @@ import Foundation
 import Rune
 
 private let inkColor = Color(r: 0.11, g: 0.11, b: 0.12, a: 1.0)
+private let gridColor = Color(r: 0.86, g: 0.87, b: 0.89, a: 1.0)
 
 /// 64x64 px, so 32x32 pt, with the graphite tip at (2, 30) pt (`examples/sketch/assets/pencil.png`).
 private let pencilPNGBytes: [UInt8] = [
@@ -59,40 +60,202 @@ private let pencilPNGBytes: [UInt8] = [
 
 let pencilCursorImage = CursorImage(png: pencilPNGBytes, hot: SIMD2<Float>(2.0, 30.0))
 
-struct SketchState {
+struct SketchState: Sendable {
     var strokes: [[Vec2]] = []
+    var redo: [[Vec2]] = []
+    var pan: Vec2 = .zero
+    var panStart: Vec2 = .zero
+    var menu: PointerPress? = nil
+    var showHandles: Bool = false
 }
 
-private func buildPaper(_ s: SketchState) -> El<SketchState> {
+private func positiveMod(_ a: Float, _ step: Float) -> Float {
+    let r = a.truncatingRemainder(dividingBy: step)
+    return r < 0 ? r + step : r
+}
+
+private func handleChip(key: String, label: String, cursor: Cursor, _ t: ThemeTokens) -> El<SketchState> {
+    el()
+        .key(key)
+        .px(Tok.Space.sm)
+        .h(26)
+        .center()
+        .rounded(Tok.Radius.sm)
+        .bg(t.card)
+        .border(1, t.cardBorder)
+        .hover(t.hover)
+        .hit(true)
+        .cursor(cursor)
+        .child(text(label).font(Tok.Typography.label).color(t.textSecondary))
+}
+
+private func cropHandles(_ t: ThemeTokens) -> El<SketchState> {
+    func dot(_ key: String, _ x: Float, _ y: Float, _ cursor: Cursor) -> El<SketchState> {
+        el()
+            .key(key)
+            .size(14, 14)
+            .rounded(3)
+            .bg(.white)
+            .border(1.5, inkColor)
+            .hover(t.hover)
+            .hit(true)
+            .cursor(cursor)
+            .absolute(x: x, y: y)
+    }
+
+    let w: Float = 260
+    let h: Float = 170
+    let limits: El<SketchState> = row()
+        .gap(Tok.Space.sm)
+        .itemsCenter()
+        .child(handleChip(key: "handle-n", label: "N", cursor: .resizeN, t))
+        .child(handleChip(key: "handle-e", label: "E", cursor: .resizeE, t))
+        .child(handleChip(key: "handle-s", label: "S", cursor: .resizeS, t))
+        .child(handleChip(key: "handle-w", label: "W", cursor: .resizeW, t))
+        .child(handleChip(key: "handle-alias", label: "Alias", cursor: .alias, t))
+        .child(handleChip(key: "handle-copy", label: "Copy", cursor: .copy, t))
+
+    return col()
+        .wFull()
+        .grow(1)
+        .center()
+        .gap(Tok.Space.md)
+        .rounded(Tok.Radius.lg)
+        .bg(.white)
+        .border(1, t.cardBorder)
+        .child(
+            el()
+                .size(w + 14, h + 14)
+                .child(
+                    el()
+                        .size(w, h)
+                        .border(1, inkColor)
+                        .absolute(x: 7, y: 7)
+                        .center()
+                        .child(text("Hover corners and edges").font(Tok.Typography.body).color(t.textSecondary))
+                )
+                .child(dot("crop-nw", 0, 0, .resizeNwse))
+                .child(dot("crop-n", w * 0.5, 0, .resizeNs))
+                .child(dot("crop-ne", w, 0, .resizeNesw))
+                .child(dot("crop-e", w, h * 0.5, .resizeEw))
+                .child(dot("crop-se", w, h, .resizeNwse))
+                .child(dot("crop-s", w * 0.5, h, .resizeNs))
+                .child(dot("crop-sw", 0, h, .resizeNesw))
+                .child(dot("crop-w", 0, h * 0.5, .resizeEw))
+        )
+        .child(limits)
+}
+
+private func sketchContextMenu(at: PointerPress, _ t: ThemeTokens) -> El<SketchState> {
+    func item(_ key: String, _ label: String, action: @escaping (inout SketchState) -> Void) -> El<SketchState> {
+        el()
+            .key(key)
+            .role(.menuItem)
+            .wFull()
+            .h(28)
+            .px(Tok.Space.sm)
+            .itemsCenter()
+            .rounded(Tok.Radius.sm)
+            .hover(t.hover)
+            .cursor(.pointer)
+            .onClick { state in
+                action(&state)
+                state.menu = nil
+            }
+            .child(text(label).font(Tok.Typography.label).color(t.text))
+    }
+
+    return col()
+        .key("canvas-menu")
+        .role(.menu)
+        .absolute(x: min(at.window.x, 410), y: min(at.window.y, 340))
+        .w(136)
+        .p(4)
+        .gap(2)
+        .rounded(Tok.Radius.md)
+        .bg(t.card)
+        .border(1, t.cardBorder)
+        .modal(clickOutside: true) { state in
+            state.menu = nil
+        }
+        .child(item("menu-reset-pan", "Reset pan") { $0.pan = .zero })
+        .child(item("menu-clear", "Clear strokes") {
+            $0.strokes.removeAll()
+            $0.redo.removeAll()
+        })
+}
+
+private func buildPaper(_ s: SketchState, _ t: ThemeTokens) -> El<SketchState> {
     var paper: El<SketchState> = el()
         .key("paper")
         .wFull()
         .grow(1)
         .rounded(Tok.Radius.lg)
         .bg(.white)
-        .border(1, Tok.theme(dark: false).cardBorder)
+        .border(1, t.cardBorder)
+        .clipRounded(Tok.Radius.lg)
         .cursor(.image(pencilCursorImage))
-        .onPointerDown { state, press, tx in
-            state.strokes.append([press.local])
-            tx.settle()
-        }
-        .onDrag { state, drag, tx in
-            if state.strokes.isEmpty {
-                state.strokes.append([drag.startLocal, drag.local])
+        .pointerButtons([.secondary])
+        .onDrag { state, d, tx in
+            if tx.button == .secondary {
+                switch d.phase {
+                case .down:
+                    state.panStart = state.pan
+                    state.menu = nil
+                case .move:
+                    state.pan = Vec2(state.panStart.x + d.delta.x, state.panStart.y + d.delta.y)
+                case .up:
+                    if d.isCancelled {
+                        state.pan = state.panStart
+                    } else {
+                        state.pan = Vec2(state.panStart.x + d.delta.x, state.panStart.y + d.delta.y)
+                    }
+                }
             } else {
-                state.strokes[state.strokes.count - 1].append(drag.local)
+                let pt = Vec2(d.local.x - state.pan.x, d.local.y - state.pan.y)
+                switch d.phase {
+                case .down:
+                    state.menu = nil
+                    state.redo.removeAll()
+                    state.strokes.append([pt])
+                case .move, .up:
+                    if state.strokes.isEmpty {
+                        state.strokes.append([Vec2(d.startLocal.x - state.pan.x, d.startLocal.y - state.pan.y), pt])
+                    } else {
+                        state.strokes[state.strokes.count - 1].append(pt)
+                    }
+                }
             }
             tx.settle()
         }
+        .onSecondaryClick { state, press, _ in
+            state.menu = press
+        }
+
+    // Background dot grid shifted by pan modulo 32 pt
+    let step: Float = 32.0
+    let ox = positiveMod(s.pan.x, step)
+    let oy = positiveMod(s.pan.y, step)
+    var gridPath = VectorPath()
+    for gx in 0..<20 {
+        for gy in 0..<14 {
+            let x = ox + Float(gx) * step
+            let y = oy + Float(gy) * step
+            gridPath.moveTo(x, y)
+            gridPath.lineTo(x + 0.01, y + 0.01)
+        }
+    }
+    paper = paper.shape(Shape.stroke(gridPath, color: gridColor, width: 2.0, roundCap: true))
 
     for stroke in s.strokes where !stroke.isEmpty {
         var path = VectorPath()
-        path.moveTo(stroke[0].x, stroke[0].y)
+        let p0 = Vec2(stroke[0].x + s.pan.x, stroke[0].y + s.pan.y)
+        path.moveTo(p0.x, p0.y)
         if stroke.count == 1 {
-            path.lineTo(stroke[0].x + 0.01, stroke[0].y + 0.01)
+            path.lineTo(p0.x + 0.01, p0.y + 0.01)
         } else {
             for pt in stroke.dropFirst() {
-                path.lineTo(pt.x, pt.y)
+                path.lineTo(pt.x + s.pan.x, pt.y + s.pan.y)
             }
         }
         paper = paper.shape(Shape.stroke(path, color: inkColor, width: 2.5, roundCap: true))
@@ -103,13 +266,84 @@ private func buildPaper(_ s: SketchState) -> El<SketchState> {
 
 func sketchView(_ s: SketchState, _ cx: inout Cx<SketchState>) -> El<SketchState> {
     let t = Tok.theme(dark: false)
-    return col()
+    let toggle: El<SketchState> = el()
+        .key("toggle-handles")
+        .role(.button)
+        .label("Toggle resize handles")
+        .px(Tok.Space.sm)
+        .h(26)
+        .center()
+        .rounded(Tok.Radius.sm)
+        .bg(t.card)
+        .border(1, t.cardBorder)
+        .hover(t.hover)
+        .focusable(true)
+        .cursor(.pointer)
+        .onClick { state in state.showHandles.toggle() }
+        .child(text(s.showHandles ? "Draw" : "Crop handles").font(Tok.Typography.label).color(t.text))
+
+    let strip: El<SketchState> = row()
+        .gap(Tok.Space.sm)
+        .itemsCenter()
+        .child(handleChip(key: "handle-nwse", label: "NW–SE", cursor: .resizeNwse, t))
+        .child(handleChip(key: "handle-nesw", label: "NE–SW", cursor: .resizeNesw, t))
+        .child(handleChip(key: "handle-ew", label: "E–W", cursor: .resizeEw, t))
+        .child(handleChip(key: "handle-ns", label: "N–S", cursor: .resizeNs, t))
+        .child(toggle)
+
+    let header: El<SketchState> = row()
+        .wFull()
+        .itemsCenter()
+        .gap(Tok.Space.md)
+        .child(
+            text(s.showHandles ? "Resize handles" : "Drag to draw")
+                .font(Tok.Typography.body)
+                .color(t.textSecondary)
+                .grow(1)
+        )
+        .child(strip)
+
+    let hint: El<SketchState> = text(
+        String(
+            format: "Right-drag pan (%.0f, %.0f) · Right-click menu · Back/Fwd undo/redo (%d/%d) · Middle reset",
+            s.pan.x, s.pan.y, s.strokes.count, s.redo.count
+        )
+    )
+    .font(Tok.Typography.label)
+    .color(t.textSecondary)
+
+    let stage = s.showHandles ? cropHandles(t) : buildPaper(s, t)
+
+    var root: El<SketchState> = col()
+        .key("root")
         .sizeFull()
         .p(Tok.Space.xl)
         .gap(Tok.Space.md)
         .bg(t.bg)
-        .child(text("Drag to draw").font(Tok.Typography.body).color(t.textSecondary))
-        .child(buildPaper(s))
+        .onAnyPress { state, btn, _, _ in
+            switch btn {
+            case .back:
+                if let stroke = state.strokes.popLast() {
+                    state.redo.append(stroke)
+                }
+            case .forward:
+                if let stroke = state.redo.popLast() {
+                    state.strokes.append(stroke)
+                }
+            case .middle:
+                state.pan = .zero
+            default:
+                break
+            }
+        }
+        .child(header)
+        .child(stage)
+        .child(hint)
+
+    if let at = s.menu {
+        root = root.child(sketchContextMenu(at: at, t))
+    }
+    return root
 }
 
 @main
@@ -121,6 +355,11 @@ enum RuneSketchApp {
             state: SketchState(),
             view: sketchView
         )
+        .scene("handles") { $0.showHandles = true }
+        .scene("panned") {
+            $0.strokes.append([Vec2(70, 90), Vec2(140, 50), Vec2(210, 120), Vec2(280, 70)])
+            $0.pan = Vec2(48, 24)
+        }
     }
 
     static func main() throws {

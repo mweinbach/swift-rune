@@ -91,40 +91,119 @@ func treeIconCatalog(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> 
     return galleryGrid(minWidth: 128, gap: 8, cells: cells)
 }
 
-func fileTreeStory(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
-    let roots: [TreeItem<String>] = [
-        TreeItem(id: ".git", label: ".git", isFolder: true, children: [
-            TreeItem(id: ".git/HEAD", label: "HEAD"),
-        ]),
-        TreeItem(id: "src", label: "src", isFolder: true, children: [
-            TreeItem(id: "src/util", label: "util", isFolder: true, children: [
-                TreeItem(id: "src/util/format.ts", label: "format.ts"),
-            ]),
-            TreeItem(id: "src/money.ts", label: "money.ts"),
-            TreeItem(id: "src/index.ts", label: "index.ts"),
-        ]),
-        TreeItem(id: "package.json", label: "package.json"),
-        TreeItem(id: "README.md", label: "README.md"),
-    ]
-    return col().w(240).bg(k.c.bgBase).pt(4).px(8).child(
-        k.tree(
-            key: "files",
-            roots: roots,
-            expanded: s.fileExpanded,
-            selected: s.fileSelected,
-            onToggleExpand: { st, id in
-                if !st.fileExpanded.remove(id).isNil { return }
-                st.fileExpanded.insert(id)
-            },
-            onSelect: { st, id in
-                st.fileSelected = id
-            }
-        ).h(8.0 * 28.0 + 8.0)
-    )
+func fileTreeStory(_ s: GalleryState, _ k: Kit, _ layer: inout [El<GalleryState>]) -> El<GalleryState> {
+    let dark = k.dark
+    let tree = Tree<GalleryState, FileNode<EmptyFileData>>(\.files, label: { $0.label() })
+        .row { n, r in OpenCodeTreeIcons.item(n.name, path: n.path, folder: n.dir, selected: r.selected, dark: dark) }
+        .style(OpenCodeTreeIcons.style(k))
+        .name("Files")
+        .scrollBar(true)
+        .onMenu { st, id, p, _ in st.treeMenu = ("files", id, p) }
+        .build(s, kit: k)
+        .h(8.0 * 28.0 + 8.0)
+    let panel: El<GalleryState> = col().w(240).bg(k.c.bgBase).pt(4).px(8).child(tree)
+    let menu = s.treeMenu.flatMap { $0.which == "files" ? $0 : nil }
+    let target = menu?.id ?? ""
+    return contextMenu("tree-files-menu", trigger: panel, at: menu?.press)
+        .item(MenuItem<GalleryState>("Copy path").onSelectTx { st, tx in
+            tx.copyText(target)
+            st.treeAction = "Copied \(target)"
+            st.treeMenu = nil
+        })
+        .item(MenuItem<GalleryState>("Select row").onSelect { st in
+            st.files.select(target)
+            st.treeAction = "Selected \(target)"
+            st.treeMenu = nil
+        })
+        .onClose { st in st.treeMenu = nil }
+        .build(kit: k, layer: &layer)
 }
 
-private extension Optional {
-    var isNil: Bool { self == nil }
+/// Scrollable file tree with a kit scroll bar and a row context menu.
+func fileTreeScrollMenu(_ s: GalleryState, _ k: Kit, _ layer: inout [El<GalleryState>]) -> El<GalleryState> {
+    let dark = k.dark
+    let tree = Tree<GalleryState, FileNode<EmptyFileData>>(\.scrollFiles, label: { $0.label() })
+        .row { n, r in OpenCodeTreeIcons.item(n.name, path: n.path, folder: n.dir, selected: r.selected, dark: dark) }
+        .style(OpenCodeTreeIcons.style(k))
+        .name("Project files")
+        .scrollBar(true)
+        .onMenu { st, id, p, _ in st.treeMenu = ("scroll", id, p) }
+        .build(s, kit: k)
+        .h(8.0 * 28.0 + 8.0)
+    let menu = s.treeMenu.flatMap { $0.which == "scroll" ? $0 : nil }
+    let target = menu?.id ?? ""
+    let isFolder = !target.isEmpty && s.scrollFiles.hasChildren(target)
+    var ctx = contextMenu(
+        "tree-scroll-menu",
+        trigger: col().w(260).bg(k.c.bgBase).pt(4).px(8).child(tree),
+        at: menu?.press
+    )
+    .item(MenuItem<GalleryState>("Copy path").onSelectTx { st, tx in
+        tx.copyText(target)
+        st.treeAction = "Copied \(target)"
+        st.treeMenu = nil
+    })
+    if isFolder {
+        ctx = ctx.item(MenuItem<GalleryState>("Toggle folder").onSelect { st in
+            st.scrollFiles.toggle(target)
+            st.treeAction = "Toggled \(target)"
+            st.treeMenu = nil
+        })
+    } else {
+        ctx = ctx.item(MenuItem<GalleryState>("Select row").onSelect { st in
+            st.scrollFiles.select(target)
+            st.treeAction = "Selected \(target)"
+            st.treeMenu = nil
+        })
+    }
+    let panel = ctx.onClose { st in st.treeMenu = nil }.build(kit: k, layer: &layer)
+    let status = s.treeAction ?? "Right-click a row or press Shift+F10"
+    return col().gap(8).child(panel).child(iconLabel(k, status))
+}
+
+/// File tree with unloaded and empty folder branches that populate on expand via `onToggle`.
+func fileTreeLazyBranches(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let loadedRemote = s.lazyLoaded.contains("remote")
+    let tree = Tree<GalleryState, FileNode<EmptyFileData>>(\.lazyFiles, label: { $0.label() })
+        .row { n, r in
+            let item = TreeRowItem<GalleryState>.file(n, row: r)
+            switch n.path {
+            case "remote" where !loadedRemote:
+                return item.badge("unloaded")
+            case "empty", "remote/empty-sub":
+                return item.badge("empty")
+            default:
+                return item
+            }
+        }
+        .name("Lazy branches")
+        .onToggle { st, id, open, _ in
+            if open && id == "remote" && st.lazyLoaded.insert(id).inserted {
+                st.lazyFiles.insert(
+                    parent: "remote",
+                    id: "remote/api.ts",
+                    data: FileNode(name: "api.ts", path: "remote/api.ts", isDirectory: false, data: EmptyFileData())
+                )
+                st.lazyFiles.insertBranch(
+                    parent: "remote",
+                    id: "remote/empty-sub",
+                    data: FileNode(name: "empty-sub", path: "remote/empty-sub", isDirectory: true, data: nil)
+                )
+                st.lazyFiles.insert(
+                    parent: "remote",
+                    id: "remote/schema.json",
+                    data: FileNode(name: "schema.json", path: "remote/schema.json", isDirectory: false, data: EmptyFileData())
+                )
+                st.treeAction = "Expanded remote (loaded 3 entries)"
+            } else {
+                st.treeAction = "\(open ? "Expanded" : "Collapsed") \(id)"
+            }
+        }
+        .build(s, kit: k)
+        .h(8.0 * 24.0 + 8.0)
+    let panel: El<GalleryState> = col().w(260).bg(k.c.bgBase).pt(4).px(8).child(tree)
+    let status = s.treeAction ?? "Expand 'remote' to lazy-load, or toggle 'empty'"
+    return col().gap(8).child(panel).child(iconLabel(k, status))
 }
 
 // MARK: - Markdown & Mermaid
@@ -906,4 +985,157 @@ func markdownMermaidStreaming(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryS
             st.pick["md-diagram-stream"] = "\(nextDrawnLine(diagramStreamSource, from: cur))"
         })
         .child(k.markdown(slice, key: "md-mstream", searchQuery: nil, activeMatch: nil, streaming: end < utf8.count))
+}
+
+/// 210-node, 209-edge (419-item) flowchart that falls back at the default 400-item cap and
+/// renders via `MarkdownStyle.diagramMaxItems`.
+func markdownMermaidLarge(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let raised = s.picked("md-mermaid-cap", "1000") == "1000"
+    var md = "```mermaid\nflowchart TD\n"
+    for i in 0..<209 {
+        md += "  N\(i)[Step \(i)] --> N\(i + 1)[Step \(i + 1)]\n"
+    }
+    md += "```\n"
+    var style = MarkdownStyle.fromKit(k).diagramMaxWidth(680)
+    if raised {
+        style = style.diagramMaxItems(1_000)
+    }
+    let label = raised ? "Cap: 1,000 (click for default 400)" : "Cap: 400 default (click for 1,000)"
+    return col().w(680).gap(12)
+        .child(
+            Button<GalleryState>(key: "toggle-cap", label)
+                .onPress { st in
+                    st.pick["md-mermaid-cap"] = raised ? "400" : "1000"
+                }
+                .build(k)
+        )
+        .child(MarkdownView<GalleryState>(md).style(style).build(k))
+}
+
+private let styledMarkdownSample = #"""
+# Editorial measure
+
+Top-level paragraphs stay capped at a comfortable reading width (`prose_width`) while wide fences and tables use the full column. Ordinary `inline_code_text` picks up the accent tint, whereas [`linked_code`](https://rune.dev) keeps its link colour.
+
+## Margins and square fences
+
+- Lists and nested code stay inside the prose measure.
+- Tighter `paragraph_margin`, `heading_margin`, `list_margin`, `quote_margin` and `rule_margin` pull related sections closer.
+
+> Quoted remarks also follow the prose cap while full-bleed blocks below span the column.
+
+---
+
+```rust
+pub fn render(style: &MarkdownStyle, src: &str) -> El {
+    Markdown::new(src).style(style.clone()).build(&Kit::neutral(false))
+}
+```
+
+```diff
+@@ -1,3 +1,3 @@
+-let style = MarkdownStyle::from_kit(k);
++let style = MarkdownStyle::from_kit(k).prose_width(440.0).code_block_radius(0.0);
+```
+
+| Option | Effect | Scope |
+|---|---|---|
+| `prose_width(440.0)` | Caps top-level prose measure | Paragraphs, headings, lists, quotes |
+| `inline_code_text(ink)` | Colours inline code glyphs | Plain inline code chips |
+| `code_block_radius(0.0)` | Square corners on cards | Fenced code and diff blocks |
+"""#
+
+func markdownStyled(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let ink = k.c.textAccent
+    let style = MarkdownStyle.fromKit(k)
+        .proseWidth(440)
+        .inlineCodeBg(ink.alpha(0.12))
+        .inlineCodeText(ink)
+        .paragraphMargin(top: 0, bottom: 10)
+        .headingMargin(1, top: 16, bottom: 8)
+        .headingMargin(2, top: 16, bottom: 6)
+        .listMargin(top: 4, bottom: 8)
+        .quoteMargin(top: 10, bottom: 10)
+        .ruleMargin(top: 16, bottom: 16)
+        .imageMargin(top: 12, bottom: 12)
+        .codeBlockRadius(0)
+        .tableFullWidth(true)
+    return col().w(680).child(
+        MarkdownView<GalleryState>(styledMarkdownSample)
+            .style(style)
+            .onLink { _, _, _ in }
+            .build(k)
+    )
+}
+
+private let wrapSampleMarkdown = """
+### LongTokenHeading_0123456789abcdef0123456789abcdef
+
+Token: https://example.org/artifacts/sha256_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+
+```rust
+let digest = "sha256_9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+```
+
+| Key | Digest |
+|---|---|
+| sha | 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 |
+"""
+
+private let diffFrameSampleMarkdown = """
+```diff
+@@ -1,2 +1,2 @@
+-let wrap = false;
++let wrap = true;
+```
+
+```rust
+let view = Markdown::new(src).wrap_anywhere(true).build(&kit);
+```
+
+```patch
+-old_name()
++new_name()
+```
+"""
+
+func markdownWrapAndFrames(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let c = k.c
+    let style = MarkdownStyle.fromKit(k).tableMinColumn(80)
+    func panel(_ label: String, wrap: Bool) -> El<GalleryState> {
+        col().w(240).gap(6)
+            .child(galleryCaption(k, label))
+            .child(
+                col().wFull().p(10).rounded(k.radius.md).bg(c.layer01).border(1, c.borderWeak).clipSoft(k.radius.md)
+                    .child(MarkdownView<GalleryState>(wrapSampleMarkdown).style(style).wrapAnywhere(wrap).build(k))
+            )
+    }
+    let hdrFont = k.ty.smallMedium
+    let weak = c.textMuted
+    let kit = k
+    let framed = MarkdownView<GalleryState>(diffFrameSampleMarkdown)
+        .codeFrame { card, cf in
+            let lang = cf.language ?? "text"
+            return col().key("code-\(cf.index)").wFull().gap(4)
+                .child(text("Code #\(cf.index + 1) (\(lang))").font(hdrFont).color(weak))
+                .child(card)
+        }
+        .diffFrame { card, df in
+            let patch = df.source
+            let lines = df.source.split(separator: "\n", omittingEmptySubsequences: false).count
+            let hdr: El<GalleryState> = row().wFull().itemsCenter().justifyBetween()
+                .child(text("Diff #\(df.index + 1) · \(lines) lines").font(kit.ty.smallMedium).color(kit.c.textBase))
+                .child(
+                    Button<GalleryState>(key: "copy-diff-\(df.index)", "Copy patch")
+                        .variant(.ghost)
+                        .controlSize(.small)
+                        .onPress { _, tx in tx.copyText(patch) }
+                        .build(kit)
+                )
+            return col().key("diff-\(df.index)").wFull().gap(4).child(hdr).child(card)
+        }
+        .build(k)
+    return col().w(500).gap(16)
+        .child(row().gap(16).child(panel("Default (clips overflow)", wrap: false)).child(panel("wrap_anywhere(true)", wrap: true)))
+        .child(col().wFull().gap(6).child(galleryCaption(k, "Custom diff_frame + independent code_frame")).child(framed))
 }

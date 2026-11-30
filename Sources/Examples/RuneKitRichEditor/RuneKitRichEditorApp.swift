@@ -26,6 +26,7 @@ public struct RichEditorState: Sendable {
 
     public init() {
         let html = "<p>Ship the <b>attributed</b> composer with <i>inline marks</i>, "
+            + "<span style=\"color:#e05252\">text colour</span>, "
             + "<u>underline</u>, <del>legacy markdown</del>, <code>Span</code> "
             + "decorations, and <a href=\"https://opencode.ai\">opencode.ai</a>. Ask "
             + "<span data-pill=\"agent:review\">@review</span> to check "
@@ -41,7 +42,7 @@ public struct RichEditorState: Sendable {
             + "\tlet spans = highlight(Some(lang), src);\n"
             + "\tspans.len()\n"
             + "}</code></pre>"
-        var edit = TextEdit.fromHTML(html)
+        var edit = TextEdit.fromHTMLWithColor(html)
         // Place the caret at the end of "attributed" so the Bold button shows active.
         edit.setCursor(utf8Offset: 19, extendSelection: false)
         self.edit = edit
@@ -120,6 +121,31 @@ public func richCodeBlockSpans(edit: TextEdit, theme: SyntaxTheme) -> [RichSpan]
     return out
 }
 
+private func colorButton(
+    _ k: Kit,
+    key: String,
+    label: String,
+    code: String,
+    active: String?
+) -> El<RichEditorState> {
+    let on = active == code
+    let fill = Color.hex(code) ?? k.c.textBase
+    return row()
+        .key(key)
+        .role(.button)
+        .label(label)
+        .center()
+        .size(22.0, 22.0)
+        .rounded(k.radius.sm)
+        .bg(on ? k.c.layer03 : k.c.layer02)
+        .border(on ? 1.5 : 1.0, on ? k.c.textBase : k.c.borderBase)
+        .child(el().size(11.0, 11.0).rounded(2.0).bg(fill))
+        .onClick { state in
+            let next: String? = state.edit.activeColor == code ? nil : code
+            state.edit.setColor(next)
+        }
+}
+
 private func toolbarButton(
     _ k: Kit,
     key: String,
@@ -156,6 +182,9 @@ public func richEditorView(_ s: RichEditorState, _ cx: inout Cx<RichEditorState>
             let next: String? = state.edit.activeLink != nil ? nil : "https://opencode.ai"
             state.edit.setLink(next)
         })
+        .child(colorButton(k, key: "color-red", label: "Red text colour", code: "#e05252", active: s.edit.activeColor))
+        .child(colorButton(k, key: "color-green", label: "Green text colour", code: "#3fb950", active: s.edit.activeColor))
+        .child(colorButton(k, key: "color-blue", label: "Blue text colour", code: "#3b82f6", active: s.edit.activeColor))
         .child(toolbarButton(k, key: "mention", "@", active: false) { insertRichMention(&$0.edit) })
         .child(el().w(4.0))
         .child(toolbarButton(k, key: "bullet", "• List", active: { if case .bullet = blk { return true }; return false }()) {

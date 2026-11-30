@@ -41,6 +41,7 @@ let package = Package(
         .library(name: "RuneStaging", targets: ["RuneStaging"]),
         .library(name: "RuneHelloAndroid", type: .dynamic, targets: ["RuneHelloAndroid"]),
         .library(name: "RuneAndroidHello", type: .dynamic, targets: ["RuneAndroidHello"]),
+        .library(name: "RuneAndroidGallery", type: .dynamic, targets: ["RuneAndroidGallery"]),
         .executable(name: "rune-hello", targets: ["RuneHello"]),
         .executable(name: "rune-todo", targets: ["RuneTodo"]),
         .executable(name: "rune-settings", targets: ["RuneSettings"]),
@@ -149,6 +150,10 @@ let package = Package(
         .executable(name: "rune-fetch", targets: ["RuneFetch"]),
         .executable(name: "rune-hello-floor", targets: ["RuneHelloFloor"]),
         .executable(name: "rune-launch-floor", targets: ["RuneLaunchFloor"]),
+        .executable(name: "rune-kit-markdown-large-bench", targets: ["RuneKitMarkdownLargeBench"]),
+        .executable(name: "rune-kit-markdown-math", targets: ["RuneKitMarkdownMath"]),
+        .executable(name: "rune-kit-mermaid-snap", targets: ["RuneKitMermaidSnap"]),
+        .executable(name: "rune-kit-number-field", targets: ["RuneKitNumberField"]),
     ],
     traits: [
         .default(enabledTraits: ["DesktopMedia"]),
@@ -492,9 +497,15 @@ let package = Package(
             dependencies: ["Rune", "RuneKit"],
             path: "Sources/Examples/RunePlayground"
         ),
+        .target(
+            name: "RuneKitGalleryScene",
+            dependencies: ["Rune", "RuneKit", "OpenCodeTheme"],
+            path: "Sources/Examples/RuneKitGalleryScene",
+            resources: [.copy("golden/default-look.txt")]
+        ),
         .executableTarget(
             name: "RuneKitGallery",
-            dependencies: ["Rune", "RuneKit", "OpenCodeTheme"],
+            dependencies: ["Rune", "RuneKit", "OpenCodeTheme", "RuneKitGalleryScene"],
             path: "Sources/Examples/RuneKitGallery"
         ),
         .executableTarget(
@@ -1011,6 +1022,33 @@ let package = Package(
             resources: [.copy("AndroidManifest.xml")],
             linkerSettings: [.unsafeFlags(["-Xlinker", "--no-undefined"], .when(platforms: [.android]))]
         ),
+        .target(
+            name: "RuneAndroidGallery",
+            dependencies: ["Rune", "RuneKit", "RuneKitGalleryScene"],
+            path: "Sources/Examples/RuneAndroidGallery",
+            resources: [.copy("AndroidManifest.xml")],
+            linkerSettings: [.unsafeFlags(["-Xlinker", "--no-undefined"], .when(platforms: [.android]))]
+        ),
+        .executableTarget(
+            name: "RuneKitMarkdownLargeBench",
+            dependencies: ["Rune", "RuneKit", "RunePerf"],
+            path: "Sources/Examples/RuneKitMarkdownLargeBench"
+        ),
+        .executableTarget(
+            name: "RuneKitMarkdownMath",
+            dependencies: ["Rune", "RuneKit"],
+            path: "Sources/Examples/RuneKitMarkdownMath"
+        ),
+        .executableTarget(
+            name: "RuneKitMermaidSnap",
+            dependencies: ["Rune", "RuneKit", "RuneMermaid", "OpenCodeTheme"],
+            path: "Sources/Examples/RuneKitMermaidSnap"
+        ),
+        .executableTarget(
+            name: "RuneKitNumberField",
+            dependencies: ["Rune", "RuneKit"],
+            path: "Sources/Examples/RuneKitNumberField"
+        ),
         .testTarget(
             name: "RuneMotionTests",
             dependencies: ["RuneMotion"],
@@ -1241,6 +1279,13 @@ let package = Package(
                 "RuneHelloFloor",
                 "RuneLaunchFloor",
                 "RuneAndroidHello",
+                "RuneMermaid",
+                "RuneKitGalleryScene",
+                "RuneAndroidGallery",
+                "RuneKitMarkdownLargeBench",
+                "RuneKitMarkdownMath",
+                "RuneKitMermaidSnap",
+                "RuneKitNumberField",
             ],
             path: "Tests/RuneExamplesTests"
         ),

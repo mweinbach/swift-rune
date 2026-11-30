@@ -87,8 +87,23 @@ public enum RuneKitShortcutRecorderApp {
             .child(text("Activations: \(state.activations)").font(k.ty.uiCompact).color(k.c.textMuted))
     }
 
+    public static let labelSampleSpecs: [String] = [
+        "super+q",
+        "ctrl+slash",
+        "shift+space",
+        "printscreen",
+        "ctrl+printscreen",
+        "alt+printscreen",
+    ]
+
     public static func makeApp() -> App<ShortcutRecorderDemoState> {
         let app = App(title: "Shortcut recorder", size: Vec2(360, 180), state: ShortcutRecorderDemoState(), view: view)
+            .scene("printscreen") { state, _ in
+                state.recorder = ShortcutRecorderState(shortcut: ShortcutChord(key: "printscreen", modifiers: []))
+            }
+            .scene("ctrl-printscreen") { state, _ in
+                state.recorder = ShortcutRecorderState(shortcut: ShortcutChord(key: "printscreen", modifiers: [.control]))
+            }
             .globalShortcut("ctrl+shift+space") { _ in }
         let handle = app.handle()
         return app.initState {
@@ -103,13 +118,9 @@ public enum RuneKitShortcutRecorderApp {
 enum RuneKitShortcutRecorderMain {
     static func main() throws {
         if CommandLine.arguments.contains("--labels") {
-            let samples = [
-                ShortcutChord(key: "q", modifiers: [.command]),
-                ShortcutChord(key: "/", modifiers: [.control]),
-                ShortcutChord(key: "space", modifiers: [.shift]),
-            ]
-            for s in samples {
-                print("\(s.displayString) \(s.key) \(s.keycaps)")
+            for spec in RuneKitShortcutRecorderApp.labelSampleSpecs {
+                let parsed = try ParsedShortcut.parseOn(spec)
+                print("\(parsed) \(String(describing: parsed.physicalKey)) \(parsed.keycaps())")
             }
             return
         }

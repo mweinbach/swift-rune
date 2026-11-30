@@ -4,15 +4,49 @@ import Rune
 private let barHeight: Float = 60.0
 private let tabTitles = ["Inbox", "Today", "Later", "Done"]
 
-enum BarLook {
+enum BarLook: Sendable, Equatable {
     case soft
     case strong
     case plain
 }
 
-struct FrostedBarState {
+struct FrostedBarState: Sendable {
     var tab: Int = 0
     var look: BarLook = .soft
+    var sourceLabel: LiveText = LiveText("Idle")
+    var sourceFill: Live<Color> = Live(scrollSourceColor(.none, dark: true))
+
+    init(tab: Int = 0, look: BarLook = .soft) {
+        self.tab = tab
+        self.look = look
+        self.sourceLabel = LiveText("Idle")
+        self.sourceFill = Live(scrollSourceColor(.none, dark: true))
+    }
+}
+
+func scrollSourceLabel(_ source: ScrollSource) -> String {
+    switch source {
+    case .none: return "Idle"
+    case .direct: return "Direct"
+    case .momentum: return "Momentum"
+    case .edgeReturn: return "Edge return"
+    case .programmatic: return "Programmatic"
+    }
+}
+
+func scrollSourceColor(_ source: ScrollSource, dark: Bool) -> Color {
+    switch source {
+    case .none:
+        return dark ? oklcha(0.24, 0.006, 260.0, 0.9) : oklcha(0.94, 0.004, 260.0, 0.92)
+    case .direct:
+        return oklch(dark ? 0.56 : 0.58, 0.16, 250.0)
+    case .momentum:
+        return oklch(dark ? 0.58 : 0.6, 0.15, 165.0)
+    case .edgeReturn:
+        return oklch(dark ? 0.64 : 0.66, 0.17, 65.0)
+    case .programmatic:
+        return oklch(dark ? 0.56 : 0.58, 0.16, 300.0)
+    }
 }
 
 private func listRow(_ i: Int, dark: Bool) -> El<FrostedBarState> {
@@ -51,7 +85,10 @@ private func tabItem(_ i: Int, state: FrostedBarState, dark: Bool) -> El<Frosted
         .hFull()
         .center()
         .gap(4)
-        .onClick { $0.tab = i }
+        .onClick { state, tx in
+            state.tab = i
+            tx.scrollTo("list", x: 0.0, y: Float(i) * 520.0)
+        }
         .child(
             el()
                 .size(22, 4)
@@ -74,12 +111,35 @@ func frostedBarView(_ s: FrostedBarState, _ cx: inout Cx<FrostedBarState>) -> El
         .pb(barHeight)
         .children((0..<60).map { listRow($0, dark: dark) })
 
+    let labelLive = s.sourceLabel
+    let fillLive = s.sourceFill
     let list: El<FrostedBarState> = col()
         .key("list")
         .wFull()
         .hFull()
         .scroll(stickBottom: false)
+        .onScrollOffset { pos in
+            labelLive.set("\(scrollSourceLabel(pos.source)) · \(Int(pos.offset.y.rounded()))")
+            fillLive.set(scrollSourceColor(pos.source, dark: dark))
+        }
         .child(rows)
+
+    let badge: El<FrostedBarState> = row()
+        .key("source-badge")
+        .pin(top: 10.0, right: 12.0)
+        .px(10.0)
+        .py(5.0)
+        .rounded(12.0)
+        .border(1.0, t.separator)
+        .liveFill(s.sourceFill.binding)
+        .child(
+            liveText(s.sourceLabel)
+                .key("source-badge-text")
+                .w(118.0)
+                .truncate()
+                .font(TextStyle(size: 11.0, weight: 600.0).features("'tnum' 1"))
+                .color(dark ? .white : t.text)
+        )
 
     let (sigma, alpha): (Float, Float) = switch s.look {
     case .soft: (8.0, dark ? 0.40 : 0.45)
@@ -111,7 +171,20 @@ func frostedBarView(_ s: FrostedBarState, _ cx: inout Cx<FrostedBarState>) -> El
         .hFull()
         .bg(t.bg)
         .child(list)
+        .child(badge)
         .child(bar)
+}
+
+func frostedBarOnKey(_ s: inout FrostedBarState, _ ev: KeyEvent, _ tx: inout Tx) -> Bool {
+    if case .text(let t) = ev.key, t.lowercased() == "b" {
+        switch s.look {
+        case .plain: s.look = .soft
+        case .soft: s.look = .strong
+        case .strong: s.look = .plain
+        }
+        return true
+    }
+    return false
 }
 
 @main
@@ -121,13 +194,27 @@ enum RuneFrostedBarApp {
             title: "Frosted bar",
             size: Vec2(390, 640),
             state: FrostedBarState(),
+            onKey: frostedBarOnKey,
             view: frostedBarView
         )
         .scene("strong") { $0.look = .strong }
         .scene("plain") { $0.look = .plain }
     }
 
+    static func makeApp() -> App<FrostedBarState> {
+        App<FrostedBarState>(
+            title: "Frosted bar",
+            size: Vec2(390, 640),
+            state: FrostedBarState(),
+            view: frostedBarView
+        )
+        .onKey(frostedBarOnKey)
+        .scene("strong") { s, _ in s.look = .strong }
+        .scene("plain") { s, _ in s.look = .plain }
+        .prewarmEffects(.all)
+    }
+
     static func main() throws {
-        try RuneApp.run(makeSpec())
+        try makeApp().run()
     }
 }

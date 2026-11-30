@@ -3,6 +3,105 @@ import Rune
 import RuneKit
 import RuneMotion
 
+/// Bounded per-frame presentation telemetry populated when `--present-times` is passed
+/// (`examples/motion-bento/src/main.rs::PresentTelemetry`, #2073 / #2578).
+public struct PresentTelemetry: Sendable {
+    public static let pendingCap = 64
+    public static let recentCap = 240
+
+    private var pending: [(seq: UInt64, encodedAt: Double, presentsAt: Double?)] = []
+    private var recentMs: [Double] = []
+    public private(set) var presented: UInt64 = 0
+    public private(set) var skipped: UInt64 = 0
+    public private(set) var maxMs: Double = 0.0
+
+    public init() {}
+
+    public mutating func recordEncoded(seq: UInt64, encodedAt: Double, presentsAt: Double?) {
+        if pending.count >= Self.pendingCap {
+            pending.removeFirst()
+        }
+        pending.append((seq, encodedAt, presentsAt))
+    }
+
+    public mutating func recordPresented(seq: UInt64, presentedAt: Double?) {
+        guard let pos = pending.firstIndex(where: { $0.seq == seq }) else { return }
+        let entry = pending.remove(at: pos)
+        if let actual = presentedAt {
+            let ms = max(0.0, actual - entry.encodedAt) * 1000.0
+            presented += 1
+            if ms > maxMs { maxMs = ms }
+            if recentMs.count >= Self.recentCap {
+                recentMs.removeFirst()
+            }
+            recentMs.append(ms)
+        } else {
+            skipped += 1
+        }
+    }
+
+    private func percentiles() -> (Double, Double)? {
+        guard !recentMs.isEmpty else { return nil }
+        let sorted = recentMs.sorted()
+        let at: (Double) -> Double = { p in
+            let idx = Int((Double(sorted.count - 1) * p).rounded())
+            return sorted[max(0, min(sorted.count - 1, idx))]
+        }
+        return (at(0.5), at(0.95))
+    }
+
+    public func hudLine() -> String {
+        if let (p50, p95) = percentiles() {
+            return String(format: "present p50 %.2f · p95 %.2f ms · skip %llu", p50, p95, skipped)
+        } else if skipped > 0 {
+            return "present 0 landed · skip \(skipped)"
+        } else {
+            return "present waiting (macOS Metal)"
+        }
+    }
+
+    public func summaryNote() -> String? {
+        guard let (p50, p95) = percentiles() else { return nil }
+        return String(
+            format: "presented %llu skipped %llu encode_to_present p50 %.2f p95 %.2f max %.2f ms",
+            presented, skipped, p50, p95, maxMs
+        )
+    }
+}
+
+public final class SharedPresentBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var telemetry: PresentTelemetry
+
+    public init(_ telemetry: PresentTelemetry = PresentTelemetry()) {
+        self.telemetry = telemetry
+    }
+
+    public func recordEncoded(seq: UInt64, encodedAt: Double, presentsAt: Double?) {
+        lock.lock()
+        telemetry.recordEncoded(seq: seq, encodedAt: encodedAt, presentsAt: presentsAt)
+        lock.unlock()
+    }
+
+    public func recordPresented(seq: UInt64, presentedAt: Double?) {
+        lock.lock()
+        telemetry.recordPresented(seq: seq, presentedAt: presentedAt)
+        lock.unlock()
+    }
+
+    public func hudLine() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return telemetry.hudLine()
+    }
+
+    public func summaryNote() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return telemetry.summaryNote()
+    }
+}
+
 public struct MotionBentoState: Sendable {
     public var config: ChaosConfig
     public var m: ChaosModel
@@ -12,6 +111,7 @@ public struct MotionBentoState: Sendable {
     public var player: ChaosPlayer?
     public var hud: Bool
     public var hudLines: [String]
+    public var presentHud: String? = nil
     public var hudAt: Double
     public var begun: Bool = false
     public var ended: Bool = false
@@ -21,9 +121,15 @@ public struct MotionBentoState: Sendable {
     public var replay: ChaosReplay?
     public var readout: ChaosReadout?
     public var meter: ChaosMeter?
+    public var presentTelemetry: SharedPresentBox?
     public let memoCache: MemoCache
 
-    public init(config: ChaosConfig = ChaosConfig(), scripted: Bool = false, meter: ChaosMeter? = nil) {
+    public init(
+        config: ChaosConfig = ChaosConfig(),
+        scripted: Bool = false,
+        meter: ChaosMeter? = nil,
+        presentTelemetry: SharedPresentBox? = nil
+    ) {
         let model = ChaosModel(seed: config.seed)
         var kit = Kit.neutral(dark: true)
         kit.c.bgAccent = bentoColor(ChaosColor.accent)
@@ -35,10 +141,12 @@ public struct MotionBentoState: Sendable {
         self.player = (!scripted && config.load == nil) ? ChaosPlayer(config: config) : nil
         self.hud = config.hud
         self.hudLines = Array(repeating: "", count: 4)
+        self.presentHud = nil
         self.hudAt = -.infinity
         self.wall = config.load != nil ? ChaosWall(seed: config.seed) : nil
         self.replay = config.hudFrom.flatMap { path in try? ChaosReplay.load(path: path) }
         self.meter = meter
+        self.presentTelemetry = presentTelemetry
         self.memoCache = MemoCache()
     }
 
@@ -52,6 +160,9 @@ public struct MotionBentoState: Sendable {
         written = true
         guard var meter else { return }
         meter.end()
+        if let note = presentTelemetry?.summaryNote() {
+            meter.note("present", note)
+        }
         if let path = config.frames {
             try? meter.framesCSV().write(toFile: path, atomically: true, encoding: .utf8)
         }
@@ -128,6 +239,11 @@ public func bentoPoll(_ s: inout MotionBentoState, _ t: Double, _ tx: inout Tx) 
                 changed = true
             }
         }
+        let presentLine = s.presentTelemetry?.hudLine()
+        if presentLine != s.presentHud {
+            s.presentHud = presentLine
+            changed = true
+        }
         tx.wakeAfter(0.25)
     }
     return changed
@@ -203,6 +319,10 @@ private func bentoHud(_ s: MotionBentoState) -> El<MotionBentoState> {
         .z(1)
     for line in s.hudLines {
         let label: El<MotionBentoState> = text(line).font(bentoNums(11.0, 500.0).mono()).color(bentoColor(ChaosColor.text2))
+        lines = lines.child(label)
+    }
+    if let present = s.presentHud {
+        let label: El<MotionBentoState> = text(present).font(bentoNums(11.0, 500.0).mono()).color(bentoColor(ChaosColor.accent))
         lines = lines.child(label)
     }
     return lines
@@ -290,7 +410,15 @@ public enum RuneMotionBentoApp {
         config: ChaosConfig = ChaosConfig(),
         arguments: [String] = []
     ) -> App<MotionBentoState> {
-        let scripted = arguments.contains("--script")
+        var presentTimes = false
+        let filteredArgs = arguments.filter { arg in
+            if arg == "--present-times" {
+                presentTimes = true
+                return false
+            }
+            return true
+        }
+        let scripted = filteredArgs.contains("--script")
         var meter = ChaosMeter(framework: "rune", refreshHz: 120.0)
         meter.note("work", "update_ms + encode_ms: events, poll, view, layout, paint, upload and encode, to submit")
         meter.note("build", "update_ms: events, poll, view, layout and paint")
@@ -298,16 +426,17 @@ public enum RuneMotionBentoApp {
         meter.note("seed", "\(config.seed)")
         meter.note("mode", config.naive ? "naive" : "idiomatic")
         let sharedMeter = SharedMeterBox(meter)
+        let sharedPresent = presentTimes ? SharedPresentBox() : nil
 
-        return App<MotionBentoState>(
+        var app = App<MotionBentoState>(
             title: "Motion bento",
             size: Vec2(ChaosGrid.width, ChaosGrid.height),
             minSize: Vec2(ChaosGrid.width, ChaosGrid.height),
             dark: true,
-            state: MotionBentoState(config: config, scripted: scripted, meter: meter),
+            state: MotionBentoState(config: config, scripted: scripted, meter: meter, presentTelemetry: sharedPresent),
             view: bentoView
         )
-        .args(RunOptions(arguments: arguments))
+        .args(RunOptions(arguments: filteredArgs))
         .poll { state, t, tx in
             sharedMeter.lock.lock()
             state.meter = sharedMeter.meter
@@ -340,7 +469,14 @@ public enum RuneMotionBentoApp {
             sharedMeter.lock.lock()
             sharedMeter.meter.frameWithBuild(at: ContinuousClock.now, workMs: work, buildMs: build)
             sharedMeter.lock.unlock()
+            sharedPresent?.recordEncoded(seq: frame.seq, encodedAt: frame.at, presentsAt: frame.presentsAt)
         }
+        if let sharedPresent {
+            app = app.onFramePresented { presented in
+                sharedPresent.recordPresented(seq: presented.seq, presentedAt: presented.presentedAt)
+            }
+        }
+        return app
     }
 
     public static func main() throws {

@@ -19,7 +19,7 @@ struct RemainingExampleParityTests {
         let board = Clipboard(kind: .memory)
         let rt = Runtime<RichClipboardState>(
             state: RichClipboardState(clipboard: board),
-            viewport: Vec2(560, 420),
+            viewport: Vec2(560, 620),
             pixelScale: 2.0,
             systemDark: true,
             view: richClipboardView
@@ -57,7 +57,7 @@ struct RemainingExampleParityTests {
         let board = Clipboard(kind: .memory)
         let rt = Runtime<RichClipboardState>(
             state: RichClipboardState(clipboard: board),
-            viewport: Vec2(560, 420),
+            viewport: Vec2(560, 620),
             pixelScale: 2.0,
             systemDark: true,
             view: richClipboardView

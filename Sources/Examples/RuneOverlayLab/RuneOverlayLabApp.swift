@@ -80,6 +80,63 @@ public struct PickerState: Sendable {
     }
 }
 
+public struct OverlayLabEdgeSlot: Sendable, Equatable {
+    public let label: String
+    public let edge: ScreenEdge
+    public let align: OverlayAlign
+    public let margin: Float
+    public let inset: Float
+
+    public init(label: String, edge: ScreenEdge, align: OverlayAlign, margin: Float, inset: Float) {
+        self.label = label
+        self.edge = edge
+        self.align = align
+        self.margin = margin
+        self.inset = inset
+    }
+}
+
+public final class LabWindowBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: WindowHandle?
+
+    public init() {}
+
+    public func set(_ handle: WindowHandle) {
+        lock.lock()
+        self.handle = handle
+        lock.unlock()
+    }
+
+    public func get() -> WindowHandle? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handle
+    }
+}
+
+public struct NativeWindowState: Sendable {
+    public var excludeFromCapture: Bool = true
+    public var undecoratedShadow: Bool = true
+    public var noActivate: Bool = false
+    public var toolWindow: Bool = false
+    public var windowBox: LabWindowBox = LabWindowBox()
+
+    public init(
+        excludeFromCapture: Bool = true,
+        undecoratedShadow: Bool = true,
+        noActivate: Bool = false,
+        toolWindow: Bool = false,
+        windowBox: LabWindowBox = LabWindowBox()
+    ) {
+        self.excludeFromCapture = excludeFromCapture
+        self.undecoratedShadow = undecoratedShadow
+        self.noActivate = noActivate
+        self.toolWindow = toolWindow
+        self.windowBox = windowBox
+    }
+}
+
 public struct PillState: Sendable {
     public var expanded: Bool = false
     public var inputMode: OverlayInput = .regions
@@ -88,7 +145,14 @@ public struct PillState: Sendable {
     public var dragStartOffset: Vec2 = .zero
     public var pointerPos: Vec2 = Vec2(130, 32)
     public var pickerActive: Bool = false
+    public var edgeSlot: Int = 0
+    public var hovered: String = ""
+    public var workArea: String = ""
+    public var candidates: Bool = false
+    public var candidateStep: Int = 0
     public var onShowPicker: LabActionBox = LabActionBox()
+    public var onCycleEdge: LabActionBox = LabActionBox()
+    public var onInjectPointer: LabActionBox = LabActionBox()
 
     public init(
         expanded: Bool = false,
@@ -97,7 +161,14 @@ public struct PillState: Sendable {
         offset: Vec2 = .zero,
         pointerPos: Vec2 = Vec2(130, 32),
         pickerActive: Bool = false,
-        onShowPicker: LabActionBox = LabActionBox()
+        edgeSlot: Int = 0,
+        hovered: String = "",
+        workArea: String = "",
+        candidates: Bool = false,
+        candidateStep: Int = 0,
+        onShowPicker: LabActionBox = LabActionBox(),
+        onCycleEdge: LabActionBox = LabActionBox(),
+        onInjectPointer: LabActionBox = LabActionBox()
     ) {
         self.expanded = expanded
         self.inputMode = inputMode
@@ -106,7 +177,14 @@ public struct PillState: Sendable {
         self.dragStartOffset = offset
         self.pointerPos = pointerPos
         self.pickerActive = pickerActive
+        self.edgeSlot = edgeSlot
+        self.hovered = hovered
+        self.workArea = workArea
+        self.candidates = candidates
+        self.candidateStep = candidateStep
         self.onShowPicker = onShowPicker
+        self.onCycleEdge = onCycleEdge
+        self.onInjectPointer = onInjectPointer
     }
 }
 
@@ -123,12 +201,15 @@ public struct LabSceneState: Sendable {
         case pill
         case picker
         case underlay
+        case candidates
+        case nativeWindow
     }
 
     public var mode: Mode = .pill
     public var pill: PillState = PillState()
     public var picker: PickerState = PickerState(bounds: Vec2(460, 320), underlay: false)
     public var underlay: UnderlayState = UnderlayState()
+    public var nativeWindow: NativeWindowState = NativeWindowState()
 
     public init() {}
 }
@@ -198,6 +279,33 @@ public final class LabController: @unchecked Sendable {
         pill.update { $0.expanded = expanded }
     }
 
+    public func cycleEdge() {
+        pill.update { state in
+            state.edgeSlot = (state.edgeSlot + 1) % RuneOverlayLabApp.edgeSlots.count
+            let slot = RuneOverlayLabApp.edgeSlots[state.edgeSlot]
+            state.hovered = state.workArea.isEmpty ? slot.label : "\(slot.label) · \(state.workArea)"
+        }
+        let idx = pill.runtime.state.edgeSlot % RuneOverlayLabApp.edgeSlots.count
+        let slot = RuneOverlayLabApp.edgeSlots[idx]
+        pill.setPlacement(.edge(slot.edge, margin: slot.margin, align: slot.align, inset: slot.inset))
+    }
+
+    public func injectPointerDemo() {
+        pill.update { $0.hovered = "Injecting cross-thread pointer sweep..." }
+        let handle = pill
+        Thread.detachNewThread {
+            let steps: [(Float, Float)] = [(120.0, 68.0), (220.0, 68.0), (340.0, 68.0)]
+            for (x, y) in steps {
+                handle.sendPointer(.move(x: x, y: y))
+                Thread.sleep(forTimeInterval: 0.09)
+            }
+            let (x, y) = steps[2]
+            handle.sendPointer(.down(x: x, y: y, button: .primary))
+            handle.sendPointer(.up(x: x, y: y, button: .primary))
+            handle.sendPointer(.leave)
+        }
+    }
+
     public func handleCommand(_ rawCommand: String) -> String {
         let cmd = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch cmd {
@@ -241,6 +349,137 @@ public final class LabController: @unchecked Sendable {
 
 @main
 public enum RuneOverlayLabApp {
+    public static let blueColor = Color(r: 0.25, g: 0.55, b: 1.0, a: 1.0)
+    public static let darkColor = Color(r: 0.055, g: 0.065, b: 0.085, a: 0.97)
+
+    public static let edgeSlots: [OverlayLabEdgeSlot] = [
+        OverlayLabEdgeSlot(label: "Top · Center", edge: .top, align: .center, margin: 40.0, inset: 0.0),
+        OverlayLabEdgeSlot(label: "Top · Start", edge: .top, align: .start, margin: 16.0, inset: 16.0),
+        OverlayLabEdgeSlot(label: "Top · End", edge: .top, align: .end, margin: 16.0, inset: 16.0),
+        OverlayLabEdgeSlot(label: "Bottom · Start", edge: .bottom, align: .start, margin: 16.0, inset: 16.0),
+        OverlayLabEdgeSlot(label: "Bottom · Center", edge: .bottom, align: .center, margin: 40.0, inset: 0.0),
+        OverlayLabEdgeSlot(label: "Bottom · End", edge: .bottom, align: .end, margin: 16.0, inset: 16.0),
+    ]
+
+    public static let candidateSets: [[String]] = [
+        ["1. hi", "2. ok"],
+        ["1. candidate", "2. completion", "3. composition", "4. confirm"],
+        [
+            "1. Short",
+            "2. A much longer candidate entry that wraps cleanly inside max_size",
+            "3. Multi-monitor DPI fit",
+            "4. CPU & GPU parity",
+            "5. Click to cycle",
+        ],
+    ]
+
+    public static func formatWorkArea(_ display: DisplayInfo) -> String {
+        let ((wx, wy), (ww, wh)) = display.workArea()
+        let ((dx, dy), (dw, dh)) = (display.position, display.size)
+        return "work_area (\(wx),\(wy)) \(ww)×\(wh) / display (\(dx),\(dy)) \(dw)×\(dh)"
+    }
+
+    public static func dragHandle<State>() -> El<State> {
+        func dot() -> El<State> {
+            el().size(3, 3).rounded(1.5).bg(Color.white.alpha(0.55))
+        }
+        return row()
+            .key("drag-handle")
+            .label("Drag overlay")
+            .hit(true)
+            .windowDrag()
+            .cursor(.grab)
+            .p(8)
+            .gap(3)
+            .rounded(14)
+            .center()
+            .child(col().gap(3).child(dot()).child(dot()).child(dot()))
+            .child(col().gap(3).child(dot()).child(dot()).child(dot()))
+    }
+
+    public static func renderNativeWindow<State>(
+        _ s: NativeWindowState,
+        mutate: @escaping (@escaping (inout NativeWindowState) -> Void, inout State) -> Void
+    ) -> El<State> {
+        let captureLabel = s.excludeFromCapture ? "Capture: Excluded" : "Capture: Visible"
+        let flags = "borderless · undecorated_shadow=\(s.undecoratedShadow) · no_activate=\(s.noActivate) · tool_window=\(s.toolWindow)"
+        let titleBar: El<State> = row()
+            .wFull()
+            .gap(8)
+            .itemsCenter()
+            .child(
+                el()
+                    .key("window-drag")
+                    .grow(1)
+                    .windowDrag()
+                    .child(text("Native window · WindowsWindowOptions + exclude_from_capture").color(.white))
+            )
+            .child(
+                el()
+                    .key("close-window")
+                    .hit(true)
+                    .p(6)
+                    .rounded(8)
+                    .bg(blueColor.alpha(0.16))
+                    .label("Close window")
+                    .child(text("×").color(.white))
+                    .onClick { _, tx in tx.requestQuit() }
+            )
+        let toggleBtn: El<State> = el()
+            .key("toggle-capture")
+            .hit(true)
+            .p(10)
+            .rounded(12)
+            .bg(blueColor.alpha(0.22))
+            .label(captureLabel)
+            .child(text(captureLabel).color(.white))
+            .onClick { state in
+                var nextExclude = true
+                var box: LabWindowBox?
+                mutate({ nw in
+                    nw.excludeFromCapture.toggle()
+                    nextExclude = nw.excludeFromCapture
+                    box = nw.windowBox
+                }, &state)
+                box?.get()?.setExcludeFromCapture(nextExclude)
+                RuneStandardIO.error("overlay-lab window exclude_from_capture=\(nextExclude)\n")
+            }
+        return col()
+            .key("native-window-root")
+            .sizeFull()
+            .bg(darkColor)
+            .p(20)
+            .gap(12)
+            .child(titleBar)
+            .child(text(flags).color(blueColor))
+            .child(row().gap(8).child(toggleBtn))
+    }
+
+    public static func renderCandidates<State>(
+        _ s: PillState,
+        rendererKind: RendererKind = .gpu,
+        mutate: @escaping (@escaping (inout PillState) -> Void, inout State) -> Void
+    ) -> El<State> {
+        let items = candidateSets[s.candidateStep % candidateSets.count]
+        let mode = rendererKind == .cpu ? "CPU" : "GPU"
+        var card: El<State> = col()
+            .key("candidates-card")
+            .hit(true)
+            .p(10)
+            .gap(4)
+            .rounded(10)
+            .bg(darkColor)
+            .border(1, blueColor.alpha(0.45))
+            .onClick { state in
+                mutate({ $0.candidateStep = ($0.candidateStep + 1) % candidateSets.count }, &state)
+            }
+            .child(text("Candidates (\(mode) · click to resize)").color(blueColor))
+        for line in items {
+            card = card.child(text(line).wrap(.wrap).color(.white))
+        }
+        return card
+    }
+
     public static func currentDisplays() -> [DisplayInfo] {
         #if os(macOS)
         let screens = NSScreen.screens
@@ -349,11 +588,15 @@ public enum RuneOverlayLabApp {
 
     public static func renderPill<State>(
         _ s: PillState,
+        rendererKind: RendererKind = .gpu,
         mutate: @escaping (@escaping (inout PillState) -> Void, inout State) -> Void
     ) -> El<State> {
+        if s.candidates {
+            return renderCandidates(s, rendererKind: rendererKind, mutate: mutate)
+        }
         let t = Tok.theme(dark: true)
-        let cardW: Float = s.expanded ? 286 : 220
-        let cardH: Float = s.expanded ? 124 : 50
+        let cardW: Float = s.expanded ? 390 : 320
+        let cardH: Float = s.expanded ? 128 : 68
         let modeBadge: String
         switch s.inputMode {
         case .regions: modeBadge = "HIT-ONLY"
@@ -364,18 +607,74 @@ public enum RuneOverlayLabApp {
 
         let header: El<State> = row()
             .wFull()
+            .gap(6)
             .itemsCenter()
             .justifyBetween()
-            .child(text("Overlay Lab").font(Tok.Typography.label).color(t.text))
             .child(
                 row()
-                    .key("mode-badge")
-                    .px(8)
-                    .h(22)
-                    .center()
-                    .rounded(999)
-                    .bg(Tok.accent(0, dark: true).alpha(0.2))
-                    .child(text(modeBadge).size(11).color(t.text))
+                    .gap(6)
+                    .itemsCenter()
+                    .child(dragHandle())
+                    .child(text("Overlay Lab").font(Tok.Typography.label).color(t.text))
+            )
+            .child(
+                row()
+                    .gap(4)
+                    .itemsCenter()
+                    .child(
+                        row()
+                            .key("Inject")
+                            .role(.button)
+                            .label("Inject")
+                            .hit(true)
+                            .px(6)
+                            .h(22)
+                            .center()
+                            .rounded(8)
+                            .bg(blueColor.alpha(0.16))
+                            .onClick { state in
+                                var box: LabActionBox?
+                                mutate({ p in
+                                    p.hovered = "Inject"
+                                    box = p.onInjectPointer
+                                }, &state)
+                                box?.call()
+                            }
+                            .child(text("Inject").size(11).color(.white))
+                    )
+                    .child(
+                        row()
+                            .key("Edge")
+                            .role(.button)
+                            .label("Edge")
+                            .hit(true)
+                            .px(6)
+                            .h(22)
+                            .center()
+                            .rounded(8)
+                            .bg(blueColor.alpha(0.16))
+                            .onClick { state in
+                                var box: LabActionBox?
+                                mutate({ p in
+                                    p.edgeSlot = (p.edgeSlot + 1) % edgeSlots.count
+                                    let slot = edgeSlots[p.edgeSlot]
+                                    p.hovered = p.workArea.isEmpty ? slot.label : "\(slot.label) · \(p.workArea)"
+                                    box = p.onCycleEdge
+                                }, &state)
+                                box?.call()
+                            }
+                            .child(text("Edge").size(11).color(.white))
+                    )
+                    .child(
+                        row()
+                            .key("mode-badge")
+                            .px(8)
+                            .h(22)
+                            .center()
+                            .rounded(999)
+                            .bg(Tok.accent(0, dark: true).alpha(0.2))
+                            .child(text(modeBadge).size(11).color(t.text))
+                    )
             )
 
         var card: El<State> = col()
@@ -479,7 +778,15 @@ public enum RuneOverlayLabApp {
             card = card.child(collapsedRow)
         }
 
-        let canvas: El<State> = el()
+        let baseStatus = !s.hovered.isEmpty ? s.hovered : s.workArea
+        let statusLine: String
+        if rendererKind == .cpu {
+            statusLine = baseStatus.isEmpty ? "CPU layered" : "CPU layered · \(baseStatus)"
+        } else {
+            statusLine = baseStatus
+        }
+
+        var canvas: El<State> = el()
             .key("pill-canvas")
             .sizeFull()
             .bg(.transparent)
@@ -488,6 +795,16 @@ public enum RuneOverlayLabApp {
                 tx.liveOnly()
             }
             .child(card)
+
+        if !statusLine.isEmpty {
+            canvas = canvas.child(
+                text(statusLine)
+                    .key("pill-status")
+                    .pin(top: max(8, 24 + s.offset.y) + cardH + 6, left: max(8, 24 + s.offset.x))
+                    .size(11)
+                    .color(blueColor)
+            )
+        }
 
         return canvas
     }
@@ -505,15 +822,22 @@ public enum RuneOverlayLabApp {
     }
 
     public static func pillView(_ s: PillState, _ cx: inout Cx<PillState>) -> El<PillState> {
-        renderPill(s) { edit, state in
+        renderPill(s, rendererKind: cx.rendererKind()) { edit, state in
+            edit(&state)
+        }
+    }
+
+    public static func nativeWindowView(_ s: NativeWindowState, _ cx: inout Cx<NativeWindowState>) -> El<NativeWindowState> {
+        renderNativeWindow(s) { edit, state in
             edit(&state)
         }
     }
 
     public static func sceneView(_ s: LabSceneState, _ cx: inout Cx<LabSceneState>) -> El<LabSceneState> {
+        let kind = cx.rendererKind()
         switch s.mode {
         case .pill:
-            return renderPill(s.pill) { edit, state in
+            return renderPill(s.pill, rendererKind: kind) { edit, state in
                 edit(&state.pill)
             }
         case .picker:
@@ -524,7 +848,63 @@ public enum RuneOverlayLabApp {
             return renderUnderlay(s.underlay) { edit, state in
                 edit(&state.underlay)
             }
+        case .candidates:
+            return renderCandidates(s.pill, rendererKind: kind) { edit, state in
+                edit(&state.pill)
+            }
+        case .nativeWindow:
+            return renderNativeWindow(s.nativeWindow) { edit, state in
+                edit(&state.nativeWindow)
+            }
         }
+    }
+
+    public static func makeNativeWindowSpecs(
+        excludeFromCapture: Bool = ProcessInfo.processInfo.environment["OVERLAY_LAB_INCLUDE_IN_CAPTURE"] == nil,
+        noActivate: Bool = ProcessInfo.processInfo.environment["OVERLAY_LAB_NO_ACTIVATE"] != nil,
+        toolWindow: Bool = ProcessInfo.processInfo.environment["OVERLAY_LAB_TOOL_WINDOW"] != nil,
+        autoQuitSeconds: Double? = ProcessInfo.processInfo.environment["OVERLAY_LAB_SECONDS"].flatMap(Double.init)
+    ) -> [AnyWindowSpec] {
+        let windowBox = LabWindowBox()
+        var app = App<NativeWindowState>(
+            title: "Overlay lab native window",
+            size: Vec2(480, 180),
+            dark: true,
+            state: NativeWindowState(
+                excludeFromCapture: excludeFromCapture,
+                undecoratedShadow: true,
+                noActivate: noActivate,
+                toolWindow: toolWindow,
+                windowBox: windowBox
+            ),
+            view: nativeWindowView
+        )
+        let handle = app.handle()
+        if let seconds = autoQuitSeconds, seconds > 0 {
+            app = app.setup { _ in
+                Thread.detachNewThread {
+                    Thread.sleep(forTimeInterval: seconds)
+                    handle.quit()
+                }
+            }
+        }
+        let configured = WindowOptions(alwaysOnTop: true, borderless: true)
+            .windows(
+                WindowsWindowOptions(
+                    noActivate: noActivate,
+                    toolWindow: toolWindow,
+                    undecoratedShadow: true
+                )
+            )
+        return [
+            AppWindowSpec.fromApp(app)
+                .configuredOptions(configured)
+                .excludeFromCapture(excludeFromCapture)
+                .onCreated { windowHandle in
+                    windowBox.set(windowHandle)
+                }
+                .boxed()
+        ]
     }
 
     public static func makeUnderlayWindows(
@@ -553,7 +933,8 @@ public enum RuneOverlayLabApp {
                     level: 24,
                     collectionBehavior: 1 | 16 | 64 | 256,
                     excludeFromCapture: true
-                )
+                ),
+                windows: WindowsWindowOptions(undecoratedShadow: true)
             )
         } else {
             configured = ConfiguredWindowOptions(options: baseOptions)
@@ -577,23 +958,30 @@ public enum RuneOverlayLabApp {
             }
         }
 
-        return [
-            AppWindowSpec.fromApp(app)
-                .configuredOptions(configured)
-                .boxed()
-        ]
+        var window = AppWindowSpec.fromApp(app)
+            .configuredOptions(configured)
+        if nativeWindow {
+            window = window.excludeFromCapture(true)
+        }
+        return [window.boxed()]
     }
 
     public static func makeLab(
         displays: [DisplayInfo] = currentDisplays(),
         excludeFromCapture: Bool = ProcessInfo.processInfo.environment["OVERLAY_LAB_INCLUDE_IN_CAPTURE"] == nil,
         underlay: Bool = ProcessInfo.processInfo.environment["OVERLAY_LAB_UNDERLAY"] != nil,
+        cpuOverlay: Bool = false,
+        candidatesMode: Bool = false,
         onQuit: (() -> Void)? = nil
     ) -> LabController {
         let resolvedDisplays = displays.isEmpty ? [DisplayInfo()] : displays
+        let overlayRenderer: RendererKind = cpuOverlay ? .cpu : .gpu
         var pickerBox: [OverlayHandle<PickerState>] = []
         var pillHandleRef: OverlayHandle<PillState>? = nil
         let showPickerAction = LabActionBox()
+        let cycleEdgeAction = LabActionBox()
+        let injectPointerAction = LabActionBox()
+        let primaryWorkArea = (resolvedDisplays.first(where: \.primary) ?? resolvedDisplays.first).map(formatWorkArea) ?? ""
 
         let pillOptions = OverlayOptions(
             placement: .edge(.top, margin: 40),
@@ -606,27 +994,42 @@ public enum RuneOverlayLabApp {
             prewarm: true,
             interactive: true
         )
-        let pillConfigured = OverlaySpec<PillState>(
+        var pillConfigured = OverlaySpec<PillState>(
             name: "Rune pill",
-            size: Vec2(340, 180),
+            size: candidatesMode ? .zero : Vec2(340, 180),
             edge: .top,
             margin: 40,
             interactive: true,
             options: pillOptions,
-            makeState: { PillState(onShowPicker: showPickerAction) },
+            makeState: {
+                PillState(
+                    workArea: primaryWorkArea,
+                    candidates: candidatesMode,
+                    onShowPicker: showPickerAction,
+                    onCycleEdge: cycleEdgeAction,
+                    onInjectPointer: injectPointerAction
+                )
+            },
             view: pillView
         )
         .configured(pillOptions)
+        .renderer(overlayRenderer)
         .onCreated { created in
             RuneStandardIO.error(
                 "overlay-lab pill created (windowNumber: \(String(describing: created.windowNumber)), captureExclusion: \(created.capabilities.captureExclusion))\n"
             )
+        }
+        if candidatesMode {
+            pillConfigured = pillConfigured.sizing(.fit).maxSize((420.0, 320.0))
         }
 
         let pillHandle = pillConfigured.makeHandle()
         pillHandleRef = pillHandle
 
         for (idx, display) in resolvedDisplays.enumerated() {
+            RuneStandardIO.error(
+                "overlay-lab display \(String(describing: display.name)) \(formatWorkArea(display)) scale=\(display.scale)\n"
+            )
             let bounds = Vec2(Float(max(1, display.size.0)), Float(max(1, display.size.1)))
             let displayName = display.name ?? "Display \(idx + 1)"
             let displayTarget: DisplayTarget = display.id.map { .id($0) } ?? .index(idx)
@@ -657,6 +1060,7 @@ public enum RuneOverlayLabApp {
                 view: pickerView
             )
             .configured(opts)
+            .renderer(overlayRenderer)
             .onCreated { created in
                 RuneStandardIO.error(
                     "overlay-lab picker-\(idx) created (windowNumber: \(String(describing: created.windowNumber)), captureExclusion: \(created.capabilities.captureExclusion))\n"
@@ -687,6 +1091,12 @@ public enum RuneOverlayLabApp {
         showPickerAction.set { [weak controller] in
             controller?.showPicker(updatePillState: false)
         }
+        cycleEdgeAction.set { [weak controller] in
+            controller?.cycleEdge()
+        }
+        injectPointerAction.set { [weak controller] in
+            controller?.injectPointerDemo()
+        }
         return controller
     }
 
@@ -695,6 +1105,8 @@ public enum RuneOverlayLabApp {
     ) -> App<LabSceneState> {
         let parsed = ToolingArgs.parse(arguments)
         let isHeadless = parsed.isHeadlessRequested
+        let cpuOverlay = arguments.contains("--cpu")
+        let candidatesMode = arguments.contains("--candidates")
         let env = ProcessInfo.processInfo.environment
         let excludeFromCapture = env["OVERLAY_LAB_INCLUDE_IN_CAPTURE"] == nil
         let underlay = env["OVERLAY_LAB_UNDERLAY"] != nil
@@ -725,6 +1137,8 @@ public enum RuneOverlayLabApp {
                     displays: currentDisplays(),
                     excludeFromCapture: excludeFromCapture,
                     underlay: underlay,
+                    cpuOverlay: cpuOverlay,
+                    candidatesMode: candidatesMode,
                     onQuit: { commands.quit() }
                 )
                 retainer.hold(lab)
@@ -789,6 +1203,31 @@ public enum RuneOverlayLabApp {
                 s.mode = .pill
                 s.pill = PillState(expanded: false, inputMode: .regions, clickCount: 0, offset: Vec2(18, 12))
             }
+            .scene("work-area") { s, _ in
+                s.mode = .pill
+                s.pill = PillState(
+                    expanded: false,
+                    inputMode: .regions,
+                    edgeSlot: 5,
+                    workArea: "Bottom · End · work_area (0,0) 1920×1032 / display (0,0) 1920×1080"
+                )
+            }
+            .scene("pointer-inject") { s, _ in
+                s.mode = .pill
+                s.pill = PillState(
+                    expanded: false,
+                    inputMode: .regions,
+                    hovered: "Injected · OverlayHandle::screen_to_local + send_pointer"
+                )
+            }
+            .scene("candidates") { s, _ in
+                s.mode = .candidates
+                s.pill = PillState(candidates: true, candidateStep: 2)
+            }
+            .scene("native-window") { s, _ in
+                s.mode = .nativeWindow
+                s.nativeWindow = NativeWindowState(excludeFromCapture: true, undecoratedShadow: true)
+            }
     }
 
     private static func startControlSocket(at path: String, lab: LabController) {
@@ -844,6 +1283,10 @@ public enum RuneOverlayLabApp {
         let parsed = ToolingArgs.parse(args)
         if !parsed.isHeadlessRequested, ProcessInfo.processInfo.environment["OVERLAY_LAB_UNDERLAY"] != nil {
             try RuneMultiWindow.runWindows(makeUnderlayWindows(), arguments: args)
+            return
+        }
+        if !parsed.isHeadlessRequested, ProcessInfo.processInfo.environment["OVERLAY_LAB_NATIVE_WINDOW"] != nil {
+            try RuneMultiWindow.runWindows(makeNativeWindowSpecs(), arguments: args)
             return
         }
         let app = makeApp(arguments: args)

@@ -122,6 +122,17 @@ enum RuneLabApp {
                 s.vals[LabScene.lens.idx][i] = 1.0
             }
         }
+        .scene("lens-veil") { s, _ in
+            s.scene = .lens
+            let setKnob: (inout [Float], String, Float) -> Void = { vals, id, v in
+                if let i = knobSpecs(for: .lens).firstIndex(where: { $0.id == id }) {
+                    vals[i] = v
+                }
+            }
+            setKnob(&s.vals[LabScene.lens.idx], "frost", 1.0)
+            setKnob(&s.vals[LabScene.lens.idx], "frost_sigma", 28.0)
+            setKnob(&s.vals[LabScene.lens.idx], "veil", 0.6)
+        }
         .scene("extras") { s, _ in s.scene = .extras }
         .scene("motion-thrown") { s, _ in
             s.scene = .motion

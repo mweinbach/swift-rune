@@ -34,6 +34,98 @@ func buttonIcon(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<Ga
     )
 }
 
+func buttonShortcuts(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    col()
+        .gap(12.0)
+        .child(
+            galleryFlex(12.0)
+                .child(Button<GalleryState>(key: "sc-save", "Save").shortcut("cmd+s").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-end", "End it now").variant(.contrast).shortcut("⏎").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-submit", "Submit").variant(.submit).shortcut("cmd+enter").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-end-run", "End run").variant(.danger).shortcut("cmd+d").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-retry", "Retry").variant(.warning).shortcut("cmd+r").showShortcut().build(k))
+        )
+        .child(
+            galleryFlex(12.0)
+                .child(Button<GalleryState>(key: "sc-new", "New").leadingIcon(OpenCodeIcons.plus).variant(.outline).shortcut("cmd+n").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-stay", "Stay").variant(.ghost).shortcut("esc").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-edit", "Edit").variant(.ghostMuted).shortcut("E").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-more", "More").variant(.ghostFaint).shortcut("M").showShortcut().build(k))
+                .child(Button<GalleryState>(key: "sc-dis", "Disabled").shortcut("cmd+k").showShortcut().disabled(true).build(k))
+        )
+}
+
+func buttonFocus(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let last = s.picked("btn-focus", "None")
+    let kbdOnly: El<GalleryState> = col()
+        .gap(8.0)
+        .itemsStart()
+        .child(text("El::keyboard_focus_only()").font(k.ty.uiMedium).color(k.c.textBase))
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button<GalleryState>("Toolbar action")
+                        .variant(.contrast)
+                        .onPress { $0.pick["btn-focus"] = "Toolbar action" }
+                        .build(k)
+                        .key("kbd-only-btn")
+                        .keyboardFocusOnly()
+                )
+                .child(
+                    Button<GalleryState>("Normal button")
+                        .variant(.outline)
+                        .onPress { $0.pick["btn-focus"] = "Normal button" }
+                        .build(k)
+                        .key("normal-focus-btn")
+                )
+        )
+        .child(
+            text("Last pressed: \(last) — click Toolbar action without taking focus; Tab visits both.")
+                .font(k.ty.small)
+                .color(k.c.textMuted)
+        )
+    let ringRadii: El<GalleryState> = col()
+        .gap(8.0)
+        .itemsStart()
+        .child(text("El::focus_ring_radius(f32)").font(k.ty.uiMedium).color(k.c.textBase))
+        .child(
+            row()
+                .gap(12.0)
+                .child(
+                    Button<GalleryState>("Pill ring")
+                        .variant(.contrast)
+                        .build(k)
+                        .key("pill-ring-btn")
+                        .rounded(999.0)
+                        .focusRingRadius(999.0)
+                )
+                .child(
+                    Button<GalleryState>("4pt box, 8pt ring")
+                        .variant(.outline)
+                        .build(k)
+                        .key("row-ring-btn")
+                        .rounded(4.0)
+                        .focusRing(2.0, offset: 2.0, k.c.borderFocus)
+                        .focusRingRadius(8.0)
+                )
+                .child(
+                    Button<GalleryState>("Square ring (0pt)")
+                        .variant(.outline)
+                        .build(k)
+                        .key("square-ring-btn")
+                        .rounded(6.0)
+                        .focusRingRadius(0.0)
+                )
+        )
+        .child(
+            text("Tab through these buttons to compare pill, 8pt and square focus rings.")
+                .font(k.ty.small)
+                .color(k.c.textMuted)
+        )
+    return col().gap(20.0).itemsStart().child(kbdOnly).child(ringRadii)
+}
+
 func buttonAllStates(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
     let variants: [(String, ButtonVariant)] = [
         ("neutral", .neutral), ("danger", .danger), ("contrast", .primary), ("submit", .accent), ("ghost", .ghost),
@@ -252,4 +344,132 @@ func radioStates(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El
                 )
                 .child(text("Pick one option.").font(k.ty.small).color(k.c.danger.fg))
         )
+}
+
+func radioSurfaces(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    func column(_ label: String, _ surface: RadioSurface) -> El<GalleryState> {
+        col()
+            .gap(20.0)
+            .child(
+                RadioGroup<GalleryState>()
+                    .label(label)
+                    .surface(surface)
+                    .item(RadioItem<GalleryState>(label: "Default", checked: false))
+                    .item(RadioItem<GalleryState>(label: "Selected", checked: true))
+                    .item(RadioItem<GalleryState>(label: "Disabled", checked: false).disabled(true))
+                    .build(k)
+                    .key("rg-\(label)-normal")
+            )
+            .child(
+                RadioGroup<GalleryState>()
+                    .label("Invalid")
+                    .surface(surface)
+                    .invalid(true)
+                    .item(RadioItem<GalleryState>(label: "Invalid", checked: false))
+                    .build(k)
+                    .key("rg-\(label)-invalid")
+            )
+    }
+    return row()
+        .gap(32.0)
+        .itemsStart()
+        .child(column("Base", .base))
+        .child(column("Layer 1", .layer1))
+}
+
+func sliderBasic(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let vol = s.value("slider-vol", default: 50.0)
+    let thumb = s.value("slider-thumb", default: 240.0)
+    let hidden = s.value("slider-hidden", default: 0.65)
+    return col()
+        .gap(16.0)
+        .child(
+            row().gap(12.0).itemsCenter()
+                .child(
+                    Slider<GalleryState>("slider-vol", value: vol)
+                        .range(0.0...100.0)
+                        .label("Volume")
+                        .valueText(String(format: "%.0f%%", vol))
+                        .onChange { state, v, _ in state.setValue("slider-vol", v) }
+                        .build(k)
+                )
+                .child(galleryCaption(k, String(format: "%.0f%%", vol)).w(44.0))
+        )
+        .child(
+            row().gap(12.0).itemsCenter()
+                .child(
+                    Slider<GalleryState>("slider-thumb", value: thumb)
+                        .range(160.0...420.0)
+                        .step(20.0)
+                        .label("Thumbnail size")
+                        .valueText(String(format: "%.0f px", thumb))
+                        .onChange { state, v, _ in state.setValue("slider-thumb", v) }
+                        .build(k)
+                )
+                .child(galleryCaption(k, String(format: "%.0f px", thumb)).w(52.0))
+        )
+        .child(
+            row().gap(12.0).itemsCenter()
+                .child(galleryCaption(k, "Hidden label").w(88.0))
+                .child(
+                    Slider<GalleryState>("slider-hidden", value: hidden)
+                        .label("Hidden label")
+                        .hideLabel()
+                        .onChange { state, v, _ in state.setValue("slider-hidden", v) }
+                        .build(k)
+                )
+        )
+}
+
+func sliderSizes(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let sizes: [(String, ControlSize)] = [
+        ("Mini", .mini),
+        ("Small", .small),
+        ("Regular", .regular),
+        ("Large", .large),
+        ("Extra large", .extraLarge),
+    ]
+    var out: El<GalleryState> = col().gap(12.0)
+    for (name, size) in sizes {
+        let key = "slider-size-\(name)"
+        let v = s.value(key, default: 0.5)
+        out = out.child(
+            row().gap(12.0).itemsCenter()
+                .child(galleryCaption(k, name).w(80.0))
+                .child(
+                    Slider<GalleryState>(key, value: v)
+                        .controlSize(size)
+                        .label(name)
+                        .hideLabel()
+                        .onChange { state, val, _ in state.setValue(key, val) }
+                        .build(k)
+                )
+        )
+    }
+    return out
+}
+
+func sliderStates(_: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let states: [(String, ControlVisualState)] = [
+        ("Default", .rest),
+        ("Hover", .hover),
+        ("Pressed", .pressed),
+        ("Focus", .focus),
+        ("Disabled", .disabled),
+    ]
+    var out: El<GalleryState> = col().gap(12.0)
+    for (name, st) in states {
+        out = out.child(
+            row().gap(12.0).itemsCenter()
+                .child(galleryCaption(k, name).w(80.0))
+                .child(
+                    Slider<GalleryState>("slider-state-\(name.lowercased())", value: 0.55)
+                        .label(name)
+                        .hideLabel()
+                        .state(st)
+                        .build(k)
+                )
+        )
+    }
+    return out
 }

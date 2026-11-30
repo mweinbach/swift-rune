@@ -6,10 +6,10 @@ import Darwin
 #endif
 
 /// Parity port of `crates/rune-kit/examples/layout_text_cost/{main,probe}.rs`:
-/// Benchmarks all 14 layout/text/markdown/virtual-list/memo cases across 13 per-frame
+/// Benchmarks all 15 layout/text/markdown/virtual-list/memo cases across 13 per-frame
 /// phase and census metrics (`stack`, `stack-same`, `list`, `edit`, `md-resize`,
 /// `md-resize-live`, `md-same`, `md-open`, `md-virtual`, `md-beside`, `tree`,
-/// `vlist-resize`, `vlist-resize-live`, `memo-chat`).
+/// `vlist-resize`, `vlist-resize-live`, `memo-chat`, `md-stream`).
 @main
 public enum RuneKitLayoutTextCostApp {
     public static let allCases: [String] = [
@@ -27,6 +27,7 @@ public enum RuneKitLayoutTextCostApp {
         "vlist-resize",
         "vlist-resize-live",
         "memo-chat",
+        "md-stream",
     ]
 
     public static let defaultViewport = Vec2(960, 800)
@@ -100,6 +101,8 @@ public enum RuneKitLayoutTextCostApp {
         public var style: MarkdownStyle
         public var kit: Kit
         public var liveOffset: Live<Vec2>
+        /// `md-stream`'s reply so far, shown as the chat's last row while it streams.
+        public var reply: String?
 
         public init(
             kind: String,
@@ -107,7 +110,8 @@ public enum RuneKitLayoutTextCostApp {
             sections: [String],
             listItems: [String],
             listText: String,
-            dark: Bool = true
+            dark: Bool = true,
+            reply: String? = nil
         ) {
             self.kind = kind
             self.note = note
@@ -123,6 +127,7 @@ public enum RuneKitLayoutTextCostApp {
             self.kit = kit
             self.style = MarkdownStyle.fromKit(kit)
             self.liveOffset = Live(Vec2(0, 0))
+            self.reply = reply
         }
     }
 
@@ -527,7 +532,9 @@ public enum RuneKitLayoutTextCostApp {
                             )
                     )
 
-            case "memo-chat":
+            case "memo-chat", "md-stream":
+                let baseCount = 80
+                let totalCount = baseCount + (s.reply != nil ? 1 : 0)
                 return col()
                     .wFull()
                     .hFull()
@@ -535,19 +542,48 @@ public enum RuneKitLayoutTextCostApp {
                     .p(16)
                     .gap(8)
                     .scroll(stickBottom: true)
-                    .children((0..<80).map { idx in
-                        let selected = idx == s.activeRow
-                        let ver = selected ? s.version : 0
-                        let body = s.sections[idx % max(1, s.sections.count)]
-                        return memo("chat-\(idx)", ChatDeps(version: ver, selected: selected)) {
-                            Card<State>()
-                                .title("Message \(idx)")
-                                .description(selected ? "active v\(ver)" : "settled")
-                                .action(Badge(selected ? "ACTIVE" : "OK").build(k))
-                                .child(MarkdownView<State>(body).render(s.style))
-                                .build(k)
-                        }
-                    })
+                    .child(
+                        col()
+                            .key("chat-rows")
+                            .wFull()
+                            .gap(10)
+                            .growth(GrowthSpec())
+                            .virtualRowsVersion(0)
+                            .virtualRows(
+                                totalCount,
+                                56,
+                                key: { _, idx in idx < baseCount ? "chat-\(idx)" : "reply" },
+                                build: { state, idx in
+                                    if idx < baseCount {
+                                        let selected = idx == state.activeRow && state.kind == "memo-chat"
+                                        let ver = selected ? state.version : 0
+                                        let body = state.sections[idx % max(1, state.sections.count)]
+                                        return memo("chat-\(idx)", ChatDeps(version: ver, selected: selected)) {
+                                            Card<State>()
+                                                .title("Message \(idx)")
+                                                .description(selected ? "active v\(ver)" : "settled")
+                                                .action(Badge(selected ? "ACTIVE" : "OK").build(state.kit))
+                                                .child(MarkdownView<State>(body).render(state.style))
+                                                .build(state.kit)
+                                        }
+                                    } else {
+                                        let replyText = state.reply ?? ""
+                                        return memo("reply", replyText.utf8.count) {
+                                            col()
+                                                .wFull()
+                                                .p(8)
+                                                .rounded(8)
+                                                .bg(Color.white.alpha(0.04))
+                                                .child(
+                                                    MarkdownView<State>(replyText)
+                                                        .streaming(true)
+                                                        .render(state.style)
+                                                )
+                                        }
+                                    }
+                                }
+                            )
+                    )
 
             default:
                 return col()
@@ -616,7 +652,8 @@ public enum RuneKitLayoutTextCostApp {
                 note: note,
                 sections: sections,
                 listItems: listItems,
-                listText: listText
+                listText: listText,
+                reply: name == "md-stream" ? "" : nil
             )
 
             if name == "md-open" {
@@ -661,6 +698,7 @@ public enum RuneKitLayoutTextCostApp {
             }
 
             let iterations = max(1, iterations)
+            var streamOffset = note.startIndex
             for i in 0..<iterations {
                 now += dt
                 switch name {
@@ -681,6 +719,18 @@ public enum RuneKitLayoutTextCostApp {
                     rt.update(at: now) { s, _ in
                         s.activeRow = (s.activeRow + 1) % 80
                         s.version += 1
+                    }
+                case "md-stream":
+                    let utf8 = note.utf8
+                    let rawEnd = utf8.index(streamOffset, offsetBy: 12, limitedBy: utf8.endIndex) ?? utf8.endIndex
+                    var endIdx = rawEnd
+                    while endIdx < note.endIndex && endIdx.samePosition(in: note) == nil {
+                        endIdx = utf8.index(after: endIdx)
+                    }
+                    let piece = String(decoding: utf8[streamOffset..<endIdx], as: UTF8.self)
+                    streamOffset = endIdx
+                    rt.update(at: now) { s, _ in
+                        s.reply = (s.reply ?? "") + piece
                     }
                 default:
                     rt.invalidate()

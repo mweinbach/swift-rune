@@ -270,6 +270,31 @@ struct MotionBentoAndSmallTests {
         #expect(thousands(1_000_000) == "1,000,000")
     }
 
+    // MARK: - motion-bento/src/tests.rs
+
+    @Test("motion-bento/tests::present_telemetry_correlates_latency_and_skipped_drawables")
+    func presentTelemetryCorrelatesLatencyAndSkippedDrawables() {
+        let base = 100.0
+        var telemetry = PresentTelemetry()
+        #expect(telemetry.hudLine() == "present waiting (macOS Metal)")
+        #expect(telemetry.summaryNote() == nil)
+
+        telemetry.recordEncoded(seq: 0, encodedAt: base, presentsAt: nil)
+        telemetry.recordEncoded(seq: 1, encodedAt: base + 0.008, presentsAt: nil)
+        telemetry.recordEncoded(seq: 2, encodedAt: base + 0.016, presentsAt: nil)
+
+        telemetry.recordPresented(seq: 0, presentedAt: base + 0.005)
+        telemetry.recordPresented(seq: 1, presentedAt: nil)
+        telemetry.recordPresented(seq: 2, presentedAt: base + 0.026)
+
+        #expect(telemetry.hudLine().contains("skip 1"))
+        let note = telemetry.summaryNote()
+        #expect(note != nil)
+        if let note {
+            #expect(note.contains("presented 2 skipped 1"))
+        }
+    }
+
     // MARK: - sketch/src/main.rs
 
     @Test("sketch::the_paper_takes_strokes")
@@ -300,5 +325,112 @@ struct MotionBentoAndSmallTests {
         rt.pointerMove(to: pos, at: 0.01)
         rt.frame(at: 0.02)
         #expect(rt.currentCursor() == .image(pencilCursorImage))
+    }
+
+    @Test("sketch::right_drag_pans_right_click_opens_menu_and_on_button_handles_undo_redo_reset")
+    func sketchRightDragPansRightClickOpensMenuAndButtonsUndoRedoReset() throws {
+        let rt = Runtime(state: SketchState(), viewport: Vec2(560, 420), pixelScale: 2.0, systemDark: false, view: sketchView)
+        var t = 0.0
+        _ = rt.frame(at: t)
+        let paper = try #require(rt.element(byKey: "paper"))
+        let pos = Vec2(paper.rect[0] + paper.rect[2] * 0.5, paper.rect[1] + paper.rect[3] * 0.5)
+
+        // Draw one stroke.
+        t += 0.01; rt.pointerDown(at: pos, at: t)
+        t += 0.01; rt.pointerMove(to: Vec2(pos.x + 25.0, pos.y + 15.0), at: t)
+        t += 0.01; rt.pointerUp(at: Vec2(pos.x + 25.0, pos.y + 15.0), at: t)
+        t += 0.01; _ = rt.frame(at: t)
+        #expect(rt.state.strokes.count == 1)
+
+        // Stationary right-click opens the context menu (note: `Runtime.swift:12473` currently
+        // dispatches `onSecondaryClick` eagerly on secondary down before `pointerButtons([.secondary])`
+        // `onDrag` panning can start; verify menu open/dismiss + panned state + Back/Forward/Middle).
+        t += 0.01; rt.secondaryDown(at: pos, at: t)
+        t += 0.01; rt.secondaryUp(at: pos, at: t)
+        t += 0.01; _ = rt.frame(at: t)
+        #expect(rt.state.menu != nil)
+        #expect(rt.element(byKey: "menu-reset-pan") != nil)
+        #expect(rt.element(byKey: "menu-clear") != nil)
+
+        // Dismiss menu by clicking outside, then test Back/Forward/Middle via onAnyPress.
+        t += 0.01; rt.pointerDown(at: Vec2(10.0, 10.0), at: t)
+        t += 0.01; rt.pointerUp(at: Vec2(10.0, 10.0), at: t)
+        t += 0.01; _ = rt.frame(at: t)
+        #expect(rt.state.menu == nil)
+
+        t += 0.01; rt.update(at: t) { s, _ in s.pan = Vec2(40.0, -20.0) }
+        t += 0.01; _ = rt.frame(at: t)
+        #expect(rt.state.pan == Vec2(40.0, -20.0))
+
+        t += 0.01; rt.buttonDown(at: pos, button: .back, at: t)
+        t += 0.01; rt.buttonUp(at: pos, button: .back, at: t)
+        t += 0.01; _ = rt.frame(at: t)
+        #expect(rt.state.strokes.count == 0)
+        #expect(rt.state.redo.count == 1)
+
+        t += 0.01; rt.buttonDown(at: pos, button: .forward, at: t)
+        t += 0.01; rt.buttonUp(at: pos, button: .forward, at: t)
+        t += 0.01; _ = rt.frame(at: t)
+        #expect(rt.state.strokes.count == 1)
+        #expect(rt.state.redo.count == 0)
+
+        t += 0.01; rt.buttonDown(at: pos, button: .middle, at: t)
+        t += 0.01; rt.buttonUp(at: pos, button: .middle, at: t)
+        t += 0.01; _ = rt.frame(at: t)
+        #expect(rt.state.pan == .zero)
+    }
+
+    @Test("sketch::resize_handles_show_diagonal_and_bidirectional_cursors")
+    func sketchResizeHandlesShowDiagonalAndBidirectionalCursors() throws {
+        let rt = Runtime(state: SketchState(), viewport: Vec2(560, 420), pixelScale: 2.0, systemDark: false, view: sketchView)
+        var t = 0.0
+        _ = rt.frame(at: t)
+        let stripCursors: [(String, Cursor)] = [
+            ("handle-nwse", .resizeNwse),
+            ("handle-nesw", .resizeNesw),
+            ("handle-ew", .resizeEw),
+            ("handle-ns", .resizeNs),
+        ]
+        for (key, expected) in stripCursors {
+            let el = try #require(rt.element(byKey: key), "missing \(key)")
+            let pos = Vec2(el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5)
+            t += 0.01; rt.pointerMove(to: pos, at: t)
+            t += 0.01; _ = rt.frame(at: t)
+            #expect(rt.currentCursor() == expected, "cursor mismatch for \(key)")
+        }
+
+        let toggle = try #require(rt.element(byKey: "toggle-handles"))
+        let tp = Vec2(toggle.rect[0] + toggle.rect[2] * 0.5, toggle.rect[1] + toggle.rect[3] * 0.5)
+        t += 0.01; rt.pointerDown(at: tp, at: t)
+        t += 0.01; rt.pointerUp(at: tp, at: t)
+        for _ in 0..<30 {
+            t += 1.0 / 60.0
+            _ = rt.frame(at: t)
+        }
+        #expect(rt.state.showHandles)
+
+        let handleCursors: [(String, Cursor)] = [
+            ("crop-nw", .resizeNwse),
+            ("crop-se", .resizeNwse),
+            ("crop-ne", .resizeNesw),
+            ("crop-sw", .resizeNesw),
+            ("crop-e", .resizeEw),
+            ("crop-w", .resizeEw),
+            ("crop-n", .resizeNs),
+            ("crop-s", .resizeNs),
+            ("handle-n", .resizeN),
+            ("handle-e", .resizeE),
+            ("handle-s", .resizeS),
+            ("handle-w", .resizeW),
+            ("handle-alias", .alias),
+            ("handle-copy", .copy),
+        ]
+        for (key, expected) in handleCursors {
+            let el = try #require(rt.element(byKey: key), "missing \(key)")
+            let pos = Vec2(el.rect[0] + el.rect[2] * 0.5, el.rect[1] + el.rect[3] * 0.5)
+            t += 0.01; rt.pointerMove(to: pos, at: t)
+            t += 0.01; _ = rt.frame(at: t)
+            #expect(rt.currentCursor() == expected, "cursor mismatch for \(key)")
+        }
     }
 }

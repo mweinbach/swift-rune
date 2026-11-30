@@ -131,6 +131,15 @@ private func showcaseTrack(_ s: WebShowcaseState, trackW: Float, _ t: ThemeToken
         .key("track")
         .role(.slider)
         .label("Puck")
+        .rangeValue(Double(s.at), min: 0.0, max: 1.0)
+        .a11yValue("\(Int((s.at * 100.0).rounded()))%")
+        .rangeStep(1.0 / Double(stopCount - 1))
+        .onStep { state, steps, _ in
+            state.at = max(0.0, min(1.0, snapToStop(state.at + Float(steps) / Float(stopCount - 1))))
+        }
+        .onSetValue { state, value, _ in
+            state.at = max(0.0, min(1.0, snapToStop(Float(value))))
+        }
         .size(trackW, puckSize)
         .onPointerDown { state, press, _ in
             state.atBeforeDrag = state.at
