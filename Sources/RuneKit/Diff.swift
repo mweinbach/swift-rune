@@ -760,8 +760,7 @@ public struct FileDiff: Sendable, Equatable {
     /// Line `n` (1-based) of `side` from its stored whole text, returning `nil` when the diff
     /// has no stored whole texts (such as a parsed patch) or `n` is out of bounds (`FileDiff::side_text_line`).
     public func sideTextLine(side: DiffSide, line n: UInt32) -> String? {
-        guard let src = source, n > 0 else { return nil }
-        let idx = Int(n - 1)
+        guard let src = source, n > 0, let idx = Int(exactly: n - 1) else { return nil }
         let primary = side == .old ? src.oldLines : src.newLines
         return primary.indices.contains(idx) ? primary[idx] : nil
     }
@@ -770,17 +769,11 @@ public struct FileDiff: Sendable, Equatable {
     /// whichever whole text the diff has (`FileDiff::context_line`).
     internal func contextLine(old: UInt32, new: UInt32) -> String? {
         guard let src = source else { return nil }
-        if old > 0 {
-            let oi = Int(old - 1)
-            if src.oldLines.indices.contains(oi) {
-                return src.oldLines[oi]
-            }
+        if old > 0, let oi = Int(exactly: old - 1), src.oldLines.indices.contains(oi) {
+            return src.oldLines[oi]
         }
-        if new > 0 {
-            let ni = Int(new - 1)
-            if src.newLines.indices.contains(ni) {
-                return src.newLines[ni]
-            }
+        if new > 0, let ni = Int(exactly: new - 1), src.newLines.indices.contains(ni) {
+            return src.newLines[ni]
         }
         return nil
     }
@@ -1512,8 +1505,9 @@ public struct FileDiff: Sendable, Equatable {
         // Expand each span by `context` and merge overlapping/touching hunks
         var windows: [Range<Int>] = []
         for span in changeSpans {
-            let lo = max(0, span.lowerBound - context)
-            let hi = min(entries.count, span.upperBound + context)
+            let lo = span.lowerBound > context ? span.lowerBound - context : 0
+            let (rawHi, hiOverflow) = span.upperBound.addingReportingOverflow(context)
+            let hi = hiOverflow ? entries.count : min(entries.count, rawHi)
             if let last = windows.last, lo <= last.upperBound {
                 windows[windows.count - 1] = last.lowerBound..<max(last.upperBound, hi)
             } else {

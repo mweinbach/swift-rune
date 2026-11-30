@@ -1006,7 +1006,14 @@ public struct TableView<State> {
 
         let viewW: Float
         if isScrollWide {
-            let selector = "\(tableKey)/\(viewportKey)"
+            let hasScrollBar: Bool
+            switch scrollBarMode {
+            case .none: hasScrollBar = false
+            case .kit, .styled: hasScrollBar = true
+            }
+            let selector = hasScrollBar
+                ? "\(tableKey)/\(viewportKey)-scroll-area/\(viewportKey)"
+                : "\(tableKey)/\(viewportKey)"
             let measuredW: Float? = if let cx {
                 cx.layoutWith(selector, token: "RuneKit.Table.viewportWidth") { $0[2] }
             } else {

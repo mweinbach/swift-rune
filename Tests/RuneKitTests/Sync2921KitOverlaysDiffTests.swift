@@ -1442,4 +1442,28 @@ struct Sync2921KitOverlaysDiffTests {
         Self.settle(rtMotion, time: &t, frames: 6)
         #expect(rtMotion.element(byKey: "diff-row-1") != nil)
     }
+
+    @Test("FileDiff.sideTextLine/contextLine and DiffOptions.context(Int.max/UInt32.max) do not overflow")
+    func diffExtremeLineNumbersAndContextDoNotOverflow() {
+        let diff = FileDiff.fromTextsWith(
+            path: "a.txt",
+            old: "one\ntwo\nthree\n",
+            new: "one\nTWO\nthree\n",
+            options: DiffOptions.default.context(Int.max)
+        )
+        #expect(diff.hunks.count == 1)
+        #expect(diff.hunks[0].lines.count == 4)
+        #expect(diff.sideTextLine(side: .old, line: UInt32.max) == nil)
+        #expect(diff.sideTextLine(side: .new, line: UInt32.max) == nil)
+        #expect(diff.contextLine(old: UInt32.max, new: UInt32.max) == nil)
+        #expect(diff.sideTextLine(side: .old, line: 1) == "one")
+
+        let diffU32 = FileDiff.fromTextsWith(
+            path: "b.txt",
+            old: "a\nb\n",
+            new: "a\nB\n",
+            options: DiffOptions.default.context(UInt32.max)
+        )
+        #expect(diffU32.hunks.count == 1)
+    }
 }

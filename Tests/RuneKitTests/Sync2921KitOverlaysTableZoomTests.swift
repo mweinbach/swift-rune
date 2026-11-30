@@ -1232,4 +1232,56 @@ struct Sync2921KitOverlaysTableZoomTests {
         #expect(els.contains { $0.key == "stage-zoom-in" && $0.label == "Vergrößern" })
         #expect(els.contains { $0.key == "stage-zoom-out" && $0.label == "Verkleinern" })
     }
+
+    @Test("TableView.scrollWide with scrollBar measures viewport width through scroll-area for fitting flex & virtual columns")
+    func tableScrollWideWithScrollBarMeasuresViewportWidth() throws {
+        struct App { var table = TableState() }
+        let k = Kit.neutral(dark: true)
+
+        // 1. Fitting flex column expands to the measured 600pt viewport width even with scrollBar(true).
+        let rtFit = Runtime(state: App(), viewport: Vec2(600, 240), systemDark: true) { s, cx in
+            let tbl = TableView<App>(\.table, len: { _ in 4 }, rowID: { _, i in "r\(i)" })
+                .name("Fit")
+                .column(TableCol("name", "Name").flex(1).min(80))
+                .column(TableCol("size", "Size").width(100))
+                .cell { _, i, c in .text("\(c)\(i)") }
+                .scrollWide(true)
+                .scrollBar(true)
+                .build(s, cx: cx, kit: k)
+                .wFull()
+                .h(240)
+            return col().size(600, 240).child(tbl)
+        }
+        settle(rtFit, start: 0, maxFrames: 6)
+        let nameHdr = try #require(findAll(rtFit) { $0.role == .columnHeader && $0.key == "name" }.first)
+        let sizeHdr = try #require(findAll(rtFit) { $0.role == .columnHeader && $0.key == "size" }.first)
+        // With 600pt measured viewport and 100pt fixed column, flex column expands well past its 80pt minWidth.
+        #expect(sizeHdr.rect[2] > 99.0 && sizeHdr.rect[2] < 101.0)
+        #expect(nameHdr.rect[2] > 450.0, "flex column should expand to fill measured 600pt viewport, got \(nameHdr.rect[2])")
+
+        // 2. virtualColumns + frozenColumns below 1280pt uses measured 500pt viewport (not 1280pt fallback).
+        let cols = (0..<24).map { i in TableCol("c\(i)", "C\(i)").width(100) }
+        let rtVirt = Runtime(state: App(), viewport: Vec2(500, 240), systemDark: true) { s, cx in
+            var tbl = TableView<App>(\.table, len: { _ in 4 }, rowID: { _, i in "r\(i)" })
+                .name("Wide")
+            for c in cols { tbl = tbl.column(c) }
+            return col().size(500, 240).child(
+                tbl
+                    .cell { _, i, c in .text("\(c)-\(i)") }
+                    .scrollWide(true)
+                    .virtualColumns(true)
+                    .frozenColumns(1)
+                    .scrollBar(true)
+                    .build(s, cx: cx, kit: k)
+                    .wFull()
+                    .h(240)
+            )
+        }
+        settle(rtVirt, start: 0, maxFrames: 6)
+        let mountedHeaders = findAll(rtVirt) { $0.role == .columnHeader }
+        #expect(mountedHeaders.contains { $0.key == "c0" })
+        // With a 500pt viewport (band ~1500pt = ~15 cols max) vs 1280pt fallback (band ~3840pt = all 24 cols),
+        // distant column c23 must NOT be mounted.
+        #expect(!mountedHeaders.contains { $0.key == "c23" }, "expected virtualColumns to cull c23 at 500pt viewport, mounted=\(mountedHeaders.count)")
+    }
 }
