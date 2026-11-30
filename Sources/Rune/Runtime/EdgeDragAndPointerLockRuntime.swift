@@ -120,10 +120,8 @@ extension Runtime {
                 return false
             }
             // Take over from any underlying tap/press/drag/touch once inward slop is crossed.
-            if let tid = cap.touchId {
-                if isTouching {
-                    touchUp(id: tid, at: windowPos, time: now, cancelled: true)
-                }
+            if cap.touchId != nil {
+                cancelSingleTouchForGestureTakeover(at: now)
             } else {
                 cancelPointerForTouchHold(at: now)
             }

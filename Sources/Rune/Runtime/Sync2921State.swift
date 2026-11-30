@@ -284,9 +284,8 @@ internal struct Sync2921RuntimeState<State> {
     var mediaKeysEnabled: Bool = false
     var deadKeyMachine = DeadKeyMachine()
 
-    // Wheel line / glide per-runtime overrides
+    // Wheel line per-runtime override
     var wheelLinePoints: Float? = nil
-    var wheelGlideOverride: Bool? = nil
 
     // Last key event direction for `Tx.keyDirection`
     var activeKeyDirection: Direction = .ltr

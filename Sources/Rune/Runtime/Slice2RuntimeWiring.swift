@@ -348,6 +348,16 @@ extension Runtime {
         secondaryUp(at: finger.origin, at: now)
     }
 
+    /// Cancels single-finger touch scroll/press capture when an edge drag or multi-touch gesture
+    /// takes ownership, preserving `sync2921.activeTouches` and `sync2921.activeEdgeDrag`.
+    internal func cancelSingleTouchForGestureTakeover(at now: Double) {
+        if let finger = slice2State.touchFinger {
+            slice2State.touchFinger = nil
+            applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: finger.mode.scroll, velocity: 0)), at: now)
+        }
+        cancelPointerForTouchHold(at: now)
+    }
+
     /// Convenience alias for touch cancellation (`Runtime::touch_up(..., cancelled: true)`).
     public func touchCancel(id: UInt64, at pos: Vec2, time: Double) {
         touchUp(id: id, at: pos, time: time, cancelled: true)

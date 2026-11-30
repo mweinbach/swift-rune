@@ -493,4 +493,65 @@ struct Sync2921RuntimeA11yInputTests {
         let written = try Data(contentsOf: outURL)
         #expect(written == payload)
     }
+
+    @Test func cancelPointerUnambiguousTouchEdgeDragCompletionAndOptionalWheelGlide() {
+        struct S {
+            var edgePhases: [DragPhase] = []
+            var edgeCancelled = 0
+            var clicks = 0
+        }
+        let rt = Runtime(state: S(), viewport: Vec2(300, 200)) { _, _ -> El<S> in
+            el().key("root").w(300).h(200)
+                .onEdgeDrag(.left, width: 24) { s, d, _ in
+                    s.edgePhases.append(d.phase)
+                    if d.isCancelled { s.edgeCancelled += 1 }
+                }
+                .child(
+                    el().key("lock").absolute(x: 40, y: 40).w(100).h(60)
+                        .pointerLock { _, _, _ in }
+                )
+                .child(
+                    el().key("btn").absolute(x: 0, y: 120).w(40).h(40)
+                        .onClick { s, _ in s.clicks += 1 }
+                )
+        }
+        _ = rt.renderFrame(at: 0)
+
+        // 1. Optional setWheelGlide(_ enabled: Bool?) forwards to real wheelGlideEnabled state.
+        #expect(rt.wheelGlides)
+        let disabledOpt: Bool? = false
+        rt.setWheelGlide(disabledOpt)
+        #expect(!rt.wheelGlides)
+        rt.setWheelGlide(nil)
+        #expect(rt.wheelGlides)
+
+        // 2. 0-arg `rt.cancelPointer()` compiles unambiguously and releases PointerLock.
+        rt.pointerDown(at: Vec2(80, 60), at: 0.1)
+        #expect(rt.isPointerLocked)
+        rt.cancelPointer()
+        #expect(!rt.isPointerLocked)
+
+        // 3. `tx.cancelPointer()` releases PointerLock and cancels active EdgeDrag.
+        rt.pointerDown(at: Vec2(80, 60), at: 0.2)
+        #expect(rt.isPointerLocked)
+        rt.update(at: 0.25) { _, tx in tx.cancelPointer() }
+        #expect(!rt.isPointerLocked)
+
+        rt.pointerDown(at: Vec2(8, 130), at: 0.3)
+        rt.pointerMove(to: Vec2(28, 130), at: 0.31)
+        rt.update(at: 0.32) { _, tx in tx.cancelPointer() }
+        #expect(rt.state.edgeCancelled == 1)
+
+        // 4. Touch edge-drag crosses 4pt slop, takes over cleanly without wiping activeTouches,
+        // and delivers subsequent move + up phases to completion.
+        rt.state.edgePhases.removeAll()
+        rt.state.edgeCancelled = 0
+        rt.touch(id: 99, phase: .started, at: Vec2(6, 135), time: 0.4)
+        rt.touch(id: 99, phase: .moved, at: Vec2(22, 135), time: 0.41)
+        rt.touch(id: 99, phase: .moved, at: Vec2(46, 135), time: 0.42)
+        rt.touch(id: 99, phase: .ended, at: Vec2(60, 135), time: 0.43)
+        #expect(rt.state.edgePhases == [.down, .move, .move, .up])
+        #expect(rt.state.edgeCancelled == 0)
+        #expect(rt.state.clicks == 0)
+    }
 }

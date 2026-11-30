@@ -12418,9 +12418,9 @@ public final class Runtime<State> {
             }
         }
 
-        if button == .primary {
-            // Arm edge-drag candidate passively without blocking clicks or perpendicular drags
-            // inside the edge band until inward slop (>= 4 pt) is crossed.
+        if button == .primary && sync2921.activeTouches.isEmpty {
+            // Arm mouse edge-drag candidate passively without overwriting touch edge-drag
+            // or blocking clicks / perpendicular drags until inward slop (>= 4 pt) is crossed.
             _ = beginEdgeDragIfMatched(at: pos, touchId: nil, mods: mods, at: now)
         }
 

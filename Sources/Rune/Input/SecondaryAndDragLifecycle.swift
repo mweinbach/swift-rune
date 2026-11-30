@@ -99,8 +99,10 @@ extension Runtime {
         }
     }
 
-    /// Cancels all held pointer, drag, secondary, and file-drop captures (`Runtime::cancel_pointer`).
+    /// Cancels all held pointer, drag, edge-drag, pointer-lock, secondary, touch, and file-drop captures (`Runtime::cancel_pointer`).
     public func cancelPointer(at now: Double = 0.0) {
+        _ = releasePointerLock(at: now)
+        cancelActiveEdgeDrag(at: now)
         slice2State.autoscroll.cancel()
         _ = cancelActiveDrag(at: nil, time: now)
         armedDragOut = nil
@@ -111,6 +113,10 @@ extension Runtime {
         pressedPath = nil
         pressedKey = nil
         pressedLink = nil
+        primaryPointerHeld = false
+        sync2921.activePressPointForTx = nil
+        sync2921.activeTouches.removeAll(keepingCapacity: true)
+        sync2921.touchMultiPhase = .idle
         inputMachines.pressClicks.clear()
         // The run of presses on selectable text stays: `cancel_pointer` leaves
         // `selectable.presses` as it is (`pointer.rs::cancel_pointer`).

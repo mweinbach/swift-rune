@@ -98,10 +98,7 @@ extension Runtime {
                     return false
                 }
 
-                if isTouching {
-                    let first = (a.id == id) ? b : a
-                    touchUp(id: first.id, at: first.pos, time: time, cancelled: true)
-                }
+                cancelSingleTouchForGestureTakeover(at: time)
 
                 if let magOwner {
                     dispatchTouchMagnify(ownerPath: magOwner, delta: 0, mid: mid, phase: .began, at: time)

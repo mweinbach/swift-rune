@@ -333,8 +333,9 @@ extension Runtime {
     }
 
     /// Configures per-runtime notched wheel easing (`Runtime::set_wheel_glide`).
+    /// Passing `nil` restores the default enabled state.
     public func setWheelGlide(_ enabled: Bool?) {
-        sync2921.wheelGlideOverride = enabled
+        setWheelGlide(enabled ?? true)
     }
 
     /// Enables or disables hardware media key delivery (`Runtime::set_media_keys`).
@@ -346,43 +347,7 @@ extension Runtime {
         sync2921.mediaKeysEnabled
     }
 
-    // MARK: Explicit Input Controls (`Runtime::cancel_pointer`, `key_with`, `physical_key_input`)
-
-    /// Cancels any active pointer press, drag, edge-drag, or pointer-lock session without firing clicks (`Runtime::cancel_pointer`).
-    public func cancelPointer(at now: Double? = nil) {
-        let t = now ?? currentTime
-        _ = releasePointerLock()
-        cancelActiveEdgeDrag(at: t)
-        if let drag = activeDrag {
-            activeDrag = nil
-            if let idx = nodeByPath[drag.path] {
-                let node = flatNodes[idx]
-                if let onDrag = node.el.handlers.onDrag {
-                    let cancelledDrag = Drag(
-                        window: pointerPosition,
-                        local: drag.startLocal,
-                        delta: .zero,
-                        startLocal: drag.startLocal,
-                        size: Vec2(node.targetRect.width, node.targetRect.height),
-                        clicks: drag.clicks,
-                        mods: drag.mods,
-                        phase: .up,
-                        isCancelled: true,
-                        direction: node.flow == .rtl ? .rtl : .ltr
-                    )
-                    var tx = makeTx(at: t, mods: drag.mods)
-                    onDrag(&state, cancelledDrag, &tx)
-                    applyTx(tx, at: t)
-                }
-            }
-        }
-        pressedPath = nil
-        primaryPointerHeld = false
-        sync2921.activePressPointForTx = nil
-        sync2921.activeTouches.removeAll(keepingCapacity: true)
-        sync2921.touchMultiPhase = .idle
-        dirtyCommit(at: t, why: CommitWhy.input)
-    }
+    // MARK: Explicit Input Controls (`key_with`, `physical_key_input`)
 
     /// Delivers a keyboard event with an explicit physical key code (`Runtime::key_with`).
     @discardableResult
