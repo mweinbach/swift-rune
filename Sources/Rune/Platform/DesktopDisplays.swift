@@ -262,6 +262,123 @@ enum DesktopDisplays {
         return target.canRepresent(NSDisplayGamut(rawValue: 2) ?? .sRGB)
     }
 
+    /// Normalizes a CoreGraphics rotation angle in degrees to `0`, `90`, `180`, or `270`.
+    static func normalizedRotationDegrees(_ rawDegrees: Double) -> UInt16 {
+        guard rawDegrees.isFinite else { return 0 }
+        let rounded = Int(rawDegrees.rounded())
+        let modded = ((rounded % 360) + 360) % 360
+        return UInt16(modded)
+    }
+
+    /// Queries macOS rendering metadata for `screen` (scale, built-in, rotation, physical PPI,
+    /// refresh rate, Display P3, EDR headroom, live `AppleFontSmoothing` level, and OLED name heuristic).
+    @MainActor
+    static func renderingInfo(forScreen screen: NSScreen) -> DisplayRenderingInfo {
+        let scale = Double(screen.backingScaleFactor)
+        let displayId = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+            .map { CGDirectDisplayID($0.uint32Value) }
+        let isBuiltIn = displayId.map { CGDisplayIsBuiltin($0) != 0 }
+        let rotationDegrees = displayId.map { normalizedRotationDegrees(CGDisplayRotation($0)) } ?? 0
+        let friendlyName = screen.localizedName
+        // Raw value 2 (`NSDisplayGamutP3`) compiles cleanly across both older (.P3) and newer (.NSDisplayGamutP3) macOS SDKs.
+        let supportsWideColor = screen.canRepresent(NSDisplayGamut(rawValue: 2) ?? .sRGB)
+        let edrHeadroom = Float(screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        let hdrEnabled = screen.maximumExtendedDynamicRangeColorComponentValue > 1.0
+        let refreshHz: Double? = screen.maximumFramesPerSecond > 0 ? Double(screen.maximumFramesPerSecond) : nil
+
+        var ppi: Double? = nil
+        if let displayId {
+            let mm = CGDisplayScreenSize(displayId)
+            let mode = CGDisplayCopyDisplayMode(displayId)
+            let pixelW = Double(mode?.pixelWidth ?? Int((screen.frame.width * CGFloat(scale)).rounded()))
+            let pixelH = Double(mode?.pixelHeight ?? Int((screen.frame.height * CGFloat(scale)).rounded()))
+            if mm.width > 1.0 && mm.height > 1.0 && pixelW > 0 && pixelH > 0 {
+                let ppiX = pixelW / (Double(mm.width) / 25.4)
+                let ppiY = pixelH / (Double(mm.height) / 25.4)
+                ppi = 0.5 * (ppiX + ppiY)
+            }
+        }
+
+        let panel = DisplayPanelTechnology.infer(
+            friendlyName: friendlyName,
+            minLuminanceNits: nil,
+            isBuiltIn: isBuiltIn,
+            edrHeadroom: edrHeadroom
+        )
+        // CoreGraphics does not expose physical subpixel stripe geometry on macOS;
+        // Retina (>= 2x) and OLED panels explicitly report `.none` (grayscale AA),
+        // while external 1x non-OLED displays report `.unknown` unless overridden.
+        let subpixelLayout: DisplaySubpixelLayout = (panel.isOLED || scale >= 2.0) ? .none : .unknown
+
+        return DisplayRenderingInfo(
+            scale: scale,
+            subpixelLayout: subpixelLayout,
+            panelTechnology: panel,
+            rotationDegrees: rotationDegrees,
+            refreshHz: refreshHz,
+            ppi: ppi,
+            isBuiltIn: isBuiltIn,
+            supportsWideColor: supportsWideColor,
+            edrHeadroom: edrHeadroom,
+            hdrEnabled: hdrEnabled,
+            osClearTypeEnabled: nil,
+            osTextGamma: nil,
+            osEnhancedContrast: nil,
+            appleFontSmoothingLevel: AppleFontSmoothingPreference.currentLevel(),
+            friendlyName: friendlyName
+        )
+    }
+
+    /// Queries macOS rendering metadata for `displayId` on the main actor.
+    @MainActor
+    static func renderingInfo(forDisplayId displayId: CGDirectDisplayID) -> DisplayRenderingInfo {
+        if let target = screen(for: displayId) {
+            return renderingInfo(forScreen: target)
+        }
+        return renderingInfoOffMain(forDisplayId: displayId)
+    }
+
+    /// Thread-safe CoreGraphics-only subset of display rendering metadata when called off the main thread.
+    static func renderingInfoOffMain(forDisplayId displayId: CGDirectDisplayID) -> DisplayRenderingInfo {
+        let mode = CGDisplayCopyDisplayMode(displayId)
+        let bounds = CGDisplayBounds(displayId)
+        let scale: Double = {
+            if let mode, bounds.width > 0 {
+                let s = Double(mode.pixelWidth) / Double(bounds.width)
+                return (s.isFinite && s > 0) ? s : 1.0
+            }
+            return 1.0
+        }()
+        let isBuiltIn = CGDisplayIsBuiltin(displayId) != 0
+        let rotationDegrees = normalizedRotationDegrees(CGDisplayRotation(displayId))
+        let refreshHz: Double? = mode.flatMap { $0.refreshRate > 0 ? $0.refreshRate : nil }
+        var ppi: Double? = nil
+        let mm = CGDisplayScreenSize(displayId)
+        if mm.width > 1.0 && mm.height > 1.0, let mode, mode.pixelWidth > 0, mode.pixelHeight > 0 {
+            let ppiX = Double(mode.pixelWidth) / (Double(mm.width) / 25.4)
+            let ppiY = Double(mode.pixelHeight) / (Double(mm.height) / 25.4)
+            ppi = 0.5 * (ppiX + ppiY)
+        }
+        let subpixelLayout: DisplaySubpixelLayout = scale >= 2.0 ? .none : .unknown
+        return DisplayRenderingInfo(
+            scale: scale,
+            subpixelLayout: subpixelLayout,
+            panelTechnology: .unknown,
+            rotationDegrees: rotationDegrees,
+            refreshHz: refreshHz,
+            ppi: ppi,
+            isBuiltIn: isBuiltIn,
+            supportsWideColor: false,
+            edrHeadroom: nil,
+            hdrEnabled: nil,
+            osClearTypeEnabled: nil,
+            osTextGamma: nil,
+            osEnhancedContrast: nil,
+            appleFontSmoothingLevel: AppleFontSmoothingPreference.currentLevel(),
+            friendlyName: nil
+        )
+    }
+
     /// Native `CGDisplayBounds` `[x, y, width, height]` in global top-left points.
     static func bounds(for displayId: CGDirectDisplayID) -> [Double] {
         let r = CGDisplayBounds(displayId)
@@ -278,6 +395,58 @@ enum DesktopDisplays {
     }
     #endif
 
+    #if os(Windows)
+    static func convertWindowsRenderingInfo(
+        _ raw: RuneWinDisplayRenderingInfo,
+        fallbackScale: Double = 1.0,
+        fallbackName: String? = nil
+    ) -> DisplayRenderingInfo {
+        var nameCopy = raw.friendly_name
+        let friendlyName: String? = withUnsafePointer(to: &nameCopy) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: nameCopy)) { cstr in
+                let decoded = String(cString: cstr).trimmingCharacters(in: .whitespacesAndNewlines)
+                return decoded.isEmpty ? fallbackName : decoded
+            }
+        }
+        return DisplayRenderingInfo.fromWindowsRaw(
+            scale: (raw.scale.isFinite && raw.scale > 0) ? raw.scale : fallbackScale,
+            pixelGeometryCode: raw.pixel_geometry,
+            rotationDegrees: raw.rotation_degrees,
+            refreshHz: raw.refresh_hz > 0 ? raw.refresh_hz : nil,
+            ppi: raw.ppi > 0 ? raw.ppi : nil,
+            isBuiltIn: raw.is_built_in < 0 ? nil : (raw.is_built_in != 0),
+            supportsWideColor: raw.supports_wide_color > 0,
+            hdrEnabled: raw.hdr_enabled < 0 ? nil : (raw.hdr_enabled != 0),
+            clearTypeEnabled: raw.cleartype_enabled < 0 ? nil : (raw.cleartype_enabled != 0),
+            textGamma: raw.text_gamma > 0 ? raw.text_gamma : nil,
+            enhancedContrast: raw.enhanced_contrast >= 0 ? raw.enhanced_contrast : nil,
+            minLuminanceNits: raw.min_luminance_nits > 0 ? raw.min_luminance_nits : nil,
+            friendlyName: friendlyName
+        )
+    }
+
+    static func windowsRenderingInfo(
+        forMonitor monitor: UInt64,
+        fallbackScale: Double = 1.0,
+        fallbackName: String? = nil
+    ) -> DisplayRenderingInfo {
+        var raw = RuneWinDisplayRenderingInfo()
+        guard rune_win_display_rendering_info_for_monitor(monitor, &raw) != 0 else {
+            return DisplayRenderingInfo(scale: fallbackScale, friendlyName: fallbackName)
+        }
+        return convertWindowsRenderingInfo(raw, fallbackScale: fallbackScale, fallbackName: fallbackName)
+    }
+
+    static func windowsRenderingInfo(
+        forWindow window: OpaquePointer,
+        fallbackScale: Double = 1.0
+    ) -> DisplayRenderingInfo? {
+        var raw = RuneWinDisplayRenderingInfo()
+        guard rune_win_display_rendering_info(window, &raw) != 0 else { return nil }
+        return convertWindowsRenderingInfo(raw, fallbackScale: fallbackScale, fallbackName: nil)
+    }
+    #endif
+
     #if os(Linux) || os(Windows)
     private static func record(_ buffer: UnsafeMutableRawPointer?, _ id: UInt64, _ name: UnsafePointer<CChar>?,
                                _ x: Int32, _ y: Int32, _ w: UInt32, _ h: UInt32, _ scale: Double, _ primary: Int32) {
@@ -288,3 +457,31 @@ enum DesktopDisplays {
     #endif
 }
 #endif
+
+public extension DisplayInfo {
+    /// Queries live hardware & OS text rendering metadata for this display.
+    func renderingInfo() -> DisplayRenderingInfo {
+        #if os(macOS)
+        if case .macOS(let displayId) = nativeId {
+            if Thread.isMainThread {
+                return MainActor.assumeIsolated {
+                    DesktopDisplays.renderingInfo(forDisplayId: displayId)
+                }
+            }
+            return DesktopDisplays.renderingInfoOffMain(forDisplayId: displayId)
+        }
+        #elseif os(Windows)
+        if case .other(let rawMonitor) = nativeId, rawMonitor != 0 {
+            return DesktopDisplays.windowsRenderingInfo(
+                forMonitor: rawMonitor,
+                fallbackScale: scale,
+                fallbackName: name
+            )
+        }
+        #endif
+        return DisplayRenderingInfo(
+            scale: scale,
+            friendlyName: name
+        )
+    }
+}

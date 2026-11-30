@@ -86,7 +86,11 @@ public enum MacOSApp {
         runtime.recordEvents = false
         runtime.urlOpener.headless = false
         runtime.srgbBlend = appBuilder.srgbBlendEnabled
-        runtime.fontSmoothing = appBuilder.fontSmoothingMode
+        runtime.fontSmoothing = parsed.fontSmoothing ?? appBuilder.fontSmoothingMode
+        runtime.textDisplayPolicy = parsed.applyingTextDisplayOverrides(to: appBuilder.textDisplayPolicyValue)
+        if let explicitDisplay = appBuilder.displayRenderingInfoValue {
+            _ = runtime.setDisplayRenderingInfo(explicitDisplay)
+        }
         runtime.poll = appBuilder.pollHook
         runtime.onFocus = appBuilder.onFocusHook
         runtime.onModifiers = appBuilder.onModifiersHook
@@ -163,6 +167,9 @@ public enum MacOSApp {
         let viewport = Vec2(Float(contentSize.width), Float(contentSize.height))
         if vp != viewport || runtime.pixelScale != Float(window.backingScaleFactor) {
             runtime.setViewport(viewport, pixelScale: Float(window.backingScaleFactor))
+        }
+        if appBuilder.displayRenderingInfoValue == nil, let initialScreen = window.screen ?? NSScreen.main {
+            _ = runtime.setDisplayRenderingInfo(DesktopDisplays.renderingInfo(forScreen: initialScreen))
         }
 
         let appShared = appBuilder.sharedHandle.shared
@@ -257,7 +264,8 @@ public enum MacOSApp {
             onWindowGeometry: appBuilder.onWindowGeometryHook,
             onPower: appBuilder.onPowerHook,
             onDisplays: appBuilder.onDisplaysHook,
-            onQuitRequest: appBuilder.effectiveOnQuitRequestHook
+            onQuitRequest: appBuilder.effectiveOnQuitRequestHook,
+            followScreenDisplayInfo: appBuilder.displayRenderingInfoValue == nil
         )
 
         RuneMacWindowConfig.bindExtended(
@@ -658,6 +666,57 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 }
 
+private final class MacScreenDisplayObserver: @unchecked Sendable {
+    private let lock = NSLock()
+    private let center: NotificationCenter
+    private var tokens: [NSObjectProtocol] = []
+
+    init(
+        window: NSWindow,
+        center: NotificationCenter = .default,
+        onChange: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.center = center
+        let dispatch: @Sendable (Notification) -> Void = { _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { onChange() }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { onChange() }
+                }
+            }
+        }
+        let screenToken = center.addObserver(
+            forName: NSWindow.didChangeScreenNotification,
+            object: window,
+            queue: nil,
+            using: dispatch
+        )
+        let paramsToken = center.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil,
+            using: dispatch
+        )
+        lock.withLock { tokens = [screenToken, paramsToken] }
+    }
+
+    func stop() {
+        let removed: [NSObjectProtocol] = lock.withLock {
+            let current = tokens
+            tokens.removeAll()
+            return current
+        }
+        for token in removed {
+            center.removeObserver(token)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 @MainActor
 internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputClient {
     private let runtime: Runtime<State>
@@ -741,6 +800,8 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     private var geometryWatch = GeometryWatch()
     private var displayWatch = DisplayWatch()
     private weak var macDisplayWatch: MacDisplayWatch?
+    private var screenDisplayObserver: MacScreenDisplayObserver?
+    private let followScreenDisplayInfo: Bool
     private let onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)?
     private let onWindowGeometry: ((WindowGeometry) -> Void)?
     private let onPower: ((inout State, PowerEvent, inout Tx) -> Void)?
@@ -779,7 +840,8 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         onWindowGeometry: ((WindowGeometry) -> Void)? = nil,
         onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil,
         onDisplays: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil,
-        onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil
+        onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil,
+        followScreenDisplayInfo: Bool = true
     ) {
         self.launcher = launcher
         self.chromeStyle = chrome
@@ -815,6 +877,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         self.onPower = onPower
         self.onDisplays = onDisplays
         self.onQuitRequest = onQuitRequest
+        self.followScreenDisplayInfo = followScreenDisplayInfo
         super.init(frame: frame)
         if ambientFps != nil || unfocusedFps != nil {
             displayLinkDriver.setSteering(ambientFps: ambientFps, unfocusedFps: unfocusedFps, focused: true)
@@ -1006,7 +1069,16 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        syncDisplayRenderingInfo(requestRedraw: false)
         syncGeometryAndRender()
+    }
+
+    private func syncDisplayRenderingInfo(requestRedraw: Bool = true) {
+        guard followScreenDisplayInfo, let screen = window?.screen ?? NSScreen.main else { return }
+        let info = DesktopDisplays.renderingInfo(forScreen: screen)
+        if runtime.setDisplayRenderingInfo(info), requestRedraw {
+            requestRender()
+        }
     }
 
     override func viewWillStartLiveResize() {
@@ -1715,10 +1787,15 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         if let window {
             metalLayer.isOpaque = window.isOpaque
             _ = fnKeyMonitor.start(on: window)
+            screenDisplayObserver = MacScreenDisplayObserver(window: window) { [weak self] in
+                self?.syncDisplayRenderingInfo(requestRedraw: true)
+            }
+            syncDisplayRenderingInfo(requestRedraw: false)
         } else {
             textIdleObserver = nil
             stopTimer()
             fnKeyMonitor.stop()
+            screenDisplayObserver = nil
         }
     }
 

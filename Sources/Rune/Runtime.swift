@@ -747,6 +747,45 @@ public final class Runtime<State> {
     public func setFontSmoothing(_ smoothing: FontSmoothing) {
         fontSmoothing = smoothing
     }
+
+    public var textDisplayPolicy: TextDisplayPolicy = .default {
+        didSet {
+            guard textDisplayPolicy != oldValue else { return }
+            dirtyCommit(at: currentTime)
+        }
+    }
+
+    public func setTextDisplayPolicy(_ policy: TextDisplayPolicy) {
+        textDisplayPolicy = policy
+    }
+
+    public private(set) var displayRenderingInfo: DisplayRenderingInfo? = nil
+
+    @discardableResult
+    public func setDisplayRenderingInfo(_ info: DisplayRenderingInfo?) -> Bool {
+        guard displayRenderingInfo != info else { return false }
+        displayRenderingInfo = info
+        dirtyCommit(at: currentTime)
+        return true
+    }
+
+    public func resolvedTextDisplayProfile(
+        scale: Float? = nil,
+        srgbBlend: Bool? = nil,
+        opaqueTarget: Bool = true,
+        dualSourceSupported: Bool = true,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ResolvedTextDisplayProfile {
+        TextDisplayPolicy.resolve(
+            display: displayRenderingInfo,
+            policy: textDisplayPolicy,
+            environment: environment,
+            scale: scale ?? pixelScale,
+            srgbBlend: srgbBlend ?? self.srgbBlend,
+            opaqueTarget: opaqueTarget,
+            dualSourceSupported: dualSourceSupported
+        )
+    }
     public var tabVisitsControls: Bool = false
     public var poll: ((inout State, Double, inout Tx) -> Bool)? = nil
     public var onFocus: ((inout State, Bool, inout Tx) -> Void)? = nil
@@ -14544,6 +14583,10 @@ public final class Runtime<State> {
             fontSmoothing = smoothing
             dirtyCommit(at: now, why: why == 0 ? CommitWhy.dirty : why)
         }
+        if let policy = tx.textDisplayPolicyRequest, policy != textDisplayPolicy {
+            textDisplayPolicy = policy
+            dirtyCommit(at: now, why: why == 0 ? CommitWhy.dirty : why)
+        }
         if tx.isCloseWindowRequested {
             closeWindowRequested = true
         }
@@ -15038,6 +15081,7 @@ public final class Runtime<State> {
                 || tx.runtimeActions["windowFrameRequest"] != nil
                 || tx.srgbBlendRequest.map { $0 != srgbBlend } == true
                 || tx.fontSmoothingRequest.map { $0 != fontSmoothing } == true
+                || tx.textDisplayPolicyRequest.map { $0 != textDisplayPolicy } == true
                 || (needsCommit && !prevNeedsCommit)
             let stale = changed || txHasFrameWork || (tx.blurFocusRequested && hadFocusBeforeUpdate)
             return (stale, survivedMinimize)

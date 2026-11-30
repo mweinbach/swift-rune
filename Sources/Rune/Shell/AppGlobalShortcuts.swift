@@ -55,6 +55,10 @@ internal enum AppRuntimeConfigurer {
         runtime.windowTitle = app.title
         runtime.srgbBlend = app.srgbBlendEnabled
         runtime.fontSmoothing = app.fontSmoothingMode
+        runtime.textDisplayPolicy = app.textDisplayPolicyValue
+        if let info = app.displayRenderingInfoValue {
+            _ = runtime.setDisplayRenderingInfo(info)
+        }
         runtime.poll = app.pollHook
         runtime.onFocus = app.onFocusHook
         runtime.onModifiers = app.onModifiersHook
@@ -207,8 +211,8 @@ extension AppHandle {
         let scale = Float(max(chosen.scale, 1.0))
         let dispW = Float(chosen.size.0) / scale
         let dispH = Float(chosen.size.1) / scale
-        let dispX = Float(chosen.position.0)
-        let dispY = Float(chosen.position.1)
+        let dispX = Float(chosen.position.0) / scale
+        let dispY = Float(chosen.position.1) / scale
 
         switch placement {
         case .fullDisplay:
@@ -239,34 +243,19 @@ extension AppHandle {
     }
 }
 
-/// Returns current connected displays in top-left global coordinates (`rune::displays`).
+/// Returns current connected displays in top-left physical-pixel coordinates (`rune::displays`).
 public func systemDisplays() -> [DisplayInfo] {
-    #if os(macOS)
-    let screens = NSScreen.screens
-    guard !screens.isEmpty else { return [DisplayInfo()] }
-    let primaryHeight = screens.first?.frame.height ?? 900.0
-    var out: [DisplayInfo] = []
-    out.reserveCapacity(screens.count)
-    for (idx, scr) in screens.enumerated() {
-        let f = scr.frame
-        let scale = Double(max(scr.backingScaleFactor, 1.0))
-        let topLeftY = primaryHeight - (f.origin.y + f.size.height)
-        let dispId = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map {
-            RuneDisplayId(native: .macOS($0.uint32Value))
+    #if os(macOS) || os(Linux) || os(Windows)
+    if Thread.isMainThread {
+        let connected = MainActor.assumeIsolated { (try? DesktopDisplays.connected()) ?? [] }
+        if !connected.isEmpty {
+            DisplayQueueRegistry.shared.setCachedDisplays(connected)
+            return connected
         }
-        out.append(DisplayInfo(
-            id: dispId,
-            name: scr.localizedName,
-            position: (Int32(f.origin.x.rounded()), Int32(topLeftY.rounded())),
-            size: (UInt32((f.size.width * CGFloat(scale)).rounded()), UInt32((f.size.height * CGFloat(scale)).rounded())),
-            scale: scale,
-            primary: idx == 0
-        ))
     }
-    return out
-    #else
-    return [DisplayInfo()]
     #endif
+    let cached = displays()
+    return cached.isEmpty ? [DisplayInfo()] : cached
 }
 
 /// Launches a multi-window Rune application given available display metadata (`rune::run_windows`).

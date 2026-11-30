@@ -71,6 +71,9 @@ private let ALL_TOOLING_FLAGS: [ToolingFlagSpec] = [
     ToolingFlagSpec(name: "--theme", value: .required("dark|light"), description: "system appearance"),
     ToolingFlagSpec(name: "--scroll-bars", value: .required("MODE"), description: "scroll bar mode: when-scrolling, always, or automatic"),
     ToolingFlagSpec(name: "--font-smoothing", value: .required("MODE"), description: "font smoothing mode: on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write, or clear-type"),
+    ToolingFlagSpec(name: "--subpixel-layout", value: .required("LAYOUT"), description: "subpixel layout override: auto, none, rgb, bgr, vrgb, or vbgr"),
+    ToolingFlagSpec(name: "--display-panel", value: .required("PANEL"), description: "display panel override: auto, lcd, oled, qd-oled, or woled"),
+    ToolingFlagSpec(name: "--lcd-filter", value: .required("FILTER"), description: "LCD subpixel defringing filter: box3, fir5, or light5"),
     ToolingFlagSpec(name: "--script", value: .required("FILE.json"), description: "replay timestamped input events headlessly from a JSON script"),
     ToolingFlagSpec(name: "--frames", value: .required("N"), description: "number of frames to capture or trace"),
     ToolingFlagSpec(name: "--start", value: .required("SECONDS"), description: "start time for frame dumps in seconds or mark:NAME[+-S]"),
@@ -204,6 +207,36 @@ public func parseFontSmoothing(_ raw: String) throws -> FontSmoothing {
             "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: \(raw)"
         )
     }
+}
+
+/// Parses `--subpixel-layout LAYOUT`.
+public func parseSubpixelLayout(_ raw: String) throws -> SubpixelLayoutPreference {
+    guard let layout = SubpixelLayoutPreference.parse(raw) else {
+        throw ToolingError.invalidArgument(
+            "--subpixel-layout is auto, none, rgb, bgr, vrgb or vbgr: \(raw)"
+        )
+    }
+    return layout
+}
+
+/// Parses `--display-panel PANEL`.
+public func parseDisplayPanel(_ raw: String) throws -> DisplayPanelPreference {
+    guard let panel = DisplayPanelPreference.parse(raw) else {
+        throw ToolingError.invalidArgument(
+            "--display-panel is auto, lcd, oled, qd-oled or woled: \(raw)"
+        )
+    }
+    return panel
+}
+
+/// Parses `--lcd-filter FILTER`.
+public func parseLcdFilter(_ raw: String) throws -> LcdFilterMode {
+    guard let filter = LcdFilterMode.parse(raw) else {
+        throw ToolingError.invalidArgument(
+            "--lcd-filter is box3, fir5 or light5: \(raw)"
+        )
+    }
+    return filter
 }
 
 /// Global thread-safe hook storage for `setTreeHook(_:)` (`tooling.rs::set_tree_hook`, commit cf71d9f5a).

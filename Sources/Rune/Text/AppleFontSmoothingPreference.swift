@@ -45,6 +45,31 @@ public enum AppleFontSmoothingPreference {
         #endif
     }
 
+    /// Apple's standard default font-smoothing strength (`2` = medium) when `AppleFontSmoothing` is unset.
+    public static let defaultLevel: Int = 2
+
+    /// Parses a preference value into Apple's integer smoothing level `0...3`
+    /// (`0` = off, `1` = light, `2` = medium/default, `3` = strong).
+    /// Unset or non-integer values return `defaultLevel` (`2`).
+    public static func parseLevel(_ value: Any?) -> Int {
+        guard let raw = level(from: value) else {
+            return defaultLevel
+        }
+        return min(3, max(0, Int(clamping: raw)))
+    }
+
+    /// Reads the live `AppleFontSmoothing` level (`0...3`) fresh on demand from `CFPreferences`.
+    /// Off macOS (or when unset), returns `defaultLevel` (`2`).
+    public static func currentLevel() -> Int {
+        #if os(macOS)
+        let key = "AppleFontSmoothing" as CFString
+        let value = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication)
+        return parseLevel(value)
+        #else
+        return defaultLevel
+        #endif
+    }
+
     /// Whether a preference value lets text smooth: false only when it reads 0 (`level != Some(0)`).
     public static func allows(value: Any?) -> Bool {
         level(from: value) != 0

@@ -556,6 +556,7 @@ public struct AppWindowSpec<State> {
     public var colorScheme: ColorScheme = .default
     public var windowBackdrop: WindowBackdrop = .default
     public var wideColor: Bool = false
+    public var textDisplayPolicy: TextDisplayPolicy = .default
     public var maxNativeMaterials: Int = 4
     public var trimHeapAtRest: Bool = false
     public var trimCHeapAtRest: Bool = false
@@ -642,6 +643,7 @@ public struct AppWindowSpec<State> {
         self.colorScheme = app.colorSchemeValue
         self.windowBackdrop = app.windowBackdropValue
         self.wideColor = app.wideColorEnabled
+        self.textDisplayPolicy = app.textDisplayPolicyValue
         self.maxNativeMaterials = app.maxNativeMaterialsValue
         self.trimHeapAtRest = app.trimHeapAtRestEnabled
         self.trimCHeapAtRest = app.trimCHeapAtRestEnabled
@@ -934,6 +936,10 @@ public struct AppWindowSpec<State> {
         var copy = self; copy.wideColor = enabled; return copy
     }
 
+    public func textDisplayPolicy(_ policy: TextDisplayPolicy) -> AppWindowSpec<State> {
+        var copy = self; copy.textDisplayPolicy = policy; return copy
+    }
+
     public func aspectRatio(_ width: Float, _ height: Float) -> AppWindowSpec<State> {
         var copy = self
         copy.options.aspectRatio = sanitizeAspectRatio((width, height))
@@ -1075,6 +1081,8 @@ public struct App<State> {
 
     public var srgbBlendEnabled: Bool = true
     public var fontSmoothingMode: FontSmoothing = .systemDefault
+    public var textDisplayPolicyValue: TextDisplayPolicy = .default
+    public var displayRenderingInfoValue: DisplayRenderingInfo? = nil
     public var chromeStyle: Chrome = .standard
     public var customTitlebar: Titlebar? = nil
     public var windowOptionsValue: WindowOptions = WindowOptions()
@@ -1260,6 +1268,18 @@ public struct App<State> {
     public func fontSmoothing(_ mode: FontSmoothing) -> App<State> {
         var copy = self
         copy.fontSmoothingMode = mode
+        return copy
+    }
+
+    public func textDisplayPolicy(_ policy: TextDisplayPolicy) -> App<State> {
+        var copy = self
+        copy.textDisplayPolicyValue = policy
+        return copy
+    }
+
+    public func displayRenderingInfo(_ info: DisplayRenderingInfo?) -> App<State> {
+        var copy = self
+        copy.displayRenderingInfoValue = info
         return copy
     }
 
@@ -1974,6 +1994,10 @@ public struct App<State> {
         runtime.windowTitle = title
         runtime.srgbBlend = srgbBlendEnabled
         runtime.fontSmoothing = fontSmoothingMode
+        runtime.textDisplayPolicy = textDisplayPolicyValue
+        if let info = displayRenderingInfoValue {
+            _ = runtime.setDisplayRenderingInfo(info)
+        }
         runtime.poll = pollHook
         runtime.onFocus = onFocusHook
         runtime.onModifiers = onModifiersHook
@@ -2095,6 +2119,11 @@ public extension Tx {
         runtimeActions["fontSmoothing"] = mode
     }
 
+    /// Switches text display policy (subpixel layout, OLED mode, FIR filter, gamma/contrast) dynamically.
+    mutating func setTextDisplayPolicy(_ policy: TextDisplayPolicy) {
+        runtimeActions["textDisplayPolicy"] = policy
+    }
+
     /// Sets the native window title (`Tx::set_window_title`).
     mutating func setWindowTitle(_ title: String) {
         windowTitle = title
@@ -2132,6 +2161,10 @@ public extension Tx {
 
     internal var fontSmoothingRequest: FontSmoothing? {
         runtimeActions["fontSmoothing"] as? FontSmoothing
+    }
+
+    internal var textDisplayPolicyRequest: TextDisplayPolicy? {
+        runtimeActions["textDisplayPolicy"] as? TextDisplayPolicy
     }
 
     internal var wakeAfterSeconds: Double? {

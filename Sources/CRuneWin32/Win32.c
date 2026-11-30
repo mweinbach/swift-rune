@@ -104,6 +104,7 @@ struct RuneWinWindow {
     int checked_dxgi, vsync;
     int32_t refresh_hz;
     ULONGLONG refresh_expires;
+    HMONITOR last_monitor;
     int maximize_on_show, fullscreen;
     DWORD windowed_style;
     WINDOWPLACEMENT windowed_placement;
@@ -402,23 +403,40 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DISPLAYCHANGE:
         w->refresh_expires = 0;
+        w->last_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        emit(w, (RuneWinEvent){.kind = RUNE_WIN_DISPLAY_CHANGE});
+        ask_redraw(w);
         break;
     case WM_DPICHANGED: {
         w->refresh_expires = 0;
+        w->last_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         const RECT *r = (const RECT *)lp;
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right-r->left, r->bottom-r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         resize_event(w);
         position_event(w);
+        emit(w, (RuneWinEvent){.kind = RUNE_WIN_DISPLAY_CHANGE});
         ask_redraw(w);
         return 0;
     }
-    case WM_MOVE:
+    case WM_MOVE: {
+        HMONITOR current_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (current_monitor) {
+            if (w->last_monitor && current_monitor != w->last_monitor) {
+                w->last_monitor = current_monitor;
+                w->refresh_expires = 0;
+                emit(w, (RuneWinEvent){.kind = RUNE_WIN_DISPLAY_CHANGE});
+                ask_redraw(w);
+            } else {
+                w->last_monitor = current_monitor;
+            }
+        }
         if (!w->overlay) {
             position_event(w);
             ask_redraw(w);
         }
         break;
+    }
     case WM_ENTERSIZEMOVE:
         w->in_size_move = 1;
         break;

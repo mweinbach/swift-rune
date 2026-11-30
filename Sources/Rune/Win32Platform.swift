@@ -457,10 +457,20 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
                                                    maximizable: native.maximizable != 0, state: state))
     }
 
+    private func syncDisplayRenderingInfo() {
+        let fallbackScale = Double(Win32DpiScale.scaleFactor(forDPI: dpi))
+        if let info = DesktopDisplays.windowsRenderingInfo(forWindow: window, fallbackScale: fallbackScale) {
+            _ = runtime.setDisplayRenderingInfo(info)
+        }
+    }
+
     func start() {
         WindowsWordSegmenter.start()
         menus.synchronize()
         syncCaption()
+        if app.displayRenderingInfoValue == nil {
+            syncDisplayRenderingInfo()
+        }
         app.onWindowHook?(handle)
         bootPhase = rune_win_boot_end("session_start", bootPhase)
         rune_win_start(window, Unmanaged.passUnretained(self).toOpaque(), dispatchWin32,
@@ -988,6 +998,13 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
             runtime.setSystemAccent(settings.accent)
             runtime.doubleClickInterval = settings.doubleClickInterval
             runtime.readSystemAccessibilitySettings(forceReducedMotion: forceReducedMotion)
+            if app.displayRenderingInfoValue == nil {
+                syncDisplayRenderingInfo()
+            }
+        case RUNE_WIN_DISPLAY_CHANGE:
+            if app.displayRenderingInfoValue == nil {
+                syncDisplayRenderingInfo()
+            }
         case RUNE_WIN_CLOSE:
             guard runtime.dispatchClose(at: now) else { return 0 }
             if app.keepsRunning {
@@ -1141,6 +1158,8 @@ public enum Win32App {
             let rt = app.makeRuntime(viewport: viewport, pixelScale: 1, systemDark: dark,
                                      reducedMotion: parsed.reducedMotion || preferences.reducedMotion, waker: Waker { wake.post() },
                                      sceneName: parsed.sceneName)
+            if let mode = parsed.fontSmoothing { rt.fontSmoothing = mode }
+            rt.textDisplayPolicy = parsed.applyingTextDisplayOverrides(to: rt.textDisplayPolicy)
             boot = rune_win_boot_end("runtime_setup", boot)
             rt.useClipboard(.shared)
             rt.recordEvents = false

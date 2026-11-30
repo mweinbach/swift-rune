@@ -208,6 +208,9 @@ public struct ToolingArgs: Sendable, Equatable {
     public var settle: Bool = false
     public var scrollBars: ScrollBars? = nil
     public var fontSmoothing: FontSmoothing? = nil
+    public var subpixelLayout: SubpixelLayoutPreference? = nil
+    public var displayPanel: DisplayPanelPreference? = nil
+    public var lcdFilter: LcdFilterMode? = nil
     public var windowName: String? = nil
     public var listWindows: Bool = false
     public var chromeOverlay: Bool = false
@@ -229,6 +232,21 @@ public struct ToolingArgs: Sendable, Equatable {
     public var extraArgs: [String] = []
 
     public init() {}
+
+    /// Applies any CLI `--subpixel-layout`, `--display-panel`, and `--lcd-filter` overrides onto `base`.
+    public func applyingTextDisplayOverrides(to base: TextDisplayPolicy) -> TextDisplayPolicy {
+        var resolved = base
+        if let subpixelLayout {
+            resolved.subpixelLayout = subpixelLayout
+        }
+        if let displayPanel {
+            resolved.panel = displayPanel
+        }
+        if let lcdFilter {
+            resolved.lcdFilter = lcdFilter
+        }
+        return resolved
+    }
 
     /// Static metadata for every command-line flag Rune's tooling parser accepts (`Args::flags`).
     public static func flags() -> [ToolingFlagSpec] {
@@ -361,6 +379,39 @@ public struct ToolingArgs: Sendable, Equatable {
                     }
                 } else {
                     out.parseError = "--font-smoothing needs a value"
+                }
+            case "--subpixel-layout":
+                if i + 1 < arguments.count {
+                    i += 1
+                    do {
+                        out.subpixelLayout = try parseSubpixelLayout(arguments[i])
+                    } catch {
+                        out.parseError = error.localizedDescription
+                    }
+                } else {
+                    out.parseError = "--subpixel-layout needs a value"
+                }
+            case "--display-panel":
+                if i + 1 < arguments.count {
+                    i += 1
+                    do {
+                        out.displayPanel = try parseDisplayPanel(arguments[i])
+                    } catch {
+                        out.parseError = error.localizedDescription
+                    }
+                } else {
+                    out.parseError = "--display-panel needs a value"
+                }
+            case "--lcd-filter":
+                if i + 1 < arguments.count {
+                    i += 1
+                    do {
+                        out.lcdFilter = try parseLcdFilter(arguments[i])
+                    } catch {
+                        out.parseError = error.localizedDescription
+                    }
+                } else {
+                    out.parseError = "--lcd-filter needs a value"
                 }
             case "--window-script":
                 if i + 1 < arguments.count {
@@ -602,6 +653,15 @@ public struct ToolingArgs: Sendable, Equatable {
             case "--font-smoothing":
                 let v = try nextVal()
                 _ = try parseFontSmoothing(v)
+            case "--subpixel-layout":
+                let v = try nextVal()
+                _ = try parseSubpixelLayout(v)
+            case "--display-panel":
+                let v = try nextVal()
+                _ = try parseDisplayPanel(v)
+            case "--lcd-filter":
+                let v = try nextVal()
+                _ = try parseLcdFilter(v)
             case "--tree-at":
                 let v = try nextVal()
                 _ = try parseTreeAt(v)
@@ -1643,6 +1703,10 @@ public enum HeadlessRunner {
             shortcutRegistry: shortcutRegistry,
             extraConfigure: { runtime, _ in
                 runtime.fontSmoothing = app.fontSmoothingMode
+                runtime.textDisplayPolicy = app.textDisplayPolicyValue
+                if let info = app.displayRenderingInfoValue {
+                    _ = runtime.setDisplayRenderingInfo(info)
+                }
                 runtime.onFocus = app.onFocusHook
                 runtime.onModifiers = app.onModifiersHook
                 runtime.onVisibility = app.onVisibilityHook
@@ -2148,6 +2212,10 @@ public enum HeadlessRunner {
         extraConfigure?(runtime, waker)
         if let mode = args.fontSmoothing {
             runtime.fontSmoothing = mode
+        }
+        let overriddenPolicy = args.applyingTextDisplayOverrides(to: runtime.textDisplayPolicy)
+        if overriddenPolicy != runtime.textDisplayPolicy {
+            runtime.textDisplayPolicy = overriddenPolicy
         }
         var shortcutGuard: ShortcutGuard?
         if let appShared {

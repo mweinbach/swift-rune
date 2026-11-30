@@ -38,6 +38,32 @@ typedef void (*RuneWinDisplayVisitor)(void *, uint64_t id, const char *name, int
                                       uint32_t width, uint32_t height, double scale, int32_t primary);
 int rune_win_displays(void *context, RuneWinDisplayVisitor visit);
 
+typedef struct {
+    double scale;
+    double refresh_hz;
+    double ppi;
+    /* 0 = unknown, 1 = flat/none, 2 = rgb, 3 = bgr */
+    int32_t pixel_geometry;
+    /* 0, 90, 180, 270 */
+    uint16_t rotation_degrees;
+    /* -1 = unknown, 0 = false, 1 = true */
+    int32_t is_built_in;
+    int32_t supports_wide_color;
+    int32_t hdr_enabled;
+    int32_t cleartype_enabled;
+    /* <= 0 means unavailable */
+    float text_gamma;
+    /* < 0 means unavailable */
+    float enhanced_contrast;
+    /* <= 0 means unavailable */
+    float min_luminance_nits;
+    float max_luminance_nits;
+    char friendly_name[128];
+} RuneWinDisplayRenderingInfo;
+
+int32_t rune_win_display_rendering_info_for_monitor(uint64_t monitor, RuneWinDisplayRenderingInfo *out);
+int32_t rune_win_display_rendering_info(RuneWinWindow *window, RuneWinDisplayRenderingInfo *out);
+
 typedef enum {
     RUNE_WIN_FRAME, RUNE_WIN_SIZE, RUNE_WIN_MOVE, RUNE_WIN_DOWN, RUNE_WIN_UP,
     RUNE_WIN_LEAVE, RUNE_WIN_CAPTURE_LOST, RUNE_WIN_WHEEL, RUNE_WIN_KEY_DOWN,
@@ -47,7 +73,8 @@ typedef enum {
     RUNE_WIN_OVERLAY_POINTER, RUNE_WIN_OVERLAY_HIT, RUNE_WIN_OVERLAY_DUE,
     RUNE_WIN_TASKBAR_CREATED, RUNE_WIN_SESSION_LOCK, RUNE_WIN_POSITION,
     RUNE_WIN_REST_TIMER, RUNE_WIN_TRIM_GPU, RUNE_WIN_READY_WITHOUT_FRAME,
-    RUNE_WIN_TOUCH_DOWN, RUNE_WIN_TOUCH_MOVE, RUNE_WIN_TOUCH_UP, RUNE_WIN_TOUCH_CANCEL
+    RUNE_WIN_TOUCH_DOWN, RUNE_WIN_TOUCH_MOVE, RUNE_WIN_TOUCH_UP, RUNE_WIN_TOUCH_CANCEL,
+    RUNE_WIN_DISPLAY_CHANGE
 } RuneWinEventKind;
 
 typedef struct {
