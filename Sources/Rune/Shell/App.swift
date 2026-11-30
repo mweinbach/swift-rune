@@ -517,6 +517,8 @@ public struct AppWindowSpec<State> {
     }
     public var keepRunning: Bool
     public var onCreated: ((WindowHandle) -> Void)?
+    public var onWindow: ((WindowHandle) -> Void)? = nil
+    public var onWindowReleased: ((WindowHandle) -> Void)? = nil
     public var onReady: ((WindowHandle) -> Void)?
     public var onQuit: ((inout State, inout Tx) -> Void)?
     public var onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil
@@ -600,6 +602,8 @@ public struct AppWindowSpec<State> {
         self.openInactive = openInactive ?? app.isOpenInactive
         self.keepRunning = app.keepsRunning || app.isWindowless
         self.onCreated = onCreated
+        self.onWindow = app.onWindowHook
+        self.onWindowReleased = app.onWindowReleasedHook
         self.onReady = app.onReadyHook
         self.onQuit = app.onQuitHook
         self.onQuitRequest = app.onQuitRequestHook
@@ -729,6 +733,24 @@ public struct AppWindowSpec<State> {
         copy.options = options.options
         copy.macosWindow = options.native
         copy.windowsWindow = options.windows
+        return copy
+    }
+
+    public func windowsWindow(_ options: WindowsWindowOptions) -> AppWindowSpec<State> {
+        var copy = self
+        copy.windowsWindow = options
+        return copy
+    }
+
+    public func onWindow(_ body: @escaping (WindowHandle) -> Void) -> AppWindowSpec<State> {
+        var copy = self
+        copy.onWindow = body
+        return copy
+    }
+
+    public func onWindowReleased(_ body: @escaping (WindowHandle) -> Void) -> AppWindowSpec<State> {
+        var copy = self
+        copy.onWindowReleased = body
         return copy
     }
 
@@ -1188,6 +1210,7 @@ public struct App<State> {
     public var onOpenUrlHook: ((inout State, String, inout Tx) -> Void)? = nil
     public var sameTabRouterHook: ((String) -> Bool)? = nil
     public var onWindowHook: ((WindowHandle) -> Void)? = nil
+    public var onWindowReleasedHook: ((WindowHandle) -> Void)? = nil
     public var onReadyHook: ((WindowHandle) -> Void)? = nil
     public var onFrameEncodedHook: ((FrameEncoded) -> Void)? = nil
     public var onFrameDrawnHook: ((inout State, FrameEncoded, inout Tx) -> Void)? = nil
@@ -1308,6 +1331,7 @@ public struct App<State> {
         var copy = self
         copy.windowOptionsValue = options.options
         copy.macosWindowValue = options.native
+        copy.windowsWindowValue = options.windows
         if let minSize = options.options.minSize {
             copy.minSize = minSize
         }
@@ -1854,6 +1878,14 @@ public struct App<State> {
     public func onWindow(_ hook: @escaping (WindowHandle) -> Void) -> App<State> {
         var copy = self
         copy.onWindowHook = hook
+        return copy
+    }
+
+    /// Runs synchronously on the UI thread immediately before each native window is destroyed or
+    /// released, symmetric 1:1 with `onWindow(_:)` (`App::on_window_released`, `#2970`).
+    public func onWindowReleased(_ hook: @escaping (WindowHandle) -> Void) -> App<State> {
+        var copy = self
+        copy.onWindowReleasedHook = hook
         return copy
     }
 

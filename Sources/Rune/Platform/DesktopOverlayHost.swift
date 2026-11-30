@@ -23,6 +23,7 @@ final class DesktopOverlayRegistry: @unchecked Sendable {
     static let shared = DesktopOverlayRegistry()
     private typealias Work = @MainActor () -> Void
     private let lock = NSLock()
+    private let appWakeGate = WakeGate()
     private var wake: (@Sendable () -> Void)?
     private var pending: [(id: UUID, work: Work)] = []
     private var pendingWakes: Set<UUID> = []
@@ -32,7 +33,11 @@ final class DesktopOverlayRegistry: @unchecked Sendable {
     private init() {}
 
     @MainActor func start(wake: @escaping @Sendable () -> Void) {
-        lock.withLock { self.wake = wake }
+        let coalesced = appWakeGate.makeCallback {
+            wake()
+            return true
+        }
+        lock.withLock { self.wake = coalesced }
     }
 
     func send<State>(_ command: DesktopOverlayCommand, handle: OverlayHandle<State>, id: UUID) {
@@ -82,6 +87,8 @@ final class DesktopOverlayRegistry: @unchecked Sendable {
         guard !draining else { return }
         draining = true
         defer { draining = false }
+        // Clear pending wake BEFORE draining the queue so concurrent producers never lose a wake (#2968).
+        appWakeGate.clear()
         let work = lock.withLock {
             let work = pending
             pending.removeAll(keepingCapacity: true)
@@ -92,6 +99,7 @@ final class DesktopOverlayRegistry: @unchecked Sendable {
     }
 
     @MainActor func finish() {
+        appWakeGate.clear()
         lock.withLock { wake = nil; pending.removeAll(); pendingWakes.removeAll() }
         let retired = hosts
         hosts.removeAll()

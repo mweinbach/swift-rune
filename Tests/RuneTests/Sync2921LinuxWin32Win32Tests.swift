@@ -219,6 +219,12 @@ final class Sync2921LinuxWin32Win32Tests: XCTestCase {
         _ = sm.endSession()
         XCTAssertEqual(sm.finishDescription(attempt: a1, desired: .moveTo("Inbox"), ok: true), .staleUndo)
 
+        // #2962: COM guard contains failures inside guardEffect, writes DROPEFFECT_NONE, and leaves session uncorrupted.
+        struct DropGuardReentrancyError: Error {}
+        var guardedEffect: UInt32 = Win32DropSession.effectCopy | Win32DropSession.effectMove
+        XCTAssertFalse(Win32DropTargetComGuard.guardEffect(&guardedEffect) { throw DropGuardReentrancyError() })
+        XCTAssertEqual(guardedEffect, Win32DropSession.effectNone)
+
         // ModalTick demand & loop transitions.
         let demand = Win32ModalTick.computeModalDemand(.init(drawable: true, nextDeadline: 2.5))
         XCTAssertEqual(demand, .at(2.5))

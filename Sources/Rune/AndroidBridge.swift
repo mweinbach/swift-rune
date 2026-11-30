@@ -221,6 +221,9 @@ public final class AndroidHostCoordinator {
     public private(set) var lastSelectionPresentation: AndroidSelectionPresentation = AndroidSelectionPresentation()
     public private(set) var didShutdown: Bool = false
 
+    /// Optional surface configuration hook invoked by `.attachSurface` (for testing attach failure recovery, `r574`).
+    public var attachConfigure: ((AndroidSurfaceConfiguration) -> Result<Void, AndroidSurfaceError>)? = nil
+
     public init(
         pages: AndroidPageStack = AndroidPageStack(),
         surface: AndroidSharedSurface = AndroidSharedSurface(),
@@ -260,10 +263,30 @@ public final class AndroidHostCoordinator {
     private func apply(_ effect: AndroidMachineEffect) {
         switch effect {
         case .attachSurface(let viewport, let scale):
-            _ = surface.attach(viewport: viewport, scale: scale, srgbBlend: pages.topSrgbBlend)
-            pages.setViewport(viewport, scale: scale)
-            let selEffects = AndroidSelection.step(&selectionState, event: .resume).array
-            applySelectionEffects(selEffects)
+            // AttachGuard recovery (`platform/android/host/emit.rs`, r574): if surface attach
+            // fails, roll `machineState` back via `.surfaceDestroyed` and detach cleanly so
+            // subsequent `.scheduleFrame` effects do not target an unattached surface.
+            let configure = attachConfigure ?? { _ in .success(()) }
+            switch surface.attach(viewport: viewport, scale: scale, srgbBlend: pages.topSrgbBlend, configure: configure) {
+            case .success(let applied):
+                pages.setViewport(applied.viewport, scale: applied.scale)
+                let selEffects = AndroidSelection.step(&selectionState, event: .resume).array
+                applySelectionEffects(selEffects)
+            case .failure:
+                let follow = AndroidMachine.step(&machineState, event: .surfaceDestroyed).array
+                for next in follow {
+                    switch next {
+                    case .cancelFrame:
+                        cancelledFrames += 1
+                    case .detachSurface:
+                        surface.detach()
+                        let selEffects = AndroidSelection.step(&selectionState, event: .suspend).array
+                        applySelectionEffects(selEffects)
+                    default:
+                        break
+                    }
+                }
+            }
 
         case .resizeSurface(let viewport, let scale):
             if let resized = surface.resize(viewport: viewport, scale: scale) {
@@ -304,7 +327,9 @@ public final class AndroidHostCoordinator {
             pages.finishComposition()
 
         case .scheduleFrame:
-            scheduledFrames += 1
+            if machineState.isAttached {
+                scheduledFrames += 1
+            }
 
         case .cancelFrame:
             cancelledFrames += 1

@@ -348,7 +348,9 @@ public final class RuneOverlayMetalView<State>: NSView {
         settledFrame = nil
         if lastFrameWasUnchanged {
             if saveFrame { settledFrame = candidate }
-        } else if bounds.width > 0, bounds.height > 0, let drawable = metalLayer.nextDrawable() {
+        } else if bounds.width > 0, bounds.height > 0,
+                  metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0,
+                  let drawable = metalLayer.nextDrawable() {
             let updateMs = (CACurrentMediaTime() - evaluationStart) * 1000
             let submitted = RuneMaterialHost.present(host: &materialHost, draws: result.frame.materials, in: self,
                                                      layer: metalLayer, scale: CGFloat(scale), mode: materialMode) { synced -> Bool in

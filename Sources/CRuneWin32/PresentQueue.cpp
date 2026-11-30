@@ -24,7 +24,7 @@ HWND makeChild(HWND owner, UINT width, UINT height) {
 }
 }
 
-HRESULT RunePresentQueue::openComposition(ID3D11Device *device, IDXGIDevice *dxgi, IDXGISwapChain1 *surface) {
+HRESULT RunePresentQueue::openComposition(ID3D11Device *device, IDXGIDevice *dxgi, IDXGISwapChain1 *surface, bool compositionTopmost) {
     static const auto create = [] {
         HMODULE library = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         return library ? reinterpret_cast<decltype(&DCompositionCreateDevice)>(
@@ -33,10 +33,10 @@ HRESULT RunePresentQueue::openComposition(ID3D11Device *device, IDXGIDevice *dxg
     if (!create) return E_NOINTERFACE;
     HRESULT hr = create(dxgi, IID_PPV_ARGS(&composition));
     if (FAILED(hr)) return hr;
-    // The upper target belongs to promoted video. The lower target covers the GDI
-    // redirection surface in one transaction only after a complete GPU frame is ready.
-    if (FAILED(hr = composition->CreateTargetForHwnd(owner, FALSE, &target))) return hr;
-    Microsoft::WRL::ComPtr<IDCompositionVisual> visual;
+    topmost = compositionTopmost;
+    // The upper target belongs to promoted video or caller-requested compositionTopmost (#2970).
+    // The lower target covers the GDI redirection surface in one transaction once ready.
+    if (FAILED(hr = composition->CreateTargetForHwnd(owner, compositionTopmost ? TRUE : FALSE, &target))) return hr;
     if (FAILED(hr = composition->CreateVisual(&visual))) return hr;
     if (FAILED(hr = visual->SetContent(surface))) return hr;
     if (FAILED(hr = target->SetRoot(visual.Get()))) return hr;
@@ -44,8 +44,9 @@ HRESULT RunePresentQueue::openComposition(ID3D11Device *device, IDXGIDevice *dxg
     return device->CreateQuery(&completed, &firstCopy);
 }
 
-HRESULT RunePresentQueue::open(HWND window, UINT wakeMessage, ID3D11Device *device, UINT w, UINT h, bool overGdi) {
+HRESULT RunePresentQueue::open(HWND window, UINT wakeMessage, ID3D11Device *device, UINT w, UINT h, bool overGdi, bool compositionTopmost) {
     using Microsoft::WRL::ComPtr;
+    if (w == 0 || h == 0) return E_INVALIDARG;
     owner = window;
     wake = wakeMessage;
     token = static_cast<ULONG_PTR>(InterlockedIncrement(&nextToken));
@@ -70,7 +71,7 @@ HRESULT RunePresentQueue::open(HWND window, UINT wakeMessage, ID3D11Device *devi
     ComPtr<IDXGISwapChain1> base;
     if (overGdi) {
         if (FAILED(hr = factory->CreateSwapChainForComposition(device, &desc, nullptr, &base))) return hr;
-        if (FAILED(hr = openComposition(device, dxgi.Get(), base.Get()))) return hr;
+        if (FAILED(hr = openComposition(device, dxgi.Get(), base.Get(), compositionTopmost))) return hr;
     } else {
         child = makeChild(owner, w, h);
         if (!child) return HRESULT_FROM_WIN32(GetLastError());
@@ -95,9 +96,27 @@ void RunePresentQueue::cancelWait() {
 
 RunePresentQueue::~RunePresentQueue() {
     cancelWait();
-    if (committed) hide();
+    if (child) ShowWindow(child, SW_HIDE);
     if (slot) CloseHandle(slot);
+    // Tear down DXGI swap-chain surfaces before detaching DirectComposition visual/target
+    // and committing on drop (#2957).
+    firstCopy.Reset();
+    context.Reset();
     chain.Reset();
+    if (visual) {
+        (void)visual->SetContent(nullptr);
+        (void)visual->RemoveAllVisuals();
+    }
+    if (target) {
+        (void)target->SetRoot(nullptr);
+    }
+    if (composition) {
+        (void)composition->Commit();
+    }
+    committed = false;
+    visual.Reset();
+    target.Reset();
+    composition.Reset();
     if (child && IsWindow(child)) DestroyWindow(child);
 }
 
@@ -109,6 +128,7 @@ void RunePresentQueue::hide() {
 }
 
 HRESULT RunePresentQueue::resize(UINT w, UINT h) {
+    if (w == 0 || h == 0) return E_INVALIDARG;
     if (w == width && h == height) return S_OK;
     cancelWait();
     token = static_cast<ULONG_PTR>(InterlockedIncrement(&nextToken));

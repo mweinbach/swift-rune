@@ -991,6 +991,7 @@ private final class HostedWindowSlot: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard !entry.secondary else { return }
+        entry.fireOnWindowReleased()
         RuneStartup.started { try view.finishTrace() }
         view.stopTimer()
         view.cancelPreparedText()
@@ -1334,6 +1335,11 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
         displayLinkDriver.finishPreparation(onCancel: finishWindowMotion) { [self] in
             defer { finishWindowMotion() }
             guard slot?.isTornDown != true, !paced || (window?.isVisible == true && coverDriver.canDraw) else { return }
+            guard bounds.width > 0, bounds.height > 0,
+                  metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0 else {
+                _ = surfaceMeter.skipped()
+                return
+            }
             var sequence: UInt64?
             let acquiredDrawable = metalLayer.nextDrawable()
             let submitted = acquiredDrawable.flatMap { drawable in
@@ -2008,11 +2014,14 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
         if window.windowNumber > 0 {
             specEntry.handle.setWindowNumber(UInt32(window.windowNumber))
         }
-        waker.setCallback { [weak view] in
+        let appWakeGate = WakeGate()
+        waker.setCallback(appWakeGate.makeCallback { [weak view, appWakeGate] in
             DispatchQueue.main.async {
+                appWakeGate.clear()
                 view?.requestRender()
             }
-        }
+            return true
+        })
 
         slots.append(slot)
         installed = true
@@ -2157,6 +2166,7 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
 
     public func applicationWillTerminate(_ notification: Notification) {
         for slot in slots {
+            slot.entry.fireOnWindowReleased()
             RuneStartup.started { try slot.view.finishTrace() }
             slot.view.stopTimer()
             slot.view.cancelPreparedText()

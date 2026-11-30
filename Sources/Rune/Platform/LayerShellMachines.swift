@@ -86,6 +86,46 @@ public final class LayerShellReleasedOutputs: @unchecked Sendable {
     }
 }
 
+/// Models Wayland `GlobalsState`/`SharedGlobals` output binding and release tracking
+/// (`platform/layer_shell/globals.rs`, `r574`).
+///
+/// Binding a replacement `wl_output` that reuses a deleted client `protocol_id` deliberately
+/// retains the prior `(protoId, oldName)` entry in `releasedOutputs` so peer layer surfaces
+/// draining buffered pre-release `enter`/`leave`/`closed` events still resolve the old output.
+public final class LayerShellOutputRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var boundOutputs: [UInt32: UInt32] = [:] // globalName -> protoId
+    public let releasedOutputs: LayerShellReleasedOutputs
+
+    public init(releasedOutputs: LayerShellReleasedOutputs = LayerShellReleasedOutputs()) {
+        self.releasedOutputs = releasedOutputs
+    }
+
+    /// Binds `globalName` onto `protoId` without forgetting prior released entries for `protoId`.
+    public func bind(globalName: UInt32, protoId: UInt32) {
+        lock.withLock {
+            boundOutputs[globalName] = protoId
+        }
+    }
+
+    /// Removes `globalName` on `wl_registry.global_remove` and records `(protoId, globalName)`.
+    @discardableResult
+    public func globalRemove(globalName: UInt32) -> UInt32? {
+        let protoId: UInt32? = lock.withLock {
+            boundOutputs.removeValue(forKey: globalName)
+        }
+        if let protoId {
+            releasedOutputs.note(protoId: protoId, name: globalName)
+        }
+        return protoId
+    }
+
+    /// Returns the currently bound protocol ID for `globalName`, if live.
+    public func protocolId(for globalName: UInt32) -> UInt32? {
+        lock.withLock { boundOutputs[globalName] }
+    }
+}
+
 public enum LayerShellLifecycleState: Sendable, Equatable {
     case configuring(scale: Int32?)
     case ready(width: UInt32?, height: UInt32?, scale: Int32?)
@@ -849,6 +889,37 @@ public enum LayerShellTextInput {
             self.setPurpose = setPurpose
             self.cursorArea = cursorArea
         }
+    }
+
+    /// Ordered native window IME calls produced by `syncIme` for one `ImeSyncStep`
+    /// (`input/host_events.rs::ImeOp`, `#2960`).
+    public enum ImeOp: Sendable, Equatable {
+        case cancel
+        case setAllowed(Bool)
+        case setPurpose(ImePurpose)
+        case setCursorArea([Float])
+    }
+
+    /// Expands `step` into the host window IME calls to issue, given whether IME was already
+    /// enabled before `step` (`input/host_events.rs::ime_ops`, `#2960`).
+    ///
+    /// Enabling from a disabled state skips a redundant `setAllowed(false)`, while resetting an
+    /// already-enabled session (for example switching between editable fields) still toggles
+    /// `false -> true` to drop any prior composition.
+    public static func imeOps(wasEnabled: Bool, step: ImeSyncStep) -> [ImeOp] {
+        var ops: [ImeOp] = []
+        if step.cancel { ops.append(.cancel) }
+        if let allowed = step.setAllowed {
+            if !allowed || wasEnabled { ops.append(.setAllowed(false)) }
+            if allowed {
+                if let purpose = step.setPurpose { ops.append(.setPurpose(purpose)) }
+                ops.append(.setAllowed(true))
+            }
+        } else if let purpose = step.setPurpose {
+            ops.append(.setPurpose(purpose))
+        }
+        if let area = step.cursorArea { ops.append(.setCursorArea(area)) }
+        return ops
     }
 
     /// Host-side IME sync state deduplicating enable/purpose/cursor updates across frames (`input/host_events.rs::ImeSync`, `#2942`).

@@ -4,6 +4,22 @@
 #include "CRuneWin32.h"
 
 typedef HRESULT (WINAPI *MonitorDpi)(HMONITOR, int, UINT *, UINT *);
+
+static INIT_ONCE shcore_once = INIT_ONCE_STATIC_INIT;
+static MonitorDpi cached_monitor_dpi;
+
+static BOOL CALLBACK load_shcore_api(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    HMODULE shcore = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (shcore) {
+        cached_monitor_dpi = (MonitorDpi)GetProcAddress(shcore, "GetDpiForMonitor");
+        if (!cached_monitor_dpi) FreeLibrary(shcore);
+    }
+    return TRUE;
+}
+
 typedef struct {
     void *context;
     RuneWinDisplayVisitor visit;
@@ -30,10 +46,9 @@ static BOOL CALLBACK display_info(HMONITOR monitor, HDC dc, LPRECT frame, LPARAM
 
 int rune_win_displays(void *context, RuneWinDisplayVisitor visit) {
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HMODULE shcore = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    DisplayState state = {context, visit, shcore ? (MonitorDpi)GetProcAddress(shcore, "GetDpiForMonitor") : NULL};
+    InitOnceExecuteOnce(&shcore_once, load_shcore_api, NULL, NULL);
+    DisplayState state = {context, visit, cached_monitor_dpi};
     BOOL ok = EnumDisplayMonitors(NULL, NULL, display_info, (LPARAM)&state);
-    if (shcore) FreeLibrary(shcore);
     if (previous) SetThreadDpiAwarenessContext(previous);
     return ok;
 }

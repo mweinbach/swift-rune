@@ -73,20 +73,28 @@ RuneMouseWatch *rune_win_mouse_watch(void *owner, RuneMouseSample callback) {
 
 void rune_win_mouse_unwatch(RuneMouseWatch *watch) {
     if (!watch) return;
+    HANDLE thread = NULL;
+    DWORD id = 0;
     AcquireSRWLockExclusive(&lifecycle_lock);
     AcquireSRWLockExclusive(&observers_lock);
     RuneMouseWatch **link = &observers;
     while (*link && *link != watch) link = &(*link)->next;
     if (*link) *link = watch->next;
     BOOL empty = observers == NULL;
+    // Drop observers lock before taking hook thread handle (#2965).
     ReleaseSRWLockExclusive(&observers_lock);
     if (empty && pump) {
-        PostThreadMessageW(pump_id, WM_QUIT, 0, 0);
-        WaitForSingleObject(pump, INFINITE);
-        CloseHandle(pump);
+        thread = pump;
+        id = pump_id;
         pump = NULL;
+        pump_id = 0;
     }
     ReleaseSRWLockExclusive(&lifecycle_lock);
+    if (thread) {
+        PostThreadMessageW(id, WM_QUIT, 0, 0);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
     free(watch);
 }
 #endif

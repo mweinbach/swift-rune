@@ -158,11 +158,14 @@ public final class RuneMacView<State>: NSView {
 
         addSubview(host)
         appBuilder.sharedHandle.shared.setWaker(waker)
-        waker.setCallback { [weak host] in
+        let appWakeGate = WakeGate()
+        waker.setCallback(appWakeGate.makeCallback { [weak host, appWakeGate] in
             DispatchQueue.main.async {
+                appWakeGate.clear()
                 host?.requestRender()
             }
-        }
+            return true
+        })
         let forcedReducedMotion = parsed.reducedMotion
         self.systemObserver = MacOSSystemObserver { [weak rt, weak host] in
             guard let rt else { return }

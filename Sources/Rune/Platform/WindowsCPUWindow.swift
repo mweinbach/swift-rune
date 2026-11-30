@@ -54,6 +54,9 @@ final class WindowsCPUWindow {
     private var retryAt: Double?
     private var requiresGPU = false
     private let wake: Win32Wake
+    private static var loggedOversizedDibWithoutGPU = false
+
+    var isGpuPermanentlyFailed: Bool { attempts >= 3 && job == nil }
 
     init(only: Bool, wake: Win32Wake, atlas: GlyphAtlas) {
         self.only = only
@@ -116,7 +119,15 @@ final class WindowsCPUWindow {
         if resized {
             guard frame.width > 0, frame.height > 0,
                   !Win32LayeredOverlay.exceedsDibLimit((UInt32(clamping: frame.width), UInt32(clamping: frame.height))) else {
-                startGPU(window, required: true)
+                if !isGpuPermanentlyFailed {
+                    startGPU(window, required: true)
+                }
+                if isGpuPermanentlyFailed {
+                    if !Self.loggedOversizedDibWithoutGPU {
+                        Self.loggedOversizedDibWithoutGPU = true
+                        RuneStandardIO.error("rune: \(frame.width) x \(frame.height) window exceeds CPU DIB cap with no usable GPU\n")
+                    }
+                }
                 return false
             }
             target = CpuBootTarget(width: frame.width, height: frame.height)

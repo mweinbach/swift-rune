@@ -17,10 +17,7 @@ struct CoverAPI {
         reinterpret_cast<decltype(createD3D)>(GetProcAddress(d3d, "D3D11CreateDevice")) : nullptr;
     decltype(&DCompositionCreateDevice) createComposition = dcomp ?
         reinterpret_cast<decltype(createComposition)>(GetProcAddress(dcomp, "DCompositionCreateDevice")) : nullptr;
-    ~CoverAPI() {
-        if (dcomp) FreeLibrary(dcomp);
-        if (d3d) FreeLibrary(d3d);
-    }
+    // System32 DLL handles stay loaded for the process lifetime; never FreeLibrary in static dtors (#2956).
 };
 
 HRESULT upload(IDCompositionSurface *surface, ID3D11DeviceContext *context,
@@ -45,13 +42,30 @@ HRESULT upload(IDCompositionSurface *surface, ID3D11DeviceContext *context,
 }
 
 struct RuneWGLCover {
+    // Members destruct in reverse declaration order: snapshot -> visual -> target -> device.
     ComPtr<IDCompositionDevice> device;
     ComPtr<IDCompositionTarget> target;
     ComPtr<IDCompositionVisual> visual;
     ComPtr<IDCompositionSurface> snapshot;
+    bool topmost = false;
+
+    ~RuneWGLCover() {
+        // Best-effort DirectComposition teardown in order: clear content, remove child visuals,
+        // detach root from target, and commit to DWM (#2957).
+        if (visual) {
+            (void)visual->SetContent(nullptr);
+            (void)visual->RemoveAllVisuals();
+        }
+        if (target) {
+            (void)target->SetRoot(nullptr);
+        }
+        if (device) {
+            (void)device->Commit();
+        }
+    }
 };
 
-RuneWGLCover *rune_wgl_cover(HWND child, const void *bgra, int width, int height, int stride_bytes) {
+RuneWGLCover *rune_wgl_cover_topmost(HWND child, const void *bgra, int width, int height, int stride_bytes, int topmost) {
     RECT bounds{};
     if (!child || !bgra || width <= 0 || height <= 0 || width > stride_bytes / 4 ||
         !GetClientRect(child, &bounds) || width != bounds.right || height != bounds.bottom) return nullptr;
@@ -67,8 +81,10 @@ RuneWGLCover *rune_wgl_cover(HWND child, const void *bgra, int width, int height
                              nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, &context)) ||
         FAILED(d3d.As(&dxgi))) return nullptr;
     std::unique_ptr<RuneWGLCover> cover(new (std::nothrow) RuneWGLCover);
-    if (!cover || FAILED(api.createComposition(dxgi.Get(), IID_PPV_ARGS(&cover->device))) ||
-        FAILED(cover->device->CreateTargetForHwnd(child, FALSE, &cover->target)) ||
+    if (!cover) return nullptr;
+    cover->topmost = topmost != 0;
+    if (FAILED(api.createComposition(dxgi.Get(), IID_PPV_ARGS(&cover->device))) ||
+        FAILED(cover->device->CreateTargetForHwnd(child, cover->topmost ? TRUE : FALSE, &cover->target)) ||
         FAILED(cover->device->CreateVisual(&cover->visual)) ||
         FAILED(cover->device->CreateSurface(width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
                                             DXGI_ALPHA_MODE_IGNORE, &cover->snapshot)) ||
@@ -77,6 +93,10 @@ RuneWGLCover *rune_wgl_cover(HWND child, const void *bgra, int width, int height
         FAILED(cover->target->SetRoot(cover->visual.Get())) ||
         FAILED(cover->device->Commit()) || FAILED(cover->device->WaitForCommitCompletion())) return nullptr;
     return cover.release();
+}
+
+RuneWGLCover *rune_wgl_cover(HWND child, const void *bgra, int width, int height, int stride_bytes) {
+    return rune_wgl_cover_topmost(child, bgra, width, height, stride_bytes, 0);
 }
 
 int rune_wgl_uncover(RuneWGLCover *cover) {

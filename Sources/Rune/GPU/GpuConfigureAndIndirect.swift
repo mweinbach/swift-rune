@@ -378,16 +378,71 @@ public enum Dx12CompilerPicker {
     }
 }
 
-/// Cross-platform validation helpers matching `crates/rune-gpu/src/d3d11_interop.rs`.
+/// Cross-platform validation & caching helpers matching `crates/rune-gpu/src/d3d11_interop.rs` (#2956).
 public enum D3d11InteropPolicy {
-    /// Rejects empty DLL names or names containing path separators or drive prefixes so
-    /// System32-only loading never resolves from CWD or an attacker-controlled path.
+    /// Validates a bare Windows System32 DLL filename (non-empty, no path separators, drive prefixes,
+    /// or embedded NULs) and returns its ASCII-lowercased cache key (`system_dll_cache_key`).
+    public static func systemDllCacheKey(_ name: String) -> String? {
+        guard !name.isEmpty else { return nil }
+        for scalar in name.unicodeScalars {
+            if scalar == "\\" || scalar == "/" || scalar == ":" || scalar == "\0" {
+                return nil
+            }
+        }
+        return String(decoding: name.utf8.map { b in
+            (b >= 65 && b <= 90) ? (b + 32) : b
+        }, as: UTF8.self)
+    }
+
+    /// Rejects empty DLL names or names containing path separators, drive prefixes, or embedded NULs
+    /// so System32-only loading never resolves from CWD or an attacker-controlled path.
     public static func isValidSystemDllName(_ name: String) -> Bool {
-        !name.isEmpty && !name.contains("\\") && !name.contains("/") && !name.contains(":")
+        systemDllCacheKey(name) != nil
     }
 
     /// Validates dimensions for a shared D3D12/D3D11 render-target texture.
     public static func isValidSharedTargetSize(width: UInt32, height: UInt32) -> Bool {
         width > 0 && height > 0
+    }
+}
+
+/// Process-wide cache of System32 `HMODULE` handles keyed by ASCII-lowercased DLL filename
+/// (`crates/rune-gpu/src/d3d11_interop.rs::SystemDllCache`, #2956).
+///
+/// Both `load` and `free` run outside the internal lock so a Windows PEB loader lock inside
+/// `LoadLibraryExW`/`FreeLibrary` can never invert lock order with this cache. If two threads race
+/// to load the same DLL, the losing thread frees its duplicate handle outside the lock so the
+/// process holds one loader reference per cached DLL. Failed loads (`nil` or `0`) are not cached.
+public final class SystemDllCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var modules: [String: UInt] = [:]
+
+    public init() {}
+
+    public func getOrLoad(
+        _ name: String,
+        load: (String) -> UInt?,
+        free: (UInt) -> Void
+    ) -> UInt? {
+        guard let key = D3d11InteropPolicy.systemDllCacheKey(name) else {
+            return nil
+        }
+        if let existing = lock.withLock({ modules[key] }) {
+            return existing
+        }
+        guard let loaded = load(name), loaded != 0 else {
+            return nil
+        }
+        let (winner, duplicate): (UInt, UInt?) = lock.withLock {
+            if let existing = modules[key] {
+                return (existing, loaded)
+            }
+            modules[key] = loaded
+            return (loaded, nil)
+        }
+        if let dup = duplicate {
+            free(dup)
+        }
+        return winner
     }
 }

@@ -1400,3 +1400,77 @@ public enum Win32UiaFocus {
         }
     }
 }
+
+// MARK: - Win32 DirectComposition Handover & Teardown (`platform/win32/dcomp_handover.rs`, `window/host/create/gpu.rs`, #2957, #2970)
+
+/// DirectComposition handover target decision and teardown helpers (`#2957`, `#2970`).
+public enum Win32DcompHandover {
+    /// Whether `Host::create_gpu` creates a Rune-owned DirectComposition `Handover` on Windows
+    /// and which of the HWND's two target slots (`topmost = false` or `topmost = true`) it claims.
+    public enum Plan: Sendable, Equatable {
+        /// Let the GPU surface attach directly to the HWND.
+        case none
+        /// Create a Rune-owned DirectComposition `Handover` in the requested `topmost` target slot.
+        case create(topmost: Bool)
+    }
+
+    /// Pure DirectComposition handover target decision (`window/host/create/gpu.rs::dcomp_handover_plan`, #2970).
+    ///
+    /// Transparent windows with `WindowsWindowOptions.compositionTopmost == true` claim the
+    /// `topmost = true` slot so callers own `topmost = false` exclusively; opaque windows ignore
+    /// `compositionTopmost`. Non-`dxgiFromVisual` swap chains never create a `Handover`.
+    public static func plan(
+        transparent: Bool,
+        launcher: Bool,
+        resizeSyncEnabled: Bool,
+        compositionTopmost: Bool,
+        windowsSystemMaterialFeature: Bool,
+        swapchainKind: Dx12SwapchainKind
+    ) -> Plan {
+        guard swapchainKind == .dxgiFromVisual else {
+            return .none
+        }
+        if transparent && compositionTopmost {
+            return .create(topmost: true)
+        }
+        if (resizeSyncEnabled && !transparent && !launcher)
+            || (windowsSystemMaterialFeature && transparent)
+        {
+            return .create(topmost: false)
+        }
+        return .none
+    }
+
+    /// Runs the DirectComposition teardown sequence in order (`dcomp_handover.rs::teardown_with`, #2957):
+    /// clear visual content, remove child visuals from the root, detach the root from the target,
+    /// and commit to DWM. Each step is best-effort so an error on one (such as a destroyed HWND
+    /// or lost device) never skips later cleanup steps.
+    public static func teardownWith<E: Error>(
+        clearContent: () -> Result<Void, E>,
+        removeVisuals: () -> Result<Void, E>,
+        clearRoot: () -> Result<Void, E>,
+        commit: () -> Result<Void, E>
+    ) {
+        _ = clearContent()
+        _ = removeVisuals()
+        _ = clearRoot()
+        _ = commit()
+    }
+}
+
+// MARK: - Win32 Drop Target COM Guard (`platform/win32/drop_target.rs`, #2962)
+
+/// Pure COM boundary guard helper ensuring an error/reentrancy inside an `IDropTarget` method
+/// writes `DROPEFFECT_NONE` without corrupting active session state (#2962).
+public enum Win32DropTargetComGuard {
+    @discardableResult
+    public static func guardEffect(_ effect: inout UInt32, body: () throws -> Void) -> Bool {
+        do {
+            try body()
+            return true
+        } catch {
+            effect = Win32DropSession.effectNone
+            return false
+        }
+    }
+}

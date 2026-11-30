@@ -17,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -80,12 +81,15 @@ struct Action {
     int start = 0, end = 0;
     std::shared_ptr<const RuneUiaTextContent> selectionText;
 };
+class Provider;
 struct Window {
     std::mutex lock;
     HWND hwnd;
     bool active = false, focusChanged = false;
+    std::atomic<bool> disconnected{false};
     std::shared_ptr<const Tree> tree;
     std::deque<Action> actions;
+    std::unordered_set<Provider *> providers;
     explicit Window(HWND h) : hwnd(h) {
         auto initial = std::make_shared<Tree>();
         initial->nodes.emplace(0, Node{});
@@ -95,11 +99,13 @@ struct Window {
 
 // Providers retained by an out-of-process client keep the snapshot alive, never the Swift runtime.
 struct Snapshot {
-    HWND hwnd;
+    HWND hwnd = nullptr;
     std::shared_ptr<const Tree> tree;
     const Node *node = nullptr;
     Snapshot(Window &window, int id) {
+        if (window.disconnected.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(window.lock);
+        if (window.disconnected.load(std::memory_order_acquire)) return;
         hwnd = window.hwnd;
         tree = window.tree;
         const auto found = tree->nodes.find(id);
@@ -203,7 +209,27 @@ class Provider final : public IRawElementProviderSimple, public IRawElementProvi
     std::shared_ptr<Window> window;
     int id;
 public:
-    Provider(std::shared_ptr<Window> owner, int nodeId) : window(std::move(owner)), id(nodeId) {}
+    Provider(std::shared_ptr<Window> owner, int nodeId) : window(std::move(owner)), id(nodeId) {
+        if (window) {
+            std::lock_guard<std::mutex> lock(window->lock);
+            window->providers.insert(this);
+        }
+    }
+    ~Provider() {
+        if (window) {
+            std::lock_guard<std::mutex> lock(window->lock);
+            window->providers.erase(this);
+        }
+    }
+    bool tryAddRef() {
+        ULONG current = refs.load(std::memory_order_relaxed);
+        while (current != 0) {
+            if (refs.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override {
         const auto count = --refs;
@@ -666,13 +692,14 @@ LRESULT CALLBACK accessibilityProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT
     }
     if (msg == WM_DESTROY) {
         bool active;
+        host->window->disconnected.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(host->window->lock);
             active = host->window->active;
             host->window->hwnd = nullptr;
         }
-        // Release UIA's map of providers that raised events while this HWND was alive.
-        if (active) UiaReturnRawElementProvider(hwnd, 0, 0, nullptr);
+        // Release UIA's map of providers that raised events while this HWND was alive (#2959).
+        if (active && IsWindow(hwnd)) UiaReturnRawElementProvider(hwnd, 0, 0, nullptr);
     }
     if (msg == WM_NCDESTROY) {
         host->attached = nullptr;
@@ -913,6 +940,18 @@ void rune_uia_on_demand(RuneUiaHost *host, void *context, void (*activate)(void 
 }
 void rune_uia_detach(RuneUiaHost *host) {
     if (!host) return;
+    // Mark disconnected before taking provider references so in-flight UIA queries fail fast (#2959).
+    host->window->disconnected.store(true, std::memory_order_release);
+    auto takeProviders = [&]() {
+        std::vector<Provider *> live;
+        std::lock_guard<std::mutex> lock(host->window->lock);
+        live.reserve(host->window->providers.size());
+        for (Provider *p : host->window->providers) {
+            if (p && p != host->root && p->tryAddRef()) live.push_back(p);
+        }
+        host->window->providers.clear();
+        return live;
+    };
     HWND hwnd;
     bool active;
     {
@@ -921,9 +960,23 @@ void rune_uia_detach(RuneUiaHost *host) {
         host->window->hwnd = nullptr;
         active = host->window->active;
     }
+    std::vector<Provider *> live = takeProviders();
     if (host->attached) RemoveWindowSubclass(host->attached, accessibilityProc, subclassID);
-    if (hwnd && active) UiaReturnRawElementProvider(hwnd, 0, 0, nullptr);
-    if (active) UiaDisconnectProvider(host->root);
+    if (hwnd && active && IsWindow(hwnd)) UiaReturnRawElementProvider(hwnd, 0, 0, nullptr);
+    if (active) {
+        UiaDisconnectProvider(static_cast<IRawElementProviderSimple *>(host->root));
+        for (Provider *p : live) {
+            UiaDisconnectProvider(static_cast<IRawElementProviderSimple *>(p));
+            p->Release();
+        }
+        // Drain any providers created by an in-flight UIA call just before `disconnected` was observed.
+        for (Provider *p : takeProviders()) {
+            UiaDisconnectProvider(static_cast<IRawElementProviderSimple *>(p));
+            p->Release();
+        }
+    } else {
+        for (Provider *p : live) p->Release();
+    }
     delete host;
 }
 int rune_uia_active(const RuneUiaHost *host) {

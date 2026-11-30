@@ -445,6 +445,8 @@ final class LinuxWindowSession<State> {
     private var touchContact: (device: Int64, finger: Int64, native: Bool)?
     let handle: WindowHandle
     let waker: Waker
+    let appWakeGate: WakeGate
+    private var windowHooks: WindowHooks
     private let primaryReplies = LinuxPrimaryReplies()
     let accessibility: LinuxAccessibilityHost
     private let dragSource = LinuxDragSource()
@@ -503,8 +505,18 @@ final class LinuxWindowSession<State> {
         timeScale = parsed.timeScale.isFinite && parsed.timeScale > 0 ? parsed.timeScale : 1
         self.app = app
         self.title = app.title
+        self.windowHooks = WindowHooks(
+            onWindow: app.onWindowHook,
+            onWindowReleased: app.onWindowReleasedHook,
+            onReady: app.onReadyHook
+        )
         let id = rune_linux_id(window), wake = rune_linux_wake_type(window)
-        let waker = Waker { rune_linux_wake(id, wake) }
+        let appWakeGate = WakeGate()
+        self.appWakeGate = appWakeGate
+        let waker = appWakeGate.waker {
+            rune_linux_wake(id, wake)
+            return true
+        }
         self.waker = waker
         shortcuts = ShortcutGuard.attach(shared: app.sharedHandle.shared, wake: waker, headless: false,
                                          wayland: DesktopShortcutDriver.usesWayland)
@@ -605,12 +617,14 @@ final class LinuxWindowSession<State> {
         DesktopServices.connectLinuxHost(windowID: rune_linux_id(window))
         dragSource.open(windowID: rune_linux_id(window), runtime: runtime)
         if app.windowOptionsValue.visible && !app.isWindowless { rune_linux_show(window) }
-        app.onWindowHook?(handle)
+        windowHooks.announce(handle)
     }
 
     func finish() {
         guard !finished else { return }
         finished = true
+        // Notify `App.onWindowReleased` synchronously while the native window handle is still valid (#2970).
+        windowHooks.release(handle, hasWindow: true)
         RuneStartup.started { try nativeTrace?.finish() }
         defer { runtime.cancelPreparedText() }
         dragSource.close(runtime: runtime, at: now())
@@ -643,6 +657,7 @@ final class LinuxWindowSession<State> {
         if runtime.hasPopup, menu.activeSection != nil { menu.dismiss() }
         menu.applyFocus(at: t)
         popup.refresh(at: t)
+        appWakeGate.clear()
         shortcuts.drain()
         let requests = shortcuts.withReceiving { app.sharedHandle.shared.applyStateUpdates(to: runtime, at: t) }
         menu.refresh()
@@ -735,19 +750,7 @@ final class LinuxWindowSession<State> {
                 firstFrame = false
             }
             syncCursor()
-            let imeArea = runtime.imeCursorArea ?? runtime.imeArea
-            let imeStep = hostImeSync.step(
-                reset: runtime.consumeImeReset(),
-                area: imeArea,
-                purpose: runtime.effectiveImePurpose,
-                secureFocus: runtime.hasSecureFocus,
-                focused: runtime.windowFocused,
-                scale: runtime.pixelScale
-            )
-            if let area = imeStep.cursorArea, area.count == 4 {
-                let rect = runtime.toWindow(area)
-                rune_linux_set_ime_rect(Self.coordinate(rect[0]), Self.coordinate(rect[1]), nativeDimension(rect[2]), nativeDimension(rect[3]))
-            }
+            syncIme()
         } else {
             surfaceMeter.setPacing(.idle)
             surfaceMeter.skipped()
@@ -775,6 +778,28 @@ final class LinuxWindowSession<State> {
                 deadline += timeScale / Double(refresh > 0 ? refresh : 60)
             }
             nextFrame = min(nextFrame ?? .infinity, deadline)
+        }
+    }
+
+    private func syncIme() {
+        let wasEnabled = hostImeSync.isEnabled
+        let imeArea = runtime.imeCursorArea ?? runtime.imeArea
+        let imeStep = hostImeSync.step(
+            reset: runtime.consumeImeReset(),
+            area: imeArea,
+            purpose: runtime.effectiveImePurpose,
+            secureFocus: runtime.hasSecureFocus,
+            focused: runtime.windowFocused,
+            scale: runtime.pixelScale
+        )
+        for op in LayerShellTextInput.imeOps(wasEnabled: wasEnabled, step: imeStep) {
+            switch op {
+            case .setCursorArea(let area) where area.count == 4:
+                let rect = runtime.toWindow(area)
+                rune_linux_set_ime_rect(Self.coordinate(rect[0]), Self.coordinate(rect[1]), nativeDimension(rect[2]), nativeDimension(rect[3]))
+            case .cancel, .setAllowed, .setPurpose, .setCursorArea:
+                break
+            }
         }
     }
 
@@ -965,11 +990,15 @@ final class LinuxWindowSession<State> {
             if !event.active { cancelTouch(at: now) }
             runtime.dispatchFocus(event.active, at: now)
             if !event.active {
+                hostImeSync.clear()
                 lastMods = .none
                 suppressText = false
                 menuConsumedKeys.removeAll()
                 menu.dismiss()
                 popup.cancelAll(at: now)
+            } else {
+                // Sync IME immediately on refocus without deferring behind runtime.isStale (#2960).
+                syncIme()
             }
         case RuneLinuxVisibility:
             if !event.active { cancelTouch(at: now) }

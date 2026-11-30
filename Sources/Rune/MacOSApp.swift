@@ -389,6 +389,14 @@ public enum MacOSApp {
             hostView?.requestRender()
         }
 
+        var windowHooks = WindowHooks(
+            onWindow: appBuilder.onWindowHook,
+            onWindowReleased: appBuilder.onWindowReleasedHook,
+            onReady: appBuilder.onReadyHook
+        )
+        let releaseWindowHookOnce: @MainActor () -> Void = {
+            windowHooks.release(windowHandle, hasWindow: true)
+        }
         let delegate = RuneAppDelegate(
             keepRunning: appBuilder.keepsRunning || appBuilder.isWindowless,
             onFocusChange: { [weak hostView] focused in
@@ -421,6 +429,7 @@ public enum MacOSApp {
                 return runtime.dispatchClose(at: t)
             },
             onClose: {
+                releaseWindowHookOnce()
                 hostView.cancelPreparedText()
                 hostView.stopTimer()
                 hostView.cancelActiveModals()
@@ -436,6 +445,7 @@ public enum MacOSApp {
                 _ = aspectRatioWatch
                 powerWatch.shutdown()
                 macDisplayWatch?.stop()
+                releaseWindowHookOnce()
                 DisplayQueueRegistry.shared.closeAll()
                 appBuilder.onDisplayCloseHook?()
                 RuneStartup.started { try nativeTrace?.finish() }
@@ -485,7 +495,7 @@ public enum MacOSApp {
 
         appBuilder.sharedHandle.shared.setWaker(waker)
         appBuilder.sharedHandle.shared.setVisible(windowlessDriver.isWindowShown)
-        appBuilder.onWindowHook?(windowHandle)
+        windowHooks.announce(windowHandle)
 
         RuneStandardMenuRouter.setActiveKeyDispatcher { [weak hostView] in
             { [weak hostView] ev in
@@ -493,8 +503,10 @@ public enum MacOSApp {
             }
         }
 
-        waker.setCallback { [weak hostView, weak windowlessDriver] in
+        let appWakeGate = WakeGate()
+        waker.setCallback(appWakeGate.makeCallback { [weak hostView, weak windowlessDriver, appWakeGate] in
             DispatchQueue.main.async {
+                appWakeGate.clear()
                 MainActor.assumeIsolated {
                     if let driver = windowlessDriver, !driver.isWindowShown {
                         driver.pump()
@@ -503,7 +515,8 @@ public enum MacOSApp {
                     }
                 }
             }
-        }
+            return true
+        })
         appBuilder.setupHook?(waker)
 
         if initiallyHidden {
@@ -1363,6 +1376,11 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         displayLinkDriver.finishPreparation(onCancel: finishWindowMotion) { [self] in
             defer { finishWindowMotion() }
             guard !paced || (window?.isVisible == true && coverDriver.canDraw) else { return }
+            guard bounds.width > 0, bounds.height > 0,
+                  metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0 else {
+                _ = surfaceMeter?.skipped()
+                return
+            }
             var tracedDrawable: UInt64?
             let acquiredDrawable = metalLayer.nextDrawable()
             let drawCount = acquiredDrawable.flatMap { drawable in

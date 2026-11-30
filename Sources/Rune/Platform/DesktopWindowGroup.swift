@@ -123,6 +123,7 @@ extension TypedHostedWindowEntry: DesktopWindowFactory {
         app.pollHook = source.poll
         app.onKeyHook = source.onKey
         app.windowOptionsValue = spec.options
+        app.windowsWindowValue = spec.windowsWindow
         app.chromeStyle = spec.chrome
         app.customTitlebar = spec.titlebar
         app.openAs = spec.openAs
@@ -130,12 +131,17 @@ extension TypedHostedWindowEntry: DesktopWindowFactory {
         app.keepsRunning = spec.keepRunning || secondary
         app.isWindowless = spec.windowless
         app.isFitContentHeight = spec.fitContentHeight
+        let resolvedOnWindow = spec.onWindow ?? app.onWindowHook
         if let created = spec.onCreated {
-            let window = app.onWindowHook
             app.onWindowHook = { handle in
                 created(handle)
-                window?(handle)
+                resolvedOnWindow?(handle)
             }
+        } else if let resolvedOnWindow {
+            app.onWindowHook = resolvedOnWindow
+        }
+        if let released = spec.onWindowReleased {
+            app.onWindowReleasedHook = released
         }
         app.onReadyHook = spec.onReady
         app.onQuitHook = spec.onQuit
@@ -165,6 +171,7 @@ extension TypedHostedWindowEntry: DesktopWindowFactory {
 /// Handles may send requests from any thread. Only the event loop touches a native window.
 private final class WindowRequests: @unchecked Sendable {
     private let lock = NSLock()
+    private let wakeGate = WakeGate()
     private let wake: @Sendable () -> Void
     enum Event {
         case window(Int, WindowHandleRequest)
@@ -173,9 +180,15 @@ private final class WindowRequests: @unchecked Sendable {
     private var pending: [Event] = []
     private var ended = false
     init(wake: @escaping @Sendable () -> Void) { self.wake = wake }
+    private func postWake() {
+        wakeGate.wake {
+            wake()
+            return true
+        }
+    }
     func send(_ id: Int, _ request: WindowHandleRequest) {
         lock.withLock { pending.append(.window(id, request)) }
-        wake()
+        postWake()
     }
     func reopen() -> Bool {
         let accepts = lock.withLock {
@@ -183,12 +196,17 @@ private final class WindowRequests: @unchecked Sendable {
             pending.append(.reopen)
             return true
         }
-        if accepts { wake() }
+        if accepts { postWake() }
         return accepts
     }
-    func close() { lock.withLock { ended = true } }
+    func close() {
+        lock.withLock { ended = true }
+        wakeGate.clear()
+    }
     func drain() -> [Event] {
-        lock.withLock {
+        // Clear pending wake BEFORE draining the queue so concurrent senders never lose a wake (#2968).
+        wakeGate.clear()
+        return lock.withLock {
             let out = pending
             pending.removeAll(keepingCapacity: true)
             return out

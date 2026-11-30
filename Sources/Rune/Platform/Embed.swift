@@ -201,6 +201,8 @@ public final class LayerHost<State> {
             #if canImport(Metal) && canImport(QuartzCore)
             if let layer {
                 guard let renderer else { return false }
+                // Skip zero-sized surfaces as occluded without calling nextDrawable (`#2971`).
+                guard layer.drawableSize.width > 0, layer.drawableSize.height > 0 else { return false }
                 // Sync layer pixel format with `runtime.srgbBlend` before acquiring a drawable.
                 let preFormat: MTLPixelFormat = runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
                 if layer.pixelFormat != preFormat {

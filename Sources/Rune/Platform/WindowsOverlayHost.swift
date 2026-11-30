@@ -287,7 +287,7 @@ final class RuneWindowsOverlayHost<State>: Win32Callback, DesktopOverlayHost {
         let mods = Win32KeyMap.modifiers(event.mods)
         switch event.kind {
         case RUNE_WIN_FRAME:
-            guard visible else { return -1 }
+            guard visible, placement.width > 0, placement.height > 0 else { return -1 }
             handle.withLockedRuntime { _ = accessibility.drainActions($0, at: now) }
             let viewport = Vec2(Float(placement.width) / scale, Float(placement.height) / scale)
             guard let result = handle.desktopRenderFrame(at: now, viewport: viewport, scale: scale, renderer: renderer) else { return -1 }

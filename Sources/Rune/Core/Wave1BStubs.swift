@@ -316,6 +316,11 @@ public struct WindowsWindowOptions: Sendable, Equatable, Hashable, Codable {
     public var noActivate: Bool
     public var toolWindow: Bool
     public var undecoratedShadow: Bool?
+    /// Places a transparent DX12 DirectComposition swap chain in the HWND's `topmost = true`
+    /// target slot (`IDCompositionDevice::CreateTargetForHwnd(hwnd, true)`), reserving
+    /// `topmost = false` for an external compositor and disabling built-in Windows system
+    /// materials on this window (`WindowsWindowOptions::composition_topmost`, `#2970`).
+    public var compositionTopmost: Bool
 
     public static let `default` = WindowsWindowOptions()
 
@@ -323,12 +328,14 @@ public struct WindowsWindowOptions: Sendable, Equatable, Hashable, Codable {
         excludeFromCapture: Bool? = nil,
         noActivate: Bool = false,
         toolWindow: Bool = false,
-        undecoratedShadow: Bool? = nil
+        undecoratedShadow: Bool? = nil,
+        compositionTopmost: Bool = false
     ) {
         self.excludeFromCapture = excludeFromCapture
         self.noActivate = noActivate
         self.toolWindow = toolWindow
         self.undecoratedShadow = undecoratedShadow
+        self.compositionTopmost = compositionTopmost
     }
 
     public func excludeFromCapture(_ exclude: Bool) -> Self {
@@ -342,6 +349,9 @@ public struct WindowsWindowOptions: Sendable, Equatable, Hashable, Codable {
     }
     public func undecoratedShadow(_ on: Bool) -> Self {
         var copy = self; copy.undecoratedShadow = on; return copy
+    }
+    public func compositionTopmost(_ enabled: Bool = true) -> Self {
+        var copy = self; copy.compositionTopmost = enabled; return copy
     }
 }
 

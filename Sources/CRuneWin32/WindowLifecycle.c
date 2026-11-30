@@ -18,8 +18,14 @@ static BOOL CALLBACK load_session_api(PINIT_ONCE once, PVOID param, PVOID *conte
     (void)context;
     HMODULE module = LoadLibraryExW(L"wtsapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (module) {
-        register_session = (RegisterSession)GetProcAddress(module, "WTSRegisterSessionNotification");
-        unregister_session = (UnregisterSession)GetProcAddress(module, "WTSUnRegisterSessionNotification");
+        RegisterSession reg = (RegisterSession)GetProcAddress(module, "WTSRegisterSessionNotification");
+        UnregisterSession unreg = (UnregisterSession)GetProcAddress(module, "WTSUnRegisterSessionNotification");
+        if (reg && unreg) {
+            register_session = reg;
+            unregister_session = unreg;
+        } else {
+            FreeLibrary(module);
+        }
     }
     return TRUE;
 }

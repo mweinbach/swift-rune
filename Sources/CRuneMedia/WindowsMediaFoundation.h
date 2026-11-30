@@ -38,11 +38,7 @@ struct MediaAPI {
 
     bool canWrite() const { return startup && shutdown && attributes && mediaType && buffer && sample && writer; }
     bool available() const { return startup && shutdown && attributes && mediaType && stride && open; }
-
-    ~MediaAPI() {
-        if (readwrite) FreeLibrary(readwrite);
-        if (platform) FreeLibrary(platform);
-    }
+    // Cached System32 handles stay loaded for the process lifetime (#2956).
 };
 
 inline MediaAPI &api() {

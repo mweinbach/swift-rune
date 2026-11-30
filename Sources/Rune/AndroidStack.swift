@@ -161,6 +161,8 @@ public final class AndroidTypedPage<State>: AndroidPage {
     private let shared: AppShared<State>
     private var runtime: Runtime<State>?
     private var onCreatedOnce: ((WindowHandle) -> Void)?
+    private var onWindowHook: ((WindowHandle) -> Void)?
+    private var onWindowReleasedHook: ((WindowHandle) -> Void)?
     private var readyNotified: Bool = false
     private var announced: Bool = false
     private var clockTime: Double = 0
@@ -176,6 +178,12 @@ public final class AndroidTypedPage<State>: AndroidPage {
         self.colorScheme = spec.colorScheme
         self.shared = spec.appShared ?? AppShared<State>()
         self.onCreatedOnce = spec.onCreated
+        self.onWindowHook = spec.onWindow
+        self.onWindowReleasedHook = spec.onWindowReleased
+    }
+
+    deinit {
+        notifyReleased()
     }
 
     public var srgbBlend: Bool {
@@ -257,6 +265,13 @@ public final class AndroidTypedPage<State>: AndroidPage {
             onCreatedOnce = nil
             created(handle)
         }
+        onWindowHook?(handle)
+    }
+
+    private func notifyReleased() {
+        guard announced else { return }
+        announced = false
+        onWindowReleasedHook?(handle)
     }
 
     private func notifyReadyAfterDraw() {
@@ -288,8 +303,8 @@ public final class AndroidTypedPage<State>: AndroidPage {
     }
 
     public func markClosed() {
+        notifyReleased()
         readyNotified = false
-        announced = false
         handle.setReady(false)
         shared.setVisible(false)
         if let rt = runtime {

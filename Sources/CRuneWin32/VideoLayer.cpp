@@ -19,7 +19,7 @@ struct Composition {
     template<class T> T load(const char *name) const {
         return library ? reinterpret_cast<T>(GetProcAddress(library, name)) : nullptr;
     }
-    ~Composition() { if (library) FreeLibrary(library); }
+    // Cached System32 handle stays loaded for the process lifetime (#2956).
 };
 
 Composition &composition() {
@@ -281,8 +281,9 @@ RuneWinVideoWindow *rune_win_video_window(void *hwnd) {
 
 void rune_win_video_window_free(RuneWinVideoWindow *window) {
     if (window) {
-        window->target->SetRoot(nullptr);
-        window->device->Commit();
+        if (window->root) (void)window->root->RemoveAllVisuals();
+        if (window->target) (void)window->target->SetRoot(nullptr);
+        if (window->device) (void)window->device->Commit();
         delete window;
     }
 }

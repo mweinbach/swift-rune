@@ -143,6 +143,12 @@ public enum WebSurfaceHealth: Sendable, Equatable, Hashable {
         }
     }
 
+    /// Returns whether a web surface with dimensions `(width, height)` may attempt texture acquisition
+    /// (`platform/web/gpu.rs::acquire_texture`, `#2971`). Zero dimensions skip as `.occluded`.
+    public func canAcquire(width: UInt32, height: UInt32) -> Bool {
+        canDraw && width > 0 && height > 0
+    }
+
     public mutating func drainRetry(
         seq: inout Seq,
         retryDue: inout AttemptToken?,

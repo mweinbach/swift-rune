@@ -23,6 +23,7 @@ public enum AndroidSurfaceAcquireOutcome<T> {
 
 /// Reason a drawable frame acquisition missed (`window::Missed`).
 public enum AndroidSurfaceMissed: Equatable, Sendable {
+    case occluded
     case outdated
     case unconfigured
     case timeout
@@ -148,6 +149,12 @@ public enum AndroidSurfaceGuard {
         size: (UInt32, UInt32),
         configure: (AndroidSurfaceConfiguration) -> Result<Void, AndroidSurfaceError>
     ) -> Result<Void, AndroidSurfaceError> {
+        // Reject zero-sized surface configs before calling the GPU backend (`#2971`).
+        if size.0 == 0 || size.1 == 0 {
+            return .failure(AndroidSurfaceError(
+                "surface cannot be configured with zero width or height (\(size.0)x\(size.1))"
+            ))
+        }
         if config.width == size.0 && config.height == size.1 {
             surfaceHealth.step(.resized)
             return .success(())
@@ -185,6 +192,10 @@ public final class AndroidSharedSurface {
         self.isSuspended = true
         self.surfaceHealth = .ready
         self.maxTextureDimension2D = max(1, maxTextureDimension2D)
+    }
+
+    internal func setConfigForTesting(_ config: AndroidSurfaceConfiguration?) {
+        self.config = config
     }
 
     /// Attaches or reattaches a native surface with the requested logical viewport and density.
@@ -264,6 +275,9 @@ public final class AndroidSharedSurface {
     ) -> AndroidSurfaceAcquire<T> {
         guard let attached = config else {
             return .missed(.unconfigured)
+        }
+        if attached.width == 0 || attached.height == 0 {
+            return .missed(.occluded)
         }
         return AndroidSurfaceGuard.acquireGuarded(
             gpuLost: gpuLost,

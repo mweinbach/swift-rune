@@ -78,6 +78,17 @@ public struct CoveredWindowDriver: Equatable, Sendable {
         setCover(.system, on: occluded, runtime: runtime, at: now)
     }
 
+    /// Clears a speculative `.surface` cover and its retry backoff on a non-zero non-minimized
+    /// resize, leaving explicit `.system` / `.windows` covers untouched (`#2971`).
+    @discardableResult
+    public mutating func clearSurfaceCoverOnResize(
+        backoff: inout WindowBackoff,
+        size: (UInt32, UInt32),
+        minimized: Bool
+    ) -> Bool {
+        Rune.clearSurfaceCoverOnResize(life: &life, backoff: &backoff, size: size, minimized: minimized)
+    }
+
     /// What a shown window that can't draw runs for an update, a wake, a due timer or a redraw
     /// (`window::covered_step` -> `Runtime::covered_wake`). Returns whether it committed a new
     /// tree, which the host hands to the assistive client reading it.

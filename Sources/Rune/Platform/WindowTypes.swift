@@ -1074,6 +1074,7 @@ internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     func wantsRawPointerMotion(runtimeObj: AnyObject) -> Bool
     func pointerMotion(runtimeObj: AnyObject, dx: Float, dy: Float, at: Double)
     func currentImePurpose(runtimeObj: AnyObject) -> ImePurpose
+    func fireOnWindowReleased()
     #if os(macOS)
     @MainActor func synchronizeAccessibility(runtimeObj: AnyObject, host: MacOSAccessibilityHost, view: NSView,
                                              force: Bool, callbacks: MacOSAccessibilityCallbacks) -> Bool
@@ -1653,9 +1654,25 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
         guard !didFireCreated else { return }
         didFireCreated = true
         spec.onCreated?(handle)
-        #if os(macOS) || os(Windows) || os(Linux)
-        spec.desktopBuilder?.onWindowHook?(handle)
-        #endif
+        if let onWindow = spec.onWindow {
+            onWindow(handle)
+        } else {
+            #if os(macOS) || os(Windows) || os(Linux)
+            spec.desktopBuilder?.onWindowHook?(handle)
+            #endif
+        }
+    }
+
+    func fireOnWindowReleased() {
+        guard didFireCreated else { return }
+        didFireCreated = false
+        if let onReleased = spec.onWindowReleased {
+            onReleased(handle)
+        } else {
+            #if os(macOS) || os(Windows) || os(Linux)
+            spec.desktopBuilder?.onWindowReleasedHook?(handle)
+            #endif
+        }
     }
 
     func fireOnReady() {

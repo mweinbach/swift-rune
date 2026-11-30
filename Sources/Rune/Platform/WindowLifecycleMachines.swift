@@ -19,6 +19,14 @@ public enum WindowSight: Equatable, Sendable {
         return false
     }
 
+    /// Returns whether `cover` is currently active in this sight state (`Sight::has`, `#2971`).
+    public func has(_ cover: WindowCover) -> Bool {
+        if case .covered(let raw) = self {
+            return (raw & cover.rawValue) != 0
+        }
+        return false
+    }
+
     /// Steps sight when `cover` starts (`on: true`) or stops (`on: false`) covering the window.
     /// System and OS-specific occlusion reports supersede a refused-drawable guess (`.surface`).
     public func step(_ cover: WindowCover, on: Bool) -> WindowSight {
@@ -60,6 +68,14 @@ public enum WindowLife: Equatable, Sendable {
     public var isCovered: Bool {
         if case .shown(let sight) = self {
             return sight.isCovered
+        }
+        return false
+    }
+
+    /// Shown, and `cover` says none of it shows (`Life::covered_by`, `#2971`).
+    public func isCoveredBy(_ cover: WindowCover) -> Bool {
+        if case .shown(let sight) = self {
+            return sight.has(cover)
         }
         return false
     }
@@ -361,7 +377,7 @@ public enum WindowPacingConstants {
     public static let readyFallback: Double = 1.0
 }
 
-public enum WindowMissed: Equatable, Sendable {
+public enum WindowMissed: Error, Equatable, Sendable {
     case occluded
     case timeout
     case outdated
@@ -1265,6 +1281,56 @@ public enum GpuRetireState: Equatable, Sendable {
             return []
         }
     }
+
+    /// Whether a released window's shared GPU device still has live owners (`Arc::strong_count > 1`)
+    /// after dropping the window's `Renderer` and compositor GPU references (`window/host/lifecycle/close.rs`, `r574`).
+    public static func shouldRetireSharedDevice(strongCount: Int) -> Bool {
+        strongCount > 1
+    }
+}
+
+/// Ordered GPU window creation stages verifying that pre-announcement setup runs before
+/// `announceCreated` (`window/host/create/mod.rs` & `window/chrome/tests.rs`, `r574`).
+public enum WindowCreateStage: Int, CaseIterable, Equatable, Comparable, Sendable {
+    case firstFramePrepare = 0
+    case setRendererKindGpu = 1
+    case applyWindowColorScheme = 2
+    case syncWindowBackdrop = 3
+    case applyPlacement = 4
+    case showMacPanel = 5
+    case announceCreated = 6
+    case firstFrameAfterCreate = 7
+
+    public static func < (lhs: WindowCreateStage, rhs: WindowCreateStage) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    /// Full ordered sequence for GPU window creation.
+    public static let gpuSequence: [WindowCreateStage] = allCases
+
+    /// Returns whether `observed` preserves all required pre-announcement ordering invariants.
+    public static func isValidGpuCreateOrder(_ observed: [WindowCreateStage]) -> Bool {
+        guard let announceIdx = observed.firstIndex(of: .announceCreated) else { return false }
+        let requiredBefore: [WindowCreateStage] = [
+            .firstFramePrepare,
+            .setRendererKindGpu,
+            .applyWindowColorScheme,
+            .syncWindowBackdrop,
+            .applyPlacement,
+            .showMacPanel,
+        ]
+        var lastIdx = -1
+        for stage in requiredBefore {
+            guard let idx = observed.firstIndex(of: stage), idx > lastIdx, idx < announceIdx else {
+                return false
+            }
+            lastIdx = idx
+        }
+        guard let afterIdx = observed.firstIndex(of: .firstFrameAfterCreate), afterIdx > announceIdx else {
+            return false
+        }
+        return true
+    }
 }
 
 // MARK: - Reopen Frame Preservation (`window/state/reopen.rs`, #2057)
@@ -1454,4 +1520,228 @@ public struct PanicTrap: Sendable {
         return isNestedRunLoopMode(name) ? name : nil
     }
     #endif
+}
+
+// MARK: - Symmetric Window Native Lifecycle Hooks (`window/geometry.rs::WindowHooks`, `#2970`)
+
+/// Per-window native lifecycle hooks (`onCreated`, `onWindow`, `onWindowReleased`, `onReady`)
+/// and the live-announcement flag keeping `onWindow` and `onWindowReleased` strictly 1:1.
+public struct WindowHooks {
+    public var onCreated: ((WindowHandle) -> Void)?
+    public var onWindow: ((WindowHandle) -> Void)?
+    public var onWindowReleased: ((WindowHandle) -> Void)?
+    public var onReady: ((WindowHandle) -> Void)?
+    public private(set) var announced: Bool = false
+
+    public init(
+        onCreated: ((WindowHandle) -> Void)? = nil,
+        onWindow: ((WindowHandle) -> Void)? = nil,
+        onWindowReleased: ((WindowHandle) -> Void)? = nil,
+        onReady: ((WindowHandle) -> Void)? = nil
+    ) {
+        self.onCreated = onCreated
+        self.onWindow = onWindow
+        self.onWindowReleased = onWindowReleased
+        self.onReady = onReady
+    }
+
+    /// Marks the native window announced and runs `onCreated` (once) followed by `onWindow`.
+    public mutating func announce(_ handle: WindowHandle) {
+        if let created = onCreated {
+            onCreated = nil
+            created(handle)
+        }
+        announced = true
+        onWindow?(handle)
+    }
+
+    /// Runs `onWindowReleased` once for the current live native window while its handle is still
+    /// valid. Idempotent until the next `announce(_:)`.
+    public mutating func release(_ handle: WindowHandle, hasWindow: Bool) {
+        guard announced && hasWindow else { return }
+        announced = false
+        onWindowReleased?(handle)
+    }
+
+    /// Runs `onReady` once per native creation.
+    public func runReady(_ handle: WindowHandle) {
+        onReady?(handle)
+    }
+}
+
+// MARK: - Zero-Sized Surface Configure/Acquire Guards & Stale Config Sync (`#2971`)
+
+extension WindowMissed {
+    /// Converts `WindowMissed` to `SurfaceMissed` for `SurfaceMeter` accounting.
+    public var surfaceMissed: SurfaceMissed {
+        switch self {
+        case .occluded: return .occluded
+        case .timeout: return .timeout
+        case .outdated: return .outdated
+        case .unconfigured: return .unconfigured
+        }
+    }
+}
+
+/// Failure category returned by `validateSurfaceConfigSize` / surface configuration (`ConfigureErrorKind`, `#2971`).
+public enum SurfaceConfigureErrorKind: Equatable, Sendable {
+    case deviceLost
+    case refused
+    case outOfMemory
+    case other
+}
+
+/// Structured surface configuration error (`ConfigureError`, `#2971`).
+public struct SurfaceConfigureError: Error, Equatable, Sendable {
+    public var kind: SurfaceConfigureErrorKind
+    public var message: String
+
+    public init(kind: SurfaceConfigureErrorKind, message: String) {
+        self.kind = kind
+        self.message = message
+    }
+}
+
+/// Rejects zero-width or zero-height surface configurations before calling the GPU backend
+/// (`window/surface/configure.rs::validate_config_size`, `#2971`).
+public func validateSurfaceConfigSize(
+    width: UInt32,
+    height: UInt32,
+    format: String = "Bgra8UnormSrgb",
+    alphaMode: String = "Opaque",
+    presentMode: String = "AutoVsync"
+) -> Result<Void, SurfaceConfigureError> {
+    if width == 0 || height == 0 {
+        return .failure(SurfaceConfigureError(
+            kind: .refused,
+            message: "surface cannot be configured with zero width or height (\(width)x\(height), format=\(format), alpha=\(alphaMode), present=\(presentMode))"
+        ))
+    }
+    return .success(())
+}
+
+/// Drawable-size clamping matching `window/surface.rs::drawable_size` (`#2971`).
+public enum WindowDrawableSize {
+    /// Largest 2D surface side accepted while no GPU device is attached yet (`CPU_MAX_SURFACE_DIM`).
+    public static let cpuMaxSurfaceDim: UInt32 = 16_384
+
+    /// Computes the physical drawable size for a platform-reported extent under `maxDim`.
+    /// When `current` is present, a zero or out-of-range size (e.g. Windows wrapped negative client
+    /// extents such as `65527` for `-9`) keeps `current` clamped to `1...maxDim`.
+    public static func clamp(
+        current: (UInt32, UInt32)?,
+        reported: (UInt32, UInt32),
+        maxDim: UInt32 = cpuMaxSurfaceDim
+    ) -> (UInt32, UInt32) {
+        let limit = max(UInt32(1), maxDim)
+        if reported.0 > 0 && reported.1 > 0 && reported.0 <= limit && reported.1 <= limit {
+            return reported
+        }
+        if let prev = current {
+            return (min(max(prev.0, 1), limit), min(max(prev.1, 1), limit))
+        }
+        return (min(max(reported.0, 1), limit), min(max(reported.1, 1), limit))
+    }
+}
+
+/// Pre-acquire readiness decision for a window surface (`window/host/draw.rs::AcquirePrep`, `#2971`).
+public enum WindowAcquirePrep: Equatable, Sendable {
+    /// Window is minimized or has a zero-sized client rect: skip as occluded without touching the GPU.
+    case skipOccluded
+    /// Config already matches the clamped drawable size (or the surface is already unconfigured).
+    case ready
+    /// Config is stale relative to `innerSize` and must be reconfigured before acquiring.
+    case reconfigure(UInt32, UInt32)
+}
+
+/// Checks minimized / zero-sized window state and stale surface config dimensions before acquire
+/// (`window/host/draw.rs::prepare_window_acquire`, `#2971`).
+public func prepareWindowAcquire(
+    minimized: Bool,
+    innerSize: (UInt32, UInt32),
+    configSize: (UInt32, UInt32),
+    surfaceOk: Bool,
+    maxDim: UInt32 = WindowDrawableSize.cpuMaxSurfaceDim
+) -> WindowAcquirePrep {
+    if minimized || innerSize.0 == 0 || innerSize.1 == 0 {
+        return .skipOccluded
+    }
+    if !surfaceOk {
+        return .ready
+    }
+    let target = WindowDrawableSize.clamp(current: configSize, reported: innerSize, maxDim: maxDim)
+    if target != configSize {
+        return .reconfigure(target.0, target.1)
+    }
+    return .ready
+}
+
+/// Clears a speculative surface-occluded cover and its retry backoff once a non-minimized window
+/// receives a non-zero resize, leaving explicit OS/compositor covers (`.system`, `.windows`)
+/// untouched (`window/host/events/window/geometry.rs::clear_surface_cover_on_resize`, `#2971`).
+@discardableResult
+public func clearSurfaceCoverOnResize(
+    life: inout WindowLife,
+    backoff: inout WindowBackoff,
+    size: (UInt32, UInt32),
+    minimized: Bool
+) -> Bool {
+    if size.0 > 0 && size.1 > 0 && !minimized && life.isCoveredBy(.surface) {
+        _ = life.cover(.surface, on: false)
+        _ = backoff.step(.uncovered)
+        return true
+    }
+    return false
+}
+
+/// Acquires a drawable with device-loss, zero-size, occlusion, and bounded reconfigure retry guards
+/// (`window/surface/pacing.rs::acquire_checked_with`, `#2971`).
+public func acquireSurfaceCheckedWith<T>(
+    gpuLost: Bool,
+    width: UInt32,
+    height: UInt32,
+    configured: Bool,
+    reconfigures: UInt32,
+    meter: SurfaceMeter,
+    occluded: Bool,
+    getTexture: () -> Result<T, WindowMissed>,
+    reconfigure: () -> Result<Void, SurfaceConfigureError>
+) -> Result<T, WindowMissed> {
+    if gpuLost || !configured {
+        _ = meter.failed(.unconfigured)
+        return .failure(.unconfigured)
+    }
+    // A zero-sized surface cannot produce a swap-chain drawable; skip before calling the GPU
+    // backend so minimize / transient 0x0 never escalates into validation or device-loss retries.
+    if width == 0 || height == 0 {
+        _ = meter.failed(.occluded)
+        return .failure(.occluded)
+    }
+    if occluded {
+        _ = meter.skipped()
+        return .failure(.occluded)
+    }
+    var remaining = reconfigures
+    while true {
+        let status = getTexture()
+        if case .failure(let missed) = status {
+            _ = meter.failed(missed.surfaceMissed)
+        }
+        switch status {
+        case .success(let texture):
+            return .success(texture)
+        case .failure(.outdated) where remaining > 0:
+            if case .failure = reconfigure() {
+                return .failure(.unconfigured)
+            }
+            remaining -= 1
+        case .failure(.outdated):
+            if case .failure = reconfigure() {
+                return .failure(.unconfigured)
+            }
+            return .failure(.outdated)
+        case .failure(let other):
+            return .failure(other)
+        }
+    }
 }

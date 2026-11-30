@@ -21,8 +21,14 @@ static BOOL CALLBACK load_menu_theme(PINIT_ONCE once, PVOID argument, PVOID *con
     if (!version || version(&info) != 0 || info.dwBuildNumber < 18362) return TRUE;
     HMODULE theme = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (theme) {
-        set_app_mode = (SetPreferredAppMode)GetProcAddress(theme, MAKEINTRESOURCEA(135));
-        flush_menus = (FlushMenuThemes)GetProcAddress(theme, MAKEINTRESOURCEA(136));
+        SetPreferredAppMode set = (SetPreferredAppMode)GetProcAddress(theme, MAKEINTRESOURCEA(135));
+        FlushMenuThemes flush = (FlushMenuThemes)GetProcAddress(theme, MAKEINTRESOURCEA(136));
+        if (set && flush) {
+            set_app_mode = set;
+            flush_menus = flush;
+        } else {
+            FreeLibrary(theme);
+        }
     }
     return TRUE;
 }

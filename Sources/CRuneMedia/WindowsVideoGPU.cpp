@@ -14,7 +14,7 @@ struct Libraries {
     HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     decltype(&D3D11CreateDevice) create = rune_mf::MediaAPI::get<decltype(create)>(d3d, "D3D11CreateDevice");
     decltype(&CreateDXGIFactory1) factory = rune_mf::MediaAPI::get<decltype(factory)>(dxgi, "CreateDXGIFactory1");
-    ~Libraries() { if (dxgi) FreeLibrary(dxgi); if (d3d) FreeLibrary(d3d); }
+    // Cached System32 handles stay loaded for the process lifetime (#2956).
 };
 
 HRESULT softwarePicture(IMFSample *sample, UINT32 width, UINT32 height, Crop crop, std::vector<uint8_t> &pixels) {

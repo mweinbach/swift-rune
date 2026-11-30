@@ -308,11 +308,25 @@ final class Win32Keyboard {
 /// holding the same lock as PostMessage makes HWND destruction safe against concurrent wakes.
 final class Win32Wake: @unchecked Sendable {
     private let lock = NSLock()
+    private let gate = WakeGate()
     private var window: OpaquePointer?
 
     init(_ window: OpaquePointer) { self.window = window }
-    func post() { lock.withLock { if let window { rune_win_wake(window) } } }
-    func detach() { lock.withLock { window = nil } }
+    var isPending: Bool { gate.isPending }
+    func clear() { gate.clear() }
+    func post() {
+        gate.wake {
+            lock.withLock {
+                guard let window else { return false }
+                rune_win_wake(window)
+                return true
+            }
+        }
+    }
+    func detach() {
+        lock.withLock { window = nil }
+        gate.clear()
+    }
 }
 
 @MainActor
@@ -373,6 +387,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
     private let handle: WindowHandle
     private let surfaceMeter: SurfaceMeter
     private let wake: Win32Wake
+    private var windowHooks: WindowHooks
     private var finished = false
     private var quitHookDelivered = false
     var requestedApplicationQuit = false
@@ -390,6 +405,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
     private var cursorDPI: UInt32 = 0
     private var title: String?
     private var visible = false
+    private var lastClientPhysicalSize: (Int32, Int32)?
     private var look = Win32WindowLook.due
     private var cover = CoveredWindowDriver()
     private var coveredDraw = Win32CoveredDraw()
@@ -417,6 +433,11 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         self.menus = WindowsMenu(window: window, shared: app.sharedHandle.shared, title: app.title)
         self.popups = WindowsPopup(window: window, runtime: runtime)
         self.app = app
+        self.windowHooks = WindowHooks(
+            onWindow: app.onWindowHook,
+            onWindowReleased: app.onWindowReleasedHook,
+            onReady: app.onReadyHook
+        )
         reports = app.onFrameEncodedHook != nil || app.onFrameDrawnHook != nil || app.onFrameInspectHook != nil
             ? FrameReports(onFrameEncoded: app.onFrameEncodedHook, onFrameDrawn: app.onFrameDrawnHook,
                            onInspectDrawn: app.onFrameInspectHook)
@@ -471,7 +492,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         if app.displayRenderingInfoValue == nil {
             syncDisplayRenderingInfo()
         }
-        app.onWindowHook?(handle)
+        windowHooks.announce(handle)
         bootPhase = rune_win_boot_end("session_start", bootPhase)
         rune_win_start(window, Unmanaged.passUnretained(self).toOpaque(), dispatchWin32,
                        OpenInactiveLaunch.openInactive(app: app.isOpenInactive) ? 1 : 0,
@@ -536,6 +557,8 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
     func finish() {
         guard !finished else { return }
         finished = true
+        // Notify `App.onWindowReleased` synchronously while the native HWND is still valid (#2970).
+        windowHooks.release(handle, hasWindow: true)
         RuneStartup.started { try nativeTrace?.finish() }
         defer { runtime.cancelPreparedText() }
         closesWindowGroup = nil
@@ -609,6 +632,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
     }
 
     private func processRequests(at now: Double, pollHidden: Bool = false) {
+        wake.clear()
         _ = MainQueueDispatcher.shared.drain()
         shortcuts.drain()
         let request = shortcuts.withReceiving { shared.applyStateUpdates(to: runtime, at: now) }
@@ -799,6 +823,11 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
                 }
             }
             if firstFrame { bootPhase = rune_win_boot_end("first_input_updates", bootPhase) }
+            // Skip zero-sized client rects cleanly without invoking swap-chain acquire or surface loss (`#2971`).
+            if let size = lastClientPhysicalSize, size.0 <= 0 || size.1 <= 0 {
+                _ = surfaceMeter.skipped()
+                return -1
+            }
             if renderer != nil {
                 let slot = rune_win_take_frame_slot(window)
                 if slot == 0 { return -1 }
@@ -961,6 +990,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         case RUNE_WIN_TASKBAR_CREATED:
             taskbar.reapply()
         case RUNE_WIN_WAKE:
+            wake.clear()
             if !visible { processRequests(at: now, pollHidden: true) }
             else if !cover.canDraw {
                 processRequests(at: now)
@@ -968,8 +998,11 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
             }
         case RUNE_WIN_SIZE:
             dpi = event.dpi
-            let newScale = Win32DpiScale.scaleFactor(forDPI: dpi)
-            windowFrame.resized(Vec2(physical.x / newScale, physical.y / newScale), scale: newScale, runtime: runtime)
+            lastClientPhysicalSize = (event.x, event.y)
+            if event.x > 0 && event.y > 0 {
+                let newScale = Win32DpiScale.scaleFactor(forDPI: dpi)
+                windowFrame.resized(Vec2(physical.x / newScale, physical.y / newScale), scale: newScale, runtime: runtime)
+            }
         case RUNE_WIN_POSITION:
             let windowScale = Win32DpiScale.scaleFactor(forDPI: event.dpi)
             runtime.setWindowPixels((event.x, event.y))

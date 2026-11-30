@@ -452,6 +452,8 @@ public final class WebAppHost<State> {
     public var gpuStartup: WebGpuStartup = .idle
     public var resizeRedraw: WebResizeRedraw = .idle
     public var machineSeq = Seq()
+    /// Coalescing wake gate for `Wake::App` on web (`platform/web.rs::Browser::app_woken`, `#2968`).
+    public let appWakeGate = WakeGate()
     /// Pending pointer lock command (`1` = request, `-1` = exit, `0` = none).
     internal var pendingPointerLockCommand: Int32 = 0
     private var lastPointerLockWanted = false
@@ -785,6 +787,7 @@ public final class WebAppHost<State> {
 
     public func renderScene(at now: Double) -> RefScene {
         cycleFrame = nil
+        appWakeGate.clear()
         _ = WebMath.stepResizeRedraw(&resizeRedraw, event: .drawing)
         _ = MainQueueDispatcher.shared.drain()
         appShared?.applyStateUpdates(to: runtime, at: now)
@@ -814,6 +817,7 @@ public final class WebAppHost<State> {
     func renderGPUFrame(at now: Double, allowCycle: Bool = false) throws -> RenderFrame {
         gpuFrames = true
         sampledCycleFrame = false
+        appWakeGate.clear()
         _ = WebMath.stepResizeRedraw(&resizeRedraw, event: .drawing)
         let drained = MainQueueDispatcher.shared.drain()
         let sharedWork = appShared?.applyStateUpdates(to: runtime, at: now)
@@ -1001,6 +1005,33 @@ public final class WebAppHost<State> {
     }
 }
 
+/// Errors returned when an `App` configuration uses desktop-only features unsupported on web
+/// (`platform/web/app.rs::PendingApp::check`, `#2970`).
+public struct WebAppValidationError: Error, Equatable, Sendable, LocalizedError {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
+/// Validates desktop-only app options rejected by the browser host (`PendingApp::check`, `#2970`).
+public enum WebAppValidation {
+    public static func check(hasExtraWindows: Bool, unsupportedWindowMode: Bool) throws {
+        if hasExtraWindows {
+            throw WebAppValidationError("web supports one canvas; overlays and multiple windows are unsupported")
+        }
+        if unsupportedWindowMode {
+            throw WebAppValidationError("web does not support windowless apps or native window hooks")
+        }
+    }
+
+    public static func validate<State>(_ app: App<State>) throws {
+        try check(
+            hasExtraWindows: !app.overlayReceivers.isEmpty || !app.childWindows.isEmpty,
+            unsupportedWindowMode: app.isWindowless || app.onWindowHook != nil || app.onWindowReleasedHook != nil
+        )
+    }
+}
+
 #if os(WASI)
 /// WebAssembly/WASI application host called by `RuneApp.run(spec)`.
 public enum WebApp {
@@ -1026,6 +1057,7 @@ public enum WebApp {
 
     @MainActor
     public static func run<State>(_ app: App<State>, parsed: ToolingArgs) throws {
+        try WebAppValidation.validate(app)
         try run(WebAppHost(app: app, viewport: parsed.viewportOverride, dark: parsed.darkOverride,
                            forceReducedMotion: parsed.reducedMotion, sceneName: parsed.sceneName))
     }
@@ -1034,7 +1066,10 @@ public enum WebApp {
     private static func run<State>(_ host: WebAppHost<State>) throws {
         if RuneWebReactor.enabled {
             RuneWebReactor.session = WebBrowserSession(host)
-            host.runtime.waker.setCallback { WASIEventLoop.wakeApp() }
+            host.runtime.waker.setCallback(host.appWakeGate.makeCallback {
+                WASIEventLoop.wakeApp()
+                return true
+            })
             #if RUNE_BROWSER_TEXT
             for url in host.config.fontUrls { rune_browser_font_url(url, 0) }
             for url in host.config.lateFontUrls { fontUrlNow(url) }

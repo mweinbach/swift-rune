@@ -122,6 +122,10 @@ public struct WindowsMaterialInputs: Sendable, Equatable {
     public var windowBackdrop: WindowBackdrop
     public var mode: MaterialMode
     public var hasHandover: Bool
+    /// Whether the window opted into `WindowsWindowOptions.compositionTopmost`, reserving
+    /// the `topmost = false` target slot for an external compositor and disabling Rune's
+    /// built-in Windows system materials on this window (`#2970`).
+    public var compositionTopmost: Bool
     public var effects: WindowsEffectsPolicy
 
     public init(
@@ -135,6 +139,7 @@ public struct WindowsMaterialInputs: Sendable, Equatable {
         windowBackdrop: WindowBackdrop = .none,
         mode: MaterialMode = .auto,
         hasHandover: Bool = true,
+        compositionTopmost: Bool = false,
         effects: WindowsEffectsPolicy = .enabled
     ) {
         self.transparent = transparent
@@ -147,13 +152,14 @@ public struct WindowsMaterialInputs: Sendable, Equatable {
         self.windowBackdrop = windowBackdrop
         self.mode = mode
         self.hasHandover = hasHandover
+        self.compositionTopmost = compositionTopmost
         self.effects = effects
     }
 }
 
-/// Pure 10-precondition eligibility rule for Windows 11 `El.systemMaterial` (`windows::eligible`).
+/// Pure 11-precondition eligibility rule for Windows 11 `El.systemMaterial` (`windows::eligible`, `#2970`).
 public func isWindowsMaterialEligible(_ inputs: WindowsMaterialInputs) -> Bool {
-    guard inputs.transparent else { return false }
+    guard inputs.transparent && !inputs.compositionTopmost else { return false }
     guard let build = inputs.build, build >= WINDOWS_MIN_HOST_BACKDROP_BUILD else { return false }
     guard inputs.swapchain == .dxgiFromVisual else { return false }
     guard inputs.alphaMode == .preMultiplied else { return false }

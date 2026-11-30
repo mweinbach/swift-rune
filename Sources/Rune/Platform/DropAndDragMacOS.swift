@@ -252,6 +252,32 @@ public enum MacOSDropReader {
         return []
     }
 
+    /// Counts expected promised-file callbacks, preferring non-empty `fileNames` over `fileTypes`
+    /// so a single file advertised under multiple UTIs expects one callback (`platform/macos/drop.rs`, `r574`).
+    public static func expectedPromiseFiles(namesCount: Int, typesCount: Int) -> Int {
+        namesCount > 0 ? namesCount : max(typesCount, 1)
+    }
+
+    /// Holds Objective-C / AppKit objects and guarantees final deallocation occurs on the main
+    /// thread even if the last reference drops on a background queue (`platform/macos/drop.rs::Receivers`, `r574`).
+    public final class MainThreadReleaseBox<T: AnyObject>: @unchecked Sendable {
+        private var objects: [T]
+
+        public init(_ objects: [T]) {
+            self.objects = objects
+        }
+
+        deinit {
+            guard !objects.isEmpty, !Thread.isMainThread else { return }
+            let moved = objects
+            objects = []
+            nonisolated(unsafe) let releaseOnMain = moved
+            DispatchQueue.main.async {
+                _ = releaseOnMain
+            }
+        }
+    }
+
     /// Extracts dropped file URLs, materialized `NSFilePromiseReceiver` files, or pasteboard image bytes.
     public static func dropURLs(from info: NSDraggingInfo, completion: @escaping @MainActor ([URL]) -> Void) {
         let pb = info.draggingPasteboard
@@ -267,23 +293,19 @@ public enum MacOSDropReader {
                 completion([])
                 return
             }
-            // Keep receivers alive until delivery and release them on the main thread rather than
-            // on the operation queue's worker, and use `PendingDropJoin` so old-style multi-file
-            // promises or extra callbacks land the drop exactly once (`platform/macos/drop.rs`, `0d6f2445a`).
-            struct MainThreadReceivers: @unchecked Sendable {
-                let held: [NSFilePromiseReceiver]
-            }
+            // Keep receivers alive until delivery and guarantee main-thread deallocation even on
+            // early off-main drops (`platform/macos/drop.rs`, `0d6f2445a`, `r574`).
             final class PromiseDropSession: @unchecked Sendable {
                 let lock = NSLock()
                 var join = PendingDropJoin.registering()
-                var heldReceivers: MainThreadReceivers?
+                var heldReceivers: MainThreadReleaseBox<NSFilePromiseReceiver>?
                 init(receivers: [NSFilePromiseReceiver]) {
-                    self.heldReceivers = MainThreadReceivers(held: receivers)
+                    self.heldReceivers = MainThreadReleaseBox(receivers)
                 }
             }
             let session = PromiseDropSession(receivers: promises)
             let deliverOnMain: @Sendable ([URL]) -> Void = { urls in
-                let receivers: MainThreadReceivers? = session.lock.withLock {
+                let receivers: MainThreadReleaseBox<NSFilePromiseReceiver>? = session.lock.withLock {
                     let held = session.heldReceivers
                     session.heldReceivers = nil
                     return held
@@ -304,8 +326,12 @@ public enum MacOSDropReader {
                         deliverOnMain(urls)
                     }
                 }
-                // An old-style promise names its files only once asked and may name more than its types.
-                let fileCount = max(receiver.fileNames.count, receiver.fileTypes.count, 1)
+                // `fileNames` is populated once `receivePromisedFiles(atDestination:)` is called
+                // and matches the actual promised files even when `fileTypes` advertises multiple UTIs.
+                let fileCount = expectedPromiseFiles(
+                    namesCount: receiver.fileNames.count,
+                    typesCount: receiver.fileTypes.count
+                )
                 session.lock.withLock {
                     session.join.addExpected(fileCount)
                 }
