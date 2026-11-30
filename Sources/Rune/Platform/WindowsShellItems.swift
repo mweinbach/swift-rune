@@ -68,6 +68,14 @@ final class WindowsSystemTray {
                         rune_win_tray_item(model, id, label, enabled ? 1 : 0)
                     }
                 }
+            case let .check(id, label, checked, enabled):
+                let escaped = TrayLabelFormatting.win32MenuLabel(label)
+                let flags = Win32TrayHelpers.menuItemFlags(enabled: enabled, checked: checked)
+                id.withCString(encodedAs: UTF16.self) { id in
+                    escaped.withCString(encodedAs: UTF16.self) { label in
+                        rune_win_tray_item_with_flags(model, id, label, enabled ? 1 : 0, flags)
+                    }
+                }
             }
         }
         return model

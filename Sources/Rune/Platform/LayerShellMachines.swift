@@ -211,7 +211,7 @@ public enum LayerShellKeyboard {
             switch overlayPolicy {
             case .none: self = .none
             case .nonActivating: self = .onDemand
-            case .activating: self = .exclusive
+            case .activating, .exclusive: self = .exclusive
             }
         }
     }

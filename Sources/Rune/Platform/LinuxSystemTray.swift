@@ -56,8 +56,11 @@ final class LinuxSystemTray {
         func valid(_ text: String) -> Bool { !text.utf8.contains(0) }
         guard valid(spec.id), valid(spec.title), valid(spec.tooltip), valid(spec.iconName),
               spec.menu.allSatisfy({ item in
-                  if case let .action(id, label, _) = item { return valid(id) && valid(label) }
-                  return true
+                  switch item {
+                  case .separator: return true
+                  case let .action(id, label, _), let .check(id, label, _, _):
+                      return valid(id) && valid(label)
+                  }
               }) else { throw TrayError.backend("A tray string contains a NUL character") }
 
         let model: OpaquePointer?
@@ -75,6 +78,10 @@ final class LinuxSystemTray {
             case .separator: rune_linux_tray_item(model, nil, nil, 0)
             case let .action(id, label, enabled):
                 rune_linux_tray_item(model, id, TrayLabelFormatting.dbusMenuLabel(label), enabled ? 1 : 0)
+            case let .check(id, label, checked, enabled):
+                rune_linux_tray_check_item(
+                    model, id, TrayLabelFormatting.dbusMenuLabel(label), enabled ? 1 : 0, checked ? 1 : 0
+                )
             }
         }
         return model

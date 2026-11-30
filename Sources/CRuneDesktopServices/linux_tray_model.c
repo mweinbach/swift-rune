@@ -41,6 +41,16 @@ void rune_linux_tray_item(RuneLinuxTraySpec *spec, const char *id, const char *l
     item->id = g_strdup(id);
     item->label = g_strdup(label);
     item->enabled = enabled != 0;
+    item->toggle_state = -1;
+    g_ptr_array_add(spec->items, item);
+}
+
+void rune_linux_tray_check_item(RuneLinuxTraySpec *spec, const char *id, const char *label, int enabled, int checked) {
+    RuneTrayEntry *item = g_new0(RuneTrayEntry, 1);
+    item->id = g_strdup(id);
+    item->label = g_strdup(label);
+    item->enabled = enabled != 0;
+    item->toggle_state = checked ? 1 : 0;
     g_ptr_array_add(spec->items, item);
 }
 
@@ -58,7 +68,8 @@ gboolean rune_tray_menu_equal(const RuneLinuxTraySpec *a, const RuneLinuxTraySpe
     if (a->items->len != b->items->len) return FALSE;
     for (guint i = 0; i < a->items->len; i++) {
         RuneTrayEntry *old = g_ptr_array_index(a->items, i), *next = g_ptr_array_index(b->items, i);
-        if (g_strcmp0(old->id, next->id) || g_strcmp0(old->label, next->label) || old->enabled != next->enabled) return FALSE;
+        if (g_strcmp0(old->id, next->id) || g_strcmp0(old->label, next->label) ||
+            old->enabled != next->enabled || old->toggle_state != next->toggle_state) return FALSE;
     }
     return TRUE;
 }
@@ -74,6 +85,10 @@ GVariant *rune_tray_menu_properties(const RuneLinuxTraySpec *spec, gint id) {
             g_variant_builder_add(&props, "{sv}", "type", g_variant_new_string("standard"));
             g_variant_builder_add(&props, "{sv}", "label", g_variant_new_string(item->label));
             g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(item->enabled ? TRUE : FALSE));
+            if (item->toggle_state >= 0) {
+                g_variant_builder_add(&props, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
+                g_variant_builder_add(&props, "{sv}", "toggle-state", g_variant_new_int32(item->toggle_state ? 1 : 0));
+            }
         } else {
             g_variant_builder_add(&props, "{sv}", "type", g_variant_new_string("separator"));
         }

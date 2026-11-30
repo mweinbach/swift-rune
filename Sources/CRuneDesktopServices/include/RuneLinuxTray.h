@@ -15,6 +15,7 @@ typedef void (*RuneLinuxTrayRelease)(void *context);
 RuneLinuxTraySpec *rune_linux_tray_spec(const char *id, const char *title, const char *tooltip,
                                        const char *icon_name, const uint8_t *rgba, uint32_t width, uint32_t height);
 void rune_linux_tray_item(RuneLinuxTraySpec *spec, const char *id, const char *label, int enabled);
+void rune_linux_tray_check_item(RuneLinuxTraySpec *spec, const char *id, const char *label, int enabled, int checked);
 /* Takes ownership of spec and context, including on failure. */
 RuneLinuxTray *rune_linux_tray_open(RuneLinuxTraySpec *spec, void *context, RuneLinuxTrayEvent event,
                                     RuneLinuxTrayRelease release, char *error, size_t error_capacity);

@@ -17,7 +17,7 @@ constexpr UINT iconID = 1;
 const wchar_t trayClass[] = L"RuneSwift.Tray";
 std::mutex liveLock;
 std::vector<HWND> liveWindows;
-struct Item { bool action, enabled; std::wstring id, label; };
+struct Item { bool action, enabled; UINT flags; std::wstring id, label; };
 const wchar_t *wide(const uint16_t *s) { return reinterpret_cast<const wchar_t *>(s); }
 
 HICON makeIcon(const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -120,7 +120,7 @@ struct RuneWinTray {
         for (size_t i = 0; i < current->menu.size(); ++i) {
             const auto &item = current->menu[i];
             if (item.action)
-                AppendMenuW(menu, MF_STRING | (item.enabled ? MF_ENABLED : MF_GRAYED), i + 1, item.label.c_str());
+                AppendMenuW(menu, item.flags, i + 1, item.label.c_str());
             else AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
         POINT cursor = {};
@@ -235,7 +235,14 @@ RuneWinTraySpec *rune_win_tray_spec_keeping_icon(const uint16_t *tip) {
 }
 
 void rune_win_tray_item(RuneWinTraySpec *spec, const uint16_t *id, const uint16_t *label, int enabled) {
-    spec->menu.push_back({id != nullptr, enabled != 0, id ? wide(id) : L"", label ? wide(label) : L""});
+    UINT flags = MF_STRING | (enabled ? MF_ENABLED : MF_GRAYED);
+    spec->menu.push_back({id != nullptr, enabled != 0, flags, id ? wide(id) : L"", label ? wide(label) : L""});
+}
+
+void rune_win_tray_item_with_flags(RuneWinTraySpec *spec, const uint16_t *id, const uint16_t *label,
+                                   int enabled, uint32_t flags) {
+    spec->menu.push_back({id != nullptr, enabled != 0, static_cast<UINT>(flags), id ? wide(id) : L"",
+                          label ? wide(label) : L""});
 }
 
 RuneWinTray *rune_win_tray_open(RuneWinTraySpec *spec, void *context, RuneWinTrayEvent event,

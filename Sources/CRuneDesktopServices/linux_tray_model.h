@@ -7,6 +7,7 @@
 typedef struct {
     char *id, *label;
     gboolean enabled;
+    int toggle_state;        /* -1 = action, 0 = unchecked, 1 = checked */
 } RuneTrayEntry;
 
 struct RuneLinuxTraySpec {
