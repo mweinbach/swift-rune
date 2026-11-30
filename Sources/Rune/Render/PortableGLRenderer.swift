@@ -215,15 +215,20 @@ internal final class PortableGLRenderer {
         return (true, lcd && lcdOutlinesReady == true)
     }
 
-    private func bindOutlines(_ snapshot: RenderOutlineAtlas?, on handle: OpaquePointer) throws {
-        guard let snapshot else {
-            rune_gl_select_outline(handle, 0, 0)
+    private func bindOutlines(_ snapshot: RenderOutlineAtlas?, requestsLCD: Bool, on handle: OpaquePointer) throws {
+        if let snapshot {
+            let support = prepareOutlineText(lcd: snapshot.requestsLCD || requestsLCD)
+            guard support.outlines else { throw RenderError(outlineDiagnostic ?? "GPU glyph outlines unavailable") }
+            try uploadOutlines(snapshot, on: handle)
+            rune_gl_select_outline(handle, 1, support.lcd ? 1 : 0)
             return
         }
-        let support = prepareOutlineText(lcd: snapshot.requestsLCD)
-        guard support.outlines else { throw RenderError(outlineDiagnostic ?? "GPU glyph outlines unavailable") }
-        try uploadOutlines(snapshot, on: handle)
-        rune_gl_select_outline(handle, 1, support.lcd ? 1 : 0)
+        if requestsLCD {
+            let support = prepareOutlineText(lcd: true)
+            rune_gl_select_outline(handle, support.lcd ? 1 : 0, support.lcd ? 1 : 0)
+            return
+        }
+        rune_gl_select_outline(handle, 0, 0)
     }
 
     private func uploadOutlines(_ snapshot: RenderOutlineAtlas, on handle: OpaquePointer) throws {
@@ -330,7 +335,7 @@ internal final class PortableGLRenderer {
         let canDeferGlyphs = frame.outlines != nil || frame.maskFills != nil || !frame.glyphPageFills.isEmpty
         let samplesGlyphs = !canDeferGlyphs || frame.usesGlyphAtlasMasks
         let glyph = samplesGlyphs ? try prepareGlyphs(frame, on: handle) : previousGlyphs ?? Self.emptyGlyphPage
-        try bindOutlines(frame.outlines, on: handle)
+        try bindOutlines(frame.outlines, requestsLCD: frame.requestsLCD, on: handle)
         let pages = frame.imagePages.isEmpty && needsImageFallback ? Self.singlePageTable : frame.imagePages
         try Self.preparePages(pages, channels: 4, revisions: frame.imagePageRevisions, patches: frame.imagePagePatches,
                               on: handle, cache: &imagePages)

@@ -1167,6 +1167,11 @@ public final class GlyphAtlas: @unchecked Sendable {
         var subpixelYBin: UInt8
         var smoothing: FontSmoothing
         var inkBucket: UInt8
+        var displayProfileBits: UInt16 = 0
+        var subpixelMode: UInt8 = 0
+        var lcdFilterMode: UInt8 = 0
+        var allowFontSmoothing: Bool = true
+        var smoothingLevel: UInt8 = UInt8(AppleFontSmoothingPreference.defaultLevel)
     }
 
     #endif
@@ -1180,7 +1185,8 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     private enum PortableGlyphKey: Hashable {
         #if os(Windows)
-        case windowsMask(sourcePage: UInt16, tile: SIMD4<Int32>, bucket: UInt8, lcd: Bool)
+        case windowsMask(sourcePage: UInt16, tile: SIMD4<Int32>, bucket: UInt8, lcd: Bool,
+                         displayProfileBits: UInt16, gammaQ: UInt16, contrastQ: UInt16)
         #endif
         case bitmap(scalar: UInt32, sizePx10: Int, bold: Bool, italic: Bool, smoothing: FontSmoothing)
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
@@ -1219,6 +1225,43 @@ public final class GlyphAtlas: @unchecked Sendable {
 
     internal func withOutlineStore<R>(_ body: (OutlineStore) -> R) -> R {
         outlineLock.withLock { body(outlines.store) }
+    }
+
+    internal var hasOutlineRecords: Bool {
+        outlineLock.withLock { outlineStorage?.store.hasRecords == true }
+    }
+
+    private var _displayContext: ResolvedTextContext = .headlessDefault
+    private var _respectUserFontSmoothing: Bool = true
+
+    internal var displayContext: ResolvedTextContext {
+        lock.withLock { _displayContext }
+    }
+
+    internal var displayProfile: ResolvedTextDisplayProfile {
+        lock.withLock { _displayContext.profile }
+    }
+
+    internal var respectUserFontSmoothing: Bool {
+        get { lock.withLock { _respectUserFontSmoothing } }
+        set { lock.withLock { _respectUserFontSmoothing = newValue } }
+    }
+
+    internal func setDisplayContext(_ context: ResolvedTextContext) {
+        lock.withLock { _displayContext = context }
+    }
+
+    internal func effectivePipeline(for mode: FontSmoothing) -> ApplePipeline {
+        let (respect, level) = lock.withLock { (_respectUserFontSmoothing, _displayContext.profile.appleFontSmoothingLevel) }
+        guard respect else { return mode.pipeline(smoothingAllowedByUser: true) }
+        if let level { return mode.pipeline(smoothingAllowedByUser: level > 0) }
+        return mode.pipeline
+    }
+
+    internal func effectiveSmoothingLevel() -> Int {
+        let (respect, level) = lock.withLock { (_respectUserFontSmoothing, _displayContext.profile.appleFontSmoothingLevel) }
+        guard respect else { return AppleFontSmoothingPreference.defaultLevel }
+        return level ?? AppleFontSmoothingPreference.currentLevel()
     }
 
     private var pageZero: R8Atlas
@@ -1262,6 +1305,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         set { lock.withLock { rendererDefersOutlineMasks = newValue } }
     }
     private var lcdOutlineMasks: [TextOutlineMaskKey: Entry] = [:]
+    private var lcdGroupMasks: [TextOutlineGroupMaskKey: Entry] = [:]
     private var outlineMaskFills: [QueuedOutlineFill] = []
     private var savedMaskPlan: (generation: UInt64, plan: OutlineMaskPlan)?
     private var savedPagePlans: (generation: UInt64, plans: [OutlineMaskPlan?])?
@@ -1702,6 +1746,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             portableGlyphCache = portableGlyphCache.filter { $0.value.entry.desktopTile == nil }
             #endif
             lcdOutlineMasks.removeAll(keepingCapacity: true)
+            lcdGroupMasks.removeAll(keepingCapacity: true)
             outlineMaskFills.removeAll(keepingCapacity: true)
             savedMaskPlan = nil
             savedPagePlans = nil
@@ -2209,8 +2254,23 @@ public final class GlyphAtlas: @unchecked Sendable {
         let shiftY = Float(binY) * 0.25
         let mode = smoothing == .systemDefault ? FontSmoothing.platformDefault : smoothing
         let classic = mode == .on || mode == .off
-        let dilate = classic && mode.pipeline.dilate
-        let inkBucket = smoothing == .windfoil || dilate ? Self.dilationBucket(requestedBucket, ppem: fontSizePx) : 0
+        let ctx = displayContext
+        let profile = ctx.profile
+        let pipeline = effectivePipeline(for: mode)
+        let smoothingLevel = effectiveSmoothingLevel()
+        let dilate = classic && pipeline.dilate
+        let effectiveSubpixel = ctx.effectiveSubpixel(for: mode, dualSourceSupported: true)
+        let lcdFilter = ctx.effectiveLcdFilter
+        let usesOLEDDilation = profile.oledMode && profile.stemDarkeningEnabled
+            && (mode == .windfoil || mode == .windfoilChromium || mode == .windfoilRgb || mode == .slug)
+        let inkBucket: UInt8
+        if usesOLEDDilation {
+            inkBucket = min(4, requestedBucket)
+        } else if mode == .windfoil || dilate {
+            inkBucket = Self.dilationBucket(requestedBucket, ppem: fontSizePx)
+        } else {
+            inkBucket = 0
+        }
         let key = GlyphKey(
             fontHash: CFHash(font),
             glyphID: glyph,
@@ -2218,7 +2278,12 @@ public final class GlyphAtlas: @unchecked Sendable {
             subpixelBin: phaseX,
             subpixelYBin: binY,
             smoothing: smoothing,
-            inkBucket: inkBucket
+            inkBucket: inkBucket,
+            displayProfileBits: profile.cacheKeyBits,
+            subpixelMode: effectiveSubpixel.rawValue,
+            lcdFilterMode: lcdFilter.rawValue,
+            allowFontSmoothing: pipeline.dilate,
+            smoothingLevel: UInt8(clamping: smoothingLevel)
         )
         lock.lock()
         if var cached = glyphCache[key] {
@@ -2253,7 +2318,11 @@ public final class GlyphAtlas: @unchecked Sendable {
 
         if classic, let mask = outlineLock.withLock({
             classicGlyphs.mask(font: font, glyph: glyph, ppem: fontSizePx, phase: subShift, shiftY: shiftY,
-                               pipeline: mode.pipeline, bucket: inkBucket, maximumSide: Self.atlasSize)
+                               pipeline: pipeline, bucket: inkBucket, maximumSide: Self.atlasSize,
+                               smoothingLevel: smoothingLevel,
+                               oledHalationCompensation: profile.oledMode && profile.halationCompensationEnabled,
+                               disableHardYSnapping: profile.disableHardYSnapping,
+                               displayScale: ctx.scale)
         }) {
             return lock.withLock {
                 if let cached = glyphCache[key] { return cached.entry }
@@ -2279,7 +2348,9 @@ public final class GlyphAtlas: @unchecked Sendable {
         if smoothing.isOutlineMode, let mask = outlineLock.withLock({
             outlines.mask(font: font, glyph: glyph, ppem: fontSizePx, smoothing: smoothing,
                           phase: subShift, shiftY: shiftY, inkBucket: inkBucket,
-                          maximumSide: Self.atlasSize, deferred: deferred)
+                          maximumSide: Self.atlasSize, deferred: deferred,
+                          profile: profile, displayScale: ctx.scale,
+                          effectiveSubpixel: effectiveSubpixel, lcdFilter: lcdFilter)
         }) {
             if let entry: Entry = lock.withLock({
                 if let cached = glyphCache[key] { return cached.entry }
@@ -2340,8 +2411,8 @@ public final class GlyphAtlas: @unchecked Sendable {
                 bitmapInfo: CGImageAlphaInfo.none.rawValue
             ) else { return false }
 
-            // `.on` respects the user's AppleFontSmoothing setting (#954).
-            let allowFontSmoothing = smoothing.pipeline.dilate
+            // `.on` respects `respectUserFontSmoothing` and `AppleFontSmoothing` (#954 / #2665).
+            let allowFontSmoothing = pipeline.dilate
             ctx.setAllowsAntialiasing(true)
             ctx.setShouldAntialias(true)
             ctx.setAllowsFontSmoothing(allowFontSmoothing)
@@ -2662,12 +2733,13 @@ public final class GlyphAtlas: @unchecked Sendable {
         if browserCoverage.indices.contains(page) { browserCoverage[page].reset() }
         #endif
         if !lcdOutlineMasks.isEmpty { lcdOutlineMasks = lcdOutlineMasks.filter { $0.value.page != p16 } }
+        if !lcdGroupMasks.isEmpty { lcdGroupMasks = lcdGroupMasks.filter { $0.value.page != p16 } }
         #if canImport(CoreText) && canImport(CoreGraphics)
         glyphCache = glyphCache.filter { $0.value.entry.page != p16 }
         #endif
         portableGlyphCache = portableGlyphCache.filter { key, cached in
             #if os(Windows)
-            if case .windowsMask(let sourcePage, _, _, _) = key, sourcePage == p16 { return false }
+            if case .windowsMask(let sourcePage, _, _, _, _, _, _) = key, sourcePage == p16 { return false }
             #endif
             return cached.entry.page != p16
         }
@@ -2731,7 +2803,23 @@ public final class GlyphAtlas: @unchecked Sendable {
     fileprivate func windowsMask(_ tile: SIMD4<Int32>, sourcePage: UInt16, bucket: UInt8, lcd: WindowsGlyphMask? = nil) -> Entry? {
         lock.lock()
         defer { lock.unlock() }
-        let key = PortableGlyphKey.windowsMask(sourcePage: sourcePage, tile: tile, bucket: bucket, lcd: lcd != nil)
+        let profile = _displayContext.profile
+        let useCustomLUT = profile.osTextGamma != nil || profile.osEnhancedContrast != nil
+            || (profile.oledMode && profile.halationCompensationEnabled)
+        let gamma = profile.osTextGamma ?? 2.2
+        let contrast = profile.osEnhancedContrast ?? 1.0
+        let oledMode = profile.oledMode && profile.halationCompensationEnabled
+        let gammaQ: UInt16 = useCustomLUT ? UInt16(clamping: Int((min(3.0, max(1.0, gamma)) * 20).rounded())) : 0
+        let contrastQ: UInt16 = useCustomLUT ? UInt16(clamping: Int((min(1.0, max(0.0, contrast)) * 50).rounded())) : 0
+        let key = PortableGlyphKey.windowsMask(
+            sourcePage: sourcePage,
+            tile: tile,
+            bucket: bucket,
+            lcd: lcd != nil,
+            displayProfileBits: profile.cacheKeyBits,
+            gammaQ: gammaQ,
+            contrastQ: contrastQ
+        )
         if var cached = portableGlyphCache[key] {
             accessCounter &+= 1
             cached.lastUsed = accessCounter
@@ -2743,7 +2831,9 @@ public final class GlyphAtlas: @unchecked Sendable {
         let page = Int(sourcePage)
         guard page <= overflowPages.count else { return nil }
         let x = Int(tile.x), y = Int(tile.y), w = Int(tile.z), h = Int(tile.w)
-        let table = WindowsTextGamma.tables[Int(bucket)]
+        let table = useCustomLUT
+            ? WindowsTextGamma.tables(gamma: gamma, contrast: contrast, oledMode: oledMode)[Int(bucket)]
+            : WindowsTextGamma.tables[Int(bucket)]
         let packedWidth = w * (lcd == nil ? 1 : 3)
         guard packedWidth + 2 <= targetWidth else { return nil }
         var pixels: [UInt8]
@@ -2925,42 +3015,98 @@ public final class GlyphAtlas: @unchecked Sendable {
             return entry
         }
     }
-    /// Each displayed RGB pixel samples three adjacent R8 texels. Warm draws keep the
-    /// tripled-width tile until its page or outline generation is recycled.
-    internal func lcdMask(for group: TextOutlineGroup) -> Entry? {
-        guard group.glyphs.count == 1, let part = group.glyphs.first,
-              part.outline.coverage == 2, part.rect == SIMD4(0, 0, group.size.x, group.size.y),
+    /// Each displayed subpixel pixel samples three adjacent R8 texels horizontally (`3*w × h`,
+    /// coverage modes `3/5/6`) or vertically (`w × 3*h`, coverage modes `7/8/9`). Warm draws keep
+    /// the tripled tile until its page or outline generation is recycled. Supports both single-glyph
+    /// uncropped outlines and multi-glyph / cropped resting desktop `TextOutlineGroup`s.
+    internal func lcdMask(
+        for group: TextOutlineGroup,
+        layout: DisplaySubpixelLayout = .rgb,
+        filter: LcdFilterMode = .box3
+    ) -> Entry? {
+        let coverage = ResolvedTextContext.packedLCDCoverage(layout: layout, filter: filter)
+        guard coverage != 0,
               let w = Int(exactly: group.size.x), let h = Int(exactly: group.size.y),
-              w > 0, w <= (targetWidth - 2) / 3, h > 0, h <= targetHeight - 2 else { return nil }
-        let o = part.outline
-        let key = TextOutlineMaskKey(generation: group.generation, record: o.record, hint: o.hint, size: SIMD2(w, h),
-                                     pen: o.pen, scale: o.scale, radius: o.radius)
+              w > 0, h > 0, !group.glyphs.isEmpty else { return nil }
+        let horiz = layout.isHorizontal
+        let vert = layout.isVertical
+        let packedW = horiz ? w * 3 : w
+        let packedH = vert ? h * 3 : h
+        guard packedW <= targetWidth - 2, packedH <= targetHeight - 2 else { return nil }
+
+        // Fast path: single uncropped outline glyph (covers standard macOS/single-glyph cached draws).
+        if group.glyphs.count == 1, let part = group.glyphs.first,
+           part.outline.coverage != 1,
+           part.rect == SIMD4(0, 0, group.size.x, group.size.y) {
+            let o = part.outline
+            return lock.withLock {
+                let profileBits = _displayContext.profile.cacheKeyBits
+                let key = TextOutlineMaskKey(
+                    generation: group.generation, record: o.record, hint: o.hint, size: SIMD2(w, h),
+                    pen: o.pen, scale: o.scale, radius: o.radius, coverage: coverage, displayProfileBits: profileBits
+                )
+                if let hit = lcdOutlineMasks[key] {
+                    touchLocked(page: hit.page, texels: UInt32(packedW * packedH))
+                    return hit
+                }
+                let packedPen = SIMD2(horiz ? 3 * o.pen.x : o.pen.x, vert ? 3 * o.pen.y : o.pen.y)
+                let fill = OutlineFillParams(record: o.record, hint: o.hint, scale: o.scale, radius: o.radius,
+                                             pen: packedPen, coverage: coverage)
+                let start = RuneExecutionContext.uptimeNanoseconds
+                let mask: (valid: Bool, bytes: [UInt8]?) = withOutlineStore { store in
+                    guard store.generation == group.generation else { return (false, nil) }
+                    return (true, deferOutlineMasks ? nil : OutlineMaskFiller.fillMask(store: store, fill: fill, atX: 0, atY: 0,
+                                            width: UInt32(packedW), height: UInt32(packedH)))
+                }
+                let covered = RuneExecutionContext.uptimeNanoseconds
+                guard mask.valid, let placed = allocateAndBlit(width: packedW, height: packedH, bitmap: mask.bytes) else { return nil }
+                let entry = Entry(uv: placed.uv, pixelSize: SIMD2(packedW, packedH), bearingPx: .zero,
+                                  page: placed.page, pixelOrigin: placed.origin)
+                if mask.bytes == nil {
+                    queueMaskLocked(entry, fill: fill)
+                } else {
+                    fillStats.masks &+= 1
+                    fillStats.texels &+= UInt64(packedW * packedH)
+                    fillStats.coverNs &+= covered - start
+                    fillStats.copyNs &+= RuneExecutionContext.uptimeNanoseconds - covered
+                }
+                lcdOutlineMasks[key] = entry
+                return entry
+            }
+        }
+
+        // General path: multi-glyph or cropped resting desktop TextOutlineGroup packed via DesktopOutlineTile.
+        guard group.glyphs.allSatisfy({ $0.outline.coverage != 1 }),
+              let tile = DesktopOutlineTile(group: group, logicalWidth: w, logicalHeight: h, lcdCoverage: coverage) else {
+            return nil
+        }
         return lock.withLock {
-            if let hit = lcdOutlineMasks[key] {
-                touchLocked(page: hit.page, texels: UInt32(w * h * 3))
+            let profileBits = _displayContext.profile.cacheKeyBits
+            let key = TextOutlineGroupMaskKey(group: group, coverage: coverage, displayProfileBits: profileBits)
+            if let hit = lcdGroupMasks[key] {
+                touchLocked(page: hit.page, texels: UInt32(packedW * packedH))
                 return hit
             }
-            let fill = OutlineFillParams(record: o.record, hint: o.hint, scale: o.scale, radius: o.radius,
-                                         pen: SIMD2(3 * o.pen.x, o.pen.y), coverage: 3)
             let start = RuneExecutionContext.uptimeNanoseconds
-            let mask: (valid: Bool, bytes: [UInt8]?) = withOutlineStore { store in
-                guard store.generation == group.generation else { return (false, nil) }
-                return (true, deferOutlineMasks ? nil : OutlineMaskFiller.fillMask(store: store, fill: fill, atX: 0, atY: 0,
-                                        width: UInt32(w * 3), height: UInt32(h)))
+            let mask: (fill: OutlineFillParams, bytes: [UInt8]?)? = withOutlineStore { store in
+                guard store.generation == group.generation, let fill = store.fill(for: tile) else { return nil }
+                let bytes = deferOutlineMasks ? nil : OutlineMaskFiller.fillMask(store: store, fill: fill, atX: 0, atY: 0,
+                                                                                 width: UInt32(packedW), height: UInt32(packedH))
+                return (fill, bytes)
             }
             let covered = RuneExecutionContext.uptimeNanoseconds
-            guard mask.valid, let placed = allocateAndBlit(width: w * 3, height: h, bitmap: mask.bytes) else { return nil }
-            let entry = Entry(uv: placed.uv, pixelSize: SIMD2(w * 3, h), bearingPx: .zero,
+            guard let mask, let placed = allocateAndBlit(width: packedW, height: packedH, bitmap: mask.bytes) else { return nil }
+            let entry = Entry(uv: placed.uv, pixelSize: SIMD2(packedW, packedH), bearingPx: .zero,
                               page: placed.page, pixelOrigin: placed.origin)
             if mask.bytes == nil {
-                queueMaskLocked(entry, fill: fill)
+                queueMaskLocked(entry, fill: mask.fill)
             } else {
                 fillStats.masks &+= 1
-                fillStats.texels &+= UInt64(w * h * 3)
+                fillStats.texels &+= UInt64(packedW * packedH)
                 fillStats.coverNs &+= covered - start
                 fillStats.copyNs &+= RuneExecutionContext.uptimeNanoseconds - covered
             }
-            lcdOutlineMasks[key] = entry
+            lcdGroupMasks[key] = entry
             return entry
         }
     }
@@ -3895,9 +4041,59 @@ public final class TextSystem: @unchecked Sendable {
     /// Whether `FontSmoothing.on` honours the host macOS `AppleFontSmoothing` user setting
     /// (`true` for live windows; `false` for deterministic headless runs / explicit overrides, upstream #2665).
     private var _respectUserFontSmoothing: Bool = true
+    private var _displayContext: ResolvedTextContext = .headlessDefault
 
     public var respectUserFontSmoothing: Bool {
         lock.withLock { _respectUserFontSmoothing }
+    }
+
+    internal var displayContext: ResolvedTextContext {
+        lock.withLock { _displayContext }
+    }
+
+    /// Active resolved display profile for subpixel AA, LCD FIR filter, OLED tuning, and gamma/contrast.
+    public var displayProfile: ResolvedTextDisplayProfile {
+        lock.withLock { _displayContext.profile }
+    }
+
+    /// Applies an explicit `ResolvedTextDisplayProfile` directly to this `TextSystem` and its `GlyphAtlas`.
+    /// Returns `true` when rasterization-relevant display settings changed and shaping caches were invalidated.
+    @discardableResult
+    public func setDisplayProfile(_ profile: ResolvedTextDisplayProfile, scale: Float = 1.0) -> Bool {
+        let isDefault = profile == .headlessDefault && scale == 1.0
+        let context = ResolvedTextContext(
+            profile: profile,
+            hasDisplayOrPolicy: !isDefault,
+            explicitStripeRequest: profile.effectiveSubpixel.isStripe,
+            liveWindowsClearTypeLCD: false,
+            subpixelDenied: !isDefault && !profile.effectiveSubpixel.isStripe,
+            scale: (scale.isFinite && scale > 0) ? scale : 1.0,
+            srgbBlend: displayContext.srgbBlend,
+            opaqueTarget: displayContext.opaqueTarget
+        )
+        return setDisplayContext(context)
+    }
+
+    @discardableResult
+    internal func setDisplayContext(_ context: ResolvedTextContext) -> Bool {
+        let (changed, needsInvalidation): (Bool, Bool) = lock.withLock {
+            guard _displayContext != context else { return (false, false) }
+            let invalid = _displayContext.rasterizationDiffers(from: context)
+            _displayContext = context
+            if invalid {
+                measureCache.removeAll(keepingCapacity: true)
+                shapeCache.removeAll(keepingCapacity: true)
+                elisionCache.removeAll(keepingCapacity: true)
+                typesetterCache.removeAll(keepingCapacity: true)
+                preparedShapeCache.removeAll(keepingCapacity: true)
+                layoutCache.removeAll(keepingCapacity: true)
+                clearLayoutSlots()
+            }
+            return (true, invalid)
+        }
+        guard changed else { return false }
+        glyphAtlas.setDisplayContext(context)
+        return needsInvalidation
     }
 
     /// Controls whether `FontSmoothing.on` honours the host macOS `AppleFontSmoothing` user setting.
@@ -3911,23 +4107,28 @@ public final class TextSystem: @unchecked Sendable {
             return true
         }
         guard changedSetting else { return false }
+        glyphAtlas.respectUserFontSmoothing = respect
         let nextPipeline = applePipeline
-        if prevPipeline != nextPipeline {
-            lock.lock()
-            measureCache.removeAll(keepingCapacity: true)
-            shapeCache.removeAll(keepingCapacity: true)
-            elisionCache.removeAll(keepingCapacity: true)
-            typesetterCache.removeAll(keepingCapacity: true)
-            preparedShapeCache.removeAll(keepingCapacity: true)
-            clearLayoutSlots()
-            lock.unlock()
-            return true
-        }
-        return false
+        lock.lock()
+        measureCache.removeAll(keepingCapacity: true)
+        shapeCache.removeAll(keepingCapacity: true)
+        elisionCache.removeAll(keepingCapacity: true)
+        typesetterCache.removeAll(keepingCapacity: true)
+        preparedShapeCache.removeAll(keepingCapacity: true)
+        layoutCache.removeAll(keepingCapacity: true)
+        clearLayoutSlots()
+        lock.unlock()
+        return prevPipeline != nextPipeline
     }
 
     public func effectivePipeline(for mode: FontSmoothing) -> ApplePipeline {
-        respectUserFontSmoothing ? mode.pipeline : mode.pipeline(smoothingAllowedByUser: true)
+        guard respectUserFontSmoothing else {
+            return mode.pipeline(smoothingAllowedByUser: true)
+        }
+        if let level = displayProfile.appleFontSmoothingLevel {
+            return mode.pipeline(smoothingAllowedByUser: level > 0)
+        }
+        return mode.pipeline
     }
 
     public var applePipeline: ApplePipeline { effectivePipeline(for: smoothing) }
@@ -4816,10 +5017,10 @@ public final class TextSystem: @unchecked Sendable {
         }
         #endif
         let premultiplied = SIMD4(ink.x * ink.w, ink.y * ink.w, ink.z * ink.w, ink.w)
-        return (glyph.uv, glyph.atlasPage, coverageExponent(premultiplied))
+        return (glyph.uv, glyph.atlasPage, coverageExponent(premultiplied, mode: smoothing, srgbBlend: encoded))
     }
 
-    internal func glyphMask(for glyph: PositionedGlyph, premultipliedInk ink: SIMD4<Float>, encoded: Bool) -> (uv: SIMD4<Float>, page: UInt16, gamma: Float) {
+    internal func glyphMask(for glyph: PositionedGlyph, premultipliedInk ink: SIMD4<Float>, encoded: Bool, mode: FontSmoothing? = nil) -> (uv: SIMD4<Float>, page: UInt16, gamma: Float) {
         #if os(WASI) && canImport(CRuneDesktopText)
         if glyph.browserMask != nil && ink.w > 0 {
             return glyphMask(for: glyph, ink: SIMD4(ink.x / ink.w, ink.y / ink.w, ink.z / ink.w, ink.w), encoded: encoded)
@@ -4829,12 +5030,13 @@ public final class TextSystem: @unchecked Sendable {
             return glyphMask(for: glyph, ink: SIMD4(ink.x / ink.w, ink.y / ink.w, ink.z / ink.w, ink.w), encoded: encoded)
         }
         #endif
-        return (glyph.uv, glyph.atlasPage, coverageExponent(ink))
+        return (glyph.uv, glyph.atlasPage, coverageExponent(ink, mode: mode ?? smoothing, srgbBlend: encoded))
     }
 
     /// The GPU uses three adjacent R8 texels per pixel only for native-size quads.
     internal func lcdMask(for glyph: PositionedGlyph, rect: SIMD4<Float>, ink: SIMD4<Float>, encoded: Bool) -> (uv: SIMD4<Float>, page: UInt16)? {
         #if os(Windows)
+        guard displayContext.effectiveSubpixel(for: .clearType, dualSourceSupported: true).isHorizontal else { return nil }
         guard let source = glyph.windowsMask, source.rgb != nil else { return nil }
         let tile = source.bounds
         let width = Float(glyphAtlas.pagePixelSize.x), height = Float(glyphAtlas.pagePixelSize.y)
@@ -8193,7 +8395,7 @@ public final class TextSystem: @unchecked Sendable {
                 scale: scale, faceBoxes: faceBoxes, cutsCodePadding: cutsCodePadding, pillRanges: pillRanges, tabs: tabs,
                 span: needsSpanFonts ? spanAt(utf8Offset:) : nil, stretch: stretch, extra: validPills.isEmpty ? nil : { byte, end in
                     (leadExtra(atUTF8: byte), trailExtra(endingAtUTF8: end))
-                })
+                }, displayContext: displayContext)
         }
         #endif
         func charAdvance(_ ch: Character, atUTF8 utf8Offset: Int) -> Float {

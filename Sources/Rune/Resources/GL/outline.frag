@@ -294,10 +294,22 @@ float outline_tile(uint record, vec2 pixel) {
         if (any(lessThan(pixel, rect.xy)) || any(greaterThanEqual(pixel, rect.xy + rect.zw))) continue;
         vec4 transform = uintBitsToFloat(outline_texel(offset + 1u));
         uvec4 glyph = outline_texel(offset + 2u);
-        vec2 local = vec2(pixel.x - transform.x, transform.y - pixel.y);
-        float coverage = glyph.z == 1u
-            ? outline_slug(glyph.x, glyph.y, local, transform.z, transform.w, 0.5)
-            : outline_coverage(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, 0.5);
+        uint gmode = glyph.z;
+        bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
+        bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
+        float across = horiz3 ? 3.0 : 1.0;
+        float down = vert3 ? 3.0 : 1.0;
+        vec2 local = vec2((pixel.x - transform.x) / across, (transform.y - pixel.y) / down);
+        float coverage;
+        if (gmode == 1u) {
+            coverage = outline_slug(glyph.x, glyph.y, local, transform.z, transform.w, 0.5);
+        } else if (gmode == 5u || gmode == 6u) {
+            coverage = outline_fir_sample(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, false, gmode == 5u ? 1u : 2u);
+        } else if (gmode == 8u || gmode == 9u) {
+            coverage = outline_fir_sample(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, true, gmode == 8u ? 1u : 2u);
+        } else {
+            coverage = outline_coverage(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, 0.5);
+        }
         uint source = uint(roundEven(clamp(coverage, 0.0, 1.0) * 255.0));
         destination = source + (destination * (255u - source) + 127u) / 255u;
         if (destination == 255u) break;

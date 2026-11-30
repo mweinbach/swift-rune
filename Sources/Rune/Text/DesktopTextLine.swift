@@ -14,6 +14,9 @@ struct DesktopFont: Hashable {
     #if os(Windows)
     let chromiumMask: Bool
     let clearType: Bool
+    let pixelGeometry: Int32
+    let textGamma: Float
+    let enhancedContrast: Float
     #endif
     #if os(Linux) || os(Windows) || (os(WASI) && RUNE_BROWSER_TEXT)
     // Font providers can distinguish canonically equivalent family names.
@@ -64,7 +67,8 @@ struct DesktopFont: Hashable {
     private static let resolved = ResolvedFonts()
     #endif
 
-    init(style: TextStyle, span: TextSpan?, families: (sans: String, mono: String), language: String?, scale: Float) {
+    init(style: TextStyle, span: TextSpan?, families: (sans: String, mono: String), language: String?, scale: Float,
+         displayContext: ResolvedTextContext = .headlessDefault) {
         let epoch = FontFamiliesRegistry.settingsEpoch
         let requested = span?.monospace == true ? FontFamily.monospace : style.family
         let stack = requested.stack(sans: families.sans, mono: families.mono)
@@ -80,8 +84,15 @@ struct DesktopFont: Hashable {
         if let cached = Self.resolved.get(key) { self = cached; return }
         #endif
         #if os(Windows)
-        clearType = style.fontSmoothing == .clearType
-        chromiumMask = style.fontSmoothing == .directWrite || style.fontSmoothing == .clearType || style.fontSmoothing == .systemDefault
+        let ctSubpixel = displayContext.effectiveSubpixel(for: style.fontSmoothing, dualSourceSupported: true)
+        clearType = ctSubpixel.isHorizontal
+            && (style.fontSmoothing == .clearType || (style.fontSmoothing == .systemDefault && displayContext.liveWindowsClearTypeLCD))
+        pixelGeometry = clearType
+            ? Int32(ctSubpixel == .bgr ? RUNE_WINDOWS_PIXEL_GEOMETRY_BGR : RUNE_WINDOWS_PIXEL_GEOMETRY_RGB)
+            : Int32(RUNE_WINDOWS_PIXEL_GEOMETRY_FLAT)
+        chromiumMask = clearType || style.fontSmoothing == .directWrite || style.fontSmoothing == .clearType || style.fontSmoothing == .systemDefault
+        textGamma = displayContext.profile.osTextGamma ?? 0
+        enhancedContrast = displayContext.profile.osEnhancedContrast ?? -1
         #endif
         settingsEpoch = epoch
         mono = requested.isMonospace
@@ -150,6 +161,7 @@ struct DesktopMaskKey: Hashable {
     var inkOwner: Range<Int32>? = nil
     var outlineMode: FontSmoothing? = nil
     var inkBucket: UInt8 = 0
+    var displayProfileBits: UInt16 = 0
     #if os(WASI)
     var browserRGB: UInt32 = 0xffffff
     var browserCell: SIMD4<Int32>? = nil
@@ -290,6 +302,7 @@ private final class DesktopOutlineIndex {
         let owner: Range<Int32>?
         let smoothing: FontSmoothing
         let inkBucket: UInt8
+        let displayProfileBits: UInt16
     }
 
     private let lock = NSLock()
@@ -489,8 +502,9 @@ private final class DesktopTextRun {
         tabPadding = padding
         guard let length = Int32(exactly: text.utf8.count), font.sizePx.isFinite else { return nil }
         #if os(Windows)
-        let result = rune_windows_line_create_configured(text, length, font.family, font.sizePx,
+        let result = rune_windows_line_create_display(text, length, font.family, font.sizePx,
             font.weight, font.italic ? 1 : 0, font.mono ? 1 : 0, font.direction, font.chromiumMask ? 1 : 0,
+            font.pixelGeometry, font.textGamma, font.enhancedContrast,
             font.language, font.features, font.variations)
         #elseif os(Linux)
         let result = rune_linux_line_create_configured(text, length, font.family, font.sizePx,
@@ -709,10 +723,19 @@ private final class DesktopTextRun {
         #else
         look = 0
         #endif
+        let ctx = atlas.displayContext
+        let profile = ctx.profile
+        let effectiveSubpixel = ctx.effectiveSubpixel(for: smoothing, dualSourceSupported: true)
+        let lcdFilter = ctx.effectiveLcdFilter
+        let subpixelActive = effectiveSubpixel.isStripe && smoothing != .slug
+        let packedCoverage = subpixelActive ? ResolvedTextContext.packedLCDCoverage(layout: effectiveSubpixel, filter: lcdFilter) : 0
+        let firPad = subpixelActive ? GlyphOutline.firPadding(forCoverage: packedCoverage) : (padX: Float(0), padY: Float(0))
+        let usesOLEDDilation = profile.oledMode && profile.stemDarkeningEnabled
         let size = SIMD2(tile.z, tile.w)
-        let coverage: UInt32 = smoothing == .slug ? 1 : (smoothing == .windfoilRgb ? 2 : 0)
-        let tileKey = DesktopOutlineIndex.Tile(bounds: tile, owner: owner, smoothing: smoothing, inkBucket: inkBucket)
-        let reach: Float = smoothing == .windfoil ? 2 : 0
+        let coverage: UInt32 = smoothing == .slug ? 1 : (subpixelActive ? 2 : 0)
+        let tileKey = DesktopOutlineIndex.Tile(bounds: tile, owner: owner, smoothing: smoothing,
+                                               inkBucket: inkBucket, displayProfileBits: profile.cacheKeyBits)
+        let reach: Float = (smoothing == .windfoil || usesOLEDDilation || firPad.padX > 0 || firPad.padY > 0) ? 2 : 0
         return atlas.withOutlineStore { store -> TextOutlineGroup? in
             if let group = index.group(for: tileKey, store: store) { return group }
             let first = partitionPoint(index.regions) { $0.maxRight + reach <= tile.x }
@@ -742,17 +765,29 @@ private final class DesktopTextRun {
                     let whole = smoothing == .hinted || (source.cjk && font.sizePx <= 24 && smoothing != .hintedGpu)
                     pen.x = whole ? pen.x.rounded() : (pen.x * 4).rounded() / 4
                 }
-                let radius = smoothing == .windfoil
-                    ? GlyphOutline.dilation(ppem: font.sizePx, inkBucket: inkBucket, ttHinted: source.cjk && font.sizePx <= 24) : 0
+                let radius: Double
+                if smoothing == .windfoil {
+                    radius = profile.oledMode
+                        ? OutlineDilation.appleDilation(ppem: font.sizePx, inkBucket: inkBucket,
+                                                        ttHinted: source.cjk && font.sizePx <= 24,
+                                                        oledHalationCompensation: profile.halationCompensationEnabled,
+                                                        scale: ctx.scale)
+                        : GlyphOutline.dilation(ppem: font.sizePx, inkBucket: inkBucket, ttHinted: source.cjk && font.sizePx <= 24)
+                } else if usesOLEDDilation && (smoothing == .windfoilChromium || smoothing == .windfoilRgb || smoothing == .slug) {
+                    radius = OutlineDilation.oledRadius(ppem: font.sizePx, inkBucket: inkBucket, scale: ctx.scale, enabled: true)
+                } else {
+                    radius = 0
+                }
                 var hint: UInt32 = 0
-                if smoothing == .windfoil, !(source.cjk && font.sizePx <= 24), MacOSHinter.eligible(ppem: Double(font.sizePx)),
+                if smoothing == .windfoil, !profile.disableHardYSnapping, !(source.cjk && font.sizePx <= 24),
+                   MacOSHinter.eligible(ppem: Double(font.sizePx)),
                    let metrics = index.hintMetrics(for: source, region: region, run: self),
                    let transform = MacOSHinter.autohint(metrics, ppem: Double(font.sizePx), d: radius) {
                     hint = store.hint(transform.values)
                 }
                 let outline = GlyphOutline(pen: pen, scale: 1,
                     zoom: 1, record: entry.record, hint: hint, radius: Float(radius), coverage: coverage)
-                let bounds = outline.rect(bbox: entry.bbox)
+                let bounds = outline.rect(bbox: entry.bbox, padX: firPad.padX, padY: firPad.padY)
                 let left = max(0, bounds.x), top = max(0, bounds.y)
                 let right = min(size.x, bounds.x + bounds.z), bottom = min(size.y, bounds.y + bounds.w)
                 if right > left && bottom > top {
@@ -848,7 +883,10 @@ private final class DesktopTextRun {
     func windowsMask(bounds: SIMD4<Int32>, rect: SIMD4<Int>, phase: SIMD2<Int>, columns: Range<Int>?) -> WindowsGlyphMask {
         renderLock.withLock {
             if let tile = lastWindowsMask, tile.bounds == bounds, tile.rect == rect, tile.phase == phase, tile.columns == columns { return tile }
-            let rgb: (() -> [UInt8]?)? = font.clearType ? { [self] in
+            // Never bilinearly smear 3-channel ClearType RGB across whole-pixel horizontal strides during
+            // sub-pixel X glide; fall back to crisp grayscale R8 when phase.x != 0 and keep ClearType for
+            // resting or pure vertical glide (phase.x == 0).
+            let rgb: (() -> [UInt8]?)? = (font.clearType && phase.x == 0) ? { [self] in
                 lcdMask(x: rect.x, y: rect.y, width: rect.z, height: rect.w, phase: phase, columns: columns)
             } : nil
             let tile = WindowsGlyphMask(bounds: bounds, rect: rect, phase: phase, columns: columns, rgb: rgb)
@@ -859,10 +897,12 @@ private final class DesktopTextRun {
 
     private func lcdMask(x: Int, y: Int, width: Int, height: Int, phase: SIMD2<Int>, columns: Range<Int>?) -> [UInt8]? {
         renderLock.withLock {
-            let dx = phase.x == 0 ? 0 : 1, dy = phase.y == 0 ? 0 : 1
-            var rgb = [UInt8](repeating: 0, count: (width + dx) * (height + dy) * 3)
-            guard rune_windows_line_lcd(native, Int32(x - dx), Int32(y - dy), Int32(width + dx), Int32(height + dy), &rgb) != 0 else { return nil }
-            return DesktopGlyphGlide.translate(rgb, width: width, height: height, channels: 3, phase: phase, x: x, sourceColumns: columns)
+            // Integer-snap X for 3-channel ClearType so R/G/B subpixels are never smeared horizontally.
+            let safePhase = SIMD2(0, phase.y)
+            let dy = safePhase.y == 0 ? 0 : 1
+            var rgb = [UInt8](repeating: 0, count: width * (height + dy) * 3)
+            guard rune_windows_line_lcd(native, Int32(x), Int32(y - dy), Int32(width), Int32(height + dy), &rgb) != 0 else { return nil }
+            return DesktopGlyphGlide.translate(rgb, width: width, height: height, channels: 3, phase: safePhase, x: x, sourceColumns: columns)
         }
     }
     #endif
@@ -980,10 +1020,13 @@ final class DesktopGlyphInk: @unchecked Sendable {
 
     func resolve(_ source: PositionedGlyph, rect: SIMD4<Float>, bucket: UInt8, atlas: GlyphAtlas)
         -> (PositionedGlyph, SIMD4<Float>) {
-        let bucket = GlyphAtlas.dilationBucket(bucket, ppem: key.font.sizePx)
-        guard bucket != GlyphAtlas.dilationBucket(key.inkBucket, ppem: key.font.sizePx) else { return (source, rect) }
+        let profile = atlas.displayProfile
+        let targetBucket = profile.oledMode ? min(4, bucket) : GlyphAtlas.dilationBucket(bucket, ppem: key.font.sizePx)
+        let currentBucket = profile.oledMode ? min(4, key.inkBucket) : GlyphAtlas.dilationBucket(key.inkBucket, ppem: key.font.sizePx)
+        guard targetBucket != currentBucket else { return (source, rect) }
         var variant = key
-        variant.inkBucket = bucket
+        variant.inkBucket = targetBucket
+        variant.displayProfileBits = profile.cacheKeyBits
         guard let entry = run.maskEntry(key: variant, size: size, owner: owner, cache: true, atlas: atlas, fallback: { nil }),
               let covered = atlas.desktopCoveredRows(of: entry, columns: columns) else { return (source, rect) }
         var glyph = source
@@ -995,7 +1038,7 @@ final class DesktopGlyphInk: @unchecked Sendable {
         let clipped = SIMD4(Float(key.x + columns.lowerBound) - Float(key.phase.x) / 60,
                             Float(key.y + covered.lowerBound) - Float(key.phase.y) / Float(GlyphAtlas.glidePhases),
                             Float(columns.count), Float(covered.count))
-        glyph.outlineGroup = run.outlines(in: clipped, only: owner, smoothing: .windfoil, inkBucket: bucket, atlas: atlas)
+        glyph.outlineGroup = run.outlines(in: clipped, only: owner, smoothing: key.outlineMode ?? .windfoil, inkBucket: targetBucket, atlas: atlas)
         let pixel = rect.w / Float(rows.count)
         let offset = Float(covered.lowerBound - rows.lowerBound)
         return (glyph, SIMD4(rect.x, rect.y + offset * pixel, rect.z, Float(covered.count) * pixel))
@@ -1220,7 +1263,8 @@ final class DesktopTextLine {
           faceBoxes: DesktopFaceBoxes = DesktopFaceBoxes(), cutsCodePadding: Bool = false,
           pillRanges: [Range<Int>] = [], tabs: DesktopTabStops? = nil, span: ((Int) -> TextSpan?)? = nil,
           stretch requestedStretch: ((Character, Int) -> Float)? = nil,
-          extra: ((Int, Int) -> (leading: Float, trailing: Float))? = nil) {
+          extra: ((Int, Int) -> (leading: Float, trailing: Float))? = nil,
+          displayContext: ResolvedTextContext = .headlessDefault) {
         guard !text.isEmpty else { return nil }
         let stretch = requestedStretch ?? { _, _ in 0 }
         #if os(WASI)
@@ -1232,7 +1276,7 @@ final class DesktopTextLine {
         // Keep spans with equal font settings together. Decoration and color boundaries
         // can then divide the same shaped ligature without changing its advance.
         var groups: [(start: Int, font: DesktopFont, text: String, inlineHeightPx: Float?)] = []
-        let baseFont = DesktopFont(style: style, span: nil, families: families, language: language, scale: scale)
+        let baseFont = DesktopFont(style: style, span: nil, families: families, language: language, scale: scale, displayContext: displayContext)
         let tabs = tabs ?? DesktopTabStops(text, start: start) { style.family.isMonospace || span?($0)?.monospace == true }
         let lineHeightPx = style.resolvedLineHeight * scale
         if let span {
@@ -1243,7 +1287,7 @@ final class DesktopTextLine {
             for ch in text {
                 let nextSpan = span(byte)
                 if nextSpan != lastSpan {
-                    font = DesktopFont(style: style, span: nextSpan, families: families, language: language, scale: scale)
+                    font = DesktopFont(style: style, span: nextSpan, families: families, language: language, scale: scale, displayContext: displayContext)
                     inlineHeightPx = nil
                     if let nextSpan, nextSpan.monospace || nextSpan.size != nil {
                         let isPadding = cutsCodePadding && !nextSpan.monospace
@@ -1726,6 +1770,8 @@ final class DesktopTextLine {
         func emit(_ glide: DesktopGlyphGlide, x: Float, mask: Bool, colorInk: Bool) {
             visitTiles(for: cell, through: endCell, size: atlas.desktopTileSize, phase: glide.phase, owned: owned, isolateCell: isolateCell, cropBrowserCell: usesBrowserInk) { tile in
                 var key = tile.key
+                let displayProfile = atlas.displayProfile
+                key.displayProfileBits = displayProfile.cacheKeyBits
                 #if os(Linux) || os(Windows) || os(Android)
                 if cache && smoothing.isOutlineMode {
                     key.outlineMode = smoothing
@@ -1792,7 +1838,9 @@ final class DesktopTextLine {
                         glyph.maskShiftY = Float(glide.phase.y) / Float(GlyphAtlas.glidePhases)
                         #if os(Linux) || os(Windows) || os(Android)
                         if !isolateCell { glyph.desktopCellOffset = Int32(cell.byte - cluster) }
-                        if key.outlineMode == .windfoil {
+                        let usesDesktopInk = key.outlineMode == .windfoil
+                            || (displayProfile.oledMode && displayProfile.stemDarkeningEnabled && key.outlineMode?.isOutlineMode == true)
+                        if usesDesktopInk {
                             glyph.desktopInk = DesktopGlyphInk(run: cell.run, key: key, size: dimensions, owner: owned?.inkOwner,
                                                                columns: columns, rows: rows)
                         }

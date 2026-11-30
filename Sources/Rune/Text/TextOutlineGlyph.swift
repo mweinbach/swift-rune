@@ -64,6 +64,14 @@ struct TextOutlineMaskKey: Hashable {
     let pen: SIMD2<Float>
     let scale: Float
     let radius: Float
+    var coverage: UInt32 = 3
+    var displayProfileBits: UInt16 = 0
+}
+
+struct TextOutlineGroupMaskKey: Hashable {
+    let group: TextOutlineGroup
+    let coverage: UInt32
+    let displayProfileBits: UInt16
 }
 
 struct TextOutlineFillStats: Sendable {
@@ -132,7 +140,11 @@ final class TextOutlineStorage {
     }
 
     func mask(font: CTFont, glyph: CGGlyph, ppem: Float, smoothing: FontSmoothing, phase: Float,
-              shiftY: Float, inkBucket: UInt8, maximumSide: Int, deferred: Bool) -> Mask? {
+              shiftY: Float, inkBucket: UInt8, maximumSide: Int, deferred: Bool,
+              profile: ResolvedTextDisplayProfile = .headlessDefault,
+              displayScale: Float = 1.0,
+              effectiveSubpixel: DisplaySubpixelLayout = .none,
+              lcdFilter: LcdFilterMode = .box3) -> Mask? {
         let face = face(font)
         // A CoreText design path has no FreeType light autohint or CJK bytecode at this ppem.
         guard ppem.isFinite, ppem > 0, face.upem > 0, !face.color,
@@ -143,19 +155,33 @@ final class TextOutlineStorage {
             OutlineBuilder.build(commands: OutlineBuilder.commands(font: font, glyph: glyph), upem: face.upem)
         }) else { return nil }
 
-        let weight = smoothing == .windfoil
-            ? GlyphOutline.dilation(ppem: ppem, inkBucket: inkBucket) : 0
+        let usesOLEDDilation = profile.oledMode && profile.stemDarkeningEnabled
+        let weight: Double
+        if smoothing == .windfoil {
+            weight = profile.oledMode
+                ? OutlineDilation.appleDilation(ppem: ppem, inkBucket: inkBucket, ttHinted: false,
+                                                oledHalationCompensation: profile.halationCompensationEnabled,
+                                                scale: displayScale)
+                : GlyphOutline.dilation(ppem: ppem, inkBucket: inkBucket)
+        } else if usesOLEDDilation && (smoothing == .windfoilChromium || smoothing == .windfoilRgb || smoothing == .slug) {
+            weight = OutlineDilation.oledRadius(ppem: ppem, inkBucket: inkBucket, scale: displayScale, enabled: true)
+        } else {
+            weight = 0
+        }
         let hint: UInt32
-        if smoothing == .windfoil, let metrics = face.metrics,
+        if smoothing == .windfoil, !profile.disableHardYSnapping, let metrics = face.metrics,
            let transform = MacOSHinter.autohint(metrics, ppem: Double(ppem), d: weight) {
             hint = store.hint(transform.values)
         } else {
             hint = 0
         }
-        let coverage: UInt32 = smoothing == .slug ? 1 : smoothing == .windfoilRgb ? 2 : 0
+        let subpixelActive = effectiveSubpixel.isStripe && smoothing != .slug
+        let coverage: UInt32 = smoothing == .slug ? 1 : (subpixelActive ? 2 : 0)
+        let packedCoverage = subpixelActive ? ResolvedTextContext.packedLCDCoverage(layout: effectiveSubpixel, filter: lcdFilter) : 0
+        let pad = subpixelActive ? GlyphOutline.firPadding(forCoverage: packedCoverage) : (padX: Float(0), padY: Float(0))
         var outline = GlyphOutline(pen: SIMD2(phase, 0), scale: ppem / face.upem,
                                    zoom: 1, record: record.record, hint: hint, radius: Float(weight), coverage: coverage)
-        let box = outline.rect(bbox: record.bbox)
+        let box = outline.rect(bbox: record.bbox, padX: pad.padX, padY: pad.padY)
         let left = floorf(box.x), top = floorf(box.y)
         let width = ceilf(box.x + box.z) - left, height = ceilf(box.y + box.w) + 1 - top
         guard width > 0, height > 0, width <= Float(maximumSide), height <= Float(maximumSide) else { return nil }
@@ -167,7 +193,9 @@ final class TextOutlineStorage {
                                               width: UInt32(width), height: UInt32(height))
         let coverNs = RuneExecutionContext.uptimeNanoseconds - start
         let size = SIMD2(width, height)
-        let variant = smoothing == .windfoil ? TextOutlineGroup.InkVariant(font: font, glyph: glyph, ppem: ppem,
+        let needsInkVariant = smoothing == .windfoil
+            || (usesOLEDDilation && (smoothing == .windfoilChromium || smoothing == .windfoilRgb || smoothing == .slug))
+        let variant = needsInkVariant ? TextOutlineGroup.InkVariant(font: font, glyph: glyph, ppem: ppem,
                         phase: UInt8((phase * 60).rounded()), yPhase: UInt8((shiftY * 4).rounded()),
                         bucket: inkBucket, bearing: SIMD2(left, top)) : nil
         let group = TextOutlineGroup(size: size, glyphs: [.init(rect: SIMD4(0, 0, width, height), outline: outline)],
@@ -220,9 +248,11 @@ extension GlyphAtlas {
 
     /// On a cache miss the shaper can prepare the requested ink immediately. The paint
     /// resolver still handles later colour changes, selections, and highlighted spans.
-    static func withBaseInk<Result>(_ ink: Color, mode: FontSmoothing, _ shape: () -> Result) -> Result {
+    static func withBaseInk<Result>(_ ink: Color, mode: FontSmoothing, system: TextSystem? = nil, _ shape: () -> Result) -> Result {
         #if canImport(CoreText) && canImport(CoreGraphics)
-        if mode == .windfoil || (mode == .on && mode.pipeline.dilate) {
+        let allowClassicDilate = system?.effectivePipeline(for: mode).dilate ?? mode.pipeline.dilate
+        let oledStem = system.map { $0.displayProfile.oledMode && $0.displayProfile.stemDarkeningEnabled && mode.isOutlineMode } ?? false
+        if mode == .windfoil || (mode == .on && allowClassicDilate) || oledStem {
             let bucket = inkBucket(SIMD4(ink.r, ink.g, ink.b, ink.a), encoded: false) ?? 0
             if bucket != baseInkBucket { return $baseInkBucket.withValue(bucket, operation: shape) }
         }
@@ -270,7 +300,10 @@ extension GlyphAtlas {
         } else {
             return (glyph, rect)
         }
-        guard let bucket, Self.dilationBucket(bucket, ppem: source.ppem) != source.bucket,
+        let profile = displayProfile
+        guard let bucket else { return (glyph, rect) }
+        let effectiveBucket = profile.oledMode ? min(4, bucket) : Self.dilationBucket(bucket, ppem: source.ppem)
+        guard effectiveBucket != source.bucket,
               let entry = rasterizeGlyph(font: source.font, glyph: source.glyph, fontSizePx: source.ppem,
                                          phaseX: source.phase, subpixelYBin: source.yPhase,
                                          smoothing: smoothing, inkBucket: bucket), entry.pixelSize.x > 0, entry.pixelSize.y > 0 else {
@@ -299,18 +332,37 @@ extension TextOutlineGroup {
     /// Nonuniform stretching keeps its prepared mask. The upstream outline integrator accepts one zoom.
     func appendInstances(into instances: inout [RenderInstance], marks: inout [UInt32], rect: SIMD4<Float>,
                          ink: SIMD4<Float>, gamma: Float, lcd: Bool, clip: SIMD4<Float>, fade: SIMD4<UInt32>) -> Bool {
+        appendInstances(into: &instances, marks: &marks, rect: rect, ink: ink, gamma: gamma,
+                        subpixelLayout: lcd ? .rgb : .none, lcdFilter: .box3, clip: clip, fade: fade)
+    }
+
+    /// Appends direct outline instances using the shared Wave 1 GPU/CPU Boot subpixel ABI:
+    /// when `subpixelLayout.isStripe` and the glyph is not Slug (`coverage != 1`), emits
+    /// `border.w = 2`, `uv.x = subpixelLayout.abiCode`, `uv.y = lcdFilter.abiCode`.
+    func appendInstances(into instances: inout [RenderInstance], marks: inout [UInt32], rect: SIMD4<Float>,
+                         ink: SIMD4<Float>, gamma: Float, subpixelLayout: DisplaySubpixelLayout,
+                         lcdFilter: LcdFilterMode, clip: SIMD4<Float>, fade: SIMD4<UInt32>) -> Bool {
         guard !glyphs.isEmpty, size.x > 0, size.y > 0 else { return false }
         let zoom = rect.z / size.x
         guard zoom.isFinite, zoom > 0, abs(zoom - rect.w / size.y) < 0.001 * zoom else { return false }
+        let useSubpixel = subpixelLayout.isStripe
         for glyph in glyphs {
             let r = glyph.rect
             let o = glyph.outline
             let placed = SIMD4(rect.x + r.x * zoom, rect.y + r.y * zoom, r.z * zoom, r.w * zoom)
-            let coverage = o.coverage == 2 && !lcd ? 0 : o.coverage
+            let coverage: UInt32
+            let uv: SIMD4<Float>
+            if useSubpixel && o.coverage != 1 {
+                coverage = 2
+                uv = SIMD4(subpixelLayout.abiCode, lcdFilter.abiCode, 0, 0)
+            } else {
+                coverage = o.coverage == 2 ? 0 : o.coverage
+                uv = .zero
+            }
             instances.append(RenderInstance(rect: placed,
                 radii: SIMD4(rect.x + o.pen.x * zoom, rect.y + o.pen.y * zoom, o.scale, o.zoom * zoom),
                 fill: ink, border: SIMD4(Float(o.record), Float(o.hint), o.radius, Float(coverage)),
-                params: SIMD4(0, KIND_GLYPH, 0, gamma), uv: .zero, clip: clip, fade: fade))
+                params: SIMD4(0, KIND_GLYPH, 0, gamma), uv: uv, clip: clip, fade: fade))
             marks.append(0)
         }
         return true

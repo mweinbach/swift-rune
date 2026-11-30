@@ -1601,10 +1601,22 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             if (any(p < lo) || any(p >= lo + float2(bounds.zw))) { continue; }
             float4 placement = as_type<float4>(outline_texel(base + 1u, outlines));
             uint4 glyph = outline_texel(base + 2u, outlines);
-            float2 local = float2(p.x - placement.x, placement.y - p.y);
-            float coverage = glyph.z == 1u
-                ? outline_slug(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, outlines)
-                : outline_coverage(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, 0.5, outlines);
+            uint gmode = glyph.z;
+            bool horiz3 = gmode == 3u || gmode == 5u || gmode == 6u;
+            bool vert3 = gmode == 7u || gmode == 8u || gmode == 9u;
+            float across = select(1.0, 3.0, horiz3);
+            float down = select(1.0, 3.0, vert3);
+            float2 local = float2((p.x - placement.x) / across, (placement.y - p.y) / down);
+            float coverage;
+            if (gmode == 1u) {
+                coverage = outline_slug(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, outlines);
+            } else if (gmode == 5u || gmode == 6u) {
+                coverage = outline_fir_sample(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, false, gmode == 5u ? 1u : 2u, outlines);
+            } else if (gmode == 8u || gmode == 9u) {
+                coverage = outline_fir_sample(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, true, gmode == 8u ? 1u : 2u, outlines);
+            } else {
+                coverage = outline_coverage(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, 0.5, outlines);
+            }
             uint a = uint(rint(saturate(coverage) * 255.0));
             dest = a + (dest * (255u - a) + 127u) / 255u;
         }

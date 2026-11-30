@@ -369,6 +369,103 @@ public enum SmoothingSupport: Equatable, Sendable {
     case no(String)
 }
 
+extension ResolvedTextDisplayProfile {
+    /// Deterministic headless default profile (`effectiveSubpixel == .none`, `lcdFilter == .box3`, non-OLED).
+    public static let headlessDefault = ResolvedTextDisplayProfile()
+}
+
+/// Resolved per-surface text display & subpixel gating context passed from `Runtime` to `TextSystem`/`GlyphAtlas`.
+internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
+    var profile: ResolvedTextDisplayProfile
+    /// True when a live `DisplayRenderingInfo`, explicit `TextDisplayPolicy`, or `RUNE_TEXT_*` env override is active.
+    var hasDisplayOrPolicy: Bool
+    /// True when policy or env explicitly requested a stripe subpixel layout (`.rgb`/`.bgr`/`.vrgb`/`.vbgr`).
+    var explicitStripeRequest: Bool
+    /// True when live Windows 1×–1.75× LCD with ClearType enabled is active.
+    var liveWindowsClearTypeLCD: Bool
+    /// True when subpixel AA is actively denied (explicit `.none`, OLED, Retina `>= 2×`, translucent target, ClearType off, or flat display).
+    var subpixelDenied: Bool
+    var scale: Float
+    var srgbBlend: Bool
+    var opaqueTarget: Bool
+
+    static let headlessDefault = ResolvedTextContext(
+        profile: .headlessDefault,
+        hasDisplayOrPolicy: false,
+        explicitStripeRequest: false,
+        liveWindowsClearTypeLCD: false,
+        subpixelDenied: false,
+        scale: 1.0,
+        srgbBlend: true,
+        opaqueTarget: true
+    )
+
+    /// Returns the effective subpixel stripe layout for `mode` given runtime dual-source support.
+    func effectiveSubpixel(for mode: FontSmoothing, dualSourceSupported: Bool) -> DisplaySubpixelLayout {
+        guard dualSourceSupported, opaqueTarget else { return .none }
+        let resolved = (mode == .systemDefault) ? FontSmoothing.platformDefault : mode
+        if !hasDisplayOrPolicy {
+            if resolved.isLCD && !subpixelDenied {
+                return .rgb
+            }
+            return .none
+        }
+        if profile.effectiveSubpixel.isStripe {
+            if resolved.isLCD {
+                return profile.effectiveSubpixel
+            }
+            if (resolved == .windfoil || resolved == .windfoilChromium)
+                && (explicitStripeRequest || liveWindowsClearTypeLCD) {
+                return profile.effectiveSubpixel
+            }
+            return .none
+        }
+        if subpixelDenied {
+            return .none
+        }
+        return resolved.isLCD ? .rgb : .none
+    }
+
+    /// Effective 1D LCD defringing filter (`.box3` for headless default parity; `profile.lcdFilter` otherwise).
+    var effectiveLcdFilter: LcdFilterMode {
+        hasDisplayOrPolicy ? profile.lcdFilter : .box3
+    }
+
+    /// Packed R8 atlas coverage mode (`3/5/6` horizontal, `7/8/9` vertical, `0` grayscale).
+    static func packedLCDCoverage(layout: DisplaySubpixelLayout, filter: LcdFilterMode) -> UInt32 {
+        if layout.isHorizontal {
+            switch filter {
+            case .box3: return 3
+            case .fir5: return 5
+            case .light5: return 6
+            }
+        }
+        if layout.isVertical {
+            switch filter {
+            case .box3: return 7
+            case .fir5: return 8
+            case .light5: return 9
+            }
+        }
+        return 0
+    }
+
+    /// Whether a change from `other` alters cached glyph rasterization/shaping.
+    func rasterizationDiffers(from other: ResolvedTextContext) -> Bool {
+        profile != other.profile
+            || hasDisplayOrPolicy != other.hasDisplayOrPolicy
+            || explicitStripeRequest != other.explicitStripeRequest
+            || liveWindowsClearTypeLCD != other.liveWindowsClearTypeLCD
+            || subpixelDenied != other.subpixelDenied
+            || scale.bitPattern != other.scale.bitPattern
+    }
+}
+
+extension TextCoreTextMatch {
+    /// OLED-safe white endpoint replacing sRGB `windowsGamma.white` (`0.45`) when halation compensation is active.
+    public static let oledSrgbWhiteExponent: Float = 0.80
+}
+
 public enum TextCoreTextMatch {
     public static let phases: Float = 60.0
 
@@ -422,15 +519,103 @@ public enum TextCoreTextMatch {
     /// Includes Windows mid-grey correction (`4bd55ea59`) and Linux Chromium gamma across `Off` and
     /// all Chromium-weight outline modes (`7e6ffa31b`, upstream #2727).
     public static func coverageExponent(mode: FontSmoothing, fill: [Float], apple: Bool, windows: Bool) -> Float {
-        guard fill.count >= 4 else { return 1 }
-        return coverageExponent(mode: mode, premultiplied: SIMD4(fill[0], fill[1], fill[2], fill[3]), apple: apple, windows: windows)
+        coverageExponent(mode: mode, fill: fill, apple: apple, windows: windows, srgbBlend: true, profile: .headlessDefault)
     }
 
-    fileprivate static func coverageExponent(mode: FontSmoothing, premultiplied fill: SIMD4<Float>, apple: Bool, windows: Bool) -> Float {
+    /// Display- and blend-space-aware coverage exponent for premultiplied RGBA `fill`.
+    public static func coverageExponent(
+        mode: FontSmoothing,
+        fill: [Float],
+        apple: Bool,
+        windows: Bool,
+        srgbBlend: Bool,
+        profile: ResolvedTextDisplayProfile = .headlessDefault
+    ) -> Float {
+        guard fill.count >= 4 else { return 1 }
+        return coverageExponent(
+            mode: mode,
+            premultiplied: SIMD4(fill[0], fill[1], fill[2], fill[3]),
+            apple: apple,
+            windows: windows,
+            srgbBlend: srgbBlend,
+            profile: profile
+        )
+    }
+
+    /// Display- and blend-space-aware coverage exponent on the active raster platform.
+    public static func coverageExponent(
+        smoothing: FontSmoothing,
+        fill: SIMD4<Float>,
+        srgbBlend: Bool = true,
+        profile: ResolvedTextDisplayProfile = .headlessDefault
+    ) -> Float {
+        let platform = TextRasterPlatform.current
+        return coverageExponent(
+            mode: smoothing,
+            premultiplied: fill,
+            apple: platform == .macDesktop || platform == .appleMobile,
+            windows: platform == .windows,
+            srgbBlend: srgbBlend,
+            profile: profile
+        )
+    }
+
+    internal static func coverageExponent(
+        mode: FontSmoothing,
+        premultiplied fill: SIMD4<Float>,
+        apple: Bool,
+        windows: Bool,
+        srgbBlend: Bool = true,
+        profile: ResolvedTextDisplayProfile = .headlessDefault
+    ) -> Float {
         guard fill.w > 0 else { return 1 }
         let resolved = (mode == .systemDefault) ? FontSmoothing.classic : mode
         let directWrite = (resolved == .directWrite || resolved == .clearType) && windows
         let chromium = resolved.isChromiumOutline
+        let oledHalation = profile.oledMode && profile.halationCompensationEnabled
+
+        if !srgbBlend {
+            // Linear-light compositing: fill.rgb is already linear. Never emit sRGB's 0.45 white boost.
+            let linearLuma = ((0.2126 * fill.x + 0.7152 * fill.y + 0.0722 * fill.z) / fill.w).clamped01()
+            if oledHalation {
+                if directWrite { return 1.0 }
+                if linearLuma >= 0.5 {
+                    let bright = (linearLuma - 0.5) * 2.0
+                    return 1.0 + 0.12 * bright
+                }
+                if (apple && !chromium) || resolved == .on || resolved == .windfoil {
+                    return 1.0
+                }
+                return 0.95 + 0.05 * (linearLuma * 2.0)
+            }
+            if (apple && !chromium) || directWrite || resolved == .on || resolved == .windfoil {
+                return 1.0
+            }
+            return 0.95 + 0.05 * linearLuma
+        }
+
+        if oledHalation {
+            if directWrite { return 1.0 }
+            func decodeSRGB(_ c: Float) -> Float {
+                c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4)
+            }
+            let r = decodeSRGB((fill.x / fill.w).clamped01())
+            let g = decodeSRGB((fill.y / fill.w).clamped01())
+            let b = decodeSRGB((fill.z / fill.w).clamped01())
+            let linearLuma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamped01()
+            if (apple && !chromium) || resolved == .on || resolved == .windfoil {
+                if linearLuma >= 0.5 {
+                    let bright = (linearLuma - 0.5) * 2.0
+                    return 1.0 + 0.08 * bright
+                }
+                return 1.0
+            }
+            let srgbLuma = ((0.2126 * fill.x + 0.7152 * fill.y + 0.0722 * fill.z) / fill.w).clamped01()
+            let black = (windows || apple) ? windowsGamma.black : linuxGamma.black
+            let white: Float = (windows || apple) ? oledSrgbWhiteExponent : max(linuxGamma.white, 0.88)
+            return black + (white - black) * srgbLuma
+        }
+
         if (apple && !chromium) || directWrite || resolved == .on || resolved == .windfoil {
             return 1.0
         }
@@ -467,10 +652,14 @@ extension TextSystem {
         coverageExponent(premultiplied, mode: smoothing)
     }
 
-    internal func coverageExponent(_ premultiplied: SIMD4<Float>, mode: FontSmoothing) -> Float {
-        let platform = TextRasterPlatform.current
-        return TextCoreTextMatch.coverageExponent(mode: mode, premultiplied: premultiplied,
-            apple: platform == .macDesktop || platform == .appleMobile, windows: platform == .windows)
+    internal func coverageExponent(_ premultiplied: SIMD4<Float>, mode: FontSmoothing, srgbBlend: Bool? = nil) -> Float {
+        let ctx = displayContext
+        return TextCoreTextMatch.coverageExponent(
+            smoothing: mode,
+            fill: premultiplied,
+            srgbBlend: srgbBlend ?? ctx.srgbBlend,
+            profile: ctx.profile
+        )
     }
 }
 

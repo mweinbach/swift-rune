@@ -740,6 +740,7 @@ public final class Runtime<State> {
         didSet {
             guard fontSmoothing != oldValue else { return }
             textSystem.smoothing = fontSmoothing == .systemDefault ? .platformDefault : fontSmoothing
+            syncTextDisplayContext()
             dirtyCommit(at: currentTime)
         }
     }
@@ -751,6 +752,7 @@ public final class Runtime<State> {
     public var textDisplayPolicy: TextDisplayPolicy = .default {
         didSet {
             guard textDisplayPolicy != oldValue else { return }
+            syncTextDisplayContext()
             dirtyCommit(at: currentTime)
         }
     }
@@ -765,8 +767,63 @@ public final class Runtime<State> {
     public func setDisplayRenderingInfo(_ info: DisplayRenderingInfo?) -> Bool {
         guard displayRenderingInfo != info else { return false }
         displayRenderingInfo = info
+        syncTextDisplayContext()
         dirtyCommit(at: currentTime)
         return true
+    }
+
+    private static func textDisplayEnvironment() -> [String: String] {
+        var env: [String: String] = [:]
+        if let raw = getenv("RUNE_TEXT_SUBPIXEL") { env["RUNE_TEXT_SUBPIXEL"] = String(cString: raw) }
+        if let raw = getenv("RUNE_TEXT_PANEL") { env["RUNE_TEXT_PANEL"] = String(cString: raw) }
+        if let raw = getenv("RUNE_TEXT_LCD_FILTER") { env["RUNE_TEXT_LCD_FILTER"] = String(cString: raw) }
+        return env
+    }
+
+    internal func syncTextDisplayContext(dualSourceSupported: Bool = true) {
+        let env = Self.textDisplayEnvironment()
+        let opaqueTarget = clearColor.a >= 1.0
+        let scale = pixelScale
+        let profile = TextDisplayPolicy.resolve(
+            display: displayRenderingInfo,
+            policy: textDisplayPolicy,
+            environment: env,
+            scale: scale,
+            srgbBlend: srgbBlend,
+            opaqueTarget: opaqueTarget,
+            dualSourceSupported: dualSourceSupported
+        )
+        let envSub = env["RUNE_TEXT_SUBPIXEL"].flatMap(SubpixelLayoutPreference.parse)
+        let envPanel = env["RUNE_TEXT_PANEL"].flatMap(DisplayPanelPreference.parse)
+        let envFilter = env["RUNE_TEXT_LCD_FILTER"].flatMap(LcdFilterMode.parse)
+        let hasDisplayOrPolicy = displayRenderingInfo != nil
+            || textDisplayPolicy != .default
+            || envSub != nil || envPanel != nil || envFilter != nil
+        let explicitSub = textDisplayPolicy.subpixelLayout.explicitLayout ?? envSub?.explicitLayout
+        let explicitStripeRequest = explicitSub?.isStripe == true
+        let liveWindowsClearTypeLCD = (displayRenderingInfo?.osClearTypeEnabled == true)
+            && !profile.oledMode && Double(scale) < 2.0 && profile.effectiveSubpixel.isStripe
+        let subpixelDenied = (explicitSub == .some(.none))
+            || profile.oledMode
+            || Double(scale) >= 2.0
+            || !opaqueTarget
+            || !dualSourceSupported
+            || displayRenderingInfo?.osClearTypeEnabled == false
+            || displayRenderingInfo?.subpixelLayout == .some(.none)
+        let context = ResolvedTextContext(
+            profile: profile,
+            hasDisplayOrPolicy: hasDisplayOrPolicy,
+            explicitStripeRequest: explicitStripeRequest,
+            liveWindowsClearTypeLCD: liveWindowsClearTypeLCD,
+            subpixelDenied: subpixelDenied,
+            scale: (scale.isFinite && scale > 0) ? scale : 1.0,
+            srgbBlend: srgbBlend,
+            opaqueTarget: opaqueTarget
+        )
+        if textSystem.setDisplayContext(context) {
+            nodeTextLayouts.removeAll(keepingCapacity: true)
+            labelDraws.removeAll(keepingCapacity: true)
+        }
     }
 
     public func resolvedTextDisplayProfile(
@@ -8144,9 +8201,12 @@ public final class Runtime<State> {
         }
         if nativeLCD, !forceScaled, turn == 0,
            let sample = textSystem.lcdMask(for: glyph, rect: rect, ink: ink, encoded: srgbBlend) {
-            var primitive = Primitive.glyph(rect: rect, uv: sample.uv, color: ink, gamma: 1, clip: clip, nativeSize: true)
-            primitive.radii.x = 1
-            return (primitive, sample.page)
+            let ctLayout = textSystem.displayContext.effectiveSubpixel(for: .clearType, dualSourceSupported: true)
+            if ctLayout.isHorizontal {
+                var primitive = Primitive.glyph(rect: rect, uv: sample.uv, color: ink, gamma: 1, clip: clip, nativeSize: true)
+                primitive.radii.x = ctLayout.abiCode
+                return (primitive, sample.page)
+            }
         }
         let sample = textSystem.glyphMask(for: glyph, ink: ink, encoded: srgbBlend)
         let uv = sample.uv
@@ -8159,6 +8219,7 @@ public final class Runtime<State> {
     }
 
     private func buildRefScene(frameOut: FrameOutput, now: Double, startShapedCount: UInt64? = nil) -> RefScene {
+        syncTextDisplayContext()
         cyclePaint.begin()
         beginPixelPaint()
         defer { finishPixelPaint() }
@@ -10471,7 +10532,7 @@ public final class Runtime<State> {
                     var shaped: ShapedText
                     if resolvedText.truncateFade || resolvedText.advanceRun != nil || isClampedOrEllipsis {
                         labelBox = nil
-                        shaped = GlyphAtlas.withBaseInk(defaultTextColor, mode: inkMode) {
+                        shaped = GlyphAtlas.withBaseInk(defaultTextColor, mode: inkMode, system: textSystem) {
                             resolvedText.shape(
                                 using: textSystem,
                                 maxWidth: wrapWidth,
@@ -10487,7 +10548,7 @@ public final class Runtime<State> {
                             nodeId: snap.nodeId, el: el, style: resolvedText.style,
                             spans: resolvedText.spans, pills: resolvedText.pills
                         )
-                        let box = GlyphAtlas.withBaseInk(defaultTextColor, mode: inkMode) {
+                        let box = GlyphAtlas.withBaseInk(defaultTextColor, mode: inkMode, system: textSystem) {
                             let resolved = resolvePaintTextLayout(
                                 snapId: snap.nodeId,
                                 isInput: false,

@@ -902,6 +902,8 @@ extension Runtime {
 
     internal func buildRenderFrame(frameOut: FrameOutput, now: Double, publishHitGeometry: Bool = false,
                                    freshRaster: Bool = false, fromMountedScene: Bool = false) -> RenderFrame {
+        syncTextDisplayContext()
+        let displayCtx = textSystem.displayContext
         cyclePaint.begin()
         if publishHitGeometry { kitHooks.unseenPresence.beginFrame() }
         activePaintedLoopWake = nil
@@ -925,30 +927,37 @@ extension Runtime {
             return result.lcd
         }
 
-        func supportedOutlineMode(_ requested: FontSmoothing, moving: Bool) -> FontSmoothing? {
+        func supportedOutlineMode(_ requested: FontSmoothing, moving: Bool)
+            -> (mode: FontSmoothing, lcdLayout: DisplaySubpixelLayout, lcdFilter: LcdFilterMode)? {
             let mode = requested == .systemDefault ? textSystem.smoothing : requested
             guard mode.isOutlineMode, let prepare = textSystem.outlineRendererSupport else { return nil }
-            let lcd = mode.isLCD
+            let desiredSubpixel = displayCtx.effectiveSubpixel(for: mode, dualSourceSupported: true)
+            let wantsLCD = desiredSubpixel.isStripe
             let support: (outlines: Bool, lcd: Bool)
-            if let known = outlineSupport[lcd] {
+            if let known = outlineSupport[wantsLCD] {
                 support = known
             } else {
-                guard moving || lcd else { return nil }
-                support = prepare(lcd)
-                outlineSupport[lcd] = support
+                guard moving || wantsLCD else { return nil }
+                support = prepare(wantsLCD)
+                outlineSupport[wantsLCD] = support
             }
-            return support.outlines ? mode.drawn(lcdOK: support.lcd) : nil
+            guard support.outlines else { return nil }
+            let activeLayout = support.lcd ? desiredSubpixel : .none
+            return (mode.drawn(lcdOK: activeLayout.isStripe), activeLayout, displayCtx.effectiveLcdFilter)
         }
 
-        func directOutlineMode(_ requested: FontSmoothing, node: NodeId, moving: Bool) -> (mode: FontSmoothing?, lcdMask: Bool) {
+        func directOutlineMode(_ requested: FontSmoothing, node: NodeId, moving: Bool)
+            -> (mode: FontSmoothing?, lcdLayout: DisplaySubpixelLayout, lcdFilter: LcdFilterMode, lcdMask: Bool) {
             let mode = requested == .systemDefault ? textSystem.smoothing : requested
-            guard mode.isOutlineMode, textSystem.outlineRendererSupport != nil else { return (nil, false) }
+            guard mode.isOutlineMode, textSystem.outlineRendererSupport != nil else { return (nil, .none, .box3, false) }
             let (path, effects) = textSystem.outlinePaths.step(node: node.rawValue, frame: moving ? .moving : .resting)
             if !effects.isEmpty { elSliceRenderState.cacheScaleFramePending = true }
-            guard path.emit == .outline || mode.isLCD else { return (nil, false) }
-            guard let drawn = supportedOutlineMode(mode, moving: path.emit == .outline),
-                  path.emit == .outline || drawn.isLCD else { return (nil, false) }
-            return (drawn, path.emit == .atlas && drawn.isLCD)
+            let desiredSubpixel = displayCtx.effectiveSubpixel(for: mode, dualSourceSupported: true)
+            let wantsLCD = desiredSubpixel.isStripe
+            guard path.emit == .outline || wantsLCD else { return (nil, .none, .box3, false) }
+            guard let resolved = supportedOutlineMode(mode, moving: path.emit == .outline),
+                  path.emit == .outline || resolved.lcdLayout.isStripe else { return (nil, .none, .box3, false) }
+            return (resolved.mode, resolved.lcdLayout, resolved.lcdFilter, path.emit == .atlas && resolved.lcdLayout.isStripe)
         }
 
         elSliceRenderState.cacheScaleFramePending = false
@@ -1438,7 +1447,9 @@ extension Runtime {
         var previousInkBucket: UInt8?
         func appendTextGlyph(_ source: PositionedGlyph, rect sourceRect: SIMD4<Float>, ink: SIMD4<Float>,
                              clip: SIMD4<Float>, fade: SIMD4<UInt32>, forceScaled: Bool,
-                             outlineMode: FontSmoothing? = nil, desktopOutline: TextOutlineGroup? = nil, lcdMask: Bool = false) {
+                             outlineMode: FontSmoothing? = nil, desktopOutline: TextOutlineGroup? = nil,
+                             lcdLayout: DisplaySubpixelLayout = .none, lcdFilter: LcdFilterMode = .box3,
+                             lcdMask: Bool = false, styleMode: FontSmoothing? = nil) {
             let glyph: PositionedGlyph, rect: SIMD4<Float>
             if source.usesInkDilation && ink.w > 0 {
                 if previousGlyphInk != ink {
@@ -1451,20 +1462,21 @@ extension Runtime {
             }
             if let outlineMode, let group = glyph.outlineGroup ?? desktopOutline {
                 if outlineGeneration == nil { outlineGeneration = textSystem.glyphAtlas.withOutlineStore { $0.generation } }
-                if lcdMask, group.generation == outlineGeneration, let sample = textSystem.glyphAtlas.lcdMask(for: group) {
+                if lcdMask, lcdLayout.isStripe, group.generation == outlineGeneration,
+                   let sample = textSystem.glyphAtlas.lcdMask(for: group, layout: lcdLayout, filter: lcdFilter) {
                     glyphFixups.append((instances.count, sample.uv, rect.z, rect.w, sample.page, forceScaled))
-                    instances.append(RenderInstance(rect: rect, radii: SIMD4(1, 0, 0, 0), fill: ink,
-                        params: SIMD4(0, KIND_GLYPH, 0, textSystem.coverageExponent(ink, mode: outlineMode)),
+                    instances.append(RenderInstance(rect: rect, radii: SIMD4(lcdLayout.abiCode, 0, 0, 0), fill: ink,
+                        params: SIMD4(0, KIND_GLYPH, 0, textSystem.coverageExponent(ink, mode: outlineMode, srgbBlend: srgbBlend)),
                         uv: sample.uv, clip: clip, fade: fade))
                     marks.append(0)
                     usedLCD = true
                     return
                 }
                 if group.generation == outlineGeneration, group.appendInstances(into: &instances, marks: &marks, rect: rect, ink: ink,
-                                     gamma: textSystem.coverageExponent(ink, mode: outlineMode),
-                                     lcd: outlineMode.isLCD, clip: clip, fade: fade) {
+                                     gamma: textSystem.coverageExponent(ink, mode: outlineMode, srgbBlend: srgbBlend),
+                                     subpixelLayout: lcdLayout, lcdFilter: lcdFilter, clip: clip, fade: fade) {
                     usedOutlines = true
-                    usedLCD = usedLCD || outlineMode.isLCD
+                    usedLCD = usedLCD || lcdLayout.isStripe
                     return
                 }
             }
@@ -1478,13 +1490,14 @@ extension Runtime {
                 imageFixups.append((index, image.region.edges, Float(image.pixelSize.x), Float(image.pixelSize.y)))
             } else {
                 let sample: (uv: SIMD4<Float>, page: UInt16, gamma: Float)
-                if glyph.hasLCDMask, !forceScaled, ink.w > 0, supportsLCDMasks(),
+                let ctLayout = glyph.hasLCDMask ? displayCtx.effectiveSubpixel(for: .clearType, dualSourceSupported: supportsLCDMasks()) : .none
+                if glyph.hasLCDMask, !forceScaled, ink.w > 0, ctLayout.isHorizontal,
                    let rgb = textSystem.lcdMask(for: glyph, rect: rect, ink: SIMD4(ink.x / ink.w, ink.y / ink.w, ink.z / ink.w, ink.w), encoded: srgbBlend) {
                     sample = (rgb.uv, rgb.page, 1)
                     usedLCD = true
-                    lcd = 1
+                    lcd = ctLayout.abiCode
                 } else {
-                    sample = textSystem.glyphMask(for: glyph, premultipliedInk: ink, encoded: srgbBlend)
+                    sample = textSystem.glyphMask(for: glyph, premultipliedInk: ink, encoded: srgbBlend, mode: styleMode ?? outlineMode)
                 }
                 uv = sample.uv
                 gamma = sample.gamma
@@ -3738,7 +3751,8 @@ extension Runtime {
                     rasterWindow: inputWindow
                 )
                 let inputBox = prepareVisibleParagraphs(in: layout, field: nid, window: inputWindow)
-                let (outlineMode, lcdMask) = directOutlineMode(el.textStyle.fontSmoothing, node: nid, moving: nodeScaleMotion != .still)
+                let fieldStyleMode = el.textStyle.fontSmoothing == .systemDefault ? textSystem.smoothing : el.textStyle.fontSmoothing
+                let (outlineMode, lcdLayout, lcdFilter, lcdMask) = directOutlineMode(el.textStyle.fontSmoothing, node: nid, moving: nodeScaleMotion != .still)
                 let shaped = inputBox.shaped
                 let scrollX = computeSingleLineScroll(
                     path: node.path, edit: edit, shaped: shaped, isFocused: focused,
@@ -3763,7 +3777,8 @@ extension Runtime {
                         },
                         glyph: { rect, glyph, color in
                             let ink = premulSIMD4(color, opacity: localOpacity, srgb: srgbBlend)
-                            appendTextGlyph(glyph, rect: rect, ink: ink, clip: inputClipEdges, fade: activeFade, forceScaled: forceScaled, outlineMode: outlineMode, lcdMask: lcdMask)
+                            appendTextGlyph(glyph, rect: rect, ink: ink, clip: inputClipEdges, fade: activeFade, forceScaled: forceScaled,
+                                            outlineMode: outlineMode, lcdLayout: lcdLayout, lcdFilter: lcdFilter, lcdMask: lcdMask, styleMode: fieldStyleMode)
                         }
                     )
                 }
@@ -3850,7 +3865,8 @@ extension Runtime {
                     let ink = fieldMarks.last { $0.fg != nil && $0.byteRange.contains(gq.utf8Offset) }?.fg ?? gq.color ?? textCol
                     let gcol = premulSIMD4(ink, opacity: localOpacity, srgb: srgbBlend)
                     appendTextGlyph(gq, rect: SIMD4(gx, gy, gw, gh), ink: gcol,
-                                    clip: inputClipEdges, fade: activeFade, forceScaled: forceScaled, outlineMode: outlineMode, lcdMask: lcdMask)
+                                    clip: inputClipEdges, fade: activeFade, forceScaled: forceScaled,
+                                    outlineMode: outlineMode, lcdLayout: lcdLayout, lcdFilter: lcdFilter, lcdMask: lcdMask, styleMode: fieldStyleMode)
                 }
                 if focused {
                     let offset = displayCaretByteOffset(for: edit, showingPlaceholder: resolvedInput.showingPlaceholder)
@@ -3880,7 +3896,7 @@ extension Runtime {
                     rawText: el.plainText,
                     isSecure: el.isSecure
                 )
-                let (outlineMode, lcdMask) = directOutlineMode(resolvedText.style.fontSmoothing, node: nid, moving: nodeScaleMotion != .still)
+                let (outlineMode, lcdLayout, lcdFilter, lcdMask) = directOutlineMode(resolvedText.style.fontSmoothing, node: nid, moving: nodeScaleMotion != .still)
                 let raster = isTextFlightTarget ? nil : labelRasters.raster(scale: rasterScale, still: nodeScaleMotion == .still)
                 let shapeScale = raster == nil ? rasterScale * scale : scale
                 let restsExact = TextBoxGeometry.restsExact(
@@ -3905,7 +3921,7 @@ extension Runtime {
                 let isRotatedScope = parentIsRotated || abs(el.rotate) > 1e-4
                 let inCacheScope = parentInCache || cacheEligible
                 let window = rasterWindow(clip: activeClip, originY: restY)
-                var shaped = GlyphAtlas.withBaseInk(defaultTextColor, mode: inkMode) {
+                var shaped = GlyphAtlas.withBaseInk(defaultTextColor, mode: inkMode, system: textSystem) {
                     #if os(WASI) && RUNE_BROWSER_TEXT
                     if restsExact, glide == .zero, raster == nil, motionRasterGlyphs == nil,
                        !isExiting, !isTextFlightTarget, !isRotatedScope, !inCacheScope, el.liveText == nil,
@@ -4254,12 +4270,14 @@ extension Runtime {
                         }
                         #endif
                         appendTextGlyph(gq, rect: placement, ink: gcol, clip: glyphClipEdges, fade: glyphFade,
-                                        forceScaled: forceScaled, outlineMode: outlineMode, desktopOutline: desktopOutline, lcdMask: lcdMask)
+                                        forceScaled: forceScaled, outlineMode: outlineMode, desktopOutline: desktopOutline,
+                                        lcdLayout: lcdLayout, lcdFilter: lcdFilter, lcdMask: lcdMask, styleMode: inkMode)
                     }
                     if canRetain, instances.count - firstDraw == labelGlyphs.count,
                        glyphFixups.count - firstFixup == labelGlyphs.count,
+                       !lcdLayout.isStripe,
                        labelGlyphs.allSatisfy({ !$0.hasLCDMask }),
-                       instances[firstDraw...].allSatisfy({ $0.params.y == KIND_GLYPH }) {
+                       instances[firstDraw...].allSatisfy({ $0.params.y == KIND_GLYPH && $0.radii.x == 0 && $0.radii.w == 0 }) {
                         var draws: [RetainedLabelDraws.Draw] = []
                         var pages: Set<UInt16> = []
                         draws.reserveCapacity(labelGlyphs.count)
@@ -4773,9 +4791,13 @@ extension Runtime {
 
         forEachTextFlightGlyph(at: now) { glyph, rect, ink, clip in
             let clipEdges = SIMD4(clip.x, clip.y, clip.x + clip.z, clip.y + clip.w)
+            let resolved = supportedOutlineMode(glyph.outlineGroup?.smoothing ?? .systemDefault, moving: true)
             appendTextGlyph(glyph, rect: rect, ink: SIMD4(ink.x * ink.w, ink.y * ink.w, ink.z * ink.w, ink.w),
                             clip: clipEdges, fade: .zero, forceScaled: true,
-                            outlineMode: supportedOutlineMode(glyph.outlineGroup?.smoothing ?? .systemDefault, moving: true))
+                            outlineMode: resolved?.mode,
+                            lcdLayout: resolved?.lcdLayout ?? .none,
+                            lcdFilter: resolved?.lcdFilter ?? .box3,
+                            styleMode: glyph.outlineGroup?.smoothing)
         }
 
         // Glyph placement uses normalized page-local edges; GPU instances address that page in texels.
@@ -4788,8 +4810,10 @@ extension Runtime {
             let u0 = fix.normUV.x * glyphW, v0 = fix.normUV.y * glyphH
             let uw = max(1.0, (fix.normUV.z - fix.normUV.x) * glyphW)
             let vh = max(1.0, (fix.normUV.w - fix.normUV.y) * glyphH)
-            let texelsPerPixel: Float = instances[fix.index].radii.x == 1 ? 3 : 1
-            let scaled = fix.forceScaled || abs(uw / texelsPerPixel - fix.texW) > 0.5 || abs(vh - fix.texH) > 0.5
+            let lcdMode = Int(floor(instances[fix.index].radii.x + 0.5))
+            let texelsPerPixelX: Float = (lcdMode == 1 || lcdMode == 2) ? 3 : 1
+            let texelsPerPixelY: Float = (lcdMode == 3 || lcdMode == 4) ? 3 : 1
+            let scaled = fix.forceScaled || abs(uw / texelsPerPixelX - fix.texW) > 0.5 || abs(vh / texelsPerPixelY - fix.texH) > 0.5
             instances[fix.index].uv = SIMD4<Float>(u0, v0, scaled ? uw : 0, scaled ? vh : 0)
             if !motionGlyphMasks.isEmpty, let shift = motionGlyphMasks[SIMD3(fix.normUV.x, fix.normUV.y, Float(fix.page))] {
                 let key = MotionGateGrid.ApronKey(instances[fix.index])
@@ -4893,7 +4917,7 @@ extension Runtime {
             fadeStops: frameFadeStops,
             residentTracker: residentCacheTracker
         )
-        if usedOutlines || usedLCD {
+        if usedOutlines || (usedLCD && textSystem.glyphAtlas.hasOutlineRecords) {
             output.outlines = textSystem.glyphAtlas.withOutlineStore { $0.snapshot(requestsLCD: usedLCD) }
         }
         // Every fresh mask has a fixup. A retained draw may already hold absolute atlas UVs.

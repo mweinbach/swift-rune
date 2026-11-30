@@ -44,7 +44,7 @@ struct WindowsTextParityTests {
             let frame = renderer.frame(runtime, at: 0)
             let lcd = smoothing == .clearType && support.lcd
             #expect(frame.instances.contains { $0.params.y == KIND_GLYPH && $0.radii.x == (lcd ? 1 : 0) })
-            #expect((frame.outlines?.requestsLCD ?? false) == lcd)
+            #expect(frame.requestsLCD == lcd)
             let rendered = try context.withFramebuffer(width: frame.width, height: frame.height) { try renderer.draw(frame) }
             let gpu = coverage(rendered.rgba)
             #expect(gpu.ink > 20)
@@ -56,7 +56,7 @@ struct WindowsTextParityTests {
                 cpuFrame = runtime.renderFrame(at: 0.1)
             }
             let cpuLCD = smoothing == .clearType
-            #expect((cpuFrame.outlines?.requestsLCD ?? false) == cpuLCD)
+            #expect(cpuFrame.requestsLCD == cpuLCD)
             var target = CpuBootTarget(width: cpuFrame.width, height: cpuFrame.height)
             _ = try CpuBoot.paint(CpuBootScene(frame: cpuFrame, lcd: cpuLCD), into: &target, threads: 1)
             let cpu = coverage(target.toRGBA8Tight())

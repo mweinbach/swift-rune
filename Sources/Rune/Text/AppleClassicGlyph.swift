@@ -41,7 +41,11 @@ final class AppleClassicGlyph {
 
     /// Access is serialized by the atlas outline lock.
     func mask(font: CTFont, glyph: CGGlyph, ppem: Float, phase: Float, shiftY: Float,
-              pipeline: ApplePipeline, bucket: UInt8, maximumSide: Int) -> Bitmap? {
+              pipeline: ApplePipeline, bucket: UInt8, maximumSide: Int,
+              smoothingLevel: Int = AppleFontSmoothingPreference.defaultLevel,
+              oledHalationCompensation: Bool = false,
+              disableHardYSnapping: Bool = false,
+              displayScale: Float = 1.0) -> Bitmap? {
         guard ppem.isFinite, ppem > 0 else { return nil }
         let face: Face
         if let cached = scaledFaces[font] {
@@ -63,10 +67,20 @@ final class AppleClassicGlyph {
         let scale = Double(ppem) / face.upem
         let design = OutlineBuilder.commands(font: face.design, glyph: glyph)
         let moved = design.map { $0.appleMap { $0 * scale + Point(Double(phase), 0) } }
-        let radius = pipeline.dilate ? min(Double(Float(0.3)), Double(ppem) * (0.0058 + Double(min(4, bucket)) * 0.0025)) : 0
-        let expanded = pipeline.dilate ? Self.dilate(moved, radius: radius) : moved
+        let radius: Double
+        if !pipeline.dilate {
+            radius = 0
+        } else if oledHalationCompensation {
+            radius = OutlineDilation.appleClassicRadius(ppem: ppem, inkBucket: bucket,
+                                                        oledHalationCompensation: true, scale: displayScale)
+        } else {
+            let base = Double(ppem) * (0.0058 + Double(min(4, bucket)) * 0.0025)
+            let strength: Double = smoothingLevel == 1 ? 0.70 : (smoothingLevel == 3 ? 1.25 : 1.0)
+            radius = min(Double(Float(0.3)), base * strength)
+        }
+        let expanded = radius > 0 ? Self.dilate(moved, radius: radius) : moved
         let matrix = CTFontGetMatrix(font)
-        let hint = pipeline.hint && matrix.b == 0 && matrix.c == 0
+        let hint = pipeline.hint && !disableHardYSnapping && matrix.b == 0 && matrix.c == 0
             ? face.metrics.flatMap { MacOSHinter.autohint($0, ppem: Double(ppem), d: radius) } : nil
         let hinted = hint.map { hint in expanded.map { $0.appleMap { Point($0.x, hint.apply($0.y)) } } } ?? expanded
         let contours = Self.flatten(hinted)
