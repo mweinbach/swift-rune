@@ -71,9 +71,10 @@ private let ALL_TOOLING_FLAGS: [ToolingFlagSpec] = [
     ToolingFlagSpec(name: "--theme", value: .required("dark|light"), description: "system appearance"),
     ToolingFlagSpec(name: "--scroll-bars", value: .required("MODE"), description: "scroll bar mode: when-scrolling, always, or automatic"),
     ToolingFlagSpec(name: "--font-smoothing", value: .required("MODE"), description: "font smoothing mode: on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write, or clear-type"),
-    ToolingFlagSpec(name: "--subpixel-layout", value: .required("LAYOUT"), description: "subpixel layout override: auto, none, rgb, bgr, vrgb, or vbgr"),
-    ToolingFlagSpec(name: "--display-panel", value: .required("PANEL"), description: "display panel override: auto, lcd, oled, qd-oled, or woled"),
+    ToolingFlagSpec(name: "--subpixel-layout", value: .required("LAYOUT"), description: "subpixel layout override: auto, none, rgb, bgr, vrgb, vbgr, pentile, qd-oled, s-stripe, s-stripe-grb, large-blue, woled-rwbg, woled-rgwb, or custom"),
+    ToolingFlagSpec(name: "--display-panel", value: .required("PANEL"), description: "display panel override: auto, lcd, oled, qd-oled, woled, woled-rgwb, pentile-oled, s-stripe-oled, or rgb-stripe-oled"),
     ToolingFlagSpec(name: "--lcd-filter", value: .required("FILTER"), description: "LCD subpixel defringing filter: box3, fir5, or light5"),
+    ToolingFlagSpec(name: "--oled-subpixel", value: .optional("on|off"), description: "enable or disable geometry-aware subpixel rendering on OLED panels (default off; bare flag enables)"),
     ToolingFlagSpec(name: "--script", value: .required("FILE.json"), description: "replay timestamped input events headlessly from a JSON script"),
     ToolingFlagSpec(name: "--frames", value: .required("N"), description: "number of frames to capture or trace"),
     ToolingFlagSpec(name: "--start", value: .required("SECONDS"), description: "start time for frame dumps in seconds or mark:NAME[+-S]"),
@@ -213,7 +214,7 @@ public func parseFontSmoothing(_ raw: String) throws -> FontSmoothing {
 public func parseSubpixelLayout(_ raw: String) throws -> SubpixelLayoutPreference {
     guard let layout = SubpixelLayoutPreference.parse(raw) else {
         throw ToolingError.invalidArgument(
-            "--subpixel-layout is auto, none, rgb, bgr, vrgb or vbgr: \(raw)"
+            "--subpixel-layout is auto, none, rgb, bgr, vrgb, vbgr, pentile, qd-oled, s-stripe, s-stripe-grb, large-blue, woled-rwbg, woled-rgwb or custom: \(raw)"
         )
     }
     return layout
@@ -223,7 +224,7 @@ public func parseSubpixelLayout(_ raw: String) throws -> SubpixelLayoutPreferenc
 public func parseDisplayPanel(_ raw: String) throws -> DisplayPanelPreference {
     guard let panel = DisplayPanelPreference.parse(raw) else {
         throw ToolingError.invalidArgument(
-            "--display-panel is auto, lcd, oled, qd-oled or woled: \(raw)"
+            "--display-panel is auto, lcd, oled, qd-oled, woled, woled-rgwb, pentile-oled, s-stripe-oled or rgb-stripe-oled: \(raw)"
         )
     }
     return panel
@@ -237,6 +238,16 @@ public func parseLcdFilter(_ raw: String) throws -> LcdFilterMode {
         )
     }
     return filter
+}
+
+/// Parses `--oled-subpixel [on|off]` boolean token (`on`/`true`/`1`/`yes` vs `off`/`false`/`0`/`no`).
+public func parseOledSubpixel(_ raw: String) throws -> Bool {
+    guard let enabled = TextDisplayPolicy.parseBoolEnv(raw) else {
+        throw ToolingError.invalidArgument(
+            "--oled-subpixel is on or off: \(raw)"
+        )
+    }
+    return enabled
 }
 
 /// Global thread-safe hook storage for `setTreeHook(_:)` (`tooling.rs::set_tree_hook`, commit cf71d9f5a).

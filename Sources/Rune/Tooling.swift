@@ -211,6 +211,7 @@ public struct ToolingArgs: Sendable, Equatable {
     public var subpixelLayout: SubpixelLayoutPreference? = nil
     public var displayPanel: DisplayPanelPreference? = nil
     public var lcdFilter: LcdFilterMode? = nil
+    public var oledSubpixel: Bool? = nil
     public var windowName: String? = nil
     public var listWindows: Bool = false
     public var chromeOverlay: Bool = false
@@ -233,17 +234,23 @@ public struct ToolingArgs: Sendable, Equatable {
 
     public init() {}
 
-    /// Applies any CLI `--subpixel-layout`, `--display-panel`, and `--lcd-filter` overrides onto `base`.
+    /// Applies any CLI `--subpixel-layout`, `--display-panel`, `--lcd-filter`, and `--oled-subpixel` overrides onto `base`.
     public func applyingTextDisplayOverrides(to base: TextDisplayPolicy) -> TextDisplayPolicy {
         var resolved = base
         if let subpixelLayout {
             resolved.subpixelLayout = subpixelLayout
+            if subpixelLayout != .custom && subpixelLayout != .auto {
+                resolved.customSubpixelGeometry = nil
+            }
         }
         if let displayPanel {
             resolved.panel = displayPanel
         }
         if let lcdFilter {
             resolved.lcdFilter = lcdFilter
+        }
+        if let oledSubpixel {
+            resolved.oledSubpixelRendering = oledSubpixel
         }
         return resolved
     }
@@ -412,6 +419,17 @@ public struct ToolingArgs: Sendable, Equatable {
                     }
                 } else {
                     out.parseError = "--lcd-filter needs a value"
+                }
+            case "--oled-subpixel":
+                if i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
+                    i += 1
+                    do {
+                        out.oledSubpixel = try parseOledSubpixel(arguments[i])
+                    } catch {
+                        out.parseError = error.localizedDescription
+                    }
+                } else {
+                    out.oledSubpixel = true
                 }
             case "--window-script":
                 if i + 1 < arguments.count {
@@ -662,6 +680,11 @@ public struct ToolingArgs: Sendable, Equatable {
             case "--lcd-filter":
                 let v = try nextVal()
                 _ = try parseLcdFilter(v)
+            case "--oled-subpixel":
+                if i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
+                    i += 1
+                    _ = try parseOledSubpixel(arguments[i])
+                }
             case "--tree-at":
                 let v = try nextVal()
                 _ = try parseTreeAt(v)
