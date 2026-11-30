@@ -2101,6 +2101,11 @@ public struct Scene: Sendable {
             trackSet(i, Props.OPACITY, so)
             trackAnimate(i, Props.OPACITY, spec.opacity, Anim<Float>(curve: Curve.from(m.spring)))
         }
+        if let from = m.fromId, from != nodes[i].id {
+            let own = currentValue(i, Props.OFFSET) ?? nodes[i].baseOffset
+            let endRect = nodes[i].frame.translated(parentTargetOrigin(i)).translated(own)
+            handovers.append(Handover(from: from, to: nodes[i].id, start: m.startRect, end: endRect))
+        }
     }
 
     /// Commits a freshly laid-out list of world-space `NodeSpec`s at `now`.

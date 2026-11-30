@@ -8850,7 +8850,7 @@ public final class Runtime<State> {
                         || abs(rect.height - snap.targetRect.height) > 0.5
                         || flyingRootIds.contains(p.id)) {
                 let k: Float = el.isMatchedCrop ? 1.0 : max(rect.width / snap.targetRect.width, rect.height / snap.targetRect.height)
-                let ox = (rect.width - snap.targetRect.width * k) * 0.5
+                let ox: Float = el.isMatchedCrop ? 0.0 : (rect.width - snap.targetRect.width * k) * 0.5
                 let oy = (rect.height - snap.targetRect.height * k) * 0.5
                 childFlightCover = FlightCoverTransform(
                     targetOrigin: Vec2(snap.targetRect.x, snap.targetRect.y),

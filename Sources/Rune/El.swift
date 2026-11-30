@@ -1452,6 +1452,7 @@ public final class PathBind<State> {
             } else {
                 handlers.onScrollOffset = next
             }
+            handlers.onScrollOffsetToken = allocateScrollOffsetHandlerToken()
         }
     }
 }

@@ -21,13 +21,14 @@ internal final class Slice2RuntimeState {
             case pending(scroll: NodeId?, holdDue: Double)
             case drag
             case menu
+            case cancelled
             case pan(scroll: NodeId, horizontal: Bool)
 
             var scroll: NodeId? {
                 switch self {
                 case .pending(let id, _): return id
                 case .pan(let id, _): return id
-                case .drag, .menu: return nil
+                case .drag, .menu, .cancelled: return nil
                 }
             }
 
@@ -245,9 +246,11 @@ extension Runtime {
         pointerMove(to: pos, at: time)
         pressDown(at: pos, at: time, mouse: false)
         let mode: Slice2RuntimeState.TouchFinger.Mode
-        if pressDragsAtOnce() {
+        if pressDragsAtOnce() && pressDragAxis() == nil {
             applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: vNode?.nodeId, velocity: 0)), at: time)
             mode = .drag
+        } else if pressSuppressesHold() {
+            mode = .pending(scroll: vNode?.nodeId, holdDue: .infinity)
         } else {
             let due = (holdClock ?? nowClock()) + Slice2ScrollConstants.touchLongPress
             wakeAt(due)
@@ -271,8 +274,32 @@ extension Runtime {
         if case .pending(let pendingScroll, _) = finger.mode, hypot(dx, dy) > Slice2ScrollConstants.touchSlop {
             let origin = finger.origin
             let horizontal = abs(dx) > abs(dy)
-            if pressDragsElement() {
+            let drags = pressDragsElement()
+            let dragAxis = pressDragAxis()
+            if drags && (dragAxis == nil || dragAxis == horizontal) {
+                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
                 finger.mode = .drag
+            } else if drags {
+                _ = cancelActiveDrag(at: pos, time: time)
+                let across: (NodeId, Double)? = horizontal
+                    ? scrollNodeAt(origin, horizontal: true).map { idx in
+                        let n = flatNodes[idx]
+                        return (n.nodeId, Double(scrollOffsets[n.path]?.x ?? 0))
+                    }
+                    : nil
+                let vert: (NodeId, Double)? = (!horizontal ? pendingScroll : nil).flatMap { vid in
+                    nodePath(forId: vid).map { vPath in (vid, Double(scrollOffsets[vPath]?.y ?? 0)) }
+                }
+                if let (chosenId, _) = across {
+                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .pan(horizontal: horizontal, across: across, vertical: nil)), at: time)
+                    finger.mode = .pan(scroll: chosenId, horizontal: true)
+                } else if let (chosenId, _) = vert {
+                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .pan(horizontal: horizontal, across: nil, vertical: vert)), at: time)
+                    finger.mode = .pan(scroll: chosenId, horizontal: false)
+                } else {
+                    applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
+                    finger.mode = .cancelled
+                }
             } else {
                 let across: (NodeId, Double)? = horizontal
                     ? scrollNodeAt(origin, horizontal: true).map { idx in
@@ -307,7 +334,7 @@ extension Runtime {
             applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .move(id: scrollId, d: along)), at: time)
         case .drag:
             pointerMove(to: pos, at: time)
-        case .pending, .menu:
+        case .pending, .menu, .cancelled:
             break
         }
     }
@@ -321,7 +348,7 @@ extension Runtime {
         let velocity: Float = (isPan && !cancelled && (time - finger.at) < Slice2ScrollConstants.touchFlingHold) ? finger.velocity : 0
         applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: finger.mode.scroll, velocity: velocity)), at: time)
 
-        if finger.mode == .menu {
+        if finger.mode == .menu || finger.mode == .cancelled {
             pointerLeave(at: time)
             return
         }
@@ -501,10 +528,28 @@ extension Runtime {
     }
 
     private func pressDragsElement() -> Bool {
-        guard let pPath = pressedPath, let idx = nodeByPath[pPath] else { return false }
+        guard let pPath = pressedPath ?? activeDrag?.path, let idx = nodeByPath[pPath] else { return false }
         let el = flatNodes[idx].el
         let dragsOut = el.handlers.dragOut != nil || el.attachedDragOutItem != nil
         return el.handlers.onDrag != nil && !dragsOut
+    }
+
+    /// Touch drag axis constraint (`El.touchDragAxis`) on the held `onDrag` element (`Runtime::press_drag_axis`).
+    private func pressDragAxis() -> Bool? {
+        guard let pPath = pressedPath ?? activeDrag?.path, let idx = nodeByPath[pPath] else { return nil }
+        let el = flatNodes[idx].el
+        let dragsOut = el.handlers.dragOut != nil || el.attachedDragOutItem != nil
+        guard el.handlers.onDrag != nil && !dragsOut else { return nil }
+        return el._cold?.touchDragHorizontal
+    }
+
+    /// Whether the held press suppresses touch long-press context menus (`Runtime::press_suppresses_hold`).
+    private func pressSuppressesHold() -> Bool {
+        guard let pPath = pressedPath ?? activeDrag?.path, let idx = nodeByPath[pPath] else { return false }
+        let el = flatNodes[idx].el
+        let dragsOut = el.handlers.dragOut != nil || el.attachedDragOutItem != nil
+        guard el.handlers.onDrag != nil && !dragsOut else { return false }
+        return el.handlers.touchAtOnce || el.handlers.onSecondaryClick == nil
     }
 
     private func updateScrollPositionsWithoutClampingTouch(at now: Double) {
