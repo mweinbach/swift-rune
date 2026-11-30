@@ -1,4 +1,36 @@
 import Foundation
+
+/// Drops stale pointer presses queued during a blocking macOS window zoom toggle (`#2356`).
+public struct MacOSZoomPressGuard: Equatable, Sendable {
+    private var suppressUntilTimestamp: Double?
+
+    public init() {}
+
+    /// Marks the timestamp when a zoom toggle completed; any press timestamped at or before this
+    /// instant is considered stale and dropped.
+    public mutating func markZoomCompleted(at timestamp: Double) {
+        if let existing = suppressUntilTimestamp {
+            suppressUntilTimestamp = max(existing, timestamp)
+        } else {
+            suppressUntilTimestamp = timestamp
+        }
+    }
+
+    /// Returns `true` if a pointer press timestamped at `eventTimestamp` should be dropped.
+    public mutating func shouldDropPress(eventTimestamp: Double) -> Bool {
+        guard let cutoff = suppressUntilTimestamp else { return false }
+        if eventTimestamp <= cutoff {
+            return true
+        }
+        suppressUntilTimestamp = nil
+        return false
+    }
+
+    public mutating func reset() {
+        suppressUntilTimestamp = nil
+    }
+}
+
 #if os(macOS) && canImport(AppKit)
 import AppKit
 

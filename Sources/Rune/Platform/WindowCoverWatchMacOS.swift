@@ -19,8 +19,12 @@ final class WindowCoverWatch {
     }
 
     /// winit's `Occluded`: the window's occlusion state no longer includes `.visible`.
+    /// Guards the AppKit `occlusionState` selector (`r458`).
     static func occluded(_ window: NSWindow) -> Bool {
-        !window.occlusionState.contains(.visible)
+        guard window.responds(to: NSSelectorFromString("occlusionState")) else {
+            return window.isMiniaturized
+        }
+        return !window.occlusionState.contains(.visible)
     }
 
     deinit {

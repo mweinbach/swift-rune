@@ -266,6 +266,37 @@ public final class RuneOverlayMetalView<State>: NSView {
         onNeedsResyncGeometry?(w, h, scale)
     }
 
+    /// Configures `CAMetalLayer` color space, EDR wide-color, vsync, and drawable latency (`#2087`, `#2195`, `#2251`, `#2773`).
+    public func configureSurface(
+        colorSpace: MacColorSpace,
+        wideColor: Bool,
+        vsync: Bool,
+        frameLatency: UInt32?
+    ) {
+        metalLayer.displaySyncEnabled = vsync
+        if let latency = frameLatency {
+            let count = Int(min(max(latency, 1), 2)) + 1
+            metalLayer.maximumDrawableCount = count
+        }
+        if wideColor {
+            metalLayer.wantsExtendedDynamicRangeContent = true
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+        } else {
+            metalLayer.wantsExtendedDynamicRangeContent = false
+            switch colorSpace {
+            case .srgb:
+                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            case .unmanaged:
+                metalLayer.colorspace = nil
+            }
+        }
+    }
+
+    /// Shrinks `CAMetalLayer.drawableSize` to 1×1 while hidden so Core Animation frees full-size drawables (`#2687`).
+    public func shrinkDrawableForHide() {
+        metalLayer.drawableSize = CGSize(width: 1, height: 1)
+    }
+
     public func nowSeconds() -> Double {
         CACurrentMediaTime() - startTime
     }
@@ -536,7 +567,10 @@ public final class RuneOverlayMacOSHost<State> {
     public var onSurfaceSnapshot: ((OverlaySurfaceSnapshot) -> Void)?
     public var onFadeCompleted: ((_ visible: Bool, _ ordered: Bool) -> Void)?
     public var onPanelStateChanged: ((_ windowNumber: UInt32?, _ capabilities: OverlayCapabilities) -> Void)?
+    public var onFocusChanged: ((Bool) -> Void)?
+    public var onScreenTransformChanged: ((((Int32, Int32), Float)?) -> Void)?
     public var onHideCleanup: (() -> Void)?
+    private var hiddenDrawable = HiddenDrawableState.full
     public var configureView: ((RuneOverlayMetalView<State>) -> Void)?
     public var shouldKeepDrawing: (() -> Bool)?
     var nextWake: (() -> Double?)?
@@ -606,7 +640,7 @@ public final class RuneOverlayMacOSHost<State> {
         )
         p.allowsKeyFocus = (options.keyPolicy == .activating)
         p.isFloatingPanel = true
-        p.becomesKeyOnlyIfNeeded = (options.keyPolicy == .nonActivating)
+        p.becomesKeyOnlyIfNeeded = (options.keyPolicy == .nonActivating || options.keyPolicy == .exclusive)
         p.hidesOnDeactivate = false
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -615,11 +649,18 @@ public final class RuneOverlayMacOSHost<State> {
         p.level = NSWindow.Level(rawValue: resolvedMacOSLevel())
         p.isReleasedWhenClosed = false
         p.sharingType = presence.isExcluded ? .none : .readOnly
+        applyColorSpace(to: p)
 
         let view = RuneOverlayMetalView<State>(
             frame: NSRect(origin: .zero, size: targetFrame.size),
             srgbBlend: options.srgbBlend,
             screen: p.screen, startTime: clockOrigin
+        )
+        view.configureSurface(
+            colorSpace: options.macosColorSpace,
+            wideColor: options.wideColor,
+            vsync: options.vsync,
+            frameLatency: options.frameLatency
         )
         view.includeModifierKeys = options.modifierKeys
         view.hitTester.input = options.input
@@ -688,6 +729,9 @@ public final class RuneOverlayMacOSHost<State> {
     public func show(fadeSeconds: Double, settleBeforeReveal: Bool) {
         let wasFadingOut = !presence.isVisible && presence.isOrdered
         guard ensurePanel() != nil else { return }
+        if hiddenDrawable.step(.wake).contains(.restore) {
+            metalView?.syncDrawableGeometry()
+        }
         placePanel()
         if !wasFadingOut, let view = metalView {
             frameRequested = false
@@ -698,6 +742,7 @@ public final class RuneOverlayMacOSHost<State> {
             onSurfaceSnapshot?(snap)
         }
         carryOut(presence.step(.show(fadeSeconds: fadeSeconds)))
+        publishCurrentScreenTransform()
         syncMousePassthrough()
         installMouseMonitorsIfNeeded()
         scheduleNextFrame()
@@ -705,6 +750,11 @@ public final class RuneOverlayMacOSHost<State> {
 
     public func hide(fadeSeconds: Double) {
         defer { scheduleNextFrame() }
+        // A focused key-taking overlay blurs immediately on hide (`#2240`).
+        if let panel, panel.isKeyWindow, OverlayKeys.canTakeKeys(options.keyPolicy) {
+            onFocusChanged?(false)
+        }
+        onScreenTransformChanged?(nil)
         onHideCleanup?()
         removeMouseMonitors()
         if panel == nil {
@@ -717,8 +767,54 @@ public final class RuneOverlayMacOSHost<State> {
             stopFrameLoop()
             if releaseWhenHidden {
                 releasePanel()
+            } else if HiddenDrawableState.shouldShrinkOverlay(drawing: false, releaseNow: false),
+                      hiddenDrawable.step(.hide).contains(.shrink) {
+                metalView?.shrinkDrawableForHide()
             }
         }
+    }
+
+    public func releaseKeys() {
+        guard let panel else { return }
+        let wasKey = panel.isKeyWindow
+        panel.allowsKeyFocus = (options.keyPolicy == .activating)
+        if wasKey {
+            panel.resignKey()
+            onFocusChanged?(false)
+        }
+    }
+
+    private func applyColorSpace(to panel: NSPanel) {
+        if options.wideColor {
+            panel.colorSpace = .extendedSRGB
+            return
+        }
+        switch options.macosColorSpace {
+        case .srgb:
+            panel.colorSpace = .sRGB
+        case .unmanaged:
+            panel.colorSpace = nil
+        }
+    }
+
+    private func publishCurrentScreenTransform() {
+        guard let panel, presence.isVisible,
+              let primaryHeight = NSScreen.screens.first?.frame.height else {
+            onScreenTransformChanged?(nil)
+            return
+        }
+        let scale = Float(panel.backingScaleFactor)
+        guard scale.isFinite && scale > 0 else {
+            onScreenTransformChanged?(nil)
+            return
+        }
+        let content = panel.contentRect(forFrameRect: panel.frame)
+        let topY = primaryHeight - content.origin.y - content.size.height
+        let originPx = (
+            Int32((Double(content.origin.x) * Double(scale)).rounded()),
+            Int32((Double(topY) * Double(scale)).rounded())
+        )
+        onScreenTransformChanged?((originPx, scale))
     }
 
     public func releasePanel() {
@@ -959,7 +1055,7 @@ public final class RuneOverlayMacOSHost<State> {
     }
 
     private func installMouseMonitorsIfNeeded() {
-        let needsRegionsMonitor = pointerState.resolvedInput == .regions || pointerState.isCaptured
+        let needsRegionsMonitor = pointerState.wantsPointerPolling && (pointerState.resolvedInput == .regions || pointerState.isCaptured)
         let needsFollow = options.followPointer && options.display == .underPointer
         guard needsRegionsMonitor || needsFollow else {
             removeMouseMonitors()

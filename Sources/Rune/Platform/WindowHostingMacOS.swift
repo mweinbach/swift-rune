@@ -81,6 +81,20 @@ public enum RuneTrafficLights {
         return Float(max(0.0, zoomFrameInWindow.origin.x + zoomFrameInWindow.size.width))
     }
 
+    /// Hides or shows the window's standard traffic-light buttons (`Titlebar::controls`, `#1834`).
+    /// When hiding, drops any stored placement spot so the `-layout` hook stops repositioning them.
+    @MainActor
+    public static func setHidden(_ hidden: Bool, on window: NSWindow) {
+        if hidden {
+            removeSpot(forId: ObjectIdentifier(window))
+        } else if window.styleMask.contains(.fullScreen) {
+            return
+        }
+        for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(button)?.isHidden = hidden
+        }
+    }
+
     @MainActor
     public static func place(_ window: NSWindow, at origin: (Float, Float)) {
         let spot = (CGFloat(origin.0), CGFloat(origin.1))
@@ -140,14 +154,25 @@ public enum RuneTrafficLights {
         return rectInWindow.origin.x > window.frame.size.width * 0.5
     }
 
-    /// How far in from their edge the traffic lights reach (`mac::titlebar_inset`).
+    /// How far in from their edge the traffic lights reach (`mac::titlebar_inset`, `#2203`, `#2808`).
     @MainActor
-    public static func titlebarInset(_ window: NSWindow) -> Float {
+    public static func titlebarInset(_ window: NSWindow, fullScreenState: MacOSFullScreenState? = nil) -> Float {
         let mask = window.styleMask
-        guard !mask.contains(.fullScreen), mask.contains(.fullSizeContentView) else {
+        guard let zoom = window.standardWindowButton(.zoomButton) else {
             return 0.0
         }
-        guard let zoom = window.standardWindowButton(.zoomButton) else {
+        let state = fullScreenState ?? MacOSFullScreenState.fromOS(
+            winitFullScreen: mask.contains(.fullScreen),
+            styleMaskFullScreen: mask.contains(.fullScreen)
+        )
+        let buttonInWindow = (zoom.window === window)
+        guard MacOSChromeLogic.canReadTitlebarInset(
+            state: state,
+            styleMaskFullScreen: mask.contains(.fullScreen),
+            fullSizeContentView: mask.contains(.fullSizeContentView),
+            buttonVisible: !zoom.isHiddenOrHasHiddenAncestor,
+            buttonInWindow: buttonInWindow
+        ) else {
             return 0.0
         }
         let rect = zoom.convert(zoom.bounds, to: nil)
@@ -187,9 +212,18 @@ public enum RuneTrafficLights {
         return nil
     }
 
+    private static func isKVOObserved(_ object: AnyObject) -> Bool {
+        guard let cls = object_getClass(object) else { return false }
+        return NSStringFromClass(cls).hasPrefix("NSKVONotifying_")
+    }
+
     @MainActor
     private static func hold(_ view: NSView) {
         if heldClass(of: view) != nil {
+            return
+        }
+        // Never swap isa on a KVO-observed view (`#1554`).
+        if isKVOObserved(view) {
             return
         }
         guard let base: AnyClass = object_getClass(view) else { return }
@@ -249,7 +283,7 @@ public enum RuneDragRegions {
     public static func scopeDragRegions(on object: AnyObject) {
         guard let base = object_getClass(object) else { return }
         let baseName = NSStringFromClass(base)
-        if baseName.hasPrefix("RuneDragRegions_") {
+        if baseName.hasPrefix("RuneDragRegions_") || baseName.hasPrefix("NSKVONotifying_") {
             return
         }
         let subName = "RuneDragRegions_\(baseName)"
@@ -354,23 +388,35 @@ public enum RuneWindowShape {
 
 // MARK: - Window Configuration, FullScreenWatch & Keyable Panel (platform/macos.rs, window/mac.rs)
 
-/// Watches `NSWindow` full-screen enter/exit notifications and triggers a chrome sync/redraw.
+/// Watches `NSWindow` full-screen will/did enter/exit notifications (`#2203`, `#2808`) and triggers a chrome sync/redraw.
 @MainActor
 public final class FullScreenWatch {
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
     private var changed = false
+    public private(set) var state: MacOSFullScreenState
 
-    public init(window: NSWindow, onTransition: @escaping @MainActor () -> Void = {}) {
+    public init(
+        window: NSWindow,
+        onTransition: @escaping @MainActor () -> Void = {},
+        onStateChange: (@MainActor (MacOSFullScreenState) -> Void)? = nil
+    ) {
+        let isFS = window.styleMask.contains(.fullScreen)
+        self.state = MacOSFullScreenState.fromOS(winitFullScreen: isFS, styleMaskFullScreen: isFS)
         let center = NotificationCenter.default
-        let names: [Notification.Name] = [
-            NSWindow.didEnterFullScreenNotification,
-            NSWindow.didExitFullScreenNotification,
+        let pairs: [(Notification.Name, MacOSFullScreenEvent)] = [
+            (NSWindow.willEnterFullScreenNotification, .willEnter),
+            (NSWindow.didEnterFullScreenNotification, .didEnter),
+            (NSWindow.willExitFullScreenNotification, .willExit),
+            (NSWindow.didExitFullScreenNotification, .didExit),
         ]
-        for name in names {
+        for (name, event) in pairs {
             let tok = center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
-                    self?.changed = true
+                    guard let self else { return }
+                    _ = stepMacOSFullScreen(&self.state, event)
+                    self.changed = true
                     window?.contentView?.needsDisplay = true
+                    onStateChange?(self.state)
                     onTransition()
                 }
             }
@@ -423,11 +469,26 @@ public enum RuneMacWindowConfig {
             window.level = NSWindow.Level(rawValue: level)
         }
         if let bits = options.collectionBehavior {
-            window.collectionBehavior = NSWindow.CollectionBehavior(rawValue: bits)
+            let sanitized = MacCollectionBehavior.sanitize(bits)
+            window.collectionBehavior = NSWindow.CollectionBehavior(rawValue: sanitized)
         }
         if let exclude = options.excludeFromCapture {
             window.sharingType = exclude ? .none : .readOnly
         }
+        if let repFile = options.representedFile {
+            MacOSDocumentBridge.setRepresentedFile(repFile, on: window)
+            if options.titleFromFile == true, let derived = representedFileTitle(repFile) {
+                window.title = derived
+            }
+        }
+        if let edited = options.documentEdited {
+            MacOSDocumentBridge.setDocumentEdited(edited, on: window)
+        }
+        MacOSMetalLayerSurface.applyWindowColorSpace(
+            window: window,
+            colorSpace: options.colorSpace,
+            wideColor: false
+        )
     }
 
     @MainActor
@@ -461,14 +522,239 @@ public enum RuneMacWindowConfig {
 
     @MainActor
     public static func titlebarDoubleClick(_ window: NSWindow) {
-        let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")
-        switch action {
-        case "Minimize":
+        let setting = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick")
+        switch MacOSChromeLogic.doubleClickAction(setting: setting, isPanel: window is NSPanel) {
+        case .minimize:
             window.miniaturize(nil)
-        case "None":
+        case .none:
             break
-        default:
+        case .zoom:
             window.zoom(nil)
+        }
+    }
+
+    /// Whether `window` is zoomed (maximized). Borderless / non-resizable windows cannot zoom natively (`window/chrome/mac.rs`).
+    @MainActor
+    public static func isMaximized(_ window: NSWindow) -> Bool {
+        let mask = window.styleMask
+        guard mask.contains([.titled, .resizable]) else { return false }
+        return window.isZoomed
+    }
+
+    /// Computes revealed macOS full-screen menu bar + titlebar inset in window points (`#2808`).
+    @MainActor
+    public static func fullScreenTopInset(
+        window: NSWindow,
+        state: MacOSFullScreenState
+    ) -> Float {
+        let maskFS = window.styleMask.contains(.fullScreen)
+        guard state == .fullScreen, maskFS else { return 0.0 }
+        let wf = window.frame
+        let cl = window.contentLayoutRect
+        let zoomButton = window.standardWindowButton(.zoomButton)
+        let tbWin = zoomButton?.window
+        let hasDetached = (tbWin != nil && tbWin !== window)
+        var detachedRect: [Double]?
+        if hasDetached, let tbWin {
+            if let container = zoomButton?.superview?.superview, !container.isHidden, container.alphaValue > 0.01 {
+                let inWin = container.convert(container.bounds, to: nil)
+                let screenRect = tbWin.convertToScreen(inWin)
+                detachedRect = [Double(screenRect.origin.x), Double(screenRect.origin.y), Double(screenRect.size.width), Double(screenRect.size.height)]
+            } else if tbWin.isVisible && tbWin.alphaValue > 0.01 {
+                let f = tbWin.frame
+                detachedRect = [Double(f.origin.x), Double(f.origin.y), Double(f.size.width), Double(f.size.height)]
+            }
+        }
+        let menuBarH = Double(NSApplication.shared.mainMenu?.menuBarHeight ?? 0)
+        return MacOSChromeLogic.revealedTopInset(
+            state: state,
+            styleMaskFullScreen: maskFS,
+            sample: MacOSChromeLogic.TopInsetSample(
+                windowFrame: [Double(wf.origin.x), Double(wf.origin.y), Double(wf.size.width), Double(wf.size.height)],
+                contentLayoutRect: [Double(cl.origin.x), Double(cl.origin.y), Double(cl.size.width), Double(cl.size.height)],
+                hasDetachedTitlebarWindow: hasDetached,
+                detachedTitlebarRect: detachedRect,
+                menuBarHeight: menuBarH
+            )
+        )
+    }
+
+    /// Applies runtime min/max logical content size limits using `planSizeLimitOps` (`#2876`).
+    @MainActor
+    public static func applySizeLimits(_ limits: WindowSizeLimits, to window: NSWindow) {
+        let curMin = (Float(window.contentMinSize.width), Float(window.contentMinSize.height))
+        let curMaxSz = window.contentMaxSize
+        let unboundedThreshold: CGFloat = 1e6
+        let curMax: (Float, Float)? =
+            (curMaxSz.width.isFinite && curMaxSz.height.isFinite
+             && curMaxSz.width < unboundedThreshold && curMaxSz.height < unboundedThreshold
+             && curMaxSz.width > 0 && curMaxSz.height > 0)
+            ? (Float(curMaxSz.width), Float(curMaxSz.height))
+            : nil
+        let ops = planSizeLimitOps(prev: (curMin, curMax), next: limits.asTuple)
+        for op in ops {
+            switch op {
+            case .min(let w, let h):
+                window.contentMinSize = NSSize(width: CGFloat(w), height: CGFloat(h))
+            case .max(let maybeMax):
+                if let (w, h) = maybeMax {
+                    window.contentMaxSize = NSSize(width: CGFloat(w), height: CGFloat(h))
+                } else {
+                    window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                }
+            }
+        }
+    }
+
+    /// Applies sanitized `MacCollectionBehavior` bits (`#2827`).
+    @MainActor
+    public static func applyCollectionBehavior(_ bits: UInt, to window: NSWindow) {
+        let sanitized = MacCollectionBehavior.sanitize(bits)
+        window.collectionBehavior = NSWindow.CollectionBehavior(rawValue: sanitized)
+    }
+
+    /// Applies a `WindowHandleExtendedRequest` to a live macOS `NSWindow`.
+    @MainActor
+    public static func applyExtendedRequest(
+        _ req: WindowHandleExtendedRequest,
+        to window: NSWindow,
+        aspectRatio: MacOSAspectRatio? = nil,
+        onResizeAnchorChanged: ((ResizeAnchor) -> Void)? = nil,
+        onBackdropChanged: ((WindowBackdrop) -> Void)? = nil
+    ) {
+        switch req {
+        case .activate:
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        case .setLogicalPosition(let x, let y):
+            let scale = window.backingScaleFactor
+            MacOSWindowOrigin.setPosition(of: window, x: CGFloat(x) * scale, y: CGFloat(y) * scale)
+        case .setExcludeFromCapture(let on):
+            window.sharingType = on ? .none : .readOnly
+        case .setColorScheme(let scheme):
+            MacOSAppearanceBridge.applyWindow(scheme, to: window)
+        case .setWindowBackdrop(let backdrop):
+            let applied = MacOSBackdropBridge.apply(backdrop, to: window)
+            onBackdropChanged?(applied)
+        case .setResizeAnchor(let anchor):
+            onResizeAnchorChanged?(anchor)
+        case .setSizeLimits(let limits):
+            applySizeLimits(limits, to: window)
+        case .setAspectRatio(let w, let h):
+            if let aspectRatio {
+                aspectRatio.set((w, h))
+            } else {
+                MacOSAspectRatio.apply((w, h), to: window)
+            }
+        case .clearAspectRatio:
+            if let aspectRatio {
+                aspectRatio.set(nil as (Float, Float)?)
+            } else {
+                MacOSAspectRatio.apply(nil as (Float, Float)?, to: window)
+            }
+        case .setFullScreen(let on):
+            let currentlyFS = window.styleMask.contains(.fullScreen)
+            if on != currentlyFS && !(window is NSPanel) {
+                window.toggleFullScreen(nil)
+            }
+        case .placeDisplay(let target, let placement):
+            let screens = NSScreen.screens
+            let screen: NSScreen? = {
+                switch target {
+                case .primary:
+                    return screens.first
+                case .index(let idx):
+                    return screens.indices.contains(idx) ? screens[idx] : screens.first
+                case .named(let name):
+                    return screens.first { $0.localizedName == name } ?? screens.first
+                case .underPointer:
+                    let mouse = NSEvent.mouseLocation
+                    return screens.first { $0.frame.contains(mouse) } ?? window.screen ?? screens.first
+                case .id(let runeId):
+                    if case .macOS(let cgId) = runeId.native {
+                        return DesktopDisplays.screen(for: cgId) ?? screens.first
+                    }
+                    return screens.first
+                case .native(let nativeId):
+                    if case .macOS(let cgId) = nativeId {
+                        return DesktopDisplays.screen(for: cgId) ?? screens.first
+                    }
+                    return screens.first
+                }
+            }()
+            if let screen {
+                let area = Vec2(Float(screen.visibleFrame.width), Float(screen.visibleFrame.height))
+                let local = OverlayGeometry.localRect(
+                    at: OverlayGeometry.Placement(size: Vec2(Float(window.frame.width), Float(window.frame.height))),
+                    placement: placement,
+                    area: area
+                )
+                let cocoa = OverlayGeometry.appKitFrame(
+                    localRect: local,
+                    screenOrigin: (Double(screen.visibleFrame.origin.x), Double(screen.visibleFrame.origin.y)),
+                    screenSize: (Double(screen.visibleFrame.width), Double(screen.visibleFrame.height))
+                )
+                window.setFrame(
+                    NSRect(x: cocoa.x, y: cocoa.y, width: cocoa.width, height: cocoa.height),
+                    display: true
+                )
+            }
+        }
+    }
+
+    /// Binds live `display()`, `scale()`, `hideNow()`, and Wave 1B extended requests onto `handle`.
+    @MainActor
+    public static func bindExtended(
+        handle: WindowHandle,
+        to window: NSWindow,
+        aspectRatio: MacOSAspectRatio? = nil,
+        onHideNow: (@MainActor () -> Void)? = nil,
+        onResizeAnchorChanged: (@MainActor (ResizeAnchor) -> Void)? = nil,
+        onBackdropChanged: (@MainActor (WindowBackdrop) -> Void)? = nil
+    ) {
+        let displayProvider: @Sendable () -> DisplayInfo? = { [weak window] in
+            if Thread.isMainThread {
+                return MainActor.assumeIsolated { window.flatMap { DesktopDisplays.display(for: $0) } }
+            }
+            return DispatchQueue.main.sync {
+                MainActor.assumeIsolated { window.flatMap { DesktopDisplays.display(for: $0) } }
+            }
+        }
+        let scaleProvider: @Sendable () -> Double? = { [weak window] in
+            if Thread.isMainThread {
+                return MainActor.assumeIsolated { window.map { Double($0.backingScaleFactor) } }
+            }
+            return DispatchQueue.main.sync {
+                MainActor.assumeIsolated { window.map { Double($0.backingScaleFactor) } }
+            }
+        }
+        let hideNowHandler: @Sendable () -> Void = { [weak window] in
+            let work: @MainActor () -> Void = {
+                window?.orderOut(nil)
+                onHideNow?()
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { work() }
+            } else {
+                DispatchQueue.main.async { work() }
+            }
+        }
+        handle.bindExtended(
+            displayProvider: displayProvider,
+            scaleProvider: scaleProvider,
+            hideNowHandler: hideNowHandler
+        ) { [weak window] req in
+            Task { @MainActor in
+                guard let window else { return }
+                Self.applyExtendedRequest(
+                    req,
+                    to: window,
+                    aspectRatio: aspectRatio,
+                    onResizeAnchorChanged: onResizeAnchorChanged,
+                    onBackdropChanged: onBackdropChanged
+                )
+            }
         }
     }
 
@@ -486,6 +772,7 @@ public enum RuneMacWindowConfig {
                     (UInt32((CGFloat(CGDisplayPixelsWide(displayID)) * scale).rounded()),
                      UInt32((CGFloat(CGDisplayPixelsHigh(displayID)) * scale).rounded())))
         }
+        let workArea = window.screen.map { DesktopDisplays.workArea(for: $0) }
         return WindowPlacement(
             position: MacOSWindowOrigin.physicalTopLeft(of: frame, scale: scale),
             contentPosition: MacOSWindowOrigin.physicalTopLeft(of: contentRect, scale: scale),
@@ -494,11 +781,12 @@ public enum RuneMacWindowConfig {
                 UInt32(max(0, (contentRect.size.height * scale).rounded()))
             ),
             scale: scale,
-            maximized: window.isZoomed,
+            maximized: isMaximized(window),
             minimized: window.isMiniaturized,
             fullScreen: window.styleMask.contains(.fullScreen),
             restore: nil,
-            display: display
+            display: display,
+            workArea: workArea
         )
     }
 
@@ -713,6 +1001,7 @@ private final class HostedWindowSlot: NSObject, NSWindowDelegate {
         entry.markMenusRunning(false)
         entry.handle.updateVisibility(false)
         entry.handle.unbind()
+        entry.handle.unbindExtended()
         host?.handlePrimaryClosed(slot: slotIndex)
     }
 
@@ -1714,6 +2003,15 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
                     window.ignoresMouseEvents = on
                     return .success(())
                 }
+            }
+        )
+        RuneMacWindowConfig.bindExtended(
+            handle: specEntry.handle,
+            to: window,
+            onHideNow: { [weak slot] in
+                slot?.isHiddenOrClosed = true
+                slot?.entry.handle.updateVisibility(false)
+                slot?.stepRest(.unseen)
             }
         )
 

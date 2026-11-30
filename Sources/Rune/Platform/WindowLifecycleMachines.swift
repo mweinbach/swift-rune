@@ -457,36 +457,94 @@ public struct WindowBackoff: Equatable, Sendable {
     }
 }
 
+/// Unified timer-frame state machine (`window/surface/pacing.rs::TimerFrame`, `r492`).
 public struct WindowTimerFrame: Equatable, Sendable {
-    public private(set) var owed: Double?
-    public private(set) var isQuiet: Bool
+    public enum Phase: Equatable, Sendable {
+        case idle
+        case quietPending(asked: Double)
+        case owed(asked: Double)
+        case quietLatched
+    }
+
+    public private(set) var phase: Phase
+
+    public var owed: Double? {
+        switch phase {
+        case .quietPending(let asked), .owed(let asked): return asked
+        case .idle, .quietLatched: return nil
+        }
+    }
+
+    public var isQuiet: Bool {
+        switch phase {
+        case .quietPending, .quietLatched: return true
+        case .idle, .owed: return false
+        }
+    }
 
     public init(owed: Double? = nil, isQuiet: Bool = false) {
-        self.owed = owed
-        self.isQuiet = isQuiet
+        switch (owed, isQuiet) {
+        case (let asked?, true): self.phase = .quietPending(asked: asked)
+        case (let asked?, false): self.phase = .owed(asked: asked)
+        case (nil, true): self.phase = .quietLatched
+        case (nil, false): self.phase = .idle
+        }
     }
 
     public mutating func askedQuiet(now: Double) {
-        if owed == nil { owed = now }
-        isQuiet = true
+        switch phase {
+        case .idle, .quietLatched:
+            phase = .quietPending(asked: now)
+        case .quietPending(let asked), .owed(let asked):
+            phase = .quietPending(asked: asked)
+        }
     }
 
     public mutating func stalledAgain(now: Double) {
-        owed = now
+        switch phase {
+        case .idle, .owed:
+            phase = .owed(asked: now)
+        case .quietPending, .quietLatched:
+            phase = .quietPending(asked: now)
+        }
     }
 
     public mutating func drawn() {
-        owed = nil
+        switch phase {
+        case .idle, .owed:
+            phase = .idle
+        case .quietPending, .quietLatched:
+            phase = .quietLatched
+        }
     }
 
     public mutating func noLongerQuiet() {
-        isQuiet = false
+        switch phase {
+        case .idle, .quietLatched:
+            phase = .idle
+        case .quietPending(let asked), .owed(let asked):
+            phase = .owed(asked: asked)
+        }
+    }
+
+    /// Reaches the frame's draw decision: returns `true` if only a timer asked (`TimerFrameEvent::Decide`).
+    public mutating func decide() -> Bool {
+        switch phase {
+        case .idle:
+            return false
+        case .owed:
+            return false
+        case .quietLatched:
+            phase = .idle
+            return true
+        case .quietPending(let asked):
+            phase = .owed(asked: asked)
+            return true
+        }
     }
 
     public mutating func takeQuiet() -> Bool {
-        let was = isQuiet
-        isQuiet = false
-        return was
+        decide()
     }
 
     public func stalled(now: Double) -> Bool {
@@ -787,4 +845,613 @@ public struct WindowFirstFrame: Equatable, Sendable {
     public mutating func complete() -> Bool {
         step(.complete).contains(.show)
     }
+}
+
+// MARK: - Window Rest Idle Poll Helper (`window/state/rest.rs`)
+
+extension WindowRestMachine {
+    /// Whether an idle rest should perform one non-blocking GPU poll (`should_poll_on_idle_rest`).
+    public static func shouldPollOnIdleRest(isMacOS: Bool, hasOversizedUploadsInFlight: Bool) -> Bool {
+        isMacOS || hasOversizedUploadsInFlight
+    }
+}
+
+// MARK: - Non-Blocking Frame Hold (`window/state/hold.rs`, #2810)
+
+/// Upper safety bound on a single `Tx.holdFrame` hold (1 second).
+public let maxFrameHoldSeconds: Double = 1.0
+
+/// Folds a requested hold duration into an optional pending hold, keeping the shortest non-zero
+/// duration clamped to `maxFrameHoldSeconds` (`merge_hold_duration`).
+public func mergeHoldDuration(current: Double?, asked: Double) -> Double? {
+    guard asked > 0, asked.isFinite else { return current }
+    let clamped = min(asked, maxFrameHoldSeconds)
+    if let prev = current {
+        return min(prev, clamped)
+    }
+    return clamped
+}
+
+/// Host conditions determining whether an off-draw dispatch may defer its redraw (`HoldFacts`).
+public struct HoldFacts: Equatable, Sendable {
+    public var drawable: Bool
+    public var waiting: Bool
+    public var paced: Bool
+    public var animating: Bool
+    public var windowFramePending: Bool
+    public var idle: Bool
+    public var alreadyHolding: Bool
+
+    public init(
+        drawable: Bool = false,
+        waiting: Bool = false,
+        paced: Bool = false,
+        animating: Bool = false,
+        windowFramePending: Bool = false,
+        idle: Bool = false,
+        alreadyHolding: Bool = false
+    ) {
+        self.drawable = drawable
+        self.waiting = waiting
+        self.paced = paced
+        self.animating = animating
+        self.windowFramePending = windowFramePending
+        self.idle = idle
+        self.alreadyHolding = alreadyHolding
+    }
+
+    public var canHold: Bool {
+        drawable && !waiting && !paced && !animating && !windowFramePending && (idle || alreadyHolding)
+    }
+}
+
+public enum FrameHoldState: Equatable, Sendable {
+    case idle
+    case holding(until: Double)
+
+    public var isHolding: Bool {
+        if case .holding = self { return true }
+        return false
+    }
+
+    public var deadline: Double? {
+        if case .holding(let until) = self { return until }
+        return nil
+    }
+}
+
+public enum FrameHoldEvent: Equatable, Sendable {
+    case arm(asked: Double?, canHold: Bool, now: Double)
+    case release
+    case tick(now: Double)
+    case reset
+}
+
+public enum FrameHoldEffect: Equatable, Sendable {
+    case requestRedraw
+}
+
+@discardableResult
+public func stepFrameHold(state: inout FrameHoldState, event: FrameHoldEvent) -> [FrameHoldEffect] {
+    switch (state, event) {
+    case (_, .arm(let asked?, true, let now)) where asked > 0 && asked.isFinite:
+        let clamped = min(asked, maxFrameHoldSeconds)
+        let until = now + clamped
+        if until.isFinite {
+            state = .holding(until: until)
+            return []
+        } else {
+            state = .idle
+            return [.requestRedraw]
+        }
+    case (_, .arm):
+        state = .idle
+        return [.requestRedraw]
+    case (.holding, .release):
+        state = .idle
+        return [.requestRedraw]
+    case (.idle, .release):
+        return []
+    case (.holding(let until), .tick(let now)) where now >= until:
+        state = .idle
+        return [.requestRedraw]
+    case (_, .tick):
+        return []
+    case (_, .reset):
+        state = .idle
+        return []
+    }
+}
+
+// MARK: - Guarded Rest Heap Trimming (`window/state/heap_trim.rs`, #2407, #2701)
+
+public let heapTrimMinGapSeconds: Double = 30.0
+
+public enum HeapTrimState: Equatable, Sendable {
+    case idle(lastDone: Double?)
+    case running
+}
+
+public enum HeapTrimEvent: Equatable, Sendable {
+    case rested(now: Double)
+    case finished(now: Double)
+}
+
+public enum HeapTrimEffect: Equatable, Sendable {
+    case trim
+}
+
+/// Pure transition for process-wide background heap trimming (`window/state/heap_trim.rs::step`).
+@discardableResult
+public func stepHeapTrim(state: inout HeapTrimState, event: HeapTrimEvent) -> [HeapTrimEffect] {
+    switch (state, event) {
+    case (.idle(lastDone: nil), .rested):
+        state = .running
+        return [.trim]
+    case (.idle(lastDone: let prev?), .rested(let now)) where max(0.0, now - prev) >= heapTrimMinGapSeconds:
+        state = .running
+        return [.trim]
+    case (.running, .finished(let now)):
+        state = .idle(lastDone: now)
+        return []
+    case (.idle, .rested), (.running, .rested), (.idle, .finished):
+        return []
+    }
+}
+
+/// Parses `RUNE_MALLOC_TRIM`: `"0"`, `"false"`, `"off"`, `"no"` disable trimming.
+public func envAllowsHeapTrim(_ raw: String?) -> Bool {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return true
+    }
+    switch trimmed.lowercased() {
+    case "0", "false", "off", "no": return false
+    default: return true
+    }
+}
+
+/// Process-wide configuration flags for rest heap trimming (`App.trimHeapAtRest`, `App.trimCHeapAtRest`).
+public enum HeapTrimSettings {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var enabledFlag: Bool = true
+    nonisolated(unsafe) private static var cHeapFlag: Bool = false
+
+    public static func setTrimEnabled(_ enabled: Bool) {
+        lock.withLock { enabledFlag = enabled }
+    }
+
+    public static func setTrimCHeap(_ enabled: Bool) {
+        lock.withLock { cHeapFlag = enabled }
+    }
+
+    public static var isTrimCHeapEnabled: Bool {
+        lock.withLock { cHeapFlag }
+    }
+
+    public static func isTrimEnabled(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        let flag = lock.withLock { enabledFlag }
+        return flag && envAllowsHeapTrim(env["RUNE_MALLOC_TRIM"])
+    }
+}
+
+// MARK: - Hidden Drawable Shrinking (`window/surface/hidden_drawable.rs`, #2687)
+
+/// Tracks shrinking a hidden macOS `CAMetalLayer.drawableSize` to 1×1 while hidden and restoring on wake.
+public enum HiddenDrawableState: Equatable, Sendable {
+    case full
+    case shrunk
+
+    public enum Event: Equatable, Sendable {
+        case hide
+        case wake
+        case configured
+    }
+
+    public enum Effect: Equatable, Sendable {
+        case shrink
+        case restore
+    }
+
+    @discardableResult
+    public mutating func step(_ event: Event) -> [Effect] {
+        switch (self, event) {
+        case (.full, .hide):
+            self = .shrunk
+            return [.shrink]
+        case (.shrunk, .wake):
+            self = .full
+            return [.restore]
+        case (.shrunk, .configured):
+            self = .full
+            return []
+        case (.shrunk, .hide), (.full, .wake), (.full, .configured):
+            return []
+        }
+    }
+
+    public static func shouldShrinkWindow(launcher: Bool, releaseGpu: Bool) -> Bool {
+        !launcher && !releaseGpu
+    }
+
+    public static func shouldShrinkOverlay(drawing: Bool, releaseNow: Bool) -> Bool {
+        !drawing && !releaseNow
+    }
+}
+
+// MARK: - Poll Refresh-Grid Pacer (`window/surface/poll_pace.rs`, #1807, #2765)
+
+public struct VSyncGrid: Equatable, Sendable {
+    public var timebase: Double
+    public var interval: Double
+
+    public init(timebase: Double, interval: Double) {
+        self.timebase = timebase
+        self.interval = interval
+    }
+}
+
+public enum PollPaceConstants {
+    public static let refreshTTL: Double = 1.0
+    public static let judderGuard: Double = 0.000_500
+    public static let minRefresh: Double = 0.001
+    public static let maxRefresh: Double = 0.100
+
+    public static func isValidPeriod(_ period: Double) -> Bool {
+        period.isFinite && period >= minRefresh && period <= maxRefresh
+    }
+
+    public static func periodsMatch(_ a: Double, _ b: Double) -> Bool {
+        let diff = abs(a - b)
+        let mx = max(a, b)
+        return mx > 0 && diff * 20.0 <= mx
+    }
+
+    /// Snaps `after` onto the next vblank grid tick strictly beyond `after + judderGuard`.
+    public static func nextTick(after: Double, grid: VSyncGrid) -> Double {
+        guard isValidPeriod(grid.interval) else { return after + WindowPacingConstants.timerFrame }
+        let target = after + judderGuard
+        if target < grid.timebase {
+            let steps = floor((grid.timebase - target) / grid.interval)
+            let candidate = grid.timebase - steps * grid.interval
+            return candidate > target ? candidate : candidate + grid.interval
+        }
+        let elapsed = target - grid.timebase
+        let steps = floor(elapsed / grid.interval) + 1.0
+        return grid.timebase + steps * grid.interval
+    }
+}
+
+public enum PollPaceEvent: Equatable, Sendable {
+    case sync(now: Double, active: Bool, polled: Double?, due: Double?)
+    case grid(now: Double, polled: Double, due: Double, grid: VSyncGrid?)
+    case reset
+    case displayChanged
+}
+
+public enum PollPaceEffect: Equatable, Sendable {
+    case sampleGrid(polled: Double, due: Double)
+}
+
+public enum PollPace: Equatable, Sendable {
+    case idle
+    case cached(grid: VSyncGrid, sampledAt: Double)
+    case armed(polled: Double, due: Double, at: Double, grid: VSyncGrid, sampledAt: Double)
+    case fallback(sampledAt: Double)
+
+    public var previousGrid: VSyncGrid? {
+        switch self {
+        case .cached(let grid, _), .armed(_, _, _, let grid, _): return grid
+        case .idle, .fallback: return nil
+        }
+    }
+
+    @discardableResult
+    public mutating func step(_ event: PollPaceEvent) -> [PollPaceEffect] {
+        switch event {
+        case .reset, .displayChanged:
+            self = .idle
+            return []
+        case .sync(_, active: false, _, _):
+            self = .idle
+            return []
+        case .sync(let now, active: true, polled: nil, due: _),
+             .sync(let now, active: true, polled: _, due: nil):
+            self = Self.demoteToCached(self, now: now)
+            return []
+        case .sync(let now, active: true, polled: let polled?, due: let due?):
+            if due >= polled + WindowPacingConstants.timerFrame {
+                self = Self.demoteToCached(self, now: now)
+                return []
+            }
+            switch self {
+            case .armed(let armedPolled, let armedDue, _, let grid, let sampledAt):
+                if armedPolled == polled && armedDue == due {
+                    return []
+                }
+                if now < sampledAt + PollPaceConstants.refreshTTL {
+                    let at = Self.paceDeadline(polled: polled, due: due, grid: grid)
+                    self = .armed(polled: polled, due: due, at: at, grid: grid, sampledAt: sampledAt)
+                    return []
+                }
+                return [.sampleGrid(polled: polled, due: due)]
+            case .cached(let grid, let sampledAt) where now < sampledAt + PollPaceConstants.refreshTTL:
+                let at = Self.paceDeadline(polled: polled, due: due, grid: grid)
+                self = .armed(polled: polled, due: due, at: at, grid: grid, sampledAt: sampledAt)
+                return []
+            case .fallback(let sampledAt) where now < sampledAt + PollPaceConstants.refreshTTL:
+                return []
+            case .idle, .cached, .fallback:
+                return [.sampleGrid(polled: polled, due: due)]
+            }
+        case .grid(let now, let polled, let due, let grid):
+            if let grid, PollPaceConstants.isValidPeriod(grid.interval) {
+                let at = Self.paceDeadline(polled: polled, due: due, grid: grid)
+                self = .armed(polled: polled, due: due, at: at, grid: grid, sampledAt: now)
+            } else {
+                self = .fallback(sampledAt: now)
+            }
+            return []
+        }
+    }
+
+    private static func demoteToCached(_ current: PollPace, now: Double) -> PollPace {
+        switch current {
+        case .armed(_, _, _, let grid, let sampledAt) where now < sampledAt + PollPaceConstants.refreshTTL,
+             .cached(let grid, let sampledAt) where now < sampledAt + PollPaceConstants.refreshTTL:
+            return .cached(grid: grid, sampledAt: sampledAt)
+        case .fallback(let sampledAt) where now < sampledAt + PollPaceConstants.refreshTTL:
+            return .fallback(sampledAt: sampledAt)
+        default:
+            return .idle
+        }
+    }
+
+    private static func paceDeadline(polled: Double, due: Double, grid: VSyncGrid) -> Double {
+        due < polled + grid.interval ? PollPaceConstants.nextTick(after: polled, grid: grid) : due
+    }
+}
+
+// MARK: - Non-Blocking GPU Retirement (`window/retire.rs`, r517)
+
+public enum GpuRetireState: Equatable, Sendable {
+    case idle
+    case pending(due: Double, delay: Double)
+
+    public static let initialRetry: Double = 0.016
+    public static let maxRetry: Double = 0.250
+
+    public enum Event: Equatable, Sendable {
+        case busy(now: Double)
+        case due(now: Double, completed: Bool)
+        case stillBusy(now: Double, completed: Bool)
+        case finished
+    }
+
+    public enum Effect: Equatable, Sendable {
+        case pollNow
+    }
+
+    public var deadline: Double? {
+        if case .pending(let due, _) = self { return due }
+        return nil
+    }
+
+    @discardableResult
+    public mutating func step(_ event: Event) -> [Effect] {
+        switch (self, event) {
+        case (_, .busy(let now)):
+            self = .pending(due: now + Self.initialRetry, delay: Self.initialRetry)
+            return []
+        case (.idle, .due):
+            return []
+        case (.pending, .due(_, completed: true)):
+            self = .idle
+            return []
+        case (.pending(let due, _), .due(let now, completed: false)) where due <= now:
+            return [.pollNow]
+        case (.pending, .due):
+            return []
+        case (.pending, .stillBusy(_, completed: true)):
+            self = .idle
+            return []
+        case (.pending(_, let delay), .stillBusy(let now, completed: false)):
+            let nextDelay = min(delay * 2.0, Self.maxRetry)
+            self = .pending(due: now + nextDelay, delay: nextDelay)
+            return []
+        case (.idle, .stillBusy):
+            return []
+        case (_, .finished):
+            self = .idle
+            return []
+        }
+    }
+}
+
+// MARK: - Reopen Frame Preservation (`window/state/reopen.rs`, #2057)
+
+public enum RestoredWindowSize: Equatable, Sendable {
+    case logical(Float, Float)
+    case physical(UInt32, UInt32)
+}
+
+public enum RestoredWindowPosition: Equatable, Sendable {
+    case logical(Double, Double)
+    case physical(Int32, Int32)
+}
+
+public struct LiveWindowState: Equatable, Sendable {
+    public var maximized: Bool
+    public var fullScreen: Bool
+    public var minimized: Bool
+    public var logicalSize: (Float, Float)?
+    public var physicalSize: (UInt32, UInt32)?
+    public var position: RestoredWindowPosition?
+    public var restoreFrame: ((Int32, Int32), (UInt32, UInt32))?
+
+    public init(
+        maximized: Bool = false,
+        fullScreen: Bool = false,
+        minimized: Bool = false,
+        logicalSize: (Float, Float)? = nil,
+        physicalSize: (UInt32, UInt32)? = nil,
+        position: RestoredWindowPosition? = nil,
+        restoreFrame: ((Int32, Int32), (UInt32, UInt32))? = nil
+    ) {
+        self.maximized = maximized
+        self.fullScreen = fullScreen
+        self.minimized = minimized
+        self.logicalSize = logicalSize
+        self.physicalSize = physicalSize
+        self.position = position
+        self.restoreFrame = restoreFrame
+    }
+
+    public static func == (lhs: LiveWindowState, rhs: LiveWindowState) -> Bool {
+        lhs.maximized == rhs.maximized &&
+            lhs.fullScreen == rhs.fullScreen &&
+            lhs.minimized == rhs.minimized &&
+            lhs.logicalSize?.0 == rhs.logicalSize?.0 &&
+            lhs.logicalSize?.1 == rhs.logicalSize?.1 &&
+            lhs.physicalSize?.0 == rhs.physicalSize?.0 &&
+            lhs.physicalSize?.1 == rhs.physicalSize?.1 &&
+            lhs.position == rhs.position &&
+            lhs.restoreFrame?.0.0 == rhs.restoreFrame?.0.0 &&
+            lhs.restoreFrame?.0.1 == rhs.restoreFrame?.0.1 &&
+            lhs.restoreFrame?.1.0 == rhs.restoreFrame?.1.0 &&
+            lhs.restoreFrame?.1.1 == rhs.restoreFrame?.1.1
+    }
+}
+
+public struct WindowCreatePlan: Equatable, Sendable {
+    public var openAs: OpenAs
+    public var size: RestoredWindowSize?
+    public var position: RestoredWindowPosition?
+
+    public init(openAs: OpenAs, size: RestoredWindowSize?, position: RestoredWindowPosition?) {
+        self.openAs = openAs
+        self.size = size
+        self.position = position
+    }
+}
+
+public struct ReopenState: Equatable, Sendable {
+    public private(set) var openAs: OpenAs
+    private var maximizedBeforeFullScreen: Bool
+    public private(set) var restoredSize: RestoredWindowSize?
+    public private(set) var restoredPosition: RestoredWindowPosition?
+
+    public init(initial: OpenAs = .normal) {
+        self.openAs = initial
+        self.maximizedBeforeFullScreen = initial.maximizes
+        self.restoredSize = nil
+        self.restoredPosition = nil
+    }
+
+    public mutating func recordLive(
+        _ state: LiveWindowState,
+        usePhysicalSize: Bool,
+        allowPosition: Bool,
+        trackSize: Bool
+    ) {
+        if state.minimized {
+            applyRestoreFrame(state.restoreFrame, allowPosition: allowPosition, trackSize: trackSize)
+            return
+        }
+        if state.fullScreen {
+            let maxFlag = state.maximized || maximizedBeforeFullScreen
+            openAs = .fullScreen(maximized: maxFlag)
+            return
+        }
+        if state.maximized {
+            openAs = .maximized
+            maximizedBeforeFullScreen = true
+            applyRestoreFrame(state.restoreFrame, allowPosition: allowPosition, trackSize: trackSize)
+            return
+        }
+        openAs = .normal
+        maximizedBeforeFullScreen = false
+        if trackSize {
+            if usePhysicalSize, let (w, h) = state.physicalSize, w > 0, h > 0 {
+                restoredSize = .physical(w, h)
+            } else if !usePhysicalSize, let (w, h) = state.logicalSize, w > 0, h > 0, w.isFinite, h.isFinite {
+                restoredSize = .logical(w, h)
+            }
+        }
+        if allowPosition, let pos = state.position {
+            restoredPosition = pos
+        }
+    }
+
+    private mutating func applyRestoreFrame(
+        _ frame: ((Int32, Int32), (UInt32, UInt32))?,
+        allowPosition: Bool,
+        trackSize: Bool
+    ) {
+        guard let ((x, y), (w, h)) = frame else { return }
+        if allowPosition { restoredPosition = .physical(x, y) }
+        if trackSize && w > 0 && h > 0 { restoredSize = .physical(w, h) }
+    }
+
+    public mutating func clearSize() { restoredSize = nil }
+    public mutating func clearPosition() { restoredPosition = nil }
+
+    public mutating func seedInitial(position: RestoredWindowPosition?, size: RestoredWindowSize?) {
+        if let position { restoredPosition = position }
+        if let size { restoredSize = size }
+    }
+
+    public func createPlan(resizable: Bool, panel: Bool) -> WindowCreatePlan {
+        WindowCreatePlan(
+            openAs: (resizable && !panel) ? openAs : .normal,
+            size: restoredSize,
+            position: restoredPosition
+        )
+    }
+}
+
+// MARK: - Event-Loop Panic / Error Trap (`window/panic_trap.rs`, #1855)
+
+/// Captures the first uncaught error across event-loop callbacks and identifies nested macOS run-loop modes.
+public struct PanicTrap: Sendable {
+    public private(set) var capturedError: (any Error & Sendable)?
+
+    public init() {}
+
+    public var isTriggered: Bool { capturedError != nil }
+
+    @discardableResult
+    public mutating func record(_ error: any Error & Sendable) -> Bool {
+        if capturedError != nil { return false }
+        capturedError = error
+        return true
+    }
+
+    public mutating func guardBlock(onError: () -> Void, _ body: () throws -> Void) {
+        if capturedError != nil { return }
+        do {
+            try body()
+        } catch {
+            if record(error) { onError() }
+        }
+    }
+
+    public mutating func take() -> (any Error & Sendable)? {
+        let out = capturedError
+        capturedError = nil
+        return out
+    }
+
+    /// Returns whether `mode` is a nested run-loop mode (e.g. `NSEventTrackingRunLoopMode`).
+    public static func isNestedRunLoopMode(_ mode: String?) -> Bool {
+        guard let mode else { return false }
+        return mode != "kCFRunLoopDefaultMode"
+    }
+
+    #if os(macOS)
+    public static func nestedRunLoopMode() -> String? {
+        guard let cfMode = CFRunLoopCopyCurrentMode(CFRunLoopGetMain()) else { return nil }
+        let name = cfMode.rawValue as String
+        return isNestedRunLoopMode(name) ? name : nil
+    }
+    #endif
 }

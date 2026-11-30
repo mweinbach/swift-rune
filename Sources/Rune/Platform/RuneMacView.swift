@@ -109,7 +109,8 @@ public final class RuneMacView<State>: NSView {
         rt.tabVisitsControls = appBuilder.tabVisitsControlsEnabled
         rt.nativeHelp = true
         rt.fitHeight = appBuilder.isFitContentHeight
-        rt.readSystemContrastSettings()
+        rt.setSupportedWindowBackdrops(MacOSBackdropBridge.supportedBackdrops)
+        _ = rt.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
         rt.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
 
         let renderer = try MetalRenderer()
@@ -133,7 +134,13 @@ public final class RuneMacView<State>: NSView {
             surfaceMeter: meter,
             devStatsReceiver: appBuilder.devStatsReceiver,
             chrome: appBuilder.chromeStyle,
-            titlebar: appBuilder.customTitlebar
+            titlebar: appBuilder.customTitlebar,
+            colorSpace: appBuilder.macosWindowValue.colorSpace,
+            wideColor: appBuilder.wideColorEnabled,
+            vsync: appBuilder.vsyncEnabled,
+            frameLatency: UInt8(clamping: appBuilder.frameLatencyValue ?? 3),
+            resizeAnchor: appBuilder.resizeAnchorValue,
+            acceptsFirstMouseFlag: appBuilder.macosWindowValue.acceptsFirstMouse ?? false
         )
         host.autoresizingMask = [.width, .height]
 
@@ -152,7 +159,7 @@ public final class RuneMacView<State>: NSView {
         let forcedReducedMotion = parsed.reducedMotion
         self.systemObserver = MacOSSystemObserver { [weak rt, weak host] in
             guard let rt else { return }
-            rt.readSystemAccessibilitySettings(forceReducedMotion: forcedReducedMotion)
+            _ = rt.syncHostSystemPreferences(forceReducedMotion: forcedReducedMotion)
             rt.markNeedsCommit()
             host?.requestRender()
         }

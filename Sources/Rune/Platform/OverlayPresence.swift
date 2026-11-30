@@ -936,6 +936,19 @@ public final class OverlayPointerState {
         resolvedInput != .none || followPointer || isCaptured
     }
 
+    /// Whether a `.regions` overlay actually needs active pointer polling (`#1507`):
+    /// empty hit regions with no active capture or pointer-follow need no polling.
+    public var wantsPointerPolling: Bool {
+        switch resolvedInput {
+        case .none, .legacy:
+            return followPointer || isCaptured
+        case .all:
+            return true
+        case .regions:
+            return !regions.isEmpty || followPointer || isCaptured || inside
+        }
+    }
+
     public var deadline: Double? {
         hold.deadline
     }
@@ -1062,4 +1075,517 @@ public final class OverlayPointerState {
         recoveredRelease = nil
         matched = false
     }
+}
+
+// MARK: - Overlay Content Sizing (`overlay/sizing.rs`, #2317, #2321, #2335)
+
+extension ContentSizing {
+    public var isFixed: Bool { self == .fixed }
+    public var fitsWidth: Bool { self == .fit || self == .fitWidth }
+    public var fitsHeight: Bool { self == .fit || self == .fitHeight }
+    public var fitsAny: Bool { self != .fixed }
+}
+
+/// Configured content-sizing mode and optional logical-point bounds (`overlay/sizing.rs::SizingConfig`).
+public struct OverlaySizingConfig: Equatable, Sendable {
+    public var mode: ContentSizing
+    public var minSize: (Float, Float)?
+    public var maxSize: (Float, Float)?
+
+    public init(
+        mode: ContentSizing = .fixed,
+        minSize: (Float, Float)? = nil,
+        maxSize: (Float, Float)? = nil
+    ) {
+        self.mode = mode
+        self.minSize = minSize
+        self.maxSize = maxSize
+    }
+
+    public static func == (lhs: OverlaySizingConfig, rhs: OverlaySizingConfig) -> Bool {
+        lhs.mode == rhs.mode &&
+            lhs.minSize?.0 == rhs.minSize?.0 &&
+            lhs.minSize?.1 == rhs.minSize?.1 &&
+            lhs.maxSize?.0 == rhs.maxSize?.0 &&
+            lhs.maxSize?.1 == rhs.maxSize?.1
+    }
+}
+
+/// Pure content-sizing clamping, rounding, and Wayland async-configure helpers (`overlay/sizing.rs`).
+public enum OverlaySizing {
+    public static let defaultMaxPhysDim: UInt32 = 8192
+
+    /// Rounds a logical-point dimension up to whole physical pixels at `scale`.
+    public static func ceilLogicalToPixels(points: Float, scale: Float) -> Float {
+        let s = (scale.isFinite && scale > 0) ? scale : 1.0
+        let p = (points.isFinite && points > 0) ? points : 0.0
+        return (p * s).rounded(.up) / s
+    }
+
+    /// Computes effective logical-point `(min, max)` bounds clamped to `workArea` and `maxPhysDim / scale`.
+    public static func effectiveBounds(
+        config: OverlaySizingConfig,
+        workArea: (Float, Float)?,
+        scale: Float,
+        maxPhysDim: UInt32 = defaultMaxPhysDim
+    ) -> ((Float, Float), (Float, Float)) {
+        let s = (scale.isFinite && scale > 0) ? scale : 1.0
+        let physMax = max(1.0, Float(max(1, maxPhysDim)) / s)
+        func cap(_ limit: Float, _ opt: Float?) -> Float {
+            if let v = opt, v.isFinite, v > 0 { return min(limit, v) }
+            return limit
+        }
+        var maxW = cap(physMax, workArea?.0)
+        var maxH = cap(physMax, workArea?.1)
+        maxW = max(1.0, cap(maxW, config.maxSize?.0))
+        maxH = max(1.0, cap(maxH, config.maxSize?.1))
+
+        func cleanMin(_ opt: Float?, _ hi: Float) -> Float {
+            if let v = opt, v.isFinite, v > 0 { return min(max(v, 1.0), hi) }
+            return min(1.0, hi)
+        }
+        let minW = cleanMin(config.minSize?.0, maxW)
+        let minH = cleanMin(config.minSize?.1, maxH)
+        return ((minW, minH), (maxW, maxH))
+    }
+
+    /// Root `(min, max)` layout constraints for Taffy (`layout_limits`).
+    public static func layoutLimits(
+        config: OverlaySizingConfig,
+        workArea: (Float, Float)?,
+        scale: Float,
+        maxPhysDim: UInt32 = defaultMaxPhysDim
+    ) -> ((Float, Float)?, (Float, Float)?) {
+        if config.mode.isFixed { return (nil, nil) }
+        let (lo, hi) = effectiveBounds(config: config, workArea: workArea, scale: scale, maxPhysDim: maxPhysDim)
+        return (lo, hi)
+    }
+
+    /// Resolves the final logical overlay size `(width, height)` (`resolve_content_size`).
+    public static func resolveContentSize(
+        config: OverlaySizingConfig,
+        placement: OverlayPlacement?,
+        fixedSize: (Float, Float),
+        measured: (Float, Float),
+        workArea: (Float, Float)?,
+        scale: Float,
+        maxPhysDim: UInt32 = defaultMaxPhysDim
+    ) -> (Float, Float) {
+        if case .fullDisplay = placement {
+            let full = workArea ?? fixedSize
+            return (max(1.0, full.0), max(1.0, full.1))
+        }
+        let base: (Float, Float)
+        if case let .rect(rect) = placement {
+            base = (max(1.0, rect.width), max(1.0, rect.height))
+        } else {
+            base = (max(1.0, fixedSize.0), max(1.0, fixedSize.1))
+        }
+        if config.mode.isFixed {
+            return base
+        }
+        let (lo, hi) = effectiveBounds(config: config, workArea: workArea, scale: scale, maxPhysDim: maxPhysDim)
+        func fitAxis(_ v: Float, _ minVal: Float, _ maxVal: Float) -> Float {
+            min(max(ceilLogicalToPixels(points: v, scale: scale), minVal), maxVal)
+        }
+        let w = config.mode.fitsWidth ? fitAxis(measured.0, lo.0, hi.0) : base.0
+        let h = config.mode.fitsHeight ? fitAxis(measured.1, lo.1, hi.1) : base.1
+        return (max(1.0, w), max(1.0, h))
+    }
+
+    /// Whether `next` differs materially from `current` at backing `scale` (`size_changed`).
+    public static func sizeChanged(
+        current: (Float, Float),
+        next: (Float, Float),
+        scale: Float
+    ) -> Bool {
+        let s = (scale.isFinite && scale > 0) ? scale : 1.0
+        let curPx = (Int64((current.0 * s).rounded()), Int64((current.1 * s).rounded()))
+        let nxtPx = (Int64((next.0 * s).rounded()), Int64((next.1 * s).rounded()))
+        return curPx != nxtPx || abs(current.0 - next.0) > 1e-3 || abs(current.1 - next.1) > 1e-3
+    }
+
+    /// Local rect preserving `(x, y)` on `OverlayPlacement.rect` while substituting fitted axes (`local_rect_for`).
+    public static func localRectFor(
+        at: OverlayGeometry.Placement,
+        placement: OverlayPlacement?,
+        area: Vec2,
+        sizing: ContentSizing
+    ) -> [Float] {
+        if case let .rect(rect) = placement {
+            let w = sizing.fitsWidth ? max(1.0, at.size.x) : max(1.0, rect.width)
+            let h = sizing.fitsHeight ? max(1.0, at.size.y) : max(1.0, rect.height)
+            return [rect.x, rect.y, w, h]
+        }
+        return OverlayGeometry.localRect(at: at, placement: placement, area: area)
+    }
+
+    /// Selects the physical pixel bounds capping fitted axes (`target_area_px`).
+    public static func targetAreaPx(
+        placement: OverlayPlacement?,
+        displaySize: (UInt32, UInt32),
+        workAreaSize: (UInt32, UInt32)?
+    ) -> (UInt32, UInt32) {
+        switch placement {
+        case .fullDisplay, .rect:
+            return displaySize
+        case .edge, .edgeAligned, nil:
+            return workAreaSize ?? displaySize
+        }
+    }
+}
+
+/// Wayland layer-shell asynchronous content-driven resize state machine (`overlay/sizing.rs::WaylandResize`).
+public enum WaylandOverlayResize: Equatable, Sendable {
+    case ready
+    case pendingConfigure(width: UInt32, height: UInt32)
+
+    public enum Event: Equatable, Sendable {
+        case requestResize(width: UInt32, height: UInt32)
+        case configured(width: UInt32, height: UInt32)
+        case reset
+    }
+
+    public enum Effect: Equatable, Sendable {
+        case commitAndHold(width: UInt32, height: UInt32)
+        case applyConfigured(width: UInt32, height: UInt32)
+    }
+
+    public var isPending: Bool {
+        if case .pendingConfigure = self { return true }
+        return false
+    }
+
+    @discardableResult
+    public mutating func step(_ event: Event) -> [Effect] {
+        switch (self, event) {
+        case (_, .reset):
+            self = .ready
+            return []
+        case (.ready, .requestResize(let w, let h)):
+            let cw = max(1, w), ch = max(1, h)
+            self = .pendingConfigure(width: cw, height: ch)
+            return [.commitAndHold(width: cw, height: ch)]
+        case (.pendingConfigure(let curW, let curH), .requestResize(let w, let h)):
+            let cw = max(1, w), ch = max(1, h)
+            if cw == curW && ch == curH { return [] }
+            self = .pendingConfigure(width: cw, height: ch)
+            return [.commitAndHold(width: cw, height: ch)]
+        case (_, .configured(let w, let h)):
+            self = .ready
+            return [.applyConfigured(width: w, height: h)]
+        }
+    }
+}
+
+// MARK: - Overlay afterHidden State Machine (`overlay/after_hidden.rs`, #2508)
+
+public enum OverlayAfterHiddenPhase: Equatable, Sendable {
+    case idle
+    case waitingForHide
+    case waitingSync
+    case waitingNextTurn
+    case readyToRun
+}
+
+public enum OverlayAfterHiddenEvent: Equatable, Sendable {
+    case queued(hidden: Bool, usesSync: Bool)
+    case shown
+    case hidden(usesSync: Bool, surfaceDestroyed: Bool)
+    case newTurn
+    case syncAnswered
+    case syncFailed
+    case aboutToWaitHidden
+    case cancel
+}
+
+public enum OverlayAfterHiddenEffect: Equatable, Sendable {
+    case startSync
+    case cancelSync
+    case wake
+    case runCallbacks
+    case dropCallbacks
+}
+
+/// Pure transition function for `OverlayHandle.afterHidden` (`overlay/after_hidden.rs::step`, `#2508`).
+@discardableResult
+public func stepOverlayAfterHidden(
+    phase: inout OverlayAfterHiddenPhase,
+    event: OverlayAfterHiddenEvent
+) -> [OverlayAfterHiddenEffect] {
+    switch (phase, event) {
+    case (.idle, .queued(hidden: false, usesSync: _)),
+         (.waitingForHide, .queued(hidden: false, usesSync: _)):
+        phase = .waitingForHide
+        return []
+    case (.idle, .queued(hidden: true, usesSync: true)),
+         (.waitingForHide, .queued(hidden: true, usesSync: true)):
+        phase = .waitingSync
+        return [.startSync]
+    case (.idle, .queued(hidden: true, usesSync: false)),
+         (.waitingForHide, .queued(hidden: true, usesSync: false)):
+        phase = .waitingNextTurn
+        return [.wake]
+    case (.waitingSync, .queued(hidden: true, usesSync: _)):
+        return []
+    case (.waitingSync, .queued(hidden: false, usesSync: _)):
+        phase = .waitingForHide
+        return [.cancelSync]
+    case (.waitingNextTurn, .queued(hidden: true, usesSync: _)),
+         (.readyToRun, .queued(hidden: true, usesSync: _)):
+        return []
+    case (.waitingNextTurn, .queued(hidden: false, usesSync: _)),
+         (.readyToRun, .queued(hidden: false, usesSync: _)):
+        phase = .waitingForHide
+        return []
+
+    case (.idle, .shown):
+        return []
+    case (.waitingSync, .shown):
+        phase = .waitingForHide
+        return [.cancelSync]
+    case (.waitingForHide, .shown), (.waitingNextTurn, .shown), (.readyToRun, .shown):
+        phase = .waitingForHide
+        return []
+
+    case (.idle, .hidden):
+        return []
+    case (.waitingForHide, .hidden(usesSync: true, surfaceDestroyed: _)):
+        phase = .waitingSync
+        return [.startSync]
+    case (.waitingForHide, .hidden(usesSync: false, surfaceDestroyed: _)):
+        phase = .waitingNextTurn
+        return [.wake]
+    case (.waitingSync, .hidden(usesSync: true, surfaceDestroyed: true)):
+        return [.startSync]
+    case (.waitingSync, .hidden(usesSync: true, surfaceDestroyed: false)):
+        return []
+    case (.waitingSync, .hidden(usesSync: false, surfaceDestroyed: _)):
+        phase = .waitingNextTurn
+        return [.cancelSync, .wake]
+    case (.waitingNextTurn, .hidden(usesSync: true, surfaceDestroyed: _)),
+         (.readyToRun, .hidden(usesSync: true, surfaceDestroyed: _)):
+        phase = .waitingSync
+        return [.startSync]
+    case (.waitingNextTurn, .hidden(usesSync: false, surfaceDestroyed: _)):
+        return []
+    case (.readyToRun, .hidden(usesSync: false, surfaceDestroyed: _)):
+        phase = .waitingNextTurn
+        return [.wake]
+
+    case (.waitingNextTurn, .newTurn):
+        phase = .readyToRun
+        return []
+    case (_, .newTurn):
+        return []
+
+    case (.waitingSync, .syncAnswered):
+        phase = .idle
+        return [.runCallbacks]
+    case (_, .syncAnswered):
+        return []
+
+    case (.waitingSync, .syncFailed):
+        phase = .idle
+        return [.cancelSync, .dropCallbacks]
+    case (_, .syncFailed):
+        return []
+
+    case (.readyToRun, .aboutToWaitHidden):
+        phase = .idle
+        return [.runCallbacks]
+    case (_, .aboutToWaitHidden):
+        return []
+
+    case (.idle, .cancel):
+        return []
+    case (.waitingSync, .cancel):
+        phase = .idle
+        return [.cancelSync, .dropCallbacks]
+    case (.waitingForHide, .cancel), (.waitingNextTurn, .cancel), (.readyToRun, .cancel):
+        phase = .idle
+        return [.dropCallbacks]
+    }
+}
+
+// MARK: - Overlay Pointer Injection & Ownership (`overlay/pointer_inject.rs`, #2325, #2332)
+
+/// Cross-thread pointer event injected via `OverlayHandle.sendPointer` (`rune::PointerInput`).
+public enum OverlayPointerInput: Equatable, Sendable {
+    case move(x: Float, y: Float, mods: Mods = .none)
+    case down(x: Float, y: Float, button: PointerButton = .primary, mods: Mods = .none)
+    case up(x: Float, y: Float, button: PointerButton = .primary, mods: Mods = .none)
+    case wheel(x: Float, y: Float, deltaX: Float, deltaY: Float, mods: Mods = .none)
+    case leave
+    case cancel
+
+    public var isFinite: Bool {
+        switch self {
+        case .move(let x, let y, _), .down(let x, let y, _, _), .up(let x, let y, _, _):
+            return x.isFinite && y.isFinite
+        case .wheel(let x, let y, let dx, let dy, _):
+            return x.isFinite && y.isFinite && dx.isFinite && dy.isFinite
+        case .leave, .cancel:
+            return true
+        }
+    }
+}
+
+/// Bounded 128-entry ring buffer coalescing consecutive moves and preserving down/up pairs on overflow.
+public struct OverlayPointerQueue: Sendable {
+    public static let maxQueued: Int = 128
+
+    private var items: [OverlayPointerInput] = []
+
+    public init() {}
+
+    public var count: Int { items.count }
+    public var isEmpty: Bool { items.isEmpty }
+
+    /// Queues `event` if finite. Returns `true` when transitioning from empty to non-empty.
+    @discardableResult
+    public mutating func push(_ event: OverlayPointerInput) -> Bool {
+        guard event.isFinite else { return false }
+        let wasEmpty = items.isEmpty
+        if case .move = event, let last = items.last, case .move = last {
+            items[items.count - 1] = event
+            return false
+        }
+        if items.count >= Self.maxQueued {
+            if let oldestMove = items.firstIndex(where: { if case .move = $0 { return true }; return false }) {
+                items.remove(at: oldestMove)
+            } else {
+                items.removeFirst()
+            }
+        }
+        items.append(event)
+        return wasEmpty
+    }
+
+    public mutating func drain() -> [OverlayPointerInput] {
+        guard !items.isEmpty else { return [] }
+        let out = items
+        items.removeAll(keepingCapacity: true)
+        return out
+    }
+
+    public mutating func clear() {
+        items.removeAll(keepingCapacity: true)
+    }
+}
+
+public enum OverlayInputSource: Equatable, Sendable {
+    case native
+    case injected
+}
+
+public enum OverlayOwnershipEvent: Equatable, Sendable {
+    case move(OverlayInputSource)
+    case down(source: OverlayInputSource, button: PointerButton)
+    case up(source: OverlayInputSource, button: PointerButton)
+    case wheel(OverlayInputSource)
+    case leave(OverlayInputSource)
+    case cancel(OverlayInputSource)
+    case reset
+}
+
+public enum OverlayOwnershipEffect: Equatable, Sendable {
+    case dispatch
+    case cancelCapture
+}
+
+/// Interleaving ownership between native OS pointer input and `OverlayHandle.sendPointer` (`PointerOwnership`).
+public enum OverlayPointerOwnership: Equatable, Sendable {
+    case idle
+    case hovering(OverlayInputSource)
+    case captured(owner: OverlayInputSource, buttons: UInt8)
+
+    public static func buttonMask(_ button: PointerButton) -> UInt8 {
+        switch button {
+        case .primary: return 1 << 0
+        case .secondary: return 1 << 1
+        case .middle: return 1 << 2
+        case .back: return 1 << 3
+        case .forward: return 1 << 4
+        }
+    }
+
+    public var isInjected: Bool {
+        switch self {
+        case .hovering(.injected), .captured(owner: .injected, buttons: _): return true
+        default: return false
+        }
+    }
+
+    public var capturedByInjected: Bool {
+        if case .captured(owner: .injected, buttons: _) = self { return true }
+        return false
+    }
+
+    @discardableResult
+    public mutating func step(_ event: OverlayOwnershipEvent) -> [OverlayOwnershipEffect] {
+        switch (self, event) {
+        case (_, .reset):
+            self = .idle
+            return []
+        case (.idle, .move(let s)), (.hovering, .move(let s)),
+             (.idle, .wheel(let s)), (.hovering, .wheel(let s)):
+            self = .hovering(s)
+            return [.dispatch]
+        case (.captured(let owner, _), .move(let s)) where owner == s,
+             (.captured(let owner, _), .wheel(let s)) where owner == s:
+            return [.dispatch]
+        case (.captured, .move), (.captured, .wheel):
+            return []
+        case (.idle, .down(let s, let btn)), (.hovering, .down(let s, let btn)):
+            self = .captured(owner: s, buttons: Self.buttonMask(btn))
+            return [.dispatch]
+        case (.captured(let owner, let buttons), .down(let s, let btn)) where owner == s:
+            self = .captured(owner: owner, buttons: buttons | Self.buttonMask(btn))
+            return [.dispatch]
+        case (.captured, .down):
+            return []
+        case (.captured(let owner, let buttons), .up(let s, let btn)) where owner == s:
+            let remaining = buttons & ~Self.buttonMask(btn)
+            self = remaining == 0 ? .hovering(s) : .captured(owner: owner, buttons: remaining)
+            return [.dispatch]
+        case (.captured, .up):
+            return []
+        case (.idle, .up(let s, _)), (.hovering, .up(let s, _)):
+            self = .hovering(s)
+            return [.dispatch]
+        case (.idle, .leave):
+            return [.dispatch]
+        case (.hovering(let owner), .leave(let s)) where owner == s:
+            self = .idle
+            return [.dispatch]
+        case (.hovering, .leave):
+            return []
+        case (.captured(let owner, _), .leave(let s)) where owner == s:
+            return [.dispatch]
+        case (.captured, .leave):
+            return []
+        case (.idle, .cancel):
+            return [.cancelCapture]
+        case (.hovering(let owner), .cancel(let s)) where owner == s,
+             (.captured(let owner, _), .cancel(let s)) where owner == s:
+            self = .idle
+            return [.cancelCapture]
+        case (.hovering, .cancel), (.captured, .cancel):
+            return []
+        }
+    }
+}
+
+/// Converts physical desktop screen pixels into overlay-local logical points (`overlay/pointer_inject.rs::screen_to_local`, `#2332`).
+public func overlayScreenToLocal(
+    transform: ((Int32, Int32), Float)?,
+    screenPx: (Int32, Int32)
+) -> (Float, Float)? {
+    guard let (origin, scale) = transform, scale.isFinite, scale > 0 else { return nil }
+    let dx = (Double(screenPx.0) - Double(origin.0)) / Double(scale)
+    let dy = (Double(screenPx.1) - Double(origin.1)) / Double(scale)
+    let x = Float(dx)
+    let y = Float(dy)
+    return (x.isFinite && y.isFinite) ? (x, y) : nil
 }

@@ -74,7 +74,7 @@ public enum IOSApp {
         )
         runtime.recordEvents = false
         runtime.urlOpener.headless = false
-        runtime.readSystemContrastSettings()
+        _ = runtime.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
         let controller = try RuneIOSViewController(
             runtime: runtime,
             timeScale: parsed.timeScale,
@@ -226,6 +226,13 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
         #if canImport(Metal) && canImport(QuartzCore)
         if let metalLayer = self.layer as? CAMetalLayer, let gpu = metalRenderer {
+            metalLayer.actions = [
+                "contentsScale": NSNull(),
+                "bounds": NSNull(),
+                "position": NSNull(),
+                "contents": NSNull(),
+                "drawableSize": NSNull(),
+            ]
             metalLayer.device = gpu.device
             metalLayer.pixelFormat = runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
             // Backdrop and custom compositor passes sample the drawable texture.
@@ -522,14 +529,20 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     private func updateSafeArea() {
         let insets = safeAreaInsets
         var bottom = insets.bottom
+        var keyboardInset: CGFloat = 0
         #if os(iOS)
         // The default guide tracks a docked keyboard and returns to the bottom safe area when hidden.
         let keyboard = keyboardLayoutGuide.layoutFrame
         if !keyboard.isEmpty, bounds.intersects(keyboard) {
-            bottom = max(bottom, bounds.maxY - max(bounds.minY, keyboard.minY))
+            let overlap = max(0, bounds.maxY - max(bounds.minY, keyboard.minY))
+            keyboardInset = overlap
+            bottom = max(bottom, overlap)
         }
         #endif
-        if runtime.setSafeAreaInsets(SIMD4(Float(insets.top), Float(insets.right), Float(bottom), Float(insets.left))) {
+        let prevKeyboard = runtime.keyboardInset()
+        runtime.setKeyboardInset(Float(keyboardInset))
+        let safeChanged = runtime.setSafeAreaInsets(SIMD4(Float(insets.top), Float(insets.right), Float(bottom), Float(insets.left)))
+        if safeChanged || abs(prevKeyboard - runtime.keyboardInset()) > 0.5 {
             invalidateFrame()
         }
     }
@@ -540,8 +553,10 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     public func syncAppearance() {
-        guard respectSystemAppearance else { return }
-        runtime.systemDark = (traitCollection.userInterfaceStyle == .dark)
+        _ = runtime.syncHostSystemPreferences()
+        if respectSystemAppearance {
+            runtime.systemDark = (traitCollection.userInterfaceStyle == .dark)
+        }
         invalidateFrame()
     }
 

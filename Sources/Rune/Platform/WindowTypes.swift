@@ -55,6 +55,11 @@ public struct DisplayInfo: Equatable, Sendable {
 
     /// `(x, y, width, height)` in the native global top-left coordinate space.
     public var nativeBounds: [Double] {
+        #if os(macOS)
+        if case .macOS(let displayId) = nativeId {
+            return DesktopDisplays.bounds(for: displayId)
+        }
+        #endif
         let divisor: Double
         if case .wayland = nativeId {
             divisor = max(scale, 0.001)
@@ -67,6 +72,49 @@ public struct DisplayInfo: Equatable, Sendable {
             Double(size.0) / divisor,
             Double(size.1) / divisor,
         ]
+    }
+
+    /// Usable work area as `(origin, size)` in physical desktop pixels (`Display::work_area`, `#2714`).
+    public func workArea() -> ((Int32, Int32), (UInt32, UInt32)) {
+        #if os(macOS)
+        if case .macOS(let displayId) = nativeId, Thread.isMainThread {
+            if let work = MainActor.assumeIsolated({ DesktopDisplays.workArea(for: displayId) }) {
+                return work
+            }
+        }
+        #endif
+        return (position, size)
+    }
+
+    /// Whether this display can represent wide-gamut colors (Display P3) (`Display::wide_color`, `#2087`).
+    public func wideColor() -> Bool {
+        #if os(macOS)
+        if case .macOS(let displayId) = nativeId, Thread.isMainThread {
+            return MainActor.assumeIsolated { DesktopDisplays.wideColor(for: displayId) }
+        }
+        #endif
+        return false
+    }
+
+    /// Converts an AppKit bottom-up `NSScreen.visibleFrame` rectangle `[x, y, w, h]` into top-down
+    /// physical desktop pixels matching `DisplayInfo.position` / `DisplayInfo.size`.
+    public static func macOSVisibleFrameToWorkArea(
+        primaryHeight: Double,
+        visibleFrame: [Double],
+        scale: Double
+    ) -> ((Int32, Int32), (UInt32, UInt32)) {
+        guard visibleFrame.count >= 4 else { return ((0, 0), (0, 0)) }
+        let s = (scale > 0 && scale.isFinite) ? scale : 1.0
+        let vx = visibleFrame[0]
+        let vy = visibleFrame[1]
+        let vw = max(0.0, visibleFrame[2])
+        let vh = max(0.0, visibleFrame[3])
+        let topY = primaryHeight - vy - vh
+        let x = Int32((vx * s).rounded())
+        let y = Int32((topY * s).rounded())
+        let w = UInt32(max(0.0, (vw * s).rounded()))
+        let h = UInt32(max(0.0, (vh * s).rounded()))
+        return ((x, y), (w, h))
     }
 
     public static func == (lhs: DisplayInfo, rhs: DisplayInfo) -> Bool {
@@ -128,6 +176,8 @@ public struct WindowPlacement: Equatable, Sendable {
     public var fullScreen: Bool
     public var restore: ((Int32, Int32), (UInt32, UInt32))?
     public var display: ((Int32, Int32), (UInt32, UInt32))?
+    /// Usable work area of the window's display in physical desktop pixels (`#2714`).
+    public var workArea: ((Int32, Int32), (UInt32, UInt32))?
 
     public init(
         position: (Int32, Int32) = (0, 0),
@@ -138,7 +188,8 @@ public struct WindowPlacement: Equatable, Sendable {
         minimized: Bool = false,
         fullScreen: Bool = false,
         restore: ((Int32, Int32), (UInt32, UInt32))? = nil,
-        display: ((Int32, Int32), (UInt32, UInt32))? = nil
+        display: ((Int32, Int32), (UInt32, UInt32))? = nil,
+        workArea: ((Int32, Int32), (UInt32, UInt32))? = nil
     ) {
         self.position = position
         self.contentPosition = contentPosition
@@ -149,6 +200,29 @@ public struct WindowPlacement: Equatable, Sendable {
         self.fullScreen = fullScreen
         self.restore = restore
         self.display = display
+        self.workArea = workArea
+    }
+
+    /// Frame top-left in logical desktop points (`position / scale`) (`WindowPlacement::logical_position`).
+    public func logicalPosition() -> (Double, Double) {
+        let s = (scale > 0 && scale.isFinite) ? scale : 1.0
+        return (Double(position.0) / s, Double(position.1) / s)
+    }
+
+    /// Content size in logical points (`contentSize / scale`) (`WindowPlacement::logical_content_size`).
+    public func logicalContentSize() -> (Float, Float) {
+        let s = (scale > 0 && scale.isFinite) ? scale : 1.0
+        return (Float(Double(contentSize.0) / s), Float(Double(contentSize.1) / s))
+    }
+
+    /// Usable work area in logical desktop points (`workArea / scale`) (`WindowPlacement::logical_work_area`).
+    public func logicalWorkArea() -> ((Double, Double), (Float, Float))? {
+        guard let wa = workArea else { return nil }
+        let s = (scale > 0 && scale.isFinite) ? scale : 1.0
+        return (
+            (Double(wa.0.0) / s, Double(wa.0.1) / s),
+            (Float(Double(wa.1.0) / s), Float(Double(wa.1.1) / s))
+        )
     }
 
     public static func == (lhs: WindowPlacement, rhs: WindowPlacement) -> Bool {
@@ -166,7 +240,302 @@ public struct WindowPlacement: Equatable, Sendable {
             lhs.display?.0.0 == rhs.display?.0.0 &&
             lhs.display?.0.1 == rhs.display?.0.1 &&
             lhs.display?.1.0 == rhs.display?.1.0 &&
-            lhs.display?.1.1 == rhs.display?.1.1
+            lhs.display?.1.1 == rhs.display?.1.1 &&
+            lhs.workArea?.0.0 == rhs.workArea?.0.0 &&
+            lhs.workArea?.0.1 == rhs.workArea?.0.1 &&
+            lhs.workArea?.1.0 == rhs.workArea?.1.0 &&
+            lhs.workArea?.1.1 == rhs.workArea?.1.1
+    }
+}
+
+/// Dirty-flagged coalescing watcher for `App.onPlacement` (`window/placement.rs::PlacementWatch`).
+public struct PlacementWatch: Sendable {
+    public private(set) var isDirty: Bool = false
+    public private(set) var last: WindowPlacement? = nil
+
+    public init() {}
+
+    public mutating func markDirty() {
+        isDirty = true
+    }
+
+    /// Samples only when opted in (`watches`) and marked dirty (or `forceDirty`).
+    /// Returns `nil` when unchanged from `last`.
+    public mutating func pollIfWatched(
+        watches: Bool,
+        forceDirty: Bool = false,
+        sample: () -> WindowPlacement?
+    ) -> WindowPlacement? {
+        guard watches else {
+            isDirty = false
+            return nil
+        }
+        guard isDirty || forceDirty else { return nil }
+        isDirty = false
+        guard let current = sample() else { return nil }
+        if last == current { return nil }
+        last = current
+        return current
+    }
+}
+
+/// Deduplicating geometry watcher for `App.onWindowGeometry` (`window/geometry.rs::GeometryWatch`).
+public struct GeometryWatch: Sendable {
+    public private(set) var last: WindowGeometry? = nil
+
+    public init() {}
+
+    /// Always reports on `initial`, otherwise only when different from `last`.
+    public mutating func observe(_ sample: WindowGeometry, initial: Bool) -> WindowGeometry? {
+        if !initial, last == sample { return nil }
+        last = sample
+        return sample
+    }
+
+    public mutating func sampleIfWatched(
+        watches: Bool,
+        initial: Bool,
+        sample: () -> WindowGeometry
+    ) -> WindowGeometry? {
+        guard watches else { return nil }
+        return observe(sample(), initial: initial)
+    }
+}
+
+// MARK: - Runtime Window Size Limits, Aspect Ratio, Document State, & Collection Behavior
+
+/// Normalized runtime content size limits (`window/spec/limits.rs::WindowSizeLimits`, `#2876`).
+public struct WindowSizeLimits: Equatable, Sendable {
+    public var min: (Float, Float)
+    public var max: (Float, Float)?
+
+    public init(min: (Float, Float)?, max: (Float, Float)?) {
+        func cleanMin(_ v: Float) -> Float {
+            (v.isFinite && v > 0) ? v : 0
+        }
+        var m = min.map { (cleanMin($0.0), cleanMin($0.1)) } ?? (0, 0)
+        let cleanedMax: (Float, Float)? = max.flatMap { w, h in
+            (w.isFinite && h.isFinite && w > 0 && h > 0) ? (w, h) : nil
+        }
+        if let cm = cleanedMax {
+            m = (Swift.min(m.0, cm.0), Swift.min(m.1, cm.1))
+        }
+        self.min = m
+        self.max = cleanedMax
+    }
+
+    public var asTuple: ((Float, Float), (Float, Float)?) {
+        (min, max)
+    }
+
+    public func apply(to options: inout WindowOptions) {
+        options.minSize = Vec2(min.0, min.1)
+        options.maxSize = max.map { Vec2($0.0, $0.1) }
+    }
+
+    public static func == (lhs: WindowSizeLimits, rhs: WindowSizeLimits) -> Bool {
+        lhs.min == rhs.min && lhs.max?.0 == rhs.max?.0 && lhs.max?.1 == rhs.max?.1
+    }
+}
+
+/// Ordered OS window size-limit update step (`window/spec/limits.rs::SizeLimitOp`).
+public enum SizeLimitOp: Equatable, Sendable {
+    case min(Float, Float)
+    case max((Float, Float)?)
+
+    public static func == (lhs: SizeLimitOp, rhs: SizeLimitOp) -> Bool {
+        switch (lhs, rhs) {
+        case (.min(let a, let b), .min(let c, let d)):
+            return a == c && b == d
+        case (.max(let a), .max(let b)):
+            return a?.0 == b?.0 && a?.1 == b?.1
+        default:
+            return false
+        }
+    }
+}
+
+/// Plans the minimal ordered sequence of min/max updates without ever leaving `min > max` in between
+/// (`window/spec/limits.rs::plan_size_limit_ops`, `#2876`).
+public func planSizeLimitOps(
+    prev: ((Float, Float), (Float, Float)?),
+    next: ((Float, Float), (Float, Float)?)
+) -> [SizeLimitOp] {
+    let (oldMin, oldMax) = prev
+    let (newMin, newMax) = next
+    let sameMin = oldMin == newMin
+    let sameMax = oldMax?.0 == newMax?.0 && oldMax?.1 == newMax?.1
+    if sameMin && sameMax { return [] }
+    if sameMax { return [.min(newMin.0, newMin.1)] }
+    if sameMin { return [.max(newMax)] }
+    let newMinExceedsOldMax = oldMax.map { newMin.0 > $0.0 || newMin.1 > $0.1 } ?? false
+    let newMaxBelowOldMin = newMax.map { $0.0 < oldMin.0 || $0.1 < oldMin.1 } ?? false
+    if newMinExceedsOldMax && newMaxBelowOldMin {
+        return [.max(nil), .min(newMin.0, newMin.1), .max(newMax)]
+    } else if newMinExceedsOldMax {
+        return [.max(newMax), .min(newMin.0, newMin.1)]
+    } else {
+        return [.min(newMin.0, newMin.1), .max(newMax)]
+    }
+}
+
+/// Normalizes a requested window content aspect ratio (`window/spec/options.rs::sanitize_aspect_ratio`, `#2878`).
+public func sanitizeAspectRatio(_ ratio: (Float, Float)?) -> (Float, Float)? {
+    guard let (w, h) = ratio else { return nil }
+    guard w.isFinite, h.isFinite, w > 0, h > 0, (Double(w) / Double(h)).isFinite else { return nil }
+    return (w, h)
+}
+
+/// Normalizes a represented-file path so empty paths clear it (`normalize_represented_file`, `#2007`).
+public func normalizeRepresentedFile(_ path: String?) -> String? {
+    guard let path, !path.isEmpty else { return nil }
+    return path
+}
+
+/// Derives a window title from a represented file path without touching the filesystem (`represented_file_title`).
+public func representedFileTitle(_ path: String?) -> String? {
+    guard let path, !path.isEmpty else { return nil }
+    let trimmed = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+    let last = (trimmed as NSString).lastPathComponent
+    return last.isEmpty ? path : last
+}
+
+/// Whether `path` explicitly indicates a directory via a trailing slash (`represented_path_is_dir`).
+public func representedPathIsDir(_ path: String) -> Bool {
+    path.hasSuffix("/")
+}
+
+/// Normalizes a per-window desktop application id (`normalize_app_id`).
+public func normalizeAppId(_ id: String?) -> String? {
+    guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return nil
+    }
+    return trimmed
+}
+
+/// Resolves effective desktop application id: per-window override wins over process id (`effective_app_id`).
+public func effectiveAppId(window: String?, process: String?) -> String? {
+    normalizeAppId(window) ?? normalizeAppId(process)
+}
+
+/// AppKit `NSWindow.CollectionBehavior` constants & sanitizer (`window/spec/options.rs`, `#2827`).
+public enum MacCollectionBehavior {
+    public static let canJoinAllSpaces: UInt = 1 << 0
+    public static let moveToActiveSpace: UInt = 1 << 1
+    public static let stationary: UInt = 1 << 4
+    public static let ignoresCycle: UInt = 1 << 6
+    public static let fullScreenAuxiliary: UInt = 1 << 8
+    public static let canJoinAllApplications: UInt = 1 << 18
+
+    /// Default behavior for non-launcher overlays: visible across all Spaces.
+    public static let overlayPanel: UInt =
+        canJoinAllSpaces | stationary | ignoresCycle | fullScreenAuxiliary | canJoinAllApplications
+
+    /// Default behavior for launcher panels: `moveToActiveSpace` without `canJoinAllSpaces` (`#2827`).
+    public static let launcherPanel: UInt =
+        moveToActiveSpace | stationary | ignoresCycle | fullScreenAuxiliary | canJoinAllApplications
+
+    /// Clears `canJoinAllSpaces` if combined with `moveToActiveSpace` so AppKit never raises `NSInvalidArgumentException`.
+    public static func sanitize(_ bits: UInt) -> UInt {
+        if (bits & canJoinAllSpaces) != 0 && (bits & moveToActiveSpace) != 0 {
+            return bits & ~canJoinAllSpaces
+        }
+        return bits
+    }
+
+    public enum RejoinAction: Equatable, Sendable {
+        case none
+        case orderOut
+        case resetAllSpaces(orderOut: Bool)
+    }
+
+    /// Decides what Space-rejoin action to run before `OrderIn` (`rejoin_spaces_action`).
+    public static func rejoinSpacesAction(
+        behavior: UInt,
+        visible: Bool,
+        onActiveSpace: Bool
+    ) -> RejoinAction {
+        let clean = sanitize(behavior)
+        if (clean & canJoinAllSpaces) != 0 {
+            if visible && onActiveSpace {
+                return .none
+            }
+            return .resetAllSpaces(orderOut: visible)
+        } else if (clean & moveToActiveSpace) != 0 && visible && !onActiveSpace {
+            return .orderOut
+        }
+        return .none
+    }
+}
+
+extension MacWindowOptions {
+    /// Effective AppKit `CollectionBehavior` bit mask for a non-activating panel.
+    public var panelCollectionBehavior: UInt {
+        if let explicit = collectionBehavior {
+            return MacCollectionBehavior.sanitize(explicit)
+        }
+        return launcher ? MacCollectionBehavior.launcherPanel : MacCollectionBehavior.overlayPanel
+    }
+
+    /// Sanitized explicit AppKit `CollectionBehavior` override for an ordinary window, if set.
+    public var windowCollectionBehavior: UInt? {
+        collectionBehavior.map { MacCollectionBehavior.sanitize($0) }
+    }
+
+    public func withPortableExclude(_ portable: Bool?) -> MacWindowOptions {
+        guard let portable else { return self }
+        var copy = self
+        copy.excludeFromCapture = portable
+        return copy
+    }
+
+    public func withRuntimeDocument(
+        representedFile runtimeFile: String??,
+        documentEdited runtimeEdited: Bool?
+    ) -> MacWindowOptions {
+        var copy = self
+        if let runtimeFile {
+            copy.representedFile = normalizeRepresentedFile(runtimeFile)
+        }
+        if let runtimeEdited {
+            copy.documentEdited = runtimeEdited
+        }
+        return copy
+    }
+}
+
+extension ResizeAnchor {
+    public var pinsRight: Bool {
+        self == .topRight || self == .right || self == .bottomRight
+    }
+
+    public var centersX: Bool {
+        self == .top || self == .center || self == .bottom
+    }
+
+    public var pinsBottom: Bool {
+        self == .bottomLeft || self == .bottom || self == .bottomRight
+    }
+
+    public var centersY: Bool {
+        self == .left || self == .center || self == .right
+    }
+
+    public var verticalFraction: Float {
+        if pinsBottom { return 1.0 }
+        if centersY { return 0.5 }
+        return 0.0
+    }
+}
+
+extension ResizeEdge {
+    public var cursor: Cursor {
+        switch self {
+        case .north, .south: return .resizeNs
+        case .east, .west: return .resizeEw
+        case .northWest, .southEast: return .resizeNwse
+        case .northEast, .southWest: return .resizeNesw
+        }
     }
 }
 
@@ -298,6 +667,272 @@ public extension SurfaceStats {
 
     init(redraws: UInt64 = 0, presents: UInt64 = 0, failedDrawables: UInt64 = 0, loopTurns: UInt64 = 0) {
         self.init(totals: SurfaceCounts(redraws: redraws, presents: presents, outdated: failedDrawables, turns: loopTurns))
+    }
+}
+
+/// Extended Wave 1B requests delivered via `WindowHandle` without altering the frozen
+/// `WindowHandleRequest` enum switched on by Linux/Win32 hosts (`window/handle.rs`).
+public enum WindowHandleExtendedRequest: Equatable, Sendable {
+    case activate(token: String?)
+    case setLogicalPosition(x: Double, y: Double)
+    case setExcludeFromCapture(Bool)
+    case setColorScheme(ColorScheme)
+    case setWindowBackdrop(WindowBackdrop)
+    case setResizeAnchor(ResizeAnchor)
+    case setSizeLimits(WindowSizeLimits)
+    case setAspectRatio(width: Float, height: Float)
+    case clearAspectRatio
+    case setFullScreen(Bool)
+    case placeDisplay(DisplayTarget, OverlayPlacement)
+}
+
+/// Thread-safe side-table backing Wave 1B `WindowHandle` extensions without editing frozen `FrameStatsAndEncoded.swift`.
+internal final class WindowHandleExtensionStore: @unchecked Sendable {
+    static let shared = WindowHandleExtensionStore()
+
+    private final class Entry {
+        weak var handle: WindowHandle?
+        var displayProvider: (@Sendable () -> DisplayInfo?)?
+        var scaleProvider: (@Sendable () -> Double?)?
+        var hideNowHandler: (@Sendable () -> Void)?
+        var extendedDispatch: (@Sendable (WindowHandleExtendedRequest) -> Void)?
+        var queuedExtended: [WindowHandleExtendedRequest] = []
+        var startupActivationToken: String?
+
+        init(handle: WindowHandle) {
+            self.handle = handle
+        }
+    }
+
+    private let lock = NSLock()
+    private var entries: [ObjectIdentifier: Entry] = [:]
+
+    private func pruneLocked() {
+        entries = entries.filter { $0.value.handle != nil }
+    }
+
+    private func entryLocked(for handle: WindowHandle) -> Entry {
+        let key = ObjectIdentifier(handle)
+        if let existing = entries[key], existing.handle === handle {
+            return existing
+        }
+        if entries.count > 64 { pruneLocked() }
+        let entry = Entry(handle: handle)
+        entries[key] = entry
+        return entry
+    }
+
+    func send(_ request: WindowHandleExtendedRequest, for handle: WindowHandle) {
+        let dispatch: (@Sendable (WindowHandleExtendedRequest) -> Void)? = lock.withLock {
+            let entry = entryLocked(for: handle)
+            if let d = entry.extendedDispatch {
+                return d
+            }
+            entry.queuedExtended.append(request)
+            return nil
+        }
+        dispatch?(request)
+    }
+
+    func bind(
+        handle: WindowHandle,
+        displayProvider: (@Sendable () -> DisplayInfo?)? = nil,
+        scaleProvider: (@Sendable () -> Double?)? = nil,
+        hideNowHandler: (@Sendable () -> Void)? = nil,
+        extractStartupToken: Bool = false,
+        dispatch: @escaping @Sendable (WindowHandleExtendedRequest) -> Void
+    ) {
+        let remaining: [WindowHandleExtendedRequest] = lock.withLock {
+            let entry = entryLocked(for: handle)
+            entry.displayProvider = displayProvider
+            entry.scaleProvider = scaleProvider
+            entry.hideNowHandler = hideNowHandler
+            entry.extendedDispatch = dispatch
+            let queued = entry.queuedExtended
+            entry.queuedExtended.removeAll()
+            if extractStartupToken {
+                var token: String? = nil
+                var out: [WindowHandleExtendedRequest] = []
+                for req in queued {
+                    if case .activate(let t?) = req, !t.isEmpty {
+                        token = t
+                        continue
+                    }
+                    out.append(req)
+                }
+                entry.startupActivationToken = token
+                return out
+            }
+            return queued
+        }
+        for req in remaining {
+            dispatch(req)
+        }
+    }
+
+    func unbind(handle: WindowHandle) {
+        lock.withLock {
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return }
+            entry.displayProvider = nil
+            entry.scaleProvider = nil
+            entry.hideNowHandler = nil
+            entry.extendedDispatch = nil
+            entry.startupActivationToken = nil
+            entry.queuedExtended.removeAll()
+        }
+    }
+
+    func takeStartupToken(for handle: WindowHandle) -> String? {
+        lock.withLock {
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return nil }
+            let token = entry.startupActivationToken
+            entry.startupActivationToken = nil
+            return token
+        }
+    }
+
+    func takeHeadless(for handle: WindowHandle) -> [WindowHandleExtendedRequest] {
+        lock.withLock {
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle,
+                  entry.extendedDispatch == nil else { return [] }
+            let out = entry.queuedExtended
+            entry.queuedExtended.removeAll()
+            return out
+        }
+    }
+
+    func display(for handle: WindowHandle) -> DisplayInfo? {
+        let provider = lock.withLock { () -> (@Sendable () -> DisplayInfo?)? in
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return nil }
+            return entry.displayProvider
+        }
+        return provider?()
+    }
+
+    func scale(for handle: WindowHandle) -> Double? {
+        let provider = lock.withLock { () -> (@Sendable () -> Double?)? in
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return nil }
+            return entry.scaleProvider
+        }
+        if let s = provider?(), s.isFinite, s > 0 {
+            return s
+        }
+        return handle.placement().map(\.scale).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    }
+
+    func hideNow(for handle: WindowHandle) {
+        let handler = lock.withLock { () -> (@Sendable () -> Void)? in
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return nil }
+            return entry.hideNowHandler
+        }
+        handler?()
+        handle.hide()
+    }
+}
+
+extension WindowHandle {
+    /// The display this window currently occupies (`WindowHandle::display`, `#2906`).
+    public func display() -> DisplayInfo? {
+        WindowHandleExtensionStore.shared.display(for: self)
+    }
+
+    /// The window's display scale factor without querying full desktop placement (`WindowHandle::scale`, `#1681`).
+    public func scale() -> Double? {
+        WindowHandleExtensionStore.shared.scale(for: self)
+    }
+
+    /// Shows, restores, and focuses the window with an activation token (`WindowHandle::activate`, `#2502`).
+    public func activate(_ token: String = "") {
+        let cleaned = token.isEmpty ? nil : token
+        WindowHandleExtensionStore.shared.send(.activate(token: cleaned), for: self)
+        open()
+    }
+
+    /// Hides the window synchronously where supported before returning (`WindowHandle::hide_now`, `#2208`).
+    public func hideNow() {
+        WindowHandleExtensionStore.shared.hideNow(for: self)
+    }
+
+    /// Sets the outer position in logical desktop points (`WindowHandle::set_logical_position`).
+    public func setLogicalPosition(_ position: (Double, Double)) {
+        WindowHandleExtensionStore.shared.send(.setLogicalPosition(x: position.0, y: position.1), for: self)
+    }
+
+    /// Sets whether this window is excluded from screen captures (`WindowHandle::set_exclude_from_capture`).
+    public func setExcludeFromCapture(_ exclude: Bool) {
+        WindowHandleExtensionStore.shared.send(.setExcludeFromCapture(exclude), for: self)
+    }
+
+    /// Overrides this window's native light/dark appearance at runtime (`WindowHandle::set_color_scheme`).
+    public func setColorScheme(_ scheme: ColorScheme) {
+        WindowHandleExtensionStore.shared.send(.setColorScheme(scheme), for: self)
+    }
+
+    /// Requests a whole-window system backdrop material at runtime (`WindowHandle::set_window_backdrop`).
+    public func setWindowBackdrop(_ backdrop: WindowBackdrop) {
+        WindowHandleExtensionStore.shared.send(.setWindowBackdrop(backdrop), for: self)
+    }
+
+    /// Sets which edge or corner stays fixed on programmatic resizes (`WindowHandle::set_resize_anchor`).
+    public func setResizeAnchor(_ anchor: ResizeAnchor) {
+        WindowHandleExtensionStore.shared.send(.setResizeAnchor(anchor), for: self)
+    }
+
+    /// Updates this window's min/max content sizes in logical points (`WindowHandle::set_size_limits`, `#2876`).
+    public func setSizeLimits(min: (Float, Float)?, max: (Float, Float)?) {
+        let limits = WindowSizeLimits(min: min, max: max)
+        WindowHandleExtensionStore.shared.send(.setSizeLimits(limits), for: self)
+    }
+
+    /// Constrains this window's content aspect ratio during user resizes (`WindowHandle::set_aspect_ratio`, `#2878`).
+    public func setAspectRatio(_ ratio: (Float, Float)?) {
+        if let clean = sanitizeAspectRatio(ratio) {
+            WindowHandleExtensionStore.shared.send(.setAspectRatio(width: clean.0, height: clean.1), for: self)
+        } else {
+            WindowHandleExtensionStore.shared.send(.clearAspectRatio, for: self)
+        }
+    }
+
+    /// Enters or leaves full screen (`WindowHandle::set_full_screen`).
+    public func setFullScreen(_ enabled: Bool) {
+        WindowHandleExtensionStore.shared.send(.setFullScreen(enabled), for: self)
+    }
+
+    /// Places the window on `display` according to `placement` (`WindowHandle::place`).
+    public func place(_ display: DisplayTarget, placement: OverlayPlacement) {
+        WindowHandleExtensionStore.shared.send(.placeDisplay(display, placement), for: self)
+        place(PlaceRequest(display: display, placement: placement))
+    }
+
+    /// Drains queued Wave 1B extended requests when unbound/headless.
+    public func takeExtendedHeadless() -> [WindowHandleExtendedRequest] {
+        WindowHandleExtensionStore.shared.takeHeadless(for: self)
+    }
+
+    /// Attaches native Wave 1B query providers & extended request dispatch for this handle.
+    public func bindExtended(
+        displayProvider: (@Sendable () -> DisplayInfo?)? = nil,
+        scaleProvider: (@Sendable () -> Double?)? = nil,
+        hideNowHandler: (@Sendable () -> Void)? = nil,
+        extractStartupToken: Bool = false,
+        dispatch: @escaping @Sendable (WindowHandleExtendedRequest) -> Void
+    ) {
+        WindowHandleExtensionStore.shared.bind(
+            handle: self,
+            displayProvider: displayProvider,
+            scaleProvider: scaleProvider,
+            hideNowHandler: hideNowHandler,
+            extractStartupToken: extractStartupToken,
+            dispatch: dispatch
+        )
+    }
+
+    public func takeStartupActivationToken() -> String? {
+        WindowHandleExtensionStore.shared.takeStartupToken(for: self)
+    }
+
+    public func unbindExtended() {
+        WindowHandleExtensionStore.shared.unbind(handle: self)
     }
 }
 

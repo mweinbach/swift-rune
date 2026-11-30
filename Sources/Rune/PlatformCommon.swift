@@ -288,7 +288,7 @@ public final class NoopWindowActivator: WindowActivator, @unchecked Sendable {
     }
 }
 
-// MARK: - 3. AppIcon (platform/app_icon.rs)
+// MARK: - 3. AppIcon & AppIconChoice (platform/app_icon.rs, #2200)
 
 /// Validated RGBA8 application icon image (`rune::platform::app_icon`).
 public struct AppIcon: Sendable, Equatable {
@@ -303,6 +303,180 @@ public struct AppIcon: Sendable, Equatable {
         self.height = height
         self.rgba = rgba
     }
+}
+
+/// Application icon choice supporting bundle reset, single image, or adaptive light/dark pair
+/// (`rune::AppIcon`, `#2200`).
+public enum AppIconChoice: Sendable, Equatable {
+    /// Restore the application bundle / executable's built-in icon.
+    case bundle
+    /// Display a single encoded image (PNG, JPEG, ICNS, etc.) in all appearances.
+    case image(Data)
+    /// Display separate encoded images for light and dark system/app appearances.
+    case pair(light: Data, dark: Data)
+
+    /// Returns the image bytes to show for `dark`, or `nil` for `.bundle`.
+    public func shown(dark: Bool) -> Data? {
+        switch self {
+        case .bundle:
+            return nil
+        case .image(let bytes):
+            return bytes
+        case .pair(let light, let darkBytes):
+            return dark ? darkBytes : light
+        }
+    }
+
+    /// Whether this choice adapts to light/dark appearance changes.
+    public var followsAppearance: Bool {
+        if case .pair = self { return true }
+        return false
+    }
+
+    /// All encoded image payloads carried by this choice.
+    public func images() -> [Data] {
+        switch self {
+        case .bundle:
+            return []
+        case .image(let bytes):
+            return [bytes]
+        case .pair(let light, let dark):
+            return [light, dark]
+        }
+    }
+}
+
+/// Validation / platform error returned by `setAppIcon` and `setAppIconChoice`.
+public struct AppIconError: Error, LocalizedError, Equatable, Sendable {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
+}
+
+/// Process-wide application icon choice registry (`platform/app_icon.rs`).
+public enum AppIconRegistry {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var currentChoice: (generation: UInt64, icon: AppIconChoice)? = nil
+    nonisolated(unsafe) private static var nextGeneration: UInt64 = 1
+    nonisolated(unsafe) private static var resourceIdStorage: UInt16? = nil
+
+    public static var current: AppIconChoice? {
+        lock.withLock { currentChoice?.icon }
+    }
+
+    public static var generation: UInt64 {
+        lock.withLock { currentChoice?.generation ?? 0 }
+    }
+
+    public static var resourceId: UInt16? {
+        lock.withLock { resourceIdStorage }
+    }
+
+    public static func setResource(_ id: UInt16) {
+        lock.withLock { resourceIdStorage = id }
+    }
+
+    public static func resetForTesting() {
+        lock.withLock {
+            currentChoice = nil
+            resourceIdStorage = nil
+        }
+    }
+
+    /// Validates `bytes` as a decodable image (macOS `NSImage` or minimal magic-byte check elsewhere).
+    internal static func isValidEncodedImage(_ bytes: Data) -> Bool {
+        guard !bytes.isEmpty else { return false }
+        #if os(macOS)
+        return NSImage(data: bytes) != nil
+        #elseif canImport(UIKit)
+        return UIImage(data: bytes) != nil
+        #else
+        // PNG, JPEG, GIF, WebP, BMP, ICO, ICNS magic header check on headless/non-Apple platforms.
+        let b = [UInt8](bytes.prefix(12))
+        if b.count >= 8, b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 { return true } // PNG
+        if b.count >= 3, b[0] == 0xFF, b[1] == 0xD8, b[2] == 0xFF { return true } // JPEG
+        if b.count >= 6, b[0] == 0x47, b[1] == 0x49, b[2] == 0x46 { return true } // GIF
+        if b.count >= 4, b[0] == 0x69, b[1] == 0x63, b[2] == 0x6E, b[3] == 0x73 { return true } // ICNS
+        if b.count >= 4, b[0] == 0x00, b[1] == 0x00, b[2] == 0x01, b[3] == 0x00 { return true } // ICO
+        if b.count >= 12, b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
+           b[8] == 0x57, b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 { return true } // WEBP
+        return false
+        #endif
+    }
+
+    /// Sets the process-wide application icon choice (`rune::set_app_icon_choice`).
+    public static func setChoice(_ icon: AppIconChoice, applyNative: Bool = true) throws {
+        for bytes in icon.images() {
+            guard isValidEncodedImage(bytes) else {
+                throw AppIconError("set_app_icon_choice: the bytes aren't an image AppKit reads")
+            }
+        }
+        let gen: UInt64 = lock.withLock {
+            let g = nextGeneration
+            nextGeneration &+= 1
+            currentChoice = (g, icon)
+            return g
+        }
+        #if os(macOS)
+        if applyNative {
+            applyMacOSChoice(generation: gen)
+        }
+        #else
+        let _ = (gen, applyNative)
+        #endif
+    }
+
+    #if os(macOS)
+    /// Re-applies the stored `AppIconChoice` to `NSApplication.shared.applicationIconImage`
+    /// using the application's effective appearance (`platform/app_icon/mac.rs`).
+    public static func applyMacOSChoice(generation expectedGen: UInt64? = nil, darkOverride: Bool? = nil) {
+        let work = { @MainActor in
+            let snapshot: (UInt64, AppIconChoice)? = lock.withLock { currentChoice }
+            guard let (gen, choice) = snapshot else { return }
+            if let expectedGen, gen != expectedGen { return }
+            let isDark: Bool
+            if let darkOverride {
+                isDark = darkOverride
+            } else {
+                let match = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+                isDark = (match == .darkAqua)
+            }
+            if let bytes = choice.shown(dark: isDark), let image = NSImage(data: bytes) {
+                NSApp?.applicationIconImage = image
+            } else {
+                NSApp?.applicationIconImage = nil
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { work() }
+        } else {
+            DispatchQueue.main.async { work() }
+        }
+    }
+    #endif
+}
+
+/// Sets a single encoded application icon image (`rune::set_app_icon`).
+public func setAppIcon(_ bytes: Data) throws {
+    do {
+        try AppIconRegistry.setChoice(.image(bytes))
+    } catch let error as AppIconError {
+        throw AppIconError(error.message.replacingOccurrences(of: "set_app_icon_choice", with: "set_app_icon"))
+    }
+}
+
+/// Sets the application icon choice (`.bundle`, `.image`, or adaptive `.pair`) (`rune::set_app_icon_choice`).
+public func setAppIconChoice(_ icon: AppIconChoice) throws {
+    try AppIconRegistry.setChoice(icon)
+}
+
+/// Sets the Windows executable icon resource id (`rune::set_app_icon_resource`).
+public func setAppIconResource(_ id: UInt16) {
+    AppIconRegistry.setResource(id)
 }
 
 // MARK: - 4. DisplayLink & FramePacer (platform/display_link.rs)
@@ -334,12 +508,14 @@ public struct FramePacer: Sendable, Equatable {
     }
 }
 
-/// When a display-link-paced surface's next frame draws (`platform/display_link.rs::Opportunity`).
+/// When a display-link-paced surface's next frame draws (`platform/display_link_machine.rs::Opportunity`).
 public enum DisplayLinkOpportunity: Sendable, Equatable {
     /// On this tick, which presents at its target timestamp (seconds).
     case tick(Double)
     /// At once, aimed at no tick (`rested`).
     case now
+    /// At once via one-shot urgent admission, bypassing `.wait` once (`#2531`).
+    case urgentNow
     /// On a later tick.
     case wait
 
@@ -348,9 +524,14 @@ public enum DisplayLinkOpportunity: Sendable, Equatable {
     public var target: Double?? {
         switch self {
         case .tick(let target): return .some(.some(target))
-        case .now: return .some(.none)
+        case .now, .urgentNow: return .some(.none)
         case .wait: return nil
         }
+    }
+
+    /// Whether this opportunity bypassed display-link `.wait` via one-shot urgent admission.
+    public var urgentAdmitted: Bool {
+        self == .urgentNow
     }
 }
 
@@ -412,7 +593,7 @@ public struct DisplayLinkPacer: Sendable, Equatable {
         switch next {
         case .tick(let target):
             lastTarget = target
-        case .now:
+        case .now, .urgentNow:
             lastTarget = now
         case .wait:
             break
@@ -472,6 +653,490 @@ public struct DisplayLinkPacer: Sendable, Equatable {
         period: Double
     ) -> Bool {
         !running && rested(lastPresent: lastPresent, lastTarget: lastTarget, now: now, period: period)
+    }
+}
+
+// MARK: - 4b. DisplayLinkCore Machine (`platform/display_link_machine.rs`, #1814, #2109, #2118, #2531, #2664)
+
+/// Constants for macOS display-link coasting, steering, Low Power Mode, and thermal pacing.
+public enum DisplayLinkConstants {
+    public static let lowPowerFrame: Double = 1.0 / 60.0
+    public static let thermalSeriousAmbientFrame: Double = 1.0 / 30.0
+    public static let thermalCriticalSteeredFrame: Double = 1.0 / 30.0
+    public static let thermalCriticalAmbientFrame: Double = 1.0 / 20.0
+    public static let powerPollInterval: Double = 1.0
+    public static let steeredIdle: Double = 0.600
+    public static let steeredRunGap: Double = 0.100
+    public static let steeredRunMax: Double = 2.0
+    public static let keepAlive: Double = 0.150
+    public static let keepAliveMinTicks: UInt8 = 8
+    public static let keepAliveMaxTicks: UInt8 = 30
+
+    /// Number of idle ticks the display link coasts (~150 ms) before stopping.
+    public static func keepAliveTicks(period: Double) -> UInt8 {
+        guard period > 0, period.isFinite else { return keepAliveMaxTicks }
+        let raw = (keepAlive / period).rounded()
+        let clamped = min(max(raw, Double(keepAliveMinTicks)), Double(keepAliveMaxTicks))
+        return UInt8(clamped)
+    }
+
+    public static func powerPollDue(lastCheck: Double?, now: Double) -> Bool {
+        guard let lastCheck else { return true }
+        return max(0.0, now - lastCheck) >= powerPollInterval
+    }
+}
+
+/// Thermal pressure levels driving display-link frame pacing (`platform/display_link_machine.rs::ThermalState`).
+public enum DisplayLinkThermalState: Int, Comparable, Sendable, Equatable {
+    case nominal = 0
+    case fair = 1
+    case serious = 2
+    case critical = 3
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    /// Base cap applied to all frames (including user-steered motion).
+    public var steeredPeriod: Double? {
+        switch self {
+        case .nominal, .fair: return nil
+        case .serious: return DisplayLinkConstants.lowPowerFrame
+        case .critical: return DisplayLinkConstants.thermalCriticalSteeredFrame
+        }
+    }
+
+    /// Cap applied to unsteered (ambient) frames.
+    public var ambientPeriod: Double? {
+        switch self {
+        case .nominal: return nil
+        case .fair: return DisplayLinkConstants.lowPowerFrame
+        case .serious: return DisplayLinkConstants.thermalSeriousAmbientFrame
+        case .critical: return DisplayLinkConstants.thermalCriticalAmbientFrame
+        }
+    }
+
+    /// Reads the host's current thermal state (`ThermalPressure.current()`).
+    public static func current() -> DisplayLinkThermalState {
+        switch ThermalPressure.current() {
+        case .nominal: return .nominal
+        case .fair: return .fair
+        case .serious: return .serious
+        case .critical: return .critical
+        }
+    }
+}
+
+/// Whether an unbroken run of presented frames followed the last live input closely enough
+/// to stay at full display rate past `steeredIdle` (up to `steeredRunMax`).
+public enum DisplayLinkSteeredRun: Equatable, Sendable {
+    case none
+    case active(lastPresent: Double)
+}
+
+/// Whether recent user input is steering this window's motion (`Steering`).
+public enum DisplayLinkSteering: Equatable, Sendable {
+    case ambient
+    case steered(lastInput: Double, run: DisplayLinkSteeredRun)
+
+    public func isSteered(at now: Double) -> Bool {
+        switch self {
+        case .ambient:
+            return false
+        case .steered(let lastInput, let run):
+            let sinceInput = max(0.0, now - lastInput)
+            if sinceInput <= DisplayLinkConstants.steeredIdle + 1e-12 {
+                return true
+            }
+            guard sinceInput <= DisplayLinkConstants.steeredRunMax + 1e-12 else { return false }
+            if case .active(let lastPresent) = run {
+                return max(0.0, now - lastPresent) <= DisplayLinkConstants.steeredRunGap + 1e-12
+            }
+            return false
+        }
+    }
+}
+
+public enum DisplayLinkSteeringEvent: Equatable, Sendable {
+    case input(at: Double)
+    case presented(at: Double)
+    case focusLost
+}
+
+/// Pure transition for `DisplayLinkSteering` (`step_steering`).
+public func stepDisplayLinkSteering(state: inout DisplayLinkSteering, event: DisplayLinkSteeringEvent) {
+    switch (state, event) {
+    case (.steered(_, .active(let lastPresent)), .input(let at)):
+        let run: DisplayLinkSteeredRun =
+            max(0.0, at - lastPresent) <= DisplayLinkConstants.steeredRunGap + 1e-12
+            ? .active(lastPresent: lastPresent)
+            : .none
+        state = .steered(lastInput: at, run: run)
+    case (_, .input(let at)):
+        state = .steered(lastInput: at, run: .none)
+    case (_, .focusLost):
+        state = .ambient
+    case (.ambient, .presented):
+        break
+    case (.steered(let lastInput, let run), .presented(let at)):
+        let nextRun: DisplayLinkSteeredRun
+        switch run {
+        case .none:
+            nextRun = max(0.0, at - lastInput) <= DisplayLinkConstants.steeredRunGap + 1e-12
+                ? .active(lastPresent: at)
+                : .none
+        case .active(let lastPresent):
+            nextRun = max(0.0, at - lastPresent) <= DisplayLinkConstants.steeredRunGap + 1e-12
+                ? .active(lastPresent: at)
+                : .none
+        }
+        let candidate = DisplayLinkSteering.steered(lastInput: lastInput, run: nextRun)
+        state = candidate.isSteered(at: at) ? candidate : .ambient
+    }
+}
+
+/// Operating mode of a display link (`platform/display_link_machine.rs::LinkState`).
+public enum DisplayLinkState: Equatable, Sendable {
+    case stopped
+    case active
+    case coasting(ticksLeft: UInt8)
+
+    public var isActive: Bool {
+        self == .active
+    }
+
+    public var hardwareRunning: Bool {
+        self != .stopped
+    }
+}
+
+public enum DisplayLinkEvent: Equatable, Sendable {
+    case start
+    case startFailed
+    case coast(period: Double)
+    case coastTick
+    case stopIfExpired
+    case stop
+}
+
+public enum DisplayLinkEffect: Equatable, Sendable {
+    case startLink
+    case resumeActive
+    case armCoast(ticksLeft: UInt8)
+    case wakeToStop
+    case stopLink
+}
+
+/// Pure transition for `DisplayLinkState` (`platform/display_link_machine.rs::step`).
+@discardableResult
+public func stepDisplayLink(state: inout DisplayLinkState, event: DisplayLinkEvent) -> [DisplayLinkEffect] {
+    switch (state, event) {
+    case (.stopped, .start):
+        state = .active
+        return [.startLink]
+    case (.coasting, .start):
+        state = .active
+        return [.resumeActive]
+    case (.active, .start):
+        return []
+    case (.active, .startFailed):
+        state = .stopped
+        return []
+    case (.active, .coast(let period)), (.coasting, .coast(let period)):
+        let ticks = DisplayLinkConstants.keepAliveTicks(period: period)
+        state = .coasting(ticksLeft: ticks)
+        return [.armCoast(ticksLeft: ticks)]
+    case (.stopped, .coast):
+        return []
+    case (.coasting(let ticksLeft), .coastTick) where ticksLeft > 1:
+        state = .coasting(ticksLeft: ticksLeft - 1)
+        return []
+    case (.coasting(let ticksLeft), .coastTick) where ticksLeft == 1:
+        state = .coasting(ticksLeft: 0)
+        return [.wakeToStop]
+    case (.coasting(let ticksLeft), .stopIfExpired) where ticksLeft == 0:
+        state = .stopped
+        return [.stopLink]
+    case (.active, .stop), (.coasting, .stop):
+        state = .stopped
+        return [.stopLink]
+    default:
+        return []
+    }
+}
+
+/// One-shot urgent frame admission bypassing `.wait` once (`UrgentAdmission`, `#2531`).
+public enum UrgentAdmission: Equatable, Sendable {
+    case idle
+    case armed
+}
+
+public enum UrgentEvent: Equatable, Sendable {
+    case request
+    case consume
+}
+
+public enum UrgentEffect: Equatable, Sendable {
+    case admitOnce
+}
+
+@discardableResult
+public func stepUrgentAdmission(state: inout UrgentAdmission, event: UrgentEvent) -> [UrgentEffect] {
+    switch (state, event) {
+    case (.idle, .request), (.armed, .request):
+        state = .armed
+        return []
+    case (.armed, .consume):
+        state = .idle
+        return [.admitOnce]
+    case (.idle, .consume):
+        return []
+    }
+}
+
+/// Clock-injected macOS display-link pacing core (`platform/display_link_machine.rs::DisplayLinkCore`).
+public struct DisplayLinkCore: Equatable, Sendable {
+    public private(set) var state: DisplayLinkState = .stopped
+    public private(set) var lastPresent: Double? = nil
+    public private(set) var lastTarget: Double? = nil
+    public private(set) var period: Double
+    public private(set) var capped: Bool = false
+    public private(set) var thermal: DisplayLinkThermalState = .nominal
+    public private(set) var ambientPeriod: Double? = nil
+    public private(set) var unfocusedPeriod: Double? = nil
+    public private(set) var focused: Bool = true
+    public private(set) var steering: DisplayLinkSteering = .ambient
+    public private(set) var urgent: UrgentAdmission = .idle
+
+    public init(period: Double = 1.0 / 60.0) {
+        self.period = period > 0 && period.isFinite ? period : (1.0 / 60.0)
+    }
+
+    public var isPaced: Bool { state.isActive }
+    public var hardwareRunning: Bool { state.hardwareRunning }
+    public var isUrgent: Bool { urgent == .armed }
+
+    public var framePeriod: Double {
+        var p = period
+        if capped {
+            p = max(p, DisplayLinkConstants.lowPowerFrame)
+        }
+        if let thermalPeriod = thermal.steeredPeriod {
+            p = max(p, thermalPeriod)
+        }
+        return p
+    }
+
+    /// Effective frame period at `now`: steered frames use `framePeriod`, while unsteered frames
+    /// compose monotonically with thermal ambient caps, `ambientPeriod`, and (when unfocused) `unfocusedPeriod`.
+    public func framePeriod(at now: Double) -> Double {
+        var p = framePeriod
+        if !steering.isSteered(at: now) {
+            if let thermalAmb = thermal.ambientPeriod {
+                p = max(p, thermalAmb)
+            }
+            if let ambient = ambientPeriod {
+                p = max(p, ambient)
+            }
+            if !focused, let unfocused = unfocusedPeriod {
+                p = max(p, unfocused)
+            }
+        }
+        return p
+    }
+
+    public var refreshHz: Double {
+        1.0 / framePeriod
+    }
+
+    public mutating func setPeriod(_ period: Double) {
+        if period > 0, period.isFinite {
+            self.period = period
+        }
+    }
+
+    public mutating func setCapped(_ capped: Bool) {
+        self.capped = capped
+    }
+
+    public mutating func setThermal(_ thermal: DisplayLinkThermalState) {
+        self.thermal = thermal
+    }
+
+    public mutating func setAmbientPeriod(_ period: Double?) {
+        if let period, period > 0, period.isFinite {
+            ambientPeriod = period
+        } else {
+            ambientPeriod = nil
+        }
+    }
+
+    public mutating func setAmbientFPS(_ fps: Float?) {
+        if let fps, fps > 0, fps.isFinite {
+            ambientPeriod = 1.0 / Double(fps)
+        } else {
+            ambientPeriod = nil
+        }
+    }
+
+    public mutating func setUnfocusedPeriod(_ period: Double?) {
+        if let period, period > 0, period.isFinite {
+            unfocusedPeriod = period
+        } else {
+            unfocusedPeriod = nil
+        }
+    }
+
+    public mutating func setUnfocusedFPS(_ fps: Float?) {
+        if let fps, fps > 0, fps.isFinite {
+            unfocusedPeriod = 1.0 / Double(fps)
+        } else {
+            unfocusedPeriod = nil
+        }
+    }
+
+    public mutating func setFocused(_ focused: Bool) {
+        self.focused = focused
+        if !focused {
+            stepDisplayLinkSteering(state: &steering, event: .focusLost)
+        }
+    }
+
+    public mutating func noteInput(at now: Double) {
+        stepDisplayLinkSteering(state: &steering, event: .input(at: now))
+    }
+
+    @discardableResult
+    public mutating func start() -> [DisplayLinkEffect] {
+        stepDisplayLink(state: &state, event: .start)
+    }
+
+    public mutating func startFailed() {
+        _ = stepDisplayLink(state: &state, event: .startFailed)
+    }
+
+    @discardableResult
+    public mutating func coast() -> [DisplayLinkEffect] {
+        stepDisplayLink(state: &state, event: .coast(period: period))
+    }
+
+    @discardableResult
+    public mutating func coastTick() -> [DisplayLinkEffect] {
+        stepDisplayLink(state: &state, event: .coastTick)
+    }
+
+    @discardableResult
+    public mutating func stopIfExpired(callbackExpired: Bool) -> [DisplayLinkEffect] {
+        if callbackExpired, case .coasting = state {
+            state = .coasting(ticksLeft: 0)
+        }
+        return stepDisplayLink(state: &state, event: .stopIfExpired)
+    }
+
+    public mutating func admitOnce() {
+        _ = stepUrgentAdmission(state: &urgent, event: .request)
+    }
+
+    @discardableResult
+    public mutating func takeUrgent() -> Bool {
+        !stepUrgentAdmission(state: &urgent, event: .consume).isEmpty
+    }
+
+    @discardableResult
+    public mutating func stop() -> [DisplayLinkEffect] {
+        _ = takeUrgent()
+        return stepDisplayLink(state: &state, event: .stop)
+    }
+
+    public mutating func claim(tick: Double?, now: Double) -> DisplayLinkOpportunity {
+        let p = framePeriod(at: now)
+        let wasUrgent = takeUrgent()
+        let base = Self.opportunityPaced(
+            tick: tick,
+            lastPresent: lastPresent,
+            lastTarget: lastTarget,
+            now: now,
+            period: p,
+            hwPeriod: period
+        )
+        let next: DisplayLinkOpportunity
+        if base == .wait && wasUrgent {
+            next = .urgentNow
+        } else {
+            next = base
+        }
+        switch next {
+        case .tick(let target):
+            lastTarget = target
+        case .now, .urgentNow:
+            lastTarget = now
+        case .wait:
+            break
+        }
+        return next
+    }
+
+    public func defersStart(at now: Double) -> Bool {
+        !isUrgent && !state.isActive
+            && DisplayLinkPacer.rested(
+                lastPresent: lastPresent,
+                lastTarget: lastTarget,
+                now: now,
+                period: framePeriod(at: now)
+            )
+    }
+
+    public func tickAfter(_ now: Double) -> Double {
+        now + framePeriod(at: now)
+    }
+
+    public mutating func presented(at timestamp: Double) {
+        lastPresent = timestamp
+        stepDisplayLinkSteering(state: &steering, event: .presented(at: timestamp))
+    }
+
+    private static func permitsPaced(
+        lastPresent: Double?,
+        lastTarget: Double?,
+        target: Double,
+        now: Double,
+        period: Double,
+        hwPeriod: Double
+    ) -> Bool {
+        let eps = 1e-12
+        let half = period * 0.5
+        let minGap = abs(period - hwPeriod) <= eps
+            ? (period * 0.75)
+            : max(0.0, period - min(hwPeriod, period) * 0.25)
+        let ahead = now < target
+        let targetSpacingOK = lastTarget.map { target + eps >= $0 + minGap } ?? true
+        let submitSpacingOK = lastPresent.map { max(0.0, now - $0) + eps >= half } ?? true
+        return ahead && targetSpacingOK && submitSpacingOK
+    }
+
+    private static func opportunityPaced(
+        tick: Double?,
+        lastPresent: Double?,
+        lastTarget: Double?,
+        now: Double,
+        period: Double,
+        hwPeriod: Double
+    ) -> DisplayLinkOpportunity {
+        if let target = tick,
+           permitsPaced(
+               lastPresent: lastPresent,
+               lastTarget: lastTarget,
+               target: target,
+               now: now,
+               period: period,
+               hwPeriod: hwPeriod
+           ) {
+            return .tick(target)
+        }
+        if DisplayLinkPacer.rested(lastPresent: lastPresent, lastTarget: lastTarget, now: now, period: period) {
+            return .now
+        }
+        return .wait
     }
 }
 
@@ -1072,63 +1737,136 @@ public final class ReopenHandler: @unchecked Sendable {
     }
 }
 
-// MARK: - 11. Display Queries & Display Queue Watch Stubs (`window/displays.rs`, `window/display_queue.rs`)
+/// Reads the OS reduced-transparency accessibility preference (`#2576`).
+public func systemReducedTransparency() -> Bool {
+    #if os(macOS)
+    return NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    #elseif canImport(UIKit) && !os(watchOS)
+    if Thread.isMainThread {
+        return MainActor.assumeIsolated { UIAccessibility.isReduceTransparencyEnabled }
+    }
+    return false
+    #else
+    return false
+    #endif
+}
+
+/// Reads the user's ordered BCP-47 preferred languages (`#2053`).
+public func systemLanguages() -> [String] {
+    Locale.preferredLanguages
+}
+
+/// Reads the system text scale factor (`#2575`).
+public func systemTextScale() -> Float {
+    #if canImport(UIKit) && !os(watchOS)
+    if Thread.isMainThread {
+        return MainActor.assumeIsolated {
+            let scaled = UIFontMetrics.default.scaledValue(for: 17.0)
+            let factor = Float(scaled / 17.0)
+            return factor.isFinite && factor > 0 ? factor : 1.0
+        }
+    }
+    return 1.0
+    #else
+    return 1.0
+    #endif
+}
+
+// MARK: - 11. Display Queries & Display Queue Watch (`window/displays.rs`, `window/display_queue.rs`)
 
 internal final class DisplayQueueRegistry: @unchecked Sendable {
     static let shared = DisplayQueueRegistry()
+    private struct Entry {
+        let pending: () -> Bool
+        let dispatch: () -> Void
+    }
+
     private let lock = NSLock()
     private var nextId: UInt64 = 1
-    private var entries: [UInt64: (pending: () -> Bool, dispatch: () -> Void)] = [:]
+    private var closed = false
+    private var orderedIds: [UInt64] = []
+    private var entries: [UInt64: Entry] = [:]
     private var lastDisplays: [DisplayInfo] = []
 
     func register(pending: @escaping () -> Bool, dispatch: @escaping () -> Void) -> DisplayQueueWatch {
-        lock.lock()
-        let id = nextId
-        nextId &+= 1
-        entries[id] = (pending, dispatch)
-        lock.unlock()
+        let id: UInt64? = lock.withLock {
+            if closed { return nil }
+            let assigned = nextId
+            nextId &+= 1
+            orderedIds.append(assigned)
+            entries[assigned] = Entry(pending: pending, dispatch: dispatch)
+            return assigned
+        }
+        guard let id else {
+            return DisplayQueueWatch(id: 0)
+        }
         return DisplayQueueWatch(id: id) { [weak self] in
             self?.unregister(id: id)
         }
     }
 
     func unregister(id: UInt64) {
-        lock.lock()
-        entries.removeValue(forKey: id)
-        lock.unlock()
-    }
-
-    func hasPending() -> Bool {
-        lock.lock()
-        let list = Array(entries.values)
-        lock.unlock()
-        return list.contains { $0.pending() }
-    }
-
-    func dispatchPending() {
-        lock.lock()
-        let list = Array(entries.values)
-        lock.unlock()
-        for entry in list where entry.pending() {
-            entry.dispatch()
+        guard id != 0 else { return }
+        lock.withLock {
+            entries.removeValue(forKey: id)
+            orderedIds.removeAll { $0 == id }
         }
     }
 
+    func hasWatches() -> Bool {
+        lock.withLock { !closed && !entries.isEmpty }
+    }
+
+    func hasPending() -> Bool {
+        let ids: [UInt64] = lock.withLock { closed ? [] : orderedIds }
+        for id in ids {
+            guard let entry: Entry = lock.withLock({ closed ? nil : entries[id] }) else { continue }
+            if entry.pending() { return true }
+        }
+        return false
+    }
+
+    /// Dispatches every registered watch whose `pending()` returns `true` in registration order.
+    /// Safe when a callback drops its own `DisplayQueueWatch` or registers a new watch (`#2402`).
+    func dispatchPending() {
+        let ids: [UInt64] = lock.withLock { closed ? [] : orderedIds }
+        for id in ids {
+            guard let entry: Entry = lock.withLock({ closed ? nil : entries[id] }) else { continue }
+            if entry.pending() {
+                let stillLive: Bool = lock.withLock { !closed && entries[id] != nil }
+                if stillLive {
+                    entry.dispatch()
+                }
+            }
+        }
+    }
+
+    /// Stops every watch and drops all registered closures strictly before `App.onDisplayClose`.
+    func closeAll() {
+        let dropped: [Entry] = lock.withLock {
+            closed = true
+            let list = Array(entries.values)
+            entries.removeAll()
+            orderedIds.removeAll()
+            return list
+        }
+        _ = dropped
+    }
+
+    func reopenForRun() {
+        lock.withLock { closed = false }
+    }
+
     func cachedDisplays() -> [DisplayInfo] {
-        lock.lock()
-        defer { lock.unlock() }
-        return lastDisplays
+        lock.withLock { lastDisplays }
     }
 
     func setCachedDisplays(_ displays: [DisplayInfo]) {
-        lock.lock()
-        lastDisplays = displays
-        lock.unlock()
+        lock.withLock { lastDisplays = displays }
     }
 }
 
 /// Registers a display-rate producer that wants to drain work on each display tick (`rune::watch_display_queue`).
-/// Wave 1B (`rune-app-services`) hooks `DisplayQueueRegistry` into the native display-link loop.
 public func watchDisplayQueue(
     pending: @escaping () -> Bool,
     dispatch: @escaping () -> Void
@@ -1152,12 +1890,21 @@ public func displays() -> [DisplayInfo] {
     return []
 }
 
-/// Scale factor of the primary display, if known (`rune::primary_display_scale`).
+/// Scale factor of the primary display, if known (`rune::primary_display_scale`, `#1705`).
 public func primaryDisplayScale() -> Float? {
     let list = displays()
     if let primary = list.first(where: { $0.primary }) ?? list.first,
        primary.scale.isFinite, primary.scale > 0 {
         return Float(primary.scale)
     }
+    #if os(macOS)
+    if Thread.isMainThread {
+        return MainActor.assumeIsolated {
+            guard let screen = NSScreen.main ?? NSScreen.screens.first else { return nil }
+            let scale = Float(screen.backingScaleFactor)
+            return scale.isFinite && scale > 0 ? scale : nil
+        }
+    }
+    #endif
     return nil
 }

@@ -203,6 +203,157 @@ public final class IncomingURLInbox: @unchecked Sendable {
     }
 }
 
+/// Incoming open-files router buffering launch document batches until the first window listens
+/// (`open_url/incoming.rs`, `#2048` `App::on_open_files`).
+public final class IncomingFilesInbox: @unchecked Sendable {
+    public typealias ListenerSink = @Sendable ([URL]) -> Void
+
+    private enum Funnel {
+        case unprepared(kept: [[URL]])
+        case launch(kept: [[URL]])
+        case listening(listeners: [(id: UInt64, sink: ListenerSink)])
+        case closed
+    }
+
+    public final class Listening: @unchecked Sendable {
+        private weak var inbox: IncomingFilesInbox?
+        private let id: UInt64
+        private var active = true
+        private let lock = NSLock()
+
+        fileprivate init(inbox: IncomingFilesInbox, id: UInt64) {
+            self.inbox = inbox
+            self.id = id
+        }
+
+        public func cancel() {
+            let wasActive = lock.withLock { () -> Bool in
+                let prev = active
+                active = false
+                return prev
+            }
+            guard wasActive else { return }
+            inbox?.removeListener(id: id)
+        }
+
+        deinit { cancel() }
+    }
+
+    private let lock = NSLock()
+    private var funnel: Funnel = .unprepared(kept: [])
+    private var nextListenerID: UInt64 = 0
+
+    public init() {}
+    public static let shared = IncomingFilesInbox()
+
+    public func prepare(glue: IncomingURLGlue) {
+        lock.withLock {
+            if case .unprepared(let kept) = funnel, !glue.handledElsewhere(), glue.install() {
+                funnel = .launch(kept: kept)
+            }
+        }
+    }
+
+    public func launched(_ files: [URL]) {
+        guard !files.isEmpty else { return }
+        lock.withLock {
+            switch funnel {
+            case .unprepared(let kept): funnel = .unprepared(kept: [files] + kept)
+            case .launch(let kept): funnel = .launch(kept: [files] + kept)
+            case .listening, .closed: break
+            }
+        }
+    }
+
+    @discardableResult
+    public func listen(glue: IncomingURLGlue, sink: @escaping ListenerSink) -> Listening? {
+        let (listening, kept): (Listening?, [[URL]]) = lock.withLock {
+            var listeners: [(id: UInt64, sink: ListenerSink)] = []
+            var buffered: [[URL]] = []
+            switch funnel {
+            case .listening(let existing):
+                listeners = existing
+            case .launch(let k):
+                buffered = k
+            case .unprepared(let k):
+                guard glue.install() else { return (nil, []) }
+                buffered = k
+            case .closed:
+                guard glue.install() else { return (nil, []) }
+            }
+            let id = nextListenerID
+            nextListenerID += 1
+            listeners.append((id: id, sink: sink))
+            funnel = .listening(listeners: listeners)
+            return (Listening(inbox: self, id: id), buffered)
+        }
+        guard let listening else { return nil }
+        for batch in kept { sink(batch) }
+        return listening
+    }
+
+    public func settle(glue: IncomingURLGlue) {
+        let shouldRemove = lock.withLock { () -> Bool in
+            switch funnel {
+            case .listening(let listeners) where !listeners.isEmpty:
+                return false
+            case .launch, .listening:
+                funnel = .closed
+                return true
+            case .unprepared, .closed:
+                funnel = .closed
+                return false
+            }
+        }
+        if shouldRemove { glue.remove() }
+    }
+
+    public func receive(_ files: [URL]) {
+        guard !files.isEmpty else { return }
+        let targetSink: ListenerSink? = lock.withLock {
+            switch funnel {
+            case .unprepared(var kept):
+                kept.append(files)
+                funnel = .unprepared(kept: kept)
+                return nil
+            case .launch(var kept):
+                kept.append(files)
+                funnel = .launch(kept: kept)
+                return nil
+            case .listening(let listeners):
+                return listeners.first?.sink
+            case .closed:
+                return nil
+            }
+        }
+        targetSink?(files)
+    }
+
+    private func removeListener(id: UInt64) {
+        lock.withLock {
+            if case .listening(var listeners) = funnel {
+                listeners.removeAll { $0.id == id }
+                funnel = .listening(listeners: listeners)
+            }
+        }
+    }
+
+    /// Parses an RFC 8089 `file://` URI into a local file URL (`open_url/instance/file_uri.rs`).
+    public static func fileURL(fromURI uri: String) -> URL? {
+        guard uri.lowercased().hasPrefix("file://"),
+              let url = URL(string: uri),
+              url.isFileURL else {
+            return nil
+        }
+        if let host = url.host, !host.isEmpty && host.lowercased() != "localhost" {
+            return nil
+        }
+        let path = url.path
+        guard !path.isEmpty, !path.utf8.contains(0) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+}
+
 /// Cross-platform single-instance handoff (`rune::single_instance`, `rune::release_instance`).
 public enum SingleInstance {
     public static let magicPrefix = Array("rune-instance 2\0".utf8)
@@ -212,23 +363,61 @@ public enum SingleInstance {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var relaunchHandler: (@Sendable () -> Bool)? = nil
+    nonisolated(unsafe) private static var configuredUrlSchemes: Set<String>? = nil
 
-    /// Returns true if `arg` looks like a `scheme://...` link (scheme >= 2 chars, starting with ASCII letter).
-    public static func isLink(_ arg: String) -> Bool {
-        guard let range = arg.range(of: "://") else { return false }
-        let scheme = arg[..<range.lowerBound]
-        guard scheme.count >= 2, let first = scheme.first, first.isASCII, first.isLetter else {
-            return false
-        }
-        return scheme.allSatisfy { ch in
-            (ch.isASCII && (ch.isLetter || ch.isNumber)) || ch == "+" || ch == "-" || ch == "."
+    /// Names the app's own URL schemes (`rune::url_schemes`, `#2182`) so CLI flag values with
+    /// unrelated schemes (like `--endpoint https://...`) aren't mistaken for incoming app links.
+    public static func setUrlSchemes(_ schemes: [String]?) {
+        lock.withLock {
+            if let schemes {
+                configuredUrlSchemes = Set(schemes.compactMap { raw -> String? in
+                    if case .success(let normalized) = UrlSchemeRegistry.validateScheme(raw) {
+                        return normalized
+                    }
+                    return nil
+                })
+            } else {
+                configuredUrlSchemes = nil
+            }
         }
     }
 
-    /// Links among `arguments` (defaults to `CommandLine.arguments.dropFirst()`).
-    public static func launchLinks(from arguments: [String]? = nil) -> [String] {
+    public static var urlSchemes: Set<String>? {
+        lock.withLock { configuredUrlSchemes }
+    }
+
+    /// Returns true if `arg` looks like a `scheme://...` link matching `schemes` (or any valid scheme when `nil`).
+    public static func isLink(_ arg: String, schemes: Set<String>? = nil) -> Bool {
+        guard let range = arg.range(of: "://") else { return false }
+        let scheme = String(arg[..<range.lowerBound])
+        guard scheme.count >= 2, let first = scheme.first, first.isASCII, first.isLetter else {
+            return false
+        }
+        guard scheme.allSatisfy({ ch in
+            (ch.isASCII && (ch.isLetter || ch.isNumber)) || ch == "+" || ch == "-" || ch == "."
+        }) else {
+            return false
+        }
+        let activeSchemes = schemes ?? lock.withLock { configuredUrlSchemes }
+        if let allowed = activeSchemes {
+            return allowed.contains(scheme.lowercased())
+        }
+        return true
+    }
+
+    /// Whether the current macOS process is running inside an `.app` bundle (`#2678`).
+    public static var isRunningFromMacOSAppBundle: Bool {
+        #if os(macOS)
+        return Bundle.main.bundlePath.hasSuffix(".app") && Bundle.main.bundleIdentifier != nil
+        #else
+        return false
+        #endif
+    }
+
+    /// Links among `arguments` (defaults to `CommandLine.arguments.dropFirst()`), filtered by `urlSchemes` when set (`#2182`).
+    public static func launchLinks(from arguments: [String]? = nil, schemes: Set<String>? = nil) -> [String] {
         let args = arguments ?? Array(CommandLine.arguments.dropFirst())
-        return args.filter(isLink(_:))
+        return args.filter { isLink($0, schemes: schemes) }
     }
 
     /// Encodes the upstream frame. An oversized argument list cannot be handed off.
@@ -286,7 +475,7 @@ public enum SingleInstance {
     }
 
     private static func deliverForwardedArguments(_ args: [String]) -> Bool {
-        let links = args.filter(isLink(_:))
+        let links = args.filter { isLink($0) }
         if links.isEmpty {
             lock.lock()
             let fn = relaunchHandler
@@ -302,21 +491,25 @@ public enum SingleInstance {
 
     /// Claims the app's single-instance slot (`id`).
     ///
-    /// On macOS/iOS, the OS maintains single-process URL/reopen delivery, so this returns `true`.
-    /// Linux uses a Unix socket in the user's runtime directory. An explicit `baseDirectory`
-    /// must be owned by the current user and writable only by that user. Windows uses a named
-    /// pipe scoped to the current user and logon session.
+    /// On macOS inside an `.app` bundle (and iOS), the OS maintains single-process URL/reopen delivery,
+    /// so this returns `true`. A macOS binary launched outside a bundle (e.g. dev/CLI) hands off via
+    /// the Unix socket (`#2678`) just like Linux. Windows uses a named pipe scoped to the current user
+    /// and logon session.
     public static func claim(
         id: String,
         arguments: [String]? = nil,
         baseDirectory: String? = nil,
         forceUnixSocket: Bool = false
     ) -> Bool {
-        #if os(Windows) || os(Linux)
+        #if os(Windows) || os(Linux) || os(macOS)
         RelaunchController.waitForPrevious()
         #endif
-        #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
+        #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
         if !forceUnixSocket {
+            return true
+        }
+        #elseif os(macOS)
+        if !forceUnixSocket && isRunningFromMacOSAppBundle {
             return true
         }
         #endif

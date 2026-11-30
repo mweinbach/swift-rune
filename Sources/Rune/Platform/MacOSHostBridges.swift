@@ -234,6 +234,12 @@ public final class MacOSDisplayLinkDriver: NSObject {
     private var powerObserver: NSObjectProtocol?
     private var pacer = DisplayLinkPacer()
     private var lowPowerCap = false
+    private var thermalState: DisplayLinkThermalState = .nominal
+    private var ambientCapHz: Double? = nil
+    private var unfocusedCapHz: Double? = nil
+    private var windowFocused: Bool = true
+    private var lastEnvPoll: Double = 0
+    private var urgentPending = false
     private weak var lastScreen: NSScreen?
     private var rendering = false
     private(set) var isDeadlineTick = false
@@ -259,6 +265,48 @@ public final class MacOSDisplayLinkDriver: NSObject {
     var pacing: Pacing { awaitingInput ? .idle : displayLink != nil ? .paced : fallbackTimer != nil ? .unpaced : .idle }
 
     var refreshHz: Double { 1 / pacer.framePeriod }
+
+    /// Configures ambient / unfocused frame-rate caps (`#2118`).
+    public func setSteering(ambientFps: UInt32? = nil, unfocusedFps: UInt32? = nil, focused: Bool = true) {
+        ambientCapHz = ambientFps.map(Double.init)
+        unfocusedCapHz = unfocusedFps.map(Double.init)
+        windowFocused = focused
+        if let displayLink {
+            configure(link: displayLink, screen: lastScreen)
+        }
+    }
+
+    public func setWindowFocused(_ focused: Bool) {
+        guard windowFocused != focused else { return }
+        windowFocused = focused
+        if let displayLink {
+            configure(link: displayLink, screen: lastScreen)
+        }
+    }
+
+    /// Marks the next opportunity urgent so input/interaction bypasses coasting (`#2531`).
+    public func markUrgent() {
+        urgentPending = true
+    }
+
+    /// Polls macOS thermal pressure & Low Power Mode at most once per second (`#2109`, `#2664`).
+    public func pollThermalAndLowPower(now: Double = CACurrentMediaTime()) {
+        guard now - lastEnvPoll >= DisplayLinkConstants.powerPollInterval || lastEnvPoll == 0 else { return }
+        lastEnvPoll = now
+        let nextThermal: DisplayLinkThermalState
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: nextThermal = .nominal
+        case .fair: nextThermal = .fair
+        case .serious: nextThermal = .serious
+        case .critical: nextThermal = .critical
+        @unknown default: nextThermal = .nominal
+        }
+        let prevThermal = thermalState
+        thermalState = nextThermal
+        if prevThermal != nextThermal, let displayLink {
+            configure(link: displayLink, screen: lastScreen)
+        }
+    }
 
     /// Claims one opportunity for all redraw sources, including input and runtime wakes.
     /// A first frame after rest can draw immediately. When a frame is already in flight
@@ -406,8 +454,19 @@ public final class MacOSDisplayLinkDriver: NSObject {
         lowPowerCap = display.map { CGDisplayIsBuiltin($0.uint32Value) != 0 } == true &&
             ProcessInfo.processInfo.isLowPowerModeEnabled
         let advertised = screen?.maximumFramesPerSecond ?? 0
-        let nativeRate = advertised > 0 ? advertised : 60
-        let rate = Float(lowPowerCap ? min(60, nativeRate) : nativeRate)
+        let nativeRate = advertised > 0 ? Double(advertised) : 60.0
+        var cap = lowPowerCap ? min(60.0, nativeRate) : nativeRate
+        switch thermalState {
+        case .serious: cap = min(cap, 60.0)
+        case .critical: cap = min(cap, 30.0)
+        case .nominal, .fair: break
+        }
+        if !windowFocused, let uf = unfocusedCapHz, uf > 0 {
+            cap = min(cap, uf)
+        } else if let amb = ambientCapHz, amb > 0 {
+            cap = min(cap, amb)
+        }
+        let rate = Float(max(1.0, cap))
         pacer.framePeriod = 1 / Double(rate)
         return rate
     }
@@ -479,6 +538,11 @@ public final class MacOSDisplayLinkDriver: NSObject {
 
     @objc private func handleDisplayLink(_ sender: CADisplayLink) {
         guard sender === displayLink else { return }
+        let nowForEnv = CACurrentMediaTime()
+        pollThermalAndLowPower(now: nowForEnv)
+        if DisplayQueueRegistry.shared.hasWatches() {
+            DisplayQueueRegistry.shared.dispatchPending()
+        }
         let period = sender.targetTimestamp - sender.timestamp
         if period.isFinite && period > 0 {
             pacer.framePeriod = lowPowerCap ? max(period, 1.0 / 60) : period
@@ -811,6 +875,7 @@ public final class MacOSWindowFrameDriver {
         maxSize: (Float, Float)?,
         scale: Float,
         painting: Bool = true,
+        anchor: ResizeAnchor = .topLeft,
         stepViewport: (Vec2, Float) -> Void
     ) {
         let outer: (Float, Float)? = req.size.map { reqSize in
@@ -820,6 +885,10 @@ public final class MacOSWindowFrameDriver {
             ).size
             return (Float(frameSz.width), Float(frameSz.height))
         }
+        let minOuterSz = window.frameRect(
+            forContentRect: NSRect(x: 0, y: 0, width: CGFloat(minSize.0), height: CGFloat(minSize.1))
+        ).size
+        let minOuter: (Float, Float) = (Float(minOuterSz.width), Float(minOuterSz.height))
         let current = Self.currentTopDownFrame(of: window)
         // Resizing again mid-flight keeps the edge the first resize keeps (`stepping.rs:165-168`).
         let base: [Float]
@@ -829,9 +898,17 @@ public final class MacOSWindowFrameDriver {
             base = current
         }
         let visible = Self.visibleTopDownFrame(for: window)
-        let target = WindowFrame.snap(
-            WindowFrame.target(current: base, outer: outer, center: req.center, visible: visible),
-            scale: scale
+        let target = WindowFrame.snapAnchored(
+            WindowFrame.target(
+                current: base,
+                outer: outer,
+                minOuter: minOuter,
+                center: req.center,
+                visible: visible,
+                anchor: anchor
+            ),
+            scale: scale,
+            anchor: anchor
         )
         // Centering alone carries on with a resize already moving (`stepping.rs:172-176`).
         let activeSpring: Spring?
@@ -922,15 +999,267 @@ struct MacOSLaunchDrawables {
     }
 }
 
-/// Pins a `CAMetalLayer`'s contents gravity and sRGB color space (`platform/macos/surface.rs`).
+/// Pins a `CAMetalLayer`'s contents gravity, color space, present mode, and hidden-drawable
+/// shrink/restore (`platform/macos/surface.rs`, `#1427`, `#2087`, `#2251`, `#2684`, `#2687`, `#2773`, `#2838`).
 public enum MacOSMetalLayerSurface {
+    /// Disables Core Animation implicit animations on resize/backing changes (`#1427`).
+    @MainActor
+    public static func disableImplicitAnimations(on layer: CALayer) {
+        layer.actions = [
+            "contentsScale": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "contents": NSNull(),
+            "contentsGravity": NSNull(),
+            "drawableSize": NSNull(),
+        ]
+    }
+
+    /// Maps `ResizeAnchor` + flipped superlayer geometry to `CALayerContentsGravity` (`#2703`).
+    public static func contentsGravity(for anchor: ResizeAnchor, geometryFlipped: Bool) -> CALayerContentsGravity {
+        switch (anchor, geometryFlipped) {
+        case (.topLeft, false), (.bottomLeft, true): return .topLeft
+        case (.top, false), (.bottom, true): return .top
+        case (.topRight, false), (.bottomRight, true): return .topRight
+        case (.left, _): return .left
+        case (.center, _): return .center
+        case (.right, _): return .right
+        case (.bottomLeft, false), (.topLeft, true): return .bottomLeft
+        case (.bottom, false), (.top, true): return .bottom
+        case (.bottomRight, false), (.topRight, true): return .bottomRight
+        }
+    }
+
+    /// Configures `NSWindow.colorSpace` for sRGB, unmanaged native display, or extended wide color (`#2087`, `#2684`, `#2838`).
+    @MainActor
+    public static func applyWindowColorSpace(
+        window: NSWindow,
+        colorSpace: MacColorSpace,
+        wideColor: Bool
+    ) {
+        if wideColor {
+            window.colorSpace = .extendedSRGB
+            return
+        }
+        switch colorSpace {
+        case .srgb:
+            window.colorSpace = .sRGB
+        case .unmanaged:
+            window.colorSpace = nil
+        }
+    }
+
     @MainActor
     public static func pinContentsTopLeft(_ layer: CAMetalLayer) {
+        pinContents(layer, colorSpace: .srgb, wideColor: false, anchor: .topLeft)
+    }
+
+    @MainActor
+    public static func pinContents(
+        _ layer: CAMetalLayer,
+        colorSpace: MacColorSpace = .srgb,
+        wideColor: Bool = false,
+        anchor: ResizeAnchor = .topLeft
+    ) {
+        disableImplicitAnimations(on: layer)
         let flipped = layer.superlayer?.isGeometryFlipped ?? false
-        layer.contentsGravity = flipped ? .bottomLeft : .topLeft
-        if let srgb = CGColorSpace(name: CGColorSpace.sRGB) {
-            layer.colorspace = srgb
+        layer.contentsGravity = contentsGravity(for: anchor, geometryFlipped: flipped)
+        if wideColor {
+            layer.wantsExtendedDynamicRangeContent = true
+            layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+                ?? CGColorSpace(name: CGColorSpace.displayP3)
+            layer.pixelFormat = .rgba16Float
+        } else {
+            layer.wantsExtendedDynamicRangeContent = false
+            switch colorSpace {
+            case .srgb:
+                if let srgb = CGColorSpace(name: CGColorSpace.sRGB) {
+                    layer.colorspace = srgb
+                }
+            case .unmanaged:
+                layer.colorspace = nil
+            }
         }
+    }
+
+    /// Configures swapchain vsync (`displaySyncEnabled`) and frame latency (`maximumDrawableCount`, `#2251`, `#2773`).
+    @MainActor
+    public static func configurePresent(
+        _ layer: CAMetalLayer,
+        vsync: Bool,
+        frameLatency: UInt8
+    ) {
+        layer.displaySyncEnabled = vsync
+        let count = max(2, min(3, Int(frameLatency)))
+        if layer.maximumDrawableCount != count {
+            layer.maximumDrawableCount = count
+        }
+    }
+
+    /// Shrinks a hidden Metal layer's drawable to 1×1 to reclaim compositor IOSurface memory (`#2687`).
+    @MainActor
+    public static func shrinkForHide(
+        layer: CAMetalLayer,
+        state: inout HiddenDrawableState
+    ) {
+        let effects = state.step(.hide)
+        if effects.contains(.shrink) {
+            layer.drawableSize = CGSize(width: 1, height: 1)
+        }
+    }
+
+    /// Restores a previously shrunk Metal layer's drawable on wake/show (`#2687`).
+    @MainActor
+    @discardableResult
+    public static func restoreOnWake(
+        layer: CAMetalLayer,
+        state: inout HiddenDrawableState,
+        size: CGSize
+    ) -> Bool {
+        let effects = state.step(.wake)
+        guard effects.contains(.restore) else { return false }
+        layer.drawableSize = CGSize(width: max(1, size.width), height: max(1, size.height))
+        return true
+    }
+}
+
+/// Manages `NSWindow.contentAspectRatio` with clean clearing & live-resize restoration (`platform/macos/aspect_ratio.rs`, `#2878`).
+@MainActor
+public final class MacOSAspectRatio {
+    private var desiredRatio: (Float, Float)?
+    private nonisolated(unsafe) var tokens: [NSObjectProtocol] = []
+    private weak var window: NSWindow?
+
+    public init(window: NSWindow) {
+        self.window = window
+        let center = NotificationCenter.default
+        tokens.append(center.addObserver(
+            forName: NSWindow.didEndLiveResizeNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let win = self.window else { return }
+                Self.apply(self.desiredRatio, to: win)
+            }
+        })
+    }
+
+    deinit {
+        for tok in tokens {
+            NotificationCenter.default.removeObserver(tok)
+        }
+    }
+
+    /// Sets or clears the content aspect ratio `(width, height)`.
+    public func set(_ ratio: (Float, Float)?) {
+        let sanitized = sanitizeAspectRatio(ratio)
+        desiredRatio = sanitized
+        guard let window else { return }
+        Self.apply(sanitized, to: window)
+    }
+
+    /// Sets or clears the content aspect ratio from a scalar `width / height`.
+    public func set(_ ratio: Float?) {
+        set(ratio.map { ($0, 1.0) })
+    }
+
+    public static func apply(_ ratio: (Float, Float)?, to window: NSWindow) {
+        if let (w, h) = sanitizeAspectRatio(ratio) {
+            window.contentAspectRatio = NSSize(width: CGFloat(w), height: CGFloat(h))
+        } else {
+            // AppKit clears contentAspectRatio by restoring unit contentResizeIncrements.
+            window.contentResizeIncrements = NSSize(width: 1.0, height: 1.0)
+        }
+    }
+
+    public static func apply(_ ratio: Float?, to window: NSWindow) {
+        apply(ratio.map { ($0, 1.0) }, to: window)
+    }
+}
+
+/// Applies macOS represented document URL & dirty dot without filesystem `stat` (`platform/macos/document.rs`, `#2007`).
+@MainActor
+public enum MacOSDocumentBridge {
+    public static func setRepresentedFile(_ path: String?, on window: NSWindow) {
+        guard let normalized = normalizeRepresentedFile(path) else {
+            window.representedURL = nil
+            return
+        }
+        window.representedURL = URL(
+            fileURLWithPath: normalized,
+            isDirectory: representedPathIsDir(normalized)
+        )
+    }
+
+    public static func setDocumentEdited(_ edited: Bool, on window: NSWindow) {
+        window.isDocumentEdited = edited
+    }
+}
+
+/// Applies app-wide and per-window `ColorScheme` appearance on macOS (`platform/macos/appearance.rs`, `#2200`).
+@MainActor
+public enum MacOSAppearanceBridge {
+    public static func appearance(for scheme: ColorScheme) -> NSAppearance? {
+        switch scheme {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    public static func applyApp(_ scheme: ColorScheme, to app: NSApplication = .shared) {
+        app.appearance = appearance(for: scheme)
+        let isDark = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        AppIconRegistry.applyMacOSChoice(darkOverride: isDark)
+    }
+
+    public static func applyWindow(_ scheme: ColorScheme, to window: NSWindow) {
+        window.appearance = appearance(for: scheme)
+    }
+}
+
+/// Applies whole-window behind-window translucency materials (`WindowBackdrop`) on macOS.
+@MainActor
+public enum MacOSBackdropBridge {
+    private static let backdropTag = 0x5255_4E45 // 'RUNE'
+
+    public static let supportedBackdrops: Set<WindowBackdrop> = [.none, .blur, .acrylic, .mica, .micaAlt]
+
+    public static func material(for backdrop: WindowBackdrop) -> NSVisualEffectView.Material? {
+        switch backdrop {
+        case .none: return nil
+        case .blur: return .hudWindow
+        case .acrylic: return .popover
+        case .mica: return .underWindowBackground
+        case .micaAlt: return .windowBackground
+        }
+    }
+
+    @discardableResult
+    public static func apply(_ backdrop: WindowBackdrop, to window: NSWindow) -> WindowBackdrop {
+        guard let contentView = window.contentView else { return .none }
+        let existing = contentView.subviews.first { ($0 as? NSVisualEffectView)?.identifier?.rawValue == "RuneWindowBackdrop" }
+        guard let mat = material(for: backdrop) else {
+            existing?.removeFromSuperview()
+            return .none
+        }
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        let effectView: NSVisualEffectView
+        if let found = existing as? NSVisualEffectView {
+            effectView = found
+        } else {
+            let v = NSVisualEffectView(frame: contentView.bounds)
+            v.identifier = NSUserInterfaceItemIdentifier("RuneWindowBackdrop")
+            v.autoresizingMask = [.width, .height]
+            v.blendingMode = .behindWindow
+            v.state = .followsWindowActiveState
+            contentView.addSubview(v, positioned: .below, relativeTo: nil)
+            effectView = v
+        }
+        effectView.material = mat
+        return backdrop
     }
 }
 

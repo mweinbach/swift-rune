@@ -79,7 +79,9 @@ public enum StandardMenuRole: String, Sendable, Equatable, CaseIterable {
     case paste
     case selectAll
     case minimize
+    case zoom
     case close
+    case bringAllToFront
 }
 
 /// Key-down event snapshot as AppKit reports it (`charactersIgnoringModifiers` + modifier flags).
@@ -160,12 +162,17 @@ public struct StandardMenuItem: Sendable, Equatable {
         StandardMenuItem(role: .paste, menu: "Edit", title: "Paste", action: "paste:", key: "v", shift: false, separatorBefore: false, keyCode: 0x09),
         StandardMenuItem(role: .selectAll, menu: "Edit", title: "Select All", action: "selectAll:", key: "a", shift: false, separatorBefore: false, keyCode: 0x00),
         StandardMenuItem(role: .minimize, menu: "Window", title: "Minimize", action: "performMiniaturize:", key: "m", shift: false, separatorBefore: false, keyCode: 0x2e),
+        StandardMenuItem(role: .zoom, menu: "Window", title: "Zoom", action: "performZoom:", key: "\0", shift: false, separatorBefore: false, keyCode: 0),
         StandardMenuItem(role: .close, menu: "Window", title: "Close", action: "performClose:", key: "w", shift: false, separatorBefore: false, keyCode: 0x0d),
+        StandardMenuItem(role: .bringAllToFront, menu: "Window", title: "Bring All to Front", action: "arrangeInFront:", key: "\0", shift: false, separatorBefore: true, keyCode: 0),
     ]
 
     public static func byAction(_ action: String) -> StandardMenuItem? {
         items.first { $0.action == action }
     }
+
+    /// True if this standard item has a non-empty key equivalent.
+    public var hasKeyEquivalent: Bool { key != "\0" }
 
     public var label: RuneLabel {
         switch role {
@@ -176,20 +183,90 @@ public struct StandardMenuItem: Sendable, Equatable {
         case .paste: return .paste
         case .selectAll: return .selectAll
         case .minimize: return .minimize
+        case .zoom: return .menu("Zoom")
         case .close: return .close
+        case .bringAllToFront: return .menu("Bring All to Front")
         }
     }
 
     public func matches(_ keyDown: StandardKeyDown) -> Bool {
-        keyDown.chars.lowercased() == String(self.key)
+        guard hasKeyEquivalent else { return false }
+        return keyDown.chars.lowercased() == String(self.key)
             && keyDown.cmd
             && keyDown.shift == self.shift
             && !keyDown.alt
             && !keyDown.ctrl
     }
 
-    public var equivalent: StandardEquivalent {
-        StandardEquivalent(key: String(key), cmd: true, shift: shift, alt: false, ctrl: false)!
+    public var equivalent: StandardEquivalent? {
+        guard hasKeyEquivalent else { return nil }
+        return StandardEquivalent(key: String(key), cmd: true, shift: shift, alt: false, ctrl: false)
+    }
+
+    /// Returns the yieldable key equivalent of a standard or built-in Quit item (`standard.rs::yieldable_equivalent`, `#1904`).
+    public static func yieldableEquivalent(
+        inAppMenu: Bool,
+        isStandard: Bool,
+        hasTarget: Bool,
+        action: String?
+    ) -> StandardEquivalent? {
+        if inAppMenu && !hasTarget && action == "terminate:" {
+            return StandardEquivalent(key: "q", cmd: true, shift: false, alt: false, ctrl: false)
+        }
+        if isStandard, let action, let std = byAction(action) {
+            return std.equivalent
+        }
+        return nil
+    }
+
+    /// Descriptor used to resolve key equivalent yields across the menu bar (`standard.rs::YieldItem`).
+    public struct YieldItem: Sendable, Equatable {
+        public var inAppMenu: Bool
+        public var isStandard: Bool
+        public var hasTarget: Bool
+        public var action: String?
+        public var equivalent: StandardEquivalent?
+
+        public init(
+            inAppMenu: Bool,
+            isStandard: Bool,
+            hasTarget: Bool,
+            action: String?,
+            equivalent: StandardEquivalent?
+        ) {
+            self.inAppMenu = inAppMenu
+            self.isStandard = isStandard
+            self.hasTarget = hasTarget
+            self.action = action
+            self.equivalent = equivalent
+        }
+    }
+
+    /// Resolves effective key strings across items, yielding built-in Quit `⌘Q` and standard items
+    /// whenever a custom item claims the same chord (`standard.rs::resolve_yields`, `#1904`).
+    public static func resolveYields(_ items: [YieldItem]) -> [String] {
+        var claimed = Set<StandardEquivalent>()
+        for item in items {
+            if yieldableEquivalent(
+                inAppMenu: item.inAppMenu,
+                isStandard: item.isStandard,
+                hasTarget: item.hasTarget,
+                action: item.action
+            ) == nil, let eq = item.equivalent {
+                claimed.insert(eq)
+            }
+        }
+        return items.map { item in
+            if let yieldable = yieldableEquivalent(
+                inAppMenu: item.inAppMenu,
+                isStandard: item.isStandard,
+                hasTarget: item.hasTarget,
+                action: item.action
+            ) {
+                return claimed.contains(yieldable) ? "" : yieldable.key
+            }
+            return item.equivalent?.key ?? ""
+        }
     }
 
     /// Mac top-level menu placement: App (0), File (1), Edit (2), app menus (3), Window (4), Help (5).
@@ -228,22 +305,81 @@ public struct StandardMenuItem: Sendable, Equatable {
     }
 }
 
+/// Defers menu-bar creation on launch until the first window presents its first frame
+/// (`native_menu/bar_wait.rs`, `#1717`).
+public struct MenuBarWait: Sendable, Equatable {
+    public struct Owed: Sendable, Equatable {
+        public var standard: Bool?
+        public init(standard: Bool?) { self.standard = standard }
+    }
+
+    public private(set) var waits: Bool = false
+    private var standardOptIn: Bool? = nil
+
+    public init() {}
+
+    /// Marks the launch menu bar as waiting for the first frame.
+    public mutating func begin() {
+        waits = true
+    }
+
+    /// Records a window start's `standardMenus` preference; returns `true` if deferred.
+    @discardableResult
+    public mutating func standard(_ optIn: Bool) -> Bool {
+        if waits {
+            standardOptIn = (standardOptIn ?? false) || optIn
+        }
+        return waits
+    }
+
+    /// Ends the wait once, returning what menu-bar initialization is owed.
+    public mutating func end() -> Owed? {
+        guard waits else { return nil }
+        waits = false
+        let std = standardOptIn
+        standardOptIn = nil
+        return Owed(standard: std)
+    }
+}
+
 /// Platform-agnostic validation and lookup for native menu items (`native_menu/mod.rs`).
 public enum NativeMenuValidator {
     public static func validate<State>(_ items: [NativeMenuItem<State>]) throws {
         var ids = Set<String>()
+        var aboutCount = 0
+        try validateList(items, topLevel: true, ids: &ids, aboutCount: &aboutCount)
+    }
+
+    private static func validateList<State>(
+        _ items: [NativeMenuItem<State>],
+        topLevel: Bool,
+        ids: inout Set<String>,
+        aboutCount: inout Int
+    ) throws {
         for item in items {
-            if case .named(let title) = item.location,
+            if topLevel, case .named(let title) = item.location,
                title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw MenuError.invalid("empty menu title")
             }
             if item.isSeparator { continue }
+            if item.replacesAbout {
+                if !topLevel || item.location != .app {
+                    throw MenuError.invalid("MenuItem.about must live in the app menu")
+                }
+                aboutCount += 1
+                if aboutCount > 1 {
+                    throw MenuError.invalid("at most one MenuItem.about item is allowed")
+                }
+            }
             if item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw MenuError.invalid("empty id or title")
             }
             if !ids.insert(item.id).inserted {
                 throw MenuError.invalid("duplicate id \(item.id)")
+            }
+            if let children = item.submenuItems {
+                try validateList(children, topLevel: false, ids: &ids, aboutCount: &aboutCount)
             }
         }
     }
@@ -267,6 +403,40 @@ public enum NativeMenuValidator {
             throw MenuError.disabled(selector)
         }
         return index
+    }
+
+    /// Recursively locates an action item by id or unique title across top-level and nested submenus (`#1944`).
+    public static func lookupItem<State>(selector: String, in items: [NativeMenuItem<State>]) throws -> NativeMenuItem<State> {
+        var flat: [(item: NativeMenuItem<State>, ancestorEnabled: Bool)] = []
+        func flatten(_ list: [NativeMenuItem<State>], parentEnabled: Bool) {
+            for entry in list {
+                if entry.isSeparator { continue }
+                let effEnabled = parentEnabled && entry.enabled
+                if let children = entry.submenuItems {
+                    flatten(children, parentEnabled: effEnabled)
+                } else {
+                    flat.append((entry, effEnabled))
+                }
+            }
+        }
+        flatten(items, parentEnabled: true)
+        let match: (item: NativeMenuItem<State>, ancestorEnabled: Bool)
+        if let byId = flat.first(where: { $0.item.id == selector }) {
+            match = byId
+        } else {
+            let matches = flat.filter { $0.item.title == selector }
+            guard let first = matches.first else {
+                throw MenuError.unknownItem(selector)
+            }
+            if matches.count > 1 {
+                throw MenuError.ambiguousTitle(selector)
+            }
+            match = first
+        }
+        guard match.ancestorEnabled else {
+            throw MenuError.disabled(selector)
+        }
+        return match.item
     }
 }
 

@@ -1,11 +1,219 @@
 // The macOS shell's side of `window/chrome.rs::sync_chrome`: place the traffic lights for the
 // window's chrome and titlebar as the view set them, then tell the runtime what the window's
-// controls take of the titlebar (`set_titlebar_inset`, `set_chrome_insets`).
+// controls take of the titlebar (`set_titlebar_inset`, `set_chrome_insets`, `set_full_screen_top_inset`).
+
+import Foundation
+import RuneMotion
+
+// MARK: - macOS Full-Screen Transition & Revealed Menu-Bar Inset (`window/chrome/full_screen.rs`, #2203, #2808)
+
+/// Full-screen transition phase of a macOS window (`window/chrome/full_screen.rs::State`).
+public enum MacOSFullScreenState: Equatable, Sendable {
+    case windowed
+    case entering
+    case fullScreen
+    case exiting
+
+    public static func fromOS(winitFullScreen: Bool, styleMaskFullScreen: Bool) -> Self {
+        if styleMaskFullScreen {
+            return .fullScreen
+        } else if winitFullScreen {
+            return .entering
+        } else {
+            return .windowed
+        }
+    }
+
+    public var isFullScreen: Bool {
+        self == .entering || self == .fullScreen
+    }
+}
+
+/// Events driving `MacOSFullScreenState` (`window/chrome/full_screen.rs::Event`).
+public enum MacOSFullScreenEvent: Equatable, Sendable {
+    case willEnter
+    case didEnter
+    case willExit
+    case didExit
+    case sync(winitFullScreen: Bool, styleMaskFullScreen: Bool)
+}
+
+/// Side effects requested by a full-screen transition (`window/chrome/full_screen.rs::Effect`).
+public enum MacOSFullScreenEffect: Equatable, Sendable {
+    case redraw
+}
+
+/// Advances the macOS full-screen transition state machine (`#2203`).
+@discardableResult
+public func stepMacOSFullScreen(
+    _ state: inout MacOSFullScreenState,
+    _ event: MacOSFullScreenEvent
+) -> [MacOSFullScreenEffect] {
+    let next: MacOSFullScreenState
+    switch (state, event) {
+    case (.windowed, .willEnter), (.exiting, .willEnter):
+        next = .entering
+    case (.entering, .willEnter), (.fullScreen, .willEnter):
+        return []
+
+    case (.windowed, .didEnter), (.entering, .didEnter), (.exiting, .didEnter):
+        next = .fullScreen
+    case (.fullScreen, .didEnter):
+        return []
+
+    case (.fullScreen, .willExit), (.entering, .willExit):
+        next = .exiting
+    case (.windowed, .willExit), (.exiting, .willExit):
+        return []
+
+    case (.entering, .didExit), (.fullScreen, .didExit), (.exiting, .didExit):
+        next = .windowed
+    case (.windowed, .didExit):
+        return []
+
+    case (.windowed, .sync(_, true)):
+        next = .fullScreen
+    case (.windowed, .sync(_, false)):
+        return []
+
+    case (.entering, .sync(false, false)),
+         (.fullScreen, .sync(false, false)),
+         (.exiting, .sync(false, false)):
+        next = .windowed
+    case (.entering, .sync), (.fullScreen, .sync), (.exiting, .sync):
+        return []
+    }
+    state = next
+    return [.redraw]
+}
+
+/// Pure helpers for macOS full-screen state, titlebar inset guard, revealed top inset, and double-click action.
+public enum MacOSChromeLogic {
+    /// Adopted panels never enter full screen (`window_is_full_screen`).
+    public static func windowIsFullScreen(state: MacOSFullScreenState, isPanel: Bool) -> Bool {
+        !isPanel && state.isFullScreen
+    }
+
+    /// Target full-screen state for `toggleFullScreen`, reversing mid-transition (`toggle_target`).
+    public static func toggleTarget(state: MacOSFullScreenState, isPanel: Bool) -> Bool? {
+        isPanel ? nil : !state.isFullScreen
+    }
+
+    /// Whether `titlebarInset` may measure the traffic-light zoom button (`can_read_titlebar_inset`).
+    public static func canReadTitlebarInset(
+        state: MacOSFullScreenState,
+        styleMaskFullScreen: Bool,
+        fullSizeContentView: Bool,
+        buttonVisible: Bool,
+        buttonInWindow: Bool
+    ) -> Bool {
+        !state.isFullScreen
+            && !styleMaskFullScreen
+            && fullSizeContentView
+            && buttonVisible
+            && buttonInWindow
+    }
+
+    /// Snapshot of AppKit full-screen geometry for computing the revealed menu bar + titlebar inset (`#2808`).
+    public struct TopInsetSample: Equatable, Sendable {
+        public var windowFrame: [Double]
+        public var contentLayoutRect: [Double]
+        public var hasDetachedTitlebarWindow: Bool
+        public var detachedTitlebarRect: [Double]?
+        public var menuBarHeight: Double
+
+        public init(
+            windowFrame: [Double],
+            contentLayoutRect: [Double],
+            hasDetachedTitlebarWindow: Bool = false,
+            detachedTitlebarRect: [Double]? = nil,
+            menuBarHeight: Double = 0.0
+        ) {
+            self.windowFrame = windowFrame
+            self.contentLayoutRect = contentLayoutRect
+            self.hasDetachedTitlebarWindow = hasDetachedTitlebarWindow
+            self.detachedTitlebarRect = detachedTitlebarRect
+            self.menuBarHeight = menuBarHeight
+        }
+    }
+
+    /// Computes revealed macOS full-screen menu bar + titlebar height in window points (`revealed_top_inset`, `#2808`).
+    public static func revealedTopInset(
+        state: MacOSFullScreenState,
+        styleMaskFullScreen: Bool,
+        sample: TopInsetSample
+    ) -> Float {
+        guard state == .fullScreen, styleMaskFullScreen, sample.windowFrame.count >= 4 else {
+            return 0.0
+        }
+        let wx = sample.windowFrame[0]
+        let wy = sample.windowFrame[1]
+        let ww = sample.windowFrame[2]
+        let wh = sample.windowFrame[3]
+        guard wx.isFinite, wy.isFinite, ww.isFinite, wh.isFinite, ww > 0, wh > 0 else {
+            return 0.0
+        }
+        let winTop = wy + wh
+        let winRight = wx + ww
+        let maxInset = wh * 0.5
+
+        if sample.hasDetachedTitlebarWindow {
+            guard let tb = sample.detachedTitlebarRect, tb.count >= 4 else {
+                return 0.0
+            }
+            let (tx, ty, tw, th) = (tb[0], tb[1], tb[2], tb[3])
+            guard tx.isFinite, ty.isFinite, tw.isFinite, th.isFinite, tw > 0, th > 0 else {
+                return 0.0
+            }
+            if tx + tw <= wx || tx >= winRight {
+                return 0.0
+            }
+            let menuBar = sample.menuBarHeight.isFinite ? max(0.0, sample.menuBarHeight) : 0.0
+            let maxTopGap = max(menuBar + 24.0, 64.0)
+            let tbTop = ty + th
+            if tbTop < winTop - maxTopGap {
+                return 0.0
+            }
+            let overlap = winTop - ty
+            guard overlap.isFinite, overlap > 0, overlap < maxInset else {
+                return 0.0
+            }
+            return Float(overlap)
+        }
+
+        guard sample.contentLayoutRect.count >= 4 else { return 0.0 }
+        let cy = sample.contentLayoutRect[1]
+        let ch = sample.contentLayoutRect[3]
+        guard cy.isFinite, ch.isFinite, ch > 0 else {
+            return 0.0
+        }
+        let inset = wh - (cy + ch)
+        guard inset.isFinite, inset > 0, inset < maxInset else {
+            return 0.0
+        }
+        return Float(inset)
+    }
+
+    /// Resolved macOS titlebar double-click action (`DoubleClickAction`).
+    public enum DoubleClickAction: Equatable, Sendable {
+        case minimize
+        case zoom
+        case none
+    }
+
+    /// Maps `AppleActionOnDoubleClick`; adopted panels always return `.none`.
+    public static func doubleClickAction(setting: String?, isPanel: Bool) -> DoubleClickAction {
+        if isPanel { return .none }
+        switch setting {
+        case "Minimize": return .minimize
+        case "None": return .none
+        default: return .zoom
+        }
+    }
+}
 
 #if os(macOS)
 import AppKit
-import Foundation
-import RuneMotion
 
 extension Runtime {
     /// `window/chrome.rs::sync_chrome`: the frame chrome and band height follow the view's
@@ -13,15 +221,29 @@ extension Runtime {
     /// Shells call it on creation, resize, scale change, full screen, uncovering and
     /// `takeTitlebarChanged()`; an unchanged result does not re-run the view.
     @MainActor
-    public func syncWindowChrome(window: NSWindow, chrome: Chrome, titlebar: Titlebar?) {
+    public func syncWindowChrome(
+        window: NSWindow,
+        chrome: Chrome,
+        titlebar: Titlebar?,
+        fullScreenState: MacOSFullScreenState? = nil
+    ) {
+        let state = fullScreenState ?? MacOSFullScreenState.fromOS(
+            winitFullScreen: window.styleMask.contains(.fullScreen),
+            styleMaskFullScreen: window.styleMask.contains(.fullScreen)
+        )
+        let isPanel = window is NSPanel
         let insets = RuneMacWindowConfig.syncChrome(
             window: window,
             chrome: chrome,
             titlebar: titlebar,
             titlebarSet: viewTitlebarOverride
         )
-        setTitlebarInset(RuneTrafficLights.titlebarInset(window))
+        let topInset = RuneMacWindowConfig.fullScreenTopInset(window: window, state: state)
+        setTitlebarInset(RuneTrafficLights.titlebarInset(window, fullScreenState: state))
         setChromeInsets(insets)
+        setFullScreenTopInset(topInset)
+        setFullScreenState(MacOSChromeLogic.windowIsFullScreen(state: state, isPanel: isPanel))
+        setMaximizedState(RuneMacWindowConfig.isMaximized(window))
     }
 
     /// `syncWindowChrome(window:chrome:titlebar:)` for a type-erased `NSWindow`.
@@ -33,24 +255,43 @@ extension Runtime {
 }
 
 /// Watches the window events after which upstream re-syncs its chrome outside a resize:
-/// entering or leaving full screen, and uncovering (`window/sight.rs`).
+/// will/did enter or leave full screen (`#2203`, `#2808`), and uncovering (`window/sight.rs`).
 @MainActor
 final class WindowChromeWatch {
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
+    private(set) var fullScreenState: MacOSFullScreenState
 
-    init(window: NSWindow, onChange: @escaping @MainActor () -> Void) {
+    init(window: NSWindow, onChange: @escaping @MainActor (MacOSFullScreenState) -> Void) {
+        let isFS = window.styleMask.contains(.fullScreen)
+        self.fullScreenState = MacOSFullScreenState.fromOS(winitFullScreen: isFS, styleMaskFullScreen: isFS)
         let center = NotificationCenter.default
-        for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
-            tokens.append(center.addObserver(forName: name, object: window, queue: .main) { _ in
-                MainActor.assumeIsolated { onChange() }
+        let fsEvents: [(Notification.Name, MacOSFullScreenEvent)] = [
+            (NSWindow.willEnterFullScreenNotification, .willEnter),
+            (NSWindow.didEnterFullScreenNotification, .didEnter),
+            (NSWindow.willExitFullScreenNotification, .willExit),
+            (NSWindow.didExitFullScreenNotification, .didExit),
+        ]
+        for (name, event) in fsEvents {
+            tokens.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    _ = stepMacOSFullScreen(&self.fullScreenState, event)
+                    onChange(self.fullScreenState)
+                }
             })
         }
-        tokens.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak window] _ in
+        tokens.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
-                guard let window, window.occlusionState.contains(.visible) else { return }
-                onChange()
+                guard let self, let window, !WindowCoverWatch.occluded(window) else { return }
+                let maskFS = window.styleMask.contains(.fullScreen)
+                _ = stepMacOSFullScreen(&self.fullScreenState, .sync(winitFullScreen: maskFS, styleMaskFullScreen: maskFS))
+                onChange(self.fullScreenState)
             }
         })
+    }
+
+    convenience init(window: NSWindow, onChange: @escaping @MainActor () -> Void) {
+        self.init(window: window) { _ in onChange() }
     }
 
     deinit {

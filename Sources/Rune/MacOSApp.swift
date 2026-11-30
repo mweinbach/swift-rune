@@ -102,7 +102,8 @@ public enum MacOSApp {
         runtime.tabVisitsControls = appBuilder.tabVisitsControlsEnabled
         runtime.nativeHelp = true
         runtime.fitHeight = appBuilder.isFitContentHeight
-        runtime.readSystemContrastSettings()
+        runtime.setSupportedWindowBackdrops(MacOSBackdropBridge.supportedBackdrops)
+        _ = runtime.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
         if let pg = appBuilder.playgroundHost {
             runtime.playgroundHost = pg
@@ -140,6 +141,22 @@ public enum MacOSApp {
             chrome: appBuilder.chromeStyle, titlebar: appBuilder.customTitlebar,
             options: opts, macos: appBuilder.macosWindowValue, openAs: .normal
         )
+        if appBuilder.colorSchemeValue != .system {
+            MacOSAppearanceBridge.applyWindow(appBuilder.colorSchemeValue, to: window)
+        }
+        MacOSMetalLayerSurface.applyWindowColorSpace(
+            window: window,
+            colorSpace: appBuilder.macosWindowValue.colorSpace,
+            wideColor: appBuilder.wideColorEnabled
+        )
+        let aspectRatioWatch = MacOSAspectRatio(window: window)
+        if let ratio = appBuilder.contentAspectRatioValue, ratio.1 > 0 {
+            aspectRatioWatch.set(ratio.0 / ratio.1)
+        }
+        if appBuilder.windowBackdropValue != .none {
+            let appliedBackdrop = MacOSBackdropBridge.apply(appBuilder.windowBackdropValue, to: window)
+            runtime.setWindowBackdrop(appliedBackdrop)
+        }
         let renderer = try MetalRenderer(device: MetalAdapterPicker.forScreen(window.screen))
         DisplayGpuAdapter(backend: .metal, device: renderer.device.name).reportIfRequested()
         let contentSize = window.contentRect(forFrameRect: window.frame).size
@@ -193,7 +210,11 @@ public enum MacOSApp {
         )
 
         windowHandle.attachPlacementProvider(RuneMacWindowConfig.placementProvider(for: window))
-        defer { windowHandle.unbind() }
+        defer {
+            windowHandle.unbind()
+            windowHandle.unbindExtended()
+        }
+        DisplayQueueRegistry.shared.reopenForRun()
 
         AppMenuBridge.attach(appBuilder.menuItems, to: appShared)
         defer {
@@ -223,8 +244,88 @@ public enum MacOSApp {
             onReady: appBuilder.onReadyHook,
             launcher: launcher,
             chrome: appBuilder.chromeStyle,
-            titlebar: (appBuilder.chromeStyle.borderless || opts.borderless) ? nil : appBuilder.customTitlebar
+            titlebar: (appBuilder.chromeStyle.borderless || opts.borderless) ? nil : appBuilder.customTitlebar,
+            colorSpace: appBuilder.macosWindowValue.colorSpace,
+            wideColor: appBuilder.wideColorEnabled,
+            vsync: appBuilder.vsyncEnabled,
+            frameLatency: UInt8(clamping: appBuilder.frameLatencyValue ?? 3),
+            resizeAnchor: appBuilder.resizeAnchorValue,
+            acceptsFirstMouseFlag: appBuilder.macosWindowValue.acceptsFirstMouse ?? false,
+            ambientFps: appBuilder.ambientFpsValue.map { UInt32(max(1, $0.rounded())) },
+            unfocusedFps: appBuilder.unfocusedFpsValue.map { UInt32(max(1, $0.rounded())) },
+            onPlacement: appBuilder.onPlacementHook,
+            onWindowGeometry: appBuilder.onWindowGeometryHook,
+            onPower: appBuilder.onPowerHook,
+            onDisplays: appBuilder.onDisplaysHook,
+            onQuitRequest: appBuilder.onQuitRequestHook
         )
+
+        RuneMacWindowConfig.bindExtended(
+            handle: windowHandle,
+            to: window,
+            aspectRatio: aspectRatioWatch,
+            onHideNow: { [weak hostView, weak appShared] in
+                hostView?.didHideWindowNow()
+                windowHandle.updateVisibility(false)
+                appShared?.setVisible(false)
+            },
+            onResizeAnchorChanged: { [weak hostView] anchor in
+                hostView?.updateResizeAnchor(anchor)
+            },
+            onBackdropChanged: { [weak hostView] backdrop in
+                hostView?.applyBackdropFromHandle(backdrop)
+            }
+        )
+
+        // Power / session-lock notifications (`App.onPower`, `#2919`).
+        let powerWatch = PowerWatch()
+        if appBuilder.onPowerHook != nil {
+            powerWatch.sync(needed: true) { [weak hostView] event in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        hostView?.deliverPowerEvent(event)
+                    }
+                }
+            }
+        }
+        defer { powerWatch.shutdown() }
+
+        // Display hot-plug / layout watcher (`App.onDisplays`, `#2618`, `#2799`).
+        let macDisplayWatch: MacDisplayWatch?
+        if appBuilder.onDisplaysHook != nil {
+            hostView.seedDisplayWatch((try? DesktopDisplays.connected()) ?? [])
+            macDisplayWatch = MacDisplayWatch { [weak hostView] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        hostView?.deliverDisplayChange()
+                    }
+                }
+            }
+        } else {
+            macDisplayWatch = nil
+        }
+        defer { macDisplayWatch?.stop() }
+
+        // Wire OS quit request interception (`App.onQuitRequest`, `#2310`).
+        QuitRequestController.setHasHooks(appBuilder.onQuitRequestHook != nil)
+        defer {
+            QuitRequestController.setHasHooks(false)
+            QuitRequestController.setWakeHandler(nil)
+        }
+        if appBuilder.onQuitRequestHook != nil {
+            QuitRequestController.setWakeHandler { [weak hostView] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let hostView else {
+                            MacOSQuitHook.decide(allow: true)
+                            return
+                        }
+                        hostView.deliverQuitRequest()
+                    }
+                }
+                return true
+            }
+        }
 
         let windowlessDriver = MacOSWindowlessDriver<State>(
             initiallyHidden: initiallyHidden,
@@ -270,8 +371,8 @@ public enum MacOSApp {
             guard let runtime else { return }
             // Scroller style, system colours, or the workspace's accessibility display options
             // (`NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`): reduced motion,
-            // the contrast theme and Increase Contrast are read again at once (#980).
-            runtime.readSystemAccessibilitySettings(forceReducedMotion: parsed.reducedMotion)
+            // reduced transparency, contrast theme, Increase Contrast, languages & text scale (#980, #2053, #2575, #2576).
+            _ = runtime.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
             runtime.markNeedsCommit()
             hostView?.requestRender()
         }
@@ -279,9 +380,9 @@ public enum MacOSApp {
         let delegate = RuneAppDelegate(
             keepRunning: appBuilder.keepsRunning || appBuilder.isWindowless,
             onFocusChange: { [weak hostView] focused in
-                // `WindowEvent::Focused(focused)`, gained or lost: reduced motion, the contrast
-                // theme and Increase Contrast are read again (`window/events.rs`).
-                runtime.readSystemAccessibilitySettings(forceReducedMotion: parsed.reducedMotion)
+                // `WindowEvent::Focused(focused)`, gained or lost: re-read accessibility & locale settings.
+                _ = runtime.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
+                hostView?.setWindowFocused(focused)
                 runtime.dispatchFocus(focused, at: hostView?.currentElapsedTime() ?? 0.0)
                 if focused {
                     RuneStandardMenuRouter.setActiveKeyDispatcher {
@@ -293,7 +394,18 @@ public enum MacOSApp {
                 hostView?.requestRender()
             },
             onShouldClose: { [weak hostView] in
-                runtime.dispatchClose(at: hostView?.currentElapsedTime() ?? 0.0)
+                let t = hostView?.currentElapsedTime() ?? 0.0
+                if let onCloseRequest = appBuilder.onCloseRequestHook {
+                    var decision: CloseResponse = .close
+                    runtime.update(at: t) { state, tx in
+                        decision = onCloseRequest(&state, &tx)
+                    }
+                    hostView?.requestRender()
+                    if decision == .defer {
+                        return false
+                    }
+                }
+                return runtime.dispatchClose(at: t)
             },
             onClose: {
                 hostView.cancelPreparedText()
@@ -308,6 +420,11 @@ public enum MacOSApp {
             },
             onTerminate: {
                 _ = systemObserver
+                _ = aspectRatioWatch
+                powerWatch.shutdown()
+                macDisplayWatch?.stop()
+                DisplayQueueRegistry.shared.closeAll()
+                appBuilder.onDisplayCloseHook?()
                 RuneStartup.started { try nativeTrace?.finish() }
                 shortcutGuard.close()
                 shortcutBridge.clear()
@@ -327,6 +444,17 @@ public enum MacOSApp {
             },
             onOpenUrl: { url in
                 runtime.dispatchOpenUrl(url, at: hostView.currentElapsedTime())
+            },
+            onOpenFiles: { urls in
+                guard !urls.isEmpty else { return }
+                if let onOpenFiles = appBuilder.onOpenFilesHook {
+                    runtime.update(at: hostView.currentElapsedTime()) { state, tx in
+                        onOpenFiles(&state, urls, &tx)
+                    }
+                    hostView.requestRender()
+                } else {
+                    IncomingFilesInbox.shared.receive(urls)
+                }
             }
         )
         app.delegate = delegate
@@ -404,6 +532,7 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private let onTerminate: () -> Void
     private let onReopen: (Bool) -> Bool
     private let onOpenUrl: (String) -> Void
+    private let onOpenFiles: ([URL]) -> Void
 
     init(
         keepRunning: Bool = false,
@@ -412,7 +541,8 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         onClose: @escaping () -> Void,
         onTerminate: @escaping () -> Void = {},
         onReopen: @escaping (Bool) -> Bool = { _ in false },
-        onOpenUrl: @escaping (String) -> Void = { _ in }
+        onOpenUrl: @escaping (String) -> Void = { _ in },
+        onOpenFiles: @escaping ([URL]) -> Void = { _ in }
     ) {
         self.keepRunning = keepRunning
         self.onFocusChange = onFocusChange
@@ -421,6 +551,7 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         self.onTerminate = onTerminate
         self.onReopen = onReopen
         self.onOpenUrl = onOpenUrl
+        self.onOpenFiles = onOpenFiles
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -432,13 +563,33 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        var fileURLs: [URL] = []
         for url in urls {
-            onOpenUrl(url.absoluteString)
+            if url.isFileURL {
+                fileURLs.append(url)
+            } else {
+                onOpenUrl(url.absoluteString)
+            }
+        }
+        if !fileURLs.isEmpty {
+            onOpenFiles(fileURLs)
         }
     }
 
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        let urls = filenames.map { URL(fileURLWithPath: $0) }
+        if !urls.isEmpty {
+            onOpenFiles(urls)
+        }
+        sender.reply(toOpenOrPrint: .success)
+    }
+
     func openDockArgument(_ argument: String) {
-        onOpenUrl(argument)
+        if let fileURL = IncomingFilesInbox.fileURL(fromURI: argument) {
+            onOpenFiles([fileURL])
+        } else {
+            onOpenUrl(argument)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -450,6 +601,27 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let effects = QuitRequestController.send(
+            .osQuitRequested(hasHooks: QuitRequestController.hasHooks, quitting: QuitLifecycle.isQuitting)
+        )
+        for effect in effects {
+            switch effect {
+            case .returnNow:
+                _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                return .terminateNow
+            case .wakeAndReturnLater:
+                if QuitRequestController.wakeForQuitRequest() {
+                    return .terminateLater
+                }
+                _ = QuitRequestController.send(.wakeFailed)
+                _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                return .terminateNow
+            case .returnLater:
+                return .terminateLater
+            default:
+                break
+            }
+        }
         _ = QuitLifecycle.send(.start(ending: false, after: .exit))
         return .terminateNow
     }
@@ -537,6 +709,22 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     private var appliedMenuRevision: UInt64 = 0
     private let fnKeyMonitor = FnKeyMonitor()
     internal let secureInputClaim = SecureInputClaim(touchOS: true)
+    private let macColorSpace: MacColorSpace
+    private let wideColor: Bool
+    private let vsyncEnabled: Bool
+    private let frameLatency: UInt8
+    private var resizeAnchor: ResizeAnchor
+    private let acceptsFirstMouseFlag: Bool
+    private var hiddenDrawableState: HiddenDrawableState = .full
+    private var zoomPressGuard = MacOSZoomPressGuard()
+    private var placementWatch = PlacementWatch()
+    private var geometryWatch = GeometryWatch()
+    private var displayWatch = DisplayWatch()
+    private let onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)?
+    private let onWindowGeometry: ((WindowGeometry) -> Void)?
+    private let onPower: ((inout State, PowerEvent, inout Tx) -> Void)?
+    private let onDisplays: ((inout State, [DisplayEvent], inout Tx) -> Void)?
+    private let onQuitRequest: ((inout State, inout Tx) -> QuitResponse)?
 
     init(
         frame: NSRect,
@@ -557,7 +745,20 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         onReady: ((WindowHandle) -> Void)? = nil,
         launcher: Bool = false,
         chrome: Chrome = .standard,
-        titlebar: Titlebar? = nil
+        titlebar: Titlebar? = nil,
+        colorSpace: MacColorSpace = .srgb,
+        wideColor: Bool = false,
+        vsync: Bool = true,
+        frameLatency: UInt8 = 3,
+        resizeAnchor: ResizeAnchor = .topLeft,
+        acceptsFirstMouseFlag: Bool = false,
+        ambientFps: UInt32? = nil,
+        unfocusedFps: UInt32? = nil,
+        onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil,
+        onWindowGeometry: ((WindowGeometry) -> Void)? = nil,
+        onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil,
+        onDisplays: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil,
+        onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil
     ) {
         self.launcher = launcher
         self.chromeStyle = chrome
@@ -582,7 +783,21 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         self.minWindowSize = minWindowSize
         self.maxWindowSize = maxWindowSize
         self.onReady = onReady
+        self.macColorSpace = colorSpace
+        self.wideColor = wideColor
+        self.vsyncEnabled = vsync
+        self.frameLatency = frameLatency
+        self.resizeAnchor = resizeAnchor
+        self.acceptsFirstMouseFlag = acceptsFirstMouseFlag
+        self.onPlacement = onPlacement
+        self.onWindowGeometry = onWindowGeometry
+        self.onPower = onPower
+        self.onDisplays = onDisplays
+        self.onQuitRequest = onQuitRequest
         super.init(frame: frame)
+        if ambientFps != nil || unfocusedFps != nil {
+            displayLinkDriver.setSteering(ambientFps: ambientFps, unfocusedFps: unfocusedFps, focused: true)
+        }
         accessibilityHost.onActivate = { [weak self] in
             guard let self else { return }
             let readerRuntime = self.runtime
@@ -595,11 +810,21 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         self.wantsLayer = true
         launchDrawables.cap(metalLayer)
         metalLayer.device = renderer.device
-        metalLayer.pixelFormat = runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
+        metalLayer.pixelFormat = wideColor ? .rgba16Float : (runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb)
         metalLayer.framebufferOnly = false
         metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
         self.layer = metalLayer
-        MacOSMetalLayerSurface.pinContentsTopLeft(metalLayer)
+        MacOSMetalLayerSurface.pinContents(
+            metalLayer,
+            colorSpace: colorSpace,
+            wideColor: wideColor,
+            anchor: resizeAnchor
+        )
+        MacOSMetalLayerSurface.configurePresent(
+            metalLayer,
+            vsync: vsync,
+            frameLatency: frameLatency
+        )
         registerForDraggedTypes(MacOSDropReader.draggedTypes)
         if runtime.boundClipboard == nil {
             runtime.useClipboard(.shared)
@@ -613,6 +838,99 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        acceptsFirstMouseFlag
+    }
+
+    func setWindowFocused(_ focused: Bool) {
+        displayLinkDriver.setWindowFocused(focused)
+    }
+
+    func updateResizeAnchor(_ anchor: ResizeAnchor) {
+        resizeAnchor = anchor
+        MacOSMetalLayerSurface.pinContents(
+            metalLayer,
+            colorSpace: macColorSpace,
+            wideColor: wideColor,
+            anchor: anchor
+        )
+    }
+
+    func didHideWindowNow() {
+        windowRest.step(.unseen)
+        MacOSMetalLayerSurface.shrinkForHide(layer: metalLayer, state: &hiddenDrawableState)
+    }
+
+    func applyBackdropFromHandle(_ backdrop: WindowBackdrop) {
+        runtime.setWindowBackdrop(backdrop)
+        requestRender()
+    }
+
+    func deliverPowerEvent(_ event: PowerEvent) {
+        guard let onPower else { return }
+        runtime.update(at: nowSeconds()) { state, tx in
+            onPower(&state, event, &tx)
+        }
+        requestRender()
+    }
+
+    func seedDisplayWatch(_ initial: [DisplayInfo]) {
+        _ = displayWatch.seedFromFirstRead(initial: nil, firstRead: initial)
+    }
+
+    func deliverDisplayChange() {
+        guard let onDisplays, let current = try? DesktopDisplays.connected() else { return }
+        let events = displayWatch.applySnapshot(current)
+        guard !events.isEmpty else { return }
+        runtime.update(at: nowSeconds()) { state, tx in
+            onDisplays(&state, events, &tx)
+        }
+        requestRender()
+    }
+
+    func deliverQuitRequest() {
+        guard let onQuitRequest else {
+            MacOSQuitHook.decide(allow: true)
+            return
+        }
+        var response: QuitResponse = .quit
+        runtime.update(at: nowSeconds()) { state, tx in
+            response = onQuitRequest(&state, &tx)
+        }
+        MacOSQuitHook.decide(allow: response == .quit)
+        requestRender()
+    }
+
+    private func reportPlacementAndGeometryIfChanged() {
+        guard let w = window else { return }
+        if let onPlacement {
+            if let snap = placementWatch.pollIfWatched(watches: true, forceDirty: true, sample: {
+                RuneMacWindowConfig.placement(of: w)
+            }) {
+                runtime.update(at: nowSeconds()) { state, tx in
+                    _ = onPlacement(&state, snap, &tx)
+                }
+            }
+        }
+        if let onWindowGeometry {
+            let content = w.contentRect(forFrameRect: w.frame)
+            let scale = Double(w.backingScaleFactor)
+            let geo = WindowGeometry(
+                physicalSize: (
+                    UInt32(max(0, (content.width * scale).rounded())),
+                    UInt32(max(0, (content.height * scale).rounded()))
+                ),
+                scaleFactor: scale,
+                hasOutput: w.screen != nil,
+                maximized: RuneMacWindowConfig.isMaximized(w),
+                fullScreen: w.styleMask.contains(.fullScreen)
+            )
+            if geometryWatch.observe(geo, initial: geometryWatch.last == nil) != nil {
+                onWindowGeometry(geo)
+            }
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -669,23 +987,30 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         }
         // Resized / ScaleFactorChanged re-sync the chrome (`window/events.rs`).
         syncWindowChrome()
+        reportPlacementAndGeometryIfChanged()
         renderTick()
     }
 
     /// `window/chrome.rs::sync_chrome` for this window's `App::chrome` and `App::titlebar`.
     fileprivate func syncWindowChrome() {
         guard let w = window else { return }
-        runtime.syncWindowChrome(window: w, chrome: chromeStyle, titlebar: customTitlebar)
+        runtime.syncWindowChrome(
+            window: w,
+            chrome: chromeStyle,
+            titlebar: customTitlebar,
+            fullScreenState: chromeWatch?.fullScreenState
+        )
     }
 
     /// Syncs the chrome now and again on full screen and uncovering (`window/sight.rs`).
     fileprivate func attachChromeSync() {
         guard let w = window else { return }
-        syncWindowChrome()
-        chromeWatch = WindowChromeWatch(window: w) { [weak self] in
+        chromeWatch = WindowChromeWatch(window: w) { [weak self] _ in
             self?.syncWindowChrome()
+            self?.reportPlacementAndGeometryIfChanged()
             self?.requestRender()
         }
+        syncWindowChrome()
         coverWatch = WindowCoverWatch(window: w) { [weak self] occluded in
             self?.coverChanged(occluded: occluded)
         }
@@ -693,15 +1018,22 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
 
     /// The window was covered or uncovered, minimising included (`Host::set_cover`).
     private func coverChanged(occluded: Bool) {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let restoreSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
         switch coverDriver.setOccluded(occluded, runtime: runtime, at: nowSeconds()) {
         case .rest:
             surfaceMeter?.setPacing(.idle)
             windowRest.step(.unseen)
+            MacOSMetalLayerSurface.shrinkForHide(layer: metalLayer, state: &hiddenDrawableState)
             sleepUntilRuntimeWake()
         case .redraw:
+            _ = MacOSMetalLayerSurface.restoreOnWake(layer: metalLayer, state: &hiddenDrawableState, size: restoreSize)
             requestRender()
         case .none:
-            if !occluded && !displayLinkDriver.isRunning { sleepUntilRuntimeWake() }
+            if !occluded {
+                _ = MacOSMetalLayerSurface.restoreOnWake(layer: metalLayer, state: &hiddenDrawableState, size: restoreSize)
+                if !displayLinkDriver.isRunning { sleepUntilRuntimeWake() }
+            }
         }
     }
 
@@ -745,7 +1077,8 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
             minSize: minWindowSize,
             maxSize: maxWindowSize,
             scale: scale,
-            painting: w.isVisible && !w.isMiniaturized && coverDriver.canDraw
+            painting: w.isVisible && !w.isMiniaturized && coverDriver.canDraw,
+            anchor: resizeAnchor
         ) { [weak self] vp, sc in
             self?.runtime.stepViewport(vp, pixelScale: sc)
         }
@@ -849,7 +1182,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
             return
         }
 
-        let desiredFmt: MTLPixelFormat = runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb
+        let desiredFmt: MTLPixelFormat = wideColor ? .rgba16Float : (runtime.srgbBlend ? .bgra8Unorm : .bgra8Unorm_srgb)
         if metalLayer.pixelFormat != desiredFmt {
             metalLayer.pixelFormat = desiredFmt
         }
@@ -1144,6 +1477,9 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     }
 
     override func mouseDown(with event: NSEvent) {
+        if zoomPressGuard.shouldDropPress(eventTimestamp: event.timestamp) {
+            return
+        }
         arrived(.pointer, event) { runtime.pointerDown(at: localPoint(for: event), button: .primary, mods: mods(for: event), at: nowSeconds()) }
         renderTick()
     }
@@ -1291,6 +1627,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         originWatch = MacOSWindowOriginWatch(window: window) { [weak self] origin in
             guard let self else { return }
             if runtime.updateMacOSOrigin(origin) { runtime.waker.wake() }
+            reportPlacementAndGeometryIfChanged()
             if accessibilityHost.isActivated { syncAccessibilityTree(force: false) }
         }
         if let window {

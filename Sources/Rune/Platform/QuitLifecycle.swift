@@ -167,6 +167,10 @@ public enum QuitLifecycle {
         ReadySignal.clear()
         #if os(Windows)
         WindowsSystemTray.removeAll()
+        #elseif os(macOS)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { SystemTray.removeAllMacOSTrays() }
+        }
         #endif
         let effects = send(.exited)
         if effects.contains(.relaunch) {
@@ -359,11 +363,190 @@ public enum RelaunchController {
     #endif
 }
 
+// MARK: - OS Quit Request State Machine (`quit/request.rs`, `#2310`)
+
+/// Re-entrancy state of the host event loop (`quit::Loop`).
+public enum QuitLoopPhase: Sendable, Equatable {
+    case idle
+    case handling
+}
+
+/// Where a pending OS application-level quit request stands (`quit/request.rs::RequestState`).
+public enum QuitRequestState: Sendable, Equatable {
+    case idle
+    case asking
+    case replyQueued(allow: Bool)
+    case waitingForIdle(allow: Bool)
+}
+
+/// Inputs to `stepQuitRequest` (`quit/request.rs::RequestEvent`).
+public enum QuitRequestEvent: Sendable, Equatable {
+    case osQuitRequested(hasHooks: Bool, quitting: Bool)
+    case wakeFailed
+    case decided(allow: Bool)
+    case programmaticQuit
+    case flushReply(loopState: QuitLoopPhase)
+    case loopIdle
+}
+
+/// Side effects produced by `stepQuitRequest` (`quit/request.rs::RequestEffect`).
+public enum QuitRequestEffect: Sendable, Equatable {
+    case returnNow
+    case wakeAndReturnLater
+    case returnLater
+    case scheduleReply
+    case sendReply(allow: Bool)
+    case suppressExit
+}
+
+/// Pure transition function for OS quit requests (`quit/request.rs::step`, `#2310`).
+public func stepQuitRequest(
+    state: inout QuitRequestState,
+    event: QuitRequestEvent
+) -> [QuitRequestEffect] {
+    switch (state, event) {
+    case (.idle, .osQuitRequested(hasHooks: true, quitting: false)):
+        state = .asking
+        return [.wakeAndReturnLater]
+    case (.idle, .osQuitRequested):
+        return [.returnNow]
+    case (.asking, .osQuitRequested), (.replyQueued, .osQuitRequested), (.waitingForIdle, .osQuitRequested):
+        return [.returnLater]
+    case (.asking, .wakeFailed):
+        state = .idle
+        return [.returnNow]
+    case (_, .wakeFailed):
+        return []
+    case (.asking, .decided(let allow)):
+        state = .replyQueued(allow: allow)
+        return [.scheduleReply]
+    case (_, .decided):
+        return []
+    case (.idle, .programmaticQuit):
+        return []
+    case (.asking, .programmaticQuit):
+        state = .replyQueued(allow: true)
+        return [.scheduleReply, .suppressExit]
+    case (.replyQueued, .programmaticQuit):
+        state = .replyQueued(allow: true)
+        return [.suppressExit]
+    case (.waitingForIdle, .programmaticQuit):
+        state = .waitingForIdle(allow: true)
+        return [.suppressExit]
+    case (.replyQueued(let allow), .flushReply(.idle)):
+        state = .idle
+        return [.sendReply(allow: allow)]
+    case (.replyQueued(let allow), .flushReply(.handling)):
+        state = .waitingForIdle(allow: allow)
+        return []
+    case (_, .flushReply):
+        return []
+    case (.waitingForIdle(let allow), .loopIdle):
+        state = .replyQueued(allow: allow)
+        return [.scheduleReply]
+    case (_, .loopIdle):
+        return []
+    }
+}
+
+/// Thread-safe coordinator wrapping `QuitRequestState` and registered `App.onQuitRequest` hook presence.
+public enum QuitRequestController {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var stateStorage: QuitRequestState = .idle
+    nonisolated(unsafe) private static var hasHooksFlag: Bool = false
+    nonisolated(unsafe) private static var loopPhaseStorage: QuitLoopPhase = .idle
+    nonisolated(unsafe) private static var wakeHandler: (@Sendable () -> Bool)? = nil
+
+    public static func setHasHooks(_ any: Bool) {
+        lock.withLock { hasHooksFlag = any }
+    }
+
+    public static var hasHooks: Bool {
+        lock.withLock { hasHooksFlag }
+    }
+
+    public static var isAsking: Bool {
+        lock.withLock { stateStorage == .asking }
+    }
+
+    public static var currentState: QuitRequestState {
+        lock.withLock { stateStorage }
+    }
+
+    public static func setWakeHandler(_ handler: (@Sendable () -> Bool)?) {
+        lock.withLock { wakeHandler = handler }
+    }
+
+    public static func enterHandling() {
+        lock.withLock { loopPhaseStorage = .handling }
+    }
+
+    public static func leaveHandling() -> [QuitRequestEffect] {
+        lock.withLock {
+            loopPhaseStorage = .idle
+            return stepQuitRequest(state: &stateStorage, event: .loopIdle)
+        }
+    }
+
+    public static var loopPhase: QuitLoopPhase {
+        lock.withLock { loopPhaseStorage }
+    }
+
+    @discardableResult
+    public static func send(_ event: QuitRequestEvent) -> [QuitRequestEffect] {
+        lock.withLock {
+            stepQuitRequest(state: &stateStorage, event: event)
+        }
+    }
+
+    public static func resetForTesting() {
+        lock.withLock {
+            stateStorage = .idle
+            hasHooksFlag = false
+            loopPhaseStorage = .idle
+            wakeHandler = nil
+        }
+    }
+
+    internal static func wakeForQuitRequest() -> Bool {
+        let fn = lock.withLock { wakeHandler }
+        return fn?() ?? false
+    }
+}
+
 #if os(macOS)
 /// Installs `applicationShouldTerminate:` on the current `NSApp.delegate` if not already handled (`quit/mac.rs`).
 public enum MacOSQuitHook {
     @MainActor
     private static var hookedClassName: String?
+
+    @MainActor
+    public static func scheduleReplyIfNeeded() {
+        let runLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+            let phase = QuitRequestController.loopPhase
+            let effects = QuitRequestController.send(.flushReply(loopState: phase))
+            for effect in effects {
+                if case .sendReply(let allow) = effect {
+                    MainActor.assumeIsolated {
+                        if allow {
+                            _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                        }
+                        NSApplication.shared.reply(toApplicationShouldTerminate: allow)
+                    }
+                }
+            }
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    @MainActor
+    public static func decide(allow: Bool) {
+        let effects = QuitRequestController.send(.decided(allow: allow))
+        if effects.contains(.scheduleReply) {
+            scheduleReplyIfNeeded()
+        }
+    }
 
     @MainActor
     public static func install() {
@@ -378,6 +561,27 @@ public enum MacOSQuitHook {
             return
         }
         let imp: @convention(block) (AnyObject, NSApplication) -> NSApplication.TerminateReply = { _, _ in
+            let effects = QuitRequestController.send(
+                .osQuitRequested(hasHooks: QuitRequestController.hasHooks, quitting: QuitLifecycle.isQuitting)
+            )
+            for effect in effects {
+                switch effect {
+                case .returnNow:
+                    _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                    return .terminateNow
+                case .wakeAndReturnLater:
+                    if QuitRequestController.wakeForQuitRequest() {
+                        return .terminateLater
+                    }
+                    _ = QuitRequestController.send(.wakeFailed)
+                    _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                    return .terminateNow
+                case .returnLater:
+                    return .terminateLater
+                default:
+                    break
+                }
+            }
             _ = QuitLifecycle.send(.start(ending: false, after: .exit))
             return .terminateNow
         }

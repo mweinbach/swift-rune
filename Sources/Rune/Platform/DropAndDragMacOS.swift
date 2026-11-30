@@ -206,8 +206,43 @@ public enum MacOSDropReader {
             return
         }
 
-        if let extracted = writePasteboardImageToTemp(from: pb) {
-            completion([extracted])
+        // Offload pasteboard image decoding and temp-file write off the UI thread (`df15a546d`).
+        if let info = firstPasteboardImageType(in: pb),
+           let rawData = pb.data(forType: info.type) {
+            let stem = urlStemFromPasteboard(pb) ?? "Image"
+            let ext = info.ext
+            let needsPNG = info.needsPNG
+            guard let destDir = makeTempDropDirectory() else {
+                completion([])
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let finalData: Data?
+                if needsPNG {
+                    if let rep = NSBitmapImageRep(data: rawData) {
+                        finalData = rep.representation(using: .png, properties: [:])
+                    } else {
+                        finalData = nil
+                    }
+                } else {
+                    finalData = rawData
+                }
+                guard let payload = finalData else {
+                    DispatchQueue.main.async { completion([]) }
+                    return
+                }
+                let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: destDir.path)) ?? [])
+                let filename = DropTempNaming.freeName(stem: stem, ext: ext, existing: existing)
+                let targetURL = destDir.appendingPathComponent(filename)
+                let written: [URL]
+                do {
+                    try payload.write(to: targetURL, options: .atomic)
+                    written = [targetURL]
+                } catch {
+                    written = []
+                }
+                DispatchQueue.main.async { completion(written) }
+            }
             return
         }
 
@@ -376,12 +411,23 @@ public final class MacOSPopupMenuPresenter: NSObject {
         let runLoop = CFRunLoopGetMain()
         CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self, weak view] in
             MainActor.assumeIsolated {
-                guard let self, let view, !session.isResolved, self.activeSession === session else {
+                guard let self else {
+                    Self.clearMenuTargets(in: nsMenu)
                     return
                 }
-                let pt = NSPoint(x: CGFloat(placement.at.x), y: CGFloat(placement.at.y))
-                nsMenu.popUp(positioning: positioningItem, at: pt, in: view)
-                let chosen = self.pendingPickedId
+                guard let view, !session.isResolved, self.activeSession === session else {
+                    Self.clearMenuTargets(in: nsMenu)
+                    return
+                }
+                let chosen: String?
+                if view.window?.isVisible == true {
+                    let pt = NSPoint(x: CGFloat(placement.at.x), y: CGFloat(placement.at.y))
+                    nsMenu.popUp(positioning: positioningItem, at: pt, in: view)
+                    chosen = self.pendingPickedId
+                } else {
+                    chosen = nil
+                }
+                Self.clearMenuTargets(in: nsMenu)
                 self.pendingPickedId = nil
                 self.activeMenu = nil
                 self.tagToId = [:]
@@ -395,13 +441,27 @@ public final class MacOSPopupMenuPresenter: NSObject {
     }
 
     public func cancel() {
-        activeMenu?.cancelTrackingWithoutAnimation()
+        if let menu = activeMenu {
+            menu.cancelTrackingWithoutAnimation()
+            Self.clearMenuTargets(in: menu)
+        }
         activeMenu = nil
         pendingPickedId = nil
         tagToId = [:]
         let session = activeSession
         activeSession = nil
         session?.cancel()
+    }
+
+    /// Recursively clears item target and action across submenus (`OwnedMenu` / `r456`).
+    public static func clearMenuTargets(in menu: NSMenu) {
+        for item in menu.items {
+            item.target = nil
+            item.action = nil
+            if let sub = item.submenu {
+                clearMenuTargets(in: sub)
+            }
+        }
     }
 
     @objc private func handleMenuPick(_ sender: NSMenuItem) {
@@ -546,6 +606,7 @@ public final class MacOSDragOutCoordinator {
             onComplete(.cancelled)
             return
         }
+        start.item.notifyImageShown(start.item.dragImage)
 
         guard let dragEvent = makeDragEvent(in: view, press: start.press) else {
             onComplete(.cancelled)
@@ -711,14 +772,33 @@ public final class MacOSDragOutCoordinator {
         return out
     }
 
+    /// Maps a MIME type to a macOS UTI conforming to `public.data` (`drag_out/macos.rs::mime_to_uti`, `#2393`).
+    public static func pasteboardType(forMime mime: String) -> NSPasteboard.PasteboardType? {
+        if let ut = UTType(mimeType: mime, conformingTo: .data), !ut.identifier.isEmpty {
+            return NSPasteboard.PasteboardType(ut.identifier)
+        }
+        if let ut = UTType(mimeType: mime), !ut.identifier.isEmpty {
+            return NSPasteboard.PasteboardType(ut.identifier)
+        }
+        return nil
+    }
+
     private func makeNonFilePasteboardItem(_ item: DragItem) -> NSPasteboardItem? {
-        guard item.pngData != nil || item.text != nil else { return nil }
+        guard item.pngData != nil || item.text != nil || !item.customData.isEmpty else { return nil }
         let pb = NSPasteboardItem()
-        if let png = item.pngData {
+        let customEntries: [(NSPasteboard.PasteboardType, Data)] = item.customData.compactMap { entry in
+            guard let pt = Self.pasteboardType(forMime: entry.mime) else { return nil }
+            return (pt, entry.data)
+        }
+        let customTypes = Set(customEntries.map(\.0))
+        if let png = item.pngData, !customTypes.contains(.png) {
             pb.setData(png, forType: .png)
         }
-        if let text = item.text {
+        if let text = item.text, !customTypes.contains(.string) {
             pb.setString(text, forType: .string)
+        }
+        for (pt, data) in customEntries {
+            pb.setData(data, forType: pt)
         }
         return pb
     }

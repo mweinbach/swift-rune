@@ -46,6 +46,7 @@ public struct AppDrainedRequests<State> {
     public var window: AppWindowRequest = .none
     public var openToken: String? = nil
     public var position: Vec2? = nil
+    public var logicalPosition: (Double, Double)? = nil
     public var place: PlaceRequest? = nil
     public var activation: AppActivation = .none
     public var quit: Bool = false
@@ -69,6 +70,7 @@ public struct AppDrainedRequests<State> {
     public var isEmpty: Bool {
         window == .none
             && position == nil
+            && logicalPosition == nil
             && place == nil
             && activation == .none
             && !quit
@@ -201,6 +203,15 @@ public final class AppShared<State>: @unchecked Sendable {
     public func requestPosition(_ point: Vec2) {
         mutateAndWake { req in
             req.position = point
+            req.logicalPosition = nil
+            req.place = nil
+        }
+    }
+
+    public func requestLogicalPosition(_ point: (Double, Double)) {
+        mutateAndWake { req in
+            req.logicalPosition = point
+            req.position = nil
             req.place = nil
         }
     }
@@ -209,6 +220,7 @@ public final class AppShared<State>: @unchecked Sendable {
         mutateAndWake { req in
             req.place = place
             req.position = nil
+            req.logicalPosition = nil
         }
     }
 
@@ -368,6 +380,7 @@ public final class AppShared<State>: @unchecked Sendable {
         pending.window = .none
         pending.openToken = nil
         pending.position = nil
+        pending.logicalPosition = nil
         pending.place = nil
         pending.activation = .none
         pending.quit = false
@@ -408,6 +421,7 @@ public final class AppHandle<State>: @unchecked Sendable {
     public func hide() { shared.requestHide() }
     public func focus() { shared.requestFocus() }
     public func setPosition(_ point: Vec2) { shared.requestPosition(point) }
+    public func setLogicalPosition(_ point: (Double, Double)) { shared.requestLogicalPosition(point) }
     public func place(_ request: PlaceRequest) { shared.requestPlace(request) }
     public func place(_ display: DisplayTarget, placement: OverlayPlacement) {
         shared.requestPlace(PlaceRequest(display: display, placement: placement))
@@ -463,9 +477,20 @@ public final class AppHandle<State>: @unchecked Sendable {
     }
 
     /// Requests dynamic custom URL scheme registration (`AppHandle::register_url_scheme`).
-    /// Wave 1B (`rune-app-services`) implements platform execution.
-    public func registerUrlScheme(_ scheme: String) -> RegisterUrlScheme {
-        RegisterUrlScheme(scheme: scheme)
+    public func registerUrlScheme(_ scheme: String, headless: Bool = false) -> RegisterUrlScheme {
+        UrlSchemeRegistry.register(scheme: scheme, headless: headless)
+    }
+
+    /// App-attributed GPU warmup (`AppHandle::warm_gpu_with`, `#2350`).
+    /// No-op on macOS/iOS/web; runs `prepare` when GPU warmup is active and not latched lost.
+    public func warmGpuWith(prepare: @escaping @Sendable () -> Void) {
+        #if os(Windows) || os(Linux)
+        DispatchQueue.global(qos: .userInitiated).async {
+            prepare()
+        }
+        #else
+        let _ = prepare
+        #endif
     }
 }
 
@@ -498,6 +523,11 @@ public struct AppWindowSpec<State> {
     public var onFieldMenu: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     public var onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil
     public var onWindowGeometry: ((WindowGeometry) -> Void)? = nil
+    public var onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
+    public var logicalPositionValue: (Double, Double)? = nil
+    public var initialPlacement: WindowPlacement? = nil
+    public var excludeFromCaptureValue: Bool? = nil
+    public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresented: ((FramePresented) -> Void)? = nil
     public var onFrameStage: ((FrameStageEvent) -> Void)? = nil
     public var onWindowKey: ((WindowKeyEvent) -> Void)? = nil
@@ -574,6 +604,11 @@ public struct AppWindowSpec<State> {
         self.onFieldMenu = app.onFieldMenuHook
         self.onOpenFiles = app.onOpenFilesHook
         self.onWindowGeometry = app.onWindowGeometryHook
+        self.onPlacement = app.onPlacementHook
+        self.logicalPositionValue = app.logicalPositionValue
+        self.initialPlacement = app.initialPlacementValue
+        self.excludeFromCaptureValue = app.excludeFromCaptureValue
+        self.resizeAnchorValue = app.resizeAnchorValue
         self.onFramePresented = app.onFramePresentedHook
         self.onFrameStage = app.onFrameStageHook
         self.onWindowKey = app.onWindowKeyHook
@@ -770,6 +805,141 @@ public struct AppWindowSpec<State> {
         var copy = self
         copy.onFrameDrawn = body
         return copy
+    }
+
+    public func onCloseRequest(_ body: @escaping (inout State, inout Tx) -> CloseResponse) -> AppWindowSpec<State> {
+        var copy = self; copy.onCloseRequest = body; return copy
+    }
+
+    public func onQuitRequest(_ body: @escaping (inout State, inout Tx) -> QuitResponse) -> AppWindowSpec<State> {
+        var copy = self; copy.onQuitRequest = body; return copy
+    }
+
+    public func onPower(_ body: @escaping (inout State, PowerEvent, inout Tx) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onPower = body; return copy
+    }
+
+    public func onPopupMenu(_ body: @escaping (inout State, PopupMenuRequest, inout Tx) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onPopupMenu = body; return copy
+    }
+
+    public func onFieldMenu(_ body: @escaping (inout State, FieldMenuRequest, inout Tx) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onFieldMenu = body; return copy
+    }
+
+    public func onOpenFiles(_ body: @escaping (inout State, [URL], inout Tx) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onOpenFiles = body; return copy
+    }
+
+    public func onWindowGeometry(_ body: @escaping (WindowGeometry) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onWindowGeometry = body; return copy
+    }
+
+    public func onPlacement(_ body: @escaping (inout State, WindowPlacement, inout Tx) -> Bool) -> AppWindowSpec<State> {
+        var copy = self; copy.onPlacement = body; return copy
+    }
+
+    public func logicalPosition(_ position: (Double, Double)) -> AppWindowSpec<State> {
+        var copy = self
+        copy.options.position = nil
+        copy.logicalPositionValue = position
+        return copy
+    }
+
+    public func windowPlacement(_ placement: WindowPlacement) -> AppWindowSpec<State> {
+        var copy = self
+        copy.options.position = nil
+        let size = placement.restore?.1 ?? placement.contentSize
+        if size.0 > 0 && size.1 > 0 {
+            copy.options.physicalSize = nil
+        }
+        copy.logicalPositionValue = nil
+        copy.initialPlacement = placement
+        copy.openAs = OpenAs.normal.maximized(placement.maximized).fullScreen(placement.fullScreen)
+        return copy
+    }
+
+    public func resizeAnchor(_ anchor: ResizeAnchor) -> AppWindowSpec<State> {
+        var copy = self
+        copy.resizeAnchorValue = anchor
+        copy.options.resizeAnchor = anchor
+        return copy
+    }
+
+    public func excludeFromCapture(_ exclude: Bool) -> AppWindowSpec<State> {
+        var copy = self
+        copy.excludeFromCaptureValue = exclude
+        copy.macosWindow.excludeFromCapture = exclude
+        copy.windowsWindow.excludeFromCapture = exclude
+        return copy
+    }
+
+    public func onFramePresented(_ body: @escaping (FramePresented) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onFramePresented = body; return copy
+    }
+
+    public func onFrameStage(_ body: @escaping (FrameStageEvent) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onFrameStage = body; return copy
+    }
+
+    public func onWindowKey(_ body: @escaping (WindowKeyEvent) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onWindowKey = body; return copy
+    }
+
+    public func onWindowFocus(_ body: @escaping (WindowFocusEvent) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onWindowFocus = body; return copy
+    }
+
+    public func onGpuFallback(_ body: @escaping (GpuFallback) -> Void) -> AppWindowSpec<State> {
+        var copy = self; copy.onGpuFallback = body; return copy
+    }
+
+    public func mediaKeys(_ enabled: Bool = true) -> AppWindowSpec<State> {
+        var copy = self; copy.mediaKeys = enabled; return copy
+    }
+
+    public func vsync(_ enabled: Bool) -> AppWindowSpec<State> {
+        var copy = self; copy.vsync = enabled; return copy
+    }
+
+    public func appId(_ id: String) -> AppWindowSpec<State> {
+        var copy = self; copy.appId = normalizeAppId(id); return copy
+    }
+
+    public func colorScheme(_ scheme: ColorScheme) -> AppWindowSpec<State> {
+        var copy = self; copy.colorScheme = scheme; copy.options.colorScheme = scheme; return copy
+    }
+
+    public func windowBackdrop(_ backdrop: WindowBackdrop) -> AppWindowSpec<State> {
+        var copy = self; copy.windowBackdrop = backdrop; copy.options.windowBackdrop = backdrop; return copy
+    }
+
+    public func wideColor(_ enabled: Bool) -> AppWindowSpec<State> {
+        var copy = self; copy.wideColor = enabled; return copy
+    }
+
+    public func aspectRatio(_ width: Float, _ height: Float) -> AppWindowSpec<State> {
+        var copy = self
+        copy.options.aspectRatio = sanitizeAspectRatio((width, height))
+        return copy
+    }
+
+    public func maxSize(_ width: Float, _ height: Float) -> AppWindowSpec<State> {
+        var copy = self
+        copy.options.maxSize = Vec2(width, height)
+        return copy
+    }
+
+    public func fitContentHeight(_ on: Bool = true) -> AppWindowSpec<State> {
+        var copy = self; copy.fitContentHeight = on; return copy
+    }
+
+    public func trimHeapAtRest(_ enabled: Bool) -> AppWindowSpec<State> {
+        var copy = self; copy.trimHeapAtRest = enabled; return copy
+    }
+
+    public func trimCHeapAtRest(_ enabled: Bool) -> AppWindowSpec<State> {
+        var copy = self; copy.trimCHeapAtRest = enabled; return copy
     }
 
     public func window<Child>(_ spec: AppWindowSpec<Child>) -> (AppWindowSpec<State>, WindowHandle) {
@@ -978,6 +1148,11 @@ public struct App<State> {
     public var onDisplayCloseHook: (() -> Void)? = nil
     public var onDisplaysHook: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil
     public var onWindowGeometryHook: ((WindowGeometry) -> Void)? = nil
+    public var onPlacementHook: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
+    public var logicalPositionValue: (Double, Double)? = nil
+    public var initialPlacementValue: WindowPlacement? = nil
+    public var excludeFromCaptureValue: Bool? = nil
+    public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresentedHook: ((FramePresented) -> Void)? = nil
     public var onFrameStageHook: ((FrameStageEvent) -> Void)? = nil
     public var onWindowKeyHook: ((WindowKeyEvent) -> Void)? = nil
@@ -1399,6 +1574,52 @@ public struct App<State> {
     public func onWindowGeometry(_ hook: @escaping (WindowGeometry) -> Void) -> App<State> {
         var copy = self
         copy.onWindowGeometryHook = hook
+        return copy
+    }
+
+    /// Observes coalesced native window placement changes (`App::on_placement`, `#2582`).
+    public func onPlacement(_ hook: @escaping (inout State, WindowPlacement, inout Tx) -> Bool) -> App<State> {
+        var copy = self
+        copy.onPlacementHook = hook
+        return copy
+    }
+
+    /// Sets the initial outer position in logical desktop points (`App::logical_position`).
+    public func logicalPosition(_ position: (Double, Double)) -> App<State> {
+        var copy = self
+        copy.windowOptionsValue.position = nil
+        copy.logicalPositionValue = position
+        return copy
+    }
+
+    /// Reopens the window at a previously saved `WindowPlacement` (`App::window_placement`).
+    public func windowPlacement(_ placement: WindowPlacement) -> App<State> {
+        var copy = self
+        copy.windowOptionsValue.position = nil
+        let size = placement.restore?.1 ?? placement.contentSize
+        if size.0 > 0 && size.1 > 0 {
+            copy.windowOptionsValue.physicalSize = nil
+        }
+        copy.logicalPositionValue = nil
+        copy.initialPlacementValue = placement
+        copy.openAs = OpenAs.normal.maximized(placement.maximized).fullScreen(placement.fullScreen)
+        return copy
+    }
+
+    /// Sets which edge or corner stays fixed when Rune resizes the window (`App::resize_anchor`).
+    public func resizeAnchor(_ anchor: ResizeAnchor) -> App<State> {
+        var copy = self
+        copy.resizeAnchorValue = anchor
+        copy.windowOptionsValue.resizeAnchor = anchor
+        return copy
+    }
+
+    /// Portable screen-capture exclusion override (`App::exclude_from_capture`).
+    public func excludeFromCapture(_ exclude: Bool) -> App<State> {
+        var copy = self
+        copy.excludeFromCaptureValue = exclude
+        copy.macosWindowValue.excludeFromCapture = exclude
+        copy.windowsWindowValue.excludeFromCapture = exclude
         return copy
     }
 

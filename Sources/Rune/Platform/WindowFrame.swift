@@ -40,17 +40,21 @@ public struct WindowFrameRequest: Sendable, Equatable {
     public var animate: Bool
     public var spring: Spring?
     public var center: Bool
+    /// Start an interactive OS/compositor window resize from this edge (`Tx::drag_resize_window`).
+    public var resizeDrag: ResizeEdge?
 
     public init(
         size: (Float, Float)? = nil,
         animate: Bool = false,
         spring: Spring? = nil,
-        center: Bool = false
+        center: Bool = false,
+        resizeDrag: ResizeEdge? = nil
     ) {
         self.size = size
         self.animate = animate
         self.spring = spring
         self.center = center
+        self.resizeDrag = resizeDrag
     }
 
     public static func == (lhs: WindowFrameRequest, rhs: WindowFrameRequest) -> Bool {
@@ -58,24 +62,27 @@ public struct WindowFrameRequest: Sendable, Equatable {
         lhs.size?.1 == rhs.size?.1 &&
         lhs.animate == rhs.animate &&
         lhs.spring == rhs.spring &&
-        lhs.center == rhs.center
+        lhs.center == rhs.center &&
+        lhs.resizeDrag == rhs.resizeDrag
     }
 
-    /// A later request's size replaces an earlier one's; centering sticks.
+    /// A later request's size or resize drag replaces an earlier one's; centering sticks.
     public func merged(with later: WindowFrameRequest) -> WindowFrameRequest {
         if let laterSize = later.size {
             return WindowFrameRequest(
                 size: laterSize,
                 animate: later.animate,
                 spring: later.spring,
-                center: center || later.center
+                center: center || later.center,
+                resizeDrag: later.resizeDrag ?? resizeDrag
             )
         }
         return WindowFrameRequest(
             size: size,
             animate: animate,
             spring: spring,
-            center: center || later.center
+            center: center || later.center,
+            resizeDrag: later.resizeDrag ?? resizeDrag
         )
     }
 }
@@ -173,34 +180,78 @@ public struct WindowFrameAnim: Sendable, Equatable {
     }
 }
 
-/// Pure window frame placement, clamping, pixel snapping, and rescale helpers (`window/frame.rs`).
+/// Pure window frame placement, clamping, pixel snapping, and rescale helpers (`window/state/frame.rs`).
 public enum WindowFrame {
-    /// Computes the destination top-down outer frame `[x, y, w, h]` (`window/frame.rs:32`).
+    /// Clamps a requested outer size to the screen's usable area without shrinking below `minOuter` (`#2838`).
+    public static func clampOuterToVisible(
+        outer: (Float, Float),
+        minOuter: (Float, Float),
+        visibleSize: (Float, Float)
+    ) -> (Float, Float) {
+        func clampAxis(_ v: Float, _ minVal: Float, _ avail: Float) -> Float {
+            avail > 0 ? min(v, max(avail, minVal)) : v
+        }
+        return (
+            clampAxis(outer.0, minOuter.0, visibleSize.0),
+            clampAxis(outer.1, minOuter.1, visibleSize.1)
+        )
+    }
+
+    /// Computes the destination top-down outer frame `[x, y, w, h]` preserving `anchor` and clamping to `visible`.
     public static func target(
         current: [Float],
         outer: (Float, Float)?,
+        minOuter: (Float, Float) = (0, 0),
         center: Bool,
-        visible: [Float]
+        visible: [Float],
+        anchor: ResizeAnchor = .topLeft
     ) -> [Float] {
-        let w = outer?.0 ?? current[2]
-        let h = outer?.1 ?? current[3]
         let vx = visible[0], vy = visible[1], vw = visible[2], vh = visible[3]
-        var x = current[0]
-        var y = current[1]
+        let (w, h): (Float, Float)
+        if let outer {
+            (w, h) = clampOuterToVisible(outer: outer, minOuter: minOuter, visibleSize: (vw, vh))
+        } else {
+            (w, h) = (current[2], current[3])
+        }
+        var x: Float
+        var y: Float
         if center {
             x = vx + ((vw - w) / 2.0).rounded(.down)
             y = vy + ((vh - h) / 4.0).rounded(.down)
+        } else {
+            if anchor.pinsRight {
+                x = current[0] + current[2] - w
+            } else if anchor.centersX {
+                x = current[0] + (current[2] - w) / 2.0
+            } else {
+                x = current[0]
+            }
+            if anchor.pinsBottom {
+                y = current[1] + current[3] - h
+            } else if anchor.centersY {
+                y = current[1] + (current[3] - h) / 2.0
+            } else {
+                y = current[1]
+            }
         }
         let left = center ? vx : min(current[0], vx)
         let top = center ? vy : min(current[1], vy)
         let right = center ? (vx + vw) : max(current[0] + current[2], vx + vw)
         let bottom = center ? (vy + vh) : max(current[1] + current[3], vy + vh)
-        x = max(left, min(right - w, x))
-        y = max(top, min(bottom - h, y))
+        if !center && anchor.pinsRight {
+            x = min(max(x, left), right - w)
+        } else {
+            x = max(min(x, right - w), left)
+        }
+        if !center && anchor.pinsBottom {
+            y = min(max(y, top), bottom - h)
+        } else {
+            y = max(min(y, bottom - h), top)
+        }
         return [x, y, w, h]
     }
 
-    /// Clamps a requested content size to `[min, max]` (`window/frame.rs:100`).
+    /// Clamps a requested content size to `[min, max]` (`window/state/frame.rs::clamp_size`).
     public static func clampSize(
         _ size: (Float, Float),
         min minSize: (Float, Float),
@@ -214,18 +265,44 @@ public enum WindowFrame {
         )
     }
 
-    /// Rounds a frame rectangle to whole device pixels (`window/frame.rs:106`).
+    /// Rounds a frame rectangle to whole device pixels (`window/state/frame.rs::snap`).
     public static func snap(_ rect: [Float], scale: Float) -> [Float] {
-        guard scale > 0 else { return rect }
+        guard scale > 0, scale.isFinite else { return rect }
         return rect.map { ($0 * scale).rounded() / scale }
     }
 
-    /// Preserves logical point size across a scale change (`window/frame.rs:114`).
+    /// Rounds a frame to whole device pixels while keeping `anchor`'s pinned right/bottom edge invariant
+    /// (`window/state/frame.rs::snap_anchored`).
+    public static func snapAnchored(_ rect: [Float], scale: Float, anchor: ResizeAnchor) -> [Float] {
+        guard scale > 0, scale.isFinite, rect.count >= 4 else { return rect }
+        func r(_ v: Float) -> Float { (v * scale).rounded() / scale }
+        let w = r(rect[2])
+        let h = r(rect[3])
+        let x = anchor.pinsRight ? (r(rect[0] + rect[2]) - w) : r(rect[0])
+        let y = anchor.pinsBottom ? (r(rect[1] + rect[3]) - h) : r(rect[1])
+        return [x, y, w, h]
+    }
+
+    /// Preserves logical point size across a scale change (`window/state/frame.rs::rescaled`).
     public static func rescaled(_ size: (UInt32, UInt32), from: Double, to: Double) -> (UInt32, UInt32) {
+        guard from > 0, from.isFinite, to > 0, to.isFinite else { return size }
         func rescale(_ v: UInt32) -> UInt32 {
-            UInt32(max(0.0, (Double(v) / from * to).rounded()))
+            let scaled = (Double(v) / from * to).rounded()
+            guard scaled.isFinite else { return v }
+            return UInt32(min(Double(UInt32.max), max(0.0, scaled)))
         }
         return (rescale(size.0), rescale(size.1))
+    }
+
+    /// Drawable size on a scale factor change: keeps `size` when maximized/full-screen (`scale_change_size`).
+    public static func scaleChangeSize(
+        _ size: (UInt32, UInt32),
+        from: Double,
+        to: Double,
+        maximized: Bool,
+        fullscreen: Bool
+    ) -> (UInt32, UInt32) {
+        (maximized || fullscreen) ? size : rescaled(size, from: from, to: to)
     }
 }
 
@@ -359,7 +436,8 @@ internal final class AppMenuState<State>: @unchecked Sendable {
 
     fileprivate func action(id: String, revision: UInt64) -> ((inout State, inout Tx) -> Void)? {
         guard isRunning, nativeSupported || isHeadless, self.revision == revision else { return nil }
-        return items.first(where: { !$0.isSeparator && $0.id == id && $0.enabled })?.action
+        guard let item = try? NativeMenuValidator.lookupItem(selector: id, in: items), item.enabled else { return nil }
+        return item.action
     }
 }
 

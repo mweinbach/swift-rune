@@ -30,12 +30,19 @@ struct DesktopMenuSnapshot: Sendable {
     }
 
     func matching(_ event: KeyEvent, on platform: KeyPlatform = .current) -> DesktopMenuEntry? {
-        for section in sections {
-            if let item = section.items.first(where: {
-                $0.enabled && !$0.isSeparator && $0.accelerator?.matches(event, on: platform) == true
-            }) {
-                return item
+        func find(in list: [DesktopMenuEntry]) -> DesktopMenuEntry? {
+            for item in list {
+                guard item.enabled, !item.isSeparator else { continue }
+                if let sub = item.submenu {
+                    if let nested = find(in: sub) { return nested }
+                } else if item.accelerator?.matches(event, on: platform) == true {
+                    return item
+                }
             }
+            return nil
+        }
+        for section in sections {
+            if let hit = find(in: section.items) { return hit }
         }
         return nil
     }
@@ -67,18 +74,22 @@ struct DesktopMenuEntry: Sendable {
     let id: String
     let title: String
     let isSeparator: Bool
+    let isAlternate: Bool
     let checked: Bool
     let enabled: Bool
     let keysFirst: Bool
     let accelerator: Chord?
+    let submenu: [DesktopMenuEntry]?
 
     fileprivate init<State>(_ item: NativeMenuItem<State>) {
         id = item.id
         title = item.title
         isSeparator = item.isSeparator
+        isAlternate = item.isAlternate
         checked = item.checked
         enabled = item.enabled
         keysFirst = item.keysFirst
-        accelerator = item.isSeparator ? nil : item.keyEquivalent.flatMap(Chord.init(parsing:))
+        accelerator = (item.isSeparator || item.submenuItems != nil) ? nil : item.keyEquivalent.flatMap(Chord.init(parsing:))
+        submenu = item.submenuItems.map { $0.map(DesktopMenuEntry.init) }
     }
 }

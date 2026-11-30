@@ -6,18 +6,86 @@ public extension OverlayKeyPolicy {
     /// Upstream `KeyPolicy::OnDemand` alias for `.nonActivating`: lets a shown overlay take
     /// keyboard focus on `requestKeys()` or click without taking focus when merely shown.
     static let onDemand: OverlayKeyPolicy = .nonActivating
+
+    /// Whether an overlay with this policy may take keyboard focus (`KeyPolicy::takes_keys`).
+    var takesKeys: Bool {
+        self != .none
+    }
+}
+
+/// Overlay visibility command classification (`overlay/requests.rs::Visibility`).
+public enum OverlayVisibilityRequest: Equatable, Sendable {
+    case show(fadeSeconds: Double)
+    case hide(fadeSeconds: Double)
+}
+
+/// Overlay keyboard focus request (`overlay/requests.rs::KeyRequest`, `#2210`).
+public enum OverlayKeyRequest: Equatable, Sendable {
+    case take
+    case release
+}
+
+/// Whether a shown overlay currently holds the keyboard (`overlay/keys.rs::KeyHold`, `#2210`).
+public enum OverlayKeyHold: Equatable, Sendable {
+    case released
+    case held
+
+    public enum Event: Equatable, Sendable {
+        case take
+        case release
+    }
+
+    public var isHeld: Bool { self == .held }
+
+    public mutating func step(_ event: Event) {
+        switch event {
+        case .take: self = .held
+        case .release: self = .released
+        }
+    }
 }
 
 /// Cross-platform keyboard-focus policy for overlay windows (macOS panel, layer-shell, X11, Windows)
-/// matching `crates/rune/src/overlay/keys.rs` (`#1240`).
+/// matching `crates/rune/src/overlay/keys.rs` (`#1240`, `#2210`).
 public enum OverlayKeys {
     /// Whether an overlay window with `policy` may take keyboard focus.
-    ///
-    /// Windows makes one that may without `WS_EX_NOACTIVATE`; X11 gives it the input focus on
-    /// `requestKeys` and on a click; macOS panel becomes key on `requestKeys` or click;
-    /// `.none` never takes keys.
     public static func canTakeKeys(_ policy: OverlayKeyPolicy) -> Bool {
-        policy != .none
+        policy.takesKeys
+    }
+
+    /// Whether the overlay will be shown after applying this turn's visibility request.
+    public static func willBeShown(wasShown: Bool, visibility: OverlayVisibilityRequest?) -> Bool {
+        switch visibility {
+        case .show: return true
+        case .hide: return false
+        case nil: return wasShown
+        }
+    }
+
+    /// Target `OverlayKeyHold` state for this turn before creating or showing a surface (`next_key_hold`).
+    public static func nextKeyHold(
+        wasHeld: Bool,
+        willShow: Bool,
+        policy: OverlayKeyPolicy,
+        request: OverlayKeyRequest?
+    ) -> OverlayKeyHold {
+        guard willShow, policy.takesKeys else { return .released }
+        switch request {
+        case .take: return .held
+        case .release: return .released
+        case nil: return wasHeld ? .held : .released
+        }
+    }
+
+    /// Whether a live Wayland layer surface needs an explicit key request at the end of `sync`.
+    public static func shouldApplyLayerKeyRequest(
+        hadLiveLayer: Bool,
+        request: OverlayKeyRequest?,
+        shown: Bool,
+        policy: OverlayKeyPolicy
+    ) -> OverlayKeyRequest? {
+        guard hadLiveLayer, shown, policy.takesKeys else { return nil }
+        return request
     }
 
     /// What an overlay with `policy` reports as `OverlayCapabilities.nonactivatingKeys`.

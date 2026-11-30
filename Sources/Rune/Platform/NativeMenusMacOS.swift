@@ -9,8 +9,46 @@ import ObjectiveC.runtime
 public enum RuneDefaultMacMenus {
     private static let standardTag: Int = 0x5255_4e45
     private static let appItemTag: Int = 0x5255_4e46
+    internal static let aboutReplacementTag: Int = 0x5255_4e47
     private static let namedPrefix = "rune.menu."
     private static var pendingAppMenu: NSMenu?
+    private static var hiddenStandardAbout: NSMenuItem?
+    private static var barWait = MenuBarWait()
+    private static var needsLaunchSettle = false
+
+    /// App's display name for About / Hide / Quit (`CFBundleDisplayName` -> `CFBundleName` -> `processName`, `#1400`, `#1655`).
+    public static func appName() -> String {
+        if let info = Bundle.main.infoDictionary {
+            for key in ["CFBundleDisplayName", "CFBundleName"] {
+                if let val = info[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return val
+                }
+            }
+        }
+        return ProcessInfo.processInfo.processName
+    }
+
+    /// Defers menu-bar creation during launch until the first frame is submitted (`bar_wait.rs`, `#1717`).
+    public static func beginLaunchBarWait() {
+        barWait.begin()
+    }
+
+    /// Finishes the deferred launch bar wait and installs owed standard menus once (`#1717`).
+    public static func endLaunchBarWait(_ app: NSApplication = .shared) {
+        guard let owed = barWait.end() else { return }
+        _ = ensure(app)
+        if let optIn = owed.standard, optIn || isWinitDefault(app) {
+            addStandardMenus(app)
+        }
+        needsLaunchSettle = true
+    }
+
+    /// Re-syncs standard menus once AppKit finishes launching (picking up AutoFill / Dictation / Emoji items, `#1671`).
+    public static func settleAfterLaunch(_ app: NSApplication = .shared) {
+        guard needsLaunchSettle else { return }
+        needsLaunchSettle = false
+        syncStandard(app)
+    }
 
     /// Preserves any existing menu bar, or installs the default macOS app menu ending in ⌘Q.
     @discardableResult
@@ -23,6 +61,7 @@ public enum RuneDefaultMacMenus {
             pendingAppMenu = nil
             addAppItems(app: app, to: appMenu)
         }
+        syncStandard(app)
         return root
     }
 
@@ -33,6 +72,7 @@ public enum RuneDefaultMacMenus {
             pendingAppMenu = nil
             addAppItems(app: app, to: appMenu)
         }
+        syncStandard(app)
     }
 
     /// Creates a menu bar whose first item holds an empty app menu stored in `pendingAppMenu`.
@@ -47,11 +87,18 @@ public enum RuneDefaultMacMenus {
         return root
     }
 
-    /// Installs the standard Edit and Window menus into `app.mainMenu`, preserving existing items.
+    /// Installs the standard Edit and Window menus into `app.mainMenu`, preserving existing items,
+    /// registering `app.windowsMenu` (`#1400`), adding Zoom & Bring All to Front (`#1420`),
+    /// and trailing Edit with Start Dictation / Emoji & Symbols (`#1414`).
     public static func addStandardMenus(_ app: NSApplication = .shared) {
+        if barWait.standard(true) { return }
         let root = app.mainMenu ?? emptyRoot(app)
+        var editMenu: NSMenu?
+        var windowMenu: NSMenu?
         for standard in StandardMenuItem.items {
             let menu = findOrCreateTop(root: root, name: standard.menu).1
+            if standard.menu == "Edit" { editMenu = menu }
+            if standard.menu == "Window" { windowMenu = menu }
             let action = Selector(standard.action)
             let alreadyExists = menu.items.contains { $0.action == action }
             if alreadyExists { continue }
@@ -59,14 +106,63 @@ public enum RuneDefaultMacMenus {
                 menu.addItem(.separator())
             }
             let title = RuneLabels.shared.label(for: standard.label)
-            let entry = NSMenuItem(title: title, action: action, keyEquivalent: String(standard.key))
-            var flags: NSEvent.ModifierFlags = [.command]
-            if standard.shift { flags.insert(.shift) }
-            entry.keyEquivalentModifierMask = flags
+            let keyStr = standard.hasKeyEquivalent ? String(standard.key) : ""
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: keyStr)
+            if standard.hasKeyEquivalent {
+                var flags: NSEvent.ModifierFlags = [.command]
+                if standard.shift { flags.insert(.shift) }
+                entry.keyEquivalentModifierMask = flags
+            }
             entry.tag = standardTag
             menu.addItem(entry)
         }
+        if let windowMenu, app.windowsMenu == nil {
+            app.windowsMenu = windowMenu
+        }
+        if let editMenu {
+            ensureEditSystemItems(in: editMenu)
+        }
         syncStandard(app)
+    }
+
+    /// Ensures the Edit menu ends with macOS's standard Start Dictation and Emoji & Symbols items (`#1414`).
+    private static func ensureEditSystemItems(in editMenu: NSMenu) {
+        let dictationSel = NSSelectorFromString("startDictation:")
+        let emojiSel = NSSelectorFromString("orderFrontCharacterPalette:")
+        let hasDictation = editMenu.items.contains { $0.action == dictationSel }
+        let hasEmoji = editMenu.items.contains { $0.action == emojiSel }
+        if !hasDictation && !hasEmoji && editMenu.numberOfItems > 0 {
+            editMenu.addItem(.separator())
+        }
+        if !hasDictation {
+            let dictation = NSMenuItem(title: "Start Dictation…", action: dictationSel, keyEquivalent: "")
+            dictation.tag = standardTag
+            editMenu.addItem(dictation)
+        }
+        if !hasEmoji {
+            let emoji = NSMenuItem(title: "Emoji & Symbols", action: emojiSel, keyEquivalent: " ")
+            emoji.keyEquivalentModifierMask = [.command, .control]
+            emoji.tag = standardTag
+            editMenu.addItem(emoji)
+        }
+    }
+
+    /// Hides the standard About item when replaced by `MenuItem.about`, or restores it when cleared (`#1904`).
+    internal static func syncAboutReplacement(_ app: NSApplication = .shared) {
+        guard let appMenu = app.mainMenu?.items.first?.submenu else { return }
+        let hasCustomAbout = appMenu.items.contains { $0.tag == aboutReplacementTag }
+        if hasCustomAbout {
+            if hiddenStandardAbout == nil,
+               let stdAbout = appMenu.items.first(where: {
+                   $0.tag != aboutReplacementTag && $0.action == #selector(NSApplication.orderFrontStandardAboutPanel(_:))
+               }) {
+                stdAbout.isHidden = true
+                hiddenStandardAbout = stdAbout
+            }
+        } else if let stdAbout = hiddenStandardAbout {
+            stdAbout.isHidden = false
+            hiddenStandardAbout = nil
+        }
     }
 
     /// Recursively sets layout direction on `menu` and its submenus (#836 RTL).
@@ -110,9 +206,14 @@ public enum RuneDefaultMacMenus {
 
     /// Restores key equivalents on standard items not claimed by custom items anywhere in the bar.
     public static func syncStandard(_ app: NSApplication = .shared) {
+        syncAboutReplacement(app)
         var claimed = Set<StandardEquivalent>()
         if let root = app.mainMenu {
-            collectClaims(in: root, into: &claimed)
+            for (idx, top) in root.items.enumerated() {
+                if let sub = top.submenu {
+                    collectClaims(in: sub, inAppMenu: idx == 0, into: &claimed)
+                }
+            }
         }
         setStandardKeys(app) { !claimed.contains($0) }
     }
@@ -175,7 +276,9 @@ public enum RuneDefaultMacMenus {
         hideOthersItem.keyEquivalentModifierMask = [.option, .command]
         let showAllItem = NSMenuItem(title: "", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         let sep2 = NSMenuItem.separator()
-        let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // Added without "q" so promoting an accessory app never disturbs an existing custom ⌘Q item;
+        // `syncStandard` assigns "q" when no other item claims ⌘Q (#1904).
+        let quitItem = NSMenuItem(title: "", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
 
         for entry in [aboutItem, sep1, servicesItem, hideItem, hideOthersItem, showAllItem, sep2, quitItem] {
             entry.tag = appItemTag
@@ -186,19 +289,20 @@ public enum RuneDefaultMacMenus {
     }
 
     private static func relabelAppItems(in menu: NSMenu) {
-        let processName = ProcessInfo.processInfo.processName
-        for entry in menu.items where entry.tag == appItemTag {
+        let name = appName()
+        let processSuffix = " \(ProcessInfo.processInfo.processName)"
+        for entry in menu.items where entry.tag == appItemTag || entry.title.hasSuffix(processSuffix) {
             let label: RuneLabel?
             if let action = entry.action {
                 switch NSStringFromSelector(action) {
-                case "orderFrontStandardAboutPanel:": label = .about(processName)
-                case "hide:": label = .hide(processName)
+                case "orderFrontStandardAboutPanel:": label = .about(name)
+                case "hide:": label = .hide(name)
                 case "hideOtherApplications:": label = .hideOthers
                 case "unhideAllApplications:": label = .showAll
-                case "terminate:": label = .quit(processName)
+                case "terminate:": label = .quit(name)
                 default: label = nil
                 }
-            } else if !entry.isSeparatorItem && entry.submenu != nil {
+            } else if entry.tag == appItemTag && !entry.isSeparatorItem && entry.submenu != nil {
                 label = .services
             } else {
                 label = nil
@@ -211,20 +315,43 @@ public enum RuneDefaultMacMenus {
 
     private static func setStandardKeys(_ app: NSApplication, keep: (StandardEquivalent) -> Bool) {
         guard let root = app.mainMenu else { return }
-        for top in root.items {
+        for (topIdx, top) in root.items.enumerated() {
             guard let sub = top.submenu else { continue }
-            for entry in sub.items where entry.tag == standardTag {
-                guard let action = entry.action, let standard = StandardMenuItem.byAction(NSStringFromSelector(action)) else {
-                    continue
+            let inAppMenu = (topIdx == 0)
+            for entry in sub.items {
+                let actionName = entry.action.map { NSStringFromSelector($0) }
+                if let yieldable = StandardMenuItem.yieldableEquivalent(
+                    inAppMenu: inAppMenu,
+                    isStandard: entry.tag == standardTag,
+                    hasTarget: entry.target != nil,
+                    action: actionName
+                ) {
+                    if keep(yieldable) {
+                        entry.keyEquivalent = yieldable.key
+                        var mask: NSEvent.ModifierFlags = []
+                        if yieldable.cmd { mask.insert(.command) }
+                        if yieldable.shift { mask.insert(.shift) }
+                        if yieldable.alt { mask.insert(.option) }
+                        if yieldable.ctrl { mask.insert(.control) }
+                        entry.keyEquivalentModifierMask = mask
+                    } else {
+                        entry.keyEquivalent = ""
+                    }
                 }
-                entry.keyEquivalent = keep(standard.equivalent) ? String(standard.key) : ""
             }
         }
     }
 
-    private static func collectClaims(in menu: NSMenu, into out: inout Set<StandardEquivalent>) {
+    private static func collectClaims(in menu: NSMenu, inAppMenu: Bool = false, into out: inout Set<StandardEquivalent>) {
         for entry in menu.items {
-            if entry.tag != standardTag {
+            let actionName = entry.action.map { NSStringFromSelector($0) }
+            let isYieldable = StandardMenuItem.yieldableEquivalent(
+                inAppMenu: inAppMenu,
+                isStandard: entry.tag == standardTag,
+                hasTarget: entry.target != nil,
+                action: actionName
+            ) != nil
+            if !isYieldable {
                 let flags = entry.keyEquivalentModifierMask
                 if let eq = StandardEquivalent(
                     key: entry.keyEquivalent,
@@ -237,7 +364,7 @@ public enum RuneDefaultMacMenus {
                 }
             }
             if let sub = entry.submenu {
-                collectClaims(in: sub, into: &out)
+                collectClaims(in: sub, inAppMenu: false, into: &out)
             }
         }
     }
@@ -378,9 +505,15 @@ public final class RuneNativeMenuHost {
     public init() {}
 
     public func clear() {
+        func clearTargets(_ item: NSMenuItem) {
+            item.target = nil
+            item.action = nil
+            if let sub = item.submenu {
+                for child in sub.items { clearTargets(child) }
+            }
+        }
         for pair in entries {
-            pair.item.target = nil
-            pair.item.action = nil
+            clearTargets(pair.item)
             pair.menu.removeItem(pair.item)
         }
         entries.removeAll()
@@ -393,6 +526,54 @@ public final class RuneNativeMenuHost {
         RuneDefaultMacMenus.syncStandard()
     }
 
+    private func buildItem<State>(
+        _ desc: NativeMenuItem<State>,
+        onSelect: @escaping @MainActor (String) -> Void,
+        newTargets: inout [RuneNativeMenuTarget]
+    ) -> NSMenuItem {
+        if desc.isSeparator {
+            return NSMenuItem.separator()
+        }
+        if let children = desc.submenuItems {
+            let item = NSMenuItem(title: desc.title, action: nil, keyEquivalent: "")
+            item.isEnabled = desc.enabled
+            item.isAlternate = desc.isAlternate
+            let sub = NSMenu(title: desc.title)
+            sub.autoenablesItems = false
+            for child in children {
+                sub.addItem(buildItem(child, onSelect: onSelect, newTargets: &newTargets))
+            }
+            item.submenu = sub
+            return item
+        }
+        let target = RuneNativeMenuTarget(
+            itemId: desc.id,
+            enabled: desc.enabled,
+            keysFirst: desc.keysFirst,
+            handler: onSelect
+        )
+        let item = NSMenuItem(
+            title: desc.title,
+            action: #selector(RuneNativeMenuTarget.runeMenuAction(_:)),
+            keyEquivalent: ""
+        )
+        item.target = target
+        item.isEnabled = desc.enabled
+        item.state = desc.checked ? .on : .off
+        item.isAlternate = desc.isAlternate
+        if desc.replacesAbout {
+            item.tag = RuneDefaultMacMenus.aboutReplacementTag
+        }
+        if let eqRaw = desc.keyEquivalent, let eq = MenuKeyEquivalent(parsing: eqRaw) {
+            item.keyEquivalent = eq.key
+            item.keyEquivalentModifierMask = NSEvent.ModifierFlags(rawValue: eq.modifierMask)
+        } else if let eqRaw = desc.keyEquivalent, !eqRaw.isEmpty {
+            item.keyEquivalent = eqRaw
+        }
+        newTargets.append(target)
+        return item
+    }
+
     public func apply<State>(
         items: [NativeMenuItem<State>],
         onSelect: @escaping @MainActor (String) -> Void
@@ -403,44 +584,26 @@ public final class RuneNativeMenuHost {
             try installDockHook(app)
         }
 
-        // Prepare items and targets before clearing the previous snapshot.
-        var prepared: [(NativeMenuItem<State>, NSMenuItem, RuneNativeMenuTarget?)] = []
+        // Prepare items, nested submenus, and targets before clearing the previous snapshot.
+        var newTargets: [RuneNativeMenuTarget] = []
+        var prepared: [(NativeMenuItem<State>, NSMenuItem)] = []
         prepared.reserveCapacity(items.count)
         for desc in items {
-            if desc.isSeparator {
-                prepared.append((desc, NSMenuItem.separator(), nil))
-                continue
-            }
-            let target = RuneNativeMenuTarget(
-                itemId: desc.id,
-                enabled: desc.enabled,
-                keysFirst: desc.keysFirst,
-                handler: onSelect
-            )
-            let item = NSMenuItem(
-                title: desc.title,
-                action: #selector(RuneNativeMenuTarget.runeMenuAction(_:)),
-                keyEquivalent: ""
-            )
-            item.target = target
-            item.isEnabled = desc.enabled
-            item.state = desc.checked ? .on : .off
-            if let eqRaw = desc.keyEquivalent, let eq = MenuKeyEquivalent(parsing: eqRaw) {
-                item.keyEquivalent = eq.key
-                item.keyEquivalentModifierMask = NSEvent.ModifierFlags(rawValue: eq.modifierMask)
-            } else if let eqRaw = desc.keyEquivalent, !eqRaw.isEmpty {
-                item.keyEquivalent = eqRaw
-            }
-            prepared.append((desc, item, target))
+            let item = buildItem(desc, onSelect: onSelect, newTargets: &newTargets)
+            prepared.append((desc, item))
         }
 
         clear()
+        if items.contains(where: { $0.location != .dock }) {
+            _ = RuneDefaultMacMenus.ensure(app)
+        }
         RuneDefaultMacMenus.adding(app) {
-            var appIndex = 0
+            var lastAppItem: NSMenuItem?
+            var hasCustomAbout = false
             var placed: [(String, NSMenuItem)] = []
             var chained: [(String, NSMenuItem)] = []
 
-            for (desc, item, target) in prepared {
+            for (desc, item) in prepared {
                 let menu: NSMenu
                 switch desc.location {
                 case .dock:
@@ -473,14 +636,24 @@ public final class RuneNativeMenuHost {
                     menu = sub
                 }
 
-                if let anchor = desc.afterId, let idx = anchorIndex(in: menu, anchor: anchor, placed: placed, chained: chained) {
+                if desc.replacesAbout {
+                    menu.insertItem(item, at: 0)
+                    hasCustomAbout = true
+                } else if let anchor = desc.afterId, let idx = anchorIndex(in: menu, anchor: anchor, placed: placed, chained: chained) {
                     menu.insertItem(item, at: idx + 1)
                     chained.removeAll { $0.0 == anchor }
                     chained.append((anchor, item))
                 } else if desc.location == .app {
-                    let hasAbout = menu.items.first?.action == #selector(NSApplication.orderFrontStandardAboutPanel(_:))
-                    menu.insertItem(item, at: appIndex + (hasAbout ? 1 : 0))
-                    appIndex += 1
+                    let insertIndex: Int
+                    if let prev = lastAppItem, menu.index(of: prev) >= 0 {
+                        insertIndex = menu.index(of: prev) + 1
+                    } else {
+                        let firstIsAbout = hasCustomAbout
+                            || menu.items.first?.action == #selector(NSApplication.orderFrontStandardAboutPanel(_:))
+                        insertIndex = firstIsAbout ? 1 : 0
+                    }
+                    menu.insertItem(item, at: insertIndex)
+                    lastAppItem = item
                 } else {
                     menu.addItem(item)
                 }
@@ -489,11 +662,9 @@ public final class RuneNativeMenuHost {
                     placed.append((desc.id, item))
                 }
                 entries.append((menu, item))
-                if let target {
-                    targets.append(target)
-                }
             }
         }
+        targets = newTargets
 
         if let root = app.mainMenu {
             for top in root.items {

@@ -144,6 +144,8 @@ extension DragImage {
         case .element:
             let elemSize = pointsSize ?? Vec2(bounds.width, bounds.height)
             return .fromXYWH(bounds.left, bounds.top, max(1.0, elemSize.x), max(1.0, elemSize.y))
+        case .hotspot(let pt):
+            return .fromXYWH(press.x - pt.x, press.y - pt.y, size.x, size.y)
         case .at(let pt):
             return .fromXYWH(pt.x, pt.y, size.x, size.y)
         }
@@ -343,6 +345,41 @@ public struct PopupShow: Sendable, Equatable {
     public init(menu: PopupMenu, anchor: PopupShowAnchor) {
         self.menu = menu
         self.anchor = anchor
+    }
+}
+
+extension PopupMenuRequest {
+    /// Builds a `PopupMenuRequest` in view points from a validated `PopupShow` (`PopupMenuRequest::from_show`, `#2347`).
+    public static func fromShow(_ show: PopupShow, anchor: PopupAnchor, zoom: Float = 1.0, isRTL: Bool = false) -> PopupMenuRequest {
+        let inv: Float = (zoom > 0 && zoom.isFinite) ? (1.0 / zoom) : 1.0
+        let placed = show.placement(isRTL: isRTL)
+        let pt = Vec2(placed.at.x * inv, placed.at.y * inv)
+        let anchorRect: [Float]?
+        switch show.anchor {
+        case .rect(let r):
+            anchorRect = [r.left * inv, r.top * inv, r.width * inv, r.height * inv]
+        case .point:
+            anchorRect = nil
+        }
+        return PopupMenuRequest(
+            menu: show.menu,
+            anchor: anchor,
+            point: PointerPress(window: pt, local: pt, elementSize: .zero),
+            anchorRect: anchorRect,
+            minWidth: placed.minWidth * inv,
+            positioned: placed.positionedId
+        )
+    }
+}
+
+extension Tx {
+    /// Answers a pending in-window fallback pop-up menu delivered to `App.onPopupMenu` (`Tx::resolve_popup_menu`, `#2347`).
+    public mutating func resolvePopupMenu(_ id: String?) {
+        runtimeActions["popupMenuResolution"] = (resolved: true, picked: id)
+    }
+
+    internal var popupMenuResolution: (resolved: Bool, picked: String?)? {
+        runtimeActions["popupMenuResolution"] as? (resolved: Bool, picked: String?)
     }
 }
 

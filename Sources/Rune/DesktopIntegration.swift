@@ -47,14 +47,38 @@ public struct ClipboardImage: Sendable, Equatable {
     /// Encodes straight-alpha RGBA8 pixels into PNG data. Returns `nil` if dimensions or byte count are invalid.
     public static func fromRGBA(width: UInt32, height: UInt32, rgba: Data) -> ClipboardImage? {
         guard width > 0, height > 0 else { return nil }
-        let pixelCount = UInt64(width) * UInt64(height)
-        guard pixelCount <= maxImagePixels else { return nil }
-        guard rgba.count == Int(pixelCount) * 4 else { return nil }
+        let (pixelCount, overflow) = UInt64(width).multipliedReportingOverflow(by: UInt64(height))
+        guard !overflow, pixelCount <= maxImagePixels else { return nil }
+        let (expectedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow, UInt64(rgba.count) == expectedBytes else { return nil }
         guard let png = encodeRGBAAsPNG(width: Int(width), height: Int(height), rgba: rgba),
               png.count <= maxImageBytes else {
             return nil
         }
         return ClipboardImage(width: width, height: height, pngData: png)
+    }
+
+    /// Encodes straight-alpha RGBA8 pixels into PNG data, reporting structured `CopyImageError`
+    /// (`clipboard.rs`, `#2328`/`#2344`).
+    public static func encodeRGBA(width: UInt32, height: UInt32, rgba: Data) -> Result<ClipboardImage, CopyImageError> {
+        guard width > 0, height > 0 else {
+            return .failure(.failed("empty image dimensions"))
+        }
+        let (pixelCount, overflow) = UInt64(width).multipliedReportingOverflow(by: UInt64(height))
+        if overflow || pixelCount > maxImagePixels {
+            return .failure(.tooLarge)
+        }
+        let (expectedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow, UInt64(rgba.count) == expectedBytes else {
+            return .failure(.failed("RGBA buffer length does not match dimensions"))
+        }
+        guard let png = encodeRGBAAsPNG(width: Int(width), height: Int(height), rgba: rgba) else {
+            return .failure(.failed("PNG encoding failed"))
+        }
+        if png.count > maxImageBytes {
+            return .failure(.tooLarge)
+        }
+        return .success(ClipboardImage(width: width, height: height, pngData: png))
     }
 
     /// Decodes PNG data into straight-alpha RGBA8 bytes, if valid.
@@ -266,6 +290,24 @@ public final class SecretClipboardHandle: @unchecked Sendable {
     }
 }
 
+/// Monotonic generation + OS revision guard preventing slow background encodes from overwriting
+/// a newer in-app or external-app clipboard write (`clipboard.rs::WriteStamp`, `#2323`).
+public struct ClipboardWriteStamp: Sendable, Equatable {
+    public let generation: UInt64
+    public let revisionBefore: UInt64?
+
+    public init(generation: UInt64, revisionBefore: UInt64?) {
+        self.generation = generation
+        self.revisionBefore = revisionBefore
+    }
+
+    public func isSuperseded(latestGeneration: UInt64, currentRevision: UInt64?, lastOwnRevision: UInt64?) -> Bool {
+        if latestGeneration != generation { return true }
+        guard let before = revisionBefore, let now = currentRevision else { return false }
+        return now != before && lastOwnRevision != now
+    }
+}
+
 /// Rich clipboard backed by the host platform, with an in-memory backend for headless use.
 public final class Clipboard: @unchecked Sendable {
     public enum BackendKind: Sendable, Equatable {
@@ -278,15 +320,135 @@ public final class Clipboard: @unchecked Sendable {
 
     public static let shared = Clipboard(kind: .system)
 
+    /// Creates an isolated in-memory clipboard for headless runs and tests (`rune::clipboard::memory()`).
+    public static func memory() -> Clipboard {
+        Clipboard(kind: .memory)
+    }
+
+    /// The OS clipboard's current change counter when exposed without reading contents (`rune::clipboard::revision()`).
+    /// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`) and Windows/Linux when exposed; `nil` on iOS/WASI.
+    public static func revision() -> UInt64? {
+        #if os(macOS)
+        return UInt64(bitPattern: Int64(NSPasteboard.general.changeCount))
+        #elseif os(Windows) || os(Linux)
+        let rev = DesktopServices.clipboardRevision
+        return rev >= 0 ? UInt64(rev) : nil
+        #else
+        return nil
+        #endif
+    }
+
     public let kind: BackendKind
     private let lock = NSLock()
     private let writes = NSLock()
     private var memoryPayload = RichClipboardPayload()
     private var memoryChangeCount: Int = 0
+    private var writeGeneration: UInt64 = 0
+    private var lastOwnRevision: UInt64? = nil
+    private var injectedWriteFailure: String? = nil
     private var activeSecret: SecretClipboardHandle?
+    #if os(macOS)
+    private let namedPasteboardName: NSPasteboard.Name?
+    #endif
 
     public init(kind: BackendKind = .memory) {
         self.kind = kind
+        #if os(macOS)
+        self.namedPasteboardName = nil
+        #endif
+    }
+
+    #if os(macOS)
+    /// Test-isolated macOS pasteboard (`NSPasteboard(name:)`) so parallel tests never collide on
+    /// `NSPasteboard.general` (`#1613`).
+    public init(namedPasteboard name: String) {
+        self.kind = .system
+        self.namedPasteboardName = NSPasteboard.Name(name)
+    }
+
+    private func macPasteboard() -> NSPasteboard? {
+        if let name = namedPasteboardName {
+            return NSPasteboard(name: name)
+        }
+        return NSPasteboard.general
+    }
+    #endif
+
+    /// Current monotonic revision counter (`MemoryClipboard::revision`, `#1897`).
+    /// Starts at `0` on a fresh memory clipboard, advances by `1` on each successful write/clear,
+    /// and stays unchanged on failed writes.
+    public func revision() -> UInt64 {
+        let count = changeCount
+        return count >= 0 ? UInt64(count) : 0
+    }
+
+    /// Test seam simulating write failures on a memory clipboard without advancing `revision()`
+    /// or clobbering existing contents (`MemoryClipboard::fail_writes`).
+    public func setFailWrites(_ message: String?) {
+        lock.withLock { injectedWriteFailure = message }
+    }
+
+    /// Captures a write stamp for an async clipboard write (`#2323`).
+    public func beginAsyncWrite() -> ClipboardWriteStamp {
+        let revBefore: UInt64? = {
+            let c = changeCount
+            return c >= 0 ? UInt64(c) : nil
+        }()
+        let gen = lock.withLock { () -> UInt64 in
+            writeGeneration &+= 1
+            return writeGeneration
+        }
+        return ClipboardWriteStamp(generation: gen, revisionBefore: revBefore)
+    }
+
+    /// Commits an async image write guarded by `stamp`, returning `.failure(.superseded)` if a newer
+    /// in-app or external write occurred while encoding, and never clobbering existing contents on failure.
+    @discardableResult
+    public func commitImageWrite(_ image: ClipboardImage, stamp: ClipboardWriteStamp) -> Result<Void, CopyImageError> {
+        #if os(macOS)
+        if kind == .system && namedPasteboardName == nil && self !== Self.shared {
+            return Self.shared.commitImageWrite(image, stamp: stamp)
+        }
+        #else
+        if kind == .system && self !== Self.shared {
+            return Self.shared.commitImageWrite(image, stamp: stamp)
+        }
+        #endif
+        return mutate {
+            let (latestGen, lastOwn, failMsg) = lock.withLock { (writeGeneration, lastOwnRevision, injectedWriteFailure) }
+            let curRev: UInt64? = {
+                let c = changeCount
+                return c >= 0 ? UInt64(c) : nil
+            }()
+            if stamp.isSuperseded(latestGeneration: latestGen, currentRevision: curRev, lastOwnRevision: lastOwn) {
+                return .failure(.superseded)
+            }
+            if let failMsg {
+                return .failure(.failed(failMsg))
+            }
+            guard let rev = replace(with: RichClipboardPayload(image: image)) else {
+                return .failure(.failed("clipboard write failed"))
+            }
+            lock.withLock {
+                if rev >= 0 { lastOwnRevision = UInt64(rev) }
+            }
+            activeSecret?.markReplaced()
+            activeSecret = nil
+            return .success(())
+        }
+    }
+
+    /// Writes a decoded `Pixels` image (or straight RGBA) synchronously with `CopyImageError` reporting
+    /// (`Tx::copy_image` / `copy_image_then`, `#2315`/`#2328`/`#2338`). Never writes empty text on failure.
+    @discardableResult
+    public func copyImage(width: UInt32, height: UInt32, rgba: Data) -> Result<Void, CopyImageError> {
+        let stamp = beginAsyncWrite()
+        switch ClipboardImage.encodeRGBA(width: width, height: height, rgba: rgba) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let image):
+            return commitImageWrite(image, stamp: stamp)
+        }
     }
 
     public var changeCount: Int {
@@ -297,7 +459,7 @@ public final class Clipboard: @unchecked Sendable {
             return memoryChangeCount
         case .system:
             #if os(macOS)
-            return NSPasteboard.general.changeCount
+            return macPasteboard()?.changeCount ?? -1
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             return UIPasteboard.general.changeCount
             #elseif os(Windows) || os(Linux)
@@ -329,9 +491,19 @@ public final class Clipboard: @unchecked Sendable {
     }
 
     public func writeRich(_ payload: RichClipboardPayload) {
+        #if os(macOS)
+        if kind == .system && namedPasteboardName == nil && self !== Self.shared {
+            return Self.shared.writeRich(payload)
+        }
+        #else
         if kind == .system && self !== Self.shared { return Self.shared.writeRich(payload) }
+        #endif
         mutate {
-            if replace(with: payload) != nil {
+            lock.withLock { writeGeneration &+= 1 }
+            if let rev = replace(with: payload) {
+                lock.withLock {
+                    if rev >= 0 { lastOwnRevision = UInt64(rev) }
+                }
                 activeSecret?.markReplaced()
                 activeSecret = nil
             }
@@ -342,12 +514,13 @@ public final class Clipboard: @unchecked Sendable {
         switch kind {
         case .memory:
             lock.lock()
+            defer { lock.unlock() }
+            if injectedWriteFailure != nil { return nil }
             memoryPayload = payload
             memoryChangeCount += 1
-            lock.unlock()
         case .system:
             #if os(macOS)
-            let pb = NSPasteboard.general
+            guard let pb = macPasteboard() else { return nil }
             pb.clearContents()
             var types: [NSPasteboard.PasteboardType] = []
             if !payload.content.text.isEmpty || !payload.isRich {
@@ -428,11 +601,21 @@ public final class Clipboard: @unchecked Sendable {
     /// and optionally schedules automatic clearing after `ttlSeconds`.
     @discardableResult
     public func writeSecret(_ text: String, ttlSeconds: Double? = nil) -> SecretClipboardHandle {
+        #if os(macOS)
+        if kind == .system && namedPasteboardName == nil && self !== Self.shared {
+            return Self.shared.writeSecret(text, ttlSeconds: ttlSeconds)
+        }
+        #else
         if kind == .system && self !== Self.shared { return Self.shared.writeSecret(text, ttlSeconds: ttlSeconds) }
+        #endif
         let payload = RichClipboardPayload(text: text, isConcealed: true)
         let handle = mutate {
+            lock.withLock { writeGeneration &+= 1 }
             guard let revision = replace(with: payload) else {
                 return SecretClipboardHandle(state: .failed("the clipboard could not own a concealed item"), clipboard: self, changeCount: -1)
+            }
+            lock.withLock {
+                if revision >= 0 { lastOwnRevision = UInt64(revision) }
             }
             activeSecret?.markReplaced()
             let handle = SecretClipboardHandle(state: .holding, clipboard: self, changeCount: revision)
@@ -463,7 +646,7 @@ public final class Clipboard: @unchecked Sendable {
             return p
         case .system:
             #if os(macOS)
-            let pb = NSPasteboard.general
+            guard let pb = macPasteboard() else { return RichClipboardPayload() }
             let text = pb.string(forType: .string) ?? ""
             var html = pb.string(forType: .html)
             if sanitizeUntrustedHTML, let h = html {
@@ -554,7 +737,7 @@ public final class Clipboard: @unchecked Sendable {
             return memoryPayload.customPayloads[type]
         case .system:
             #if os(macOS)
-            return NSPasteboard.general.data(forType: NSPasteboard.PasteboardType(type))
+            return macPasteboard()?.data(forType: NSPasteboard.PasteboardType(type))
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             return UIPasteboard.general.data(forPasteboardType: type)
             #elseif os(Windows) || os(Linux)
@@ -575,19 +758,32 @@ public final class Clipboard: @unchecked Sendable {
 
     @discardableResult
     func clearCurrentSecret() -> Bool {
+        #if os(macOS)
+        if kind == .system && namedPasteboardName == nil && self !== Self.shared {
+            return Self.shared.clearCurrentSecret()
+        }
+        #else
         if kind == .system && self !== Self.shared { return Self.shared.clearCurrentSecret() }
+        #endif
         // clearNow checks the revision under the host clipboard lock even if another writer races us.
         let secret = mutate { activeSecret }
         return secret?.clearNow() ?? false
     }
 
     fileprivate func clear(expected: Int?) -> Bool {
+        #if os(macOS)
+        if kind == .system && namedPasteboardName == nil && self !== Self.shared {
+            return Self.shared.clear(expected: expected)
+        }
+        #else
         if kind == .system && self !== Self.shared { return Self.shared.clear(expected: expected) }
+        #endif
         return mutate { clearOwned(expected: expected) }
     }
 
     private func clearOwned(expected: Int?) -> Bool {
         if let expected, changeCount != expected { return false }
+        lock.withLock { writeGeneration &+= 1 }
         switch kind {
         case .memory:
             lock.lock()
@@ -596,7 +792,7 @@ public final class Clipboard: @unchecked Sendable {
             lock.unlock()
         case .system:
             #if os(macOS)
-            NSPasteboard.general.clearContents()
+            macPasteboard()?.clearContents()
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             UIPasteboard.general.items = []
             #elseif os(Windows) || os(Linux)
@@ -609,6 +805,10 @@ public final class Clipboard: @unchecked Sendable {
             memoryChangeCount += 1
             lock.unlock()
             #endif
+        }
+        let rev = changeCount
+        lock.withLock {
+            if rev >= 0 { lastOwnRevision = UInt64(rev) }
         }
         activeSecret?.markCleared()
         activeSecret = nil
@@ -642,6 +842,7 @@ public struct DragImage: Sendable, Equatable {
     public enum Placement: Sendable, Equatable {
         case pointer
         case element
+        case hotspot(Vec2)
         case at(Vec2)
     }
 
@@ -727,21 +928,76 @@ public struct DragImage: Sendable, Equatable {
         copy.placement = .at(point)
         return copy
     }
+
+    /// Anchors image-local `(x, y)` points under the pointer instead of centering (`DragImage::hotspot`, `#2393`).
+    public func hotspot(_ x: Float, _ y: Float) -> DragImage {
+        let sx = x.isFinite ? x : 0.0
+        let sy = y.isFinite ? y : 0.0
+        var copy = self
+        copy.hotspot = Vec2(sx, sy)
+        copy.placement = .hotspot(Vec2(sx, sy))
+        return copy
+    }
+
+    public func hotspot(_ point: Vec2) -> DragImage {
+        hotspot(point.x, point.y)
+    }
+
+    /// Image-local hotspot set via `DragImage.hotspot`, or `nil` (`DragImage::hotspot_point`).
+    public var hotspotPoint: Vec2? {
+        if case .hotspot(let pt) = placement { return pt }
+        return nil
+    }
 }
 
 /// Payload carried by an outbound OS drag session (`rune::drag_out::DragItem`).
 public struct DragItem: Sendable, Equatable {
     public static let defaultThreshold: Float = 4.0
+    public static let maxCustomDataEntries: Int = 32
+    public static let maxCustomDataBytes: Int = 4 * 1024 * 1024
 
     public var files: [URL] = []
     public var pngData: Data? = nil
     public var text: String? = nil
+    public var customData: [(mime: String, data: Data)] = []
     public var image: DragImage? = nil
     public var operations: DragOperation = .copy
     public var backingColor: Color? = nil
     public var withinApp: Bool = false
+    internal var onImageHandler: (@Sendable (DragImage) -> Void)? = nil
 
     public init() {}
+
+    public static func == (lhs: DragItem, rhs: DragItem) -> Bool {
+        lhs.files == rhs.files
+            && lhs.pngData == rhs.pngData
+            && lhs.text == rhs.text
+            && lhs.customData.count == rhs.customData.count
+            && zip(lhs.customData, rhs.customData).allSatisfy { $0.mime == $1.mime && $0.data == $1.data }
+            && lhs.image == rhs.image
+            && lhs.operations == rhs.operations
+            && lhs.backingColor == rhs.backingColor
+            && lhs.withinApp == rhs.withinApp
+    }
+
+    /// Validates an RFC 6838 MIME type (`type/subtype` without control chars/whitespace, `drag_out/mod.rs::valid_mime`).
+    public static func isValidMime(_ mime: String) -> Bool {
+        let parts = mime.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        func validToken(_ s: Substring) -> Bool {
+            guard !s.isEmpty, s.count <= 127 else { return false }
+            return s.utf8.allSatisfy { b in
+                (b >= 0x41 && b <= 0x5A) // A-Z
+                    || (b >= 0x61 && b <= 0x7A) // a-z
+                    || (b >= 0x30 && b <= 0x39) // 0-9
+                    || b == UInt8(ascii: "-")
+                    || b == UInt8(ascii: ".")
+                    || b == UInt8(ascii: "+")
+                    || b == UInt8(ascii: "_")
+            }
+        }
+        return validToken(parts[0]) && validToken(parts[1])
+    }
 
     public func file(_ url: URL) -> DragItem {
         var copy = self
@@ -772,10 +1028,53 @@ public struct DragItem: Sendable, Equatable {
         return copy
     }
 
+    /// Attaches custom MIME data (e.g. `"text/uri-list"`, `"application/x-example"`) bounded to
+    /// 32 entries and 4 MiB total (`DragItem::data`, `#2393`).
+    public func data(_ mime: String, _ bytes: Data) -> DragItem {
+        guard Self.isValidMime(mime) else { return self }
+        var copy = self
+        let currentTotal = copy.customData.reduce(0) { $0 + $1.data.count }
+        if let idx = copy.customData.firstIndex(where: { $0.mime == mime }) {
+            let base = currentTotal - copy.customData[idx].data.count
+            if base + bytes.count <= Self.maxCustomDataBytes {
+                copy.customData[idx].data = bytes
+            }
+            return copy
+        }
+        guard copy.customData.count < Self.maxCustomDataEntries else { return copy }
+        if currentTotal + bytes.count <= Self.maxCustomDataBytes {
+            copy.customData.append((mime: mime, data: bytes))
+        }
+        return copy
+    }
+
+    public func data(_ mime: String, _ string: String) -> DragItem {
+        data(mime, Data(string.utf8))
+    }
+
+    /// Returns custom bytes attached for `mime`, if any (`DragItem::data_for`).
+    public func data(for mime: String) -> Data? {
+        customData.first(where: { $0.mime == mime })?.data
+    }
+
     public func image(_ dragImage: DragImage) -> DragItem {
         var copy = self
         copy.image = dragImage
         return copy
+    }
+
+    /// Runs `callback` once as the OS drag session starts with the picture the drag shows
+    /// (the item's own `DragImage`, else the element snapshot, `#2676`).
+    public func onImage(_ callback: @escaping @Sendable (DragImage) -> Void) -> DragItem {
+        var copy = self
+        copy.onImageHandler = callback
+        return copy
+    }
+
+    /// Notifies the registered `onImage` handler with the item's own image or `snapshot` (`DragItem::image_shown`).
+    public func notifyImageShown(_ snapshot: DragImage?) {
+        guard let handler = onImageHandler, let shown = image ?? snapshot else { return }
+        handler(shown)
     }
 
     public func opaque(_ color: Color) -> DragItem {
@@ -816,7 +1115,7 @@ public struct DragItem: Sendable, Equatable {
     public var allowsMove: Bool { operations.contains(.move) }
     public var dropsWithinApp: Bool { withinApp }
     public var backing: Color? { backingColor }
-    public var isEmpty: Bool { files.isEmpty && pngData == nil && text == nil }
+    public var isEmpty: Bool { files.isEmpty && pngData == nil && text == nil && customData.isEmpty }
 
     public func offers(_ op: DragOperation) -> Bool {
         operations.contains(op)
@@ -973,6 +1272,102 @@ public struct ScriptedFileDialog: Sendable, Equatable {
     }
 }
 
+/// Shared in-memory buffer backing `RuneFileHandle.fromBytes(name:bytes:)` (`file_dialog/handle.rs`).
+/// Clones of the handle share this provider so writes through one clone are visible to reads from another.
+public final class MemoryFileHandleProvider: FileHandleProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Data
+
+    public init(_ data: Data = Data()) {
+        self.storage = data
+    }
+
+    public func readData() throws -> Data {
+        lock.withLock { storage }
+    }
+
+    public func writeData(_ data: Data) throws {
+        lock.withLock { storage = data }
+    }
+}
+
+/// Security-scoped URL provider for sandboxed Apple file picker results (`file_dialog/handle.rs`).
+public final class SecurityScopedFileHandleProvider: FileHandleProvider, @unchecked Sendable {
+    public let url: URL
+    public let readOnly: Bool
+
+    public init(url: URL, readOnly: Bool = false) {
+        self.url = url
+        self.readOnly = readOnly
+    }
+
+    public func readData() throws -> Data {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        return try Data(contentsOf: url)
+    }
+
+    public func writeData(_ data: Data) throws {
+        if readOnly {
+            throw NSError(domain: "RuneFileHandle", code: 1, userInfo: [NSLocalizedDescriptionKey: "this file handle is read-only"])
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+extension RuneFileHandle {
+    /// Creates a path-backed file handle whose `name` is the path's last component (`FileHandle::from_path`).
+    public static func fromPath(_ url: URL) -> RuneFileHandle {
+        let component = url.lastPathComponent
+        let displayName = (component.isEmpty || component == "/") ? url.path : component
+        return RuneFileHandle(name: displayName, path: url.path, provider: nil)
+    }
+
+    /// Creates a path-backed file handle from a string path (`FileHandle::from_path`).
+    public static func fromPath(_ path: String) -> RuneFileHandle {
+        fromPath(URL(fileURLWithPath: path))
+    }
+
+    /// Creates a shared in-memory handle with no filesystem path (`FileHandle::from_bytes`).
+    public static func fromBytes(name: String, bytes: Data) -> RuneFileHandle {
+        RuneFileHandle(name: name, path: nil, provider: MemoryFileHandleProvider(bytes))
+    }
+
+    /// Creates a handle backed by a custom `FileHandleProvider` (`FileHandle::from_provider`).
+    public static func fromProvider(name: String, provider: any FileHandleProvider) -> RuneFileHandle {
+        RuneFileHandle(name: name, path: nil, provider: provider)
+    }
+
+    /// Creates a handle backed by an Apple security-scoped URL (optional bookmark access around I/O).
+    public static func fromSecurityScopedURL(_ url: URL, readOnly: Bool = false) -> RuneFileHandle {
+        let component = url.lastPathComponent
+        let displayName = (component.isEmpty || component == "/") ? url.path : component
+        return RuneFileHandle(
+            name: displayName,
+            path: url.isFileURL ? url.path : nil,
+            provider: SecurityScopedFileHandleProvider(url: url, readOnly: readOnly)
+        )
+    }
+
+    /// Asynchronously reads the entire file off the UI thread (`FileHandle::read`).
+    public func read() async throws -> Data {
+        let copy = self
+        return try await Task.detached(priority: .userInitiated) {
+            try copy.readData()
+        }.value
+    }
+
+    /// Asynchronously replaces the file's entire contents off the UI thread (`FileHandle::write`).
+    public func write(_ data: Data) async throws {
+        let copy = self
+        try await Task.detached(priority: .userInitiated) {
+            try copy.writeData(data)
+        }.value
+    }
+}
+
 /// File dialog runner backed by `NSOpenPanel`/`NSSavePanel` on macOS and a programmable
 /// scripted queue for deterministic headless tests.
 public final class FileDialog: @unchecked Sendable {
@@ -984,6 +1379,7 @@ public final class FileDialog: @unchecked Sendable {
     private let lock = NSLock()
     private let isNative: Bool
     private var queue: [ScriptedFileDialog]
+    private var handleQueue: [FileHandlesResult] = []
 
     public static func native() -> FileDialog {
         FileDialog(isNative: true, queue: [])
@@ -1004,9 +1400,24 @@ public final class FileDialog: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Queues a scripted `RuneFileHandle` batch response for `pickFile` / `pickFiles` / `pickSaveFile` tests.
+    public func enqueueHandles(_ response: FileHandlesResult) {
+        lock.lock()
+        handleQueue.append(response)
+        lock.unlock()
+    }
+
     @MainActor
     public func open(_ options: FileDialogOptions = FileDialogOptions()) async throws -> [URL]? {
         try await show(kind: .open, options: options)
+    }
+
+    /// Multi-file open convenience forcing `allowsMultipleSelection = true` (`#1960`).
+    @MainActor
+    public func openFiles(_ options: FileDialogOptions = FileDialogOptions()) async throws -> [URL]? {
+        var opts = options
+        opts.allowsMultipleSelection = true
+        return try await show(kind: .open, options: opts)
     }
 
     @MainActor
@@ -1019,6 +1430,45 @@ public final class FileDialog: @unchecked Sendable {
     public func openFolder(_ options: FileDialogOptions = FileDialogOptions()) async throws -> URL? {
         let urls = try await show(kind: .folder, options: options)
         return urls?.first
+    }
+
+    /// Opens a single file picker returning a platform-neutral `RuneFileHandle` (`FileDialogs::pick_file`, `#2635`).
+    @MainActor
+    public func pickFile(_ options: FileDialogOptions = FileDialogOptions()) async throws -> RuneFileHandle? {
+        if let queued = takeScriptedHandles() {
+            return try queued.get()?.first
+        }
+        var opts = options
+        opts.allowsMultipleSelection = false
+        guard let url = try await open(opts)?.first else { return nil }
+        return .fromPath(url)
+    }
+
+    /// Opens a multi-file picker returning `[RuneFileHandle]` (`FileDialogs::pick_files`, `#2635`).
+    @MainActor
+    public func pickFiles(_ options: FileDialogOptions = FileDialogOptions()) async throws -> [RuneFileHandle]? {
+        if let queued = takeScriptedHandles() {
+            return try queued.get()
+        }
+        guard let urls = try await openFiles(options) else { return nil }
+        return urls.map { .fromPath($0) }
+    }
+
+    /// Opens a save-file picker returning a writable `RuneFileHandle` (`FileDialogs::pick_save_file`, `#2635`).
+    @MainActor
+    public func pickSaveFile(_ options: FileDialogOptions = FileDialogOptions()) async throws -> RuneFileHandle? {
+        if let queued = takeScriptedHandles() {
+            return try queued.get()?.first
+        }
+        guard let url = try await save(options) else { return nil }
+        return .fromPath(url)
+    }
+
+    private func takeScriptedHandles() -> FileHandlesResult? {
+        guard !isNative else { return nil }
+        return lock.withLock {
+            handleQueue.isEmpty ? nil : handleQueue.removeFirst()
+        }
     }
 
     /// Synchronous scripted-only helper for deterministic unit tests without async suspension.
@@ -1153,6 +1603,10 @@ public final class UrlOpener: @unchecked Sendable {
             throw OpenUrlError.invalid
         }
         if relative {
+            // Refuse scheme-relative URLs starting with "//" (#1488).
+            if trimmed.hasPrefix("//") {
+                throw OpenUrlError.invalid
+            }
             if let idx = trimmed.firstIndex(where: { $0 == ":" || $0 == "/" || $0 == "?" || $0 == "#" }) {
                 if trimmed[idx] != ":" {
                     return trimmed
@@ -1284,6 +1738,56 @@ public final class UrlOpener: @unchecked Sendable {
         }
         return out
     }
+
+    /// Percent-encodes non-ASCII bytes outside the `http:`/`https:` host segment so Foundation
+    /// IDNA-encodes international hostnames without double-encoding existing `%XX` escapes (`#1723`).
+    public static func encodeOutsideHost(_ url: String) -> String {
+        guard url.hasPrefix("http://") || url.hasPrefix("https://"),
+              let schemeEnd = url.range(of: "://")?.upperBound else {
+            return percentEncodeNonAscii(url)
+        }
+        let after = url[schemeEnd...]
+        let tailStart = after.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? after.endIndex
+        let authority = after[..<tailStart]
+        let tail = after[tailStart...]
+
+        let prefix = String(url[..<schemeEnd])
+        let encodedAuthority: String
+        if let atIdx = authority.lastIndex(of: "@") {
+            let userinfo = String(authority[..<atIdx])
+            let hostPort = String(authority[authority.index(after: atIdx)...])
+            encodedAuthority = "\(percentEncodeNonAscii(userinfo))@\(hostPort)"
+        } else {
+            encodedAuthority = String(authority)
+        }
+        return "\(prefix)\(encodedAuthority)\(percentEncodeNonAscii(String(tail)))"
+    }
+
+    /// Builds a `Foundation.URL` preserving IDNA encoding of international hosts on macOS (`#1723`).
+    public static func buildMacOSURL(_ normalized: String) -> URL? {
+        let prepared = encodeOutsideHost(normalized)
+        if let comps = URLComponents(string: prepared), let url = comps.url {
+            if let host = comps.host, host.hasPrefix("-") || host.hasSuffix("-") {
+                return nil
+            }
+            return url
+        }
+        return URL(string: prepared)
+    }
+
+    /// Opens `raw` and returns a structured `Result<Void, OpenUrlError>` (`Tx::open_url_then`, `#2154`).
+    @discardableResult
+    public func openWithOutcome(_ raw: String, sameTab: Bool = false) -> Result<Void, OpenUrlError> {
+        do {
+            _ = try open(raw, sameTab: sameTab)
+            return .success(())
+        } catch let err as OpenUrlError {
+            return .failure(err)
+        } catch {
+            return .failure(.failed(error.localizedDescription))
+        }
+    }
+
     @discardableResult
     public func open(_ raw: String, sameTab: Bool = false) throws -> String {
         let normalized = sameTab ? try Self.checkSameTab(raw) : try Self.validate(raw)
@@ -1295,8 +1799,7 @@ public final class UrlOpener: @unchecked Sendable {
             return normalized
         }
         #if os(macOS)
-        let ascii = Self.percentEncodeNonAscii(normalized)
-        guard let nsUrl = URL(string: ascii) else {
+        guard let nsUrl = Self.buildMacOSURL(normalized) else {
             throw OpenUrlError.invalid
         }
         guard NSWorkspace.shared.open(nsUrl) else {
@@ -1304,7 +1807,7 @@ public final class UrlOpener: @unchecked Sendable {
         }
         return normalized
         #elseif canImport(UIKit) && !os(watchOS)
-        guard let nsUrl = URL(string: normalized) else {
+        guard let nsUrl = Self.buildMacOSURL(normalized) ?? URL(string: normalized) else {
             throw OpenUrlError.failed("Invalid URL \(normalized)")
         }
         Task { @MainActor in
@@ -1328,6 +1831,115 @@ public final class UrlOpener: @unchecked Sendable {
         let out = recordedRequests
         recordedRequests.removeAll()
         return out
+    }
+}
+
+// MARK: - Dynamic URL Scheme Registration (`open_url/scheme.rs`, `#2185`)
+
+/// Validates and registers custom URL schemes at runtime (`AppHandle::register_url_scheme`).
+public enum UrlSchemeRegistry {
+    public static let maxLength: Int = 256
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var recordedHeadlessSchemes: [String] = []
+
+    /// Validates `scheme` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`) and returns
+    /// it lowercased (`open_url/scheme.rs::check`).
+    public static func validateScheme(_ scheme: String) -> Result<String, UrlSchemeError> {
+        guard !scheme.isEmpty,
+              scheme.count <= maxLength,
+              let first = scheme.first,
+              first.isASCII,
+              first.isLetter,
+              scheme.allSatisfy({
+                  $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == ".")
+              }) else {
+            return .failure(.invalid)
+        }
+        return .success(scheme.lowercased())
+    }
+
+    /// Takes schemes recorded during headless runs/tests (`Runtime::take_url_scheme_requests`).
+    public static func takeHeadlessRequests() -> [String] {
+        lock.withLock {
+            let out = recordedHeadlessSchemes
+            recordedHeadlessSchemes.removeAll()
+            return out
+        }
+    }
+
+    /// Claims `scheme` either headless (recording it and answering `.success(())`) or via the host OS.
+    public static func register(scheme raw: String, headless: Bool = false) -> RegisterUrlScheme {
+        let handle = RegisterUrlScheme(scheme: raw)
+        switch validateScheme(raw) {
+        case .failure(let err):
+            handle.resolve(.failure(err))
+            return handle
+        case .success(let normalized):
+            if headless {
+                lock.withLock { recordedHeadlessSchemes.append(normalized) }
+                handle.resolve(.success(()))
+                return handle
+            }
+            registerNative(scheme: normalized, handle: handle)
+            return handle
+        }
+    }
+
+    private static func registerNative(scheme: String, handle: RegisterUrlScheme) {
+        #if os(macOS)
+        let bundle = Bundle.main
+        let bundlePath = bundle.bundlePath
+        guard bundlePath.hasSuffix(".app"),
+              let bundleId = bundle.bundleIdentifier,
+              !bundleId.isEmpty else {
+            handle.resolve(.failure(.unsupported("the app isn't running from an .app bundle with a bundle identifier")))
+            return
+        }
+        let bundleURL = bundle.bundleURL
+        let work: @Sendable () -> Void = {
+            NSWorkspace.shared.setDefaultApplication(at: bundleURL, toOpenURLsWithScheme: scheme) { error in
+                if let error {
+                    handle.resolve(.failure(.failed(error.localizedDescription)))
+                } else {
+                    handle.resolve(.success(()))
+                }
+            }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+        #else
+        handle.resolve(.failure(.unsupported("this platform has no per-app default URL scheme handler Rune can set")))
+        #endif
+    }
+}
+
+extension RegisterUrlScheme {
+    /// Current outcome once settled, or `nil` while still pending.
+    public var outcome: Result<Void, UrlSchemeError>? {
+        lock.withLock { outcomeStorage }
+    }
+
+    /// Resolves this registration handle once (subsequent calls are ignored).
+    public func resolve(_ result: Result<Void, UrlSchemeError>) {
+        lock.withLock {
+            if outcomeStorage == nil {
+                outcomeStorage = result
+            }
+        }
+    }
+
+    /// Awaits settlement of this registration handle (`Future` parity for `RegisterUrlScheme`).
+    public func wait(pollIntervalNanoseconds: UInt64 = 5_000_000) async -> Result<Void, UrlSchemeError> {
+        while true {
+            if let settled = outcome {
+                return settled
+            }
+            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
     }
 }
 
@@ -1364,13 +1976,65 @@ public indirect enum PopupMenuEntry: Sendable, Equatable {
     case submenu(title: String, menu: PopupMenu, enabled: Bool)
 }
 
+extension PopupMenuStyle {
+    /// Builder modifiers matching upstream `popup_menu/style.rs` (`#2152`).
+    public static func new() -> PopupMenuStyle { PopupMenuStyle() }
+    public func background(_ color: Color) -> Self { var c = self; c.background = color; return c }
+    public func text(_ color: Color) -> Self { var c = self; c.text = color; return c }
+    public func muted(_ color: Color) -> Self { var c = self; c.muted = color; return c }
+    public func separator(_ color: Color) -> Self { var c = self; c.separator = color; return c }
+    public func highlight(_ color: Color) -> Self { var c = self; c.highlight = color; return c }
+    public func fontFamily(_ family: String) -> Self { var c = self; c.fontFamily = family; return c }
+    public func fontSize(_ size: Float) -> Self { var c = self; c.fontSize = size; return c }
+    public func lineHeight(_ height: Float) -> Self { var c = self; c.lineHeight = height; return c }
+    public func padding(_ padding: Float) -> Self { var c = self; c.padding = padding; return c }
+    public func cornerRadius(_ radius: Float) -> Self { var c = self; c.cornerRadius = radius; return c }
+    public func itemCornerRadius(_ radius: Float) -> Self { var c = self; c.itemCornerRadius = radius; return c }
+
+    /// Serializes set style fields as web-ready JSON (`PopupMenuStyle::to_json`, `#2152`).
+    public func toJSONObject() -> [String: Any] {
+        var out: [String: Any] = [:]
+        func hexString(_ c: Color) -> String {
+            func ch(_ v: Float) -> UInt8 {
+                let srgb = DragImage.srgbEncode(v)
+                return UInt8(max(0, min(255, Int((srgb * 255.0).rounded()))))
+            }
+            let a = UInt8(max(0, min(255, Int((max(0, min(1, c.a)) * 255.0).rounded()))))
+            return String(format: "#%02x%02x%02x%02x", ch(c.r), ch(c.g), ch(c.b), a)
+        }
+        if let c = background { out["bg"] = hexString(c) }
+        if let c = text { out["fg"] = hexString(c) }
+        if let c = muted { out["muted"] = hexString(c) }
+        if let c = separator { out["line"] = hexString(c) }
+        if let c = highlight { out["hover"] = hexString(c) }
+        if let family = fontFamily?.trimmingCharacters(in: .whitespacesAndNewlines), !family.isEmpty {
+            out["fontFamily"] = family
+        }
+        if let x = fontSize, x.isFinite, x > 0 { out["fontSize"] = x }
+        if let x = lineHeight, x.isFinite, x > 0 { out["lineHeight"] = x }
+        if let x = padding, x.isFinite { out["padding"] = max(0, x) }
+        if let x = cornerRadius, x.isFinite { out["radius"] = max(0, x) }
+        if let x = itemCornerRadius, x.isFinite { out["itemRadius"] = max(0, x) }
+        return out
+    }
+}
+
 public struct PopupMenu: Sendable, Equatable {
     public var entries: [PopupMenuEntry]
     public var selectedId: String?
+    public var menuStyle: PopupMenuStyle?
 
-    public init(entries: [PopupMenuEntry] = [], selectedId: String? = nil) {
+    public init(entries: [PopupMenuEntry] = [], selectedId: String? = nil, menuStyle: PopupMenuStyle? = nil) {
         self.entries = entries
         self.selectedId = selectedId
+        self.menuStyle = menuStyle
+    }
+
+    /// Sets the visual palette/style for web-drawn pop-up menus (`PopupMenu::style`, `#2152`).
+    public func style(_ style: PopupMenuStyle) -> PopupMenu {
+        var copy = self
+        copy.menuStyle = style
+        return copy
     }
 
     public static func picker(_ choices: [(String, String)], selected: String? = nil) -> PopupMenu {
@@ -1532,6 +2196,9 @@ public struct PopupMenu: Sendable, Equatable {
         if let selectedId {
             out["selected"] = selectedId
         }
+        if let styleJSON = menuStyle?.toJSONObject(), !styleJSON.isEmpty {
+            out["style"] = styleJSON
+        }
         return out
     }
 
@@ -1596,6 +2263,12 @@ public struct NativeMenuItem<State> {
     public var enabled: Bool
     public var checked: Bool
     public var isSeparator: Bool
+    /// Shown on macOS in place of the item before it while its extra modifier is held (`MenuItem::alternate`, `#1424`).
+    public var isAlternate: Bool
+    /// Replaces the standard macOS About item in the app menu (`MenuItem::about`, `#1904`).
+    public var replacesAbout: Bool
+    /// Nested child items when this item is a submenu (`MenuItem::submenu`, `#1944`).
+    public var submenuItems: [NativeMenuItem<State>]?
     public var action: (inout State, inout Tx) -> Void
 
     public init(
@@ -1607,6 +2280,9 @@ public struct NativeMenuItem<State> {
         keysFirst: Bool = false,
         enabled: Bool = true,
         checked: Bool = false,
+        isAlternate: Bool = false,
+        replacesAbout: Bool = false,
+        submenuItems: [NativeMenuItem<State>]? = nil,
         action: @escaping (inout State, inout Tx) -> Void
     ) {
         self.id = id ?? title
@@ -1618,7 +2294,77 @@ public struct NativeMenuItem<State> {
         self.enabled = enabled
         self.checked = checked
         self.isSeparator = false
+        self.isAlternate = isAlternate
+        self.replacesAbout = replacesAbout
+        self.submenuItems = submenuItems
         self.action = action
+    }
+
+    /// Closure-backed menu item constructor matching upstream `MenuItem::with_action` (`#1944`).
+    public static func withAction(
+        id: String? = nil,
+        title: String,
+        location: NativeMenuLocation = .app,
+        afterId: String? = nil,
+        keyEquivalent: String? = nil,
+        keysFirst: Bool = false,
+        enabled: Bool = true,
+        checked: Bool = false,
+        action: @escaping (inout State, inout Tx) -> Void
+    ) -> NativeMenuItem<State> {
+        NativeMenuItem(
+            id: id,
+            title: title,
+            location: location,
+            afterId: afterId,
+            keyEquivalent: keyEquivalent,
+            keysFirst: keysFirst,
+            enabled: enabled,
+            checked: checked,
+            action: action
+        )
+    }
+
+    /// Custom About item replacing macOS's standard About panel entry (`MenuItem::about`, `#1904`).
+    public static func about(
+        title: String,
+        id: String? = nil,
+        action: @escaping (inout State, inout Tx) -> Void
+    ) -> NativeMenuItem<State> {
+        NativeMenuItem(
+            id: id ?? title,
+            title: title,
+            location: .app,
+            replacesAbout: true,
+            action: action
+        )
+    }
+
+    /// Nested submenu item (`MenuItem::submenu`, `#1944`).
+    public static func submenu(
+        id: String? = nil,
+        title: String,
+        location: NativeMenuLocation = .app,
+        afterId: String? = nil,
+        enabled: Bool = true,
+        items: [NativeMenuItem<State>]
+    ) -> NativeMenuItem<State> {
+        NativeMenuItem(
+            id: id ?? title,
+            title: title,
+            location: location,
+            afterId: afterId,
+            enabled: enabled,
+            submenuItems: items,
+            action: { _, _ in }
+        )
+    }
+
+    /// Marks this item as an alternate to the item immediately before it (`MenuItem::alternate`, `#1424`).
+    public func alternate(_ on: Bool = true) -> NativeMenuItem<State> {
+        var copy = self
+        copy.isAlternate = on
+        return copy
     }
 
     public static func separator(location: NativeMenuLocation = .app) -> NativeMenuItem<State> {
@@ -1626,6 +2372,9 @@ public struct NativeMenuItem<State> {
         item.isSeparator = true
         return item
     }
+
+    /// Whether this item represents a submenu container.
+    public var isSubmenu: Bool { submenuItems != nil }
 }
 
 /// Manages top-level native application menus and dispatches menu item actions deterministically.
@@ -1646,8 +2395,8 @@ public final class NativeMenuBar<State> {
     }
 
     public func dispatch(id selector: String, state: inout State, tx: inout Tx) throws {
-        let idx = try NativeMenuValidator.lookupIndex(selector: selector, in: items)
-        items[idx].action(&state, &tx)
+        let item = try NativeMenuValidator.lookupItem(selector: selector, in: items)
+        item.action(&state, &tx)
     }
 
     #if os(macOS)
@@ -1676,12 +2425,21 @@ public final class NativeMenuBar<State> {
             for entry in list {
                 if entry.isSeparator {
                     menu.addItem(.separator())
+                } else if let children = entry.submenuItems {
+                    let nsItem = NSMenuItem(title: entry.title, action: nil, keyEquivalent: "")
+                    nsItem.isEnabled = entry.enabled
+                    let sub = NSMenu(title: entry.title)
+                    sub.autoenablesItems = false
+                    populate(sub, from: children)
+                    nsItem.submenu = sub
+                    menu.addItem(nsItem)
                 } else {
                     let nsItem = NSMenuItem(title: entry.title, action: action, keyEquivalent: entry.keyEquivalent ?? "")
                     nsItem.target = target
                     nsItem.representedObject = entry.id
                     nsItem.isEnabled = entry.enabled
                     nsItem.state = entry.checked ? .on : .off
+                    nsItem.isAlternate = entry.isAlternate
                     menu.addItem(nsItem)
                 }
             }
@@ -1714,15 +2472,31 @@ public struct TrayIcon: Sendable, Equatable {
     public let width: UInt32
     public let height: UInt32
     public let rgba: Data
+    /// macOS template image mode adapting monochrome icons to menu-bar light/dark appearance (`TrayIcon::template`, `#1938`).
+    public var isTemplate: Bool
 
-    public init(width: UInt32, height: UInt32, rgba: Data) {
+    public init(width: UInt32, height: UInt32, rgba: Data, isTemplate: Bool = false) {
         self.width = width
         self.height = height
         self.rgba = rgba
+        self.isTemplate = isTemplate
     }
 
+    /// Marks this icon as a macOS template image (`TrayIcon::template`, `#1938`).
+    public func template(_ on: Bool = true) -> TrayIcon {
+        var copy = self
+        copy.isTemplate = on
+        return copy
+    }
+
+    /// Validates dimensions and RGBA byte length using overflow-checked multiplication (`#1481`).
     public var isValid: Bool {
-        width > 0 && height > 0 && width <= 4096 && height <= 4096 && rgba.count == Int(width) * Int(height) * 4
+        guard width > 0, height > 0, width <= 4096, height <= 4096 else { return false }
+        let (pixels, pOverflow) = UInt64(width).multipliedReportingOverflow(by: UInt64(height))
+        guard !pOverflow else { return false }
+        let (expectedBytes, bOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        guard !bOverflow else { return false }
+        return UInt64(rgba.count) == expectedBytes
     }
 
     public func validated() throws -> TrayIcon {
@@ -1782,10 +2556,16 @@ public enum TrayLabelFormatting {
 
 public enum TrayItem: Sendable, Equatable {
     case action(id: String, label: String, enabled: Bool)
+    case check(id: String, label: String, checked: Bool, enabled: Bool)
     case separator
 
     public static func action(id: String, label: String) -> TrayItem {
         .action(id: id, label: label, enabled: true)
+    }
+
+    /// Checkable tray menu entry (`TrayItem::check`, `#1959`).
+    public static func check(id: String, label: String, checked: Bool) -> TrayItem {
+        .check(id: id, label: label, checked: checked, enabled: true)
     }
 
     public func enabled(_ value: Bool) -> TrayItem {
@@ -1794,6 +2574,172 @@ public enum TrayItem: Sendable, Equatable {
             return .separator
         case let .action(id, label, _):
             return .action(id: id, label: label, enabled: value)
+        case let .check(id, label, checked, _):
+            return .check(id: id, label: label, checked: checked, enabled: value)
+        }
+    }
+}
+
+/// Cross-platform macOS tray geometry, click classification, and RGBA premultiplication (`tray.rs` / `tray/macos.rs`).
+public enum MacOSTrayLogic {
+    public enum ClickAction: Sendable, Equatable {
+        case activate
+        case showMenu
+    }
+
+    public static func classifyClick(isRight: Bool, control: Bool) -> ClickAction {
+        (isRight || control) ? .showMenu : .activate
+    }
+
+    /// Point size preserving the icon's aspect ratio at the status bar thickness (`macos_icon_point_size`).
+    public static func iconPointSize(width: UInt32, height: UInt32, thickness: Double) -> (Double, Double)? {
+        guard width > 0, height > 0, thickness.isFinite, thickness > 0 else { return nil }
+        let targetH = max(1.0, thickness - 4.0)
+        let aspect = Double(width) / Double(height)
+        return (max(1.0, targetH * aspect), targetH)
+    }
+
+    /// Converts macOS AppKit bottom-left screen rect into physical top-left `[x, y, w, h]` (`macos_screen_rect_to_physical`).
+    public static func screenRectToPhysical(
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        primaryHeight: Double,
+        scale: Double
+    ) -> [Int32]? {
+        guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+              primaryHeight.isFinite, scale.isFinite, scale > 0, width > 0, height > 0 else {
+            return nil
+        }
+        let topY = primaryHeight - (y + height)
+        return [
+            Int32((x * scale).rounded()),
+            Int32((topY * scale).rounded()),
+            Int32((width * scale).rounded()),
+            Int32((height * scale).rounded()),
+        ]
+    }
+
+    /// Premultiplies straight RGBA8 row bytes for AppKit `NSBitmapImageRep` (`premultiply_rgba`).
+    public static func premultiplyRGBA(_ src: [UInt8]) -> [UInt8] {
+        var dst = [UInt8](repeating: 0, count: src.count)
+        let count = src.count - (src.count % 4)
+        for i in stride(from: 0, to: count, by: 4) {
+            let a = UInt16(src[i + 3])
+            if a == 255 {
+                dst[i] = src[i]
+                dst[i + 1] = src[i + 1]
+                dst[i + 2] = src[i + 2]
+                dst[i + 3] = 255
+            } else if a == 0 {
+                dst[i] = 0; dst[i + 1] = 0; dst[i + 2] = 0; dst[i + 3] = 0
+            } else {
+                dst[i] = UInt8((UInt16(src[i]) * a + 127) / 255)
+                dst[i + 1] = UInt8((UInt16(src[i + 1]) * a + 127) / 255)
+                dst[i + 2] = UInt8((UInt16(src[i + 2]) * a + 127) / 255)
+                dst[i + 3] = UInt8(a)
+            }
+        }
+        return dst
+    }
+}
+
+/// Stable-ID Linux `com.canonical.dbusmenu` model matching upstream `tray.rs::DbusMenu` (`#1460`, `#1959`).
+public struct DbusMenuModel: Sendable {
+    public enum PropertyValue: Sendable, Equatable {
+        case string(String)
+        case bool(Bool)
+        case int(Int32)
+    }
+
+    private enum Key: Hashable {
+        case action(String, Int)
+        case check(String, Int)
+        case separator(Int)
+    }
+
+    private struct Entry {
+        let id: Int32
+        let key: Key
+        let item: TrayItem
+    }
+
+    private var nextId: Int32 = 1
+    private var entries: [Entry] = []
+
+    public init(items: [TrayItem] = []) {
+        update(items)
+    }
+
+    public var ids: [Int32] { entries.map(\.id) }
+
+    public mutating func update(_ items: [TrayItem]) {
+        var existingByKey: [Key: Int32] = [:]
+        for entry in entries {
+            existingByKey[entry.key] = entry.id
+        }
+        var actionCounts: [String: Int] = [:]
+        var checkCounts: [String: Int] = [:]
+        var sepCount = 0
+        var nextEntries: [Entry] = []
+        nextEntries.reserveCapacity(items.count)
+
+        for item in items {
+            let key: Key
+            switch item {
+            case .action(let id, _, _):
+                let occ = actionCounts[id, default: 0]
+                actionCounts[id] = occ + 1
+                key = .action(id, occ)
+            case .check(let id, _, _, _):
+                let occ = checkCounts[id, default: 0]
+                checkCounts[id] = occ + 1
+                key = .check(id, occ)
+            case .separator:
+                key = .separator(sepCount)
+                sepCount += 1
+            }
+            let assignedId: Int32
+            if let existing = existingByKey.removeValue(forKey: key) {
+                assignedId = existing
+            } else {
+                assignedId = nextId
+                nextId += 1
+            }
+            nextEntries.append(Entry(id: assignedId, key: key, item: item))
+        }
+        entries = nextEntries
+    }
+
+    public func properties(for id: Int32) -> [(String, PropertyValue)] {
+        guard let entry = entries.first(where: { $0.id == id }) else { return [] }
+        switch entry.item {
+        case .separator:
+            return [("type", .string("separator"))]
+        case .action(_, let label, let enabled):
+            return [
+                ("type", .string("standard")),
+                ("label", .string(TrayLabelFormatting.dbusMenuLabel(label))),
+                ("enabled", .bool(enabled)),
+            ]
+        case .check(_, let label, let checked, let enabled):
+            return [
+                ("type", .string("standard")),
+                ("label", .string(TrayLabelFormatting.dbusMenuLabel(label))),
+                ("enabled", .bool(enabled)),
+                ("toggle-type", .string("checkmark")),
+                ("toggle-state", .int(checked ? 1 : 0)),
+            ]
+        }
+    }
+
+    public func actionId(for id: Int32) -> String? {
+        guard let entry = entries.first(where: { $0.id == id }) else { return nil }
+        switch entry.item {
+        case .separator: return nil
+        case .action(let actionId, _, let enabled): return enabled ? actionId : nil
+        case .check(let actionId, _, _, let enabled): return enabled ? actionId : nil
         }
     }
 }
@@ -1833,11 +2779,14 @@ public enum TrayError: Error, Sendable, Equatable {
     case backend(String)
 }
 
-/// Native system tray controller with deterministic headless state.
+/// Native system tray controller with deterministic headless state and full macOS `NSStatusBar`
+/// backend (`tray.rs`, `tray/macos.rs`, `#1938`, `#1959`, `#2086`, `#2433`, `#2592`).
 public final class SystemTray: @unchecked Sendable {
     private let lock = NSLock()
     private var currentSpec: TraySpec
     private var visible = false
+    private var highlightedFlag = false
+    private var cachedRect: [Int32]? = nil
     public var spec: TraySpec {
         lock.lock()
         defer { lock.unlock() }
@@ -1848,6 +2797,9 @@ public final class SystemTray: @unchecked Sendable {
         defer { lock.unlock() }
         return visible
     }
+    public var isHighlighted: Bool {
+        lock.withLock { highlightedFlag }
+    }
     private let handler: (@Sendable (TrayEvent) -> Void)?
     #if os(Windows)
     private typealias DesktopTray = WindowsSystemTray
@@ -1857,17 +2809,73 @@ public final class SystemTray: @unchecked Sendable {
     private var desktopTray: DesktopTray?
     #endif
     #if os(macOS)
+    @MainActor private static var liveMacOSTrays: [ObjectIdentifier: WeakTrayRef] = [:]
+    private final class WeakTrayRef {
+        weak var tray: SystemTray?
+        init(_ tray: SystemTray) { self.tray = tray }
+    }
+
+    /// Removes all active macOS status items before exit warm-up drain (`tray::remove_all`, `#2086`).
+    @MainActor
+    public static func removeAllMacOSTrays() {
+        let all = Array(liveMacOSTrays.values)
+        liveMacOSTrays.removeAll()
+        for ref in all {
+            ref.tray?.removeNative()
+        }
+    }
+
     @MainActor
     private final class TrayTarget: NSObject {
         weak var owner: SystemTray?
+        var showingMenu = false
+        var lastMenu: NSMenu?
+
         init(owner: SystemTray) { self.owner = owner }
+
         @objc func onMenuItem(_ sender: NSMenuItem) {
-            guard let id = sender.representedObject as? String else { return }
+            guard sender.isEnabled, let id = sender.representedObject as? String else { return }
             owner?.simulateEvent(.menu(id))
         }
-        @objc func onActivate(_ sender: Any?) {
-            _ = sender
-            owner?.simulateEvent(.activate(token: nil))
+
+        @objc func onButtonClick(_ sender: Any?) {
+            guard !showingMenu, let owner else { return }
+            let event = NSApp.currentEvent
+            let isRight = event?.type == .rightMouseUp || event?.type == .rightMouseDown
+            let ctrl = event?.modifierFlags.contains(.control) ?? false
+            let action = MacOSTrayLogic.classifyClick(isRight: isRight, control: ctrl)
+            switch action {
+            case .activate:
+                owner.refreshMacOSRect()
+                owner.simulateEvent(.activate(token: nil))
+            case .showMenu:
+                let items = owner.spec.menu
+                if !items.isEmpty, let statusItem = owner.statusItem, let button = statusItem.button {
+                    let menu = owner.buildMacOSMenu(items: items, target: self)
+                    if let old = lastMenu { Self.clearTargets(in: old) }
+                    lastMenu = menu
+                    showingMenu = true
+                    statusItem.menu = menu
+                    button.performClick(nil)
+                    statusItem.menu = nil
+                    showingMenu = false
+                }
+            }
+            if owner.isHighlighted {
+                DispatchQueue.main.async { [weak owner] in
+                    owner?.reapplyMacOSHighlight()
+                }
+            }
+        }
+
+        static func clearTargets(in menu: NSMenu) {
+            for item in menu.items {
+                item.target = nil
+                item.action = nil
+                if let sub = item.submenu {
+                    clearTargets(in: sub)
+                }
+            }
         }
     }
 
@@ -1890,6 +2898,64 @@ public final class SystemTray: @unchecked Sendable {
 
     public func setTooltip(_ tooltip: String) {
         updateSpec { $0.tooltip = tooltip }
+    }
+
+    /// Updates the tray button title live (`Tray::set_title`, `#1959`).
+    public func setTitle(_ title: String) {
+        updateSpec { $0.title = title }
+    }
+
+    /// Updates the tray icon RGBA bitmap live after validation (`Tray::set_icon`, `#1959`).
+    public func setIcon(_ icon: TrayIcon) throws {
+        _ = try icon.validated()
+        updateSpec { $0.icon = icon }
+    }
+
+    /// Updates the platform icon name live (`Tray::set_icon_name`, `#1959`).
+    public func setIconName(_ name: String) {
+        updateSpec { $0.iconName = name }
+    }
+
+    /// Holds or releases the macOS status item button highlight (`Tray::set_highlighted`, `#2433`, `#2592`).
+    public func setHighlighted(_ highlighted: Bool) {
+        lock.withLock { highlightedFlag = highlighted }
+        #if os(macOS)
+        let apply: @MainActor () -> Void = { [weak self] in
+            guard let self, let btn = self.statusItem?.button else { return }
+            btn.highlight(self.isHighlighted)
+            DispatchQueue.main.async { [weak self] in
+                self?.reapplyMacOSHighlight()
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { apply() }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { apply() }
+            }
+        }
+        #endif
+    }
+
+    /// Returns the tray item's physical top-left screen rect `[x, y, width, height]` when known (`Tray::rect`, `#1959`).
+    public func rect() -> [Int32]? {
+        #if os(macOS)
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                refreshMacOSRect()
+                return lock.withLock { cachedRect }
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.refreshMacOSRect() }
+        }
+        #endif
+        return lock.withLock { cachedRect }
+    }
+
+    /// Test seam to set a deterministic rect in headless tests.
+    internal func setCachedRectForTesting(_ rect: [Int32]?) {
+        lock.withLock { cachedRect = rect }
     }
 
     private func updateSpec(_ change: (inout TraySpec) -> Void) {
@@ -1962,11 +3028,24 @@ public final class SystemTray: @unchecked Sendable {
     @discardableResult
     @MainActor
     public func showNative() -> Result<Void, TrayError> {
+        if let icon = spec.icon {
+            do { _ = try icon.validated() }
+            catch let err as TrayError { return .failure(err) }
+            catch { return .failure(.backend(error.localizedDescription)) }
+        }
         lock.lock()
         visible = true
         lock.unlock()
         if statusItem == nil {
-            statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            if let button = item.button {
+                button.imageScaling = .scaleProportionallyDown
+                let barFontSize = NSFont.menuBarFont(ofSize: 0).pointSize
+                button.font = NSFont.monospacedDigitSystemFont(ofSize: barFontSize, weight: .regular)
+                _ = button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            }
+            statusItem = item
+            Self.liveMacOSTrays[ObjectIdentifier(self)] = WeakTrayRef(self)
         }
         syncStatusItem()
         return .success(())
@@ -1977,49 +3056,150 @@ public final class SystemTray: @unchecked Sendable {
         lock.lock()
         visible = false
         lock.unlock()
+        Self.liveMacOSTrays.removeValue(forKey: ObjectIdentifier(self))
+        if let target = trayTarget, let oldMenu = target.lastMenu {
+            TrayTarget.clearTargets(in: oldMenu)
+            target.lastMenu = nil
+        }
         if let item = statusItem {
+            item.button?.target = nil
+            item.button?.action = nil
+            item.menu = nil
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
     }
 
     @MainActor
+    private func reapplyMacOSHighlight() {
+        guard isVisible, isHighlighted, let btn = statusItem?.button else { return }
+        btn.highlight(true)
+    }
+
+    @MainActor
+    private func refreshMacOSRect() {
+        guard let button = statusItem?.button,
+              let window = button.window,
+              let primaryHeight = NSScreen.screens.first?.frame.height else {
+            return
+        }
+        let inWindow = button.convert(button.bounds, to: nil)
+        let screenRect = window.convertToScreen(inWindow)
+        let computed = MacOSTrayLogic.screenRectToPhysical(
+            x: Double(screenRect.origin.x),
+            y: Double(screenRect.origin.y),
+            width: Double(screenRect.size.width),
+            height: Double(screenRect.size.height),
+            primaryHeight: Double(primaryHeight),
+            scale: Double(window.backingScaleFactor)
+        )
+        lock.withLock { cachedRect = computed }
+    }
+
+    @MainActor
+    private func buildMacOSMenu(items: [TrayItem], target: TrayTarget) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        RuneDefaultMacMenus.setLayoutDirection(menu)
+        for entry in items {
+            switch entry {
+            case .separator:
+                menu.addItem(.separator())
+            case .action(let id, let label, let enabled):
+                let mi = NSMenuItem(title: label, action: #selector(TrayTarget.onMenuItem(_:)), keyEquivalent: "")
+                mi.target = target
+                mi.representedObject = id
+                mi.isEnabled = enabled
+                menu.addItem(mi)
+            case .check(let id, let label, let checked, let enabled):
+                let mi = NSMenuItem(title: label, action: #selector(TrayTarget.onMenuItem(_:)), keyEquivalent: "")
+                mi.target = target
+                mi.representedObject = id
+                mi.isEnabled = enabled
+                mi.state = checked ? .on : .off
+                menu.addItem(mi)
+            }
+        }
+        return menu
+    }
+
+    @MainActor
+    private static func makeMacOSImage(from icon: TrayIcon, thickness: Double, description: String) -> NSImage? {
+        guard icon.isValid,
+              let (ptW, ptH) = MacOSTrayLogic.iconPointSize(width: icon.width, height: icon.height, thickness: thickness) else {
+            return nil
+        }
+        let w = Int(icon.width)
+        let h = Int(icon.height)
+        let premul = MacOSTrayLogic.premultiplyRGBA(Array(icon.rgba))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: w,
+            pixelsHigh: h,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bitmapFormat: [],
+            bytesPerRow: w * 4,
+            bitsPerPixel: 32
+        ), let dst = rep.bitmapData else {
+            return nil
+        }
+        let stride = rep.bytesPerRow
+        let srcRow = w * 4
+        premul.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for y in 0..<h {
+                memcpy(dst.advanced(by: y * stride), base.advanced(by: y * srcRow), srcRow)
+            }
+        }
+        let tagged = rep.retagging(with: .sRGB) ?? rep
+        let ptSize = NSSize(width: ptW, height: ptH)
+        tagged.size = ptSize
+        let image = NSImage(size: ptSize)
+        image.addRepresentation(tagged)
+        image.isTemplate = icon.isTemplate
+        if !description.isEmpty {
+            image.accessibilityDescription = description
+        }
+        return image
+    }
+
+    @MainActor
     private func syncStatusItem() {
-        guard let item = statusItem else { return }
+        guard let item = statusItem, let button = item.button else { return }
         if trayTarget == nil {
             trayTarget = TrayTarget(owner: self)
         }
         let current = spec
-        item.button?.title = current.title
-        item.button?.toolTip = current.tooltip
-        if let icon = current.icon, icon.isValid, let appIcon = AppIcon(width: Int(icon.width), height: Int(icon.height), rgba: icon.rgba) {
-            item.button?.image = MacOSDockIconApplier.makeNSImage(from: appIcon)
+        let thickness = Double(NSStatusBar.system.thickness)
+        let validThickness = (thickness.isFinite && thickness > 0) ? thickness : 22.0
+        let a11yDesc = current.title.isEmpty ? current.tooltip : current.title
+
+        if let icon = current.icon,
+           let img = Self.makeMacOSImage(from: icon, thickness: validThickness, description: a11yDesc) {
+            button.image = img
         } else if !current.iconName.isEmpty {
-            item.button?.image = NSImage(systemSymbolName: current.iconName, accessibilityDescription: current.title)
+            let img = NSImage(systemSymbolName: current.iconName, accessibilityDescription: a11yDesc)
+            img?.isTemplate = current.icon?.isTemplate ?? true
+            button.image = img
         }
-        if current.menu.isEmpty {
-            item.menu = nil
-            item.button?.target = trayTarget
-            item.button?.action = #selector(TrayTarget.onActivate(_:))
+
+        if current.title.isEmpty {
+            button.title = ""
+            button.imagePosition = .imageOnly
         } else {
-            item.button?.target = nil
-            item.button?.action = nil
-            let menu = NSMenu()
-            menu.autoenablesItems = false
-            for entry in current.menu {
-                switch entry {
-                case .separator:
-                    menu.addItem(.separator())
-                case .action(let id, let label, let enabled):
-                    let mi = NSMenuItem(title: label, action: #selector(TrayTarget.onMenuItem(_:)), keyEquivalent: "")
-                    mi.target = trayTarget
-                    mi.representedObject = id
-                    mi.isEnabled = enabled
-                    menu.addItem(mi)
-                }
-            }
-            item.menu = menu
+            button.imagePosition = .imageLeading
+            button.title = current.title
         }
+        button.toolTip = current.tooltip.isEmpty ? nil : current.tooltip
+        button.target = trayTarget
+        button.action = #selector(TrayTarget.onButtonClick(_:))
+        item.menu = nil
+        reapplyMacOSHighlight()
+        refreshMacOSRect()
     }
     #elseif !os(Windows) && !os(Linux)
     @discardableResult
@@ -3252,6 +4432,8 @@ public enum OverlayPlacement: Sendable, Equatable {
 public enum OverlayKeyPolicy: Sendable, Equatable {
     case nonActivating
     case activating
+    /// Exclusive keyboard grab on Wayland layer-shell; treated as `.nonActivating` elsewhere (`#2210`).
+    case exclusive
     case none
 }
 
@@ -3273,7 +4455,24 @@ public struct OverlayOptions: Sendable, Equatable {
     public var srgbBlend: Bool
     public var macosLevel: Int?
     public var modifierKeys: Bool
+    public var mediaKeys: Bool = false
     public var animateReveal: Bool
+    public var contentSizing: ContentSizing = .fixed
+    public var minSize: Vec2? = nil
+    public var maxSize: Vec2? = nil
+    public var fontSmoothing: FontSmoothing? = nil
+    public var wheelGlide: Bool? = nil
+    public var wheelLine: Float? = nil
+    public var macosColorSpace: MacColorSpace = .srgb
+    public var windowBackdrop: WindowBackdrop = .none
+    public var frameLatency: UInt32? = nil
+    public var wideColor: Bool = false
+    public var vsync: Bool = true
+    public var keyboardDispatch: KeyboardDispatch = .default
+    public var pointerDispatch: PointerDispatch = .default
+    public var renderer: RendererKind = .gpu
+    public var maxNativeMaterials: Int = 4
+    public var revealFps: Float? = nil
 
     public init(
         placement: OverlayPlacement,
@@ -3300,8 +4499,6 @@ public struct OverlayOptions: Sendable, Equatable {
         self.animateReveal = false
         self.contentSizing = .fixed
     }
-
-    public var contentSizing: ContentSizing = .fixed
 
     public init(
         placement: OverlayPlacement? = nil,
@@ -3346,6 +4543,14 @@ public struct OverlayOptions: Sendable, Equatable {
 
     public var resolvedPlacement: OverlayPlacement? {
         legacyPlacement
+    }
+
+    public var sizingConfig: OverlaySizingConfig {
+        OverlaySizingConfig(
+            mode: contentSizing,
+            minSize: minSize.map { ($0.x, $0.y) },
+            maxSize: maxSize.map { ($0.x, $0.y) }
+        )
     }
 }
 
@@ -3408,6 +4613,10 @@ public struct ConfiguredOverlay<State> {
     public var options: OverlayOptions
     public var onKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onFocus: ((inout State, Bool, inout Tx) -> Void)?
+    public var onAvailability: ((inout State, OverlayAvailability, inout Tx) -> Void)?
+    public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)?
+    public var onFieldMenu: ((inout State, FieldMenuRequest, inout Tx) -> Void)?
+    public var onMaterials: (([MaterialDraw], Float) -> Void)?
     public var poll: ((inout State, Double, inout Tx) -> Bool)?
     public var onCreated: ((OverlayCreated) -> Void)?
     var compositorValue: AnyCompositor<State>?
@@ -3426,6 +4635,22 @@ public struct ConfiguredOverlay<State> {
 
     public func onFocus(_ handler: @escaping (inout State, Bool, inout Tx) -> Void) -> Self {
         var copy = self; copy.onFocus = handler; return copy
+    }
+
+    public func onAvailability(_ handler: @escaping (inout State, OverlayAvailability, inout Tx) -> Void) -> Self {
+        var copy = self; copy.onAvailability = handler; return copy
+    }
+
+    public func onPopupMenu(_ handler: @escaping (inout State, PopupMenuRequest, inout Tx) -> Void) -> Self {
+        var copy = self; copy.onPopupMenu = handler; return copy
+    }
+
+    public func onFieldMenu(_ handler: @escaping (inout State, FieldMenuRequest, inout Tx) -> Void) -> Self {
+        var copy = self; copy.onFieldMenu = handler; return copy
+    }
+
+    public func onMaterials(_ handler: @escaping ([MaterialDraw], Float) -> Void) -> Self {
+        var copy = self; copy.onMaterials = handler; return copy
     }
 
     public func compositor<C: Compositor>(_ compositor: C) -> Self where C.State == State {
@@ -3454,8 +4679,84 @@ public struct ConfiguredOverlay<State> {
         var copy = self; copy.options.macosLevel = level; return copy
     }
 
+    public func macosColorSpace(_ colorSpace: MacColorSpace) -> Self {
+        var copy = self; copy.options.macosColorSpace = colorSpace; return copy
+    }
+
+    public func windowBackdrop(_ backdrop: WindowBackdrop) -> Self {
+        var copy = self; copy.options.windowBackdrop = backdrop; return copy
+    }
+
+    public func frameLatency(_ frames: UInt32) -> Self {
+        var copy = self; copy.options.frameLatency = min(max(frames, 1), 2); return copy
+    }
+
+    public func wideColor(_ enabled: Bool) -> Self {
+        var copy = self; copy.options.wideColor = enabled; return copy
+    }
+
+    public func vsync(_ enabled: Bool) -> Self {
+        var copy = self; copy.options.vsync = enabled; return copy
+    }
+
+    public func fontSmoothing(_ mode: FontSmoothing) -> Self {
+        var copy = self; copy.options.fontSmoothing = mode; return copy
+    }
+
+    public func wheelGlide(_ on: Bool) -> Self {
+        var copy = self; copy.options.wheelGlide = on; return copy
+    }
+
+    public func wheelLine(_ points: Float) -> Self {
+        var copy = self
+        copy.options.wheelLine = (points.isFinite && points > 0) ? points : nil
+        return copy
+    }
+
+    public func keyboardDispatch(_ mode: KeyboardDispatch) -> Self {
+        var copy = self; copy.options.keyboardDispatch = mode; return copy
+    }
+
+    public func pointerDispatch(_ mode: PointerDispatch) -> Self {
+        var copy = self; copy.options.pointerDispatch = mode; return copy
+    }
+
+    public func renderer(_ kind: RendererKind) -> Self {
+        var copy = self; copy.options.renderer = kind; return copy
+    }
+
+    public func sizing(_ sizing: ContentSizing) -> Self {
+        var copy = self; copy.options.contentSizing = sizing; return copy
+    }
+
+    public func fitContentHeight() -> Self {
+        sizing(.fitHeight)
+    }
+
+    public func minSize(_ size: (Float, Float)) -> Self {
+        var copy = self; copy.options.minSize = Vec2(size.0, size.1); return copy
+    }
+
+    public func maxSize(_ size: (Float, Float)) -> Self {
+        var copy = self; copy.options.maxSize = Vec2(size.0, size.1); return copy
+    }
+
+    public func maxNativeMaterials(_ count: Int) -> Self {
+        var copy = self; copy.options.maxNativeMaterials = min(max(count, 0), 64); return copy
+    }
+
+    public func revealFps(_ fps: Float) -> Self {
+        var copy = self
+        copy.options.revealFps = (fps.isFinite && fps > 0) ? max(1.0, fps) : nil
+        return copy
+    }
+
     public func modifierKeys(_ enabled: Bool = true) -> Self {
         var copy = self; copy.options.modifierKeys = enabled; return copy
+    }
+
+    public func mediaKeys(_ enabled: Bool = true) -> Self {
+        var copy = self; copy.options.mediaKeys = enabled; return copy
     }
 
     public func animateReveal(_ enabled: Bool = true) -> Self {
@@ -3507,6 +4808,14 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     public private(set) var systemScrollBars = SystemScrollBars.current()
     public private(set) var wakeDeadline: Double? = nil
     public private(set) var pendingInput: OverlayInput? = nil
+    public private(set) var isClosed: Bool = false
+    public private(set) var keyHold: OverlayKeyHold = .released
+    private var screenTransformStorage: ((Int32, Int32), Float)? = nil
+    private var activationTokenStorage: String? = nil
+    private var injectedPointers = OverlayPointerQueue()
+    private var pointerOwnership = OverlayPointerOwnership.idle
+    private var afterHiddenPhase: OverlayAfterHiddenPhase = .idle
+    private var afterHiddenCallbacks: [@Sendable () -> Void] = []
     private var cachedWindowNumber: UInt32? = nil
     private var cachedCapabilities = OverlayCapabilities()
 
@@ -3514,6 +4823,8 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private let compositor: AnyCompositor<State>?
     private let pollHandler: ((inout State, Double, inout Tx) -> Bool)?
     private let focusHandler: ((inout State, Bool, inout Tx) -> Void)?
+    private let availabilityHandler: ((inout State, OverlayAvailability, inout Tx) -> Void)?
+    private let materialsHandler: (([MaterialDraw], Float) -> Void)?
     private let onCreatedHandler: ((OverlayCreated) -> Void)?
     private var didRunSetup: Bool = false
     private let setupHandler: ((inout State, Waker) -> Void)?
@@ -3565,6 +4876,8 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         self.compositor = configured.compositorValue
         self.pollHandler = configured.poll
         self.focusHandler = configured.onFocus
+        self.availabilityHandler = configured.onAvailability
+        self.materialsHandler = configured.onMaterials
         self.onCreatedHandler = configured.onCreated
         self.setupHandler = configured.setup
 
@@ -3590,6 +4903,9 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         rt.nativeOverlay = true
         rt.modifierKeysEnabled = opts.modifierKeys
         rt.srgbBlend = opts.srgbBlend
+        if let smoothing = opts.fontSmoothing {
+            rt.fontSmoothing = smoothing
+        }
         rt.clearColor = Color.transparent
         rt.setSystemContrast(prefs.contrast)
         rt.setLiveVisible(false)
@@ -3675,10 +4991,11 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         host.onCreated = { [weak self] created in
             guard let self else { return }
             self.lock.lock()
-            self.availability = .available
+            let changed = self.setAvailabilityLocked(.available)
             self.cachedWindowNumber = created.windowNumber
             self.cachedCapabilities = created.capabilities
             self.lock.unlock()
+            if changed { self.enqueueMacWake(draw: false) }
             self.onCreatedHandler?(created)
         }
         host.onPanelStateChanged = { [weak self] winNum, caps in
@@ -3715,10 +5032,18 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             }
         }
         host.onFailure = { [weak self] msg in
-            self?.lock.lock()
-            self?.failure = msg
-            self?.availability = .unavailable
-            self?.lock.unlock()
+            guard let self else { return }
+            self.lock.lock()
+            self.failure = msg
+            let changed = self.setAvailabilityLocked(.unavailable)
+            self.lock.unlock()
+            if changed { self.enqueueMacWake(draw: false) }
+        }
+        host.onFocusChanged = { [weak self] focused in
+            self?.deliverFocus(focused)
+        }
+        host.onScreenTransformChanged = { [weak self] transform in
+            self?.publishScreenTransform(transform)
         }
         host.onSurfaceSnapshot = { [weak self] snap in
             self?.lock.lock()
@@ -3945,8 +5270,10 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     public func fadeIn(_ durationSeconds: Double) {
         let dur = max(0.0, durationSeconds)
         lock.lock()
+        guard !isClosed else { lock.unlock(); return }
         let wasFading = overlayPresence.isFading
         _ = overlayPresence.step(.show, release: releasePolicy)
+        _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .shown)
         isVisible = true
         isFrameless = false
         let settle = !wasFading && !options.animateReveal
@@ -3978,9 +5305,13 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         lock.lock()
         let effects = overlayPresence.step(.hide(fadeSeconds: dur, now: now), release: releasePolicy)
         isVisible = false
+        keyHold.step(.release)
+        screenTransformStorage = nil
+        _ = pointerOwnership.step(.reset)
         if effects.contains(.stopDrawing) || !overlayPresence.isShown {
             runtime.releaseHeldModifiers(at: now)
         }
+        var shouldFlushAfterHidden = false
         for effect in effects {
             switch effect {
             case .stopDrawing:
@@ -3988,6 +5319,11 @@ public final class OverlayHandle<State>: @unchecked Sendable {
                 isFrameless = true
                 isIdle = true
                 wakeDeadline = nil
+                let ahEffects = stepOverlayAfterHidden(
+                    phase: &afterHiddenPhase,
+                    event: .hidden(usesSync: false, surfaceDestroyed: false)
+                )
+                if ahEffects.contains(.wake) { shouldFlushAfterHidden = true }
             case .hideWindow:
                 if let deadline = overlayPresence.deadline {
                     wakeDeadline = deadline
@@ -3997,6 +5333,13 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             }
         }
         lock.unlock()
+        if shouldFlushAfterHidden {
+            #if os(macOS)
+            DispatchQueue.main.async { [weak self] in self?.flushAfterHiddenTurn() }
+            #else
+            flushAfterHiddenTurn()
+            #endif
+        }
 
         #if os(macOS)
         runOnMainActor {
@@ -4061,6 +5404,15 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     public func requestKeys() {
+        lock.withLock {
+            guard !isClosed else { return }
+            keyHold = OverlayKeys.nextKeyHold(
+                wasHeld: keyHold.isHeld,
+                willShow: overlayPresence.isShown,
+                policy: options.keyPolicy,
+                request: .take
+            )
+        }
         #if os(macOS)
         runOnMainActor {
             self.macHost?.requestKeys()
@@ -4068,6 +5420,209 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         #elseif os(Linux) || os(Windows)
         sendDesktop(.focus)
         #endif
+    }
+
+    /// Releases keyboard focus on a key-taking overlay (`OverlayHandle::release_keys`, `#2210`).
+    public func releaseKeys() {
+        lock.withLock {
+            keyHold.step(.release)
+        }
+        #if os(macOS)
+        runOnMainActor {
+            self.macHost?.releaseKeys()
+        }
+        #endif
+    }
+
+    /// Permanently closes this overlay, hiding its surface, dropping queued updates and pending
+    /// `afterHidden` callbacks, and rejecting future updates (`OverlayHandle::close`, `#2618`, `#2800`).
+    public func close() {
+        lock.lock()
+        guard !isClosed else {
+            lock.unlock()
+            return
+        }
+        isClosed = true
+        isVisible = false
+        isFrameless = true
+        isIdle = true
+        isDirty = false
+        keyHold.step(.release)
+        screenTransformStorage = nil
+        injectedPointers.clear()
+        _ = pointerOwnership.step(.reset)
+        _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .cancel)
+        afterHiddenCallbacks.removeAll()
+        _ = setAvailabilityLocked(.unavailable)
+        lock.unlock()
+        #if os(macOS)
+        runOnMainActor {
+            self.macHost?.releasePanel()
+            self.macHost = nil
+        }
+        #elseif os(Linux) || os(Windows)
+        DesktopOverlayRegistry.shared.remove(desktopID)
+        #endif
+    }
+
+    /// Registers a one-shot callback to run once this overlay has finished hiding (`OverlayHandle::after_hidden`, `#2508`).
+    /// Callbacks are dropped unrun if the overlay closes before hiding completes.
+    public func afterHidden(_ callback: @escaping @Sendable () -> Void) {
+        let shouldRunNow: Bool = lock.withLock {
+            guard !isClosed else { return false }
+            afterHiddenCallbacks.append(callback)
+            let effects = stepOverlayAfterHidden(
+                phase: &afterHiddenPhase,
+                event: .queued(hidden: !overlayPresence.isDrawing, usesSync: false)
+            )
+            return effects.contains(.wake)
+        }
+        if shouldRunNow {
+            let flush = { [weak self] in
+                self?.flushAfterHiddenTurn()
+            }
+            #if os(macOS)
+            DispatchQueue.main.async { flush() }
+            #else
+            flush()
+            #endif
+        }
+    }
+
+    /// Advances the `afterHidden` state machine across a turn boundary and runs ready callbacks.
+    public func flushAfterHiddenTurn() {
+        let callbacks: [@Sendable () -> Void] = lock.withLock {
+            guard !isClosed else {
+                afterHiddenCallbacks.removeAll()
+                return []
+            }
+            _ = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .newTurn)
+            let effects = stepOverlayAfterHidden(phase: &afterHiddenPhase, event: .aboutToWaitHidden)
+            if effects.contains(.runCallbacks) {
+                let out = afterHiddenCallbacks
+                afterHiddenCallbacks.removeAll()
+                return out
+            }
+            if effects.contains(.dropCallbacks) {
+                afterHiddenCallbacks.removeAll()
+            }
+            return []
+        }
+        for cb in callbacks { cb() }
+    }
+
+    /// Injects a cross-thread pointer event into this overlay (`OverlayHandle::send_pointer`, `#2325`).
+    @discardableResult
+    public func sendPointer(_ input: OverlayPointerInput) -> Bool {
+        let woke: Bool = lock.withLock {
+            guard !isClosed else { return false }
+            return injectedPointers.push(input)
+        }
+        if woke {
+            #if os(macOS)
+            enqueueMacWake(draw: true)
+            #elseif os(Linux) || os(Windows)
+            sendDesktop(.wake)
+            #endif
+        }
+        return woke
+    }
+
+    /// Drains queued injected pointer events and applies ownership filtering into `runtime`.
+    @discardableResult
+    public func drainInjectedPointers(at now: Double = Date().timeIntervalSinceReferenceDate) -> Int {
+        let batch: [OverlayPointerInput] = lock.withLock {
+            guard !isClosed else { return [] }
+            return injectedPointers.drain()
+        }
+        var dispatched = 0
+        for event in batch {
+            let ownEvent: OverlayOwnershipEvent
+            switch event {
+            case .move: ownEvent = .move(.injected)
+            case .down(_, _, let btn, _): ownEvent = .down(source: .injected, button: btn)
+            case .up(_, _, let btn, _): ownEvent = .up(source: .injected, button: btn)
+            case .wheel: ownEvent = .wheel(.injected)
+            case .leave: ownEvent = .leave(.injected)
+            case .cancel: ownEvent = .cancel(.injected)
+            }
+            let effects = lock.withLock { pointerOwnership.step(ownEvent) }
+            if effects.contains(.dispatch) {
+                dispatched += 1
+                withLockedRuntime { rt in
+                    switch event {
+                    case .move(let x, let y, let mods):
+                        rt.pointerMove(to: Vec2(x, y), mods: mods, at: now)
+                    case .down(let x, let y, let btn, let mods):
+                        rt.pointerDown(at: Vec2(x, y), button: btn, mods: mods, at: now)
+                    case .up(let x, let y, let btn, let mods):
+                        rt.pointerUp(at: Vec2(x, y), button: btn, mods: mods, at: now)
+                    case .wheel(let x, let y, let dx, let dy, let mods):
+                        rt.wheelFromWindow(WheelEvent(dx: dx, dy: dy, mods: mods, x: x, y: y), at: Vec2(x, y), now: now)
+                    case .leave:
+                        rt.pointerExit(at: now)
+                    case .cancel:
+                        break
+                    }
+                    isDirty = true
+                }
+            }
+            if effects.contains(.cancelCapture) {
+                dispatched += 1
+                withLockedRuntime { rt in
+                    rt.pointerExit(at: now)
+                    isDirty = true
+                }
+            }
+        }
+        return dispatched
+    }
+
+    /// Publishes the overlay's current physical origin and backing scale (`publish_screen_transform`).
+    public func publishScreenTransform(_ transform: ((Int32, Int32), Float)?) {
+        lock.withLock { screenTransformStorage = transform }
+    }
+
+    /// Converts physical desktop pixels to overlay-local logical points (`OverlayHandle::screen_to_local`, `#2332`).
+    public func screenToLocal(_ screenPx: (Int32, Int32)) -> (Float, Float)? {
+        let transform = lock.withLock { screenTransformStorage }
+        return overlayScreenToLocal(transform: transform, screenPx: screenPx)
+    }
+
+    /// Updates this overlay's whole-window backdrop material (`OverlayHandle::set_window_backdrop`).
+    public func setWindowBackdrop(_ backdrop: WindowBackdrop) {
+        lock.withLock { options.windowBackdrop = backdrop }
+    }
+
+    /// Returns a Wayland/X11 activation token exported from this overlay's last input, if any (`#2235`).
+    public func activationToken() -> String? {
+        lock.withLock { activationTokenStorage }
+    }
+
+    /// Sets the overlay's exported activation token (for host/test integration).
+    public func setActivationToken(_ token: String?) {
+        lock.withLock { activationTokenStorage = token }
+    }
+
+    /// Updates `availability` and invokes `onAvailability` only when the value actually changed (`#1978`).
+    @discardableResult
+    public func setAvailability(_ next: OverlayAvailability) -> Bool {
+        lock.withLock { setAvailabilityLocked(next) }
+    }
+
+    @discardableResult
+    private func setAvailabilityLocked(_ next: OverlayAvailability) -> Bool {
+        guard availability != next else { return false }
+        availability = next
+        if let handler = availabilityHandler {
+            var s = runtime.state
+            var tx = Tx()
+            handler(&s, next, &tx)
+            runtime.state = s
+            runtime.markNeedsCommit(settle: tx.settleRequested)
+            isDirty = true
+        }
+        return true
     }
 
     /// Resumes `Live`/`Pixels` wake sampling and marks dirty when pending publications exist (`overlay/lifetime.rs::resume_live`).
@@ -4300,6 +5855,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
 
     public func update(_ body: (inout State) -> Void) {
         lock.lock()
+        guard !isClosed else { lock.unlock(); return }
         var s = runtime.state
         body(&s)
         runtime.state = s
@@ -4324,6 +5880,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     @discardableResult
     public func updateIf(_ body: (inout State, inout Tx) -> Bool) -> Bool {
         lock.lock()
+        guard !isClosed else { lock.unlock(); return false }
         var s = runtime.state
         var tx = Tx()
         let changed = body(&s, &tx)
@@ -4473,6 +6030,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             didPollForFrame = false
             runtime.nativeMaterials = nativeMaterials
             let frame = renderer.frame(runtime, at: now)
+            materialsHandler?(frame.materials, runtime.pixelScale)
             finishOverlayEvaluation(polling: polling)
             return (frame, runtime.overlayInteractiveRegions(), runtime.isAnimating || compositor?.isAnimating == true)
         }
@@ -4545,6 +6103,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             runtime.setViewport(viewport, pixelScale: scale)
             let polling = pollDesktopFrame(at: now)
             let frame = renderer.frame(runtime, at: now)
+            materialsHandler?(frame.materials, runtime.pixelScale)
             finishOverlayEvaluation(polling: polling)
             let next = [wakeDeadline, runtime.nextWakeDeadline(after: now)].compactMap { $0 }.min()
             return (frame, runtime.overlayInteractiveRegions(), runtime.isAnimating || compositor?.isAnimating == true || runtime.hasPendingCommit || runtime.livePending, next)

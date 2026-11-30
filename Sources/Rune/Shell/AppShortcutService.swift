@@ -180,6 +180,74 @@ internal final class ShortcutHostWake: @unchecked Sendable {
 internal typealias ShortcutSink = @Sendable (UInt32, String?) -> Void
 internal typealias ShortcutConnectFn = @Sendable (_ wayland: Bool, _ sink: @escaping ShortcutSink) -> Result<any ShortcutBackendDriver, ShortcutError>
 
+// MARK: - macOS Disabled Symbolic HotKey Fallback (`shortcuts/macos.rs`, `#1792`)
+
+/// Pure logic for retrying a Carbon `RegisterEventHotKey` registration as `SHARED` (`0`) when
+/// `EXCLUSIVE` (`1`) fails with `eventHotKeyExistsErr` (`-9878`) solely because a disabled
+/// system symbolic hotkey holds the chord (such as unchecked Spotlight ⌘Space).
+public enum MacOSShortcutFallback {
+    public static let eventHotKeyExistsErr: Int32 = -9878
+    public static let sharedOption: UInt32 = 0
+    public static let exclusiveOption: UInt32 = 1
+
+    public struct SymbolicEntry: Sendable, Equatable {
+        public var keyCode: UInt32
+        public var modifiers: UInt32
+        public var enabled: Bool
+
+        public init(keyCode: UInt32, modifiers: UInt32, enabled: Bool) {
+            self.keyCode = keyCode
+            self.modifiers = modifiers
+            self.enabled = enabled
+        }
+    }
+
+    /// True iff `symbolic` contains at least one disabled entry for `(keyCode, modifiers)` and
+    /// zero enabled entries for that chord (`shortcuts/macos.rs::disabled_only_symbolic`).
+    public static func isDisabledOnlySymbolic(
+        keyCode: UInt32,
+        modifiers: UInt32,
+        in symbolic: [SymbolicEntry]
+    ) -> Bool {
+        var sawDisabled = false
+        for entry in symbolic where entry.keyCode == keyCode && entry.modifiers == modifiers {
+            if entry.enabled { return false }
+            sawDisabled = true
+        }
+        return sawDisabled
+    }
+
+    /// Registers exclusively first so another app's exclusive hold returns `.alreadyInUse`.
+    /// Only when Carbon returns `-9878` for a disabled-only symbolic hotkey does it retry once
+    /// with `sharedOption` (`shortcuts/macos.rs::register_with_fallback`, `#1792`).
+    public static func registerWithFallback<T>(
+        keyCode: UInt32,
+        modifiers: UInt32,
+        tryRegister: (UInt32) -> (status: Int32, handle: T),
+        symbolicHotKeys: () -> [SymbolicEntry]
+    ) -> Result<T, ShortcutError> {
+        let first = tryRegister(exclusiveOption)
+        if first.status == 0 {
+            return .success(first.handle)
+        }
+        if first.status == eventHotKeyExistsErr {
+            let entries = symbolicHotKeys()
+            if isDisabledOnlySymbolic(keyCode: keyCode, modifiers: modifiers, in: entries) {
+                let retry = tryRegister(sharedOption)
+                if retry.status == 0 {
+                    return .success(retry.handle)
+                }
+                if retry.status == eventHotKeyExistsErr {
+                    return .failure(.alreadyInUse(owner: nil))
+                }
+                return .failure(.rejectedByOS("Carbon RegisterEventHotKey failed (\(retry.status))"))
+            }
+            return .failure(.alreadyInUse(owner: nil))
+        }
+        return .failure(.rejectedByOS("Carbon RegisterEventHotKey failed (\(first.status))"))
+    }
+}
+
 // MARK: - Native macOS Driver Bridge
 
 #if os(macOS)

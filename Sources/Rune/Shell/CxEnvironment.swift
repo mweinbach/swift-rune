@@ -951,4 +951,21 @@ extension Runtime {
     }
 
     public func pointerLocked() -> Bool { cxSettings.pointerLocked }
+
+    /// Reads all host OS accessibility & locale preferences (`readSystemAccessibilitySettings`
+    /// plus `#2053` `systemLanguages`, `#2575` `systemTextScale`, `#2576` `systemReducedTransparency`).
+    @discardableResult
+    public func syncHostSystemPreferences(forceReducedMotion: Bool = false) -> Bool {
+        let a11yChanged = readSystemAccessibilitySettings(forceReducedMotion: forceReducedMotion)
+        let prevRT = cxSettings.systemReducedTransparency
+        let prevLang = cxSettings.systemLanguages
+        let prevScale = cxSettings.systemTextScale
+        setSystemReducedTransparency(Rune.systemReducedTransparency())
+        setSystemLanguages(Rune.systemLanguages())
+        setSystemTextScale(Rune.systemTextScale())
+        return a11yChanged
+            || prevRT != cxSettings.systemReducedTransparency
+            || prevLang != cxSettings.systemLanguages
+            || prevScale != cxSettings.systemTextScale
+    }
 }
