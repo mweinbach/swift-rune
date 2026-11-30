@@ -269,7 +269,7 @@ public struct TreeRowItem<State> {
         }
         e = e.description(said.joined(separator: ", "))
 
-        e = r.selected ? e.bg(style.selected) : e.hover(style.hover)
+        e = r.selected ? e.bg(style.selected) : k.applyHoverMotion(e.hover(style.hover))
         if r.cursor && r.multi {
             e = e.outline(width: 1.0, offset: -1.0, color: k.c.borderFocus)
         }
@@ -398,6 +398,58 @@ public struct TreeRowItem<State> {
     }
 }
 
+private enum TreeScrollBarMode: Sendable {
+    case none
+    case kit
+    case styled(KitScrollBarStyle)
+}
+
+/// Per-runtime live layout cache for keyboard context-menu (`ContextMenu` / `Shift+F10`) anchoring
+/// on the cursor row without committing frames.
+private final class TreeMenuAnchor {
+    private static let keptTrees: Int = 64
+    private static let keptRows: Int = 256
+
+    let rootRect = Live<MotionRect>(.zero)
+    private var rows: [String: Live<MotionRect>] = [:]
+
+    func rect(for id: String) -> Live<MotionRect> {
+        if let existing = rows[id] { return existing }
+        if rows.count >= Self.keptRows {
+            rows.removeAll(keepingCapacity: true)
+        }
+        let created = Live<MotionRect>(.zero)
+        rows[id] = created
+        return created
+    }
+
+    func rectIfPresent(for id: String) -> MotionRect? {
+        rows[id]?.get()
+    }
+
+    private struct CacheKey: Hashable {
+        let runtime: UInt64
+        let tree: String
+    }
+
+    private final class Store {
+        var entries: [CacheKey: TreeMenuAnchor] = [:]
+    }
+
+    static func forTree(_ treeKey: String) -> TreeMenuAnchor {
+        guard let runtime = currentRuntimeId() else { return TreeMenuAnchor() }
+        let store = runeExecutionLocal(forKey: "rune.kit.treeMenuAnchors", create: Store.init)
+        let key = CacheKey(runtime: runtime, tree: treeKey)
+        if let existing = store.entries[key] { return existing }
+        if store.entries.count >= keptTrees {
+            store.entries.removeAll(keepingCapacity: true)
+        }
+        let created = TreeMenuAnchor()
+        store.entries[key] = created
+        return created
+    }
+}
+
 /// A virtualised tree over a `TreeModel` stored in `State` (`rune_kit::tree::Tree`).
 public struct Tree<State, T: Sendable> {
     private let get: (State) -> TreeModel<T>
@@ -406,9 +458,12 @@ public struct Tree<State, T: Sendable> {
     private var rowBuilder: ((T, TreeRow) -> TreeRowItem<State>)?
     private var onSelectHandler: ((inout State, String, inout Tx) -> Void)?
     private var onOpenHandler: ((inout State, String, inout Tx) -> Void)?
+    private var onToggleHandler: ((inout State, String, Bool, inout Tx) -> Void)?
+    private var onMenuHandler: ((inout State, String, PointerPress, inout Tx) -> Void)?
     private var styleOverride: TreeStyle?
     private var a11yName: String?
     private var rtl: Bool = false
+    private var scrollBarMode: TreeScrollBarMode = .none
 
     public init(
         _ keyPath: WritableKeyPath<State, TreeModel<T>>,
@@ -447,6 +502,39 @@ public struct Tree<State, T: Sendable> {
         return copy
     }
 
+    /// A branch was opened (`open == true`) or closed (`open == false`) by click, keyboard, or an
+    /// assistive `Expand` / `Collapse` action, after the model's expanded state has updated
+    /// (`Tree::on_toggle`, #1963).
+    public func onToggle(_ f: @escaping (inout State, String, Bool, inout Tx) -> Void) -> Tree<State, T> {
+        var copy = self
+        copy.onToggleHandler = f
+        return copy
+    }
+
+    /// A row's context menu was asked for: secondary press on it, the Menu key or Shift+F10 on
+    /// the cursor row, or an assistive `ShowContextMenu` action on it (`Tree::on_menu`, #2574).
+    public func onMenu(_ f: @escaping (inout State, String, PointerPress, inout Tx) -> Void) -> Tree<State, T> {
+        var copy = self
+        copy.onMenuHandler = f
+        return copy
+    }
+
+    /// Draws a kit scroll bar on the tree's viewport using `KitScrollBarStyle.fromKit` when `on`
+    /// is true, following `Rune.systemScrollBars()`. Off by default (`Tree::scroll_bar`, #2574).
+    public func scrollBar(_ on: Bool = true) -> Tree<State, T> {
+        var copy = self
+        copy.scrollBarMode = on ? .kit : .none
+        return copy
+    }
+
+    /// Draws a scroll bar on the tree's viewport in `style`, following `Rune.systemScrollBars()`
+    /// (`Tree::scroll_bar_styled`, #2574).
+    public func scrollBarStyled(_ style: KitScrollBarStyle) -> Tree<State, T> {
+        var copy = self
+        copy.scrollBarMode = .styled(style)
+        return copy
+    }
+
     public func style(_ s: TreeStyle) -> Tree<State, T> {
         var copy = self
         copy.styleOverride = s
@@ -477,6 +565,9 @@ public struct Tree<State, T: Sendable> {
         let rowLabel = label
         let selectRow = onSelectHandler
         let openRow = onOpenHandler
+        let toggleRow = onToggleHandler
+        let menuRow = onMenuHandler
+        let menuAnchor = menuRow != nil ? TreeMenuAnchor.forTree(treeKey) : nil
 
         let rows: El<State> = col()
             .key("\(treeKey)-rows", byteExact: true)
@@ -493,21 +584,32 @@ public struct Tree<State, T: Sendable> {
                     .key(id)
                     .onClickPress { state, press, tx in
                         tx.focus(treeKey)
+                        var toggled: Bool? = nil
                         upd(&state) { model in
-                            let plain = model.click(id, mods: press.mods)
-                            if isFolder && plain { model.toggle(id) }
+                            toggled = model.clickRow(id, openable: isFolder, mods: press.mods)
                         }
                         selectRow?(&state, id, &tx)
+                        if let toggled {
+                            toggleRow?(&state, id, toggled, &tx)
+                        }
                     }
                     .focusable(false)
                 if !isFolder, let openRow {
                     element = element.onDoubleClick { state, tx in openRow(&state, id, &tx) }
                 }
+                if let menuRow {
+                    element = element.onSecondaryClick { state, press, tx in
+                        menuRow(&state, id, press, &tx)
+                    }
+                    if let menuAnchor {
+                        element = element.drawnRectInto(menuAnchor.rect(for: id))
+                    }
+                }
                 return element
             })
             .virtualRowsVersion(model.visibleOrderVersion)
 
-        let viewport = col()
+        let baseViewport: El<State> = col()
             .key("\(treeKey)-viewport", byteExact: true)
             .wFull()
             .grow(1.0)
@@ -522,6 +624,16 @@ public struct Tree<State, T: Sendable> {
             }
             .child(rows)
 
+        let viewport: El<State>
+        switch scrollBarMode {
+        case .none:
+            viewport = baseViewport
+        case .kit:
+            viewport = baseViewport.scrollBarStyled(KitScrollBarStyle.fromKit(k), viewportKey: "\(treeKey)-viewport")
+        case .styled(let bar):
+            viewport = baseViewport.scrollBarStyled(bar, viewportKey: "\(treeKey)-viewport")
+        }
+
         let isRtl = rtl
 
         var root: El<State> = col()
@@ -531,14 +643,55 @@ public struct Tree<State, T: Sendable> {
             .wFull()
             .child(viewport)
             .onKey { s, ev, tx in
+                if let menuRow, !tx.keyRepeat() {
+                    let m = ev.mods
+                    let plain = !m.cmd && !m.ctrl && !m.alt && !m.logo
+                    let isMenuKey = (plain && !m.shift && ev.key == .contextMenu)
+                        || (plain && m.shift && ev.key == .f(10))
+                    if isMenuKey {
+                        let current = get(s)
+                        guard let cursor = current.cursorID,
+                              current.visibleRow(of: cursor) != nil,
+                              let rowRect = menuAnchor?.rectIfPresent(for: cursor),
+                              rowRect.width > 0 || rowRect.height > 0 else {
+                            return false
+                        }
+                        let rootRect = menuAnchor?.rootRect.get() ?? .zero
+                        var anchorX = rowRect.left
+                        var anchorY = rowRect.bottom
+                        if rootRect.width > 0 && rootRect.height > 0 {
+                            anchorX = min(max(anchorX, rootRect.left), rootRect.right)
+                            anchorY = min(max(anchorY, rootRect.top), rootRect.bottom)
+                        }
+                        let press = PointerPress(
+                            window: Vec2(anchorX, anchorY),
+                            local: Vec2(anchorX - rowRect.left, anchorY - rowRect.top),
+                            elementSize: Vec2(rowRect.width, rowRect.height),
+                            button: .secondary,
+                            mods: .none,
+                            clicks: 1
+                        )
+                        menuRow(&s, cursor, press, &tx)
+                        return true
+                    }
+                }
                 var before: String?
+                var beforeOpen: Bool?
                 var after: String?
+                var toggled: (String, Bool)?
                 var outcome: TreeKey = .ignored
                 upd(&s) { m in
                     m.setRightToLeft(isRtl)
                     before = m.cursorID
+                    beforeOpen = before.map { m.isExpanded($0) }
                     outcome = m.handleKey(ev, label: rowLabel, tx: &tx)
                     after = m.cursorID
+                    if let before {
+                        let nowOpen = m.isExpanded(before)
+                        if beforeOpen != nowOpen {
+                            toggled = (before, nowOpen)
+                        }
+                    }
                 }
                 switch outcome {
                 case .ignored:
@@ -546,6 +699,9 @@ public struct Tree<State, T: Sendable> {
                 case .handled:
                     if let after, before?.utf8.elementsEqual(after.utf8) != true {
                         selectRow?(&s, after, &tx)
+                    }
+                    if let (id, open) = toggled {
+                        toggleRow?(&s, id, open, &tx)
                     }
                     return true
                 case .open(let id):
@@ -556,7 +712,8 @@ public struct Tree<State, T: Sendable> {
 
         if let a11yName { root = root.label(a11yName) }
         if let cursor = model.cursorID { root = root.activeDescendant(cursor) }
-        if style.guidesHover != nil { root = root.hoverGroup() }
+        if style.guidesHover != nil { root = k.applyHoverMotion(root.hoverGroup()) }
+        if let menuAnchor { root = root.drawnRectInto(menuAnchor.rootRect) }
         return root
     }
 }
@@ -571,17 +728,28 @@ extension Kit {
         row: ((T, TreeRow) -> TreeRowItem<State>)? = nil,
         onSelect: ((inout State, String, inout Tx) -> Void)? = nil,
         onOpen: ((inout State, String, inout Tx) -> Void)? = nil,
+        onToggle: ((inout State, String, Bool, inout Tx) -> Void)? = nil,
+        onMenu: ((inout State, String, PointerPress, inout Tx) -> Void)? = nil,
         style: TreeStyle? = nil,
         name: String? = nil,
-        rightToLeft: Bool = false
+        rightToLeft: Bool = false,
+        scrollBar: Bool = false,
+        scrollBarStyle: KitScrollBarStyle? = nil
     ) -> El<State> {
         var builder = Tree(keyPath, label: label)
         if let row { builder = builder.row(row) }
         if let onSelect { builder = builder.onSelect(onSelect) }
         if let onOpen { builder = builder.onOpen(onOpen) }
+        if let onToggle { builder = builder.onToggle(onToggle) }
+        if let onMenu { builder = builder.onMenu(onMenu) }
         if let style { builder = builder.style(style) }
         if let name { builder = builder.name(name) }
         if rightToLeft { builder = builder.rightToLeft(true) }
+        if let scrollBarStyle {
+            builder = builder.scrollBarStyled(scrollBarStyle)
+        } else if scrollBar {
+            builder = builder.scrollBar(true)
+        }
         return builder.build(state, cx: cx, kit: self)
     }
 }

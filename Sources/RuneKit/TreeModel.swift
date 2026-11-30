@@ -89,6 +89,7 @@ public struct TreeModel<T: Sendable>: Sendable {
         var parent: Int?
         var children: [Int]
         var depth: UInt32
+        var branch: Bool
         var open: Bool
     }
 
@@ -200,6 +201,18 @@ public struct TreeModel<T: Sendable>: Sendable {
     /// Returns `false` if `id` already exists or `parent` is missing.
     @discardableResult
     public mutating func insert(parent: String?, id: String, data: T) -> Bool {
+        insertNode(parent: parent, id: id, data: data, branch: false)
+    }
+
+    /// Inserts `id` under `parent` (`nil` for top level) as a branch, even when it has no
+    /// children yet (an unloaded or empty folder). Returns `false` if `id` already exists or
+    /// `parent` is missing (`TreeModel::insert_branch`, #1963).
+    @discardableResult
+    public mutating func insertBranch(parent: String?, id: String, data: T) -> Bool {
+        insertNode(parent: parent, id: id, data: data, branch: true)
+    }
+
+    private mutating func insertNode(parent: String?, id: String, data: T, branch: Bool) -> Bool {
         let exactID = KitSourceKey(id)
         if index[exactID] != nil {
             return false
@@ -220,7 +233,7 @@ public struct TreeModel<T: Sendable>: Sendable {
             roots.append(i)
         }
         index[exactID] = i
-        nodes.append(Node(id: id, data: data, parent: parentIdx, children: [], depth: depth, open: false))
+        nodes.append(Node(id: id, data: data, parent: parentIdx, children: [], depth: depth, branch: branch, open: false))
         if activeFilter != nil {
             activeFilter?.shown.append(.hidden)
             activeFilter?.closed.append(false)
@@ -275,6 +288,23 @@ public struct TreeModel<T: Sendable>: Sendable {
     public func hasChildren(_ id: String) -> Bool {
         guard let i = index[KitSourceKey(id)] else { return false }
         return !nodes[i].children.isEmpty
+    }
+
+    /// Marks `id` as a branch (`true`) or leaf (`false`) when it has no children. A node with
+    /// children remains a branch even if `branch` is `false` (`TreeModel::set_branch`).
+    public mutating func setBranch(_ id: String, _ branch: Bool) {
+        guard let i = index[KitSourceKey(id)] else { return }
+        if nodes[i].branch != branch {
+            nodes[i].branch = branch
+            dirty()
+        }
+    }
+
+    /// Whether `id` is a branch: marked as one with `insertBranch` or `setBranch`, or having
+    /// children (`TreeModel::is_branch`).
+    public func isBranch(_ id: String) -> Bool {
+        guard let i = index[KitSourceKey(id)] else { return false }
+        return nodes[i].branch || !nodes[i].children.isEmpty
     }
 
     public func depth(of id: String) -> UInt32? {
@@ -368,7 +398,7 @@ public struct TreeModel<T: Sendable>: Sendable {
     }
 
     public mutating func expandAll() {
-        for i in nodes.indices where !nodes[i].children.isEmpty {
+        for i in nodes.indices where nodes[i].branch || !nodes[i].children.isEmpty {
             setOpen(i, true)
         }
     }
@@ -498,6 +528,17 @@ public struct TreeModel<T: Sendable>: Sendable {
         return true
     }
 
+    /// Clicks `id` and, when it is a plain click on an openable row, toggles it and returns its
+    /// new expanded state (`TreeMeta::click_row`).
+    internal mutating func clickRow(_ id: String, openable: Bool, mods: Mods) -> Bool? {
+        let plain = click(id, mods: mods)
+        if openable && plain {
+            toggle(id)
+            return isExpanded(id)
+        }
+        return nil
+    }
+
     /// Expands ancestors of `id`, selects it alone, and scrolls it into view.
     @discardableResult
     public mutating func reveal(_ id: String, tx: inout Tx) -> Bool {
@@ -573,8 +614,17 @@ public struct TreeModel<T: Sendable>: Sendable {
         activeFilter.map { $0.shown[i] != .hidden } ?? true
     }
 
-    private func isOpenable(_ i: Int) -> Bool {
+    private func hasShownChild(_ i: Int) -> Bool {
         nodes[i].children.contains { isShown($0) }
+    }
+
+    /// Whether `i` shows as a branch: under a filter, folders with at least one shown child;
+    /// otherwise, nodes marked as branches or having children (`TreeMeta::openable`).
+    private func isOpenable(_ i: Int) -> Bool {
+        if activeFilter != nil {
+            return hasShownChild(i)
+        }
+        return nodes[i].branch || !nodes[i].children.isEmpty
     }
 
     /// The row-key sequence only changes when the flattened visible index is rebuilt.
@@ -682,6 +732,9 @@ public struct TreeModel<T: Sendable>: Sendable {
             }
             if !isOpen(i) {
                 setOpen(i, true)
+                return .handled
+            }
+            if !hasShownChild(i) {
                 return .handled
             }
             target = min(len - 1, r + 1)

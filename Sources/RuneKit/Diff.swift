@@ -354,7 +354,8 @@ enum DiffPairs {
         let a = added.count
         let pairs = min(d, a)
         let surplus = abs(d - a)
-        if pairs == 0 || surplus == 0 || pairs * (surplus + 1) > maxComparisons {
+        let (comparisons, overflow) = pairs.multipliedReportingOverflow(by: surplus &+ 1)
+        if pairs == 0 || surplus == 0 || overflow || comparisons > maxComparisons {
             return [(d, a)]
         }
         let remKeys = removed.map { strippedUTF16($0.text) }
@@ -450,7 +451,7 @@ enum DiffPairs {
         rows.reserveCapacity(lines.count)
         for l in lines {
             switch (l.kind, l.pair) {
-            case (.addition, .some):
+            case (.addition, .some(let del)) where lines.indices.contains(del):
                 continue
             case (.deletion, .some(let j)) where lines.indices.contains(j):
                 let addedLine = lines[j]
@@ -551,8 +552,8 @@ public struct DiffLine: Sendable, Equatable, Hashable {
     public var changes: [Range<Int>]
     public var pair: Int?
 
-    public var oldLine: UInt32? { oldNumber.map { UInt32($0) } }
-    public var newLine: UInt32? { newNumber.map { UInt32($0) } }
+    public var oldLine: UInt32? { oldNumber.map { UInt32(clamping: max(0, $0)) } }
+    public var newLine: UInt32? { newNumber.map { UInt32(clamping: max(0, $0)) } }
 
     public init(
         kind: DiffLineKind,
@@ -627,6 +628,74 @@ public struct DiffHunk: Sendable, Equatable, Hashable {
     public var deletionsCount: Int {
         lines.reduce(0) { $0 + ($1.kind == .deletion ? 1 : 0) }
     }
+
+    /// The first 1-based line number the hunk covers on `side` (`Hunk::first`).
+    internal func first(on side: DiffSide) -> UInt32 {
+        let (start, count) = side == .old ? (oldStart, oldCount) : (newStart, newCount)
+        let s = UInt32(clamping: max(0, start))
+        let c = UInt32(clamping: max(0, count))
+        if c == 0 {
+            return s == UInt32.max ? UInt32.max : s + 1
+        }
+        return max(1, s)
+    }
+
+    /// The first line number the hunk covers on `side`, in `UInt64` so a hunk at `UInt32.max`
+    /// never saturates before range checks (`Hunk::first_u64`).
+    internal func firstU64(on side: DiffSide) -> UInt64 {
+        let (start, count) = side == .old ? (oldStart, oldCount) : (newStart, newCount)
+        let s = UInt64(max(0, start))
+        let c = UInt64(max(0, count))
+        return c == 0 ? s &+ 1 : max(1, s)
+    }
+
+    /// One past the last line number the hunk covers on `side`, in `UInt64` so a hunk at
+    /// `UInt32.max` still covers line `UInt32.max` (`Hunk::end_u64`).
+    internal func endU64(on side: DiffSide) -> UInt64 {
+        let count = UInt64(max(0, side == .old ? oldCount : newCount))
+        let (sum, overflow) = firstU64(on: side).addingReportingOverflow(count)
+        return overflow ? UInt64.max : sum
+    }
+}
+
+/// Options for diffing two texts with `FileDiff.fromTexts(path:old:new:options:)` or
+/// `FileDiff.between(oldPath:newPath:old:new:options:)` (`crate::diff::DiffOptions`).
+///
+/// Defaults to three lines of context around each change and exact line comparison.
+public struct DiffOptions: Sendable, Equatable, Hashable {
+    public var context: Int
+    public var ignoreEdgeWhitespace: Bool
+
+    /// Default diff options: three lines of context and exact whitespace comparison.
+    public static let `default` = DiffOptions()
+
+    public init(context: Int = 3, ignoreEdgeWhitespace: Bool = false) {
+        self.context = max(0, context)
+        self.ignoreEdgeWhitespace = ignoreEdgeWhitespace
+    }
+
+    /// Unchanged lines to keep around each change (default `3`).
+    public func context(_ context: Int) -> DiffOptions {
+        var copy = self
+        copy.context = max(0, context)
+        return copy
+    }
+
+    /// Unchanged lines to keep around each change (default `3`).
+    public func context(_ context: UInt32) -> DiffOptions {
+        var copy = self
+        copy.context = Int(clamping: context)
+        return copy
+    }
+
+    /// Ignore leading and trailing ASCII spaces (`' '`) and tabs (`'\t'`) when comparing lines
+    /// (default `false`). Interior whitespace changes and missing trailing newlines still count
+    /// as changes, and each side keeps its original text for rendering, selection, and copying.
+    public func ignoreEdgeWhitespace(_ ignore: Bool) -> DiffOptions {
+        var copy = self
+        copy.ignoreEdgeWhitespace = ignore
+        return copy
+    }
 }
 
 /// Rendering layout style (legacy compatibility alias alongside `DiffMode`).
@@ -688,28 +757,71 @@ public struct FileDiff: Sendable, Equatable {
         source != nil
     }
 
+    /// Line `n` (1-based) of `side` from its stored whole text, returning `nil` when the diff
+    /// has no stored whole texts (such as a parsed patch) or `n` is out of bounds (`FileDiff::side_text_line`).
+    public func sideTextLine(side: DiffSide, line n: UInt32) -> String? {
+        guard let src = source, n > 0 else { return nil }
+        let idx = Int(n - 1)
+        let primary = side == .old ? src.oldLines : src.newLines
+        return primary.indices.contains(idx) ? primary[idx] : nil
+    }
+
+    /// Unchanged line `old` of the old side (with `new` its number on the new side), from
+    /// whichever whole text the diff has (`FileDiff::context_line`).
+    internal func contextLine(old: UInt32, new: UInt32) -> String? {
+        guard let src = source else { return nil }
+        if old > 0 {
+            let oi = Int(old - 1)
+            if src.oldLines.indices.contains(oi) {
+                return src.oldLines[oi]
+            }
+        }
+        if new > 0 {
+            let ni = Int(new - 1)
+            if src.newLines.indices.contains(ni) {
+                return src.newLines[ni]
+            }
+        }
+        return nil
+    }
+
+    /// How many lines the old side has, when the diff knows (`FileDiff::old_len`).
+    internal func oldLen() -> UInt32? {
+        guard let src = source else { return nil }
+        if !src.oldLines.isEmpty {
+            return UInt32(clamping: src.oldLines.count)
+        }
+        if src.newLines.isEmpty || status == .added {
+            return 0
+        }
+        let estimated = Int64(src.newLines.count) - Int64(additionsCount) + Int64(deletionsCount)
+        return UInt32(clamping: max(0, estimated))
+    }
+
     /// Highest 1-based line number on the given side present in hunks or source.
     public func lastLine(side: DiffSide) -> UInt32 {
-        if let src = source {
-            let count = (side == .old) ? src.oldLines.count : src.newLines.count
-            return UInt32(max(0, count))
-        }
-        var maxLine: Int = 0
+        var maxLine: UInt64 = 0
         for hunk in hunks {
-            let end = (side == .old) ? (hunk.oldStart + hunk.oldCount - 1) : (hunk.newStart + hunk.newCount - 1)
-            maxLine = max(maxLine, end)
+            let end = hunk.endU64(on: side)
+            if end > 0 {
+                maxLine = max(maxLine, end - 1)
+            }
             for l in hunk.lines {
-                if let n = (side == .old ? l.oldNumber : l.newNumber) {
-                    maxLine = max(maxLine, n)
+                if let n = l.lineNumber(for: side) {
+                    maxLine = max(maxLine, UInt64(n))
                 }
             }
         }
-        return UInt32(max(0, maxLine))
+        if let src = source {
+            let count = (side == .old) ? src.oldLines.count : src.newLines.count
+            maxLine = max(maxLine, UInt64(max(0, count)))
+        }
+        return UInt32(min(UInt64(UInt32.max), maxLine))
     }
 
     /// Digit columns needed to display the largest line number across both sides.
     public var columns: Int {
-        let maxN = max(Int(lastLine(side: .old)), Int(lastLine(side: .new)))
+        let maxN = max(lastLine(side: .old), lastLine(side: .new))
         return max(2, String(maxN).count)
     }
 
@@ -738,7 +850,7 @@ public struct FileDiff: Sendable, Equatable {
     public func fold(context: Int) -> FileDiff {
         guard hunks.count == 1, !isBinary else { return self }
         let only = hunks[0]
-        if only.oldStart > 1 || only.newStart > 1 {
+        if only.firstU64(on: .old) > 1 || only.firstU64(on: .new) > 1 {
             return self
         }
         let ctx = max(0, context)
@@ -762,12 +874,16 @@ public struct FileDiff: Sendable, Equatable {
         var ranges: [(Int, Int)] = []
         for (i, l) in lines.enumerated() where l.kind != .context {
             let start = max(0, i - ctx)
-            let end = min(lines.count - 1, i + ctx)
-            if let lastIdx = ranges.indices.last, start <= ranges[lastIdx].1 + 1 {
-                ranges[lastIdx].1 = max(ranges[lastIdx].1, end)
-            } else {
-                ranges.append((start, end))
+            let (rawEnd, endOverflow) = i.addingReportingOverflow(ctx)
+            let end = endOverflow ? (lines.count - 1) : min(lines.count - 1, rawEnd)
+            if let lastIdx = ranges.indices.last {
+                let (limit, limitOverflow) = ranges[lastIdx].1.addingReportingOverflow(1)
+                if limitOverflow || start <= limit {
+                    ranges[lastIdx].1 = max(ranges[lastIdx].1, end)
+                    continue
+                }
             }
+            ranges.append((start, end))
         }
         func countBefore(_ side: DiffSide, index: Int) -> Int {
             lines[..<index].filter { $0.lineNumber(for: side) != nil }.count
@@ -779,11 +895,13 @@ public struct FileDiff: Sendable, Equatable {
             let nb = countBefore(.new, index: start)
             let oc = slice.filter { $0.lineNumber(for: .old) != nil }.count
             let nc = slice.filter { $0.lineNumber(for: .new) != nil }.count
+            let os = oc == 0 ? ob : (ob == Int.max ? Int.max : ob + 1)
+            let ns = nc == 0 ? nb : (nb == Int.max ? Int.max : nb + 1)
             return DiffHunk(
                 section: FileDiff.findSection(in: newSrc.oldLines, before: ob),
-                oldStart: oc == 0 ? ob : ob + 1,
+                oldStart: os,
                 oldCount: oc,
-                newStart: nc == 0 ? nb : nb + 1,
+                newStart: ns,
                 newCount: nc,
                 lines: slice
             )
@@ -822,7 +940,7 @@ public struct FileDiff: Sendable, Equatable {
         path: String = "file",
         context: Int = 3
     ) -> FileDiff {
-        var diff = fromTexts(path: path, old: old, new: new, context: context)
+        var diff = fromTexts(path: path, old: old, new: new, options: DiffOptions(context: max(0, context)))
         if old.isEmpty && !new.isEmpty {
             diff.status = .added
             diff.oldPath = "/dev/null"
@@ -833,6 +951,81 @@ public struct FileDiff: Sendable, Equatable {
         return diff
     }
 
+    /// Computes a diff for a file whose path changed (a rename), was added (`oldPath == nil`),
+    /// or was deleted (`newPath == nil`), configured with `options` (`FileDiff::between_with`).
+    public static func betweenWith(
+        oldPath: String?,
+        newPath: String?,
+        old: String,
+        new: String,
+        options: DiffOptions = .default
+    ) -> FileDiff {
+        let status: FileStatus
+        let resolvedOldPath: String
+        let resolvedNewPath: String
+        switch (oldPath, newPath) {
+        case (nil, let b):
+            status = .added
+            resolvedOldPath = "/dev/null"
+            resolvedNewPath = b ?? ""
+        case (let a?, nil):
+            status = .deleted
+            resolvedOldPath = a
+            resolvedNewPath = "/dev/null"
+        case (let a?, let b?) where a != b:
+            status = .renamed(from: a)
+            resolvedOldPath = a
+            resolvedNewPath = b
+        case (let a?, let b?):
+            status = .modified
+            resolvedOldPath = a
+            resolvedNewPath = b
+        }
+
+        if old.utf8.contains(0) || new.utf8.contains(0) {
+            return FileDiff(
+                oldPath: resolvedOldPath,
+                newPath: resolvedNewPath,
+                status: status,
+                hunks: [],
+                isBinary: true,
+                source: nil
+            )
+        }
+
+        let oldLines = DiffSource.splitLines(old)
+        let newLines = DiffSource.splitLines(new)
+
+        let missingOldBreak = !old.isEmpty && old.utf8.last != 10
+        let missingNewBreak = !new.isEmpty && new.utf8.last != 10
+        let (aIds, bIds) = intern(
+            oldLines,
+            newLines,
+            missingOldBreak: missingOldBreak,
+            missingNewBreak: missingNewBreak,
+            ignoreEdgeWhitespace: options.ignoreEdgeWhitespace
+        )
+        let ops = Myers.diff(aIds, bIds)
+        var hunks = buildContextHunks(
+            oldLines: oldLines,
+            newLines: newLines,
+            ops: ops,
+            context: max(0, options.context),
+            missingOldBreak: missingOldBreak,
+            missingNewBreak: missingNewBreak
+        )
+        DiffPairs.pairLines(&hunks)
+
+        return FileDiff(
+            oldPath: resolvedOldPath,
+            newPath: resolvedNewPath,
+            status: status,
+            hunks: hunks,
+            isBinary: false,
+            source: DiffSource(oldLines: oldLines, newLines: newLines)
+        )
+    }
+
     /// Computes a diff for two versions of the same path (`FileDiff::from_texts`).
     public static func fromTexts(
         path: String,
@@ -840,27 +1033,27 @@ public struct FileDiff: Sendable, Equatable {
         new: String,
         context: Int = 3
     ) -> FileDiff {
-        if old.utf8.contains(0) || new.utf8.contains(0) {
-            return FileDiff(oldPath: path, newPath: path, hunks: [], isBinary: true)
-        }
-        let oldLines = DiffSource.splitLines(old)
-        let newLines = DiffSource.splitLines(new)
+        fromTextsWith(path: path, old: old, new: new, options: DiffOptions(context: max(0, context)))
+    }
 
-        let missingOldBreak = !old.isEmpty && old.utf8.last != 10
-        let missingNewBreak = !new.isEmpty && new.utf8.last != 10
-        let (aIds, bIds) = intern(oldLines, newLines, missingOldBreak: missingOldBreak, missingNewBreak: missingNewBreak)
-        let ops = Myers.diff(aIds, bIds)
-        var hunks = buildContextHunks(oldLines: oldLines, newLines: newLines, ops: ops, context: max(0, context),
-                                      missingOldBreak: missingOldBreak, missingNewBreak: missingNewBreak)
-        DiffPairs.pairLines(&hunks)
+    /// Computes a diff for two versions of the same path configured with `options` (`FileDiff::from_texts_with`).
+    public static func fromTexts(
+        path: String,
+        old: String,
+        new: String,
+        options: DiffOptions
+    ) -> FileDiff {
+        fromTextsWith(path: path, old: old, new: new, options: options)
+    }
 
-        return FileDiff(
-            oldPath: path,
-            newPath: path,
-            hunks: hunks,
-            isBinary: false,
-            source: DiffSource(oldLines: oldLines, newLines: newLines)
-        )
+    /// Computes a diff for two versions of the same path configured with `options` (`FileDiff::from_texts_with`).
+    public static func fromTextsWith(
+        path: String,
+        old: String,
+        new: String,
+        options: DiffOptions
+    ) -> FileDiff {
+        betweenWith(oldPath: path, newPath: path, old: old, new: new, options: options)
     }
 
     /// Builds a `FileDiff` when either `old` or `new` may be nil (`FileDiff::patch`).
@@ -871,21 +1064,25 @@ public struct FileDiff: Sendable, Equatable {
         oldPath: String? = nil,
         context: Int = 3
     ) -> FileDiff {
-        var diff = fromTexts(path: path, old: old ?? "", new: new ?? "", context: context)
+        patch(old: old, new: new, path: path, oldPath: oldPath, options: DiffOptions(context: max(0, context)))
+    }
+
+    /// Builds a `FileDiff` when either `old` or `new` may be nil, configured with `options`.
+    public static func patch(
+        old: String?,
+        new: String?,
+        path: String,
+        oldPath: String? = nil,
+        options: DiffOptions
+    ) -> FileDiff {
         if old == nil && new != nil {
-            diff.status = .added
-            diff.oldPath = "/dev/null"
-            diff.newPath = path
+            return betweenWith(oldPath: nil, newPath: path, old: "", new: new ?? "", options: options)
         } else if new == nil && old != nil {
-            diff.status = .deleted
-            diff.oldPath = oldPath ?? path
-            diff.newPath = "/dev/null"
+            return betweenWith(oldPath: oldPath ?? path, newPath: nil, old: old ?? "", new: "", options: options)
         } else if let oldPath, oldPath != path {
-            diff.status = .renamed(from: oldPath)
-            diff.oldPath = oldPath
-            diff.newPath = path
+            return betweenWith(oldPath: oldPath, newPath: path, old: old ?? "", new: new ?? "", options: options)
         }
-        return diff
+        return betweenWith(oldPath: path, newPath: path, old: old ?? "", new: new ?? "", options: options)
     }
 
     /// Attaches a full `DiffSource` to a parsed patch for gap expansion (`fold`).
@@ -1000,13 +1197,23 @@ public struct FileDiff: Sendable, Equatable {
 
         func parseHunkBody(
             header: String,
-            parsed: (oldStart: Int, oldCount: Int, newStart: Int, newCount: Int, section: String?),
+            parsed: (oldStart: UInt32, oldCount: UInt32, newStart: UInt32, newCount: UInt32, section: String?),
             startIndex: Int
         ) -> (DiffHunk, Int) {
-            var oldNum = parsed.oldCount == 0 ? 0 : parsed.oldStart
-            var newNum = parsed.newCount == 0 ? 0 : parsed.newStart
-            if parsed.oldStart > 0 && parsed.oldCount == 0 { oldNum = parsed.oldStart }
-            if parsed.newStart > 0 && parsed.newCount == 0 { newNum = parsed.newStart }
+            @inline(__always)
+            func firstLine(_ start: UInt32, _ count: UInt32) -> UInt32 {
+                if count == 0 {
+                    return start == UInt32.max ? UInt32.max : start + 1
+                }
+                return max(1, start)
+            }
+            @inline(__always)
+            func saturatingInc(_ v: UInt32) -> UInt32 {
+                v == UInt32.max ? UInt32.max : v + 1
+            }
+
+            var oldNum = firstLine(parsed.oldStart, parsed.oldCount)
+            var newNum = firstLine(parsed.newStart, parsed.newCount)
             var oldLeft = parsed.oldCount
             var newLeft = parsed.newCount
             var outLines: [DiffLine] = []
@@ -1045,31 +1252,55 @@ public struct FileDiff: Sendable, Equatable {
                 switch kind {
                 case .context:
                     guard oldLeft > 0 && newLeft > 0 else {
-                        return (DiffHunk(header: header, section: parsed.section, oldStart: parsed.oldStart, oldCount: parsed.oldCount - oldLeft, newStart: parsed.newStart, newCount: parsed.newCount - newLeft, lines: outLines), idx)
+                        let hunk = DiffHunk(
+                            header: header,
+                            section: parsed.section,
+                            oldStart: Int(clamping: parsed.oldStart),
+                            oldCount: Int(clamping: parsed.oldCount - oldLeft),
+                            newStart: Int(clamping: parsed.newStart),
+                            newCount: Int(clamping: parsed.newCount - newLeft),
+                            lines: outLines
+                        )
+                        return (hunk, idx)
                     }
                     oldLeft -= 1
                     newLeft -= 1
-                    outLines.append(DiffLine(kind: .context, oldNumber: oldNum, newNumber: newNum, text: bodyText))
-                    oldNum += 1
-                    newNum += 1
+                    outLines.append(DiffLine(
+                        kind: .context,
+                        oldNumber: Int(clamping: oldNum),
+                        newNumber: Int(clamping: newNum),
+                        text: bodyText
+                    ))
+                    oldNum = saturatingInc(oldNum)
+                    newNum = saturatingInc(newNum)
                 case .deletion:
                     oldLeft -= 1
-                    outLines.append(DiffLine(kind: .deletion, oldNumber: oldNum, newNumber: nil, text: bodyText))
-                    oldNum += 1
+                    outLines.append(DiffLine(
+                        kind: .deletion,
+                        oldNumber: Int(clamping: oldNum),
+                        newNumber: nil,
+                        text: bodyText
+                    ))
+                    oldNum = saturatingInc(oldNum)
                 case .addition:
                     newLeft -= 1
-                    outLines.append(DiffLine(kind: .addition, oldNumber: nil, newNumber: newNum, text: bodyText))
-                    newNum += 1
+                    outLines.append(DiffLine(
+                        kind: .addition,
+                        oldNumber: nil,
+                        newNumber: Int(clamping: newNum),
+                        text: bodyText
+                    ))
+                    newNum = saturatingInc(newNum)
                 }
                 idx += 1
             }
             let hunk = DiffHunk(
                 header: header,
                 section: parsed.section,
-                oldStart: parsed.oldStart,
-                oldCount: parsed.oldCount - oldLeft,
-                newStart: parsed.newStart,
-                newCount: parsed.newCount - newLeft,
+                oldStart: Int(clamping: parsed.oldStart),
+                oldCount: Int(clamping: parsed.oldCount - oldLeft),
+                newStart: Int(clamping: parsed.newStart),
+                newCount: Int(clamping: parsed.newCount - newLeft),
                 lines: outLines
             )
             return (hunk, idx)
@@ -1157,13 +1388,43 @@ public struct FileDiff: Sendable, Equatable {
 
     // MARK: Interning, Section Detection & Context Hunk Builder
 
-    private static func intern(_ old: [String], _ new: [String], missingOldBreak: Bool, missingNewBreak: Bool) -> ([Int], [Int]) {
-        var table: [String: Int] = [:]
+    private static func trimAsciiEdgeWhitespace(_ s: String) -> Substring {
+        var lo = s.startIndex
+        var hi = s.endIndex
+        while lo < hi {
+            let b = s.utf8[lo]
+            if b == 0x20 || b == 0x09 {
+                lo = s.utf8.index(after: lo)
+            } else {
+                break
+            }
+        }
+        while hi > lo {
+            let prev = s.utf8.index(before: hi)
+            let b = s.utf8[prev]
+            if b == 0x20 || b == 0x09 {
+                hi = prev
+            } else {
+                break
+            }
+        }
+        return s[lo..<hi]
+    }
+
+    private static func intern(
+        _ old: [String],
+        _ new: [String],
+        missingOldBreak: Bool,
+        missingNewBreak: Bool,
+        ignoreEdgeWhitespace: Bool = false
+    ) -> ([Int], [Int]) {
+        var table: [Substring: Int] = [:]
         table.reserveCapacity(old.count + new.count)
         func idFor(_ s: String) -> Int {
-            if let id = table[s] { return id }
+            let key: Substring = ignoreEdgeWhitespace ? trimAsciiEdgeWhitespace(s) : s[...]
+            if let id = table[key] { return id }
             let next = table.count
-            table[s] = next
+            table[key] = next
             return next
         }
         func ids(_ lines: [String], missingBreak: Bool) -> [Int] {
@@ -1396,22 +1657,29 @@ public struct FileDiff: Sendable, Equatable {
         return ("", "")
     }
 
-    private static func parseHunkHeader(_ line: String) -> (oldStart: Int, oldCount: Int, newStart: Int, newCount: Int, section: String?)? {
-        guard let endAt = line.dropFirst(3).range(of: " @@") else { return nil }
-        let coords = String(line[line.index(line.startIndex, offsetBy: 3)..<endAt.lowerBound])
-        let after = String(line[endAt.upperBound...]).trimmingCharacters(in: .whitespaces)
+    private static func parseHunkHeader(_ line: String) -> (oldStart: UInt32, oldCount: UInt32, newStart: UInt32, newCount: UInt32, section: String?)? {
+        guard line.hasPrefix("@@ -") else { return nil }
+        let rest = line.dropFirst(4)
+        guard let endAt = rest.range(of: " @@") else { return nil }
+        let ranges = rest[..<endAt.lowerBound]
+        let after = String(rest[endAt.upperBound...]).trimmingCharacters(in: .whitespaces)
         let section = after.isEmpty ? nil : after
 
-        let parts = coords.split(separator: " ")
-        guard parts.count >= 2, parts[0].hasPrefix("-"), parts[1].hasPrefix("+") else { return nil }
-        func parseSide(_ raw: Substring) -> (Int, Int)? {
-            let comps = raw.dropFirst().split(separator: ",", maxSplits: 1)
-            guard let start = Int(comps[0]) else { return nil }
-            let count = comps.count > 1 ? (Int(comps[1]) ?? 1) : 1
-            return (start, count)
+        guard let plusAt = ranges.range(of: " +") else { return nil }
+        let oldStr = ranges[..<plusAt.lowerBound]
+        let newStr = ranges[plusAt.upperBound...]
+
+        func parseRange(_ raw: Substring) -> (UInt32, UInt32)? {
+            if let comma = raw.firstIndex(of: ",") {
+                guard let start = UInt32(raw[..<comma]),
+                      let count = UInt32(raw[raw.index(after: comma)...]) else { return nil }
+                return (start, count)
+            }
+            guard let start = UInt32(raw) else { return nil }
+            return (start, 1)
         }
-        guard let (os, oc) = parseSide(parts[0]),
-              let (ns, nc) = parseSide(parts[1]) else { return nil }
+        guard let (os, oc) = parseRange(oldStr),
+              let (ns, nc) = parseRange(newStr) else { return nil }
         return (os, oc, ns, nc, section)
     }
 }
@@ -1550,8 +1818,8 @@ public enum DiffLayout {
     fileprivate static let codeLeading: Float = 12
     fileprivate static let codeTrailing: Float = 24
 
-    fileprivate static func numberWidth(_ digits: Int) -> Float {
-        (Float(max(3, digits)) * columnAdvance + 16).rounded(.up)
+    fileprivate static func numberWidth(_ digits: Int, advance: Float = columnAdvance) -> Float {
+        (Float(max(3, digits)) * advance + 16).rounded(.up)
     }
 }
 
@@ -1605,128 +1873,12 @@ private struct DiffFileUI: Sendable, Equatable, Hashable {
     var expansions: [Int: GapExpansion] = [:]
 }
 
-private extension DiffHunk {
-    func lineRange(on side: DiffSide) -> Range<Int> {
-        let (start, count) = side == .old ? (oldStart, oldCount) : (newStart, newCount)
-        let first = count == 0 ? start + 1 : max(1, start)
-        return first..<(first + max(0, count))
-    }
-}
-
-/// Highlighter input is always 128 raw lines from the same side, including folded context.
-private final class DiffHighlightCache: @unchecked Sendable {
-    private struct Key: Hashable {
-        let file: Int
-        let side: DiffSide
-        let chunk: Int
-        let highlighter: Data
-    }
-
-    private struct HunkSide: Hashable {
-        let file: Int
-        let hunk: Int
-        let side: DiffSide
-    }
-
-    private struct Chunk {
-        let starts: [Int]
-        let colors: [SyntaxHighlight]
-
-        func highlights(line: Int) -> [SyntaxHighlight] {
-            let start = starts[line]
-            let end = starts[line + 1] - 1
-            var lo = 0, hi = colors.count
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                if colors[mid].range.upperBound <= start { lo = mid + 1 } else { hi = mid }
-            }
-            var result: [SyntaxHighlight] = []
-            for color in colors[lo...] {
-                if color.range.lowerBound >= end { break }
-                let a = max(start, color.range.lowerBound), b = min(end, color.range.upperBound)
-                if a < b { result.append(SyntaxHighlight(range: (a - start)..<(b - start), paint: color.paint)) }
-            }
-            return result
-        }
-    }
-
-    let version = UUID()
-    private let lock = NSLock()
-    private var chunks: [Key: Chunk] = [:]
-    private var sideRows: [HunkSide: [Int]] = [:]
-    private static let chunkSize = 128
-
-    func highlights(file: Int, diff: FileDiff, side: DiffSide, line: UInt32, language: String?,
-                    highlighter: SyntaxHighlighter) -> [SyntaxHighlight] {
-        if highlighter.isBuiltin && language.map(Syntax.known) != true { return [] }
-        let offset = max(0, Int(line) - 1)
-        let key = Key(file: file, side: side, chunk: offset / Self.chunkSize, highlighter: Data(highlighter.id.utf8))
-        let chunk: Chunk
-        if let cached = lock.withLock({ chunks[key] }) {
-            chunk = cached
-        } else {
-            // Highlight outside the lock: a custom highlighter may call back into the app.
-            let (text, starts) = source(file: file, diff: diff, side: side, firstLine: key.chunk * Self.chunkSize + 1)
-            let computed = Chunk(starts: starts, colors: highlighter.highlight(language: language, code: text))
-            chunk = lock.withLock {
-                if let cached = chunks[key] { return cached }
-                if chunks.count > 512 { chunks.removeAll(keepingCapacity: true) }
-                chunks[key] = computed
-                return computed
-            }
-        }
-        return chunk.highlights(line: offset % Self.chunkSize)
-    }
-
-    private func source(file: Int, diff: FileDiff, side: DiffSide, firstLine: Int) -> (String, [Int]) {
-        let hunks = diff.hunks
-        var h = 0, hi = hunks.count
-        while h < hi {
-            let mid = h + (hi - h) / 2
-            if hunks[mid].lineRange(on: side).upperBound <= firstLine { h = mid + 1 } else { hi = mid }
-        }
-        var rows: [Int]?
-        var text = ""
-        var starts: [Int] = []
-        starts.reserveCapacity(Self.chunkSize + 1)
-        for n in firstLine..<(firstLine + Self.chunkSize) {
-            starts.append(text.utf8.count)
-            while h < hunks.count && hunks[h].lineRange(on: side).upperBound <= n {
-                h += 1
-                rows = nil
-            }
-            if h < hunks.count, hunks[h].lineRange(on: side).contains(n) {
-                let hunk = hunks[h]
-                let positions = rows ?? lock.withLock {
-                    let key = HunkSide(file: file, hunk: h, side: side)
-                    if let existing = sideRows[key] { return existing }
-                    let positions = hunk.lines.indices.filter { hunk.lines[$0].lineNumber(for: side) != nil }
-                    sideRows[key] = positions
-                    return positions
-                }
-                rows = positions
-                let i = n - hunk.lineRange(on: side).lowerBound
-                if positions.indices.contains(i) { text += hunk.lines[positions[i]].text }
-            } else if let source = diff.source {
-                let old = h == 0 ? 1 : hunks[h - 1].lineRange(on: .old).upperBound
-                let new = h == 0 ? 1 : hunks[h - 1].lineRange(on: .new).upperBound
-                let delta = n - (side == .old ? old : new)
-                if source.oldLines.indices.contains(old + delta - 1) {
-                    text += source.oldLines[old + delta - 1]
-                } else if source.newLines.indices.contains(new + delta - 1) {
-                    text += source.newLines[new + delta - 1]
-                }
-            }
-            text.append("\n")
-        }
-        starts.append(text.utf8.count)
-        return (text, starts)
-    }
-}
-
 private struct DiffRowStyle: Equatable {
     let kit: Kit
     let look: DiffLook
+    let syntaxTheme: SyntaxTheme
+    let codeFont: TextStyle
+    let labelsVersion: UInt64
     let highlighter: Data
     let highlightVersion: UUID
     let pixelScale: Float
@@ -1739,16 +1891,36 @@ private struct DiffRowAppearance: Equatable {
     let styleVersion: UUID
     let indexVersion: UUID
     let selected: Bool
+    let canCommentOld: Bool
+    let canCommentNew: Bool
     let position: Int
     let count: Int
+}
+
+private final class DiffLineHeightBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Float = DiffLayout.lineHeight
+
+    func get() -> Float {
+        lock.withLock { value }
+    }
+
+    func set(_ h: Float) {
+        lock.withLock { value = h > 0 ? h : DiffLayout.lineHeight }
+    }
 }
 
 // A structural edit replaces the cache on that DiffState value. Unedited copies, scrolls,
 // selections, and alternate-mode views can share their immutable row indexes.
 private final class DiffRowCache: @unchecked Sendable {
+    private struct WidthKey: Hashable {
+        let tabSize: Int
+        let advanceBits: UInt32
+    }
+
     private let lock = NSLock()
     private var byMode: [DiffMode: DiffRowIndex] = [:]
-    private var widthsByTabSize: [Int: Float] = [:]
+    private var widthsByKey: [WidthKey: Float] = [:]
 
     private var lastStyle: (value: DiffRowStyle, version: UUID)?
 
@@ -1761,15 +1933,16 @@ private final class DiffRowCache: @unchecked Sendable {
         }
     }
 
-    func contentWidth(for state: DiffState, index: DiffRowIndex, tabSize: Int) -> Float {
+    func contentWidth(for state: DiffState, index: DiffRowIndex, tabSize: Int, advance: Float = DiffLayout.columnAdvance) -> Float {
+        let key = WidthKey(tabSize: tabSize, advanceBits: advance.bitPattern)
         lock.lock()
         defer { lock.unlock() }
-        if let width = widthsByTabSize[tabSize] { return width }
+        if let width = widthsByKey[key] { return width }
         let digits = index.sections.lazy.map(\.digits).max() ?? 3
         let columns = state.files.lazy.map { $0.textColumns(tabSize: tabSize) }.max() ?? 0
-        let width = DiffLayout.barWidth + 2 * DiffLayout.numberWidth(digits)
-            + Float(columns) * DiffLayout.columnAdvance + DiffLayout.codeLeading + DiffLayout.codeTrailing
-        widthsByTabSize[tabSize] = width
+        let width = DiffLayout.barWidth + 2 * DiffLayout.numberWidth(digits, advance: advance)
+            + Float(columns) * advance + DiffLayout.codeLeading + DiffLayout.codeTrailing
+        widthsByKey[key] = width
         return width
     }
 
@@ -1811,39 +1984,58 @@ fileprivate struct DiffRowIndex: Sendable {
     var hunks: [Int] = []
 
     // Reveal a whole number of preceding model rows, as in Rune's reveal_below_header.
-    func anchorBelowHeader(for row: Int) -> Int {
-        var top = row
+    func anchorBelowHeader(for row: Int, lineHeight: Float = DiffLayout.lineHeight) -> Int {
+        guard !entries.isEmpty else { return 0 }
+        var top = min(max(0, row), entries.count - 1)
         var room: Float = 0
         while top > 0 && room < DiffLayout.headerHeight {
             if case .header = entries[top].kind { break }
             top -= 1
-            room += estimatedHeight(at: top)
+            room += estimatedHeight(at: top, lineHeight: lineHeight)
         }
         return top
     }
 
-    func estimatedHeight(at row: Int) -> Float {
+    func estimatedHeight(at row: Int, lineHeight: Float = DiffLayout.lineHeight) -> Float {
+        guard entries.indices.contains(row) else { return lineHeight }
         let entry = entries[row]
         switch entry.kind {
         case .header: return DiffLayout.headerHeight
         case .empty, .binary: return DiffLayout.noteHeight
-        case .line(let local): return sections[entry.file].rows[local].baseHeight
+        case .line(let local):
+            guard sections.indices.contains(entry.file),
+                  sections[entry.file].rows.indices.contains(local) else { return lineHeight }
+            let model = sections[entry.file].rows[local]
+            switch model {
+            case .unified, .splitPair, .splitOnly:
+                return lineHeight
+            case .gap, .annotation, .splitAnnotations:
+                return model.baseHeight
+            }
         }
     }
 
     init(_ state: DiffState) {
         var estimatedTop: Float = 0
         let annotations = Dictionary(grouping: state.annotations, by: { $0.file })
+        var seenKeys: [String: Int] = [:]
+
+        func deduplicatedKey(_ base: String) -> String {
+            let count = seenKeys[base, default: 0] + 1
+            seenKeys[base] = count
+            return count == 1 ? base : "\(base)#\(count - 1)"
+        }
+
         for (file, diff) in state.files.enumerated() {
             let prefix = "df\(file)"
             let first = entries.count
-            entries.append(Entry(file: file, kind: .header, key: prefix))
+            entries.append(Entry(file: file, kind: .header, key: deduplicatedKey(prefix)))
             let bodyStart = entries.count
             var hunkRows: [Int] = []
             let rows = state.makeRows(file: file, annotations: annotations[file] ?? [], hunkRows: &hunkRows)
             var lineIndex: [DiffLineRef: Int] = [:]
             if rows.isEmpty && !state.collapsed(file: file) {
-                entries.append(Entry(file: file, kind: diff.isBinary ? .binary : .empty, key: "\(prefix).note"))
+                entries.append(Entry(file: file, kind: diff.isBinary ? .binary : .empty, key: deduplicatedKey("\(prefix).note")))
             }
             for (i, row) in rows.enumerated() {
                 let suffix: String
@@ -1853,9 +2045,9 @@ fileprivate struct DiffRowIndex: Sendable {
                 }
                 func lineKey(_ line: DiffLine) -> String {
                     switch line.kind {
-                    case .addition: "n\(line.newNumber ?? 0)"
-                    case .deletion: "o\(line.oldNumber ?? 0)"
-                    case .context: "c\(line.oldNumber ?? 0)"
+                    case .addition: "n\(line.newLine ?? 0)"
+                    case .deletion: "o\(line.oldLine ?? 0)"
+                    case .context: "c\(line.oldLine ?? 0)"
                     }
                 }
                 switch row {
@@ -1870,11 +2062,16 @@ fileprivate struct DiffRowIndex: Sendable {
                     indexLine(new)
                     suffix = lineKey(old)
                 }
-                entries.append(Entry(file: file, kind: .line(i), key: "\(prefix).\(suffix)"))
+                entries.append(Entry(file: file, kind: .line(i), key: deduplicatedKey("\(prefix).\(suffix)")))
             }
-            hunks.append(contentsOf: hunkRows.map { bodyStart + $0 })
+            for local in hunkRows {
+                let global = bodyStart + local
+                if entries.indices.contains(global) {
+                    hunks.append(global)
+                }
+            }
             withoutHeaders.append(contentsOf: entries[bodyStart...])
-            let digits = diff.columns
+            let digits = max(3, diff.columns)
             sections.append(Section(rows: rows, first: first, lineIndex: lineIndex, estimatedTop: estimatedTop, digits: digits,
                                     additions: diff.additionsCount, deletions: diff.deletionsCount))
             estimatedTop += DiffLayout.headerHeight
@@ -1944,21 +2141,128 @@ public struct DiffState: Sendable, Equatable {
     }
     internal var notifiedVisibleFile: Int?
     private var highlighterRevision: UInt64 = 0
-    private var highlightCache = DiffHighlightCache()
+    internal var highlightCache = DiffHighlightCache()
     fileprivate var highlightVersion: UUID { highlightCache.version }
+    private var lineHeightBox = DiffLineHeightBox()
+
+    /// The height `DiffView` draws a code line at, so row estimates match what it lays out (`DiffState::set_line_height`).
+    public func setLineHeight(_ height: Float) {
+        lineHeightBox.set(height)
+    }
+
+    /// Current code-line height estimate used by row navigation (`DiffState::line_h`).
+    public var currentLineHeight: Float {
+        lineHeightBox.get()
+    }
+
+    /// Digit columns needed for line numbers in `file` (at least 3) (`DiffState::digits`).
+    public func digits(file: Int = 0) -> Int {
+        guard files.indices.contains(file) else { return 3 }
+        return max(3, files[file].columns)
+    }
+
+    /// Virtual row keys across all files in the current mode (guaranteed unique).
+    internal var allRowKeys: [String] {
+        rowIndex.entries.map(\.key)
+    }
+
+    /// Line `n` (1-based) of `side` of `file`, from its whole text, its hunks, or an unchanged gap (`DiffState::side_line`).
+    public func sideLine(file: Int, side: DiffSide, line n: UInt32) -> String? {
+        guard files.indices.contains(file), n > 0 else { return nil }
+        let diff = files[file]
+        if let text = diff.sideTextLine(side: side, line: n) {
+            return text
+        }
+        let hunks = diff.hunks
+        func lineIn(_ hIdx: Int) -> String? {
+            guard hunks.indices.contains(hIdx) else { return nil }
+            let hunk = hunks[hIdx]
+            let first = hunk.firstU64(on: side)
+            guard UInt64(n) >= first else { return nil }
+            let off = UInt64(n) - first
+            guard off < UInt64(Int.max) else { return nil }
+            let positions = highlightCache.sideRowIndices(file: file, hunkIndex: hIdx, hunk: hunk, side: side)
+            let idx = Int(off)
+            guard positions.indices.contains(idx) else { return nil }
+            let lineIdx = positions[idx]
+            guard hunk.lines.indices.contains(lineIdx) else { return nil }
+            return hunk.lines[lineIdx].text
+        }
+        let n64 = UInt64(n)
+        var lo = 0
+        var hi = hunks.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if hunks[mid].endU64(on: side) <= n64 { lo = mid + 1 } else { hi = mid }
+        }
+        if let text = lineIn(lo) {
+            return text
+        }
+        if !highlightCache.hunksOrdered(file: file, diff: diff, side: side) {
+            for idx in hunks.indices {
+                if let text = lineIn(idx) {
+                    return text
+                }
+            }
+        }
+        let baseGaps = Self.baseGaps(for: diff)
+        guard baseGaps.indices.contains(lo) else { return nil }
+        let g = baseGaps[lo]
+        let start = side == .old ? g.old : g.new
+        guard n >= start else { return nil }
+        let off = n - start
+        if let len = g.len, off >= len {
+            return nil
+        }
+        let (oLine, oOverflow) = g.old.addingReportingOverflow(off)
+        let (nLine, nOverflow) = g.new.addingReportingOverflow(off)
+        guard !oOverflow && !nOverflow else { return nil }
+        return diff.contextLine(old: oLine, new: nLine)
+    }
 
     func highlights(file: Int, side: DiffSide, line: UInt32, using highlighter: SyntaxHighlighter? = nil) -> [SyntaxHighlight] {
+        guard files.indices.contains(file), line > 0 else { return [] }
+        let diff = files[file]
+        return highlightCache.highlights(
+            file: file,
+            diff: diff,
+            side: side,
+            line: line,
+            language: diff.language,
+            highlighter: highlighter ?? self.highlighter
+        ) { m in
+            sideLine(file: file, side: side, line: m)
+        }
+    }
+
+    /// Colour-only highlights of `text` at line `n` of `side` of `file` (`DiffState::highlights_for`).
+    /// Uses the cached chunk when `sideLine` holds `text`, and highlights `text` alone when
+    /// colliding or saturated line numbers map `n` to a different line.
+    func highlightsFor(
+        file: Int,
+        side: DiffSide,
+        line n: UInt32,
+        text: String,
+        using highlighter: SyntaxHighlighter? = nil
+    ) -> [SyntaxHighlight] {
+        if n > 0 && sideLine(file: file, side: side, line: n) == text {
+            return highlights(file: file, side: side, line: n, using: highlighter)
+        }
         guard files.indices.contains(file) else { return [] }
         let diff = files[file]
-        return highlightCache.highlights(file: file, diff: diff, side: side, line: line,
-                                         language: diff.language, highlighter: highlighter ?? self.highlighter)
+        let resolved = highlighter ?? self.highlighter
+        let lang = diff.language
+        if resolved.isBuiltin && lang.map(Syntax.known) != true {
+            return []
+        }
+        return resolved.highlight(language: lang, code: text)
     }
 
     private var rowCache = DiffRowCache()
     fileprivate func styleVersion(for style: DiffRowStyle) -> UUID { rowCache.styleVersion(for: style) }
     fileprivate var rowIndex: DiffRowIndex { rowCache.index(for: self) }
-    fileprivate func contentWidth(index: DiffRowIndex, tabSize: Int) -> Float {
-        rowCache.contentWidth(for: self, index: index, tabSize: tabSize)
+    fileprivate func contentWidth(index: DiffRowIndex, tabSize: Int, advance: Float = DiffLayout.columnAdvance) -> Float {
+        rowCache.contentWidth(for: self, index: index, tabSize: tabSize, advance: advance)
     }
     fileprivate var stickyFile: Int?
     fileprivate var firstVisibleRow: Int?
@@ -2074,11 +2378,22 @@ public struct DiffState: Sendable, Equatable {
         guard files.indices.contains(file), ui.indices.contains(file) else { return }
         guard ui[file].collapsed != collapsed else { return }
         ui[file].collapsed = collapsed
+        if collapsed && stickyFile == file {
+            stickyFile = nil
+        }
         invalidateRows()
     }
 
     public mutating func setMode(_ mode: DiffMode) {
         self.mode = mode
+    }
+
+    public mutating func setWrap(_ wrap: Bool) {
+        self.wrap = wrap
+    }
+
+    public mutating func setSelection(_ range: DiffLineRange?) {
+        select(range)
     }
 
     /// In split mode, returns the sole side `file` shows across the whole width when added or deleted (`DiffState::single_column`).
@@ -2125,18 +2440,23 @@ public struct DiffState: Sendable, Equatable {
 
         var exp = ui[file].expansions[gapIndex, default: GapExpansion()]
         let last = (gapIndex == fileDiff.hunks.count)
+        @inline(__always)
+        func saturatingAdd(_ a: Int, _ b: Int) -> Int {
+            let (sum, ovf) = a.addingReportingOverflow(b)
+            return ovf ? Int.max : sum
+        }
         switch direction {
         case .all:
-            exp.top += remaining
+            exp.top = saturatingAdd(exp.top, remaining)
         case .up:
             if last {
-                exp.top += min(DiffLayout.expandStep, remaining)
+                exp.top = saturatingAdd(exp.top, min(DiffLayout.expandStep, remaining))
             } else {
                 // Gap 0 and middle gaps expand bottom edge upward toward hunk above
-                exp.bottom += min(DiffLayout.expandStep, remaining)
+                exp.bottom = saturatingAdd(exp.bottom, min(DiffLayout.expandStep, remaining))
             }
         case .down:
-            exp.top += min(DiffLayout.expandStep, remaining)
+            exp.top = saturatingAdd(exp.top, min(DiffLayout.expandStep, remaining))
         }
         ui[file].expansions[gapIndex] = exp
         invalidateRows()
@@ -2189,7 +2509,17 @@ public struct DiffState: Sendable, Equatable {
     private func selectedText(_ selection: DiffLineRange, side: DiffSide) -> String? {
         guard let interval = selectedRows(selection) else { return nil }
         let rows = rowIndex.sections[selection.file].rows
-        return rows[interval].compactMap { $0.line(on: side)?.text }.joined(separator: "\n")
+        var out: [String] = []
+        for idx in interval {
+            guard rows.indices.contains(idx), let line = rows[idx].line(on: side) else { continue }
+            if line.kind == .context, let n = line.lineNumber(for: side),
+               let sideText = sideLine(file: selection.file, side: side, line: n) {
+                out.append(sideText)
+            } else {
+                out.append(line.text)
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     /// Copies selected lines, or the visible file when there is no selection.
@@ -2243,9 +2573,10 @@ public struct DiffState: Sendable, Equatable {
         if collapsed(file: file) { setCollapsed(file: file, false) }
         if rowIndex.sections[file].lineIndex[at] == nil {
             for gap in computeGaps(file: file) {
-                let start = (at.side == .old) ? gap.oldStart : gap.newStart
-                let end = (at.side == .old) ? gap.oldEnd : gap.newEnd
-                if (start..<end).contains(Int(at.line)) {
+                let start = UInt64(max(0, (at.side == .old) ? gap.oldStart : gap.newStart))
+                let end = UInt64(max(0, (at.side == .old) ? gap.oldEnd : gap.newEnd))
+                let target = UInt64(at.line)
+                if target >= start && target < end {
                     expand(file: file, gapIndex: gap.index, direction: .all)
                     break
                 }
@@ -2257,12 +2588,35 @@ public struct DiffState: Sendable, Equatable {
         }
     }
 
+    /// The global virtual row reached by moving `dy` points vertically from the top of row `from` (`DiffState::row_from`).
+    public func rowFrom(_ from: Int, dy: Float) -> Int? {
+        let index = rowIndex
+        guard !index.entries.isEmpty, from >= 0 else { return nil }
+        let lineH = currentLineHeight
+        var r = min(from, index.entries.count - 1)
+        var y = dy
+        while y < 0 && r > 0 {
+            r -= 1
+            y += index.estimatedHeight(at: r, lineHeight: lineH)
+        }
+        while r + 1 < index.entries.count {
+            let h = index.estimatedHeight(at: r, lineHeight: lineH)
+            if y < h { break }
+            y -= h
+            r += 1
+        }
+        return r
+    }
+
     private mutating func reveal(_ row: Int, belowHeader: Bool, keyPrefix: String, tx: inout Tx) {
         let index = rowIndex
+        guard index.entries.indices.contains(row) else { return }
+        let lineH = currentLineHeight
         if hasScrollableHeader, files.count == 1 {
             // `DiffState::reveal_at_top` approaches from below so the target lands at the top.
             if let last = index.entries.last { tx.scrollIntoView("\(keyPrefix)-\(last.key)") }
-            let top = belowHeader ? index.anchorBelowHeader(for: row) : row
+            let top = belowHeader ? index.anchorBelowHeader(for: row, lineHeight: lineH) : row
+            guard index.entries.indices.contains(top) else { return }
             tx.scrollIntoView("\(keyPrefix)-\(index.entries[top].key)")
         } else {
             let offset = belowHeader && hasScrollableHeader ? DiffLayout.headerHeight : 0
@@ -2274,12 +2628,14 @@ public struct DiffState: Sendable, Equatable {
 
     private func navigationPosition() -> Int {
         guard let firstVisibleRow else { return navigationRow ?? 0 }
-        var row = min(firstVisibleRow, max(0, rowIndex.entries.count - 1))
+        let index = rowIndex
+        guard !index.entries.isEmpty else { return 0 }
+        var row = min(firstVisibleRow, max(0, index.entries.count - 1))
         if stickyFile != nil {
             var height: Float = 0
-            let index = rowIndex
+            let lineH = currentLineHeight
             while row + 1 < index.entries.count && height < DiffLayout.headerHeight {
-                height += index.estimatedHeight(at: row)
+                height += index.estimatedHeight(at: row, lineHeight: lineH)
                 row += 1
             }
         }
@@ -2290,9 +2646,10 @@ public struct DiffState: Sendable, Equatable {
     @discardableResult
     public mutating func nextHunk(forward: Bool, keyPrefix: String = "diff", tx: inout Tx) -> Bool {
         let from = navigationPosition()
-        let hunks = rowIndex.hunks
+        let index = rowIndex
+        let hunks = index.hunks
         let target = forward ? hunks.first { $0 > from } : hunks.last { $0 < from }
-        guard let target else { return false }
+        guard let target, index.entries.indices.contains(target) else { return false }
         reveal(target, belowHeader: true, keyPrefix: keyPrefix, tx: &tx)
         return true
     }
@@ -2335,98 +2692,100 @@ public struct DiffState: Sendable, Equatable {
         }
     }
 
+    private struct BaseGap {
+        let old: UInt32
+        let new: UInt32
+        let len: UInt32?
+    }
+
+    /// Unexpanded unchanged ranges before each hunk and after the last (`diff::state::layout::gaps`).
+    private static func baseGaps(for diff: FileDiff) -> [BaseGap] {
+        var out: [BaseGap] = []
+        out.reserveCapacity(diff.hunks.count + 1)
+        let maxEnd = diff.oldLen().map { UInt64($0) + 1 }
+        @inline(__always)
+        func clampU32(_ v: UInt64) -> UInt32 {
+            UInt32(min(v, UInt64(UInt32.max)))
+        }
+        var old: UInt64 = 1
+        var new: UInt64 = 1
+        for h in diff.hunks {
+            let first = h.firstU64(on: .old)
+            let target = maxEnd.map { min(first, $0) } ?? first
+            let len = target > old ? target - old : 0
+            out.append(BaseGap(old: clampU32(old), new: clampU32(new), len: clampU32(len)))
+            old = h.endU64(on: .old)
+            new = h.endU64(on: .new)
+        }
+        let trailingLen: UInt32? = if diff.hunks.isEmpty {
+            0
+        } else {
+            maxEnd.map { limit in clampU32(limit > old ? limit - old : 0) }
+        }
+        out.append(BaseGap(old: clampU32(old), new: clampU32(new), len: trailingLen))
+        return out
+    }
+
     /// Returns gap descriptors for `file` accounting for expansions so far.
     public func computeGaps(file: Int = 0) -> [DiffGap] {
         guard files.indices.contains(file) else { return [] }
         let targetDiff = files[file]
         guard !targetDiff.hunks.isEmpty else { return [] }
         let expansions = ui.indices.contains(file) ? ui[file].expansions : [:]
+        let rawGaps = Self.baseGaps(for: targetDiff)
         var gaps: [DiffGap] = []
-        let hunks = targetDiff.hunks
 
-        // Leading gap (index 0) before hunk 0
-        let exp0 = expansions[0, default: GapExpansion()]
-        let leadingOldEnd = max(1, hunks[0].oldStart - exp0.bottom)
-        let leadingNewEnd = max(1, hunks[0].newStart - exp0.bottom)
-        if leadingOldEnd > 1 + exp0.top || leadingNewEnd > 1 + exp0.top {
+        for (idx, raw) in rawGaps.enumerated() {
+            guard let totalLen = raw.len, totalLen > 0 else { continue }
+            let exp = expansions[idx, default: GapExpansion()]
+            let total64 = UInt64(totalLen)
+            let top64 = min(total64, UInt64(max(0, exp.top)))
+            let bottom64 = min(total64 - top64, UInt64(max(0, exp.bottom)))
+            let remaining = total64 - top64 - bottom64
+            guard remaining > 0 else { continue }
+            let oStart = min(UInt64(UInt32.max), UInt64(raw.old) &+ top64)
+            let nStart = min(UInt64(UInt32.max), UInt64(raw.new) &+ top64)
+            let oEnd = min(UInt64(UInt32.max), oStart &+ remaining)
+            let nEnd = min(UInt64(UInt32.max), nStart &+ remaining)
             gaps.append(DiffGap(
-                index: 0,
-                oldStart: 1 + exp0.top,
-                oldEnd: leadingOldEnd,
-                newStart: 1 + exp0.top,
-                newEnd: leadingNewEnd,
-                atStart: true,
-                atEnd: false
+                index: idx,
+                oldStart: Int(clamping: oStart),
+                oldEnd: Int(clamping: oEnd),
+                newStart: Int(clamping: nStart),
+                newEnd: Int(clamping: nEnd),
+                atStart: idx == 0,
+                atEnd: idx == targetDiff.hunks.count
             ))
-        }
-
-        // Between consecutive hunks (index k + 1)
-        for k in 0..<(hunks.count - 1) {
-            let prev = hunks[k]
-            let next = hunks[k + 1]
-            let idx = k + 1
-            let exp = expansions[idx, default: GapExpansion()]
-            let oStart = prev.oldStart + prev.oldCount + exp.top
-            let oEnd = next.oldStart - exp.bottom
-            let nStart = prev.newStart + prev.newCount + exp.top
-            let nEnd = next.newStart - exp.bottom
-            if oEnd > oStart || nEnd > nStart {
-                gaps.append(DiffGap(
-                    index: idx,
-                    oldStart: oStart,
-                    oldEnd: max(oStart, oEnd),
-                    newStart: nStart,
-                    newEnd: max(nStart, nEnd),
-                    atStart: false,
-                    atEnd: false
-                ))
-            }
-        }
-
-        // Trailing gap (index hunks.count) if source has trailing lines
-        if let src = targetDiff.source, let last = hunks.last {
-            let idx = hunks.count
-            let exp = expansions[idx, default: GapExpansion()]
-            let oStart = last.oldStart + last.oldCount + exp.top
-            let oEnd = src.oldLines.count + 1 - exp.bottom
-            let nStart = last.newStart + last.newCount + exp.top
-            let nEnd = src.newLines.count + 1 - exp.bottom
-            if oEnd > oStart || nEnd > nStart {
-                gaps.append(DiffGap(
-                    index: idx,
-                    oldStart: oStart,
-                    oldEnd: max(oStart, oEnd),
-                    newStart: nStart,
-                    newEnd: max(nStart, nEnd),
-                    atStart: false,
-                    atEnd: true
-                ))
-            }
         }
         return gaps
     }
 
     private func contextLinesFromSource(
         file: Int,
-        oldStart1: Int,
-        newStart1: Int,
+        oldStart1: UInt64,
+        newStart1: UInt64,
         count: Int
     ) -> [DiffLine] {
         guard files.indices.contains(file), count > 0, let src = files[file].source else { return [] }
         var out: [DiffLine] = []
         out.reserveCapacity(count)
         for i in 0..<count {
-            let oNum = oldStart1 + i
-            let nNum = newStart1 + i
+            let oNum64 = oldStart1 &+ UInt64(i)
+            let nNum64 = newStart1 &+ UInt64(i)
             let text: String
-            if oNum >= 1 && oNum <= src.oldLines.count {
-                text = src.oldLines[oNum - 1]
-            } else if nNum >= 1 && nNum <= src.newLines.count {
-                text = src.newLines[nNum - 1]
+            if oNum64 >= 1 && oNum64 <= UInt64(src.oldLines.count) {
+                text = src.oldLines[Int(oNum64 - 1)]
+            } else if nNum64 >= 1 && nNum64 <= UInt64(src.newLines.count) {
+                text = src.newLines[Int(nNum64 - 1)]
             } else {
                 continue
             }
-            out.append(DiffLine(kind: .context, oldNumber: oNum, newNumber: nNum, text: text))
+            out.append(DiffLine(
+                kind: .context,
+                oldNumber: Int(clamping: min(UInt64(UInt32.max), oNum64)),
+                newNumber: Int(clamping: min(UInt64(UInt32.max), nNum64)),
+                text: text
+            ))
         }
         return out
     }
@@ -2437,23 +2796,39 @@ public struct DiffState: Sendable, Equatable {
         let targetDiff = files[file]
         guard !targetDiff.hunks.isEmpty else { return [] }
         let hunks = targetDiff.hunks
+        let rawGaps = Self.baseGaps(for: targetDiff)
         let expansions = ui.indices.contains(file) ? ui[file].expansions : [:]
         var result: [DiffHunk] = []
         for (k, h) in hunks.enumerated() {
             var lines = h.lines
             // Prepend expanded bottom of gap `k` (and top of gap 0 when .all opened it) above this hunk
             let gapAbove = expansions[k, default: GapExpansion()]
-            if (gapAbove.bottom > 0 || (k == 0 && gapAbove.top > 0)), targetDiff.source != nil {
-                let prevEndOld = (k == 0) ? 1 : (hunks[k - 1].oldStart + hunks[k - 1].oldCount)
-                let avail = max(0, h.oldStart - prevEndOld)
-                let wanted = (k == 0) ? (gapAbove.bottom + gapAbove.top) : gapAbove.bottom
-                let take = min(avail, wanted)
-                if take > 0 {
+            if (gapAbove.bottom > 0 || (k == 0 && gapAbove.top > 0)),
+               targetDiff.source != nil,
+               rawGaps.indices.contains(k),
+               let availU32 = rawGaps[k].len, availU32 > 0 {
+                let raw = rawGaps[k]
+                let avail = UInt64(availU32)
+                let top = min(avail, UInt64(max(0, gapAbove.top)))
+                let bottom = min(avail - top, UInt64(max(0, gapAbove.bottom)))
+                let take64: UInt64
+                let oldStart1: UInt64
+                let newStart1: UInt64
+                if k == 0 {
+                    take64 = min(avail, top &+ bottom)
+                    oldStart1 = UInt64(raw.old) &+ (avail - take64)
+                    newStart1 = UInt64(raw.new) &+ (avail - take64)
+                } else {
+                    take64 = bottom
+                    oldStart1 = UInt64(raw.old) &+ (avail - take64)
+                    newStart1 = UInt64(raw.new) &+ (avail - take64)
+                }
+                if take64 > 0, take64 <= UInt64(Int.max) {
                     let pre = contextLinesFromSource(
                         file: file,
-                        oldStart1: h.oldStart - take,
-                        newStart1: h.newStart - take,
-                        count: take
+                        oldStart1: oldStart1,
+                        newStart1: newStart1,
+                        count: Int(take64)
                     )
                     lines = pre + lines.map { original in
                         var line = original
@@ -2465,16 +2840,18 @@ public struct DiffState: Sendable, Equatable {
 
             // Append expanded top of gap `k + 1` below this hunk
             let gapBelow = expansions[k + 1, default: GapExpansion()]
-            if gapBelow.top > 0, let src = targetDiff.source {
-                let nextOldStart = (k + 1 < hunks.count) ? hunks[k + 1].oldStart : (src.oldLines.count + 1)
-                let avail = max(0, nextOldStart - (h.oldStart + h.oldCount))
-                let topTake = min(avail, gapBelow.top)
-                if topTake > 0 {
+            if gapBelow.top > 0,
+               targetDiff.source != nil,
+               rawGaps.indices.contains(k + 1),
+               let availU32 = rawGaps[k + 1].len, availU32 > 0 {
+                let raw = rawGaps[k + 1]
+                let topTake64 = min(UInt64(availU32), UInt64(max(0, gapBelow.top)))
+                if topTake64 > 0, topTake64 <= UInt64(Int.max) {
                     let post = contextLinesFromSource(
                         file: file,
-                        oldStart1: h.oldStart + h.oldCount,
-                        newStart1: h.newStart + h.newCount,
-                        count: topTake
+                        oldStart1: UInt64(raw.old),
+                        newStart1: UInt64(raw.new),
+                        count: Int(topTake64)
                     )
                     lines.append(contentsOf: post)
                 }
@@ -2531,7 +2908,7 @@ public struct DiffState: Sendable, Equatable {
         }
 
         for (k, h) in hunks.enumerated() {
-            hunkRows.append(k == 0 ? 0 : out.count)
+            let beforeHunk = out.count
             if k > 0, let g = gapByIndex[k] {
                 out.append(.gap(g))
             }
@@ -2563,6 +2940,9 @@ public struct DiffState: Sendable, Equatable {
                         appendAnnotations(forOld: l.oldLine, new: l.newLine)
                     }
                 }
+            }
+            if out.count > beforeHunk {
+                hunkRows.append(k == 0 ? 0 : beforeHunk)
             }
         }
 
@@ -2732,9 +3112,15 @@ public struct DiffLook: Sendable, Equatable {
     }
 }
 
+private enum DiffScrollBar: Sendable, Equatable {
+    case none
+    case kit
+    case styled(KitScrollBarStyle)
+}
+
 /// Virtualized, syntax-highlighted, interactive diff viewer (`crate::diff::view::DiffView`).
 public struct DiffView<State>: Sendable {
-    public let key: String
+    public var key: String
     public let kit: Kit
     public let get: @Sendable (State) -> DiffState
     public let set: @Sendable (inout State, DiffState) -> Void
@@ -2744,16 +3130,22 @@ public struct DiffView<State>: Sendable {
     }
     private var hasCustomHighlighter: Bool = false
     public var forcedMode: DiffMode?
+    public var customSyntaxTheme: SyntaxTheme?
+    public var customCodeFont: TextStyle?
+    private var scrollBarMode: DiffScrollBar = .none
+    public var labelsHandler: DiffLabelsFn?
     public var onCopyHandler: (@Sendable (inout State, String, inout Tx) -> Void)?
     public var onSelectHandler: (@Sendable (inout State, DiffLineRange?, inout Tx) -> Void)?
     public var onLineClickHandler: (@Sendable (inout State, DiffLineRef, inout Tx) -> Void)?
     public var onCommentHandler: (@Sendable (inout State, DiffLineRange, inout Tx) -> Void)?
+    public var commentFilterHandler: (@Sendable (Int, DiffLineRef) -> Bool)?
     public var onVisibleFileHandler: (@Sendable (inout State, Int) -> Void)?
     public var annotationBuilder: (@Sendable (State, DiffAnnotation) -> El<State>)?
+    public var fileHeaderBuilder: (@Sendable (State, Int, Bool) -> El<State>)?
     public var headerActionsBuilder: (@Sendable (State, Int) -> El<State>)?
 
     public init(
-        key: String,
+        key: String = "diff",
         kit: Kit,
         get: @escaping @Sendable (State) -> DiffState,
         set: @escaping @Sendable (inout State, DiffState) -> Void
@@ -2767,7 +3159,7 @@ public struct DiffView<State>: Sendable {
     }
 
     public init(
-        key: String,
+        key: String = "diff",
         kit: Kit,
         state keyPath: WritableKeyPath<State, DiffState> & Sendable
     ) {
@@ -2779,6 +3171,7 @@ public struct DiffView<State>: Sendable {
         )
     }
 
+    public func key(_ key: String) -> Self { var c = self; c.key = key; return c }
     public func mode(_ mode: DiffMode) -> Self { var c = self; c.forcedMode = mode; return c }
     public func foldRow(_ row: DiffFoldRow) -> Self { var c = self; c.look.foldRow = row; return c }
     public func showHeader(_ show: Bool) -> Self { var c = self; c.look.showHeader = show; return c }
@@ -2791,6 +3184,49 @@ public struct DiffView<State>: Sendable {
         c.highlighter = hl
         return c
     }
+
+    /// Override the syntax highlighting palette (by default `SyntaxTheme.fromKit(kit)`) (`DiffView::syntax_theme`).
+    public func syntaxTheme(_ theme: SyntaxTheme) -> Self {
+        var c = self
+        c.customSyntaxTheme = theme
+        return c
+    }
+
+    /// The face code and line numbers draw in (`DiffView::code_font`).
+    /// Each code line is the font's line height tall (`ceil(1.25 * size)` when `lineHeight <= 0`),
+    /// and a column is `0.6 * size` wide.
+    public func codeFont(_ font: TextStyle) -> Self {
+        var c = self
+        c.customCodeFont = font
+        return c
+    }
+
+    /// Localise or rename every visible and accessible string `DiffView` emits (`DiffView::labels`).
+    /// Returning `nil` or a blank string keeps the default English text.
+    public func labels(_ fn: @escaping DiffLabelsFn) -> Self {
+        var c = self
+        c.labelsHandler = fn
+        return c
+    }
+
+    /// Draws kit scroll bars on the diff's viewport when `on` is true (`DiffView::scroll_bar`).
+    /// In unwrapped unified mode, both vertical and horizontal bars are attached; when lines wrap
+    /// (or in `DiffMode.split`), only a vertical bar is attached. Off by default.
+    public func scrollBar(_ on: Bool = true) -> Self {
+        var c = self
+        c.scrollBarMode = on ? .kit : .none
+        return c
+    }
+
+    /// Draws scroll bars on the diff's viewport in `style` (`DiffView::scroll_bar_styled`).
+    /// In unwrapped unified mode, the vertical bar uses `style` and the horizontal bar uses
+    /// `style.horizontal()`; when lines wrap (or in `DiffMode.split`), only the vertical bar is attached.
+    public func scrollBarStyled(_ style: KitScrollBarStyle) -> Self {
+        var c = self
+        c.scrollBarMode = .styled(style)
+        return c
+    }
+
     public func onCopy(_ fn: @escaping @Sendable (inout State, String, inout Tx) -> Void) -> Self {
         var c = self; c.onCopyHandler = fn; return c
     }
@@ -2803,12 +3239,29 @@ public struct DiffView<State>: Sendable {
     public func onComment(_ fn: @escaping @Sendable (inout State, DiffLineRange, inout Tx) -> Void) -> Self {
         var c = self; c.onCommentHandler = fn; return c
     }
+
+    /// Restrict which lines show the `+` comment button (when `onComment` is set) and can invoke
+    /// it (`DiffView::comment_filter`). In `DiffMode.unified`, unchanged context lines try `.new`
+    /// first and fall back to `.old`.
+    public func commentFilter(_ fn: @escaping @Sendable (Int, DiffLineRef) -> Bool) -> Self {
+        var c = self; c.commentFilterHandler = fn; return c
+    }
+
     public func onVisibleFile(_ fn: @escaping @Sendable (inout State, Int) -> Void) -> Self {
         var c = self; c.onVisibleFileHandler = fn; return c
     }
     public func annotation(_ fn: @escaping @Sendable (State, DiffAnnotation) -> El<State>) -> Self {
         var c = self; c.annotationBuilder = fn; return c
     }
+
+    /// Replace the inner built-in file header for each file (`DiffView::file_header`).
+    /// `DiffView` keeps the 44-point header row, its heading accessible label, horizontal
+    /// left-pinning in unwrapped mode, and the sticky top header overlay. When set, `headerActions`
+    /// is ignored.
+    public func fileHeader(_ fn: @escaping @Sendable (State, Int, Bool) -> El<State>) -> Self {
+        var c = self; c.fileHeaderBuilder = fn; return c
+    }
+
     public func headerActions(_ fn: @escaping @Sendable (State, Int) -> El<State>) -> Self {
         var c = self; c.headerActionsBuilder = fn; return c
     }
@@ -2834,6 +3287,43 @@ public struct DiffView<State>: Sendable {
         fileIndex == 0 ? key : "\(key)-f\(fileIndex)"
     }
 
+    private func resolveLabel(_ label: DiffLabel) -> String {
+        DiffLabels.resolve(labelsHandler, label)
+    }
+
+    private func canComment(file: Int, at point: DiffLineRef) -> Bool {
+        guard onCommentHandler != nil else { return false }
+        return commentFilterHandler?(file, point) ?? true
+    }
+
+    private func unifiedCommentTarget(file: Int, line: DiffLine) -> DiffLineRef? {
+        guard onCommentHandler != nil else { return nil }
+        if let n = line.newLine {
+            let at = DiffLineRef(side: .new, line: n)
+            if canComment(file: file, at: at) { return at }
+        }
+        if let o = line.oldLine {
+            let at = DiffLineRef(side: .old, line: o)
+            if canComment(file: file, at: at) { return at }
+        }
+        return nil
+    }
+
+    private func commentSides(file: Int, line: DiffLine) -> (old: Bool, new: Bool) {
+        guard onCommentHandler != nil else { return (false, false) }
+        let o = line.oldLine.map { canComment(file: file, at: DiffLineRef(side: .old, line: $0)) } ?? false
+        let n = line.newLine.map { canComment(file: file, at: DiffLineRef(side: .new, line: $0)) } ?? false
+        return (o, n)
+    }
+
+    private func lineLabel(_ line: DiffLine, side: DiffSide? = nil, overrideText: String? = nil) -> String {
+        let number: UInt32 = (side == .old ? line.oldLine : side == .new ? line.newLine : nil)
+            ?? line.newLine
+            ?? line.oldLine
+            ?? 0
+        return resolveLabel(.line(kind: line.kind, number: number, text: overrideText ?? line.text))
+    }
+
     // The visual subtree may outlive this invocation of the host's view builder.
     // Resolve the lens and actions from the current invocation when an event actually fires.
     private final class RowDefinition: Sendable {
@@ -2842,6 +3332,7 @@ public struct DiffView<State>: Sendable {
         let lineClick: (@Sendable (inout State, DiffLineRef, inout Tx) -> Void)?
         let select: (@Sendable (inout State, DiffLineRange?, inout Tx) -> Void)?
         let comment: (@Sendable (inout State, DiffLineRange, inout Tx) -> Void)?
+        let commentFilter: (@Sendable (Int, DiffLineRef) -> Bool)?
 
         init(_ view: DiffView) {
             get = view.get
@@ -2849,6 +3340,7 @@ public struct DiffView<State>: Sendable {
             lineClick = view.onLineClickHandler
             select = view.onSelectHandler
             comment = view.onCommentHandler
+            commentFilter = view.commentFilterHandler
         }
     }
 
@@ -2877,8 +3369,35 @@ public struct DiffView<State>: Sendable {
 
     private func renderContainer(hostState: State?, diffState st: DiffState, cx: Cx<State>) -> El<State> {
         let k = kit
-        let syntaxTheme = SyntaxTheme.fromKit(k)
-        let lineH = DiffLayout.lineHeight * look.lineHeightMultiplier
+        let syntaxTheme = customSyntaxTheme ?? SyntaxTheme.fromKit(k)
+        let font: TextStyle
+        let baseLineH: Float
+        if let customCodeFont {
+            var resolved = customCodeFont
+            let resolvedH: Float
+            if let explicit = resolved.lineHeight, explicit > 0 {
+                resolvedH = explicit
+            } else {
+                resolvedH = (resolved.size * 1.25).rounded(.up)
+                resolved.lineHeight = resolvedH
+            }
+            font = resolved
+            baseLineH = resolvedH
+        } else {
+            font = k.ty.diffCodeFont
+            baseLineH = DiffLayout.lineHeight
+        }
+        let lineH = baseLineH * look.lineHeightMultiplier
+        let columnAdvance: Float = customCodeFont != nil ? 0.6 * font.size : DiffLayout.columnAdvance
+        let plusY: Float = max(0, (lineH - 16) / 2)
+        st.setLineHeight(lineH)
+
+        let scrollBarStyle: KitScrollBarStyle? = switch scrollBarMode {
+        case .none: nil
+        case .kit: KitScrollBarStyle.fromKit(k)
+        case .styled(let style): style
+        }
+        let labelsVersion = DiffLabels.fingerprint(labelsHandler)
 
         let addColor = k.c.success.fg
         let delColor = k.c.danger.fg
@@ -2892,6 +3411,9 @@ public struct DiffView<State>: Sendable {
             .border(1, k.c.borderMuted)
             .rounded(k.radius.md)
             .clip()
+        if scrollBarStyle != nil {
+            container = container.grow(1).minH(0)
+        }
         if look.viewportHeight == 0 && cx.viewport.y > 0 {
             container = container.maxH(cx.viewport.y)
         }
@@ -2900,9 +3422,9 @@ public struct DiffView<State>: Sendable {
         let multiple = st.files.count > 1
         let singleInteractiveHeader = st.files.count == 1 && hostState != nil && !st.collapsed(file: 0) && look.showHeader
         let inlineHeaders = singleInteractiveHeader || (multiple && look.showHeader)
-        let fixedHeader = !multiple && !inlineHeaders && look.showHeader
+        let fixedHeader = !st.files.isEmpty && !multiple && !inlineHeaders && look.showHeader
         let entries = inlineHeaders ? index.entries : index.withoutHeaders
-        let contentWidth = st.wraps ? 0 : st.contentWidth(index: index, tabSize: look.tabSize)
+        let contentWidth = st.wraps ? 0 : st.contentWidth(index: index, tabSize: look.tabSize, advance: columnAdvance)
         let bodyKey = "\(key)-body"
         let measuredWidth = cx.layoutWith(bodyKey, token: "diff-width") { $0[2] }
         let width = measuredWidth ?? max(0, cx.viewport.x - 2)
@@ -2912,12 +3434,11 @@ public struct DiffView<State>: Sendable {
                                                     addColor: addColor, delColor: delColor))
         }
 
-        if st.files.isEmpty {
-            return container.child(text("No changes").font(k.ty.caption()).color(k.c.textMuted).px(12).py(10))
+        // Preserve collapsed single-file behavior (no body mounted while collapsed).
+        if fixedHeader && entries.isEmpty {
+            return container
         }
-        if entries.isEmpty { return container }
 
-        let font = k.ty.diffCodeFont
         // At fractional DPI a flex child's intrinsic trailing edge may fall between the
         // pixels of its parent's snapped box. Keep the upstream flex layout on that grid.
         let useSingleNodeNumbers = cx.pixelScale == cx.pixelScale.rounded()
@@ -2928,7 +3449,8 @@ public struct DiffView<State>: Sendable {
             && upperLineHeight <= lineH
             && syntaxTheme.weights.allSatisfy { $0 == nil || $0 == font.weight }
 
-        let rowStyle = DiffRowStyle(kit: k, look: look,
+        let rowStyle = DiffRowStyle(kit: k, look: look, syntaxTheme: syntaxTheme, codeFont: font,
+                                    labelsVersion: labelsVersion,
                                     highlighter: Data((hasCustomHighlighter ? highlighter : st.highlighter).id.utf8),
                                     highlightVersion: st.highlightVersion, pixelScale: cx.pixelScale,
                                     wrap: st.wraps, forcedMode: forcedMode, hasComment: onCommentHandler != nil)
@@ -2936,8 +3458,16 @@ public struct DiffView<State>: Sendable {
         let rowDefinition = RowDefinition(self)
         let uncachedView = withRowActions(RowActions(rowDefinition))
 
-        var list = El<State>(direction: .column).key("\(key)-rows").wFull().shrink(0).selectionGroup().role(.list).label("Diff")
-        if !st.wraps { list = list.minW(max(contentWidth, measuredWidth ?? 0)) }
+        var list = El<State>(direction: .column)
+            .key("\(key)-rows")
+            .wFull()
+            .shrink(0)
+            .selectionGroup()
+            .role(.list)
+            .label(resolveLabel(.list))
+        if !st.wraps && !entries.isEmpty {
+            list = list.minW(max(contentWidth, measuredWidth ?? 0))
+        }
         // The runtime gives each virtual row its model key. The inner element preserves the
         // app-facing key for its header, code row, gap, or custom annotation.
         list = list.virtualRows(count: entries.count, estimatedRowHeight: lineH, key: { _, i in
@@ -2959,43 +3489,48 @@ public struct DiffView<State>: Sendable {
                 } else {
                     row = buildHeader(hostState: hostState == nil ? nil : current, fileIndex: file, state: st,
                                       diff: diff, addColor: addColor, delColor: delColor,
-                                      fixedWidth: width > 0 ? width : nil, stickyLeft: true)
+                                      fixedWidth: width > 0 ? width : nil, stickyLeft: !st.wraps)
                 }
             case .binary, .empty:
-                let message: String = if diff.isBinary {
-                    "Binary file not shown"
+                let noteKind: DiffLabel
+                if diff.isBinary {
+                    noteKind = .binaryFile
                 } else if case .renamed = diff.status {
-                    "File moved without changes"
+                    noteKind = .movedWithoutChanges
                 } else if diff.status == .copied {
-                    "File moved without changes"
-                } else if diff.oldMode != diff.newMode {
-                    "File mode changed"
+                    noteKind = .movedWithoutChanges
                 } else if diff.status == .added || diff.status == .deleted {
-                    "Empty file"
+                    noteKind = .emptyFile
+                } else if let a = diff.oldMode, let b = diff.newMode, a != b {
+                    noteKind = .modeChanged
                 } else {
-                    "No changes"
+                    noteKind = .noChanges
                 }
+                let message = resolveLabel(noteKind)
                 row = El<State>(direction: .row).key("\(prefix)-\(diff.isBinary ? "binary" : "empty")")
                     .wFull().h(DiffLayout.noteHeight).itemsCenter()
                     .px(12)
                     .bg(k.c.bgBase)
-                    .role(.group).label(message)
+                    .role("note").label(message)
                     .child(text(message).font(k.ty.caption()).color(k.c.textMuted))
             case .line(let local):
                 let model = section.rows[local]
-                let gutterWidth = DiffLayout.numberWidth(section.digits)
+                let gutterWidth = DiffLayout.numberWidth(section.digits, advance: columnAdvance)
                 func buildLine(_ view: Self) -> El<State> {
-                    let row = view.renderRow(hostState: hostState == nil ? nil : current, fileIndex: file,
-                                             prefix: prefix, rowIdx: local, rows: section.rows, st: st,
-                                             syntaxTheme: syntaxTheme, useSingleNodeNumbers: useSingleNodeNumbers,
-                                             gutterWidth: gutterWidth, lineH: lineH, palette: palette,
-                                             annotationFixedWidth: !st.wraps && width > 0 ? width : nil,
-                                             annotationStickyLeft: !st.wraps)
-                        .positionInSet(i + 1, size: entries.count)
+                    var rendered = view.renderRow(hostState: hostState == nil ? nil : current, fileIndex: file,
+                                                  prefix: prefix, rowIdx: local, rows: section.rows, st: st,
+                                                  syntaxTheme: syntaxTheme, font: font, columnAdvance: columnAdvance,
+                                                  plusY: plusY, useSingleNodeNumbers: useSingleNodeNumbers,
+                                                  gutterWidth: gutterWidth, lineH: lineH, palette: palette,
+                                                  annotationFixedWidth: !st.wraps && width > 0 ? width : nil,
+                                                  annotationStickyLeft: !st.wraps)
+                    if rendered.role == .listItem {
+                        rendered = rendered.positionInSet(i + 1, size: entries.count)
+                    }
                     // An ordinary unwrapped ASCII line fits the gutter's fixed height.
                     if gutterFitsCode, case .unified(let line, _, _) = model, !line.noNewline,
                        line.text.utf8.allSatisfy({ $0 == 9 || (32...126).contains($0) }) {
-                        var fixed = shell.h(lineH).child(row.h(lineH))
+                        var fixed = shell.h(lineH).child(rendered.h(lineH))
                         if useSingleNodeNumbers {
                             switch line.kind {
                             case .context: fixed.fixedUnifiedLineKind = .context
@@ -3005,12 +3540,14 @@ public struct DiffView<State>: Sendable {
                         }
                         return fixed
                     }
-                    return shell.child(row)
+                    return shell.child(rendered)
                 }
                 guard case .unified(let line, _, _) = model else { return VirtualRowContent(buildLine(uncachedView)) }
                 let copy = line.kind == .context || st.copySide == (line.kind == .deletion ? .old : .new)
+                let sides = commentSides(file: file, line: line)
                 let appearance = DiffRowAppearance(styleVersion: styleVersion, indexVersion: index.version,
                                                    selected: st.rowSelected(local, file: file, side: nil),
+                                                   canCommentOld: sides.old, canCommentNew: sides.new,
                                                    position: i, count: entries.count)
                 return memoizedVirtualRow("\(key)-\(entry.key)", deps: appearance, variant: line.kind == .context ? nil : copy,
                             variantsShareLayout: true, makeContext: { RowActions(rowDefinition) },
@@ -3018,7 +3555,7 @@ public struct DiffView<State>: Sendable {
                     buildLine(withRowActions(actions))
                 }
             }
-            return VirtualRowContent(shell.child(row.positionInSet(i + 1, size: entries.count)))
+            return VirtualRowContent(shell.child(row))
         }).virtualRowsVersion(index.version)
         if hostState != nil {
             list = list.onVisibleRows { [get, set, onVisibleFileHandler] host, visible in
@@ -3043,6 +3580,9 @@ public struct DiffView<State>: Sendable {
         }
         var body = El<State>(direction: .column).key(bodyKey).wFull()
         body = st.wraps ? body.scrollY() : body.scrollXY()
+        if scrollBarStyle != nil {
+            body = body.grow(1).minH(0)
+        }
         if look.viewportHeight > 0 {
             // A custom height capped the body below a single-file header.
             body = body.maxH(look.viewportHeight + (singleInteractiveHeader ? DiffLayout.headerHeight : 0))
@@ -3054,25 +3594,45 @@ public struct DiffView<State>: Sendable {
         // A request made before the first frame cannot know whether this view will draw a header.
         // Apply its header-aware anchor when the scroll viewport first reports its geometry.
         if singleInteractiveHeader, st.firstVisibleRow == nil, let row = st.navigationRow, index.entries.indices.contains(row) {
-            var firstAnchor: String? = "\(key)-\(index.entries[index.anchorBelowHeader(for: row)].key)"
+            var firstAnchor: String? = "\(key)-\(index.entries[index.anchorBelowHeader(for: row, lineHeight: lineH)].key)"
             body = body.onScroll { _, _, tx in
                 guard let anchor = firstAnchor else { tx.liveOnly(); return }
                 firstAnchor = nil
                 tx.scrollKeyTo(anchor, at: 0)
             }
         }
-        if inlineHeaders, let file = st.stickyFile, st.files.indices.contains(file) {
-            let header = buildHeader(hostState: hostState, fileIndex: file, state: st, diff: st.files[file],
-                                     addColor: addColor, delColor: delColor, fixedWidth: width > 0 ? width : nil)
-            if singleInteractiveHeader {
-                return container.child(body).child(header.absolute(x: 0, y: 0).wFull())
-            }
+
+        let stickyOverlayHeader: El<State>? = if inlineHeaders, let file = st.stickyFile,
+            st.files.indices.contains(file), !st.collapsed(file: file) {
+            buildHeader(hostState: hostState, fileIndex: file, state: st, diff: st.files[file],
+                        addColor: addColor, delColor: delColor, fixedWidth: width > 0 ? width : nil,
+                        isSticky: true)
+        } else {
+            nil
+        }
+
+        if let stickyOverlayHeader, !singleInteractiveHeader && scrollBarStyle == nil {
             let overlay = El<State>(direction: .column).absolute(x: 0, y: 0)
                 .w(max(width, contentWidth)).stickyTop()
-                .child(header.stickyLeft())
+                .child(stickyOverlayHeader.stickyLeft())
             body = body.child(overlay)
         }
-        return container.child(body)
+
+        var scrollableBody = body
+        if let style = scrollBarStyle {
+            let defaultTop: Float = look.showHeader ? DiffLayout.headerHeight : 0
+            let vStyle = style.topOffset == 0
+                ? style.trackOffset(top: defaultTop, end: style.endOffset)
+                : style
+            scrollableBody = st.wraps
+                ? scrollableBody.scrollBarStyled(vStyle, viewportKey: bodyKey)
+                : scrollableBody.scrollBarsXYStyled(vertical: vStyle, horizontal: style.horizontal(), viewportKey: bodyKey)
+        }
+
+        if let stickyOverlayHeader, singleInteractiveHeader || scrollBarStyle != nil {
+            return container.child(scrollableBody).child(stickyOverlayHeader.absolute(x: 0, y: 0).wFull())
+        }
+        return container.child(scrollableBody)
     }
 
     private func renderRow(
@@ -3083,6 +3643,9 @@ public struct DiffView<State>: Sendable {
         rows: [DiffRow],
         st: DiffState,
         syntaxTheme: SyntaxTheme,
+        font: TextStyle,
+        columnAdvance: Float,
+        plusY: Float,
         useSingleNodeNumbers: Bool,
         gutterWidth: Float,
         lineH: Float,
@@ -3092,10 +3655,11 @@ public struct DiffView<State>: Sendable {
     ) -> El<State> {
         switch rows[rowIdx] {
         case .gap(let gap):
-            let totalGutterW = 3 + (st.mode == .unified ? 2 * gutterWidth : gutterWidth)
+            let totalGutterW = DiffLayout.barWidth + (st.mode == .unified ? 2 * gutterWidth : gutterWidth)
             let file = st.files[fileIndex]
             return buildGapRow(fileIndex: fileIndex, prefix: prefix, gap: gap, height: DiffLayout.gapHeight, gutterWidth: totalGutterW,
-                               expandable: file.expandable, nextHeader: file.hunks.indices.contains(gap.index) ? file.hunks[gap.index].header : nil,
+                               columnAdvance: columnAdvance, expandable: file.expandable,
+                               nextHeader: file.hunks.indices.contains(gap.index) ? file.hunks[gap.index].header : nil,
                                fixedWidth: annotationFixedWidth, fill: look.foldRow == .lineInfo ? palette.separator : palette.gap)
         case .annotation(let ann):
             var note = buildAnnotation(hostState: hostState, prefix: prefix, ann: ann)
@@ -3113,6 +3677,8 @@ public struct DiffView<State>: Sendable {
                 intraNew: intraNew,
                 st: st,
                 syntaxTheme: syntaxTheme,
+                font: font,
+                plusY: plusY,
                 useSingleNodeNumbers: useSingleNodeNumbers,
                 gutterWidth: gutterWidth,
                 lineH: lineH,
@@ -3129,6 +3695,8 @@ public struct DiffView<State>: Sendable {
                 newChanged: newChanged,
                 st: st,
                 syntaxTheme: syntaxTheme,
+                font: font,
+                plusY: plusY,
                 useSingleNodeNumbers: useSingleNodeNumbers,
                 gutterWidth: gutterWidth,
                 lineH: lineH,
@@ -3142,6 +3710,8 @@ public struct DiffView<State>: Sendable {
                 line: line,
                 st: st,
                 syntaxTheme: syntaxTheme,
+                font: font,
+                plusY: plusY,
                 useSingleNodeNumbers: useSingleNodeNumbers,
                 gutterWidth: gutterWidth,
                 lineH: lineH,
@@ -3152,170 +3722,220 @@ public struct DiffView<State>: Sendable {
 
     // MARK: Header
 
-    private func buildHeader(hostState: State?, fileIndex: Int, state st: DiffState, diff: FileDiff, addColor: Color, delColor: Color, fixedWidth: Float? = nil, stickyLeft: Bool = false) -> El<State> {
+    private func buildHeader(
+        hostState: State?,
+        fileIndex: Int,
+        state st: DiffState,
+        diff: FileDiff,
+        addColor: Color,
+        delColor: Color,
+        fixedWidth: Float? = nil,
+        stickyLeft: Bool = false,
+        isSticky: Bool = false
+    ) -> El<State> {
         let k = kit
         let prefix = filePrefix(fileIndex)
         let collapsed = st.collapsed(file: fileIndex)
-        let titleText: String = switch diff.status {
-        case .renamed(let from): "\(from) → \(diff.newPath)"
-        default: diff.path
-        }
-
-        let foldSummaryText: String = {
-            switch look.foldRow {
-            case .summary:
-                return titleText
-            case .lineInfo:
-                return "\(titleText)  (\(diff.hunks.count) hunk\(diff.hunks.count == 1 ? "" : "s"))"
-            }
-        }()
-
-        let statusColor: Color = switch diff.status {
-        case .added: k.c.success.fg
-        case .deleted: k.c.danger.fg
-        case .modified: k.c.warning.fg
-        case .renamed, .copied: k.c.textAccent
-        }
-
-        let foldBtn = El<State>(direction: .row)
-            .key("\(prefix)-fold")
-            .role(.button).label(collapsed ? "Expand file" : "Collapse file").expanded(!collapsed)
-            .focusable()
-            .itemsCenter()
-            .gap(6)
-            .child(icon(collapsed ? KitIcons.chevronRight : KitIcons.chevronDown, size: 14).color(k.c.textMuted))
-            .child(text(foldSummaryText).font(k.ty.uiMedium).color(k.c.textBase))
-            .onClick { [get, set, key] (s: inout State, tx: inout Tx) in
-                var d = get(s)
-                let sticky = d.stickyFile == fileIndex
-                d.setCollapsed(file: fileIndex, !d.collapsed(file: fileIndex))
-                if sticky {
-                    if d.files.count == 1 { tx.scrollTo("\(key)-body", offset: .zero, animated: false) }
-                    d.scrollToFile(fileIndex, keyPrefix: key, tx: &tx)
-                }
-                set(&s, d)
-            }
-
-        let statusBadge = El<State>(direction: .row)
-            .px(6)
-            .py(2)
-            .rounded(k.radius.sm)
-            .bg(k.alpha(statusColor, 0.14))
-            .child(text(diff.status.label).font(k.ty.caption()).color(statusColor))
-
         let section = st.files.indices.contains(fileIndex) ? st.rowIndex.sections[fileIndex] : nil
         let additions = section?.additions ?? 0
         let deletions = section?.deletions ?? 0
-        var stats = El<State>(direction: .row)
-            .gap(6)
-            .itemsCenter()
-        if additions > 0 {
-            stats = stats.child(text("+\(additions)").key("\(prefix)-adds").font(k.ty.mono).color(addColor))
-        }
-        if deletions > 0 {
-            stats = stats.child(text("−\(deletions)").key("\(prefix)-dels").font(k.ty.mono).color(delColor))
-        }
+        let renamedFrom: String? = if case .renamed(let from) = diff.status { from } else { nil }
+        let headerLabel = resolveLabel(.fileSummary(
+            path: diff.path,
+            renamedFrom: renamedFrom,
+            additions: additions,
+            deletions: deletions
+        ))
 
-        let modeLabel = (st.mode == .unified) ? "Split" : "Unified"
-        let modeBtn = El<State>(direction: .row)
-            .key("\(prefix)-mode")
-            .role(.button).label(st.mode == .unified ? "Switch to split view" : "Switch to unified view")
-            .focusable()
-            .px(8)
-            .py(3)
-            .rounded(k.radius.sm)
-            .border(1, k.c.borderMuted)
-            .hover(k.c.surfaceHover)
-            .onClick { [get, set] s in
-                var d = get(s)
-                d.setMode(d.mode == .unified ? .split : .unified)
-                set(&s, d)
+        var hdr: El<State>
+        if let customHeader = fileHeaderBuilder, let hostState {
+            let inner = El<State>(direction: .row)
+                .key("\(prefix)-inner")
+                .wFull()
+                .hFull()
+                .grow(1)
+                .minW(0)
+                .minH(0)
+                .itemsCenter()
+                .child(customHeader(hostState, fileIndex, collapsed))
+            hdr = El<State>(direction: .row)
+                .key("\(prefix)-header")
+                .role(.heading)
+                .label(headerLabel)
+                .shrink(0)
+                .h(DiffLayout.headerHeight)
+                .itemsCenter()
+                .bg(k.c.layer01)
+                .child(inner)
+        } else {
+            let titleText: String = switch diff.status {
+            case .renamed(let from): "\(from) → \(diff.newPath)"
+            default: diff.path
             }
-            .child(text(modeLabel).font(k.ty.caption()).color(k.c.textMuted).a11yHidden())
 
-        let wrapBtn = El<State>(direction: .row)
-            .key("\(prefix)-wrap")
-            .role(.button).label(st.wrap ? "Unwrap lines" : "Wrap lines")
-            .focusable()
-            .px(8)
-            .py(3)
-            .rounded(k.radius.sm)
-            .border(1, st.wrap ? k.c.textAccent : k.c.borderMuted)
-            .hover(k.c.surfaceHover)
-            .onClick { [get, set] s in
-                var d = get(s)
-                d.toggleWrap()
-                set(&s, d)
+            let foldSummaryText: String = {
+                switch look.foldRow {
+                case .summary:
+                    return titleText
+                case .lineInfo:
+                    return "\(titleText)  (\(diff.hunks.count) hunk\(diff.hunks.count == 1 ? "" : "s"))"
+                }
+            }()
+
+            let statusColor: Color = switch diff.status {
+            case .added: k.c.success.fg
+            case .deleted: k.c.danger.fg
+            case .modified: k.c.warning.fg
+            case .renamed, .copied: k.c.textAccent
             }
-            .child(text("Wrap").font(k.ty.caption()).color(st.wrap ? k.c.textAccent : k.c.textMuted).a11yHidden())
 
-        let copyBtn = El<State>(direction: .row)
-            .key("\(prefix)-copy")
-            .role(.button).label(st.copiedToastVisible ? "Copied" : "Copy")
-            .focusable()
-            .px(8)
-            .py(3)
-            .rounded(k.radius.sm)
-            .border(1, k.c.borderMuted)
-            .hover(k.c.surfaceHover)
-            .gap(4)
-            .itemsCenter()
-            .onClick { [get, set, onCopyHandler] (s: inout State, tx: inout Tx) in
-                var d = get(s)
-                let txt = d.copyText()
-                d.copiedToastVisible = true
-                set(&s, d)
-                tx.copyText(txt)
-                onCopyHandler?(&s, txt, &tx)
-            }
-            .child(icon(st.copiedToastVisible ? KitIcons.check : KitIcons.copy, size: 12).color(k.c.textMuted))
-            .child(text(st.copiedToastVisible ? "Copied" : "Copy").font(k.ty.caption()).color(k.c.textMuted).a11yHidden())
-
-        var actionsRow = El<State>(direction: .row)
-            .gap(8)
-            .itemsCenter()
-            .child(stats)
-            .child(modeBtn)
-            .child(wrapBtn)
-            .child(copyBtn)
-        if let custom = headerActionsBuilder, let hostState {
-            actionsRow = actionsRow.child(
+            let foldBtn = k.applyHoverMotion(
                 El<State>(direction: .row)
-                    .key("\(prefix)-actions")
+                    .key("\(prefix)-fold")
+                    .role(.button)
+                    .label(resolveLabel(collapsed ? .expandFile : .collapseFile))
+                    .expanded(!collapsed)
+                    .focusable()
                     .itemsCenter()
-                    .child(custom(hostState, fileIndex))
+                    .gap(6)
+                    .child(icon(collapsed ? KitIcons.chevronRight : KitIcons.chevronDown, size: 14).color(k.c.textMuted))
+                    .child(text(foldSummaryText).font(k.ty.uiMedium).color(k.c.textBase))
+                    .onClick { [get, set, key] (s: inout State, tx: inout Tx) in
+                        var d = get(s)
+                        let sticky = d.stickyFile == fileIndex
+                        let collapsing = !d.collapsed(file: fileIndex)
+                        d.setCollapsed(file: fileIndex, collapsing)
+                        if sticky || (!collapsing && d.files.count == 1) {
+                            if d.files.count == 1 { tx.scrollTo("\(key)-body", offset: .zero, animated: false) }
+                            d.scrollToFile(fileIndex, keyPrefix: key, tx: &tx)
+                        }
+                        set(&s, d)
+                    }
             )
+
+            let statusBadge = El<State>(direction: .row)
+                .key("\(prefix)-status")
+                .px(6)
+                .py(2)
+                .rounded(k.radius.sm)
+                .bg(k.alpha(statusColor, 0.14))
+                .child(text(resolveLabel(.fileStatus(diff.status))).font(k.ty.caption()).color(statusColor))
+
+            var stats = El<State>(direction: .row)
+                .gap(6)
+                .itemsCenter()
+            if additions > 0 {
+                stats = stats.child(text("+\(additions)").key("\(prefix)-adds").font(k.ty.mono).color(addColor))
+            }
+            if deletions > 0 {
+                stats = stats.child(text("−\(deletions)").key("\(prefix)-dels").font(k.ty.mono).color(delColor))
+            }
+
+            let modeLabel = (st.mode == .unified) ? "Split" : "Unified"
+            let modeBtn = k.applyHoverMotion(
+                El<State>(direction: .row)
+                    .key("\(prefix)-mode")
+                    .role(.button).label(st.mode == .unified ? "Switch to split view" : "Switch to unified view")
+                    .focusable()
+                    .px(8)
+                    .py(3)
+                    .rounded(k.radius.sm)
+                    .border(1, k.c.borderMuted)
+                    .hover(k.c.surfaceHover)
+                    .onClick { [get, set] s in
+                        var d = get(s)
+                        d.setMode(d.mode == .unified ? .split : .unified)
+                        set(&s, d)
+                    }
+                    .child(text(modeLabel).font(k.ty.caption()).color(k.c.textMuted).a11yHidden())
+            )
+
+            let wrapBtn = k.applyHoverMotion(
+                El<State>(direction: .row)
+                    .key("\(prefix)-wrap")
+                    .role(.button).label(st.wrap ? "Unwrap lines" : "Wrap lines")
+                    .focusable()
+                    .px(8)
+                    .py(3)
+                    .rounded(k.radius.sm)
+                    .border(1, st.wrap ? k.c.textAccent : k.c.borderMuted)
+                    .hover(k.c.surfaceHover)
+                    .onClick { [get, set] s in
+                        var d = get(s)
+                        d.toggleWrap()
+                        set(&s, d)
+                    }
+                    .child(text("Wrap").font(k.ty.caption()).color(st.wrap ? k.c.textAccent : k.c.textMuted).a11yHidden())
+            )
+
+            let copyBtn = k.applyHoverMotion(
+                El<State>(direction: .row)
+                    .key("\(prefix)-copy")
+                    .role(.button).label(st.copiedToastVisible ? "Copied" : "Copy")
+                    .focusable()
+                    .px(8)
+                    .py(3)
+                    .rounded(k.radius.sm)
+                    .border(1, k.c.borderMuted)
+                    .hover(k.c.surfaceHover)
+                    .gap(4)
+                    .itemsCenter()
+                    .onClick { [get, set, onCopyHandler] (s: inout State, tx: inout Tx) in
+                        var d = get(s)
+                        let txt = d.copyText()
+                        d.copiedToastVisible = true
+                        set(&s, d)
+                        tx.copyText(txt)
+                        onCopyHandler?(&s, txt, &tx)
+                    }
+                    .child(icon(st.copiedToastVisible ? KitIcons.check : KitIcons.copy, size: 12).color(k.c.textMuted))
+                    .child(text(st.copiedToastVisible ? "Copied" : "Copy").font(k.ty.caption()).color(k.c.textMuted).a11yHidden())
+            )
+
+            var actionsRow = El<State>(direction: .row)
+                .gap(8)
+                .itemsCenter()
+                .child(stats)
+                .child(modeBtn)
+                .child(wrapBtn)
+                .child(copyBtn)
+            if let custom = headerActionsBuilder, let hostState {
+                actionsRow = actionsRow.child(
+                    El<State>(direction: .row)
+                        .key("\(prefix)-actions")
+                        .itemsCenter()
+                        .child(custom(hostState, fileIndex))
+                )
+            }
+
+            var leftHeader = El<State>(direction: .row)
+                .gap(8)
+                .itemsCenter()
+                .child(foldBtn)
+            if diff.status != .modified {
+                leftHeader = leftHeader.child(statusBadge)
+            }
+            if let oldMode = diff.oldMode, let newMode = diff.newMode, oldMode != newMode {
+                leftHeader = leftHeader.child(
+                    text("\(oldMode) → \(newMode)").key("\(prefix)-mode-change").font(k.ty.caption()).color(k.c.textFaint)
+                )
+            }
+            hdr = El<State>(direction: .row)
+                .key("\(prefix)-header")
+                .role(.heading)
+                .label(headerLabel)
+                .shrink(0)
+                .h(DiffLayout.headerHeight)
+                .px(12)
+                .itemsCenter()
+                .justifyBetween()
+                .bg(k.c.layer01)
+                .child(leftHeader)
+                .child(actionsRow)
         }
 
-        var headerLabel = diff.path
-        if case .renamed(let from) = diff.status {
-            headerLabel += ", renamed from \(from)"
-        }
-        headerLabel += ", \(additions) added, \(deletions) removed"
-        var leftHeader = El<State>(direction: .row)
-            .gap(8)
-            .itemsCenter()
-            .child(foldBtn)
-            .child(statusBadge)
-        if let oldMode = diff.oldMode, let newMode = diff.newMode, oldMode != newMode {
-            leftHeader = leftHeader.child(
-                text("\(oldMode) → \(newMode)").key("\(prefix)-mode-change").font(k.ty.caption()).color(k.c.textFaint)
-            )
-        }
-        var hdr = El<State>(direction: .row)
-            .key("\(prefix)-header")
-            .role(.heading)
-            .label(headerLabel)
-            .shrink(0)
-            .h(DiffLayout.headerHeight)
-            .px(12)
-            .itemsCenter()
-            .justifyBetween()
-            .bg(k.c.layer01)
-            .child(leftHeader)
-            .child(actionsRow)
         let divider = El<State>(direction: .column).h(1).bg(k.c.borderWeak).a11yHidden()
-        if fileIndex > 0 && st.stickyFile != fileIndex {
+        if fileIndex > 0 && !isSticky && st.stickyFile != fileIndex {
             hdr = hdr.child(divider.key("\(prefix)-header-top").pin(top: 0, right: 0, left: 0))
         }
         hdr = hdr.child(divider.key("\(prefix)-header-bottom").pin(right: 0, bottom: 0, left: 0))
@@ -3325,28 +3945,40 @@ public struct DiffView<State>: Sendable {
 
     // MARK: Gap & Annotation Rows
 
-    private func buildGapRow(fileIndex: Int, prefix: String, gap: DiffGap, height: Float, gutterWidth: Float, expandable: Bool,
-                             nextHeader: String?, fixedWidth: Float?, fill: Color) -> El<State> {
+    private func buildGapRow(
+        fileIndex: Int,
+        prefix: String,
+        gap: DiffGap,
+        height: Float,
+        gutterWidth: Float,
+        columnAdvance: Float,
+        expandable: Bool,
+        nextHeader: String?,
+        fixedWidth: Float?,
+        fill: Color
+    ) -> El<State> {
         let k = kit
         if look.foldRow == .lineInfo {
-            let hidden = expandable ? gap.count : 0
-            let labelStr = (hidden == 1) ? "1 unmodified line" : "\(hidden) unmodified lines"
+            let hidden = expandable ? max(0, gap.count) : 0
+            let hiddenU32 = UInt32(clamping: hidden)
+            let labelStr = resolveLabel(.unmodifiedLines(hiddenU32))
             let bar = El<State>(direction: .row).key("\(prefix)-gap-\(gap.index)")
                 .wFull().h(height).itemsCenter().bg(fill).role(.group).label(labelStr)
             guard hidden > 0 else {
-                return bar.px(DiffLayout.columnAdvance).child(text(labelStr).font(k.ty.ui).color(k.c.textFaint))
+                return bar.px(columnAdvance).child(text(labelStr).font(k.ty.ui).color(k.c.textFaint))
             }
             let w = max(24, gutterWidth - 2)
+            let stepU32 = UInt32(clamping: min(hidden, DiffLayout.expandStep))
             let steps: [(DiffExpand, String, String)] = if gap.atStart {
-                [(.up, "\(prefix)-gap-\(gap.index)-up", "Show \(min(hidden, DiffLayout.expandStep)) more lines above")]
+                [(.up, "\(prefix)-gap-\(gap.index)-up", resolveLabel(.showMoreLinesAbove(stepU32)))]
             } else if gap.atEnd {
-                [(.down, "\(prefix)-gap-\(gap.index)-down", "Show \(min(hidden, DiffLayout.expandStep)) more lines below")]
+                [(.down, "\(prefix)-gap-\(gap.index)-down", resolveLabel(.showMoreLinesBelow(stepU32)))]
             } else if hidden <= DiffLayout.expandStep {
-                [(.all, "\(prefix)-gap-\(gap.index)-all", "Show \(hidden) hidden lines")]
+                [(.all, "\(prefix)-gap-\(gap.index)-all", resolveLabel(.showHiddenLines(hiddenU32)))]
             } else {
                 [
-                    (.down, "\(prefix)-gap-\(gap.index)-down", "Show \(DiffLayout.expandStep) more lines below"),
-                    (.up, "\(prefix)-gap-\(gap.index)-up", "Show \(DiffLayout.expandStep) more lines above"),
+                    (.down, "\(prefix)-gap-\(gap.index)-down", resolveLabel(.showMoreLinesBelow(UInt32(DiffLayout.expandStep)))),
+                    (.up, "\(prefix)-gap-\(gap.index)-up", resolveLabel(.showMoreLinesAbove(UInt32(DiffLayout.expandStep)))),
                 ]
             }
             let btnH: Float = steps.count == 2 ? (height - 2) / 2 : height
@@ -3395,8 +4027,10 @@ public struct DiffView<State>: Sendable {
         }
 
         let id = "\(prefix)-gap-\(gap.index)"
-        let hidden = expandable ? gap.count : 0
-        let count = hidden == 1 ? "1 unchanged line" : "\(hidden) unchanged lines"
+        let hidden = expandable ? max(0, gap.count) : 0
+        let hiddenU32 = UInt32(clamping: hidden)
+        let stepU32 = UInt32(clamping: min(hidden, DiffLayout.expandStep))
+        let count = resolveLabel(.unchangedLines(hiddenU32))
         var small = k.ty.mono.lh(16)
         small.size = 12
 
@@ -3406,23 +4040,25 @@ public struct DiffView<State>: Sendable {
             set(&state, diff)
         }
         func button(_ suffix: String, _ label: String, _ glyph: SVGIcon, _ direction: DiffExpand) -> El<State> {
-            El<State>(direction: .row).key("\(id)-\(suffix)").size(24, 24)
-                .itemsCenter().justifyCenter().rounded(6).hover(k.c.surfaceHover).cursor(.pointer)
-                .role(.button).focusable().label(label)
-                .child(icon(glyph, size: 16).color(k.c.textMuted))
-                .onClick { state in expand(direction, &state) }
+            k.applyHoverMotion(
+                El<State>(direction: .row).key("\(id)-\(suffix)").size(24, 24)
+                    .itemsCenter().justifyCenter().rounded(6).hover(k.c.surfaceHover).cursor(.pointer)
+                    .role(.button).focusable().label(label)
+                    .child(icon(glyph, size: 16).color(k.c.textMuted))
+                    .onClick { state in expand(direction, &state) }
+            )
         }
         var buttons = El<State>(direction: .row).key("\(id)-buttons")
             .w(gutterWidth).h(height).gap(2).itemsCenter().justifyCenter()
         if expandable {
             if hidden <= DiffLayout.expandStep {
-                buttons = buttons.child(button("all", "Show \(hidden) hidden lines", DiffLayout.expandAllIcon, .all))
+                buttons = buttons.child(button("all", resolveLabel(.showHiddenLines(hiddenU32)), DiffLayout.expandAllIcon, .all))
             } else {
                 if !gap.atStart {
-                    buttons = buttons.child(button("down", "Show \(DiffLayout.expandStep) more lines below", DiffLayout.expandDownIcon, .down))
+                    buttons = buttons.child(button("down", resolveLabel(.showMoreLinesBelow(stepU32)), DiffLayout.expandDownIcon, .down))
                 }
                 if !gap.atEnd {
-                    buttons = buttons.child(button("up", "Show \(DiffLayout.expandStep) more lines above", DiffLayout.expandUpIcon, .up))
+                    buttons = buttons.child(button("up", resolveLabel(.showMoreLinesAbove(stepU32)), DiffLayout.expandUpIcon, .up))
                 }
             }
         }
@@ -3432,15 +4068,18 @@ public struct DiffView<State>: Sendable {
         if hidden > 0 {
             var words = El<State>(direction: .row).px(6)
             if hidden > DiffLayout.expandStep {
-                words = words.key("\(id)-all").h(24).itemsCenter().rounded(6).hover(k.c.surfaceHover).cursor(.pointer)
-                    .role(.button).focusable().label("Show all \(hidden) lines").onClick { state in expand(.all, &state) }
+                words = k.applyHoverMotion(
+                    words.key("\(id)-all").h(24).itemsCenter().rounded(6).hover(k.c.surfaceHover).cursor(.pointer)
+                        .role(.button).focusable().label(resolveLabel(.showAllLines(hiddenU32))).onClick { state in expand(.all, &state) }
+                )
             }
             inner = inner.child(words.child(text(count).key("\(id)-count").font(small).color(k.c.textMuted)))
         }
         if let nextHeader {
             inner = inner.child(text(nextHeader).key("\(id)-header").font(small).color(k.c.textFaint).singleLine())
         }
-        let label = nextHeader.map { "\(hidden) unchanged lines, then \($0)" } ?? "\(hidden) unchanged lines"
+        let label = nextHeader.map { resolveLabel(.unchangedLinesBefore(count: hiddenU32, header: $0)) }
+            ?? resolveLabel(.unchangedLines(hiddenU32))
         return El<State>(direction: .row).key(id).wFull().h(height).itemsCenter().bg(fill).role(.group).label(label).child(inner)
     }
 
@@ -3493,6 +4132,7 @@ public struct DiffView<State>: Sendable {
     private func numberCell(
         cellKey: String,
         number: Int?,
+        font: TextStyle,
         useSingleNodeNumbers: Bool,
         width: Float,
         rowIdx: Int,
@@ -3504,14 +4144,14 @@ public struct DiffView<State>: Sendable {
     ) -> El<State> {
         let labelStr = number.map(String.init) ?? ""
         let opposite: DiffSide = side == .old ? .new : .old
-        let point = number.map { DiffLineRef(side: side, line: UInt32($0)) }
+        let point = number.map { DiffLineRef(side: side, line: UInt32(clamping: max(0, $0))) }
             ?? unifiedLine?.lineNumber(for: opposite).map { DiffLineRef(side: opposite, line: $0) }
         let cell: El<State>
         if useSingleNodeNumbers && !labelStr.isEmpty {
-            cell = text(labelStr).font(kit.ty.diffCodeFont).noWrap().textAlign(.trailing).color(colors.number)
+            cell = text(labelStr).font(font).noWrap().textAlign(.trailing).color(colors.number)
                 .key(cellKey).w(width).minH(lineH).selfStretch().px(8).shrink(0)
         } else {
-            cell = numberLabelCell(labelStr: labelStr, cellKey: cellKey, width: width, lineH: lineH, ink: colors.number)
+            cell = numberLabelCell(labelStr: labelStr, cellKey: cellKey, font: font, width: width, lineH: lineH, ink: colors.number)
         }
         // In unified mode the enclosing sticky gutter already paints this fill.
         let painted = (unifiedLine == nil ? cell.bg(colors.gutter) : cell).a11yHidden()
@@ -3520,11 +4160,11 @@ public struct DiffView<State>: Sendable {
     }
 
     @inline(never)
-    private func numberLabelCell(labelStr: String, cellKey: String, width: Float, lineH: Float, ink: Color) -> El<State> {
+    private func numberLabelCell(labelStr: String, cellKey: String, font: TextStyle, width: Float, lineH: Float, ink: Color) -> El<State> {
         let cell = El<State>(direction: .row).key(cellKey).w(width).minH(lineH)
             .selfStretch().px(8).justifyEnd().itemsStart().shrink(0).color(ink)
         guard !labelStr.isEmpty else { return cell }
-        return cell.child(text(labelStr).font(kit.ty.diffCodeFont).color(ink).noWrap().shrink(0))
+        return cell.child(text(labelStr).font(font).color(ink).noWrap().shrink(0))
     }
 
     @inline(never)
@@ -3548,10 +4188,13 @@ public struct DiffView<State>: Sendable {
             .cursor(.pointer)
         element.groupOpacity = (0, 1)
         element.role = .button
-        element.a11yLabel = "Comment on this line"
+        element.a11yLabel = resolveLabel(.commentLine)
         let events = eventSource
         return element.onClick { [events, forcedMode] (s: inout State, tx: inout Tx) in
             let actions = events.current
+            if let filter = actions.commentFilter, !filter(file, point) {
+                return
+            }
             var d = actions.get(s)
             if let forcedMode { d.mode = forcedMode }
             let lines = if let sel = d.selectedRange, sel.file == file, d.contains(sel, at: point) {
@@ -3653,10 +4296,11 @@ public struct DiffView<State>: Sendable {
         El<State>(direction: .row)
             .key("eof")
             .pb(2)
-            .child(text("No newline at end of file").font(kit.ty.caption()).color(kit.c.textMuted).opacity(0.6))
+            .child(text(resolveLabel(.noNewlineAtEndOfFile)).font(kit.ty.caption()).color(kit.c.textMuted).opacity(0.6))
     }
 
     private struct CodeAppearance: Equatable {
+        let text: String
         let changes: [Range<Int>]
         let document: UUID
         let source: DiffLineRef
@@ -3675,28 +4319,39 @@ public struct DiffView<State>: Sendable {
         file: Int,
         side: DiffSide,
         line: DiffLine,
+        displayText: String? = nil,
         changed: [Range<Int>],
         wordBg: Color,
         syntaxTheme: SyntaxTheme,
+        font: TextStyle,
+        lineH: Float,
         wrap: Bool
     ) -> El<State> {
         let resolved = hasCustomHighlighter ? highlighter : state.highlighter
-        let sourceSide: DiffSide = line.oldNumber != nil && (line.kind == .deletion || line.newNumber == nil) ? .old : .new
-        let source = DiffLineRef(side: sourceSide, line: line.lineNumber(for: sourceSide) ?? 1)
+        let lineText = displayText ?? line.text
+        let source: DiffLineRef
+        if side == .old, let n = line.oldLine {
+            source = DiffLineRef(side: .old, line: n)
+        } else if side == .new, let n = line.newLine {
+            source = DiffLineRef(side: .new, line: n)
+        } else {
+            let sourceSide: DiffSide = line.oldLine != nil && (line.kind == .deletion || line.newLine == nil) ? .old : .new
+            source = DiffLineRef(side: sourceSide, line: line.lineNumber(for: sourceSide) ?? 1)
+        }
         let copy = state.copySide == side || (state.mode == .unified && line.kind == .context)
         let selection = copy ? kit.selection() : nil
         // Keep text selection out of the syntax-highlighting memo key so toggling copy-side
         // variants reuses the already highlighted and span-merged code element.
-        let appearance = CodeAppearance(changes: changed, document: state.highlightVersion,
-                                        source: source, highlighter: resolved.id, theme: syntaxTheme, font: kit.ty.diffCodeFont,
+        let appearance = CodeAppearance(text: lineText, changes: changed, document: state.highlightVersion,
+                                        source: source, highlighter: resolved.id, theme: syntaxTheme, font: font,
                                         textColor: kit.c.textBase, wordColor: wordBg, tabSize: look.tabSize, wrap: wrap)
         var codeEl: El<State> = memo(cellKey, deps: appearance) {
-            let highlights = state.highlights(file: file, side: source.side, line: source.line, using: resolved)
-            let shown = DiffViewHelpers.formattedCode(line.text, tabSize: look.tabSize, wrap: wrap)
+            let highlights = state.highlightsFor(file: file, side: source.side, line: source.line, text: lineText, using: resolved)
+            let shown = DiffViewHelpers.formattedCode(lineText, tabSize: look.tabSize, wrap: wrap)
             let spans = DiffViewHelpers.mergeCodeSpans(code: shown.text, offsetMap: shown.sourceOffsets,
                                                        highlights: highlights, changedRanges: changed,
                                                        defaultColor: kit.c.textBase, syntaxTheme: syntaxTheme, wordBg: wordBg)
-            var code: El<State> = rich(spans).font(kit.ty.diffCodeFont)
+            var code: El<State> = rich(spans).font(font)
             for range in shown.uncopied { code = code.uncopied(range) }
             return wrap ? code.wrapText().wFull() : code.noWrap()
         }
@@ -3714,7 +4369,7 @@ public struct DiffView<State>: Sendable {
         }
         var content = El<State>(direction: .column).child(codeEl.key("\(cellKey)-text"))
         if line.noNewline { content = content.child(noNewlineNote()) }
-        return content.key(cellKey).grow(1).minW(0).minH(DiffLayout.lineHeight)
+        return content.key(cellKey).grow(1).minW(0).minH(lineH)
             .pl(DiffLayout.codeLeading).pr(DiffLayout.codeTrailing).onHoverChange(hoverHandler)
     }
 
@@ -3727,6 +4382,8 @@ public struct DiffView<State>: Sendable {
         intraNew: [Range<Int>],
         st: DiffState,
         syntaxTheme: SyntaxTheme,
+        font: TextStyle,
+        plusY: Float,
         useSingleNodeNumbers: Bool,
         gutterWidth: Float,
         lineH: Float,
@@ -3744,6 +4401,8 @@ public struct DiffView<State>: Sendable {
             changed: changed,
             wordBg: colors.word,
             syntaxTheme: syntaxTheme,
+            font: font,
+            lineH: lineH,
             wrap: st.wraps
         )
 
@@ -3761,42 +4420,56 @@ public struct DiffView<State>: Sendable {
             gutter = gutter.child(gutterBar(line.kind, height: lineH))
         }
         gutter = gutter
-            .child(numberCell(cellKey: "\(prefix)-o-\(rowIdx)", number: line.oldNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: colors, unifiedLine: line))
-            .child(numberCell(cellKey: "\(prefix)-n-\(rowIdx)", number: line.newNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: colors, unifiedLine: line))
-        let commentPoint = line.newLine.map { DiffLineRef(side: .new, line: $0) }
-            ?? line.oldLine.map { DiffLineRef(side: .old, line: $0) }
-        if onCommentHandler != nil, let point = commentPoint {
+            .child(numberCell(cellKey: "\(prefix)-o-\(rowIdx)", number: line.oldNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: colors, unifiedLine: line))
+            .child(numberCell(cellKey: "\(prefix)-n-\(rowIdx)", number: line.newNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: colors, unifiedLine: line))
+        if let point = unifiedCommentTarget(file: file, line: line) {
             let sideKey = point.side == .new ? "n" : "o"
             gutter = gutter.child(
                 commentButton(key: "\(prefix)-\(sideKey)-\(rowIdx)-plus", file: file, point: point, centeredIcon: useSingleNodeNumbers)
-                    .absolute(x: DiffLayout.barWidth + 2 * gutterWidth - 10, y: 2)
+                    .absolute(x: DiffLayout.barWidth + 2 * gutterWidth - 10, y: plusY)
             )
         }
         if !st.wraps { gutter = gutter.stickyLeft(0) }
 
-        return El<State>(direction: .row)
-            .key("\(prefix)-row-\(rowIdx)")
-            .role(.listItem)
-            .label(DiffViewHelpers.rowLabel(line))
-            .wFull()
-            .minH(lineH)
-            .bg(colors.line)
-            .itemsStart()
-            .hover(kit.alpha(kit.c.textBase, kit.dark ? 0.06 : 0.035))
-            .hoverGroup()
-            .child(gutter)
-            .child(codeEl)
+        return kit.applyHoverMotion(
+            El<State>(direction: .row)
+                .key("\(prefix)-row-\(rowIdx)")
+                .role(.listItem)
+                .label(lineLabel(line))
+                .wFull()
+                .minH(lineH)
+                .bg(colors.line)
+                .itemsStart()
+                .hover(kit.alpha(kit.c.textBase, kit.dark ? 0.06 : 0.035))
+                .hoverGroup()
+                .child(gutter)
+                .child(codeEl)
+        )
     }
 
-    private func splitPane(_ content: El<State>, numberKey: String, side: DiffSide, line: DiffLine,
-                           file: Int, gutterWidth: Float, centeredIcon: Bool) -> El<State> {
-        let pane = content.role(.listItem).label(DiffViewHelpers.rowLabel(line, side: side))
-            .hover(kit.alpha(kit.c.textBase, kit.dark ? 0.06 : 0.035)).hoverGroup()
+    private func splitPane(
+        _ content: El<State>,
+        numberKey: String,
+        side: DiffSide,
+        line: DiffLine,
+        displayText: String? = nil,
+        file: Int,
+        gutterWidth: Float,
+        plusY: Float,
+        centeredIcon: Bool
+    ) -> El<State> {
+        let pane = kit.applyHoverMotion(
+            content.role(.listItem)
+                .label(lineLabel(line, side: side, overrideText: displayText))
+                .hover(kit.alpha(kit.c.textBase, kit.dark ? 0.06 : 0.035))
+                .hoverGroup()
+        )
         guard onCommentHandler != nil, let number = line.lineNumber(for: side) else { return pane }
         let point = DiffLineRef(side: side, line: number)
+        guard canComment(file: file, at: point) else { return pane }
         return pane.child(commentButton(key: "\(numberKey)-plus", file: file, point: point,
                                         centeredIcon: centeredIcon)
-            .absolute(x: DiffLayout.barWidth + gutterWidth - 10, y: 2))
+            .absolute(x: DiffLayout.barWidth + gutterWidth - 10, y: plusY))
     }
 
     private func splitDivider(_ rowKey: String) -> El<State> {
@@ -3813,6 +4486,8 @@ public struct DiffView<State>: Sendable {
         newChanged: [Range<Int>],
         st: DiffState,
         syntaxTheme: SyntaxTheme,
+        font: TextStyle,
+        plusY: Float,
         useSingleNodeNumbers: Bool,
         gutterWidth: Float,
         lineH: Float,
@@ -3821,8 +4496,8 @@ public struct DiffView<State>: Sendable {
         let oldColors = palette.row(.deletion, selected: st.rowSelected(rowIdx, file: file, side: .old))
         let newColors = palette.row(.addition, selected: st.rowSelected(rowIdx, file: file, side: .new))
 
-        let oldCode = codeBlock(cellKey: "\(prefix)-scode-o-\(rowIdx)", state: st, file: file, side: .old, line: oldLine, changed: oldChanged, wordBg: oldColors.word, syntaxTheme: syntaxTheme, wrap: st.wraps)
-        let newCode = codeBlock(cellKey: "\(prefix)-scode-n-\(rowIdx)", state: st, file: file, side: .new, line: newLine, changed: newChanged, wordBg: newColors.word, syntaxTheme: syntaxTheme, wrap: st.wraps)
+        let oldCode = codeBlock(cellKey: "\(prefix)-scode-o-\(rowIdx)", state: st, file: file, side: .old, line: oldLine, changed: oldChanged, wordBg: oldColors.word, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
+        let newCode = codeBlock(cellKey: "\(prefix)-scode-n-\(rowIdx)", state: st, file: file, side: .new, line: newLine, changed: newChanged, wordBg: newColors.word, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
 
         let leftPane = El<State>(direction: .row)
             .wFrac(0.5).minW(0)
@@ -3831,7 +4506,7 @@ public struct DiffView<State>: Sendable {
             .bg(oldColors.line)
             .itemsStart()
             .child(gutterBar(.deletion, height: lineH))
-            .child(numberCell(cellKey: "\(prefix)-so-\(rowIdx)", number: oldLine.oldNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: oldColors))
+            .child(numberCell(cellKey: "\(prefix)-so-\(rowIdx)", number: oldLine.oldNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: oldColors))
             .child(oldCode)
 
         let rightPane = El<State>(direction: .row)
@@ -3841,7 +4516,7 @@ public struct DiffView<State>: Sendable {
             .bg(newColors.line)
             .itemsStart()
             .child(gutterBar(.addition, height: lineH))
-            .child(numberCell(cellKey: "\(prefix)-sn-\(rowIdx)", number: newLine.newNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: newColors))
+            .child(numberCell(cellKey: "\(prefix)-sn-\(rowIdx)", number: newLine.newNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: newColors))
             .child(newCode)
 
         return El<State>(direction: .row)
@@ -3850,10 +4525,10 @@ public struct DiffView<State>: Sendable {
             .minH(lineH)
             .itemsStretch()
             .child(splitPane(leftPane, numberKey: "\(prefix)-so-\(rowIdx)", side: .old, line: oldLine,
-                                file: file, gutterWidth: gutterWidth, centeredIcon: useSingleNodeNumbers))
+                                file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers))
             .child(splitDivider("\(prefix)-srow-\(rowIdx)"))
             .child(splitPane(rightPane, numberKey: "\(prefix)-sn-\(rowIdx)", side: .new, line: newLine,
-                                file: file, gutterWidth: gutterWidth, centeredIcon: useSingleNodeNumbers))
+                                file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers))
     }
 
     private func buildSplitOnlyRow(
@@ -3863,6 +4538,8 @@ public struct DiffView<State>: Sendable {
         line: DiffLine,
         st: DiffState,
         syntaxTheme: SyntaxTheme,
+        font: TextStyle,
+        plusY: Float,
         useSingleNodeNumbers: Bool,
         gutterWidth: Float,
         lineH: Float,
@@ -3881,51 +4558,53 @@ public struct DiffView<State>: Sendable {
         case .context:
             let oldColors = palette.row(.context, selected: st.rowSelected(rowIdx, file: file, side: .old))
             let newColors = palette.row(.context, selected: st.rowSelected(rowIdx, file: file, side: .new))
-            let leftCode = codeBlock(cellKey: "\(prefix)-ccode-o-\(rowIdx)", state: st, file: file, side: .old, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, wrap: st.wraps)
-            let rightCode = codeBlock(cellKey: "\(prefix)-ccode-n-\(rowIdx)", state: st, file: file, side: .new, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, wrap: st.wraps)
+            let oldText = line.oldLine.flatMap { st.sideLine(file: file, side: .old, line: $0) } ?? line.text
+            let newText = line.newLine.flatMap { st.sideLine(file: file, side: .new, line: $0) } ?? line.text
+            let leftCode = codeBlock(cellKey: "\(prefix)-ccode-o-\(rowIdx)", state: st, file: file, side: .old, line: line, displayText: oldText, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
+            let rightCode = codeBlock(cellKey: "\(prefix)-ccode-n-\(rowIdx)", state: st, file: file, side: .new, line: line, displayText: newText, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
             let leftPane = El<State>(direction: .row)
                 .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(oldColors.line).itemsStart()
                 .pl(DiffLayout.barWidth)
-                .child(numberCell(cellKey: "\(prefix)-co-\(rowIdx)", number: line.oldNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: oldColors))
+                .child(numberCell(cellKey: "\(prefix)-co-\(rowIdx)", number: line.oldNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: oldColors))
                 .child(leftCode)
             let rightPane = El<State>(direction: .row)
                 .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(newColors.line).itemsStart()
                 .pl(DiffLayout.barWidth)
-                .child(numberCell(cellKey: "\(prefix)-cn-\(rowIdx)", number: line.newNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: newColors))
+                .child(numberCell(cellKey: "\(prefix)-cn-\(rowIdx)", number: line.newNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: newColors))
                 .child(rightCode)
             return El<State>(direction: .row).key("\(prefix)-crow-\(rowIdx)").wFull().minH(lineH).itemsStretch()
-                .child(splitPane(leftPane, numberKey: "\(prefix)-co-\(rowIdx)", side: .old, line: line,
-                                file: file, gutterWidth: gutterWidth, centeredIcon: useSingleNodeNumbers))
+                .child(splitPane(leftPane, numberKey: "\(prefix)-co-\(rowIdx)", side: .old, line: line, displayText: oldText,
+                                file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers))
                 .child(splitDivider("\(prefix)-crow-\(rowIdx)"))
-                .child(splitPane(rightPane, numberKey: "\(prefix)-cn-\(rowIdx)", side: .new, line: line,
-                                file: file, gutterWidth: gutterWidth, centeredIcon: useSingleNodeNumbers))
+                .child(splitPane(rightPane, numberKey: "\(prefix)-cn-\(rowIdx)", side: .new, line: line, displayText: newText,
+                                file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers))
 
         case .deletion:
             let colors = palette.row(line.kind, selected: st.rowSelected(rowIdx, file: file, side: .old))
-            let code = codeBlock(cellKey: "\(prefix)-dcode-\(rowIdx)", state: st, file: file, side: .old, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, wrap: st.wraps)
+            let code = codeBlock(cellKey: "\(prefix)-dcode-\(rowIdx)", state: st, file: file, side: .old, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
             let leftPane = El<State>(direction: .row)
                 .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(colors.line).itemsStart()
                 .child(gutterBar(.deletion, height: lineH))
-                .child(numberCell(cellKey: "\(prefix)-do-\(rowIdx)", number: line.oldNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: colors))
+                .child(numberCell(cellKey: "\(prefix)-do-\(rowIdx)", number: line.oldNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: colors))
                 .child(code)
             let row = El<State>(direction: .row).key("\(prefix)-drow-\(rowIdx)").wFull().minH(lineH).itemsStretch()
             let content = splitPane(leftPane, numberKey: "\(prefix)-do-\(rowIdx)", side: .old, line: line,
-                                    file: file, gutterWidth: gutterWidth, centeredIcon: useSingleNodeNumbers)
+                                    file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers)
             if st.singleColumn(file: file) == .old { return row.child(content.wFull()) }
             return row.child(content).child(splitDivider("\(prefix)-drow-\(rowIdx)"))
                 .child(emptySide("\(prefix)-dempty-\(rowIdx)", palette.empty))
 
         case .addition:
             let colors = palette.row(line.kind, selected: st.rowSelected(rowIdx, file: file, side: .new))
-            let code = codeBlock(cellKey: "\(prefix)-acode-\(rowIdx)", state: st, file: file, side: .new, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, wrap: st.wraps)
+            let code = codeBlock(cellKey: "\(prefix)-acode-\(rowIdx)", state: st, file: file, side: .new, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
             let rightPane = El<State>(direction: .row)
                 .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(colors.line).itemsStart()
                 .child(gutterBar(.addition, height: lineH))
-                .child(numberCell(cellKey: "\(prefix)-an-\(rowIdx)", number: line.newNumber, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: colors))
+                .child(numberCell(cellKey: "\(prefix)-an-\(rowIdx)", number: line.newNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: colors))
                 .child(code)
             let row = El<State>(direction: .row).key("\(prefix)-arow-\(rowIdx)").wFull().minH(lineH).itemsStretch()
             let content = splitPane(rightPane, numberKey: "\(prefix)-an-\(rowIdx)", side: .new, line: line,
-                                    file: file, gutterWidth: gutterWidth, centeredIcon: useSingleNodeNumbers)
+                                    file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers)
             if st.singleColumn(file: file) == .new { return row.child(content.wFull()) }
             return row.child(emptySide("\(prefix)-aempty-\(rowIdx)", palette.empty))
                 .child(splitDivider("\(prefix)-arow-\(rowIdx)"))

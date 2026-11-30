@@ -325,6 +325,8 @@ public struct PaneState: Sendable, Equatable {
 
     /// Hover-peek configuration for a closed sidebar (`rune_kit::shell::SidebarPeek`).
     public struct SidebarPeek: Sendable, Equatable {
+        public static let defaultReducedFade: Float = 0.15
+
         public var edgeWidth: Float
         public var edgeDelaySeconds: Double
         public var toggleDelaySeconds: Double
@@ -332,7 +334,12 @@ public struct PaneState: Sendable, Equatable {
         public var holdMargin: Float
         public var holdGraceSeconds: Double
         public var springOverride: Spring?
-        public var reducedFadeSeconds: Float
+        public private(set) var reducedFadeOverride: Float?
+
+        public var reducedFadeSeconds: Float {
+            get { reducedFadeOverride ?? Self.defaultReducedFade }
+            set { reducedFadeOverride = max(0.0, newValue) }
+        }
 
         public static let off = SidebarPeek().edge(0, delay: 0)
         public static let hover = SidebarPeek()
@@ -349,7 +356,7 @@ public struct PaneState: Sendable, Equatable {
             holdMargin: Float = 12.0,
             holdGraceSeconds: Double = 0.15,
             springOverride: Spring? = nil,
-            reducedFadeSeconds: Float = 0.15
+            reducedFadeSeconds: Float? = nil
         ) {
             self.edgeWidth = max(0.0, edgeWidth)
             self.edgeDelaySeconds = max(0.0, edgeDelaySeconds)
@@ -358,7 +365,7 @@ public struct PaneState: Sendable, Equatable {
             self.holdMargin = max(0.0, holdMargin)
             self.holdGraceSeconds = max(0.0, holdGraceSeconds)
             self.springOverride = springOverride
-            self.reducedFadeSeconds = max(0.0, reducedFadeSeconds)
+            self.reducedFadeOverride = reducedFadeSeconds.map { max(0.0, $0) }
         }
 
         public var isEnabled: Bool { edgeWidth > 0 }
@@ -395,20 +402,45 @@ public struct PaneState: Sendable, Equatable {
             return c
         }
 
+        /// Under Reduce Motion the peek fades in place over `seconds` instead of sliding (0 snaps).
+        /// Without this override, a sliding peek fades over 0.15 s and `Spring.none` stays instant.
         public func reducedMotionFade(_ seconds: Float) -> Self {
             var c = self
-            c.reducedFadeSeconds = max(0.0, seconds)
+            c.reducedFadeOverride = max(0.0, seconds)
             return c
+        }
+
+        /// Resolved reduced-motion fade duration for a peek using `spring` (`SidebarPeek::reduced_fade_for`, `#2046`).
+        public func reducedFade(for spring: Spring) -> Float {
+            if let override = reducedFadeOverride {
+                return override
+            }
+            return spring == Spring.none ? 0.0 : Self.defaultReducedFade
         }
     }
 
+    internal static let peekHold: UInt8 = 1
+    internal static let peekPane: UInt8 = 2
+    internal static let peekToggle: UInt8 = 4
+
     public private(set) var width: Float
     public private(set) var dock: Dock
+    private var peekHoldMask: UInt8 = 0
     public private(set) var minWidth: Float
     public private(set) var maxWidth: Float
     private var askedWidth: Float
     private var defaultAskedWidth: Float
     private var grip: Grip<GripStart> = .idle
+
+    public static func == (lhs: PaneState, rhs: PaneState) -> Bool {
+        lhs.width == rhs.width
+            && lhs.dock == rhs.dock
+            && lhs.minWidth == rhs.minWidth
+            && lhs.maxWidth == rhs.maxWidth
+            && lhs.askedWidth == rhs.askedWidth
+            && lhs.defaultAskedWidth == rhs.defaultAskedWidth
+            && lhs.grip == rhs.grip
+    }
 
     public init(width: Float) {
         self.width = width
@@ -436,6 +468,7 @@ public struct PaneState: Sendable, Equatable {
     public func collapsed() -> PaneState {
         var copy = self
         copy.dock = .closedRest
+        copy.peekHoldMask = 0
         return copy
     }
 
@@ -494,10 +527,13 @@ public struct PaneState: Sendable, Equatable {
         switch (dock, open) {
         case (.closedPeekShown, true):
             dock = .open(fromPeek: true)
+            peekHoldMask = 0
         case (.closedRest, true), (.closedPeekLeft, true):
             dock = .open(fromPeek: false)
+            peekHoldMask = 0
         case (.open, false):
             dock = .closedRest
+            peekHoldMask = 0
         default:
             break
         }
@@ -508,14 +544,36 @@ public struct PaneState: Sendable, Equatable {
     }
 
     public mutating func peek() {
+        peekFrom(0)
+    }
+
+    internal mutating func peekFrom(_ zone: UInt8) {
         if !isOpen {
             dock = .closedPeekShown
+            peekHoldMask = zone
         }
+    }
+
+    /// Updates whether `zone` holds the pointer while peeking. Returns `true` when the last held
+    /// zone left and the peek ended (`PaneState::peek_hover`).
+    internal mutating func peekHover(zone: UInt8, inside: Bool) -> Bool {
+        guard dock == .closedPeekShown else { return false }
+        if inside {
+            peekHoldMask |= zone
+            return false
+        }
+        peekHoldMask &= ~zone
+        if peekHoldMask == 0 {
+            dock = .closedPeekLeft
+            return true
+        }
+        return false
     }
 
     public mutating func endPeek() {
         if isPeeking {
             dock = .closedPeekLeft
+            peekHoldMask = 0
         }
     }
 
@@ -548,16 +606,32 @@ public struct PaneState: Sendable, Equatable {
         grip.press(GripStart(width: width, open: isOpen), at: point)
     }
 
+    /// Moves a held resize grip to `point`, `travel` points wider than where it started.
+    /// Returns `true` when visible state (`width` or `dock`) changed (`PaneState::drag_grip`, `#2369`).
+    @discardableResult
+    internal mutating func dragGrip(at point: Vec2, travel: Float) -> Bool {
+        let beforeWidth = width
+        let beforeDock = dock
+        if let start = grip.moved(to: point) {
+            dragTo(width: start.width + travel)
+        }
+        return width != beforeWidth || dock != beforeDock
+    }
+
+    @discardableResult
     public mutating func dragGrip(
         deltaX: Float,
         at point: Vec2? = nil,
         positiveGrows: Bool = true,
         collapseThreshold: Float = 80
-    ) {
+    ) -> Bool {
+        let beforeWidth = width
+        let beforeDock = dock
         if let point {
             _ = grip.moved(to: point)
         }
         dragTo(deltaX, positiveGrows: positiveGrows, collapseThreshold: collapseThreshold)
+        return width != beforeWidth || dock != beforeDock
     }
 
     public mutating func releaseGrip() {
@@ -571,6 +645,17 @@ public struct PaneState: Sendable, Equatable {
 
     public mutating func loseGrip() {
         grip.lose()
+    }
+
+    /// Ends any held resize grip or active peek on window blur, returning `true` if either changed (`PaneState::blur_clear`, `#2357`).
+    @discardableResult
+    public mutating func blurClear() -> Bool {
+        var changed = grip.lose() != nil
+        if isPeeking {
+            endPeek()
+            changed = true
+        }
+        return changed
     }
 
     public mutating func beginResize(at point: Vec2? = nil) {
@@ -627,6 +712,14 @@ public func isSidebarToggle(_ key: Key, mods: Mods, macOS: Bool = KeyPlatform.cu
     return shiftB || ctrlS
 }
 
+/// How a dragged row's pointer offset chooses its landing slot (`rune_kit::shell::ReorderLanding`, `#1901`).
+public enum ReorderLanding: Sendable, Equatable, Hashable {
+    /// Round `dy / pitch` to the nearest slot (default).
+    case nearest
+    /// Truncate `dy / pitch` toward zero, stepping once the pointer crosses each neighbour's middle.
+    case halfRow
+}
+
 /// Drag-to-reorder state machine for vertical lists such as `SidebarRow` (`rune_kit::shell::Reorder`).
 public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
     public static var slop: Float { 4.0 }
@@ -634,7 +727,8 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
     public struct Held: Sendable, Equatable {
         public var id: ID
         public var startIndex: Int
-        public var currentIndex: Int
+        public var currentIndex: Int?
+        public var pressX: Float
         public var pressY: Float
         public var anchorY: Float
         public var lastY: Float
@@ -644,6 +738,8 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
 
     private var grip: Grip<Held> = .idle
     public private(set) var rowGap: Float = 0.0
+    public private(set) var landingRule: ReorderLanding = .nearest
+    public private(set) var cancelOutsideXValue: Float? = nil
 
     public init() {}
 
@@ -651,6 +747,21 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
     public func gap(_ points: Float) -> Self {
         var c = self
         c.rowGap = max(0.0, points)
+        return c
+    }
+
+    /// Sets how the dragged row's vertical offset chooses its landing slot (`Reorder::landing`, `#1901`).
+    public func landing(_ landing: ReorderLanding) -> Self {
+        var c = self
+        c.landingRule = landing
+        return c
+    }
+
+    /// Cancels the reorder while the pointer is farther than `maxDx` horizontally from where the press
+    /// began (`abs(dx) > maxDx`). Negative values clamp to `0.0` (`Reorder::cancel_outside_x`, `#1901`).
+    public func cancelOutsideX(_ maxDx: Float) -> Self {
+        var c = self
+        c.cancelOutsideXValue = max(0.0, maxDx)
         return c
     }
 
@@ -665,10 +776,22 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
         return h.startIndex
     }
 
-    /// Where the dragged row would land if dropped now (`Reorder::target`).
+    /// Where the dragged row would land if dropped now, or `nil` when idle or outside `cancelOutsideX` (`Reorder::target`).
     public func target() -> Int? {
         guard let h = grip.data, h.crossedSlop else { return nil }
         return h.currentIndex
+    }
+
+    /// The active drag's vertical offset (`dy`) from where the press began, or `nil` when idle or inside slop (`Reorder::offset`, `#1901`).
+    public func offset() -> Float? {
+        guard let h = grip.data, h.crossedSlop else { return nil }
+        return h.lastY - h.anchorY
+    }
+
+    /// The active drag's row pitch (`max(1, rowHeight + gap)`), or `nil` when idle or inside slop (`Reorder::pitch`, `#1901`).
+    public func pitch() -> Float? {
+        guard let h = grip.data, h.crossedSlop else { return nil }
+        return h.pitch
     }
 
     public var draggingId: ID? {
@@ -678,8 +801,7 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
 
     /// Y displacement for the dragged row (`0` before crossing slop or when idle).
     public var offsetY: Float {
-        guard let h = grip.data, h.crossedSlop else { return 0 }
-        return h.lastY - h.anchorY
+        offset() ?? 0
     }
 
     public func offsetY(for id: ID) -> Float {
@@ -687,16 +809,23 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
         return offsetY
     }
 
-    /// How far row `index` sits from its place: the dragged row with the pointer, and the rows
-    /// between its place and its target a step toward the gap it left (`Reorder::shift`).
+    /// Alias matching upstream `Reorder::shift(index)` (`#1901`).
+    public func shift(_ index: Int) -> Float {
+        shift(forIndex: index)
+    }
+
+    /// How far row `index` sits from its resting place: the dragged row follows `dy`, rows between
+    /// its starting slot and `target()` step aside by one pitch, and all other rows sit at `0.0`
+    /// (including every neighbour while outside `cancelOutsideX`) (`Reorder::shift`).
     public func shift(forIndex index: Int) -> Float {
         guard let h = grip.data, h.crossedSlop else { return 0 }
         let from = h.startIndex
-        let to = h.currentIndex
         let dy = h.lastY - h.anchorY
         if index == from {
             return dy
-        } else if from < index && index <= to {
+        }
+        guard let to = h.currentIndex else { return 0 }
+        if from < index && index <= to {
             return -h.pitch
         } else if to <= index && index < from {
             return h.pitch
@@ -710,14 +839,95 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
                 id: id,
                 startIndex: index,
                 currentIndex: index,
+                pressX: point.x,
                 pressY: point.y,
                 anchorY: point.y,
                 lastY: point.y,
-                pitch: 28.0 + rowGap,
+                pitch: max(1.0, 28.0 + rowGap),
                 crossedSlop: false
             ),
             at: point
         )
+    }
+
+    private func computeTarget(from: Int, count: Int, dx: Float, dy: Float, pitch: Float) -> Int? {
+        let outside = cancelOutsideXValue.map { abs(dx) > $0 } ?? false
+        if outside || count <= 0 {
+            return nil
+        }
+        let steps: Float = switch landingRule {
+        case .nearest: (dy / pitch).rounded()
+        case .halfRow: (dy / pitch).rounded(.towardZero)
+        }
+        let clamped = (Float(from) + steps).clamped(to: 0.0...Float(count - 1))
+        return Int(clamped)
+    }
+
+    /// Advances the drag with explicit `(dx, dy)` travel since the press on row `index` (`Reorder::follow`, `#1901`).
+    public mutating func follow(
+        id: ID,
+        index: Int,
+        count: Int,
+        dx: Float,
+        dy: Float,
+        rowHeight: Float
+    ) {
+        guard dy.isFinite else { return }
+        let existing = grip.data
+        let from: Int
+        let pitch: Float
+        let pressX: Float
+        let anchorY: Float
+        let heldId: ID
+        if let h = existing, h.crossedSlop {
+            from = h.startIndex
+            pitch = h.pitch
+            pressX = h.pressX
+            anchorY = h.anchorY
+            heldId = h.id
+        } else if abs(dy) < Self.slop {
+            return
+        } else if let h = existing {
+            from = h.startIndex
+            pitch = max(1.0, rowHeight + rowGap)
+            pressX = h.pressX
+            anchorY = h.anchorY
+            heldId = h.id
+        } else {
+            from = index
+            pitch = max(1.0, rowHeight + rowGap)
+            pressX = 0
+            anchorY = 0
+            heldId = id
+        }
+        let to = computeTarget(from: from, count: count, dx: dx, dy: dy, pitch: pitch)
+        grip.hold(
+            Held(
+                id: heldId,
+                startIndex: from,
+                currentIndex: to,
+                pressX: pressX,
+                pressY: anchorY,
+                anchorY: anchorY,
+                lastY: anchorY + dy,
+                pitch: pitch,
+                crossedSlop: true
+            )
+        )
+    }
+
+    /// Advances the drag at window point `at` with explicit `(dx, dy)` delta (`Reorder::drag`, `#1901`).
+    public mutating func drag(
+        id: ID,
+        index: Int,
+        count: Int,
+        at point: Vec2,
+        dx: Float,
+        dy: Float,
+        rowHeight: Float
+    ) {
+        _ = grip.moved(to: point)
+        follow(id: id, index: index, count: count, dx: dx, dy: dy, rowHeight: rowHeight)
     }
 
     /// Advances the drag to `point`, updating the target landing slot via `pitch = max(1, rowHeight + rowGap)`.
@@ -729,8 +939,11 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
         rowHeight: Float = 28.0,
         count: Int
     ) -> (from: Int, to: Int)? {
-        guard var held = grip.moved(to: point), count > 0, rowHeight > 0 else { return nil }
-        let pitch = max(1.0, rowHeight + rowGap)
+        guard var held = grip.moved(to: point) else { return nil }
+        let dy = point.y - held.anchorY
+        let dx = point.x - held.pressX
+        guard dy.isFinite else { return nil }
+        let pitch = held.crossedSlop ? held.pitch : max(1.0, rowHeight + rowGap)
         held.pitch = pitch
         held.lastY = point.y
         if !held.crossedSlop {
@@ -740,12 +953,11 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
             }
             held.crossedSlop = true
         }
-        let deltaSlots = ((point.y - held.anchorY) / pitch).rounded()
-        let nextIdx = (held.startIndex + Int(deltaSlots)).clamped(to: 0...(count - 1))
+        let nextIdx = computeTarget(from: held.startIndex, count: count, dx: dx, dy: dy, pitch: pitch)
         let prevTarget = held.currentIndex
         held.currentIndex = nextIdx
         grip.hold(held)
-        if nextIdx != prevTarget {
+        if let prevTarget, let nextIdx, nextIdx != prevTarget {
             return (from: prevTarget, to: nextIdx)
         }
         return nil
@@ -755,8 +967,8 @@ public struct Reorder<ID: Hashable & Sendable>: Sendable, Equatable {
     @discardableResult
     public mutating func end(cancelled: Bool = false) -> (from: Int, to: Int)? {
         guard let held = grip.release() else { return nil }
-        if !cancelled && held.crossedSlop && held.startIndex != held.currentIndex {
-            return (from: held.startIndex, to: held.currentIndex)
+        if !cancelled, held.crossedSlop, let to = held.currentIndex, held.startIndex != to {
+            return (from: held.startIndex, to: to)
         }
         return nil
     }

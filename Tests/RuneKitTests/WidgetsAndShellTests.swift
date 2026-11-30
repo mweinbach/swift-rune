@@ -144,11 +144,16 @@ struct WidgetsAndShellTests {
         #expect(zoom.isOpen)
 
         zoom.zoomIn()
-        #expect(zoom.isZoomed)
+        #expect(zoom.ownsEscape)
         let stepped = zoom.glide.step(dt: 0.016)
         #expect(stepped)
+        #expect(zoom.isZoomed)
 
         zoom.toggleDoubleClick(fitRatio: 0.5) // back to fit
+        #expect(!zoom.ownsEscape)
+        for _ in 0..<240 {
+            if !zoom.glide.step(dt: 0.016) { break }
+        }
         #expect(!zoom.isZoomed)
 
         zoom.pointerDown(onBody: false, onBackdrop: true, at: Vec2(10, 10))

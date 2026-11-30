@@ -62,13 +62,14 @@ enum TabStripBand {
         return (Float(at - 1) * step, Float(at + 2 + shows) * step)
     }
 
-    /// Which tabs are built: past `BAND_PAST`, those whose stretch (`pitches`) meets `band`, and
-    /// the ones a gesture, a key or a menu is on wherever they are: the first, the last, the
-    /// active and dragged tabs, those either side of the incoming tab's landing slot, and every
-    /// `keep` or pinned slot. `nil` when every tab is built.
+    /// Which tabs are built: past `BAND_PAST`, those whose stretch (`pitches`, plus any `room`
+    /// taken by breaks before each tab) meets `band`, and the ones a gesture, a key or a menu is
+    /// on wherever they are: the first, the last, the active and dragged tabs, those either side
+    /// of the incoming tab's landing slot, and every `keep` or pinned slot.
     static func built(
         slots: [TabSlot],
         pitches: [Float],
+        room: [Float] = [],
         band: (lo: Float, hi: Float),
         active: String?,
         dragging: Int?,
@@ -76,7 +77,10 @@ enum TabStripBand {
     ) -> [Bool] {
         let count = slots.count
         var start: Float = 0
-        var built: [Bool] = pitches.map { p in
+        var built: [Bool] = pitches.enumerated().map { i, p in
+            if i < room.count {
+                start += room[i]
+            }
             let near = start < band.hi && start + p > band.lo
             start += p
             return near

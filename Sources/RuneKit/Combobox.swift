@@ -151,18 +151,18 @@ public struct ComboboxState: Sendable, Equatable {
     }
 }
 
-/// Searchable select with Popover + borderless TextInput + virtualised `PopupList`
+/// Searchable select with Popover + borderless TextInput + virtualised lazy `PopupList`
 /// (`rune_kit::combobox::Combobox`).
 public struct Combobox<State> {
     private let key: String
     private let get: (State) -> ComboboxState
     private let update: (inout State, (inout ComboboxState) -> Void) -> Void
-    private let searchKeyPath: WritableKeyPath<State, TextEdit>
     private let options: [ComboboxItem]
     private var chooseHandler: ((inout State, String, inout Tx) -> Void)?
     private var currentID: String?
     private var placeholderText: String = ""
-    private var searchPlaceholderText: String = "Search"
+    private var searchPlaceholderText: String? = nil
+    private var searchLabelText: String? = nil
     private var emptyText: String = "No results"
     private var widthValue: Float = 280.0
     private var maxHeightValue: Float = 192.0
@@ -171,6 +171,9 @@ public struct Combobox<State> {
     private var isDisabled: Bool = false
     private var shouldAnimateFiltering: Bool = false
     private var a11yLabel: String?
+    private var backdropBlurSigma: Float?
+    private var surfaceFillColor: Color?
+    private var modalWheelOutsideEnabled: Bool = false
 
     public init(
         _ key: String,
@@ -180,7 +183,19 @@ public struct Combobox<State> {
         self.key = key
         self.get = { $0[keyPath: keyPath] }
         self.update = { s, body in body(&s[keyPath: keyPath]) }
-        self.searchKeyPath = keyPath.appending(path: \.search)
+        self.options = options
+    }
+
+    /// Closure-based initializer matching upstream `Combobox::new` (`#2376`).
+    public init(
+        _ key: String,
+        options: [ComboboxItem],
+        get: @escaping (State) -> ComboboxState,
+        update: @escaping (inout State, (inout ComboboxState) -> Void) -> Void
+    ) {
+        self.key = key
+        self.get = get
+        self.update = update
         self.options = options
     }
 
@@ -208,6 +223,14 @@ public struct Combobox<State> {
         return copy
     }
 
+    /// Accessible name for the popover's search input (`aria-label`). Blank values fall back to
+    /// the localized default (`Combobox::search_label`, `#1885`).
+    public func searchLabel(_ text: String) -> Combobox<State> {
+        var copy = self
+        copy.searchLabelText = text
+        return copy
+    }
+
     public func emptyMessage(_ text: String) -> Combobox<State> {
         var copy = self
         copy.emptyText = text
@@ -232,6 +255,20 @@ public struct Combobox<State> {
         return copy
     }
 
+    /// Blurs what the window draws behind the open popover surface (`Combobox::backdrop_blur`).
+    public func backdropBlur(_ sigma: Float) -> Combobox<State> {
+        var copy = self
+        copy.backdropBlurSigma = overlayNonNeg(sigma)
+        return copy
+    }
+
+    /// Replaces the open popover's surface fill color (`Combobox::surface_fill`).
+    public func surfaceFill(_ fill: Color) -> Combobox<State> {
+        var copy = self
+        copy.surfaceFillColor = fill
+        return copy
+    }
+
     public func trigger(_ el: El<State>) -> Combobox<State> {
         var copy = self
         copy.triggerOverride = el
@@ -247,6 +284,14 @@ public struct Combobox<State> {
     public func animateFiltering(_ on: Bool = true) -> Combobox<State> {
         var copy = self
         copy.shouldAnimateFiltering = on
+        return copy
+    }
+
+    /// Dismisses the open combobox popover on a non-momentum wheel event outside its surface and
+    /// forwards that wheel to what lies beneath (`Combobox::modal_wheel_outside`, `#2921`).
+    public func modalWheelOutside(_ enabled: Bool) -> Combobox<State> {
+        var copy = self
+        copy.modalWheelOutsideEnabled = enabled
         return copy
     }
 
@@ -274,18 +319,19 @@ public struct Combobox<State> {
         let viewportKey = "\(key)-viewport"
         let open = comboState.isOpen && !isDisabled
         let maxH = maxHeightValue
+        let rowHeight = k.popupRowMetrics().height
         let measuredVpH = cx?.layoutSize(viewportKey)?[1]
+        let getter = get
         let upd = update
         let opts = options
         let curID = currentID
 
         func scrollToOption(state st: inout ComboboxState, id: String, choices: [Int], tx: inout Tx) {
             guard let pos = choices.firstIndex(where: { opts[$0].id == id }) else { return }
-            let rh = PopupList<State>.rowHeight
-            let naturalH = min(Float(choices.count) * rh, maxH)
+            let naturalH = min(Float(choices.count) * rowHeight, maxH)
             let vpH = (measuredVpH ?? 0) > 0 ? min(measuredVpH!, naturalH) : naturalH
-            let rowTop = Float(pos) * rh
-            let rowBot = rowTop + rh
+            let rowTop = Float(pos) * rowHeight
+            let rowBot = rowTop + rowHeight
             if rowTop < st.trackedScrollY {
                 st.trackedScrollY = rowTop
             } else if rowBot > st.trackedScrollY + vpH {
@@ -351,12 +397,20 @@ public struct Combobox<State> {
             .label(name)
             .placement(placementValue)
             .padding(0.0)
+            .width(widthValue)
             .animate(shouldAnimateFiltering)
             .open(open)
+            .modalWheelOutside(modalWheelOutsideEnabled)
             .onCloseTx { s, tx in
                 upd(&s) { $0.close() }
                 tx.focus(triggerKey, focusVisible: tx.byKeys || tx.isFocusVisible)
             }
+        if let sigma = backdropBlurSigma {
+            popover = popover.backdropBlur(sigma)
+        }
+        if let fill = surfaceFillColor {
+            popover = popover.surfaceFill(fill)
+        }
 
         guard open else {
             return popover.build(kit: k, layer: &layer, cx: cx)
@@ -365,17 +419,31 @@ public struct Combobox<State> {
         let choices = ComboboxState.filtered(options, query: comboState.search.text)
         let active = comboState.activeIndex(in: options, filtered: choices)
         let activePos = active.flatMap { orig in choices.firstIndex(of: orig) }
-        let page = max(1, Int((maxHeightValue / PopupList<State>.rowHeight).rounded(.down)) - 1)
+        let page = max(1, Int((maxHeightValue / max(1.0, rowHeight)).rounded(.down)) - 1)
         let chooseCb = chooseHandler
-        let searchLabel = name.isEmpty ? "Search" : "Search \(name)"
 
-        // Upstream builds the search on `TextInput` (`combobox.rs:228`), a single-line field.
-        var field = Rune.textInput(key: searchKey, searchKeyPath)
+        let resolvedSearchPlaceholder = searchPlaceholderText ?? RuneLabels.shared.label(for: .search(nil))
+        let trimmedSearchLabel = searchLabelText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSearchLabel: String = if let custom = trimmedSearchLabel, !custom.isEmpty {
+            searchLabelText!
+        } else {
+            RuneLabels.shared.label(for: .search(name.isEmpty ? nil : name))
+        }
+
+        // Upstream builds the search on `TextInput` (`combobox.rs:353`), a single-line field.
+        var field: El<State> = Rune.textInput(
+            key: searchKey,
+            editAccess(
+                get: { getter($0).search },
+                set: { s, edit in upd(&s) { $0.search = edit } }
+            )
+        )
             .singleLine()
-            .label(searchLabel)
+            .label(resolvedSearchLabel)
+            .autoComplete(.list)
             .font(k.ty.uiCompact)
             .color(k.c.textBase)
-            .placeholder(searchPlaceholderText, color: k.c.textFaint)
+            .placeholder(resolvedSearchPlaceholder, color: k.c.textFaint)
             .caret(k.c.bgAccent, selection: k.alpha(k.c.textAccent, 0.30))
             .grow(1.0)
             .shrink(1.0)
@@ -496,22 +564,30 @@ public struct Combobox<State> {
                 return true
             }
 
-        let items: [PopupItem<State>] = choices.map { i in
-            let opt = options[i]
-            let isCur = currentID == opt.id
-            let checkIcon: El<State> = icon(KitIcons.checkSmall, size: 14.0)
-                .color(k.c.iconBase)
-                .opacity(isCur ? 1.0 : 0.0)
-            return PopupItem<State>(opt.id, opt.label)
-                .description(opt.detail)
-                .disabled(opt.disabled)
-                .trailing(checkIcon)
-        }
+        // Build option rows lazily so only rows inside the mounted window construct PopupItem trees (`r472`).
+        let checkGlyph = k.glyph.checkSmall
+        let checkInk = k.c.iconBase
+        let lazyRows = LazyPopupRows<State>(
+            count: choices.count,
+            idAt: { opts[choices[$0]].id },
+            disabledAt: { opts[choices[$0]].disabled },
+            itemAt: { idx in
+                let opt = opts[choices[idx]]
+                let isCur = curID == opt.id
+                let checkIcon: El<State> = icon(checkGlyph, size: 14.0)
+                    .color(checkInk)
+                    .opacity(isCur ? 1.0 : 0.0)
+                return PopupItem<State>(opt.id, opt.label)
+                    .description(opt.detail)
+                    .disabled(opt.disabled)
+                    .trailing(checkIcon)
+            }
+        )
 
         let list = PopupList<State>(key, anchor: "")
             .label(name)
             .maxHeight(maxHeightValue)
-            .items(items)
+            .lazyRows(lazyRows)
             .active(activePos)
             .scrollOffset(comboState.trackedScrollY)
             .preferTrackedScroll(true)
@@ -536,7 +612,7 @@ public struct Combobox<State> {
             .px(8.0)
             .gap(6.0)
             .itemsCenter()
-            .child(icon(KitIcons.search, size: 14.0).color(k.c.iconMuted))
+            .child(icon(k.glyph.search, size: 14.0).color(k.c.iconMuted))
             .child(field)
 
         let results: El<State> = col()
@@ -548,11 +624,11 @@ public struct Combobox<State> {
             .child(list)
 
         let body: El<State> = col()
-            .w(widthValue)
+            .wFull()
             .shrink(1.0)
             .minH(0.0)
             .child(searchHeader)
-            .child(el().key("divider").wFull().h(1.0).bg(dividerColor))
+            .child(el().key("divider").wFull().h(1.0).bg(dividerColor).a11yHidden())
             .child(results)
 
         popover = popover.child(body)

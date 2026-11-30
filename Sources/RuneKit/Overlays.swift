@@ -371,6 +371,8 @@ public struct TooltipStyle: Sendable {
     public var shadowLayers: [Shadow]
     public var motionValue: Spring
     public var keys: (fill: Color, ink: Color)
+    /// The positioner's line it sits on, for the `inline-flex` appearances (`#1370`).
+    public var line: TextStyle?
 
     public init(
         fill: Color,
@@ -382,7 +384,8 @@ public struct TooltipStyle: Sendable {
         ink: Color,
         shadows: [Shadow] = [],
         motion: Spring,
-        keys: (fill: Color, ink: Color)
+        keys: (fill: Color, ink: Color),
+        line: TextStyle? = nil
     ) {
         self.fillColor = fill
         self.borderSpec = border
@@ -394,21 +397,28 @@ public struct TooltipStyle: Sendable {
         self.shadowLayers = shadows
         self.motionValue = motion
         self.keys = keys
+        self.line = line
+    }
+
+    private static func tabular(_ style: TextStyle) -> TextStyle {
+        style.features.isEmpty ? style.features("'tnum' 1") : style
     }
 
     public static func fromKit(_ k: Kit, _ appearance: TooltipAppearance = .compact) -> TooltipStyle {
         let c = k.c
+        let positionerLine = TextStyle(size: 13.0, weight: 400.0, lineHeight: 24.0, family: k.ty.smallMedium.family)
         var style = TooltipStyle(
             fill: c.layer01,
             border: nil,
             radius: 4.0,
             padding: (6.0, 5.0),
             maxWidth: nil,
-            font: k.ty.smallMedium,
+            font: tabular(k.ty.smallMedium),
             ink: c.textBase,
             shadows: k.shadowLayers(k.elevation.floating),
             motion: k.motion.overlay,
-            keys: (c.layer03, c.textMuted)
+            keys: (c.layer03, c.textMuted),
+            line: positionerLine
         )
         switch appearance {
         case .compact:
@@ -417,7 +427,7 @@ public struct TooltipStyle: Sendable {
             style.paddingValue = (12.0, 12.0)
             var largeFont = k.ty.uiCompact
             largeFont.weight = 530.0
-            style.fontValue = largeFont
+            style.fontValue = tabular(largeFont)
             return style
         case .standard:
             let weakBorder = c.borderWeak.a > 0 ? c.borderWeak : c.borderMuted
@@ -431,6 +441,7 @@ public struct TooltipStyle: Sendable {
             style.fontValue = k.ty.textSmallMedium
             style.inkColor = invertStrong
             style.shadowLayers = k.shadowLayers(mdElevation)
+            style.line = nil
             return style
         }
     }
@@ -505,8 +516,8 @@ public struct TooltipStyle: Sendable {
             lineHeight: 11.0,
             letterSpacing: 0.05,
             family: fontValue.family
-        )
-        return HelpLook.system(dark: false)
+        ).features("'tnum' 1, 'lnum' 1")
+        var look = HelpLook.system(dark: false)
             .fill(fillColor)
             .ink(inkColor)
             .ring(ringW, ringCol)
@@ -524,6 +535,18 @@ public struct TooltipStyle: Sendable {
             .keycaps(fill: keys.fill, ink: keys.ink, font: keyFont, upper: true)
             .keycapShape(height: 14.0, padX: 4.0, radius: 2.0, gap: 2.0, lead: 6.0)
             .rowGap(6.0)
+        // Compact and large tooltips sit on their positioner's 13/24 line (`#1370`): under the
+        // trigger the tooltip drops until its first row's baseline meets the strut line's baseline.
+        if let strut = line {
+            let strutLH = strut.lineHeight ?? (strut.size * 1.4)
+            let fontLH = fontValue.lineHeight ?? (fontValue.size * 1.4)
+            let strutBaseline = strutLH * 0.5 + strut.size * 0.35
+            let fontBaseline = fontLH * 0.5 + fontValue.size * 0.35
+            let rowBase = paddingValue.y + fontBaseline
+            let drop = max(0.0, (strutBaseline - rowBase).rounded())
+            look.gapBelow = 4.0 + drop
+        }
+        return look
     }
 }
 
@@ -662,75 +685,18 @@ public struct Tooltip<State> {
             body = body.shadows(style.shadowLayers)
         }
 
-        let (side, align) = placementValue.split()
         layer.append(
-            body
-                .anchoredFit(anchorKey, side: side.runeSide, align: align.runeAlign, gap: 4.0)
-                .animate(style.motionValue)
-                .z(80)
+            PopoverAnchor.anchorWith(
+                motion: style.motionValue,
+                content: body,
+                anchor: anchorKey,
+                placement: placementValue,
+                gap: 4.0
+            )
+            .z(80)
         )
         return triggerWrap
     }
 }
 
-/// Anchored hover card preview (`rune_kit::overlay::HoverCard`).
-public struct HoverCard<State> {
-    private let key: String
-    private var triggerEl: El<State>?
-    private var body: [El<State>] = []
-    private var isOpen: Bool = false
-    private var placementValue: Placement = .bottom
-
-    public init(_ key: String) {
-        self.key = key
-    }
-
-    public func trigger(_ t: El<State>) -> HoverCard<State> {
-        var copy = self
-        copy.triggerEl = t
-        return copy
-    }
-
-    public func child(_ c: El<State>) -> HoverCard<State> {
-        var copy = self
-        copy.body.append(c)
-        return copy
-    }
-
-    public func open(_ o: Bool) -> HoverCard<State> {
-        var copy = self
-        copy.isOpen = o
-        return copy
-    }
-
-    public func placement(_ p: Placement) -> HoverCard<State> {
-        var copy = self
-        copy.placementValue = p
-        return copy
-    }
-
-    public func build(kit k: Kit, layer: inout [El<State>]) -> El<State> {
-        let anchorKey = "\(key)-trigger"
-        var triggerWrap: El<State> = row().key(anchorKey).wFull()
-        if let triggerEl {
-            triggerWrap = triggerWrap.child(triggerEl)
-        }
-        guard isOpen else {
-            return triggerWrap
-        }
-        let content: El<State> = col()
-            .key("\(key)-card")
-            .minW(200.0)
-            .maxW(320.0)
-            .child(col().p(4.0).children(body))
-        let raisedCard = PopoverAnchor.raised(k, content, radius: k.radius.lg)
-        let (side, align) = placementValue.split()
-        layer.append(
-            raisedCard
-                .anchoredFit(anchorKey, side: side.runeSide, align: align.runeAlign, gap: 4.0)
-                .animate(k.motion.overlay)
-                .z(60)
-        )
-        return triggerWrap
-    }
-}
+// `HoverCard` now lives in `Sources/RuneKit/HoverCard.swift` (`overlays/hover_card.rs`).

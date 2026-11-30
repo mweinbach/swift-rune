@@ -11,23 +11,37 @@ public enum SelectAppearance: String, Sendable, Hashable {
     case field
 }
 
-/// Option picker button and virtualised modal listbox (`rune_kit::select::Select`).
+/// Option picker button and scrollable modal listbox (`rune_kit::select::Select`).
 public struct Select<State> {
-    public static var listboxMaxHeight: Float { 4.0 + 6.0 * 30.0 + 22.0 }
+    /// The listbox's tallest: 4pt padding, six rows (2pt apart), and most of the seventh
+    /// (206pt at the default 28pt row height).
+    public static func listboxMaxHeight(rowHeight: Float) -> Float {
+        4.0 + 6.0 * (rowHeight + 2.0) + max(0.0, rowHeight - 6.0)
+    }
+
+    public static var listboxMaxHeight: Float {
+        listboxMaxHeight(rowHeight: 28.0)
+    }
 
     private let key: String
     private var options: [(group: String?, label: String)]
     private var optionDetails: [String?] = []
     private var widthValue: Float = 280.0
+    private var fillTrigger: Bool = false
+    private var menuWidthValue: Float? = nil
     private var currentValue: String?
     private var placeholderText: String = ""
     private var a11yName: String?
     private var isOpen: Bool = false
+    private var stepClosedEnabled: Bool = false
     private var isInvalid: Bool = false
     private var controlState: ControlVisualState = .rest
     private var appearanceStyle: SelectAppearance = .inline
     private var highlightedOption: String?
     private var placementValue: Placement = .bottomEnd
+    private var backdropBlurSigma: Float?
+    private var surfaceFillColor: Color?
+    private var modalWheelOutsideEnabled: Bool = false
     private var chooseHandler: ((inout State, String, inout Tx) -> Void)?
     private var toggleHandler: ((inout State, inout Tx) -> Void)?
     private var closeHandler: ((inout State, inout Tx) -> Void)?
@@ -55,6 +69,21 @@ public struct Select<State> {
         return copy
     }
 
+    /// The `SelectAppearance.field` trigger fills its parent's width instead of using `width`,
+    /// shrinking inside a horizontal row beside a label (`Select::fill`, `#2290`).
+    public func fill(_ on: Bool = true) -> Select<State> {
+        var copy = self
+        copy.fillTrigger = on
+        return copy
+    }
+
+    /// The open listbox's width in points for any `SelectAppearance` (`Select::menu_width`, `#2290`).
+    public func menuWidth(_ w: Float) -> Select<State> {
+        var copy = self
+        copy.menuWidthValue = w.isFinite ? max(0.0, w) : nil
+        return copy
+    }
+
     public func current(_ c: String?) -> Select<State> {
         var copy = self
         copy.currentValue = c
@@ -79,6 +108,14 @@ public struct Select<State> {
         return copy
     }
 
+    /// Step through options with Up and Down while closed, calling `onChoose` without opening the
+    /// popup (`Select::step_closed`, `#1937`).
+    public func stepClosed(_ enabled: Bool = true) -> Select<State> {
+        var copy = self
+        copy.stepClosedEnabled = enabled
+        return copy
+    }
+
     public func invalid(_ i: Bool = true) -> Select<State> {
         var copy = self
         copy.isInvalid = i
@@ -100,6 +137,20 @@ public struct Select<State> {
     public func placement(_ p: Placement) -> Select<State> {
         var copy = self
         copy.placementValue = p
+        return copy
+    }
+
+    /// Blurs what the window draws behind the open listbox surface (`Select::backdrop_blur`).
+    public func backdropBlur(_ sigma: Float) -> Select<State> {
+        var copy = self
+        copy.backdropBlurSigma = overlayNonNeg(sigma)
+        return copy
+    }
+
+    /// Replaces the open listbox's surface fill color (`Select::surface_fill`).
+    public func surfaceFill(_ fill: Color) -> Select<State> {
+        var copy = self
+        copy.surfaceFillColor = fill
         return copy
     }
 
@@ -133,6 +184,21 @@ public struct Select<State> {
         return copy
     }
 
+    /// `onClose` whose callback receives `Tx` (`Select::on_close_tx`, `#1906`).
+    public func onCloseTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Select<State> {
+        var copy = self
+        copy.closeHandler = f
+        return copy
+    }
+
+    /// Dismisses the open listbox on a non-momentum wheel event outside its surface and forwards
+    /// that wheel to what lies beneath (`Select::modal_wheel_outside`, `#2921`).
+    public func modalWheelOutside(_ enabled: Bool) -> Select<State> {
+        var copy = self
+        copy.modalWheelOutsideEnabled = enabled
+        return copy
+    }
+
     public func onChoose(_ f: @escaping (inout State, String, inout Tx) -> Void) -> Select<State> {
         var copy = self
         copy.chooseHandler = f
@@ -144,14 +210,29 @@ public struct Select<State> {
         buildTrigger(kit: k)
     }
 
+    private static func stepOption(_ options: [String], current: String?, down: Bool) -> String? {
+        guard !options.isEmpty else { return nil }
+        let nextIndex: Int
+        if let current, let i = options.firstIndex(of: current) {
+            nextIndex = down ? min(i + 1, options.count - 1) : max(0, i - 1)
+        } else {
+            nextIndex = down ? 0 : options.count - 1
+        }
+        return options[nextIndex]
+    }
+
     public func build(kit k: Kit, layer: inout [El<State>], cx: Cx<State>? = nil) -> El<State> {
+        let contentKey = "\(key)-content"
         let triggerEl = buildTrigger(kit: k)
+            .hasPopup(.listbox)
+            .controls(contentKey)
         let disabled = controlState == .disabled
         guard !disabled && isOpen else {
             return triggerEl
         }
 
         let c = k.c
+        let rowM = k.popupRowMetrics()
         let anchorKey = "\(key)-trigger"
         let closeCb = closeHandler
         let chooseCb = chooseHandler
@@ -160,7 +241,6 @@ public struct Select<State> {
         var list: El<State> = col().key("rows").p(4.0).itemsStretch()
         var currentGroup: String? = nil
         var afterItem = false
-        let weakText = c.textWeak.a > 0 ? c.textWeak : c.textMuted
 
         for (i, entry) in options.enumerated() {
             if entry.group != currentGroup {
@@ -169,7 +249,7 @@ public struct Select<State> {
                     list = list.child(
                         row()
                             .key("group\(i)")
-                            .h(28.0)
+                            .h(rowM.height)
                             .px(12.0)
                             .itemsCenter()
                             .child(text(g).font(k.ty.smallMedium).color(c.textFaint))
@@ -186,29 +266,33 @@ public struct Select<State> {
                 .key(optKey)
                 .role(.option)
                 .focusable(true)
+                .focusSelected(isSel)
                 .itemSelected(isSel)
                 .positionInSet(i + 1, size: opts.count)
                 .autofocus(isSel || (currentValue == nil && i == 0))
                 .label(entry.label)
-                .h(28.0)
+                .h(rowM.height)
                 .pl(12.0)
                 .pr(6.0)
                 .gap(8.0)
                 .itemsCenter()
-                .rounded(4.0)
+                .rounded(rowM.radius)
                 .mt(afterItem ? 2.0 : 0.0)
-                .bg(isHL ? c.hover : .transparent)
-                .hover(c.hover)
-                .focusRing(c.borderFocus)
-                .child(text(entry.label).key("label").font(k.ty.uiCompact).color(c.textBase).grow(1.0).shrink(1.0).ellipsis().a11yHidden())
+                .child(text(entry.label).key("label").font(k.ty.uiCompact).color(c.textBase).grow(1.0).shrink(1.0).truncate().a11yHidden())
                 .child(
                     el()
                         .key("indicator")
                         .size(16.0, 16.0)
                         .center()
                         .a11yHidden()
-                        .child(icon(KitIcons.checkSmall, size: 14.0).color(c.iconBase).opacity(isSel ? 1.0 : 0.0))
+                        .child(icon(k.glyph.checkSmall, size: 14.0).color(c.iconBase).opacity(isSel ? 1.0 : 0.0))
                 )
+
+            if isHL {
+                item = item.bg(c.hover)
+            } else {
+                item = item.focusHighlight(c.hover)
+            }
 
             if i < optionDetails.count, let desc = optionDetails[i] {
                 item = item.description(desc)
@@ -261,70 +345,63 @@ public struct Select<State> {
         }
 
         let boxName = a11yName ?? placeholderText
-        let listbox: El<State> = col()
-            .key("listbox")
+        var listbox: El<State> = col()
+            .key(contentKey)
             .role(.listbox)
             .label(boxName)
             .focusGroup(true)
-            .maxH(Self.listboxMaxHeight)
+            .focusReturn(anchorKey)
+            .maxH(Self.listboxMaxHeight(rowHeight: rowM.height))
             .minH(0.0)
             .shrink(1.0)
-            .child(PopoverAnchor.fitScroll(list))
+        if let fixedW = menuWidthValue {
+            listbox = listbox.w(fixedW)
+        } else {
+            listbox = listbox.minW(160.0).maxW(368.0)
+        }
 
-        var content: El<State> = col()
-            .key("\(key)-content")
-            .role(.dialog)
-            .label(boxName)
-            .minW(160.0)
-            .maxW(368.0)
-            .child(listbox)
+        var surface: El<State> = k.applyPopupSurface(
+            listbox.rounded(k.radiusMd()),
+            baseFill: c.layer01,
+            overrideSigma: backdropBlurSigma,
+            overrideFill: surfaceFillColor
+        )
+        surface = k.elevate(
+            surface.child(PopoverAnchor.fitScrollBar(k, key: key, list)),
+            k.elevation.floating
+        )
+        .onPointerDown { _, _, _ in }
 
-        let _ = weakText
+        let dismissPair: (scrim: El<State>, modal: (El<State>) -> El<State>)?
         if let closeCb {
-            content = content
-                .onKey { s, ev, tx in
-                    if ev.key == .escape {
-                        closeCb(&s, &tx)
-                        tx.focus(anchorKey)
-                        return true
-                    }
-                    return false
-                }
-            let surface: El<State> = content
-                .rounded(6.0)
-                .bg(k.c.layer01)
-                .shadows(k.shadowLayers(k.elevation.floating))
-                .onPointerDown { _, _, _ in }
-            let anchoredSurface = PopoverAnchor.anchored(
-                k,
-                surface,
-                anchor: anchorKey,
-                placement: placementValue,
-                gap: 2.0,
-                window: cx?.viewport
-            )
-            let scrimEl: El<State> = el()
-                .key("\(key)-scrim")
-                .absolute(x: 0.0, y: 0.0)
-                .wFull()
-                .hFull()
-                .a11yHidden()
-                .onClick { s, tx in
+            dismissPair = PopoverAnchor.dismissalTx(key: "\(key)-scrim") { s, tx in
+                closeCb(&s, &tx)
+                tx.focus(anchorKey)
+            }
+            surface = surface.onKey { s, ev, tx in
+                if ev.key == .escape {
                     closeCb(&s, &tx)
                     tx.focus(anchorKey)
+                    return true
                 }
-                .focusable(false)
-            layer.append(PopoverAnchor.modalOverlay(key: key, z: 60, scrim: scrimEl, content: anchoredSurface))
+                return false
+            }
         } else {
-            let surface: El<State> = content
-                .rounded(6.0)
-                .bg(k.c.layer01)
-                .shadows(k.shadowLayers(k.elevation.floating))
-                .onPointerDown { _, _, _ in }
-            layer.append(
-                PopoverAnchor.anchored(k, surface, anchor: anchorKey, placement: placementValue, gap: 2.0, window: cx?.viewport)
-            )
+            dismissPair = nil
         }
+
+        PopoverAnchor.pushAnchoredModal(
+            k,
+            layer: &layer,
+            dismiss: dismissPair,
+            surface: surface,
+            anchor: anchorKey,
+            placement: placementValue,
+            gutter: 2.0,
+            wheelOutside: modalWheelOutsideEnabled,
+            window: cx?.viewport,
+            z: 60
+        )
         return triggerEl
     }
 
@@ -332,7 +409,7 @@ public struct Select<State> {
         let c = k.c
         let disabled = controlState == .disabled
         let anchorKey = "\(key)-trigger"
-        let red = isInvalid && !disabled
+        let red = isInvalid && !disabled && k.invalidText
         let labelText = currentValue ?? placeholderText
         let ink: Color = if red {
             c.danger.fg
@@ -341,7 +418,8 @@ public struct Select<State> {
         } else {
             c.textFaint
         }
-        let chevron = isOpen ? KitIcons.chevronUp : KitIcons.chevronDown
+        let sm = k.selectMetrics()
+        let chevron = isOpen ? k.glyph.chevronUp : k.glyph.chevronDown
         let name = a11yName ?? placeholderText
 
         var trigger: El<State> = row()
@@ -374,20 +452,14 @@ public struct Select<State> {
                 .py(4.0)
                 .gap(4.0)
                 .rounded(k.radius.sm)
-                .child(text(labelText).key("value").font(font).color(ink).ellipsis().a11yHidden())
-                .child(icon(chevron, size: 16.0).key("chevron").color(c.iconMuted).a11yHidden())
-            if isHover {
-                trigger = trigger.bg(c.hover)
-            } else if controlState == .pressed {
-                trigger = trigger.bg(c.pressed)
-            } else if !disabled {
-                trigger = trigger.hover(c.hover).press(c.pressed)
-            }
+                .child(text(labelText).key("value").font(font).color(ink).truncate().a11yHidden())
+                .child(icon(chevron, size: sm.chevron).key("chevron").color(c.iconMuted).a11yHidden())
+            trigger = k.overlayState(trigger, controlState, forcedHover: isHover, live: !disabled)
 
         case .field:
             let bgColor = (isOpen || controlState == .hover) ? Tok.forBlend(c.hover, over: c.bgBase) : c.bgBase
+            trigger = fillTrigger ? trigger.wFull().shrink(1.0) : trigger.w(widthValue)
             trigger = trigger
-                .w(widthValue)
                 .h(28.0)
                 .pr(6.0)
                 .gap(8.0)
@@ -400,53 +472,71 @@ public struct Select<State> {
                         .shrink(1.0)
                         .pl(8.0)
                         .a11yHidden()
-                        .child(text(labelText).font(k.ty.uiCompact).color(ink).ellipsis().a11yHidden())
+                        .child(text(labelText).font(k.ty.uiCompact).color(ink).truncate().a11yHidden())
                 )
                 .child(
                     el()
-                        .size(20.0, 20.0)
+                        .size(sm.chevronBox, sm.chevronBox)
                         .center()
                         .a11yHidden()
-                        .child(icon(chevron, size: 16.0).key("chevron").color(c.iconMuted))
+                        .child(icon(chevron, size: sm.chevron).key("chevron").color(c.iconMuted))
                 )
 
             if isInvalid && !disabled {
-                trigger = trigger.border(1.0, c.danger.fg)
+                trigger = trigger.outline(width: 1.0, offset: -1.0, color: c.danger.fg).noFocusRing()
             } else if controlState == .focus && !isOpen {
-                trigger = trigger.border(1.0, c.borderFocus)
+                trigger = trigger.outline(width: 1.0, offset: -1.0, color: c.borderFocus).noFocusRing()
             } else {
                 let elev = k.elevation.input.isEmpty ? k.elevation.buttonNeutral : k.elevation.input
-                trigger = trigger.shadows(k.shadowLayers(elev))
-                if !isOpen {
-                    trigger = trigger.focusRing(c.borderFocus, offset: 0.0)
+                trigger = k.elevate(trigger, elev)
+                if isOpen {
+                    trigger = trigger.noFocusRing()
+                } else {
+                    trigger = trigger.focusWithinRing(c.borderFocus, width: 1.0, offset: -1.0).focusWithinFlat()
                 }
                 if controlState == .rest && !isOpen && !disabled {
-                    trigger = trigger.hover(c.hover)
+                    trigger = k.applyHoverMotion(trigger.hover(c.hover))
                 }
             }
         }
 
         if disabled {
-            return trigger.opacity(0.5)
+            return k.disabledDim(trigger, true)
         }
 
         let toggleCb = toggleHandler
+        let chooseCb = chooseHandler
+        let stepClosed = stepClosedEnabled && !isOpen
+        let optionLabels = options.map(\.label)
+        let current = currentValue
         let selectedIndex = currentValue.flatMap { cur in options.firstIndex { $0.label == cur } } ?? 0
+
         if let toggleCb {
-            trigger = trigger
-                .onClick { s, tx in
-                    toggleCb(&s, &tx)
-                }
-                .onKey { s, ev, tx in
-                    switch ev.key {
-                    case .arrowDown, .arrowUp, .space, .enter, .text(" "):
-                        toggleCb(&s, &tx)
-                        tx.focus("option\(selectedIndex)")
-                        return true
-                    default:
-                        return false
+            trigger = trigger.onClick { s, tx in
+                toggleCb(&s, &tx)
+            }
+        }
+
+        if toggleCb != nil || (stepClosed && chooseCb != nil) {
+            trigger = trigger.onKey { s, ev, tx in
+                if stepClosed && ev.mods == .none && (ev.key == .arrowDown || ev.key == .arrowUp) {
+                    guard let chooseCb else { return false }
+                    if let next = Self.stepOption(optionLabels, current: current, down: ev.key == .arrowDown),
+                       next != current {
+                        chooseCb(&s, next, &tx)
                     }
+                    return true
                 }
+                guard let toggleCb else { return false }
+                switch ev.key {
+                case .arrowDown, .arrowUp, .space, .enter, .text(" "):
+                    toggleCb(&s, &tx)
+                    tx.focus("option\(selectedIndex)")
+                    return true
+                default:
+                    return false
+                }
+            }
         }
         return trigger
     }
@@ -465,6 +555,8 @@ public struct Dialog<State> {
     private var outsideDismiss: Bool = true
     private var widthValue: Float = 480.0
     private var fitContent: Bool = false
+    private var closeLabelText: String? = nil
+    private var isCloseDisabled: Bool = false
     private var closeHandler: ((inout State, inout Tx) -> Void)?
 
     public init(_ key: String, _ title: String) {
@@ -508,6 +600,21 @@ public struct Dialog<State> {
         return copy
     }
 
+    /// Accessible name for the header's close button (`aria-label`). Blank values fall back to the
+    /// localized `"Close"` label (`Dialog::close_label`, `#1885`).
+    public func closeLabel(_ label: String) -> Dialog<State> {
+        var copy = self
+        copy.closeLabelText = label
+        return copy
+    }
+
+    /// Disables dismissal while an action is in flight (`Dialog::close_disabled`, `#1885`).
+    public func closeDisabled(_ disabled: Bool = true) -> Dialog<State> {
+        var copy = self
+        copy.isCloseDisabled = disabled
+        return copy
+    }
+
     public func onClose(_ f: @escaping (inout State) -> Void) -> Dialog<State> {
         var copy = self
         copy.closeHandler = { s, _ in f(&s) }
@@ -521,39 +628,64 @@ public struct Dialog<State> {
     }
 
     public func build(kit k: Kit, layer: inout [El<State>]) {
-        guard isOpen, let closeHandler else { return }
+        // An open Dialog without `onClose` still opens as a modal closed only by its own controls (`#1771`).
+        guard isOpen else { return }
 
-        let closeBtn: El<State> = k.iconButton(
-            key: "\(key)-close",
-            svg: KitIcons.close,
-            label: "Close",
-            size: .sm,
-            variant: .ghost
-        ) { s, tx in
-            closeHandler(&s, &tx)
-        }
-        .key("close")
-        .autofocus(true)
-        .size(20.0, 20.0)
-        .mt(-2.0)
-        .mr(-2.0)
-
-        let titleFont: TextStyle = if descriptionText != nil {
-            TextStyle(size: 15.0, weight: 500.0).lh(20.0)
-        } else {
-            k.ty.uiMedium.lh(16.0)
-        }
+        let dm = k.dialogMetrics()
+        let titleFont: TextStyle = dm.title ?? {
+            if descriptionText != nil {
+                var style = k.ty.uiMedium.lh(20.0)
+                style.size = 15.0
+                style.letterSpacing = -0.13
+                return style
+            }
+            return k.ty.uiMedium.lh(16.0)
+        }()
 
         var titleCol: El<State> = col()
             .grow(1.0)
+            .shrink(1.0)
             .gap(4.0)
             .child(text(titleText).font(titleFont).color(k.c.textBase).a11yHidden())
 
         if let desc = descriptionText {
-            titleCol = titleCol.child(text(desc).font(k.ty.ui.lh(20.0)).color(k.c.textMuted).a11yHidden())
+            titleCol = titleCol.child(
+                text(desc).font(k.ty.ui.lh(20.0)).color(k.c.textMuted).wrapText().wFull().a11yHidden()
+            )
         }
 
-        var bodyCol: El<State> = col().key("body").wFull()
+        var header: El<State> = row()
+            .key("header")
+            .wFull()
+            .p(dm.padding)
+            .itemsStart()
+            .child(titleCol)
+
+        if let closeHandler {
+            let trimmedLabel = closeLabelText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedCloseLabel = (trimmedLabel?.isEmpty == false)
+                ? closeLabelText!
+                : RuneLabels.shared.label(for: .close)
+            var closeBtn: El<State> = IconButton<State>(key: "close", svg: k.glyph.close)
+                .variant(.ghost)
+                .controlSize(.regular)
+                .label(resolvedCloseLabel)
+                .disabled(isCloseDisabled)
+                .build(k)
+                .key("close")
+            if !isCloseDisabled {
+                closeBtn = closeBtn
+                    .autofocus(true)
+                    .onClick { s, tx in closeHandler(&s, &tx) }
+            }
+            closeBtn = closeBtn
+                .size(20.0, 20.0)
+                .mt(-2.0)
+                .mr(-2.0)
+            header = header.child(closeBtn)
+        }
+
+        var bodyCol: El<State> = col().key("body").wFull().shrink(1.0).minH(0.0)
         for b in body {
             bodyCol = bodyCol.child(b)
         }
@@ -561,57 +693,54 @@ public struct Dialog<State> {
         var panel: El<State> = fitContent ? col() : col().h(368.0)
         bodyCol = fitContent ? bodyCol : bodyCol.grow(1.0)
 
-        panel = panel
-            .key("\(key)-dialog")
-            .role(.dialog)
-            .label(titleText)
-            .modalTx(clickOutside: outsideDismiss, dismiss: closeHandler)
-            .wFull()
-            .maxW(widthValue)
-            .rounded(6.0)
-            .bg(k.c.layer01)
-            .shadows(k.shadowLayers(k.elevation.overlay))
-            .animate(k.motion.overlay)
-            .child(
-                row()
-                    .key("header")
-                    .wFull()
-                    .p(16.0)
-                    .itemsStart()
-                    .child(titleCol)
-                    .child(closeBtn)
-            )
-            .child(bodyCol)
-            .onPointerDown { _, _, _ in }
-            .onKey { s, ev, tx in
-                if ev.key == .escape {
-                    closeHandler(&s, &tx)
-                    return true
-                }
-                return false
-            }
+        panel = k.elevate(
+            panel
+                .key("\(key)-dialog")
+                .role(.dialog)
+                .label(titleText)
+                .wFull()
+                .maxW(widthValue)
+                .shrink(1.0)
+                .minH(0.0)
+                .rounded(dm.radius)
+                .bg(k.c.layer01)
+                .tokenMotion(k.motion.overlay)
+                .child(header)
+                .child(bodyCol)
+                .onPointerDown { _, _, _ in },
+            k.elevation.overlay
+        )
 
         if let desc = descriptionText {
             panel = panel.description(desc)
         }
 
-        var scrim: El<State> = el()
+        if let closeHandler, !isCloseDisabled {
+            panel = panel
+                .modalTx(clickOutside: outsideDismiss, dismiss: closeHandler)
+                .onKey { s, ev, tx in
+                    if ev.key == .escape {
+                        closeHandler(&s, &tx)
+                        return true
+                    }
+                    return false
+                }
+        } else {
+            panel = panel
+                .modal(true)
+                .modalClickOutside(false)
+                .modalTrap(true)
+        }
+
+        let scrim: El<State> = el()
             .key("\(key)-scrim")
             .absolute(x: 0.0, y: 0.0)
             .wFull()
             .hFull()
             .bg(k.c.scrim)
-            .animate(k.motion.overlay)
+            .tokenMotion(k.motion.overlay)
             .a11yHidden()
-
-        if outsideDismiss {
-            scrim = scrim.onClick { s, tx in
-                closeHandler(&s, &tx)
-            }
-            .focusable(false)
-        } else {
-            scrim = scrim.onPointerDown { _, _, _ in }
-        }
+            .z(45)
 
         let dialogLayer: El<State> = col()
             .key("\(key)-layer")
@@ -621,12 +750,14 @@ public struct Dialog<State> {
             .p(16.0)
             .center()
             .child(panel)
+            .z(46)
 
-        layer.append(PopoverAnchor.modalOverlay(key: key, z: 45, scrim: scrim, content: dialogLayer))
+        layer.append(scrim)
+        layer.append(dialogLayer)
     }
 }
 
-// MARK: - Menu & ContextMenu (`rune_kit::menu`)
+// MARK: - Menu & ContextMenu (`rune_kit::overlays::menu`)
 
 /// Context menu helper anchored at a secondary-press point (`rune_kit::menu::context_menu`).
 public func contextMenu<State>(
@@ -648,9 +779,62 @@ public enum MenuBarEntry<State> {
     case label(String)
 }
 
-/// One row item in `Menu` (`rune_kit::menu::MenuItem`).
+/// Per-menu visual overrides that propagate into open submenus (`menu/mod.rs::Look`).
+internal struct MenuLook: Sendable, Equatable {
+    var padding: Float? = nil
+    var separatorSpacing: (above: Float, below: Float)? = nil
+    var border: Float? = nil
+    var backdropBlur: Float? = nil
+    var surfaceFill: Color? = nil
+
+    static func == (lhs: MenuLook, rhs: MenuLook) -> Bool {
+        lhs.padding == rhs.padding &&
+        lhs.separatorSpacing?.above == rhs.separatorSpacing?.above &&
+        lhs.separatorSpacing?.below == rhs.separatorSpacing?.below &&
+        lhs.border == rhs.border &&
+        lhs.backdropBlur == rhs.backdropBlur &&
+        lhs.surfaceFill == rhs.surfaceFill
+    }
+}
+
+/// Propagated style bundle for `Menu` and its nested submenus.
+internal struct MenuStyleConfig: Sendable {
+    var standard: Bool
+    var look: MenuLook
+}
+
+/// Hover-delay coordinator shared across rows of one menu when any row has a controlled submenu.
+internal struct MenuRowHover<State> {
+    let index: Int
+    let openClosers: [(index: Int, close: (inout State) -> Void)]
+}
+
+private let menuSubmenuHoverDelay: Float = 0.2
+
+private func menuSubmenuArrows(_ tx: Tx) -> (open: Key, close: Key) {
+    tx.keyDirection() == .rtl ? (.arrowLeft, .arrowRight) : (.arrowRight, .arrowLeft)
+}
+
+private func collectOpenSubmenuClosers<State>(
+    _ entries: [MenuBarEntry<State>],
+    out: inout [(inout State) -> Void]
+) {
+    for entry in entries {
+        if case .item(let item) = entry,
+           let (subEntries, isOpen) = item.submenuData, isOpen {
+            if let toggle = item.submenuToggleHandler {
+                out.append { s in toggle(&s, false) }
+            }
+            collectOpenSubmenuClosers(subEntries, out: &out)
+        }
+    }
+}
+
+/// One row item in `Menu` (`rune_kit::overlays::menu::item::MenuItem`).
 public struct MenuItem<State> {
+    private var explicitKey: String?
     private let labelText: String
+    private var a11yLabelText: String?
     private var iconSVG: SVGIcon?
     private var leadEl: El<State>?
     private var shortcutText: String?
@@ -658,12 +842,29 @@ public struct MenuItem<State> {
     private var descriptionText: String?
     private var isDanger: Bool = false
     private var checkedState: Bool?
-    private var submenuData: (entries: [MenuBarEntry<State>], open: Bool)?
+    internal var submenuData: (entries: [MenuBarEntry<State>], open: Bool)?
+    private var submenuPlacementValue: Placement = .rightStart
+    private var submenuMinWidthValue: Float = 160.0
+    internal var submenuToggleHandler: ((inout State, Bool) -> Void)?
     private var itemState: ControlVisualState = .rest
-    private var selectHandler: ((inout State, inout Tx) -> Void)?
+    private var selectHandlers: [(inout State, inout Tx) -> Void] = []
 
     public init(_ label: String) {
         self.labelText = label
+    }
+
+    /// Explicit element key instead of positional `{menuKey}-item{i}` (`MenuItem::key`, `#1964`).
+    public func key(_ k: String) -> MenuItem<State> {
+        var copy = self
+        copy.explicitKey = k.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : k
+        return copy
+    }
+
+    /// Accessible name distinct from the drawn text (`MenuItem::a11y_label`, `#1964`).
+    public func a11yLabel(_ l: String) -> MenuItem<State> {
+        var copy = self
+        copy.a11yLabelText = l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : l
+        return copy
     }
 
     public func icon(_ svg: SVGIcon) -> MenuItem<State> {
@@ -714,6 +915,28 @@ public struct MenuItem<State> {
         return copy
     }
 
+    /// Where an open submenu anchors relative to this item row (default `.rightStart`, `#1964`).
+    public func submenuPlacement(_ placement: Placement) -> MenuItem<State> {
+        var copy = self
+        copy.submenuPlacementValue = placement
+        return copy
+    }
+
+    /// Minimum width of an open submenu in points (default `160.0`, `#1964`).
+    public func submenuMinWidth(_ width: Float) -> MenuItem<State> {
+        var copy = self
+        copy.submenuMinWidthValue = width
+        return copy
+    }
+
+    /// Lets the menu open and close this item's submenu on Right/Enter/Space, Left/Escape, and
+    /// delayed hover (`MenuItem::on_submenu`, `#2204`).
+    public func onSubmenu(_ f: @escaping (inout State, Bool) -> Void) -> MenuItem<State> {
+        var copy = self
+        copy.submenuToggleHandler = f
+        return copy
+    }
+
     public func state(_ s: ControlVisualState) -> MenuItem<State> {
         var copy = self
         copy.itemState = s
@@ -727,39 +950,46 @@ public struct MenuItem<State> {
     }
 
     public func onSelect(_ f: @escaping (inout State) -> Void) -> MenuItem<State> {
-        var copy = self
-        copy.selectHandler = { s, _ in f(&s) }
-        return copy
+        onSelectTx { s, _ in f(&s) }
     }
 
     public func onSelectTx(_ f: @escaping (inout State, inout Tx) -> Void) -> MenuItem<State> {
         var copy = self
-        copy.selectHandler = f
+        copy.selectHandlers.append(f)
         return copy
     }
 
     fileprivate func build(
         kit k: Kit,
-        standard: Bool,
-        key: String,
+        style: MenuStyleConfig,
+        fallbackKey: String,
+        rowHover: MenuRowHover<State>?,
+        treeClosers: [(inout State) -> Void],
         layer: inout [El<State>],
         cx: Cx<State>?
     ) -> El<State> {
+        let standard = style.standard
+        let look = style.look
+        let key = explicitKey ?? fallbackKey
+        let a11yName = a11yLabelText ?? labelText
         let c = k.c
+        let rowM = k.popupRowMetrics()
         let strong = c.textStrong.a > 0 ? c.textStrong : c.textBase
         let weak = c.textWeak.a > 0 ? c.textWeak : c.textMuted
         let stdIcon = c.stdIcon.a > 0 ? c.stdIcon : c.iconMuted
         let raisedHover = c.surfaceRaisedHover.a > 0 ? c.surfaceRaisedHover : c.hover
 
         let disabled = itemState == .disabled
-        let highlighted = itemState == .hover || (submenuData?.open == true)
+        let subOpen = submenuData?.open == true
+        let highlighted = itemState == .hover || subOpen
         let hoverColor = standard ? raisedHover : c.hover
         let font = standard ? k.ty.textSmallMedium : k.ty.uiCompact
         let baseInk = standard ? (disabled ? weak : strong) : c.textBase
         let danger = isDanger && !disabled
         let ink = danger ? c.danger.fg : baseInk
 
-        var content: El<State> = row().key("content").grow(1.0).shrink(1.0).gap(8.0).itemsCenter().a11yHidden()
+        // Content sizes to its intrinsic width (no `.grow(1.0)`) while shrinking in narrow windows (`#2722`).
+        var content: El<State> = row().key("content").shrink(1.0).minW(0.0).gap(8.0).itemsCenter().a11yHidden()
         if let leadEl {
             content = content.child(leadEl)
         }
@@ -768,18 +998,18 @@ public struct MenuItem<State> {
             content = content.child(Rune.icon(svg, size: 14.0).key("icon").color(iconColor).a11yHidden())
         }
 
-        let labelEl: El<State> = text(labelText).key("label").font(font).color(ink).ellipsis().a11yHidden()
+        let labelEl: El<State> = text(labelText).key("label").font(font).color(ink).truncate().a11yHidden()
         if let d = descriptionText {
             let dFont = standard ? k.ty.textXsmall : k.ty.small
             let dColor = standard ? weak : c.textFaint
             content = content.child(
                 col()
                     .key("text")
-                    .grow(1.0)
                     .shrink(1.0)
+                    .minW(0.0)
                     .gap(2.0)
                     .child(labelEl)
-                    .child(text(d).key("description").font(dFont).color(dColor).ellipsis().a11yHidden())
+                    .child(text(d).key("description").font(dFont).color(dColor).truncate().a11yHidden())
             )
         } else {
             content = content.child(labelEl)
@@ -788,9 +1018,8 @@ public struct MenuItem<State> {
         var e: El<State> = row()
             .key(key)
             .role(checkedState != nil ? .menuItemCheckbox : .menuItem)
-            .label(labelText)
-            .disabled(disabled)
-            .rounded(standard ? k.radius.sm : 4.0)
+            .label(a11yName)
+            .rounded(standard ? k.radius.sm : rowM.radius)
             .gap(8.0)
             .itemsCenter()
 
@@ -813,22 +1042,26 @@ public struct MenuItem<State> {
         case (true, _):
             e = e.px(8.0).py(4.0)
         case (false, false):
-            e = e.h(28.0).pl(12.0).pr(6.0)
+            e = e.h(rowM.height).pl(12.0).pr(6.0)
         case (false, true):
-            e = e.minH(28.0).py(6.0).pl(12.0).pr(6.0)
+            e = e.minH(rowM.height).py(6.0).pl(12.0).pr(6.0)
         }
 
         if highlighted {
             e = e.bg(hoverColor)
         } else if !disabled {
-            e = e.hover(hoverColor)
+            e = e.focusHighlight(hoverColor)
         }
 
         e = e.child(content)
 
+        if shortcutText != nil || badgeText != nil || checkedState != nil || submenuData != nil {
+            e = e.child(spacer().a11yHidden())
+        }
+
         if let s = shortcutText {
             let st = k.ty.smallMedium.lh(11.0)
-            e = e.child(text(s).key("shortcut").font(st).color(c.textFaint).a11yHidden())
+            e = e.child(text(s).key("shortcut").font(st).color(c.textFaint).dir(.ltr).a11yHidden())
         }
         if let b = badgeText {
             e = e.child(
@@ -845,20 +1078,50 @@ public struct MenuItem<State> {
             )
         }
         if let on = checkedState {
-            let mark: El<State> = Rune.icon(KitIcons.checkSmall, size: 14.0)
+            let mark: El<State> = Rune.icon(k.glyph.checkSmall, size: 14.0)
                 .color(standard ? stdIcon : c.iconBase)
                 .opacity(on ? 1.0 : 0.0)
             e = e.child(el().key("indicator").size(16.0, 16.0).center().a11yHidden().child(mark))
         }
-        if let (entries, subOpen) = submenuData {
+
+        let activeSubToggle: ((inout State, Bool) -> Void)? =
+            (submenuData != nil && !disabled) ? submenuToggleHandler : nil
+
+        if let rowHover {
+            let ownOpen: ((inout State, Bool) -> Void)? = subOpen ? nil : activeSubToggle
+            let myIndex = rowHover.index
+            let siblingClosers = rowHover.openClosers
+            e = e
+                .hoverDelays(enter: menuSubmenuHoverDelay, leave: 0.0)
+                .onHoverChange { s, inside, _ in
+                    guard inside else { return }
+                    for (idx, close) in siblingClosers where idx != myIndex {
+                        close(&s)
+                    }
+                    ownOpen?(&s, true)
+                }
+        }
+
+        if let (entries, isSubOpen) = submenuData {
             e = e.child(
-                Rune.icon(KitIcons.caretRight, size: 16.0)
+                Rune.icon(k.glyph.caretRight, size: 16.0)
                     .key("chevron")
-                    .color(standard ? stdIcon : c.textFaint)
                     .a11yHidden()
+                    .mirrorInRtl(true)
+                    .color(standard ? stdIcon : c.textFaint)
             )
-            if subOpen {
+            if isSubOpen {
+                let minW = overlayNonNeg(submenuMinWidthValue)
+                let subLabel = a11yName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : a11yName
                 var subMenu = Menu<State>("\(key)-sub")
+                    .minWidth(minW)
+                if let subLabel {
+                    subMenu = subMenu.label(subLabel)
+                }
+                if standard {
+                    subMenu = subMenu.standard().minWidth(minW)
+                }
+                subMenu.look = look
                 for subEntry in entries {
                     switch subEntry {
                     case .item(let subItem): subMenu = subMenu.item(subItem)
@@ -866,40 +1129,79 @@ public struct MenuItem<State> {
                     case .label(let l): subMenu = subMenu.groupLabel(l)
                     }
                 }
-                subMenu = subMenu.minWidth(160.0)
-                if standard { subMenu = subMenu.standard() }
                 var deeper: [El<State>] = []
-                let surface = subMenu.buildSurface(kit: k, layer: &deeper, cx: cx)
+                var surface = subMenu.buildSurface(kit: k, treeClosers: treeClosers, layer: &deeper, cx: cx)
+                if let toggle = activeSubToggle {
+                    let rowKey = key
+                    surface = surface.onKey { s, ev, tx in
+                        let closeArrow = menuSubmenuArrows(tx).close
+                        guard ev.mods == .none && (ev.key == closeArrow || ev.key == .escape) else {
+                            return false
+                        }
+                        toggle(&s, false)
+                        tx.focus(rowKey, focusVisible: true)
+                        return true
+                    }
+                }
                 layer.append(
-                    PopoverAnchor.anchored(k, surface, anchor: key, placement: .rightStart, gap: 0.0, window: cx?.viewport)
+                    PopoverAnchor.anchored(
+                        k,
+                        surface,
+                        anchor: key,
+                        placement: submenuPlacementValue,
+                        gap: 0.0,
+                        window: cx?.viewport
+                    ).z(62)
                 )
                 layer.append(contentsOf: deeper)
             }
         }
 
-        if disabled && !standard {
-            e = e.opacity(0.5)
-        }
+        e = k.disabledDim(e, disabled && !standard)
+        e = e
+            .focusable(!disabled)
+            .focusSelected(checkedState == true)
+            .disabled(disabled)
 
-        e = e.focusable(!disabled).inert(disabled)
-        if !disabled, let selectHandler {
-            e = e
-                .onClick { s, tx in selectHandler(&s, &tx) }
-                .onKey { s, ev, tx in
-                    if ev.key == .enter || ev.key == .space || ev.key == .text(" ") {
-                        selectHandler(&s, &tx)
+        if !disabled {
+            let effectiveClosers: [(inout State) -> Void] = checkedState != nil ? [] : treeClosers
+            let handlers = selectHandlers
+            if !handlers.isEmpty {
+                e = e.onClick { s, tx in
+                    for close in effectiveClosers { close(&s) }
+                    for h in handlers { h(&s, &tx) }
+                }
+            }
+            let subMenuKey = "\(key)-sub-menu"
+            if activeSubToggle != nil || !handlers.isEmpty {
+                e = e.onKey { s, ev, tx in
+                    if let toggle = activeSubToggle, ev.mods == .none {
+                        let openArrow = menuSubmenuArrows(tx).open
+                        if ev.key == openArrow || ev.key == .enter || ev.key == .space || ev.key == .text(" ") {
+                            if !subOpen {
+                                toggle(&s, true)
+                            }
+                            tx.focusWhenShown(subMenuKey, ring: true)
+                            return true
+                        }
+                    }
+                    if !handlers.isEmpty && (ev.key == .enter || ev.key == .space || ev.key == .text(" ")) {
+                        for close in effectiveClosers { close(&s) }
+                        for h in handlers { h(&s, &tx) }
                         return true
                     }
                     return false
                 }
+            }
         }
         return e
     }
 }
 
-/// Dropdown / context menu (`rune_kit::menu::Menu`).
+/// Dropdown / context menu (`rune_kit::overlays::menu::Menu`).
 public struct Menu<State> {
     private let key: String
+    private var a11yLabelText: String?
     private var triggerEl: El<State>?
     private var entries: [MenuBarEntry<State>] = []
     private var isOpen: Bool = false
@@ -908,11 +1210,24 @@ public struct Menu<State> {
     private var gutterValue: Float = 6.0
     private var minWidthValue: Float = 160.0
     private var atPoint: (Float, Float)?
+    private var anchorRectValue: [Float]?
+    private var focusReturnOverride: String?
     private var isContext: Bool = false
+    private var modalWheelOutsideEnabled: Bool = false
+    private var secondaryRepostOverride: Bool?
+    internal var look: MenuLook = MenuLook()
+    private var sepKeys: [(index: Int, key: String)] = []
     private var closeHandler: ((inout State, inout Tx) -> Void)?
 
     public init(_ key: String) {
         self.key = key
+    }
+
+    /// Accessible name for the open menu (`role="menu"`, `Menu::label`, `#1964`).
+    public func label(_ l: String) -> Menu<State> {
+        var copy = self
+        copy.a11yLabelText = l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : l
+        return copy
     }
 
     public func trigger(_ t: El<State>) -> Menu<State> {
@@ -930,6 +1245,51 @@ public struct Menu<State> {
     public func separator() -> Menu<State> {
         var copy = self
         copy.entries.append(.separator)
+        return copy
+    }
+
+    /// A separator with its own stable key (`Menu::separator_keyed`, `#2372`).
+    public func separatorKeyed(_ key: String) -> Menu<State> {
+        var copy = self
+        if !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            copy.sepKeys.append((copy.entries.count, key))
+        }
+        copy.entries.append(.separator)
+        return copy
+    }
+
+    /// Padding around the rows in points, propagating to open submenus (`Menu::padding`, `#2372`).
+    public func padding(_ p: Float) -> Menu<State> {
+        var copy = self
+        copy.look.padding = overlayNonNeg(p)
+        return copy
+    }
+
+    /// Space above and below each separator in points (`Menu::separator_spacing`, `#2372`).
+    public func separatorSpacing(above: Float, below: Float) -> Menu<State> {
+        var copy = self
+        copy.look.separatorSpacing = (overlayNonNeg(above), overlayNonNeg(below))
+        return copy
+    }
+
+    /// Width of a menu's inner border in points (`Menu::inner_border`, `#2372`).
+    public func innerBorder(_ width: Float) -> Menu<State> {
+        var copy = self
+        copy.look.border = overlayNonNeg(width)
+        return copy
+    }
+
+    /// Blurs what the window draws behind the menu surface (`Menu::backdrop_blur`, `#2621`).
+    public func backdropBlur(_ sigma: Float) -> Menu<State> {
+        var copy = self
+        copy.look.backdropBlur = overlayNonNeg(sigma)
+        return copy
+    }
+
+    /// Replaces the menu surface's background fill color (`Menu::surface_fill`, `#2621`).
+    public func surfaceFill(_ fill: Color) -> Menu<State> {
+        var copy = self
+        copy.look.surfaceFill = fill
         return copy
     }
 
@@ -983,13 +1343,53 @@ public struct Menu<State> {
     }
 
     public func onClose(_ f: @escaping (inout State) -> Void) -> Menu<State> {
+        onCloseTx { s, _ in f(&s) }
+    }
+
+    /// Close handler receiving `Tx` (`Menu::on_close_tx`, `#2347`).
+    public func onCloseTx(_ f: @escaping (inout State, inout Tx) -> Void) -> Menu<State> {
         var copy = self
-        copy.closeHandler = { s, _ in f(&s) }
+        copy.closeHandler = f
         return copy
     }
 
-    fileprivate func buildSurface(kit k: Kit, layer: inout [El<State>], cx: Cx<State>?) -> El<State> {
+    /// Override whether a secondary press outside this open menu reposts to what lies beneath
+    /// once the menu closes (`Menu::modal_secondary_repost`, `#2915`).
+    public func modalSecondaryRepost(_ repost: Bool) -> Menu<State> {
+        var copy = self
+        copy.secondaryRepostOverride = repost
+        return copy
+    }
+
+    /// Dismisses the menu on a non-momentum wheel event outside its surface (and open submenus)
+    /// and forwards that wheel beneath (`Menu::modal_wheel_outside`, `#2921`).
+    public func modalWheelOutside(_ enabled: Bool) -> Menu<State> {
+        var copy = self
+        copy.modalWheelOutsideEnabled = enabled
+        return copy
+    }
+
+    internal func withAnchorRect(_ rect: [Float]) -> Menu<State> {
+        var copy = self
+        copy.anchorRectValue = rect
+        return copy
+    }
+
+    internal func withFocusReturn(_ key: String) -> Menu<State> {
+        var copy = self
+        copy.focusReturnOverride = key
+        return copy
+    }
+
+    fileprivate func buildSurface(
+        kit k: Kit,
+        treeClosers: [(inout State) -> Void],
+        layer: inout [El<State>],
+        cx: Cx<State>?
+    ) -> El<State> {
         let c = k.c
+        let mm = k.menuMetrics()
+        let rowM = k.popupRowMetrics()
         let weakBorder = c.borderWeak.a > 0 ? c.borderWeak : c.borderMuted
         let weakText = c.textWeak.a > 0 ? c.textWeak : c.textMuted
         let stdBorder = c.stdBorder.a > 0 ? c.stdBorder : c.borderBase
@@ -1000,31 +1400,90 @@ public struct Menu<State> {
             .focusGroup(true)
             .minW(minWidthValue)
             .itemsStretch()
-
-        if isStandard {
-            frame = frame
-                .rounded(k.radius.md)
-                .bg(c.surfaceRaised)
-                .border(1.0, k.alpha(stdBorder, 0.5))
-                .shadows(k.shadowLayers(k.elevation.md.isEmpty ? k.elevation.floating : k.elevation.md))
-        } else {
-            frame = frame
-                .rounded(6.0)
-                .bg(c.layer01)
-                .shadows(k.shadowLayers(k.elevation.floating))
+        if let a11yLabelText {
+            frame = frame.label(a11yLabelText)
         }
 
-        var list: El<State> = col().key("rows").itemsStretch().p(isStandard ? 4.0 : 2.0)
+        let borderW = look.border ?? (isStandard ? mm.standardInnerBorder : 0.0)
+        let baseFill = isStandard ? c.surfaceRaised : c.layer01
+        frame = k.applyPopupSurface(
+            frame.rounded(k.radiusMd()),
+            baseFill: baseFill,
+            overrideSigma: look.backdropBlur,
+            overrideFill: look.surfaceFill
+        )
+        if borderW > 0.0 {
+            frame = frame.border(borderW, k.alpha(stdBorder, 0.5))
+        }
+        let elev = isStandard
+            ? (k.elevation.md.isEmpty ? k.elevation.floating : k.elevation.md)
+            : k.elevation.floating
+        frame = k.elevate(frame, elev)
+
+        let pad = look.padding ?? (isStandard ? mm.standardPadding : mm.padding)
+        let sepAbove: Float
+        let sepBelow: Float
+        if let sp = look.separatorSpacing {
+            sepAbove = sp.above
+            sepBelow = sp.below
+        } else if look.padding != nil {
+            sepAbove = pad
+            sepBelow = pad
+        } else if isStandard {
+            sepAbove = mm.standardSeparatorAbove
+            sepBelow = mm.standardSeparatorBelow
+        } else {
+            sepAbove = mm.separatorAbove
+            sepBelow = mm.separatorBelow
+        }
+
+        // Collect controlled submenus in this menu for row hover open/close coordination.
+        var hasControlledSubmenu = false
+        var openClosers: [(index: Int, close: (inout State) -> Void)] = []
+        for (i, entry) in entries.enumerated() {
+            if case .item(let item) = entry,
+               let (_, isSubOpen) = item.submenuData,
+               let toggle = item.submenuToggleHandler {
+                hasControlledSubmenu = true
+                if isSubOpen {
+                    openClosers.append((i, { s in toggle(&s, false) }))
+                }
+            }
+        }
+
+        let styleConfig = MenuStyleConfig(standard: isStandard, look: look)
+        var list: El<State> = col().key("rows").itemsStretch().p(pad)
         for (i, entry) in entries.enumerated() {
             switch entry {
             case .item(let item):
+                let rowHover: MenuRowHover<State>? = hasControlledSubmenu
+                    ? MenuRowHover(index: i, openClosers: openClosers)
+                    : nil
                 list = list.child(
-                    item.build(kit: k, standard: isStandard, key: "\(key)-item\(i)", layer: &layer, cx: cx)
+                    item.build(
+                        kit: k,
+                        style: styleConfig,
+                        fallbackKey: "\(key)-item\(i)",
+                        rowHover: rowHover,
+                        treeClosers: treeClosers,
+                        layer: &layer,
+                        cx: cx
+                    )
                 )
             case .separator:
-                let m: Float = isStandard ? 4.0 : 2.0
                 let sepCol = isStandard ? weakBorder : c.borderMuted
-                list = list.child(el().key("sep\(i)").h(1.0).mt(m).mb(m).ml(-m).mr(-m).bg(sepCol).a11yHidden())
+                let sepKey = sepKeys.first(where: { $0.index == i })?.key ?? "sep\(i)"
+                list = list.child(
+                    el()
+                        .key(sepKey)
+                        .h(1.0)
+                        .mt(sepAbove)
+                        .mb(sepBelow)
+                        .ml(-pad)
+                        .mr(-pad)
+                        .bg(sepCol)
+                        .a11yHidden()
+                )
             case .label(let l):
                 let e: El<State> = row().key("label\(i)").itemsCenter()
                 if isStandard {
@@ -1032,99 +1491,114 @@ public struct Menu<State> {
                     list = list.child(e.px(8.0).py(4.0).child(lbl))
                 } else {
                     let lbl: El<State> = text(l).font(k.ty.smallMedium).color(c.textFaint)
-                    list = list.child(e.h(28.0).px(12.0).child(lbl))
+                    list = list.child(e.h(rowM.height).px(12.0).child(lbl))
                 }
             }
         }
-        return frame.child(
-            col()
-                .key("scroll")
-                .shrink(1.0)
-                .minH(0.0)
-                .scrollY()
-                .child(list)
-        )
+        return frame.child(PopoverAnchor.fitScrollBar(k, key: key, list))
     }
 
     public func build(kit k: Kit, layer: inout [El<State>], cx: Cx<State>? = nil) -> El<State> {
         let anchorKey = "\(key)-trigger"
-        let returnKey = triggerEl?.keyId ?? anchorKey
+        let defaultReturn = triggerEl?.keyId ?? anchorKey
+        let returnTo = focusReturnOverride ?? defaultReturn
         let isPointer = isContext || atPoint != nil
+        let menuKey = "\(key)-menu"
+
         var triggerWrap: El<State> = row().key(anchorKey)
         if let t = triggerEl {
-            triggerWrap = triggerWrap.child(isPointer ? t : t.expanded(isOpen))
+            triggerWrap = triggerWrap.child(
+                isPointer ? t : t.expanded(isOpen).hasPopup(.menu).controls(menuKey)
+            )
         }
         guard isOpen else {
             return triggerWrap
         }
 
-        var subs: [El<State>] = []
-        var surface = buildSurface(kit: k, layer: &subs, cx: cx)
-            .onPointerDown { _, _, _ in }
-        if let closeHandler {
-            surface = surface
-                .modalTx(clickOutside: false) { s, tx in
-                    closeHandler(&s, &tx)
-                    tx.focus(returnKey)
-                }
-                .focusReturn(returnKey)
-                .onKey { s, ev, tx in
-                    if ev.key == .escape {
-                        closeHandler(&s, &tx)
-                        tx.focus(returnKey)
-                        return true
-                    }
-                    return false
-                }
-        }
-
         let effectivePlacement: Placement
         let effectiveGutter: Float
         let effectiveAnchor: String
-        if atPoint != nil {
+        if let rect = anchorRectValue, rect.count >= 4 {
+            let rectKey = "\(key)-anchor"
+            layer.append(
+                el()
+                    .key(rectKey)
+                    .absolute(x: rect[0], y: rect[1])
+                    .size(rect[2], rect[3])
+                    .unmirrored()
+                    .a11yHidden()
+                    .z(59)
+            )
+            effectivePlacement = placementValue
+            effectiveGutter = gutterValue
+            effectiveAnchor = rectKey
+        } else if let pt = atPoint {
+            let pointKey = "\(key)-point"
+            layer.append(
+                el()
+                    .key(pointKey)
+                    .absolute(x: pt.0, y: pt.1)
+                    .size(0.0, 0.0)
+                    .unmirrored()
+                    .a11yHidden()
+                    .z(59)
+            )
             effectivePlacement = .bottomStart
             effectiveGutter = 0.0
-            effectiveAnchor = "\(key)-point"
+            effectiveAnchor = pointKey
         } else {
             effectivePlacement = placementValue
             effectiveGutter = gutterValue
             effectiveAnchor = anchorKey
         }
 
-        let estH = min(320.0, max(44.0, Float(entries.count) * 32.0 + 8.0))
-        let anchoredSurface = PopoverAnchor.anchored(
+        var treeClosers: [(inout State) -> Void] = []
+        collectOpenSubmenuClosers(entries, out: &treeClosers)
+
+        var subs: [El<State>] = []
+        var surface = buildSurface(kit: k, treeClosers: treeClosers, layer: &subs, cx: cx)
+            .focusReturn(returnTo)
+            .onPointerDown { _, _, _ in }
+
+        let dismissPair: (scrim: El<State>, modal: (El<State>) -> El<State>)?
+        if let closeHandler {
+            let closers = treeClosers
+            let wrappedClose: (inout State, inout Tx) -> Void = { s, tx in
+                for close in closers { close(&s) }
+                closeHandler(&s, &tx)
+                tx.focus(returnTo)
+            }
+            dismissPair = PopoverAnchor.dismissalTx(key: "\(key)-scrim", close: wrappedClose)
+            surface = surface.onKey { s, ev, tx in
+                if ev.key == .escape {
+                    wrappedClose(&s, &tx)
+                    return true
+                }
+                return false
+            }
+        } else {
+            dismissPair = nil
+        }
+
+        PopoverAnchor.pushAnchoredModal(
             k,
-            surface,
+            layer: &layer,
+            dismiss: dismissPair,
+            surface: surface,
             anchor: effectiveAnchor,
             placement: effectivePlacement,
-            gap: effectiveGutter,
-            at: atPoint,
+            gutter: effectiveGutter,
+            wheelOutside: modalWheelOutsideEnabled,
+            secondaryRepost: secondaryRepostOverride,
             window: cx?.viewport,
-            estimatedSize: (max(minWidthValue, 160.0), estH)
+            z: 60
         )
-
-        if let closeHandler {
-            let scrimEl: El<State> = el()
-                .key("\(key)-scrim")
-                .absolute(x: 0.0, y: 0.0)
-                .wFull()
-                .hFull()
-                .a11yHidden()
-                .onClick { s, tx in
-                    closeHandler(&s, &tx)
-                    tx.focus(returnKey)
-                }
-                .focusable(false)
-            layer.append(PopoverAnchor.modalOverlay(key: key, z: 60, scrim: scrimEl, content: anchoredSurface))
-        } else {
-            layer.append(anchoredSurface)
-        }
         layer.append(contentsOf: subs)
         return triggerWrap
     }
 }
 
-// MARK: - List (`rune_kit::list`)
+// MARK: - List (`rune_kit::containers::list`)
 
 /// One item row inside `List` (`rune_kit::list::ListItem`).
 public struct ListItem<State> {
@@ -1159,8 +1633,18 @@ public struct ListItem<State> {
 /// Optional search header + grouped listbox rows with active icon and dividers
 /// (`rune_kit::list::List`).
 public struct List<State> {
+    private enum SearchBinding {
+        case keyPath(WritableKeyPath<State, TextEdit>, placeholder: String)
+        case closure(
+            placeholder: String,
+            get: ((State) -> TextEdit)?,
+            set: ((inout State, TextEdit) -> Void)?,
+            snapshot: TextEdit
+        )
+    }
+
     private var itemList: [ListItem<State>] = []
-    private var searchEdit: (keyPath: WritableKeyPath<State, TextEdit>, placeholder: String)?
+    private var searchBinding: SearchBinding?
     private var activeIdx: Int? = 0
     private var hasDivider: Bool = false
     private var activeIconSVG: SVGIcon?
@@ -1177,8 +1661,39 @@ public struct List<State> {
 
     public func search(_ keyPath: WritableKeyPath<State, TextEdit>, placeholder: String) -> List<State> {
         var copy = self
-        copy.searchEdit = (keyPath, placeholder)
+        copy.searchBinding = .keyPath(keyPath, placeholder: placeholder)
         return copy
+    }
+
+    /// Snapshot search field paired with `onSearchEdit(get:set:)` (`List::search`, `#2371`).
+    public func search(_ edit: TextEdit, placeholder: String) -> List<State> {
+        var copy = self
+        if case .closure(_, let g, let s, _) = copy.searchBinding {
+            copy.searchBinding = .closure(placeholder: placeholder, get: g, set: s, snapshot: edit)
+        } else {
+            copy.searchBinding = .closure(placeholder: placeholder, get: nil, set: nil, snapshot: edit)
+        }
+        return copy
+    }
+
+    /// Binds the search field's `TextEdit` via capturing closures (`List::on_search_edit`, `#2371`).
+    public func onSearchEdit(
+        get: @escaping (State) -> TextEdit,
+        set: @escaping (inout State, TextEdit) -> Void
+    ) -> List<State> {
+        var copy = self
+        switch copy.searchBinding {
+        case .closure(let placeholder, _, _, let snapshot):
+            copy.searchBinding = .closure(placeholder: placeholder, get: get, set: set, snapshot: snapshot)
+        default:
+            copy.searchBinding = .closure(placeholder: "", get: get, set: set, snapshot: TextEdit())
+        }
+        return copy
+    }
+
+    /// Binds the search field's `TextEdit` via a `Rune.EditAccessor` (`List::on_search_edit`, `#2371`).
+    public func onSearchEdit(_ accessor: EditAccessor<State>) -> List<State> {
+        onSearchEdit(get: accessor.get, set: accessor.set)
     }
 
     public func active(_ i: Int?) -> List<State> {
@@ -1222,13 +1737,27 @@ public struct List<State> {
 
         var root: El<State> = col().wFull().gap(12.0)
 
-        if let search = searchEdit {
-            let inputEl: El<State> = Rune.textInput(key: "input", search.keyPath)
+        if let searchBinding {
+            let placeholder: String
+            var inputEl: El<State>
+            switch searchBinding {
+            case .keyPath(let kp, let ph):
+                placeholder = ph
+                inputEl = Rune.textInput(key: "input", kp)
+            case .closure(let ph, let getter, let setter, let snapshot):
+                placeholder = ph
+                if let getter, let setter {
+                    inputEl = Rune.textInput(key: "input", editAccess(get: getter, set: setter))
+                } else {
+                    inputEl = Rune.textInput(key: "input", editAccess(get: { _ in snapshot }, set: { _, _ in }))
+                }
+            }
+            inputEl = inputEl
                 .singleLine()
-                .label(search.placeholder)
+                .label(placeholder)
                 .font(TextStyle(size: 14.0, weight: 400.0).lh(20.0))
                 .color(strong)
-                .placeholder(search.placeholder, color: weak)
+                .placeholder(placeholder, color: weak)
                 .grow(1.0)
                 .shrink(1.0)
 
@@ -1242,7 +1771,7 @@ public struct List<State> {
                         .itemsCenter()
                         .rounded(k.radius.md)
                         .bg(c.surfaceBase)
-                        .child(icon(KitIcons.search, size: 16.0).color(stdIcon))
+                        .child(icon(k.glyph.search, size: 16.0).color(stdIcon))
                         .child(inputEl)
                 )
             )
@@ -1331,22 +1860,24 @@ public struct List<State> {
                 .itemsCenter()
                 .rounded(k.radius.md)
                 .gap(4.0)
-                .child(text(item.label).font(itemFont).color(strong).shrink(1.0).ellipsis().a11yHidden())
+                .child(text(item.label).font(itemFont).color(strong).shrink(1.0).truncate().a11yHidden())
 
             if item.isSelected {
-                r = r.child(icon(KitIcons.checkSmall, size: 16.0).color(stdIcon).a11yHidden())
+                r = r.child(icon(k.glyph.checkSmall, size: 16.0).color(stdIcon).a11yHidden())
             }
             if isAct {
                 r = r.bg(raisedHover)
                 if let ai = activeIconSVG {
                     r = r.child(icon(ai, size: 16.0).color(stdIcon).a11yHidden())
                 }
+            } else if pressable {
+                r = r.focusHighlight(raisedHover)
             } else {
-                r = r.hover(raisedHover)
+                r = k.applyHoverMotion(r.hover(raisedHover))
             }
 
             if pressable {
-                r = r.focusable(true).itemSelected(item.isSelected).focusRing(c.borderFocus)
+                r = r.focusable(true).focusSelected(item.isSelected).itemSelected(item.isSelected)
             }
             if hasDivider && i + 1 < n {
                 r = r.child(el().key("divider").h(1.0).pin(right: 16.0, bottom: 0.0, left: 16.0).bg(weakBorder).a11yHidden())

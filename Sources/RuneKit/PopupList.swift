@@ -161,6 +161,7 @@ extension Kit {
 public struct PopupItem<State> {
     public let id: String
     public let label: String
+    public var labelEl: El<State>?
     public var descriptionText: String?
     public var leadingEl: El<State>?
     public var trailingEl: El<State>?
@@ -176,6 +177,15 @@ public struct PopupItem<State> {
         self.label = item.label
         self.descriptionText = item.description
         self.isDisabled = item.disabled
+    }
+
+    /// Custom element drawn in place of the plain label text (such as highlighted match spans).
+    /// The plain `label` passed to `init` remains the option's accessible name, and the custom
+    /// element is hidden from the accessibility tree so it is not read twice (`PopupItem::label_with`, `#1964`).
+    public func labelWith(_ el: El<State>) -> PopupItem<State> {
+        var copy = self
+        copy.labelEl = el
+        return copy
     }
 
     public func description(_ text: String) -> PopupItem<State> {
@@ -203,6 +213,15 @@ public struct PopupItem<State> {
     }
 }
 
+/// Lazy row provider so `PopupList` and `Combobox` only materialize `PopupItem` elements for
+/// rows inside the mounted window (`popup_list.rs::PopupRows`, `r472`).
+internal struct LazyPopupRows<State> {
+    let count: Int
+    let idAt: (Int) -> String
+    let disabledAt: (Int) -> Bool
+    let itemAt: (Int) -> PopupItem<State>
+}
+
 /// Anchored, virtualised popup listbox driven by an outside field or `Combobox`
 /// (`rune_kit::popup_list::PopupList`).
 public struct PopupList<State> {
@@ -216,14 +235,18 @@ public struct PopupList<State> {
     private var widthValue: Float = 260.0
     private var maxHeightValue: Float = 240.0
     private var paddingValue: Float = 4.0
-    private var rowRadiusValue: Float = 4.0
+    private var rowRadiusOverride: Float? = nil
     private var itemList: [PopupItem<State>] = []
+    private var lazyRowsSource: LazyPopupRows<State>? = nil
     private var shouldAnimateFiltering: Bool = false
     private var activeIdx: Int?
     private var trackedScrollYValue: Float = 0.0
     private var preferTrackedScroll: Bool = false
     private var emptyText: String = "No results"
     private var a11yLabel: String?
+    private var backdropBlurSigma: Float?
+    private var surfaceFillColor: Color?
+    private var modalWheelOutsideEnabled: Bool = false
     private var onActiveHandler: ((inout State, Int) -> Void)?
     private var onChooseHandler: ((inout State, String, inout Tx) -> Void)?
     private var onCloseHandler: ((inout State) -> Void)?
@@ -242,7 +265,7 @@ public struct PopupList<State> {
     public func anchored(_ anchor: String, side: Side, align: Align, gap: Float) -> PopupList<State> {
         var copy = self
         copy.anchorKey = anchor
-        copy.placementValue = Self.placement(side: side, align: align)
+        copy.placementValue = Placement.from(side: side, align: align)
         copy.gutterValue = gap
         return copy
     }
@@ -256,14 +279,14 @@ public struct PopupList<State> {
     public func side(_ s: Side) -> PopupList<State> {
         var copy = self
         let (_, a) = copy.placementValue.split()
-        copy.placementValue = Self.placement(side: s, align: a)
+        copy.placementValue = Placement.from(side: s, align: a)
         return copy
     }
 
     public func align(_ a: Align) -> PopupList<State> {
         var copy = self
         let (s, _) = copy.placementValue.split()
-        copy.placementValue = Self.placement(side: s, align: a)
+        copy.placementValue = Placement.from(side: s, align: a)
         return copy
     }
 
@@ -301,21 +324,46 @@ public struct PopupList<State> {
         return copy
     }
 
+    /// Corner radius of each row's highlight, in points (overrides `Kit.metrics.popupRow`).
     public func rowRadius(_ r: Float) -> PopupList<State> {
         var copy = self
-        copy.rowRadiusValue = r
+        copy.rowRadiusOverride = overlayNonNeg(r)
+        return copy
+    }
+
+    /// Blurs what the window draws behind the anchored popup surface (`PopupList::backdrop_blur`).
+    public func backdropBlur(_ sigma: Float) -> PopupList<State> {
+        var copy = self
+        copy.backdropBlurSigma = overlayNonNeg(sigma)
+        return copy
+    }
+
+    /// Replaces the anchored popup's surface fill color (`PopupList::surface_fill`).
+    public func surfaceFill(_ fill: Color) -> PopupList<State> {
+        var copy = self
+        copy.surfaceFillColor = fill
         return copy
     }
 
     public func items(_ items: [PopupItem<State>]) -> PopupList<State> {
         var copy = self
         copy.itemList = items
+        copy.lazyRowsSource = nil
         return copy
     }
 
     public func item(_ item: PopupItem<State>) -> PopupList<State> {
         var copy = self
         copy.itemList.append(item)
+        copy.lazyRowsSource = nil
+        return copy
+    }
+
+    /// Supplies rows lazily so only visible/overscan rows construct `PopupItem` trees (`r472`).
+    internal func lazyRows(_ rows: LazyPopupRows<State>) -> PopupList<State> {
+        var copy = self
+        copy.lazyRowsSource = rows
+        copy.itemList = []
         return copy
     }
 
@@ -373,27 +421,56 @@ public struct PopupList<State> {
         return copy
     }
 
+    /// Dismisses the popup list on a non-momentum wheel event outside its surface and forwards
+    /// that wheel to what lies beneath without stealing keyboard focus (`PopupList::modal_wheel_outside`, `#2921`).
+    public func modalWheelOutside(_ enabled: Bool) -> PopupList<State> {
+        var copy = self
+        copy.modalWheelOutsideEnabled = enabled
+        return copy
+    }
+
     public func buildList(kit k: Kit, cx: Cx<State>? = nil) -> El<State> {
-        let validActive: Int? = activeIdx.flatMap { i in
-            (i >= 0 && i < itemList.count && !itemList[i].isDisabled) ? i : nil
+        let rowM = k.popupRowMetrics()
+        let rh = rowM.height
+        let rowRadius = rowRadiusOverride ?? rowM.radius
+
+        let count: Int
+        let idAt: (Int) -> String
+        let disabledAt: (Int) -> Bool
+        let itemAt: (Int) -> PopupItem<State>
+        if let lazy = lazyRowsSource {
+            count = lazy.count
+            idAt = lazy.idAt
+            disabledAt = lazy.disabledAt
+            itemAt = lazy.itemAt
+        } else {
+            let list = itemList
+            count = list.count
+            idAt = { list[$0].id }
+            disabledAt = { list[$0].isDisabled }
+            itemAt = { list[$0] }
         }
 
-        let rh = Self.rowHeight
+        let validActive: Int? = activeIdx.flatMap { i in
+            (i >= 0 && i < count && !disabledAt(i)) ? i : nil
+        }
+
         let viewportKey = "\(key)-viewport"
-        let naturalVpH = min(Float(itemList.count) * rh, maxHeightValue)
+        let naturalVpH = min(Float(count) * rh, maxHeightValue)
         let measuredVpH = cx?.layoutSize(viewportKey)?[1]
         let renderVpH = (measuredVpH ?? 0) > 0 ? min(measuredVpH!, naturalVpH) : naturalVpH
         let cxScrollY = cx?.scrollOffset(of: viewportKey).y ?? 0.0
         let scrollY = preferTrackedScroll ? trackedScrollYValue : max(trackedScrollYValue, cxScrollY)
         let overscan: Float = 265.0
-        let start = itemList.isEmpty ? 0 : max(0, Int(((scrollY - overscan) / rh).rounded(.down)))
-        let end = itemList.isEmpty ? 0 : min(itemList.count, Int(((scrollY + max(renderVpH, rh) + overscan) / rh).rounded(.up)))
+        let start = count == 0 ? 0 : max(0, Int(((scrollY - overscan) / rh).rounded(.down)))
+        let end = count == 0 ? 0 : min(count, Int(((scrollY + max(renderVpH, rh) + overscan) / rh).rounded(.up)))
         let safeStart = min(start, end)
         let beforeH = Float(safeStart) * rh
-        let afterH = Float(max(0, itemList.count - end)) * rh
+        let afterH = Float(max(0, count - end)) * rh
 
-        var rows: El<State> = col().key("\(key)-rows").wFull().shrink(0.0).kitFilterKeys(itemList.map(\.id))
+        var rows: El<State> = col().key("\(key)-rows").wFull().shrink(0.0)
         if shouldAnimateFiltering {
+            rows = rows.kitFilterKeys((0..<count).map(idAt))
             // The viewport springs to its new height while matches crossfade in their new row slots.
             rows = rows.animateLayout(.instant)
         }
@@ -402,7 +479,7 @@ public struct PopupList<State> {
 
         let weakColor = k.c.textWeak.a > 0 ? k.c.textWeak : k.c.textMuted
         func makeItemRow(_ i: Int) -> El<State> {
-            let option = itemList[i]
+            let option = itemAt(i)
             let optID = option.id
             let isActive = validActive == i
             var itemRow: El<State> = row()
@@ -410,8 +487,9 @@ public struct PopupList<State> {
                 .role(.option)
                 .label(option.label)
                 .itemSelected(isActive)
+                .focusSelected(isActive)
                 .revealSelected(isActive)
-                .positionInSet(i + 1, size: itemList.count)
+                .positionInSet(i + 1, size: count)
                 .disabled(option.isDisabled)
                 .wFull()
                 .h(rh)
@@ -419,7 +497,7 @@ public struct PopupList<State> {
                 .px(8.0)
                 .gap(8.0)
                 .itemsCenter()
-                .rounded(rowRadiusValue)
+                .rounded(rowRadius)
                 .transition(Transition.opacity)
                 .bg(isActive ? k.c.hover : .transparent)
             if shouldAnimateFiltering {
@@ -433,19 +511,28 @@ public struct PopupList<State> {
                 itemRow = itemRow.child(lead.a11yHidden())
             }
             if let desc = option.descriptionText {
+                let lblEl: El<State> = if let custom = option.labelEl {
+                    custom.shrink(1.0).a11yHidden()
+                } else {
+                    text(option.label).font(k.ty.uiCompact).color(k.c.textBase).shrink(1.0).ellipsis().a11yHidden()
+                }
                 itemRow = itemRow
-                    .child(text(option.label).font(k.ty.uiCompact).color(k.c.textBase).shrink(1.0).ellipsis().a11yHidden())
+                    .child(lblEl)
                     .child(text(desc).key("description").font(k.ty.uiCompact).color(weakColor).grow(1.0).shrink(1.0).ellipsis().a11yHidden())
             } else {
-                itemRow = itemRow
-                    .child(text(option.label).font(k.ty.uiCompact).color(k.c.textBase).grow(1.0).shrink(1.0).ellipsis().a11yHidden())
+                let lblEl: El<State> = if let custom = option.labelEl {
+                    custom.grow(1.0).shrink(1.0).a11yHidden()
+                } else {
+                    text(option.label).font(k.ty.uiCompact).color(k.c.textBase).grow(1.0).shrink(1.0).ellipsis().a11yHidden()
+                }
+                itemRow = itemRow.child(lblEl)
             }
             if let trail = option.trailingEl {
                 itemRow = itemRow.child(trail.a11yHidden())
             }
 
             if option.isDisabled {
-                itemRow = itemRow.opacity(0.5).inert(true)
+                itemRow = k.disabledDim(itemRow, true).inert(true)
             } else {
                 if let onActive = onActiveHandler {
                     itemRow = itemRow.onHover { s, hovering, _ in
@@ -489,7 +576,7 @@ public struct PopupList<State> {
                 rows = rows.child(el().key("\(key)-after-head").wFull().h(midH).shrink(0.0).kitVirtualSpacer())
             }
             rows = rows.child(makeItemRow(activeIdx))
-            let tailH = Float(max(0, itemList.count - activeIdx - 1)) * rh
+            let tailH = Float(max(0, count - activeIdx - 1)) * rh
             if tailH > 0 {
                 rows = rows.child(el().key("\(key)-after-tail").wFull().h(tailH).shrink(0.0).kitVirtualSpacer())
             }
@@ -497,7 +584,7 @@ public struct PopupList<State> {
             rows = rows.child(el().key("\(key)-after").wFull().h(afterH).shrink(0.0).kitVirtualSpacer())
         }
 
-        let isEmpty = itemList.isEmpty
+        let isEmpty = count == 0
         var viewport: El<State> = col()
             .key(viewportKey)
             .role(.listbox)
@@ -505,6 +592,8 @@ public struct PopupList<State> {
             .shrink(1.0)
             .clipSoft(0.0)
             .scrollY()
+            .scrollEdgeFade(16.0)
+            .scrollMargin(16.0)
             .child(rows)
         viewport = viewport.h(naturalVpH).minH(isEmpty ? 0.0 : rh)
         if shouldAnimateFiltering {
@@ -526,21 +615,45 @@ public struct PopupList<State> {
             emptyEl = emptyEl.tokenMotion(k.motion.overlay)
         }
 
-        return col()
+        var scrollWrapped = viewport
+            .scrollBarStyled(.fromKit(k).key(PopoverAnchor.scrollAreaKey(key)), viewportKey: viewportKey)
+            .wFull()
+            .shrink(1.0)
+            .minH(0.0)
+        if shouldAnimateFiltering {
+            scrollWrapped = scrollWrapped.animateLayout(MotionTokens.REFLOW)
+        }
+
+        var listCol: El<State> = col()
             .key("list")
             .wFull()
             .shrink(1.0)
             .minH(0.0)
             .preserveFocusOnPress(true)
             .onPointerDown { _, _, _ in }
-            .child(viewport)
+            .child(scrollWrapped)
             .child(emptyEl)
+
+        if !shouldAnimateFiltering {
+            listCol = listCol.instantChanges()
+        }
+        return listCol
     }
 
     public func build(kit k: Kit, layer: inout [El<State>], cx: Cx<State>? = nil) {
         guard isOpen else { return }
         if let close = onCloseHandler {
-            layer.append(PopoverAnchor.scrim(key: "\(key)-scrim", onClose: close))
+            var scrimEl = PopoverAnchor.scrim(key: "\(key)-scrim", onClose: close)
+            if modalWheelOutsideEnabled {
+                scrimEl = scrimEl
+                    .wheelDismissBelow(true)
+                    .onWheel { s, ev, _ in
+                        guard !ev.momentum && (ev.dx != 0 || ev.dy != 0) else { return true }
+                        close(&s)
+                        return false
+                    }
+            }
+            layer.append(scrimEl.z(60))
         }
         let list = buildList(kit: k, cx: cx)
         var content: El<State> = col()
@@ -552,7 +665,13 @@ public struct PopupList<State> {
         if !shouldAnimateFiltering {
             content = content.animate(k.motion.overlay).instantChanges()
         }
-        let surface = PopoverAnchor.raised(k, content, radius: k.radius.md)
+        let surface = PopoverAnchor.raisedWith(
+            k,
+            content,
+            radius: k.radius.md,
+            backdropBlur: backdropBlurSigma,
+            surfaceFill: surfaceFillColor
+        )
         var anchoredOverlay = PopoverAnchor.anchored(
             k,
             surface,
@@ -562,24 +681,10 @@ public struct PopupList<State> {
             window: cx?.viewport,
             instant: !shouldAnimateFiltering,
             animateLayout: shouldAnimateFiltering
-        )
+        ).z(61)
         if shouldAnimateFiltering {
             anchoredOverlay = anchoredOverlay.animateLayout(MotionTokens.REFLOW)
         }
         layer.append(anchoredOverlay)
-    }
-
-    private static func placement(side: Side, align: Align) -> Placement {
-        switch (side, align) {
-        case (.top, .center): .top
-        case (.top, .start): .topStart
-        case (.top, .end): .topEnd
-        case (.bottom, .center): .bottom
-        case (.bottom, .start): .bottomStart
-        case (.bottom, .end): .bottomEnd
-        case (.left, _): .left
-        case (.right, .start): .rightStart
-        case (.right, _): .right
-        }
     }
 }

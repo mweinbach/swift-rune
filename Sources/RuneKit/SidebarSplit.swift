@@ -234,6 +234,9 @@ public enum RowStatus<State> {
     case count(Int)
     case dot(Color)
     case spinner(label: String? = nil)
+    case busy
+    case attention
+    case unread
     case custom(El<State>)
 }
 
@@ -446,7 +449,7 @@ public struct SidebarRow<State> {
     private var dragReorderHandlers: DragHandlers?
 
     private struct RenameConfig {
-        var keyPath: WritableKeyPath<State, TextEdit>
+        var access: EditAccessor<State>
         var inputKey: String
         var onCommit: (inout State, String, inout Tx) -> Void
         var onCancel: ((inout State, inout Tx) -> Void)?
@@ -456,10 +459,8 @@ public struct SidebarRow<State> {
         var offsetY: Float
         var isDragging: Bool
         var isHeld: Bool
-        var onDown: (inout State, PointerPress, inout Tx) -> Void
         var onPointerMove: (inout State, PointerPress, inout Tx) -> Void
         var onDrag: (inout State, Drag, Float, inout Tx) -> Void
-        var onEnd: (inout State, Bool, inout Tx) -> Void
     }
 
     public init(key: String, title: String) {
@@ -496,14 +497,40 @@ public struct SidebarRow<State> {
         onCommit: @escaping (inout State, String, inout Tx) -> Void,
         onCancel: ((inout State, inout Tx) -> Void)? = nil
     ) -> Self {
+        renaming(
+            editAccess(get: { $0[keyPath: editKeyPath] }, set: { $0[keyPath: editKeyPath] = $1 }),
+            inputKey: inputKey,
+            onCommit: onCommit,
+            onCancel: onCancel
+        )
+    }
+
+    /// Inline rename bound via a closure-backed `EditAccessor<State>` (`SidebarRow::renaming`, `#2371`).
+    public func renaming(
+        _ access: EditAccessor<State>,
+        inputKey: String? = nil,
+        onCommit: @escaping (inout State, String, inout Tx) -> Void,
+        onCancel: ((inout State, inout Tx) -> Void)? = nil
+    ) -> Self {
         var c = self
         c.renameConfig = RenameConfig(
-            keyPath: editKeyPath,
+            access: access,
             inputKey: inputKey ?? "\(keyId)-rename",
             onCommit: onCommit,
             onCancel: onCancel
         )
         return c
+    }
+
+    /// Inline rename bound via explicit `get` / `set` closures (`SidebarRow::renaming`, `#2371`).
+    public func renaming(
+        get: @escaping (State) -> TextEdit,
+        set: @escaping (inout State, TextEdit) -> Void,
+        inputKey: String? = nil,
+        onCommit: @escaping (inout State, String, inout Tx) -> Void,
+        onCancel: ((inout State, inout Tx) -> Void)? = nil
+    ) -> Self {
+        renaming(editAccess(get: get, set: set), inputKey: inputKey, onCommit: onCommit, onCancel: onCancel)
     }
 
     public func reorder<ID: Hashable & Sendable>(
@@ -513,29 +540,124 @@ public struct SidebarRow<State> {
         count: Int,
         onSwap: @escaping (inout State, Int, Int) -> Void
     ) -> Self {
+        reorderTx(keyPath, id: id, index: index, count: count) { state, from, to, _ in
+            onSwap(&state, from, to)
+        }
+    }
+
+    /// Drag-to-reorder with transaction access on drop (`SidebarRow::reorder_tx`, `#1901`).
+    public func reorderTx<ID: Hashable & Sendable>(
+        _ keyPath: WritableKeyPath<State, Reorder<ID>>,
+        id: ID,
+        index: Int,
+        count: Int,
+        onDrop: @escaping (inout State, Int, Int, inout Tx) -> Void
+    ) -> Self {
+        reorderTx(
+            state: nil as Reorder<ID>?,
+            id: id,
+            index: index,
+            count: count,
+            update: { state, body in body(&state[keyPath: keyPath]) },
+            onDrop: onDrop
+        )
+    }
+
+    /// Drag-to-reorder with current `Reorder` snapshot and transaction access (`SidebarRow::reorder_tx`, `#1901`).
+    public func reorderTx<ID: Hashable & Sendable>(
+        _ keyPath: WritableKeyPath<State, Reorder<ID>>,
+        state: Reorder<ID>,
+        id: ID,
+        index: Int,
+        count: Int,
+        onDrop: @escaping (inout State, Int, Int, inout Tx) -> Void
+    ) -> Self {
+        reorderTx(
+            state: state,
+            id: id,
+            index: index,
+            count: count,
+            update: { s, body in body(&s[keyPath: keyPath]) },
+            onDrop: onDrop
+        )
+    }
+
+    /// Closure-backed drag-to-reorder (`SidebarRow::reorder`, `#1901`, `#2376`).
+    public func reorder<ID: Hashable & Sendable>(
+        state: Reorder<ID>,
+        id: ID,
+        index: Int,
+        count: Int,
+        update: @escaping (inout State, (inout Reorder<ID>) -> Void) -> Void,
+        onSwap: @escaping (inout State, Int, Int) -> Void
+    ) -> Self {
+        reorderTx(state: state, id: id, index: index, count: count, update: update) { s, from, to, _ in
+            onSwap(&s, from, to)
+        }
+    }
+
+    /// Closure-backed drag-to-reorder with `Tx` drop callback (`SidebarRow::reorder_tx`, `#1901`, `#2376`).
+    public func reorderTx<ID: Hashable & Sendable>(
+        state: Reorder<ID>,
+        id: ID,
+        index: Int,
+        count: Int,
+        update: @escaping (inout State, (inout Reorder<ID>) -> Void) -> Void,
+        onDrop: @escaping (inout State, Int, Int, inout Tx) -> Void
+    ) -> Self {
+        reorderTx(state: Optional(state), id: id, index: index, count: count, update: update, onDrop: onDrop)
+    }
+
+    private func reorderTx<ID: Hashable & Sendable>(
+        state: Reorder<ID>?,
+        id: ID,
+        index: Int,
+        count: Int,
+        update: @escaping (inout State, (inout Reorder<ID>) -> Void) -> Void,
+        onDrop: @escaping (inout State, Int, Int, inout Tx) -> Void
+    ) -> Self {
         var c = self
+        let initialOffset = state?.shift(forIndex: index) ?? 0
+        let initialDragging = state.map { $0.isDragging && $0.activeId == id } ?? false
+        let initialHeld = state?.isHeld ?? false
         c.dragReorderHandlers = DragHandlers(
-            offsetY: 0,
-            isDragging: false,
-            isHeld: false,
-            onDown: { state, press, _ in
-                guard press.button == .primary else { return }
-                state[keyPath: keyPath].press(id: id, index: index, at: press.window)
-            },
-            onPointerMove: { state, press, tx in
-                if state[keyPath: keyPath].pointerMoved(to: press.window) {
+            offsetY: initialOffset,
+            isDragging: initialDragging,
+            isHeld: initialHeld,
+            onPointerMove: { s, press, tx in
+                var dropped = false
+                update(&s) { r in
+                    dropped = r.pointerMoved(to: press.window)
+                }
+                if dropped {
                     tx.animated()
                 } else {
                     tx.liveOnly()
                 }
             },
-            onDrag: { state, drag, rowHeight, tx in
-                tx.animated()
-                _ = state[keyPath: keyPath].drag(to: drag.window, rowHeight: rowHeight, count: count)
-            },
-            onEnd: { state, cancelled, _ in
-                if let move = state[keyPath: keyPath].end(cancelled: cancelled) {
-                    onSwap(&state, move.from, move.to)
+            onDrag: { s, drag, rowHeight, tx in
+                let h = drag.size.y > 0 ? drag.size.y : rowHeight
+                switch drag.phase {
+                case .down:
+                    update(&s) { r in
+                        r.press(id: id, index: index, at: drag.window)
+                    }
+                case .move:
+                    tx.animated()
+                    update(&s) { r in
+                        r.drag(id: id, index: index, count: count, at: drag.window, dx: drag.delta.x, dy: drag.delta.y, rowHeight: h)
+                    }
+                case .up:
+                    var move: (from: Int, to: Int)?
+                    update(&s) { r in
+                        if !drag.isCancelled && r.dragging() != nil {
+                            r.drag(id: id, index: index, count: count, at: drag.window, dx: drag.delta.x, dy: drag.delta.y, rowHeight: h)
+                        }
+                        move = r.end(cancelled: drag.isCancelled)
+                    }
+                    if let move {
+                        onDrop(&s, move.from, move.to, &tx)
+                    }
                 }
             }
         )
@@ -562,10 +684,8 @@ public struct SidebarRow<State> {
                 offsetY: typedOffset,
                 isDragging: isDragged,
                 isHeld: state.isHeld,
-                onDown: { _, _, _ in },
                 onPointerMove: { _, _, tx in tx.liveOnly() },
-                onDrag: { _, _, _, _ in },
-                onEnd: { _, _, _ in }
+                onDrag: { _, _, _, _ in }
             )
         }
         return c
@@ -598,7 +718,13 @@ public struct SidebarRow<State> {
             case .dot:
                 break
             case .spinner(let label):
-                parts.append(label ?? "Working")
+                parts.append(label ?? RuneLabels.shared.label(for: .working))
+            case .busy:
+                parts.append(RuneLabels.shared.label(for: .working))
+            case .attention:
+                parts.append(RuneLabels.shared.label(for: .needsAttention))
+            case .unread:
+                parts.append(RuneLabels.shared.label(for: .unread))
             case .custom:
                 break
             }
@@ -648,7 +774,7 @@ public struct SidebarRow<State> {
         let resolvedSubtitleStyle = subtitleStyleOverride ?? k.ty.small
         let titleEl: El<State>
         if let renameConfig {
-            var input: El<State> = Rune.textInput(key: renameConfig.inputKey, renameConfig.keyPath)
+            var input: El<State> = Rune.textInput(key: renameConfig.inputKey, renameConfig.access)
                 .singleLine()
                 // Named after the row it edits, so a reader says the row's label (r436).
                 .label(titleText)
@@ -694,8 +820,12 @@ public struct SidebarRow<State> {
             content = content.child(text("\(n)").font(k.ty.small).color(k.c.textFaint).noWrap().a11yHidden())
         case .dot(let color):
             content = content.child(el().w(7).h(7).rounded(3.5).bg(color).a11yHidden())
-        case .spinner:
+        case .spinner, .busy:
             content = content.child(k.radarSpinner(key: "\(keyId)-spin", size: 12).a11yHidden())
+        case .attention:
+            content = content.child(el().w(7).h(7).rounded(3.5).bg(k.c.warning.icon).a11yHidden())
+        case .unread:
+            content = content.child(el().w(7).h(7).rounded(3.5).bg(k.c.textAccent).a11yHidden())
         case .custom(let customEl):
             content = content.child(customEl)
         }
@@ -709,7 +839,7 @@ public struct SidebarRow<State> {
                 k.iconButton(
                     key: "\(keyId)-close",
                     svg: k.glyph.close,
-                    label: "Close",
+                    label: RuneLabels.shared.label(for: .close),
                     size: .sm,
                     variant: .ghost,
                     onClick: onCloseFn
@@ -741,11 +871,9 @@ public struct SidebarRow<State> {
                 content = content.onPointerMoveLocal(drag.onPointerMove)
             }
             content = content
-                .onPointerDown(drag.onDown)
                 .onDrag { st, ev, tx in
                     drag.onDrag(&st, ev, height, &tx)
                 }
-                .onDragEnd(drag.onEnd)
             if drag.offsetY != 0 {
                 content = content.offset(0, drag.offsetY)
             }
@@ -891,7 +1019,11 @@ public struct Sidebar<State> {
 
 /// Built-in sidebar/inspector toggle icon button (`rune_kit::shell::SidebarToggle`).
 public struct SidebarToggle<State> {
+    #if os(macOS)
     public static var defaultShortcut: String { "⇧⌘B" }
+    #else
+    public static var defaultShortcut: String { "Ctrl+Shift+B" }
+    #endif
 
     private var keyId: String
     private var inspector: Bool
@@ -903,6 +1035,8 @@ public struct SidebarToggle<State> {
     public private(set) var isInHeader: Bool = false
     public private(set) var hasUnread: Bool = false
     public private(set) var shortcutHint: String? = SidebarToggle<State>.defaultShortcut
+    public private(set) var showLabelOverride: String? = nil
+    public private(set) var hideLabelOverride: String? = nil
     private var onToggleFn: (inout State, inout Tx) -> Void
 
     public init(
@@ -948,16 +1082,32 @@ public struct SidebarToggle<State> {
         return c
     }
 
+    /// Accessible name and tooltip text for the toggle button when closed (`show`) and open (`hide`),
+    /// replacing `"Show sidebar"` and `"Hide sidebar"`. Empty or blank strings keep the default
+    /// for that state (`SidebarToggle::labels`, `#1898`).
+    public func labels(_ show: String, _ hide: String) -> Self {
+        var c = self
+        let trimmedShow = show.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHide = hide.trimmingCharacters(in: .whitespacesAndNewlines)
+        c.showLabelOverride = trimmedShow.isEmpty ? nil : show
+        c.hideLabelOverride = trimmedHide.isEmpty ? nil : hide
+        return c
+    }
+
     public var sideLength: Float {
         controlSize.height
+    }
+
+    public func sideLength(for kit: Kit) -> Float {
+        kit.iconButtonMetrics(controlSize).size
     }
 
     public func build(_ k: Kit) -> El<State> {
         let lbl: String = if let openState {
             if inspector {
-                openState ? "Hide inspector" : "Show inspector"
+                openState ? (hideLabelOverride ?? "Hide inspector") : (showLabelOverride ?? "Show inspector")
             } else {
-                openState ? "Hide sidebar" : "Show sidebar"
+                openState ? (hideLabelOverride ?? "Hide sidebar") : (showLabelOverride ?? "Show sidebar")
             }
         } else {
             inspector ? "Toggle Inspector" : "Toggle Sidebar"
@@ -1001,9 +1151,14 @@ public struct SplitView<State> {
     public static var gripWidth: Float { 6.0 }
     public static var dotFade: Float { 0.15 }
     public static var gripStep: Float { 8.0 }
+    public static var gripCoarseStep: Float { gripStep * 4.0 }
+    public static var defaultFrameInset: Float { 8.0 }
+
+    private static var defaultSidebarGripLabel: String { "Resize sidebar" }
+    private static var defaultInspectorGripLabel: String { "Resize inspector" }
 
     private struct PaneConfig {
-        var keyPath: WritableKeyPath<State, PaneState>
+        var update: (inout State, (inout PaneState) -> Void) -> Void
         var state: PaneState
         var builder: (State) -> El<State>
     }
@@ -1017,12 +1172,18 @@ public struct SplitView<State> {
     private var titlebarInsetValue: ChromeInsets = ChromeInsets()
     private var showSidebarToggle: Bool = true
     private var sidebarToggleSpec: SidebarToggle<State> = SidebarToggle<State>()
-    private var frameInsetValue: Float = 0
+    private var frameInsetOverride: Float? = nil
+    private var flatMainValue: Bool = false
     private var toolbarInPanelValue: Bool = false
     private var sidebarPaddingValue: Float = 0
     private var paneMotionValue: PaneMotion = .slide
     private var sidebarPeekValue: SidebarPeek = .off
     private var reducedMotionValue: Bool = false
+    private var gripTabStopValue: Bool = false
+    private var gripFineStep: Float = SplitView<State>.gripStep
+    private var gripCoarseStepValue: Float = SplitView<State>.gripCoarseStep
+    private var sidebarGripLabelOverride: String? = nil
+    private var inspectorGripLabelOverride: String? = nil
 
     public init(
         key: String = "split-view",
@@ -1037,9 +1198,27 @@ public struct SplitView<State> {
         current state: PaneState,
         build: @escaping (State) -> El<State>
     ) -> Self {
+        sidebar(current: state, update: { s, body in body(&s[keyPath: keyPath]) }, build: build)
+    }
+
+    /// Closure-backed leading sidebar pane (`SplitView::sidebar`, `#2376`).
+    public func sidebar(
+        current state: PaneState,
+        update: @escaping (inout State, (inout PaneState) -> Void) -> Void,
+        build: @escaping (State) -> El<State>
+    ) -> Self {
         var c = self
-        c.sidebarCfg = PaneConfig(keyPath: keyPath, state: state, builder: build)
+        c.sidebarCfg = PaneConfig(update: update, state: state, builder: build)
         return c
+    }
+
+    /// Closure-backed leading sidebar pane with pre-built content (`SplitView::sidebar`, `#2376`).
+    public func sidebar(
+        current state: PaneState,
+        update: @escaping (inout State, (inout PaneState) -> Void) -> Void,
+        content: El<State>
+    ) -> Self {
+        sidebar(current: state, update: update, build: { _ in content })
     }
 
     public func inspector(
@@ -1047,9 +1226,27 @@ public struct SplitView<State> {
         current state: PaneState,
         build: @escaping (State) -> El<State>
     ) -> Self {
+        inspector(current: state, update: { s, body in body(&s[keyPath: keyPath]) }, build: build)
+    }
+
+    /// Closure-backed trailing inspector pane (`SplitView::inspector`, `#2376`).
+    public func inspector(
+        current state: PaneState,
+        update: @escaping (inout State, (inout PaneState) -> Void) -> Void,
+        build: @escaping (State) -> El<State>
+    ) -> Self {
         var c = self
-        c.inspectorCfg = PaneConfig(keyPath: keyPath, state: state, builder: build)
+        c.inspectorCfg = PaneConfig(update: update, state: state, builder: build)
         return c
+    }
+
+    /// Closure-backed trailing inspector pane with pre-built content (`SplitView::inspector`, `#2376`).
+    public func inspector(
+        current state: PaneState,
+        update: @escaping (inout State, (inout PaneState) -> Void) -> Void,
+        content: El<State>
+    ) -> Self {
+        inspector(current: state, update: update, build: { _ in content })
     }
 
     public func toolbar(_ element: El<State>?) -> Self { var c = self; c.toolbarEl = element; c.toolbarBuilder = nil; return c }
@@ -1063,49 +1260,154 @@ public struct SplitView<State> {
         c.sidebarToggleSpec = toggle
         return c
     }
-    public func frameInset(_ inset: Float) -> Self { var c = self; c.frameInsetValue = max(0, inset); return c }
+    public func frameInset(_ inset: Float) -> Self { var c = self; c.frameInsetOverride = max(0, inset); return c }
+
+    /// Draws the main pane flat instead of as a rounded, bordered card: omits its corner radius
+    /// and rounded clip, defaults `frameInset` to `0.0` unless set explicitly, and draws 1-point
+    /// hairlines only on edges meeting an open pane or an outer toolbar band (`SplitView::flat_main`, `#1898`).
+    public func flatMain(_ on: Bool = true) -> Self {
+        var c = self
+        c.flatMainValue = on
+        return c
+    }
+
     public func toolbarInPanel(_ inside: Bool = true) -> Self { var c = self; c.toolbarInPanelValue = inside; return c }
     public func sidebarPadding(_ pad: Float) -> Self { var c = self; c.sidebarPaddingValue = max(0, pad); return c }
     public func paneMotion(_ motion: PaneMotion) -> Self { var c = self; c.paneMotionValue = motion; return c }
     public func sidebarPeek(_ peek: SidebarPeek) -> Self { var c = self; c.sidebarPeekValue = peek; return c }
     public func reducedMotion(_ reduced: Bool) -> Self { var c = self; c.reducedMotionValue = reduced; return c }
 
+    /// Makes the sidebar and inspector resize grips keyboard Tab stops with a visible focus ring
+    /// and Left/Right/Shift+Left/Right/Home/End/Enter/Space resizing (`SplitView::grip_tab_stop`, `#2752`).
+    public func gripTabStop(_ on: Bool = true) -> Self {
+        var c = self
+        c.gripTabStopValue = on
+        return c
+    }
+
+    /// Points a focused grip resizes a pane by on plain (`fine`) and Shift-modified (`coarse`)
+    /// Left/Right arrows, and the step reported for assistive technology (`fine`). Non-finite or
+    /// non-positive `fine` falls back to `8.0`; non-finite or non-positive `coarse` falls back
+    /// to `fine` (`SplitView::grip_step`, `#2752`).
+    public func gripStep(_ fine: Float, _ coarse: Float) -> Self {
+        var c = self
+        let resolvedFine = (fine.isFinite && fine > 0) ? fine : Self.gripStep
+        let resolvedCoarse = (coarse.isFinite && coarse > 0) ? coarse : resolvedFine
+        c.gripFineStep = resolvedFine
+        c.gripCoarseStepValue = resolvedCoarse
+        return c
+    }
+
+    /// Accessible names for the sidebar and inspector resize grips, replacing
+    /// `"Resize sidebar"` and `"Resize inspector"`. Blank strings keep defaults (`SplitView::grip_labels`, `#2752`).
+    public func gripLabels(_ sidebar: String, _ inspector: String) -> Self {
+        var c = self
+        let trimmedSidebar = sidebar.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInspector = inspector.trimmingCharacters(in: .whitespacesAndNewlines)
+        c.sidebarGripLabelOverride = trimmedSidebar.isEmpty ? nil : sidebar
+        c.inspectorGripLabelOverride = trimmedInspector.isEmpty ? nil : inspector
+        return c
+    }
+
+    private var effectiveFrameInset: Float {
+        frameInsetOverride ?? (flatMainValue ? 0.0 : Self.defaultFrameInset)
+    }
+
     public func build(_ state: State, kit k: Kit) -> El<State> {
         let sharedWidth = sidebarCfg?.state.width ?? inspectorCfg?.state.width ?? 0
         let sharedSpring = paneSpring(for: sharedWidth, kit: k)
+        let frame = effectiveFrameInset
+        let toggleSide = sidebarToggleSpec.sideLength(for: k)
         let sidebarToggleEl = buildSidebarToggle(kit: k)
-        let mainCol = buildMainColumn(state, kit: k, sidebarToggleEl: sidebarToggleEl, sharedSpring: sharedSpring)
+        let mainCol = buildMainColumn(
+            state,
+            kit: k,
+            frame: frame,
+            toggleSide: toggleSide,
+            sidebarToggleEl: sidebarToggleEl,
+            sharedSpring: sharedSpring
+        )
         var rootRow: El<State> = row().key(keyId).sizeFull().bg(k.c.layer01).animate(sharedSpring ?? .none)
         if let sidebarCfg {
-            appendSidebarChildren(to: &rootRow, state: state, kit: k, cfg: sidebarCfg, toggleEl: sidebarToggleEl, sharedSpring: sharedSpring)
+            appendSidebarChildren(
+                to: &rootRow,
+                state: state,
+                kit: k,
+                frame: frame,
+                toggleSide: toggleSide,
+                cfg: sidebarCfg,
+                toggleEl: sidebarToggleEl,
+                sharedSpring: sharedSpring
+            )
         }
         rootRow = rootRow.child(mainCol)
         if let inspectorCfg {
             appendInspectorChildren(to: &rootRow, state: state, kit: k, cfg: inspectorCfg, sharedSpring: sharedSpring)
         }
-        if sidebarCfg?.state.isResizing == true || sidebarCfg?.state.isPeeking == true || inspectorCfg?.state.isResizing == true {
-            let sbKp = sidebarCfg?.keyPath
-            let insKp = inspectorCfg?.keyPath
-            rootRow = rootRow
-                .onWindowFocus { s, focused, _ in
-                    if !focused {
-                        if let sbKp {
-                            s[keyPath: sbKp].loseGrip()
-                            s[keyPath: sbKp].endPeek()
-                        }
-                        if let insKp {
-                            s[keyPath: insKp].loseGrip()
-                        }
+        // When open with `!isInHeader`, mount the sidebar toggle overlay at the end of rootRow so it
+        // remains accessible in both states without displacing initial Tab focus into sidebar/main.
+        if let sidebarCfg, !sidebarCfg.state.isCollapsed, showSidebarToggle, !sidebarToggleSpec.isInHeader, let toggleBtn = sidebarToggleEl {
+            let leadPad = max(
+                0,
+                titlebarInsetValue.leading > 0
+                    ? titlebarInsetValue.leading + sidebarToggleSpec.pastLightsOffset
+                    : sidebarToggleSpec.edgeOffset
+            )
+            let toggleY = max(8, titlebarInsetValue.top + (Toolbar<State>.height - toggleSide) * 0.5)
+            rootRow = rootRow.child(
+                el()
+                    .key("\(keyId)-toggle-open")
+                    .pin(top: toggleY, left: max(8, leadPad))
+                    .z(30)
+                    .child(toggleBtn)
+            )
+        }
+        let sbResizing = sidebarCfg?.state.isResizing == true
+        let insResizing = inspectorCfg?.state.isResizing == true
+        let sbPeeking = sidebarCfg?.state.isPeeking == true
+        if sbResizing || insResizing || sbPeeking {
+            let sbUpdate = sidebarCfg?.update
+            let insUpdate = inspectorCfg?.update
+            rootRow = rootRow.onWindowFocus { s, focused, tx in
+                if focused {
+                    tx.liveOnly()
+                    return
+                }
+                var changed = false
+                if let sbUpdate {
+                    sbUpdate(&s) { p in
+                        if p.blurClear() { changed = true }
                     }
                 }
-                .onPointerMove { s, press, _ in
-                    if let sbKp, s[keyPath: sbKp].isResizing {
-                        _ = s[keyPath: sbKp].pointerGrip(movedTo: press.window)
-                    }
-                    if let insKp, s[keyPath: insKp].isResizing {
-                        _ = s[keyPath: insKp].pointerGrip(movedTo: press.window)
+                if let insUpdate {
+                    insUpdate(&s) { p in
+                        if p.blurClear() { changed = true }
                     }
                 }
+                if !changed {
+                    tx.liveOnly()
+                }
+            }
+            // Only observe uncaptured pointer moves while a resize grip is held (`#2357`):
+            // a peeking sidebar must not commit on every pointer move.
+            if sbResizing || insResizing {
+                rootRow = rootRow.onPointerMoveLocal { s, press, tx in
+                    var changed = false
+                    if sbResizing, let sbUpdate {
+                        sbUpdate(&s) { p in
+                            if p.pointerGrip(movedTo: press.window) { changed = true }
+                        }
+                    }
+                    if insResizing, let insUpdate {
+                        insUpdate(&s) { p in
+                            if p.pointerGrip(movedTo: press.window) { changed = true }
+                        }
+                    }
+                    if !changed {
+                        tx.liveOnly()
+                    }
+                }
+            }
         }
         return rootRow
     }
@@ -1124,41 +1426,112 @@ public struct SplitView<State> {
 
     @inline(never)
     private func buildGrip(key gripKey: String, cfg: PaneConfig, positiveGrows: Bool, kit k: Kit) -> El<State> {
-        let keyPath = cfg.keyPath
+        let update = cfg.update
         let isActive = cfg.state.isResizing
+        let sign: Float = positiveGrows ? 1.0 : -1.0
+        let fine = gripFineStep
+        let coarse = gripCoarseStepValue
+        let gripLabel = positiveGrows
+            ? (sidebarGripLabelOverride ?? Self.defaultSidebarGripLabel)
+            : (inspectorGripLabelOverride ?? Self.defaultInspectorGripLabel)
+
         var handle: El<State> = col()
             .key(gripKey)
             .role(.splitter)
-            .label(positiveGrows ? "Resize sidebar" : "Resize inspector")
+            .label(gripLabel)
             .rangeValue(cfg.state.width, min: cfg.state.minWidth, max: cfg.state.maxWidth)
-            .rangeStep(Self.gripStep)
+            .rangeStep(fine)
             .w(Self.gripWidth)
             .hFull()
             .center()
             .gap(Self.gripStep - 2)
+            .cursor(.resizeColumn)
             .bg(.transparent)
             .borderSides(
                 right: positiveGrows ? 0 : 1.0,
                 left: positiveGrows ? 1.0 : 0,
                 color: k.c.borderMuted
             )
-            .onPointerDown { s, press, _ in
-                guard press.button == .primary else { return }
-                s[keyPath: keyPath].pressGrip(at: press.window)
-            }
-            .onDrag { s, drag, _ in
-                s[keyPath: keyPath].dragGrip(deltaX: drag.delta.x, at: drag.window, positiveGrows: positiveGrows)
-            }
-            .onDragEnd { s, cancelled, _ in
-                if cancelled {
-                    s[keyPath: keyPath].cancelResize()
-                } else {
-                    s[keyPath: keyPath].releaseGrip()
+            .onDrag { s, drag, tx in
+                switch drag.phase {
+                case .down:
+                    update(&s) { p in p.pressGrip(at: drag.window) }
+                case .move:
+                    var changed = false
+                    update(&s) { p in
+                        changed = p.dragGrip(at: drag.window, travel: sign * drag.delta.x)
+                    }
+                    if changed {
+                        tx.instant()
+                    } else {
+                        tx.liveOnly()
+                    }
+                case .up:
+                    update(&s) { p in
+                        if drag.isCancelled {
+                            p.cancelResize()
+                        } else {
+                            p.releaseGrip()
+                        }
+                    }
                 }
             }
             .onDoubleClick { s, _ in
-                s[keyPath: keyPath].resetWidth()
+                update(&s) { p in p.resetWidth() }
             }
+            .onStep { s, steps, _ in
+                update(&s) { p in p.setWidth(p.width + Float(steps) * fine) }
+            }
+            .onSetValue { s, value, _ in
+                update(&s) { p in p.setWidth(Float(value)) }
+            }
+
+        if gripTabStopValue {
+            handle = handle
+                .focusable(true)
+                .focusRing(2.0, offset: -2.0, k.c.borderFocus)
+                .onKey { s, ev, tx in
+                    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+                        return false
+                    }
+                    var before: Float = 0
+                    var after: Float = 0
+                    var handled = true
+                    let isRepeat = tx.keyRepeat()
+                    let isRtl = tx.keyDirection() == .rtl
+                    update(&s) { p in
+                        before = p.width
+                        switch ev.key {
+                        case .arrowLeft, .arrowRight:
+                            let amount = ev.mods.shift ? coarse : fine
+                            let dir: Float = (ev.key == .arrowRight) ? 1.0 : -1.0
+                            let visualSign: Float = isRtl ? -sign : sign
+                            p.setWidth(before + dir * visualSign * amount)
+                        case .home where !ev.mods.shift:
+                            p.resetWidth()
+                        case .end where !ev.mods.shift:
+                            p.setWidth(p.maxWidth)
+                        case .enter where !ev.mods.shift:
+                            if !isRepeat { p.resetWidth() }
+                        case .space where !ev.mods.shift:
+                            if !isRepeat { p.resetWidth() }
+                        case .text(let t) where !ev.mods.shift && t == " ":
+                            if !isRepeat { p.resetWidth() }
+                        default:
+                            handled = false
+                        }
+                        after = p.width
+                    }
+                    guard handled else { return false }
+                    if after == before {
+                        tx.liveOnly()
+                    }
+                    return true
+                }
+        } else {
+            handle = handle.focusable(false)
+        }
+
         let dotAlpha: Float = isActive ? 0.55 : Self.dotFade
         for _ in 0..<3 {
             handle = handle.child(el().w(2).h(2).rounded(1).bg(k.c.textMuted.alpha(dotAlpha)).a11yHidden())
@@ -1169,9 +1542,10 @@ public struct SplitView<State> {
     @inline(never)
     private func buildSidebarToggle(kit k: Kit) -> El<State>? {
         guard let cfg = sidebarCfg, showSidebarToggle else { return nil }
-        var toggleBtn = SidebarToggle<State>(
+        let update = cfg.update
+        var toggleSpec = SidebarToggle<State>(
             key: "\(keyId)-sidebar-toggle",
-            keyPath: cfg.keyPath
+            onToggle: { s, _ in update(&s) { $0.toggle() } }
         )
         .open(!cfg.state.isCollapsed)
         .size(sidebarToggleSpec.controlSize)
@@ -1181,30 +1555,65 @@ public struct SplitView<State> {
         .inHeader(sidebarToggleSpec.isInHeader)
         .unread(sidebarToggleSpec.hasUnread)
         .shortcut(sidebarToggleSpec.shortcutHint)
-        .build(k)
+        if sidebarToggleSpec.showLabelOverride != nil || sidebarToggleSpec.hideLabelOverride != nil {
+            toggleSpec = toggleSpec.labels(
+                sidebarToggleSpec.showLabelOverride ?? "",
+                sidebarToggleSpec.hideLabelOverride ?? ""
+            )
+        }
+        var toggleBtn = toggleSpec.build(k)
+        let isPeeking = cfg.state.isPeeking
         if sidebarPeekValue.isEnabled && cfg.state.isCollapsed {
-            let sbKp = cfg.keyPath
-            toggleBtn = toggleBtn
-                .hoverDelays(sidebarPeekValue.toggleDelaySeconds, 0)
-                .onHover { s, hovering, _ in
-                    if hovering {
-                        s[keyPath: sbKp].peek()
+            if isPeeking {
+                toggleBtn = toggleBtn
+                    .hoverDelays(0, sidebarPeekValue.holdGraceSeconds)
+                    .onHover { s, hovering, tx in
+                        var ended = false
+                        update(&s) { p in
+                            ended = p.peekHover(zone: PaneState.peekToggle, inside: hovering)
+                        }
+                        if !ended {
+                            tx.liveOnly()
+                        }
                     }
-                }
+            } else {
+                toggleBtn = toggleBtn
+                    .hoverDelays(sidebarPeekValue.toggleDelaySeconds, 0)
+                    .onHover { s, hovering, tx in
+                        if hovering {
+                            update(&s) { p in p.peekFrom(PaneState.peekToggle) }
+                        } else {
+                            tx.liveOnly()
+                        }
+                    }
+            }
+        }
+        if isPeeking || cfg.state.fromPeek || cfg.state.peekPhase == .left {
+            toggleBtn = toggleBtn.raise()
         }
         return toggleBtn
     }
 
     @inline(never)
-    private func buildMainColumn(_ state: State, kit k: Kit, sidebarToggleEl: El<State>?, sharedSpring: Spring?) -> El<State> {
+    private func buildMainColumn(
+        _ state: State,
+        kit k: Kit,
+        frame: Float,
+        toggleSide: Float,
+        sidebarToggleEl: El<State>?,
+        sharedSpring: Spring?
+    ) -> El<State> {
         var mainCol: El<State> = col().key("\(keyId)-main").role(.main).grow(1).minW(0).hFull()
         if let sharedSpring {
             mainCol = mainCol.animateLayout(sharedSpring)
         }
+        let sidebarOpen = sidebarCfg?.state.isOpen == true
+        let inspectorOpen = inspectorCfg?.state.isOpen == true
+        let hasToolbar = toolbarEl != nil || toolbarBuilder != nil
         let leadPad = max(
             0,
             (titlebarInsetValue.leading > 0 ? titlebarInsetValue.leading + sidebarToggleSpec.pastLightsOffset : sidebarToggleSpec.edgeOffset)
-                - (toolbarInPanelValue ? frameInsetValue : 0)
+                - (toolbarInPanelValue ? frame : 0)
         )
         var effectiveToolbar: El<State>? = toolbarEl
         if effectiveToolbar == nil, var builder = toolbarBuilder {
@@ -1233,9 +1642,9 @@ public struct SplitView<State> {
             } else {
                 floatingToggle = el()
                     .key("\(keyId)-toggle-float")
-                    .absolute(
-                        x: max(8, leadPad),
-                        y: max(8, titlebarInsetValue.top + (Toolbar<State>.height - sidebarToggleSpec.sideLength) * 0.5)
+                    .pin(
+                        top: max(8, titlebarInsetValue.top + (Toolbar<State>.height - toggleSide) * 0.5),
+                        left: max(8, leadPad)
                     )
                     .z(30)
                     .child(toggleBtn)
@@ -1248,31 +1657,51 @@ public struct SplitView<State> {
             mainCol = mainCol.child(effectiveToolbar)
         }
         let bodyEl: El<State> = el().key("\(keyId)-content").grow(1).minH(0).wFull().child(contentBuilder(state))
-        if let effectiveToolbar, toolbarInPanelValue {
-            var panel: El<State> = col()
-                .key("\(keyId)-panel")
-                .sizeFull()
-                .rounded(k.radius.lg)
-                .bg(k.c.page)
-                .border(1.0, k.c.borderMuted)
-                .clip(true)
-                .child(effectiveToolbar)
-                .child(bodyEl)
-            if let sharedSpring {
-                panel = panel.animateLayout(sharedSpring)
-            }
-            mainCol = mainCol
-                .pt(frameInsetValue)
-                .pb(frameInsetValue)
-                .pl(sidebarCfg?.state.isOpen == true ? 0 : frameInsetValue)
-                .pr(inspectorCfg?.state.isOpen == true ? 0 : frameInsetValue)
-                .child(panel)
-            if frameInsetValue > 0 {
-                mainCol = mainCol.windowDrag()
+
+        var panel: El<State> = col()
+            .key("\(keyId)-panel")
+            .sizeFull()
+            .bg(k.c.bgBase)
+        if flatMainValue {
+            let topBorder: Float = (!toolbarInPanelValue && hasToolbar) ? 1.0 : 0.0
+            let rightBorder: Float = inspectorOpen ? 1.0 : 0.0
+            let leftBorder: Float = sidebarOpen ? 1.0 : 0.0
+            if topBorder > 0 || rightBorder > 0 || leftBorder > 0 {
+                panel = panel.borderSides(top: topBorder, right: rightBorder, bottom: 0, left: leftBorder, color: k.c.borderMuted)
             }
         } else {
-            mainCol = mainCol.child(bodyEl)
+            panel = panel
+                .rounded(k.radius.lg)
+                .border(1.0, k.c.borderMuted)
+                .clipRounded(k.radius.lg)
         }
+        if let effectiveToolbar, toolbarInPanelValue {
+            panel = panel.child(effectiveToolbar)
+        }
+        panel = panel.child(bodyEl)
+        if let sharedSpring {
+            panel = panel.animateLayout(sharedSpring)
+        }
+
+        if toolbarInPanelValue && frame > 0 {
+            mainCol = mainCol.child(el().key("\(keyId)-titlebar-strip").wFull().h(frame).windowDrag())
+        }
+        let leftInset: Float = sidebarOpen ? 0 : frame
+        let rightInset: Float = inspectorOpen ? 0 : frame
+        var panelWrap: El<State> = el()
+            .key("\(keyId)-panel-wrap")
+            .grow(1)
+            .minH(0)
+            .wFull()
+            .pl(leftInset)
+            .pr(rightInset)
+            .pb(frame)
+            .child(panel)
+        if let sharedSpring {
+            panelWrap = panelWrap.animateLayout(sharedSpring)
+        }
+        mainCol = mainCol.child(panelWrap)
+
         if let floatingToggle {
             mainCol = mainCol.child(floatingToggle)
         }
@@ -1284,6 +1713,8 @@ public struct SplitView<State> {
         to rootRow: inout El<State>,
         state: State,
         kit k: Kit,
+        frame: Float,
+        toggleSide: Float,
         cfg sidebarCfg: PaneConfig,
         toggleEl sidebarToggleEl: El<State>?,
         sharedSpring sbSpring: Spring?
@@ -1353,7 +1784,7 @@ public struct SplitView<State> {
             sbPane = sbPane.child(
                 row()
                     .key("\(keyId)-sidebar-toggle-slot")
-                    .pin(top: max(8, titlebarInsetValue.top + (Toolbar<State>.height - sidebarToggleSpec.sideLength) * 0.5), right: max(8, sidebarPaddingValue))
+                    .pin(top: max(8, titlebarInsetValue.top + (Toolbar<State>.height - toggleSide) * 0.5), right: max(8, sidebarPaddingValue))
                     .child(toggleBtn)
             )
         }
@@ -1361,12 +1792,11 @@ public struct SplitView<State> {
             let grip = buildGrip(key: "\(keyId)-sidebar-grip", cfg: sidebarCfg, positiveGrows: true, kit: k)
                 .pin(top: 0, right: 0, bottom: 0)
                 .z(30)
-                .focusable(false)
             sbPane = sbPane.child(grip)
         }
         rootRow = rootRow.child(sbPane)
         if sbW <= 0 && sidebarPeekValue.isEnabled {
-            appendSidebarPeek(to: &rootRow, state: state, kit: k, cfg: sidebarCfg, sbSpring: sbSpring)
+            appendSidebarPeek(to: &rootRow, state: state, kit: k, frame: frame, cfg: sidebarCfg, sbSpring: sbSpring)
         }
     }
 
@@ -1375,23 +1805,27 @@ public struct SplitView<State> {
         to rootRow: inout El<State>,
         state: State,
         kit k: Kit,
+        frame: Float,
         cfg sidebarCfg: PaneConfig,
         sbSpring: Spring?
     ) {
         let pane = sidebarCfg.state
-        let sbKeyPath = sidebarCfg.keyPath
-        let edgeTop = sidebarPeekValue.belowY ?? max(titlebarInsetValue.top, frameInsetValue + Toolbar<State>.height)
+        let update = sidebarCfg.update
+        let edgeTop = sidebarPeekValue.belowY ?? max(titlebarInsetValue.top, frame + Toolbar<State>.height)
         if !pane.isPeeking {
+            guard !pane.isResizing else { return }
             let edgeTrigger: El<State> = el()
                 .key("\(keyId)-peek-edge")
                 .a11yHidden()
                 .pin(top: edgeTop, bottom: 0, left: 0)
-                .w(sidebarPeekValue.edgeWidth)
+                .w(frame + sidebarPeekValue.edgeWidth)
                 .z(34)
                 .hoverDelays(sidebarPeekValue.edgeDelaySeconds, 0)
-                .onHover { s, hovering, _ in
+                .onHover { s, hovering, tx in
                     if hovering {
-                        s[keyPath: sbKeyPath].peek()
+                        update(&s) { p in p.peekFrom(0) }
+                    } else {
+                        tx.liveOnly()
                     }
                 }
             rootRow = rootRow.child(edgeTrigger)
@@ -1404,18 +1838,21 @@ public struct SplitView<State> {
             .w(pane.width + sidebarPeekValue.holdMargin)
             .z(34)
             .hoverDelays(0, sidebarPeekValue.holdGraceSeconds)
-            .onHover { s, hovering, _ in
-                if !hovering {
-                    s[keyPath: sbKeyPath].endPeek()
+            .onHover { s, hovering, tx in
+                var ended = false
+                update(&s) { p in
+                    ended = p.peekHover(zone: PaneState.peekHold, inside: hovering)
                 }
-            }
-            .onWindowFocus { s, focused, _ in
-                if !focused {
-                    s[keyPath: sbKeyPath].endPeek()
+                if !ended {
+                    tx.liveOnly()
                 }
             }
         rootRow = rootRow.child(holdZone)
-        let peekSurface: El<State> = el()
+
+        let effectivePeekSpring = sidebarPeekValue.springOverride ?? k.motion.control
+        let reducedFade = sidebarPeekValue.reducedFade(for: effectivePeekSpring)
+
+        var peekSurface: El<State> = el()
             .key("\(keyId)-pane-surface")
             .pin(top: 0, right: 0, bottom: 0, left: 0)
             .bg(k.c.layer01)
@@ -1432,20 +1869,41 @@ public struct SplitView<State> {
             .shadows(k.shadowLayers(k.elevation.overlay))
             .z(35)
             .clip(true)
+            .hoverDelays(0, sidebarPeekValue.holdGraceSeconds)
+            .onHover { s, hovering, tx in
+                var ended = false
+                update(&s) { p in
+                    ended = p.peekHover(zone: PaneState.peekPane, inside: hovering)
+                }
+                if !ended {
+                    tx.liveOnly()
+                }
+            }
             .onKey { s, ev, _ in
                 if ev.key == .escape {
-                    s[keyPath: sbKeyPath].endPeek()
+                    update(&s) { p in p.endPeek() }
                     return true
                 }
                 return false
             }
-            .child(peekSurface)
-            .child(sidebarCfg.builder(state))
-        if reducedMotionValue && sidebarPeekValue.reducedFadeSeconds > 0 {
-            peekDrawer = peekDrawer.transition(.opacity)
-        } else if let peekSpring = reducedMotionValue ? nil : (sidebarPeekValue.springOverride ?? sbSpring) {
+
+        if reducedMotionValue {
+            if reducedFade > 0 {
+                let fadeAnim = Anim<Float>.tween(duration: reducedFade, easing: .easeInOut)
+                peekSurface = peekSurface.animateOpacity(fadeAnim)
+                peekDrawer = peekDrawer.transition(.opacity).animateOpacity(fadeAnim)
+            } else {
+                peekSurface = peekSurface.opacityMotion(Anim<Float>.instant)
+                peekDrawer = peekDrawer.opacityMotion(Anim<Float>.instant)
+            }
+        } else if let peekSpring = sidebarPeekValue.springOverride ?? sbSpring,
+                  peekSpring != Spring.none && peekSpring.duration > 0 {
             peekDrawer = peekDrawer.animateLayout(peekSpring)
         }
+
+        peekDrawer = peekDrawer
+            .child(peekSurface)
+            .child(sidebarCfg.builder(state))
         rootRow = rootRow.child(peekDrawer)
     }
 
@@ -1498,180 +1956,8 @@ public struct SplitView<State> {
             let grip = buildGrip(key: "\(keyId)-inspector-grip", cfg: inspectorCfg, positiveGrows: false, kit: k)
                 .pin(top: 0, bottom: 0, left: 0)
                 .z(30)
-                .focusable(false)
             insPane = insPane.child(grip)
         }
         rootRow = rootRow.child(insPane)
-    }
-}
-
-/// Centered / padded workspace page frame (`rune_kit::shell::Page`), also supporting
-/// `SplitView`-matched toolbar/chrome framing (`init(key:content:)`, `.title`, `.toolbarInPanel`).
-public struct Page<State> {
-    private var keyId: String
-    private var maxW: Float?
-    private var pad: Float = 24.0
-    private var gapVal: Float = 20.0
-    private var scrollable: Bool = true
-    private var headerEl: El<State>?
-    private var childrenEls: [El<State>] = []
-    private var shellToolbar: Toolbar<State>?
-    private var titlebarInsetValue: Float = 0
-    private var pastLightsOffset: Float = 8.0
-    private var edgeOffset: Float = 12.0
-    private var frameInsetValue: Float = 8.0
-    private var toolbarInPanelValue: Bool = false
-    private var usesShellFrame: Bool = false
-
-    public init(key: String = "page") {
-        self.keyId = key
-    }
-
-    public init(key: String = "page", content: El<State>) {
-        self.keyId = key
-        self.childrenEls = [content]
-        self.usesShellFrame = true
-    }
-
-    public func maxWidth(_ value: Float) -> Self { var c = self; c.maxW = max(1, value); return c }
-    public func padding(_ value: Float) -> Self { var c = self; c.pad = max(0, value); return c }
-    public func gap(_ value: Float) -> Self { var c = self; c.gapVal = max(0, value); return c }
-    public func scrollable(_ enabled: Bool) -> Self { var c = self; c.scrollable = enabled; return c }
-    public func header(_ element: El<State>?) -> Self { var c = self; c.headerEl = element; return c }
-    public func child(_ element: El<State>) -> Self { var c = self; c.childrenEls.append(element); return c }
-    public func children(_ elements: [El<State>]) -> Self { var c = self; c.childrenEls.append(contentsOf: elements); return c }
-
-    public func title(_ value: String) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.shellToolbar = (c.shellToolbar ?? Toolbar<State>(key: "\(keyId)-toolbar")).title(value)
-        return c
-    }
-
-    public func center(_ element: El<State>) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.shellToolbar = (c.shellToolbar ?? Toolbar<State>(key: "\(keyId)-toolbar")).center(element)
-        return c
-    }
-
-    public func leading(_ element: El<State>) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.shellToolbar = (c.shellToolbar ?? Toolbar<State>(key: "\(keyId)-toolbar")).leading(element)
-        return c
-    }
-
-    public func trailing(_ element: El<State>) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.shellToolbar = (c.shellToolbar ?? Toolbar<State>(key: "\(keyId)-toolbar")).trailing(element)
-        return c
-    }
-
-    public func toolbar(_ bar: Toolbar<State>) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.shellToolbar = bar
-        return c
-    }
-
-    public func titlebarInset(_ points: Float) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.titlebarInsetValue = max(0, points)
-        return c
-    }
-
-    public func pastLights(_ pastLights: Float, edge: Float) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.pastLightsOffset = max(0, pastLights)
-        c.edgeOffset = max(0, edge)
-        return c
-    }
-
-    public func frameInset(_ points: Float) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.frameInsetValue = max(0, points)
-        return c
-    }
-
-    public func toolbarInPanel(_ inside: Bool = true) -> Self {
-        var c = self
-        c.usesShellFrame = true
-        c.toolbarInPanelValue = inside
-        return c
-    }
-
-    public func build(_ k: Kit) -> El<State> {
-        if usesShellFrame {
-            let clearX = titlebarInsetValue > 0 ? titlebarInsetValue + pastLightsOffset : edgeOffset
-            let tbPad = toolbarInPanelValue ? max(0, clearX - frameInsetValue) : clearX
-            let bar = (shellToolbar ?? Toolbar<State>(key: "\(keyId)-toolbar"))
-                .inset(leading: max(0, tbPad - 12))
-                .build(k)
-            let bodyContent: El<State> = childrenEls.count == 1
-                ? childrenEls[0]
-                : col().key("\(keyId)-content").sizeFull().children(childrenEls)
-            if toolbarInPanelValue {
-                let panel = col()
-                    .key("\(keyId)-main-pane")
-                    .role(.main)
-                    .sizeFull()
-                    .rounded(k.radius.lg)
-                    .bg(k.c.bgBase)
-                    .border(1.0, k.c.borderMuted)
-                    .clip(true)
-                    .child(bar)
-                    .child(el().key("\(keyId)-body").grow(1).minH(0).wFull().child(bodyContent))
-                return col()
-                    .key(keyId)
-                    .sizeFull()
-                    .bg(k.c.bgDeep)
-                    .child(el().key("\(keyId)-titlebar-strip").wFull().h(frameInsetValue).windowDrag())
-                    .child(el().grow(1).minH(0).wFull().px(frameInsetValue).pb(frameInsetValue).child(panel))
-            } else {
-                let panel = col()
-                    .key("\(keyId)-main-pane")
-                    .role(.main)
-                    .sizeFull()
-                    .rounded(k.radius.lg)
-                    .bg(k.c.bgBase)
-                    .border(1.0, k.c.borderMuted)
-                    .clip(true)
-                    .child(bodyContent)
-                return col()
-                    .key(keyId)
-                    .sizeFull()
-                    .bg(k.c.bgDeep)
-                    .child(bar)
-                    .child(el().grow(1).minH(0).wFull().px(frameInsetValue).pb(frameInsetValue).child(panel))
-            }
-        }
-
-        var inner: El<State> = col()
-            .key("\(keyId)-inner")
-            .wFull()
-            .gap(gapVal)
-            .p(pad)
-        if let maxW {
-            inner = inner.maxW(maxW)
-        }
-        if let headerEl {
-            inner = inner.child(headerEl)
-        }
-        inner = inner.children(childrenEls)
-
-        var outer: El<State> = col()
-            .key(keyId)
-            .sizeFull()
-            .itemsCenter()
-            .bg(k.c.page)
-        if scrollable {
-            outer = outer.scroll()
-        }
-        return outer.child(inner)
     }
 }

@@ -34,7 +34,7 @@ public enum Align: String, Sendable, Hashable {
     }
 }
 
-/// Where an overlay sits relative to its trigger (`rune_kit::Placement`).
+/// Where an overlay sits relative to its trigger (Kobalte/Floating UI's 12 placements, `rune_kit::Placement`).
 public enum Placement: String, Sendable, Hashable {
     case top
     case topStart
@@ -43,8 +43,11 @@ public enum Placement: String, Sendable, Hashable {
     case bottomStart
     case bottomEnd
     case left
+    case leftStart
+    case leftEnd
     case right
     case rightStart
+    case rightEnd
 
     public func split() -> (Side, Align) {
         switch self {
@@ -55,13 +58,39 @@ public enum Placement: String, Sendable, Hashable {
         case .bottomStart: (.bottom, .start)
         case .bottomEnd: (.bottom, .end)
         case .left: (.left, .center)
+        case .leftStart: (.left, .start)
+        case .leftEnd: (.left, .end)
         case .right: (.right, .center)
         case .rightStart: (.right, .start)
+        case .rightEnd: (.right, .end)
+        }
+    }
+
+    public static func from(side: Side, align: Align) -> Placement {
+        switch (side, align) {
+        case (.top, .center): .top
+        case (.top, .start): .topStart
+        case (.top, .end): .topEnd
+        case (.bottom, .center): .bottom
+        case (.bottom, .start): .bottomStart
+        case (.bottom, .end): .bottomEnd
+        case (.left, .center): .left
+        case (.left, .start): .leftStart
+        case (.left, .end): .leftEnd
+        case (.right, .center): .right
+        case (.right, .start): .rightStart
+        case (.right, .end): .rightEnd
         }
     }
 }
 
-/// Building blocks for anchored surfaces (`rune_kit::popover`).
+/// Sanitize a non-negative finite float (matching `tokens::metrics::non_neg`).
+@inline(__always)
+internal func overlayNonNeg(_ v: Float) -> Float {
+    (v.isFinite && v > 0.0) ? v : 0.0
+}
+
+/// Building blocks for anchored surfaces (`rune_kit::popover` & `rune_kit::overlay`).
 public enum PopoverAnchor {
     public static let viewportMargin: Float = 8.0
 
@@ -92,117 +121,222 @@ public enum PopoverAnchor {
     ) -> [Float] {
         guard trigger.count >= 4 else { return [0, 0, size.0, size.1] }
         let (side, align) = placement.split()
-        let (w, h) = size
-        let (winW, winH) = window
-        let margin = viewportMargin
+        return Rune.anchorRect(
+            trigger,
+            size: size,
+            side: side.runeSide,
+            align: align.runeAlign,
+            gap: gap,
+            window: window
+        )
+    }
 
-        let tx0 = trigger[0]
-        let ty0 = trigger[1]
-        let tx1 = trigger[2]
-        let ty1 = trigger[3]
+    /// Anchors `content` with `El.anchoredFit` on all four sides so overflowing dropdowns and
+    /// side-placed submenus shrink and scroll inside the window (`popover::fit`).
+    internal static func fit<State>(
+        _ content: El<State>,
+        anchor: String,
+        side: Side,
+        align: Align,
+        gap: Float
+    ) -> El<State> {
+        content.anchoredFit(anchor, side: side.runeSide, align: align.runeAlign, gap: gap)
+    }
 
-        func posAlong(t0: Float, t1: Float, s: Float, win: Float, a: Align) -> Float {
-            func candidate(_ al: Align) -> Float {
-                switch al {
-                case .start: return t0
-                case .center: return (t0 + t1 - s) * 0.5
-                case .end: return t1 - s
-                }
-            }
-            var p = candidate(a)
-            let fitsPrimary = p >= margin && p + s <= win - margin
-            if !fitsPrimary {
-                switch a {
-                case .start:
-                    let alt = candidate(.end)
-                    if alt >= margin && alt + s <= win - margin { p = alt }
-                case .end:
-                    let alt = candidate(.start)
-                    if alt >= margin && alt + s <= win - margin { p = alt }
-                case .center:
-                    break
-                }
-            }
-            let maxOrigin = max(margin, win - margin - s)
-            return min(max(p, margin), maxOrigin)
-        }
+    /// Positions `content` next to `anchor` via `El.anchoredFit` and applies the overlay
+    /// scale-and-fade entrance from the trigger side (`overlay::anchor_at`).
+    internal static func anchorAt<State>(
+        motion: Spring,
+        content: El<State>,
+        anchor: String,
+        side: Side,
+        align: Align,
+        gap: Float
+    ) -> El<State> {
+        fit(content, anchor: anchor, side: side, align: align, gap: gap)
+            .transition(Transition.scale(0.96, anchor: anchorOrigin(side: side, align: align)))
+            .tokenMotion(motion)
+    }
 
-        let x0: Float
-        let y0: Float
-        switch side {
-        case .bottom, .top:
-            func yFor(_ s: Side) -> Float {
-                s == .bottom ? (ty1 + gap) : (ty0 - gap - h)
-            }
-            var y = yFor(side)
-            if side == .bottom && y + h > winH - margin {
-                let flipped = yFor(.top)
-                if flipped >= margin { y = flipped }
-            } else if side == .top && y < margin {
-                let flipped = yFor(.bottom)
-                if flipped + h <= winH - margin { y = flipped }
-            }
-            let maxY = max(margin, winH - margin - h)
-            y0 = min(max(y, margin), maxY)
-            x0 = posAlong(t0: tx0, t1: tx1, s: w, win: winW, a: align)
-
-        case .left, .right:
-            func xFor(_ s: Side) -> Float {
-                s == .right ? (tx1 + gap) : (tx0 - gap - w)
-            }
-            var x = xFor(side)
-            if side == .right && x + w > winW - margin {
-                let flipped = xFor(.left)
-                if flipped >= margin { x = flipped }
-            } else if side == .left && x < margin {
-                let flipped = xFor(.right)
-                if flipped + w <= winW - margin { x = flipped }
-            }
-            let maxX = max(margin, winW - margin - w)
-            x0 = min(max(x, margin), maxX)
-            y0 = posAlong(t0: ty0, t1: ty1, s: h, win: winH, a: align)
-        }
-
-        return [x0, y0, x0 + w, y0 + h]
+    /// Convenience wrapper around `anchorAt` taking a `Placement` (`overlay::anchor_with`).
+    internal static func anchorWith<State>(
+        motion: Spring,
+        content: El<State>,
+        anchor: String,
+        placement: Placement,
+        gap: Float
+    ) -> El<State> {
+        let (side, align) = placement.split()
+        return anchorAt(motion: motion, content: content, anchor: anchor, side: side, align: align, gap: gap)
     }
 
     /// Surface chrome for popovers, menus, and selects (`popover::raised`).
     public static func raised<State>(_ k: Kit, _ element: El<State>, radius: Float? = nil) -> El<State> {
-        let r = radius ?? k.radius.md
+        raisedWith(k, element, radius: radius ?? k.radius.md, backdropBlur: nil, surfaceFill: nil)
+    }
+
+    /// Surface chrome with optional per-instance `backdropBlur` and `surfaceFill` overrides
+    /// (`popover::raised_with`).
+    public static func raisedWith<State>(
+        _ k: Kit,
+        _ element: El<State>,
+        radius: Float,
+        backdropBlur: Float?,
+        surfaceFill: Color?
+    ) -> El<State> {
         let border = k.c.stdBorder.a > 0 ? k.c.stdBorder : k.c.borderBase
-        return element
-            .rounded(r)
-            .bg(k.c.surfaceRaised)
-            .border(1.0, k.alpha(border, 0.5))
-            .shadows(k.shadowLayers(k.elevation.md.isEmpty ? k.elevation.floating : k.elevation.md))
+        let elev = k.elevation.md.isEmpty ? k.elevation.floating : k.elevation.md
+        let surfaced = k.applyPopupSurface(
+            element.rounded(radius),
+            baseFill: k.c.surfaceRaised,
+            overrideSigma: backdropBlur,
+            overrideFill: surfaceFill
+        )
+        return k.elevate(surfaced.border(1.0, k.alpha(border, 0.5)), elev)
             .onPointerDown { _, _, _ in }
     }
 
-    /// A scroll viewport for long popup lists that shrinks cleanly with its surface (`popover::fit_scroll`).
+    /// A scroll viewport for long popup lists that shrinks cleanly with its surface, fading edges
+    /// by 16pt (`popover::fit_scroll`).
     public static func fitScroll<State>(_ rows: El<State>, key: String = "scroll") -> El<State> {
-        col()
+        let fade: Float = 16.0
+        return col()
             .key(key)
             .wFull()
             .shrink(1.0)
             .minH(0.0)
             .scrollY()
+            .scrollEdgeFade(fade)
+            .scrollMargin(fade)
             .child(rows)
     }
 
-    /// Mounts a full-window transparent press scrim that dismisses an open overlay (`overlay::scrim`).
+    /// Scrollbar area key matching `popover::scroll_area_key`.
+    internal static func scrollAreaKey(_ key: String) -> String {
+        "\(key)-scroll-area"
+    }
+
+    /// Wraps `fitScroll(rows)` with a RuneKit overlay scrollbar (`popover::fit_scroll_bar`).
+    internal static func fitScrollBar<State>(_ k: Kit, key: String, _ rows: El<State>) -> El<State> {
+        fitScroll(rows)
+            .scrollBarStyled(.fromKit(k).key(scrollAreaKey(key)), viewportKey: "scroll")
+            .wFull()
+            .shrink(1.0)
+            .minH(0.0)
+    }
+
+    /// Mounts a full-window transparent press scrim that dismisses an open overlay on primary
+    /// or secondary press (`overlay::scrim`).
     public static func scrim<State>(key: String, onClose: @escaping (inout State) -> Void) -> El<State> {
+        scrimTx(key: key) { s, _ in onClose(&s) }
+    }
+
+    /// `scrim` whose close callback receives the change's `Tx` (`overlay::scrim_tx`).
+    public static func scrimTx<State>(
+        key: String,
+        onClose: @escaping (inout State, inout Tx) -> Void
+    ) -> El<State> {
         el()
             .key(key)
+            .role(.presentation)
             .a11yHidden()
             .absolute(x: 0.0, y: 0.0)
             .wFull()
             .hFull()
-            .onClick { s, _ in onClose(&s) }
+            .onClick { s, tx in onClose(&s, &tx) }
+            .onSecondaryClick { s, _, tx in onClose(&s, &tx) }
             .focusable(false)
     }
 
-    /// Wraps an overlay's optional scrim and surface inside a single `.modal(true)` container so
-    /// the scrim remains clickable while underlying page elements become inert.
+    /// Dismiss closure paired with a scrim and modal wrapper (`overlay::dismissal`).
+    internal static func dismissal<State>(
+        key: String,
+        close: @escaping (inout State) -> Void
+    ) -> (scrim: El<State>, modal: (El<State>) -> El<State>) {
+        dismissalTx(key: key) { s, _ in close(&s) }
+    }
+
+    /// `dismissal` whose close callback receives `Tx` (`overlay::dismissal_tx`).
+    internal static func dismissalTx<State>(
+        key: String,
+        close: @escaping (inout State, inout Tx) -> Void
+    ) -> (scrim: El<State>, modal: (El<State>) -> El<State>) {
+        let scrimEl = scrimTx(key: key, onClose: close)
+        let modalWrap: (El<State>) -> El<State> = { el in
+            el.modalTx(clickOutside: true, dismiss: close)
+        }
+        return (scrimEl, modalWrap)
+    }
+
+    /// Mounts a modal dismissal's scrim, applies its modal trap (and optional `modalWheelOutside` /
+    /// `modalSecondaryRepost`) directly to `surface`, and pushes the anchored surface into `layer`
+    /// (`overlay::push_anchored_modal`).
+    internal static func pushAnchoredModal<State>(
+        _ k: Kit,
+        layer: inout [El<State>],
+        dismiss: (scrim: El<State>, modal: (El<State>) -> El<State>)?,
+        surface: El<State>,
+        anchor: String,
+        placement: Placement,
+        gutter: Float,
+        wheelOutside: Bool = false,
+        secondaryRepost: Bool? = nil,
+        window: Vec2? = nil,
+        z: Int = 60
+    ) {
+        var mountedSurface = surface
+        if let (scrimEl, modalWrap) = dismiss {
+            layer.append(scrimEl.z(z))
+            mountedSurface = modalWrap(mountedSurface)
+            if let repost = secondaryRepost {
+                mountedSurface = mountedSurface.modalSecondaryRepost(repost)
+            }
+            if wheelOutside {
+                mountedSurface = mountedSurface.modalWheelOutside(true)
+            }
+        }
+        layer.append(
+            anchored(
+                k,
+                mountedSurface,
+                anchor: anchor,
+                placement: placement,
+                gap: gutter,
+                window: window
+            ).z(z + 1)
+        )
+    }
+
+    /// Pushes an optional outside-press scrim and a raised surface anchored with `anchorAt`
+    /// (`overlay::push_raised_anchored`).
+    internal static func pushRaisedAnchored<State>(
+        _ k: Kit,
+        layer: inout [El<State>],
+        dismiss: El<State>?,
+        content: El<State>,
+        anchor: String,
+        side: Side,
+        align: Align,
+        gutter: Float,
+        backdrop: (blur: Float?, fill: Color?) = (nil, nil),
+        instant: Bool = false,
+        z: Int = 60
+    ) {
+        if let dismiss {
+            layer.append(dismiss.z(z))
+        }
+        var surface = raisedWith(k, content, radius: k.radius.md, backdropBlur: backdrop.blur, surfaceFill: backdrop.fill)
+        if instant {
+            surface = surface.instantChanges()
+        }
+        layer.append(
+            anchorAt(motion: k.motion.overlay, content: surface, anchor: anchor, side: side, align: align, gap: gutter)
+                .z(z + 1)
+        )
+    }
+
+    /// Wraps an overlay's optional scrim and surface inside a single `.modal(true)` container.
+    /// Kept for backward compatibility with legacy callers.
     public static func modalOverlay<State>(
         key: String,
         z: Int = 60,
@@ -226,9 +360,8 @@ public enum PopoverAnchor {
         return wrapper
     }
 
-    /// Mounts an anchored overlay surface into the window layer.
-    /// Note: when core `El.anchored` / `El.anchoredFit` land, this wires into core layout anchoring;
-    /// until then it positions via explicit offset/pinning so overlays mount, stay modal, and respond in headless Runtime.
+    /// Mounts an anchored overlay surface into the window layer (`popover::anchored`).
+    /// Uses `El.anchoredFit` on all four sides so overflowing menus and submenus shrink and scroll.
     public static func anchored<State>(
         _ k: Kit,
         _ content: El<State>,
@@ -265,11 +398,18 @@ public enum PopoverAnchor {
             return styled.absolute(x: rect[0], y: rect[1])
         }
         let (side, align) = placement.split()
-        if side == .top || side == .bottom {
-            return styled.anchoredFit(anchorKey, side: side.runeSide, align: align.runeAlign, gap: gap)
-        }
-        return styled.anchored(anchorKey, side: side.runeSide, align: align.runeAlign, gap: gap)
+        return fit(styled, anchor: anchorKey, side: side, align: align, gap: gap)
     }
+}
+
+/// Top-level `scrim` helper matching `rune_kit::scrim`.
+public func scrim<State>(_ key: String, onClose: @escaping (inout State) -> Void) -> El<State> {
+    PopoverAnchor.scrim(key: key, onClose: onClose)
+}
+
+/// Top-level `scrim_tx` helper matching `rune_kit::scrim_tx`.
+public func scrimTx<State>(_ key: String, onClose: @escaping (inout State, inout Tx) -> Void) -> El<State> {
+    PopoverAnchor.scrimTx(key: key, onClose: onClose)
 }
 
 /// Mounts the primary body and any floating overlay `layer` items at the root (`rune_kit::root`).
@@ -306,6 +446,10 @@ public struct Popover<State> {
     private var placementValue: Placement = .bottom
     private var gutterValue: Float = 4.0
     private var paddingValue: Float = 12.0
+    private var widthOverride: Float?
+    private var backdropBlurSigma: Float?
+    private var surfaceFillColor: Color?
+    private var modalWheelOutsideEnabled: Bool = false
     private var shouldAnimateContent: Bool = false
     private var closeHandler: ((inout State, inout Tx) -> Void)?
 
@@ -367,6 +511,27 @@ public struct Popover<State> {
         return copy
     }
 
+    /// Blurs what the window draws behind the popover surface (`Popover::backdrop_blur`).
+    public func backdropBlur(_ sigma: Float) -> Popover<State> {
+        var copy = self
+        copy.backdropBlurSigma = overlayNonNeg(sigma)
+        return copy
+    }
+
+    /// Replaces the popover's surface fill color (`Popover::surface_fill`).
+    public func surfaceFill(_ fill: Color) -> Popover<State> {
+        var copy = self
+        copy.surfaceFillColor = fill
+        return copy
+    }
+
+    /// Fixes the surface width in points in place of the default `PopoverMetrics` clamp (`Popover::width`).
+    internal func width(_ w: Float) -> Popover<State> {
+        var copy = self
+        copy.widthOverride = overlayNonNeg(w)
+        return copy
+    }
+
     public func animate(_ on: Bool = true) -> Popover<State> {
         var copy = self
         copy.shouldAnimateContent = on
@@ -387,6 +552,14 @@ public struct Popover<State> {
         return copy
     }
 
+    /// Dismisses the popover on a non-momentum wheel event outside its surface and forwards that
+    /// wheel to what lies beneath (`Popover::modal_wheel_outside`, `#2921`).
+    public func modalWheelOutside(_ enabled: Bool) -> Popover<State> {
+        var copy = self
+        copy.modalWheelOutsideEnabled = enabled
+        return copy
+    }
+
     public func build(kit k: Kit, layer: inout [El<State>], cx: Cx<State>? = nil) -> El<State> {
         let anchorKey = "\(key)-trigger"
         let returnKey = triggerEl?.keyId ?? anchorKey
@@ -401,12 +574,17 @@ public struct Popover<State> {
         let c = k.c
         let strong = c.textStrong.a > 0 ? c.textStrong : c.textBase
         let descColor = c.stdText.a > 0 ? c.stdText : c.textMuted
+        let pm = k.popoverMetrics()
 
         var content: El<State> = col()
             .key("\(key)-content")
             .role(.dialog)
-            .minW(200.0)
-            .maxW(320.0)
+            .focusReturn(returnKey)
+        if let fixedW = widthOverride {
+            content = content.w(fixedW)
+        } else {
+            content = content.minW(pm.minWidth).maxW(pm.maxWidth)
+        }
 
         if let lbl = labelText ?? titleText {
             content = content.label(lbl)
@@ -416,18 +594,17 @@ public struct Popover<State> {
         }
 
         if let title = titleText {
-            var closeBtn: El<State> = k.iconButton(
+            let closeBtn: El<State> = k.iconButton(
                 key: "\(key)-close",
-                svg: KitIcons.close,
-                label: "Close",
-                size: .sm,
+                svg: k.glyph.close,
+                label: RuneLabels.shared.label(for: .close),
+                size: .regular,
                 variant: .ghost
             ) { s, tx in
                 closeHandler?(&s, &tx)
                 tx.focus(returnKey, focusVisible: tx.byKeys || tx.isFocusVisible)
             }.key("close")
-            closeBtn = closeBtn.size(20, 20)
-            content = content.child(
+            content = content.label(title).child(
                 row()
                     .key("header")
                     .p(12.0)
@@ -435,18 +612,22 @@ public struct Popover<State> {
                     .gap(8.0)
                     .itemsCenter()
                     .justifyBetween()
-                    .child(text(title).key("title").font(k.ty.bodyMedium).color(strong).grow(1.0).a11yHidden())
+                    .child(text(title).key("title").font(k.ty.bodyMedium).color(strong).truncate().a11yHidden())
                     .child(closeBtn)
             )
         }
 
         if let desc = descriptionText {
+            let maxDescW = max(0.0, (widthOverride ?? pm.maxWidth) - 24.0)
             content = content.child(
-                row().key("description").px(12.0).child(text(desc).font(k.ty.textSmall).color(descColor).a11yHidden())
+                row()
+                    .key("description")
+                    .px(12.0)
+                    .child(text(desc).font(k.ty.textSmall).color(descColor).wrapText().shrink().maxW(maxDescW).a11yHidden())
             )
         }
 
-        var bodyCol: El<State> = col().key("body").p(paddingValue).shrink(1.0).minH(0.0)
+        var bodyCol: El<State> = col().key("body").p(paddingValue).shrink().minH(0.0)
         for childEl in body {
             bodyCol = bodyCol.child(childEl)
         }
@@ -457,49 +638,46 @@ public struct Popover<State> {
             content = content.instantChanges()
         }
 
+        var dismissScrim: El<State>? = nil
         if let close = closeHandler {
-            let scrimEl: El<State> = el()
-                .key("\(key)-scrim")
-                .a11yHidden()
-                .absolute(x: 0.0, y: 0.0)
-                .wFull()
-                .hFull()
-                .onClick { s, tx in
+            var scrimEl = PopoverAnchor.scrimTx(key: "\(key)-scrim") { s, tx in
+                close(&s, &tx)
+                tx.focus(returnKey, focusVisible: tx.byKeys || tx.isFocusVisible)
+            }
+            if modalWheelOutsideEnabled {
+                scrimEl = scrimEl
+                    .wheelDismissBelow(true)
+                    .onWheel { s, ev, tx in
+                        guard !ev.momentum && (ev.dx != 0 || ev.dy != 0) else { return true }
+                        close(&s, &tx)
+                        return false
+                    }
+            }
+            dismissScrim = scrimEl
+            content = content.onKey { s, ev, tx in
+                if ev.key == .escape {
                     close(&s, &tx)
                     tx.focus(returnKey, focusVisible: tx.byKeys || tx.isFocusVisible)
+                    return true
                 }
-                .focusable(false)
-            content = content
-                .onKey { s, ev, tx in
-                    if ev.key == .escape {
-                        close(&s, &tx)
-                        tx.focus(returnKey, focusVisible: tx.byKeys || tx.isFocusVisible)
-                        return true
-                    }
-                    return false
-                }
-            let raisedSurface = PopoverAnchor.raised(k, content, radius: k.radius.md)
-            let anchoredSurface = PopoverAnchor.anchored(
-                k,
-                raisedSurface,
-                anchor: anchorKey,
-                placement: placementValue,
-                gap: gutterValue,
-                window: cx?.viewport,
-                instant: !shouldAnimateContent
-            )
-            .focusReturn(returnKey)
-            layer.append(
-                PopoverAnchor.modalOverlay(key: key, z: 60, scrim: scrimEl, content: anchoredSurface)
-                    .focusReturn(returnKey)
-            )
-        } else {
-            let surface = PopoverAnchor.raised(k, content, radius: k.radius.md)
-            layer.append(
-                PopoverAnchor.anchored(k, surface, anchor: anchorKey, placement: placementValue, gap: gutterValue, window: cx?.viewport, instant: !shouldAnimateContent)
-                    .focusReturn(returnKey)
-            )
+                return false
+            }
         }
+
+        let (side, align) = placementValue.split()
+        PopoverAnchor.pushRaisedAnchored(
+            k,
+            layer: &layer,
+            dismiss: dismissScrim,
+            content: content,
+            anchor: anchorKey,
+            side: side,
+            align: align,
+            gutter: gutterValue,
+            backdrop: (backdropBlurSigma, surfaceFillColor),
+            instant: !shouldAnimateContent,
+            z: 60
+        )
         return triggerWrap
     }
 }

@@ -156,7 +156,7 @@ public struct FileTreeBuilder: Sendable {
                     path = "\(path)/\(child.name)"
                     current = child.dir
                 }
-                model.insert(
+                model.insertBranch(
                     parent: parent,
                     id: path,
                     data: FileNode(name: name, path: path, isDirectory: true, data: nil)

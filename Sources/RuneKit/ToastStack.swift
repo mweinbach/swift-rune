@@ -634,7 +634,7 @@ public struct Toast<State> {
             var closeBtn: El<State> = row()
                 .key("\(key)-dismiss")
                 .role(.button)
-                .label("Close")
+                .label(RuneLabels.shared.label(for: .close))
                 .w(20)
                 .h(20)
                 .center()
