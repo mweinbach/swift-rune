@@ -1,6 +1,11 @@
 import Foundation
 import Rune
 
+/// `@opencode/ui`'s `FileIcon` badges drawn at 16 points (`themes/opencode/src/file_icons.rs`).
+///
+/// ```swift
+/// row().gap(8.0).child(icon(OpenCodeFileIcons.file("src/util/format.ts"), size: 16.0)).child(text("format.ts"))
+/// ```
 public enum OpenCodeFileIcons {
     public static let angular = SVGIcon(viewBox: 24.0, paths: [#"M9.87 2.5 3.022 5.666l.645 10.178zm4.26 0 6.202 13.344.645-10.178zM12 7.563l-2.451 5.964h4.906zm-3.73 8.959-.954 2.308L12 21.5l4.683-2.67-.953-2.308z"#], strokeWidth: nil, body: ##"<path fill="#e53935" d="M9.87 2.5 3.022 5.666l.645 10.178zm4.26 0 6.202 13.344.645-10.178zM12 7.563l-2.451 5.964h4.906zm-3.73 8.959-.954 2.308L12 21.5l4.683-2.67-.953-2.308z"/>"##)
     public static let angularData = OpenCodeIconData(name: #"angular"#, viewBox: 24.0, body: ##"<path fill="#e53935" d="M9.87 2.5 3.022 5.666l.645 10.178zm4.26 0 6.202 13.344.645-10.178zM12 7.563l-2.451 5.964h4.906zm-3.73 8.959-.954 2.308L12 21.5l4.683-2.67-.953-2.308z"/>"##, svgIcon: angular)

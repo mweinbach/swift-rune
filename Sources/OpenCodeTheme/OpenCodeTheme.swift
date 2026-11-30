@@ -74,6 +74,11 @@ public struct OpenCodeSpacingTokens: Sendable, Equatable {
 }
 
 /// OpenCode's design language as a Rune / RuneKit theme (`themes/opencode`).
+///
+/// ```swift
+/// let k = OpenCodeTheme.kit(dark: cx.systemDark)
+/// Button("Save").build(k)
+/// ```
 public enum OpenCodeTheme {
     /// The upstream theme as JSON (`themes/opencode/assets/theme.json`).
     public static let themeJSON: String = OpenCodeAssets.themeJSON
@@ -278,7 +283,7 @@ public enum OpenCodeTheme {
             .rounded(k.radius.lg)
             .p(spacing(3))
         if elevated {
-            node = node.shadows(k.elevation.raised)
+            node = k.elevate(node, k.elevation.raised)
         }
         return node
     }
@@ -451,14 +456,20 @@ public enum OpenCodeTheme {
         k.radius.lg = spacingTokens.radiusLG
         k.radius.xl = spacingTokens.radiusXL
 
-        k.motion.control = Spring(duration: 0.2, bounce: 0.0)
-        k.motion.overlay = Spring(duration: 0.24, bounce: 0.0)
-        k.motion.disclosure = Spring(duration: 0.3, bounce: 0.0)
+        // The web's 85-170 ms ease-outs, as critically damped springs of similar feel,
+        // keeping `KitMotion.default` hover/press curves (`nil`).
+        k.motion = KitMotion(
+            control: Spring(duration: 0.2, bounce: 0.0),
+            overlay: Spring(duration: 0.24, bounce: 0.0),
+            disclosure: Spring(duration: 0.3, bounce: 0.0)
+        )
 
         k.blendOver = blend
         k.glyph = glyphs
         k.usePaletteRing = false
         k.invalidText = true
+        k.forced = nil
+        k.metrics = Metrics()
         return k
     }
 }

@@ -7,11 +7,11 @@ import RuneKit
 struct OpenCodeIconsTests {
     @Test func orderedCatalogMatchesUpstreamArtwork() {
         let catalog = OpenCodeIcons.allData
-        #expect(catalog.count == 166)
+        #expect(catalog.count == 167)
         #expect(Set(catalog.map(\.name)).count == catalog.count)
         #expect(OpenCodeIcons.all == catalog.map(\.svgIcon))
 
-        // FNV-1a over Rust ALL at 935b2ff9, including both NUL terminators and little-endian f32.
+        // FNV-1a over Rust ALL at 596e51e7, including both NUL terminators and little-endian f32.
         var hash: UInt64 = 0xcbf29ce484222325
         func consume(_ byte: UInt8) {
             hash = (hash ^ UInt64(byte)) &* 0x100000001b3
@@ -28,8 +28,14 @@ struct OpenCodeIconsTests {
             icon.body.utf8.forEach(consume)
             consume(0)
         }
-        #expect(hash == 0x2d90912952d75258)
+        #expect(hash == 0x88cf4ec28ba299d1)
         #expect(OpenCodeIcons.byName("outline-maximize") == OpenCodeIcons.outlineMaximize)
+        #expect(OpenCodeIcons.byName("text-wrap") == OpenCodeIcons.textWrap)
+        #expect(OpenCodeIcons.textWrapData.name == "text-wrap")
+        #expect(OpenCodeIcons.textWrap.viewBox == 16.0)
+        #expect(GlyphAtlas.rasterizeIconBitmap(OpenCodeIcons.textWrap, pixelSize: 24).contains { $0 > 0 })
+        #expect(OpenCodeIcons.settingsGear.paths.first == "M1.5 11V5L8 1L14.5 5V11L8 15L1.5 11Z")
+        #expect(OpenCodeIcons.settingsGearData.body.contains("M1.5 11V5L8 1L14.5 5V11L8 15L1.5 11Z"))
         #expect(OpenCodeIcons.byName("does-not-exist") == nil)
         #expect(!OpenCodeIcons.chevronDown.paths.isEmpty && !OpenCodeIcons.close.paths.isEmpty)
     }
@@ -75,9 +81,10 @@ struct OpenCodeIconsTests {
         #expect(zedLight != nil && zedDark != nil)
         #expect(zedLight?.name != zedDark?.name)
 
-        #expect(OpenCodeProviderIcons.all.count == 102)
-        #expect(OpenCodeProviderIcons.ids.count == 102)
+        #expect(OpenCodeProviderIcons.all.count == 104)
+        #expect(OpenCodeProviderIcons.ids.count == 104)
         #expect(OpenCodeProviderIcons.ids.contains("anthropic") && OpenCodeProviderIcons.ids.contains("openai"))
+        #expect(OpenCodeProviderIcons.ids.contains("tencent") && OpenCodeProviderIcons.ids.contains("thinkingmachines"))
         for id in OpenCodeProviderIcons.ids {
             let data = OpenCodeProviderIcons.providerData(for: id)
             let icon = OpenCodeProviderIcons.named(id)
@@ -89,6 +96,13 @@ struct OpenCodeIconsTests {
                 #expect(!data.body.contains("transform") && !data.body.contains("<g"), "\(id) is flat")
             }
         }
+        #expect(OpenCodeProviderIcons.named("tencent") == OpenCodeProviderIcons.tencent)
+        #expect(OpenCodeProviderIcons.tencentData.viewBox == 24.0)
+        #expect(OpenCodeProviderIcons.tencentData.body.contains(#"fill-rule="evenodd""#))
+        #expect(GlyphAtlas.rasterizeIconBitmap(OpenCodeProviderIcons.tencent, pixelSize: 24).contains { $0 > 0 })
+        #expect(OpenCodeProviderIcons.named("thinkingmachines") == OpenCodeProviderIcons.thinkingmachines)
+        #expect(OpenCodeProviderIcons.thinkingmachinesData.viewBox == 24.0)
+        #expect(GlyphAtlas.rasterizeIconBitmap(OpenCodeProviderIcons.thinkingmachines, pixelSize: 24).contains { $0 > 0 })
         #expect(OpenCodeProviderIcons.named("not-a-provider") == nil)
         #expect(OpenCodeProviderIcons.fallback == OpenCodeProviderIcons.synthetic)
         #expect(OpenCodeProviderIcons.data(named: "synthetic")?.name == "synthetic")

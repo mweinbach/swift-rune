@@ -483,8 +483,8 @@ public enum OpenCodeIcons {
     public static let helpBold = helpBoldData.svgIcon
 
     public static let settingsGearData = OpenCodeIconData(
-        "settings-gear", viewBox: 16.0, paths: [#"M1.5 11V5L8 1.5L14.5 5V11L8 14.5L1.5 11Z"#, #"M10.5 8C10.5 9.38071 9.38071 10.5 8 10.5C6.61929 10.5 5.5 9.38071 5.5 8C5.5 6.61929 6.61929 5.5 8 5.5C9.38071 5.5 10.5 6.61929 10.5 8Z"#], strokeWidth: 1,
-        body: #"<path d="M1.5 11V5L8 1.5L14.5 5V11L8 14.5L1.5 11Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/><path d="M10.5 8C10.5 9.38071 9.38071 10.5 8 10.5C6.61929 10.5 5.5 9.38071 5.5 8C5.5 6.61929 6.61929 5.5 8 5.5C9.38071 5.5 10.5 6.61929 10.5 8Z" stroke="currentColor"/>"#
+        "settings-gear", viewBox: 16.0, paths: [#"M1.5 11V5L8 1L14.5 5V11L8 15L1.5 11Z"#, #"M10.5 8C10.5 9.38071 9.38071 10.5 8 10.5C6.61929 10.5 5.5 9.38071 5.5 8C5.5 6.61929 6.61929 5.5 8 5.5C9.38071 5.5 10.5 6.61929 10.5 8Z"#], strokeWidth: 1,
+        body: #"<path d="M1.5 11V5L8 1L14.5 5V11L8 15L1.5 11Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/><path d="M10.5 8C10.5 9.38071 9.38071 10.5 8 10.5C6.61929 10.5 5.5 9.38071 5.5 8C5.5 6.61929 6.61929 5.5 8 5.5C9.38071 5.5 10.5 6.61929 10.5 8Z" stroke="currentColor"/>"#
     )
     public static let settingsGear = settingsGearData.svgIcon
 
@@ -962,6 +962,12 @@ public enum OpenCodeIcons {
     public static let outlineArrowRightData = OpenCodeIconData("outline-arrow-right", sharing: arrowRightData)
     public static let outlineArrowRight = outlineArrowRightData.svgIcon
 
+    public static let textWrapData = OpenCodeIconData(
+        "text-wrap", viewBox: 16.0, paths: [#"M1.5 3.5H14.5M1.5 8H11.5C12.8807 8 14 9.11929 14 10.5C14 11.8807 12.8807 13 11.5 13H8.5M10 11.5L8.5 13L10 14.5M1.5 12.5H5"#], strokeWidth: 1,
+        body: #"<path d="M1.5 3.5H14.5M1.5 8H11.5C12.8807 8 14 9.11929 14 10.5C14 11.8807 12.8807 13 11.5 13H8.5M10 11.5L8.5 13L10 14.5M1.5 12.5H5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#
+    )
+    public static let textWrap = textWrapData.svgIcon
+
     public static let allData: [OpenCodeIconData] = [
         alignRightData,
         arrowUpData,
@@ -1129,6 +1135,7 @@ public enum OpenCodeIcons {
         outlineChevronRightData,
         outlineArrowLeftData,
         outlineArrowRightData,
+        textWrapData,
     ]
 
     public static let all = allData.map(\.svgIcon)
