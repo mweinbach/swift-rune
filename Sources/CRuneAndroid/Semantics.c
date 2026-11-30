@@ -54,9 +54,17 @@ RuneAndroidSemantics *rune_android_semantics_open(void *opaque, void *context, R
         bridge->context = context;
         bridge->action = action;
         // A plain NativeActivity can still host a Rune GPU surface without the Java adapter.
+        // Clear pending NoSuchMethodError after each failed lookup so CheckJNI never aborts.
         bridge->attach = (*env)->GetMethodID(env, cls, "setRunePeer", "(J)V");
-        if (bridge->attach) bridge->publish = (*env)->GetMethodID(env, cls, "updateRuneSnapshot", "(Z[B)V");
-        if (bridge->publish) bridge->reader = (*env)->GetMethodID(env, cls, "isRuneReaderActive", "()Z");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); bridge->attach = NULL; }
+        if (bridge->attach) {
+            bridge->publish = (*env)->GetMethodID(env, cls, "updateRuneSnapshot", "(Z[B)V");
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); bridge->publish = NULL; }
+        }
+        if (bridge->publish) {
+            bridge->reader = (*env)->GetMethodID(env, cls, "isRuneReaderActive", "()Z");
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); bridge->reader = NULL; }
+        }
         JNINativeMethod methods[] = {{"nativeRuneAction", "(JLjava/lang/String;I[B)Z", (void *)on_action}};
         int registered = bridge->reader && (*env)->RegisterNatives(env, host, methods, 1) == JNI_OK;
         if (registered) {

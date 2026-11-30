@@ -17,9 +17,12 @@ export async function loadRuneShaders(directory = new URL('../GL/', import.meta.
     })));
 }
 
-export function makeProgram(gl, vertex, fragment) {
+// Starts compiling and linking a WebGL2 program without synchronously querying COMPILE_STATUS
+// or LINK_STATUS so drivers supporting KHR_parallel_shader_compile can link off the main thread.
+export function startProgram(gl, vertex, fragment) {
     const program = gl.createProgram();
     const sources = [vertex, fragment];
+    const shaders = [];
     try {
         for (const [i, type] of [gl.VERTEX_SHADER, gl.FRAGMENT_SHADER].entries()) {
             const shader = gl.createShader(type);
@@ -27,16 +30,27 @@ export function makeProgram(gl, vertex, fragment) {
             const vertexID = i === 0 ? 'layout(location=9) in float runeVertexID;\n#define RUNE_VERTEX_ID int(runeVertexID)\n' : '';
             gl.shaderSource(shader, '#version 300 es\nprecision highp float;\nprecision highp int;\n' + vertexID + sources[i]);
             gl.compileShader(shader);
-            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-                const log = gl.getShaderInfoLog(shader);
-                gl.deleteShader(shader);
-                throw new Error('Rune WebGL shader compilation failed: ' + log);
-            }
             gl.attachShader(program, shader);
-            gl.deleteShader(shader);
+            shaders.push(shader);
         }
         gl.linkProgram(program);
+        return { program, shaders };
+    } catch (error) {
+        for (const shader of shaders) gl.deleteShader(shader);
+        gl.deleteProgram(program);
+        throw error;
+    }
+}
+
+export function finishProgram(gl, pending) {
+    const { program, shaders } = pending;
+    try {
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            for (const shader of shaders) {
+                if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                    throw new Error('Rune WebGL shader compilation failed: ' + gl.getShaderInfoLog(shader));
+                }
+            }
             throw new Error('Rune WebGL program link failed: ' + gl.getProgramInfoLog(program));
         }
         const uniforms = {};
@@ -44,11 +58,32 @@ export function makeProgram(gl, vertex, fragment) {
             const name = gl.getActiveUniform(program, i).name;
             uniforms[name] = gl.getUniformLocation(program, name);
         }
+        for (const shader of shaders) gl.deleteShader(shader);
         return { program, uniforms };
     } catch (error) {
+        for (const shader of shaders) gl.deleteShader(shader);
         gl.deleteProgram(program);
         throw error;
     }
+}
+
+export function makeProgram(gl, vertex, fragment) {
+    return finishProgram(gl, startProgram(gl, vertex, fragment));
+}
+
+function nextFrameTurn() {
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+        return new Promise(resolve => globalThis.requestAnimationFrame(() => resolve()));
+    }
+    return new Promise(resolve => setTimeout(resolve, 4));
+}
+
+function createWebGLContext(canvas) {
+    const gl = canvas.getContext('webgl2', {
+        alpha: true, premultipliedAlpha: false, depth: false, stencil: false, antialias: false
+    });
+    if (!gl) throw new Error('WebGL 2 is unavailable for this canvas');
+    return gl;
 }
 
 function setSampling(gl) {
@@ -59,17 +94,66 @@ function setSampling(gl) {
 }
 
 export class RuneWebGL {
-    constructor(canvas, sources, { drawEffect, surfaceTiming } = {}) {
-        const gl = canvas.getContext('webgl2', {
-            alpha: true, premultipliedAlpha: false, depth: false, stencil: false, antialias: false
-        });
-        if (!gl) throw new Error('WebGL 2 is unavailable for this canvas');
+    // Asynchronous constructor that uses KHR_parallel_shader_compile when available to poll
+    // shader links across browser turns (upstream #1843 / #2607) without blocking CPU frames.
+    static async create(canvas, sources, options = {}) {
+        const gl = createWebGLContext(canvas);
+        const parallel = gl.getExtension('KHR_parallel_shader_compile');
+        if (!parallel) {
+            return new RuneWebGL(canvas, sources, { ...options, gl });
+        }
+        const pendingPrimitive = startProgram(gl, sources['frame.vert'], sources['frame.frag']);
+        const pendingLayer = startProgram(gl, sources['fullscreen.vert'], sources['layer.frag']);
+        const cleanupPending = () => {
+            for (const p of [pendingPrimitive, pendingLayer]) {
+                for (const s of p.shaders) gl.deleteShader(s);
+                gl.deleteProgram(p.program);
+            }
+        };
+        try {
+            let attempts = 0;
+            while (!gl.isContextLost()) {
+                if (options.isAborted?.()) {
+                    cleanupPending();
+                    return null;
+                }
+                const done = gl.getProgramParameter(pendingPrimitive.program, parallel.COMPLETION_STATUS_KHR)
+                    && gl.getProgramParameter(pendingLayer.program, parallel.COMPLETION_STATUS_KHR);
+                if (done || ++attempts >= 120) break;
+                await nextFrameTurn();
+            }
+            if (options.isAborted?.()) {
+                cleanupPending();
+                return null;
+            }
+            if (gl.isContextLost()) {
+                cleanupPending();
+                throw new Error('WebGL 2 context lost during parallel shader compilation');
+            }
+            const primitive = finishProgram(gl, pendingPrimitive);
+            let layer;
+            try {
+                layer = finishProgram(gl, pendingLayer);
+            } catch (error) {
+                gl.deleteProgram(primitive.program);
+                throw error;
+            }
+            return new RuneWebGL(canvas, sources, { ...options, gl, programs: { primitive, layer } });
+        } catch (error) {
+            cleanupPending();
+            throw error;
+        }
+    }
+
+    constructor(canvas, sources, { drawEffect, surfaceTiming, gl: providedGL, programs } = {}) {
+        const gl = providedGL ?? createWebGLContext(canvas);
         this.gl = gl;
         this.drawEffect = drawEffect;
         this.surfaceTiming = surfaceTiming;
         this.targets = [];
         this.imagePages = [];
         this.glyphPages = [];
+        this.fadeStops = [0, 0];
         this.instanceUploads = new RuneInstanceUploads();
         this.maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
         this.floatTargets = !!gl.getExtension('EXT_color_buffer_float');
@@ -83,8 +167,8 @@ export class RuneWebGL {
             layerTarget: this.floatTargets ? 'RGBA16F' : null
         };
         try {
-            this.primitive = makeProgram(gl, sources['frame.vert'], sources['frame.frag']);
-            this.layer = makeProgram(gl, sources['fullscreen.vert'], sources['layer.frag']);
+            this.primitive = programs?.primitive ?? makeProgram(gl, sources['frame.vert'], sources['frame.frag']);
+            this.layer = programs?.layer ?? makeProgram(gl, sources['fullscreen.vert'], sources['layer.frag']);
             this.instances = gl.createBuffer();
             this.vertices = gl.createBuffer();
             gl.bindBuffer(gl.ARRAY_BUFFER, this.vertices);
@@ -257,6 +341,7 @@ export class RuneWebGL {
         if (u.uOrigin) gl.uniform2f(u.uOrigin, destination.x, destination.y);
         gl.uniform1i(u.uSRGBBlend, this.srgbBlend ? 1 : 0);
         gl.uniform1i(u.uInLayer, depth ? 1 : 0);
+        if (u.uFadeStops) gl.uniform2f(u.uFadeStops, this.fadeStops?.[0] ?? 0, this.fadeStops?.[1] ?? 0);
         gl.uniform1i(u.uGlyphAtlas, 0);
         gl.uniform1i(u.uImageAtlas, 1);
         gl.enable(gl.BLEND);
@@ -277,10 +362,11 @@ export class RuneWebGL {
         this.cycleScene ??= new RuneCycleScene();
         const scene = this.cycleScene.decode(memory, pointer, length, this.maxSize, this.atlasSequence);
         const {width, height, count, sequence, duplicate, glyphPages, imagePages, surfaces, clear, instances, srgbBlend,
-            damage, retainCycleTarget} = scene;
+            damage, retainCycleTarget, fadeStops} = scene;
         const gl = this.gl;
         this.resize(width, height);
         this.srgbBlend = srgbBlend;
+        this.fadeStops = fadeStops ?? [0, 0];
         if (!duplicate && !repeatPass) {
             this.syncAtlases(glyphPages, imagePages);
             this.atlasSequence = sequence;
@@ -322,7 +408,7 @@ export class RuneWebGL {
             this.fullscreen(6, null, root);
         } else {
             gl.clear(gl.COLOR_BUFFER_BIT);
-            this.frameRenderer.render({ instances, count, width, height, surfaces, root, clear, srgbBlend: this.srgbBlend });
+            this.frameRenderer.render({ instances, count, width, height, surfaces, root, clear, srgbBlend: this.srgbBlend, fadeStops: this.fadeStops });
         }
         this.cycleRoot = retainCycleTarget ? root : null;
         this.targets = this.targets.filter(target => {

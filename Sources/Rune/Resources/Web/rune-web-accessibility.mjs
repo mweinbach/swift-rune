@@ -1,11 +1,13 @@
-import { documentTag, installDocumentSelectionStyle, applyDocumentNode, finishDocumentNode, applyScrollX }
+import { documentTag, installDocumentSelectionStyle, applyDocumentNode, finishDocumentNode, applyScrollX, safeHref }
     from './rune-web-document-nodes.mjs';
 
 // The canvas owns pointer input. Its transparent sibling exposes Rune's controls in their
 // actual positions to keyboard users, screen readers, and touch exploration.
 const roles = {
-    "scroll-view": "group",
-    icon: 'img', splitter: 'separator', 'menu-item-check-box': 'menuitemcheckbox', 'menu-item-radio': 'menuitemradio'
+    'scroll-view': 'group',
+    icon: 'img', splitter: 'separator', 'menu-item-check-box': 'menuitemcheckbox', 'menu-item-radio': 'menuitemradio',
+    'progress-bar': 'progressbar', 'radio-group': 'radiogroup', 'tab-list': 'tablist', 'scroll-bar': 'scrollbar',
+    'alert-dialog': 'alertdialog'
 };
 // Keys and inherited scroll-into-view keep a layout box addressable. Without other
 // semantics its children can be read directly. Unknown packet fields retain the group.
@@ -19,7 +21,10 @@ function isLayoutGroup(node) {
 const fieldRoles = new Set(['textbox', 'searchbox', 'password-input', 'multiline-text-input']);
 const checkedRoles = new Set(['checkbox', 'switch', 'radio', 'menuitemcheckbox', 'menuitemradio']);
 const selectedRoles = new Set(['tab', 'option', 'row', 'treeitem', 'gridcell']);
-const isEditor = node => fieldRoles.has(node.role) || (node.role === 'combobox' && node.chars != null);
+const rangeInputRoles = new Set(['slider', 'spinbutton']);
+const rangeAriaRoles = new Set(['slider', 'spinbutton', 'progressbar', 'meter', 'scrollbar']);
+const isSecureNode = node => node.role === 'password-input' || Boolean(node.secure) || Boolean(node.states?.includes('secure'));
+const isEditor = node => fieldRoles.has(node.role) || (!isSecureNode(node) && node.role === 'combobox' && node.chars != null);
 
 function attribute(element, name, value) {
     if (value == null) {
@@ -78,7 +83,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
 
     function create(node) {
         const field = isEditor(node);
-        const range = (node.role === 'slider' || node.role === 'spinbutton') && !!node.range;
+        const range = rangeInputRoles.has(node.role) && !!node.range;
         const box = doc.createElement(documentTag(node));
         box.style.cssText = 'box-sizing:border-box;position:absolute;pointer-events:none;margin:0;padding:0;border:0';
         if (box.localName === 'button') box.type = 'button';
@@ -92,7 +97,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
             control = doc.createElement(node.role === 'multiline-text-input' ? 'textarea' : 'input');
             if (control.tagName === 'INPUT') {
                 control.type = range ? (node.role === 'spinbutton' ? 'number' : 'range')
-                    : node.role === 'password-input' ? 'password'
+                    : isSecureNode(node) ? 'password'
                     : node.role === 'searchbox' ? 'search' : 'text';
             }
             control.style.cssText = 'box-sizing:border-box;width:100%;height:100%;margin:0;padding:0;border:0;pointer-events:none';
@@ -118,12 +123,23 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
     function apply(record, node) {
         const { box, control, field } = record;
         const states = new Set(node.states);
+        const secure = isSecureNode(node);
         box.style.overflow = states.has('clips') ? 'hidden' : 'visible';
 
-        const role = roles[node.role] ?? node.role;
+        // Never prune role="none" or role="presentation" subtrees (r465): keep element + descendants.
+        const rawRole = roles[node.role] ?? node.role;
+        const role = secure && rawRole === 'combobox' ? 'textbox' : rawRole;
         record.layoutGroup = !page && isLayoutGroup(node);
-        if ((!field || role === 'combobox') && role !== 'text') {
+        if (secure) {
+            // Strip combobox role from secure fields (#2304).
+            if (control.getAttribute('role') === 'combobox') control.removeAttribute('role');
+        } else if ((!field || role === 'combobox') && role !== 'text') {
             attribute(control, 'role', record.layoutGroup && !relatedTargets.has(record) ? 'presentation' : role);
+        }
+        if (box.localName === 'ol' && node.listStart != null) {
+            attribute(box, 'start', Math.trunc(node.listStart));
+        } else if (box.hasAttribute('start')) {
+            box.removeAttribute('start');
         }
         if (control.localName === 'button') control.disabled = states.has('disabled');
         if (role === 'text') {
@@ -131,33 +147,77 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
         } else {
             attribute(control, 'aria-label', node.name);
         }
-        attribute(control, 'aria-description', node.description);
-        attribute(control, 'aria-keyshortcuts', node.shortcut);
-        attribute(control, 'aria-placeholder', node.placeholder);
-        attribute(control, 'aria-disabled', states.has('disabled') || null);
-        attribute(control, 'aria-readonly', states.has('read-only') || null);
-        attribute(control, 'aria-invalid', states.has('invalid') || null);
-        attribute(control, 'aria-modal', states.has('modal') || null);
-        attribute(control, 'aria-busy', node.busy || null);
-        attribute(control, 'aria-sort', node.sort);
+        // Mirror dir and lang attributes (#2053).
+        attribute(box, 'dir', node.dir || (node.rtl === true ? 'rtl' : node.rtl === false ? 'ltr' : null));
+        attribute(box, 'lang', node.lang || null);
+        // Inline link help and node description mirror as aria-description (#1739).
+        attribute(control, 'aria-description', node.description ?? node.help ?? null);
+        attribute(control, 'aria-roledescription', node.roleDescription ?? null);
+        attribute(control, 'aria-keyshortcuts', node.shortcut ?? null);
+        attribute(control, 'aria-placeholder', node.placeholder ?? null);
+        attribute(control, 'aria-disabled', (states.has('disabled') || node.ariaDisabled) ? 'true' : null);
+        attribute(control, 'aria-readonly', (states.has('read-only') || node.readOnly) ? 'true' : null);
+        attribute(control, 'aria-invalid', (states.has('invalid') || node.invalid) ? 'true' : null);
+        attribute(control, 'aria-modal', states.has('modal') ? 'true' : null);
+        attribute(control, 'aria-busy', (node.busy || states.has('busy')) ? 'true' : null);
+        attribute(control, 'aria-sort', node.sort ?? null);
+        attribute(control, 'aria-current', node.current ?? null);
+        attribute(control, 'aria-orientation', node.orientation ?? null);
+        attribute(control, 'aria-multiselectable', (node.multiselectable || states.has('multiselectable')) ? 'true' : null);
+        attribute(control, 'aria-required', (node.required || states.has('required')) ? 'true' : null);
+        attribute(control, 'aria-multiline', (node.role === 'multiline-text-input' || node.multiline) ? 'true' : null);
         attribute(control, 'aria-level', node.level ?? (role === 'heading' ? 2 : null));
-        attribute(control, 'aria-posinset', node.position);
-        attribute(control, 'aria-setsize', node.setSize);
-        attribute(control, 'aria-live', states.has('live-polite') ? 'polite' : states.has('live-assertive') ? 'assertive' : null);
-        attribute(control, 'aria-expanded', states.has('expanded') ? true : states.has('collapsed') ? false : null);
+        attribute(control, 'aria-posinset', node.position ?? null);
+        attribute(control, 'aria-setsize', node.setSize ?? null);
+        attribute(control, 'aria-rowcount', node.rowCount ?? null);
+        attribute(control, 'aria-colcount', node.colCount ?? null);
+        attribute(control, 'aria-rowindex', node.rowIndex ?? null);
+        attribute(control, 'aria-colindex', node.colIndex ?? null);
+        attribute(control, 'aria-live', node.live ?? (states.has('live-polite') ? 'polite' : states.has('live-assertive') ? 'assertive' : null));
+        if (secure) {
+            // Strip combobox/popup/autocomplete/activedescendant/controls metadata from secure inputs (#2304).
+            for (const name of ['aria-haspopup', 'aria-autocomplete', 'aria-activedescendant', 'aria-controls', 'aria-expanded', 'aria-owns']) {
+                attribute(control, name, null);
+            }
+        } else {
+            attribute(control, 'aria-haspopup', node.hasPopup ?? null);
+            attribute(control, 'aria-autocomplete', node.autoComplete ?? null);
+            attribute(control, 'aria-expanded', states.has('expanded') ? true : states.has('collapsed') ? false : (node.expanded != null ? Boolean(node.expanded) : null));
+            attribute(control, 'aria-owns', node.owns ?? null);
+        }
         const selectable = role === 'tab' || role === 'option' || states.has('selected') || states.has('unselected');
         attribute(control, 'aria-selected', selectable && selectedRoles.has(role) ? states.has('selected') : null);
-        if (checkedRoles.has(role) || (role === 'button' && (states.has('checked') || states.has('unchecked') || states.has('mixed')))) {
-            const checked = states.has('mixed') || node.value === 'mixed' ? 'mixed'
+        if (checkedRoles.has(role) || (role === 'button' && (node.pressed != null || states.has('checked') || states.has('unchecked') || states.has('mixed')))) {
+            const checked = node.pressed != null ? node.pressed
+                : states.has('mixed') || node.value === 'mixed' ? 'mixed'
                 : states.has('checked') || states.has('selected') || node.value === 'true';
             attribute(control, role === 'button' ? 'aria-pressed' : 'aria-checked', checked);
+            if (role === 'button') attribute(control, 'aria-checked', null);
         } else {
             attribute(control, 'aria-pressed', null);
+            if (!checkedRoles.has(role)) attribute(control, 'aria-checked', null);
         }
-        attribute(control, 'aria-valuenow', node.range?.[0]);
-        attribute(control, 'aria-valuemin', node.range?.[1]);
-        attribute(control, 'aria-valuemax', node.range?.[2]);
-        attribute(control, 'aria-valuetext', node.range ? node.value : null);
+        attribute(control, 'aria-valuenow', node.range?.[0] ?? null);
+        attribute(control, 'aria-valuemin', node.range?.[1] ?? null);
+        attribute(control, 'aria-valuemax', node.range?.[2] ?? null);
+        attribute(control, 'aria-valuetext', (node.range || rangeAriaRoles.has(role)) ? (node.valueText ?? node.value ?? null) : null);
+        if (box.localName === 'a' && !page) {
+            const href = !states.has('disabled') ? safeHref(node.url) : null;
+            if (href) {
+                if (box.getAttribute('href') !== href) box.setAttribute('href', href);
+                if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+                    box.target = '_blank';
+                    box.rel = 'noopener noreferrer';
+                } else {
+                    box.removeAttribute('target');
+                    box.removeAttribute('rel');
+                }
+            } else {
+                box.removeAttribute('href');
+                box.removeAttribute('target');
+                box.removeAttribute('rel');
+            }
+        }
         const actions = node.actions ?? [];
         const reachable = !states.has('disabled') && (node.focusable || actions.includes('focus') || actions.includes('press'));
         attribute(control, 'tabindex', reachable ? 0 : field || control.localName === 'button' ? -1 : null);
@@ -169,7 +229,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
             control.value = value;
             control.disabled = states.has('disabled');
         } else if (field) {
-            const text = node.role === 'password-input' ? '' : node.value ?? '';
+            const text = secure ? '' : node.value ?? '';
             if (control.value !== text) control.value = text;
             control.readOnly = states.has('read-only');
             control.disabled = states.has('disabled');
@@ -194,13 +254,19 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
             editor.tabIndex = -1;
             return;
         }
+        const secure = isSecureNode(slot.node);
         slot.control.hidden = true;
         if (editor.parentNode !== slot.box) slot.box.append(editor);
         editor.style.cssText = 'box-sizing:border-box;position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none;margin:0;padding:0;border:0;font-size:16px';
         editor.tabIndex = 0;
-        for (const name of ['role', 'aria-description', 'aria-invalid', 'aria-readonly', 'aria-placeholder',
-            'aria-activedescendant', 'aria-controls', 'aria-expanded']) {
+        const baseAttrs = ['aria-description', 'aria-roledescription', 'aria-invalid', 'aria-readonly',
+            'aria-placeholder', 'aria-required', 'aria-current', 'aria-disabled'];
+        const popupAttrs = ['role', 'aria-activedescendant', 'aria-controls', 'aria-expanded', 'aria-haspopup', 'aria-autocomplete', 'aria-owns'];
+        for (const name of baseAttrs) {
             attribute(editor, name, slot.control.getAttribute(name));
+        }
+        for (const name of popupAttrs) {
+            attribute(editor, name, secure ? null : slot.control.getAttribute(name));
         }
         editor.readOnly = slot.control.readOnly;
     }
@@ -220,9 +286,12 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
         members.add(record);
     }
 
-    function resolveTarget(record) {
-        const choices = recordsByKey.get(record.node.activeDescendant);
-        let scope = record.box, target;
+    function findKeyedTarget(scopeStart, keyName) {
+        if (!keyName) return null;
+        const byPath = slots.get(keyName);
+        if (byPath) return byPath;
+        const choices = recordsByKey.get(keyName);
+        let scope = scopeStart, target = null;
         while (choices?.size && scope && root.contains(scope) && !target) {
             for (const candidate of choices) {
                 if (scope.contains(candidate.box) && (!target ||
@@ -232,9 +301,26 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
             }
             scope = scope.parentElement;
         }
-        attribute(record.control, 'aria-activedescendant', target?.control.id);
-        const popup = record.node.role === 'combobox' && target?.box.closest('[role=listbox],[role=tree],[role=grid]');
-        attribute(record.control, 'aria-controls', popup?.id || null);
+        return target;
+    }
+
+    function resolveTarget(record) {
+        if (isSecureNode(record.node)) {
+            attribute(record.control, 'aria-activedescendant', null);
+            attribute(record.control, 'aria-controls', null);
+            return null;
+        }
+        const target = findKeyedTarget(record.box, record.node.activeDescendant);
+        attribute(record.control, 'aria-activedescendant', target?.control.id ?? null);
+        let controlsId = null;
+        if (record.node.controls) {
+            const explicit = findKeyedTarget(record.box, record.node.controls);
+            controlsId = explicit?.control.id ?? record.node.controls;
+        } else if (record.node.role === 'combobox') {
+            const popup = target?.box.closest('[role=listbox],[role=tree],[role=grid]');
+            controlsId = popup?.id || null;
+        }
+        attribute(record.control, 'aria-controls', controlsId);
         return target;
     }
 
@@ -273,6 +359,8 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
     function sync(packet) {
         page = documentMode || (packet.document ?? page);
         if (page) installDocumentSelectionStyle(root);
+        if (packet.dir !== undefined) attribute(root, 'dir', packet.dir || null);
+        if (packet.lang !== undefined) attribute(root, 'lang', packet.lang || null);
         const patch = packet.root ? flatten(packet.root) : packet;
         if (patch.bounds && !patch.nodes && !patch.children && !patch.removed &&
             patch.rootPath == null && packet.width == null && !packet.announcement) {
@@ -320,7 +408,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
             let record = slots.get(node.path);
             const previous = record?.node;
             if (record && (previous.role !== node.role || record.box.localName !== documentTag(node) || record.field !== isEditor(node) ||
-                record.range !== (node.role === 'slider' && !!node.range))) {
+                record.range !== (rangeInputRoles.has(node.role) && !!node.range))) {
                 const replaced = record;
                 forgetKey(replaced);
                 relations.delete(replaced);
@@ -343,16 +431,14 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
                 rememberKey(record, node.key);
                 relationsChanged = true;
             }
-            if (node.activeDescendant) relations.add(record);
+            if ((node.activeDescendant || node.controls) && !isSecureNode(node)) relations.add(record);
             else relations.delete(record);
             if (page && previous?.anchor !== node.anchor) relationsChanged = true;
             if (page && (previous?.inlineStart != null || node.inlineStart != null)) textParents.add(record.parent);
-            if (previous?.activeDescendant !== node.activeDescendant) {
+            if (previous?.activeDescendant !== node.activeDescendant || previous?.controls !== node.controls) {
                 relationsChanged = true;
-                if (!node.activeDescendant) {
-                    attribute(record.control, 'aria-activedescendant', null);
-                    attribute(record.control, 'aria-controls', null);
-                }
+                if (!node.activeDescendant) attribute(record.control, 'aria-activedescendant', null);
+                if (!node.controls && !node.activeDescendant) attribute(record.control, 'aria-controls', null);
             }
             positions.add(node.path);
             apply(record, node);
@@ -447,7 +533,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
         if (syncingFocus || event.target === editor) return;
         const target = event.target.closest('[data-rune-target]');
         const record = target && slots.get(target.dataset.runeTarget);
-        if (!record || record.node.states?.includes('disabled')) return;
+        if (!record || record.node.states?.includes('disabled') || record.node.ariaDisabled) return;
         const actions = record.node.actions ?? [];
         if (page && record.box.localName === 'a' && record.box.hasAttribute('href') &&
             (event.type === 'click' || event.type === 'keydown' && (event.key === 'Enter' || event.key === ' '))) return;
@@ -484,5 +570,15 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
     }
 
     for (const type of ['focusin', 'click', 'keydown', 'input']) root.addEventListener(type, handle, { signal: listeners.signal });
-    return { sync, syncScrollX, place, attachEditor, dispose() { listeners.abort(); slots.clear(); recordsByKey.clear(); relations.clear(); relatedTargets.clear(); root.remove(); } };
+    return {
+        root, sync, syncScrollX, place, attachEditor,
+        dispose() {
+            listeners.abort();
+            slots.clear();
+            recordsByKey.clear();
+            relations.clear();
+            relatedTargets.clear();
+            root.remove();
+        }
+    };
 }

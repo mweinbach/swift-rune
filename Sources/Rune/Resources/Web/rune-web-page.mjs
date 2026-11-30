@@ -1,3 +1,48 @@
+import { cssEscape } from './rune-web-document-nodes.mjs';
+
+const AUTO_HEIGHT = new Set(['auto', 'initial', 'unset', 'revert', 'revert-layer']);
+
+// Styles an inline `App::canvas_id` canvas to fill its parent's width while preserving any height
+// the page gave it. When `fitHeight` is false and CSS left height unset, falls back to `specHeight` (#2556).
+function applyInlineHeightFallback(canvas, specHeight, fitHeight, win) {
+    if (fitHeight || !Number.isFinite(specHeight) || specHeight <= 0) return;
+    const style = canvas.style;
+    const inlineH = String(style.getPropertyValue?.('height') ?? style.height ?? '').trim().toLowerCase();
+    if (inlineH && !AUTO_HEIGHT.has(inlineH)) return;
+    const before = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect().height : 0;
+    if (before > 0) {
+        const origW = canvas.getAttribute('width');
+        const origH = canvas.getAttribute('height');
+        let tracksIntrinsic = false;
+        try {
+            canvas.setAttribute('width', '100');
+            canvas.setAttribute('height', '1');
+            if (Math.abs(canvas.getBoundingClientRect().height - before) > 0.5) {
+                tracksIntrinsic = true;
+            } else {
+                canvas.setAttribute('width', '1');
+                canvas.setAttribute('height', '100');
+                if (Math.abs(canvas.getBoundingClientRect().height - before) > 0.5) {
+                    tracksIntrinsic = true;
+                }
+            }
+        } finally {
+            if (origW === null) canvas.removeAttribute('width');
+            else canvas.setAttribute('width', origW);
+            if (origH === null) canvas.removeAttribute('height');
+            else canvas.setAttribute('height', origH);
+        }
+        if (tracksIntrinsic) style.setProperty('height', `${specHeight}px`);
+        return;
+    }
+    const cs = win?.getComputedStyle?.(canvas);
+    const cssHeight = String(cs?.height ?? '').trim().toLowerCase();
+    const cssAspect = String(cs?.aspectRatio ?? '').trim().toLowerCase();
+    if ((!cssHeight || AUTO_HEIGHT.has(cssHeight)) && (!cssAspect || cssAspect === 'auto')) {
+        style.setProperty('height', `${specHeight}px`);
+    }
+}
+
 // Mount the surface into the article or full-window canvas requested by Swift.
 export function selectRuneCanvas(provided, config) {
     let canvas = provided, owned = false;
@@ -11,6 +56,9 @@ export function selectRuneCanvas(provided, config) {
         owned = true;
     }
     const doc = canvas.ownerDocument, win = doc.defaultView;
+    const hadCanvasAttr = canvas.hasAttribute('data-rune-canvas');
+    // Mark the app canvas with data-rune-canvas (#2427).
+    if (!hadCanvasAttr) canvas.setAttribute('data-rune-canvas', '');
     let wrapper, probe, staticHandoff;
     const changes = [];
     function style(node, values) {
@@ -71,11 +119,15 @@ export function selectRuneCanvas(provided, config) {
             }
         };
     } else if (full) {
-        style(canvas, {position:'fixed', display:'block', 'touch-action':'none'});
+        // Keep full-window canvas at layout viewport (`inset: 0; width: 100%; height: 100%`) so
+        // visualViewport shrink on mobile software keyboards does not squash or steal text focus (#2301).
+        style(canvas, {position:'fixed', inset:'0px', width:'100%', height:'100%', display:'block', 'touch-action':'none'});
         style(doc.body, {margin:'0px', overflow:'hidden', 'overscroll-behavior':'none'});
         viewport = fullWindowViewport(canvas, doc, win);
     } else if (config.canvasId) {
-        style(canvas, {width:'100%', display:'block', 'touch-action':config.fitContentHeight ? 'pan-y' : 'none'});
+        style(canvas, {width:'100%', display:'block', 'touch-action':config.fitContentHeight ? 'pan-y' : 'none',
+            outline:'none', 'user-select':'none', '-webkit-user-select':'none'});
+        applyInlineHeightFallback(canvas, config.specHeight ?? config.height, Boolean(config.fitContentHeight), win);
     }
     if (page || full) savedTitle = doc.title;
     return {canvas, page, full, viewport, get hasRequestedHeight() { return requestedHeight !== undefined; },
@@ -97,47 +149,58 @@ export function selectRuneCanvas(provided, config) {
         staticHandoff?.dispose();
         if (wrapper) wrapper.replaceWith(canvas);
         for (const undo of changes.reverse()) undo();
+        if (!hadCanvasAttr) canvas.removeAttribute('data-rune-canvas');
         if (owned) canvas.remove();
     }};
 }
 
-// CSS insets can settle after orientation changes without another window resize.
+// Tracks safe-area insets and unzoomed visualViewport band without resizing the full-window
+// layout-viewport canvas when mobile soft keyboards open (#1539, #2301).
 function fullWindowViewport(canvas, doc, win) {
     const probe = doc.createElement('div');
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;width:0;height:0;box-sizing:content-box;' +
         'padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
     doc.body.append(probe);
-    const original = ['width','height','left','top'].map(name =>
-        [name, canvas.style.getPropertyValue(name), canvas.style.getPropertyPriority(name)]);
     let observer;
     return {
         insets: [0, 0, 0, 0],
-        watch(resized, options) {
-            const update = () => {
+        visual: null,
+        watch(resized, options, onVisualViewport) {
+            const readVisual = () => {
+                const layoutH = Number.isFinite(win.innerHeight) && win.innerHeight > 0 ? win.innerHeight : 0;
                 const v = win.visualViewport;
-                const rect = [v?.width ?? win.innerWidth, v?.height ?? win.innerHeight,
-                              v?.offsetLeft ?? 0, v?.offsetTop ?? 0];
-                original.forEach(([name], i) => {
-                    const value = rect[i] + 'px';
-                    if (canvas.style.getPropertyValue(name) !== value) canvas.style.setProperty(name, value);
-                });
+                const zoomed = v && typeof v.scale === 'number' && v.scale > 1.01;
+                if (!v || zoomed || layoutH <= 0) return null;
+                const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
+                const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
+                const bottom = Math.min(layoutH, top + vh);
+                return bottom > top ? [top, bottom, layoutH] : null;
+            };
+            const update = event => {
                 const css = win.getComputedStyle(probe);
                 const insets = [css.paddingTop, css.paddingRight, css.paddingBottom, css.paddingLeft]
                     .map(value => parseFloat(value) || 0);
                 if (insets.some((n, i) => n !== this.insets[i])) this.insets = insets;
-                resized();
+                const nextVisual = readVisual();
+                const visualChanged = (nextVisual === null) !== (this.visual === null) ||
+                    (nextVisual && this.visual && nextVisual.some((n, i) => Math.abs(n - this.visual[i]) > 0.5));
+                if (visualChanged) {
+                    this.visual = nextVisual;
+                    onVisualViewport?.(nextVisual);
+                }
+                // visualViewport-only keyboard resize must not steal layout viewport size or drop focus.
+                if (event?.target !== win.visualViewport) resized();
             };
             win.visualViewport?.addEventListener('resize', update, options);
             win.visualViewport?.addEventListener('scroll', update, options);
             win.addEventListener('resize', update, options);
-            observer = new ResizeObserver(update);
+            observer = new ResizeObserver(() => update());
             observer.observe(probe, {box:'border-box'});
             update();
         },
         dispose() {
             observer?.disconnect();
             probe.remove();
-            for (const [name, previous, priority] of original) canvas.style.setProperty(name, previous, priority);
         }
     };
 }
@@ -186,7 +249,7 @@ function handOffStatic(doc, win, wrapper, exported) {
             node.removeAttribute('id');
             for (const named of node.querySelectorAll('[id]')) { save(named, ['id']); named.removeAttribute('id'); }
         }
-        const live = id && wrapper.querySelector('#' + CSS.escape(id));
+        const live = id && wrapper.querySelector('#' + cssEscape(id));
         if (live) {
             const delta = live.getBoundingClientRect().top - top;
             if (Math.abs(delta) > 2) win.scrollTo({top:win.scrollY + delta, behavior:'instant'});

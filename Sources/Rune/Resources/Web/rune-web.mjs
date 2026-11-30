@@ -2,7 +2,8 @@ import { mountRuneFrameClock } from './rune-web-wake.mjs';
 import { selectRuneCanvas } from './rune-web-page.mjs';
 import { loadRuneShaders, RuneWebGL } from './rune-webgl.mjs';
 import { runePageNow } from './rune-page-clock.mjs';
-import { makeCPUFrameTransfer, mountCPUUnderlay } from './rune-web-cpu-start.mjs';
+import { makeCPUFrameTransfer, mountCPUUnderlay, waitForQuiet } from './rune-web-cpu-start.mjs';
+import { dispatchGpuFallback } from './rune-webgpu-health.mjs';
 import { mountRuneSpelling } from './rune-web-spell.mjs';
 import { mountRunePopup } from './rune-web-popup.mjs';
 import { mountRuneCursor } from './rune-web-cursor.mjs';
@@ -11,81 +12,636 @@ import { mountRuneAccessibility } from './rune-web-accessibility.mjs';
 import { mountRuneTextFonts, runeTextFontsReady, withRuneTextSceneBatch } from './rune-web-text.mjs';
 import { createRuneImageDecoder } from './rune-web-images.mjs';
 export { createRuneTextImports, instantiateRuneBrowser } from './rune-web-text.mjs';
+export { claimWebFile, webFile, releaseWebFile, readWebFile } from './rune-clipboard.mjs';
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iP/.test(navigator.platform || '');
+const IS_FIREFOX = typeof navigator !== 'undefined' && /Firefox\//.test(navigator.userAgent || '');
+const FUNCTION_KEY = /^F([1-9]|1\d|2[0-4])$/;
+const MEDIA_KEYS = ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaTrackNext', 'MediaTrackPrevious', 'MediaStop', 'MediaFastForward', 'MediaRewind'];
+const BROWSER_NAV_KEYS = ['BrowserBack', 'BrowserForward'];
+const NO_AUTOCORRECT_MODES = new Set(['email', 'url', 'numeric', 'decimal', 'tel', 'none']);
+const NO_AUTOCORRECT_AUTOFILL = new Set(['username', 'email', 'one-time-code', 'url', 'tel']);
+const WORDS_AUTOCAP_AUTOFILL = new Set(['name', 'given-name', 'family-name', 'organization']);
+const RECONCILE_BACKOFF_MS = [40, 120, 400, 1200, 1200];
+const MAX_TOUCH_TIMESTAMPS = 64;
+
+const graphemeSegmenter = typeof Intl?.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+const coarsePointer = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+
+function appWindow() {
+    return globalThis.navigator?.standalone === true
+        || (typeof matchMedia === 'function'
+            && matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: minimal-ui)').matches);
+}
+
+// Detects platforms whose browser dispatches touch `contextmenu` while the finger is still down
+// (Android, ChromeOS, Linux), excluding Windows, iOS/iPadOS, and macOS (#1827).
+export function supportsLiveTouchContextMenu(nav = globalThis.navigator) {
+    if (!nav) return false;
+    const uad = (nav.userAgentData?.platform ?? '').toLowerCase();
+    const plat = (nav.platform ?? '').toLowerCase();
+    const ua = (nav.userAgent ?? '').toLowerCase();
+    const maxTouch = typeof nav.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0;
+    if (uad.includes('win') || uad.includes('mac') || uad.includes('ios')) return false;
+    if (plat.includes('win') || plat.includes('mac') || /iphone|ipad|ipod/.test(plat)) return false;
+    if (/windows|iphone|ipad|ipod|macintosh|mac os x/.test(ua)) return false;
+    if (plat === 'macintel' && maxTouch > 1) return false;
+    if (uad.includes('android') || uad.includes('chrome os') || uad.includes('chromeos') || uad.includes('linux')) return true;
+    if (plat.includes('linux') || plat.includes('android')) return true;
+    return /android|cros|linux/.test(ua);
+}
+
+// Browser preferred languages as BCP 47 tags, most preferred first (#2053).
+export function preferredLanguages(nav = globalThis.navigator) {
+    if (!nav) return [];
+    const raw = nav.languages?.length ? [...nav.languages] : (nav.language ? [nav.language] : []);
+    return raw.filter(tag => typeof tag === 'string' && tag.trim().length > 0);
+}
+
+function browserShortcut(event, inField = false) {
+    const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
+    if (event.key === 'F5' || event.key === 'F12' || BROWSER_NAV_KEYS.includes(event.key)) return true;
+    if (!chord) return false;
+    const k = String(event.key ?? '').toLowerCase();
+    if (event.altKey) {
+        if (['i', 'j', 'u'].includes(k)) return true;
+        if (IS_MAC) {
+            if (k === 'c') return true;
+            if (!/^[a-z]$/i.test(event.key) && ['KeyI', 'KeyJ', 'KeyU', 'KeyC'].includes(event.code)) return true;
+        }
+        return false;
+    }
+    if (event.shiftKey && (k === 'c' || (!IS_MAC && ['i', 'j'].includes(k)))) return true;
+    if (['t', 'w', 'n'].includes(k) && appWindow()) return false;
+    if (k === 'c') return !inField;
+    return ['r', 'l', 't', 'w', 'n', 'f', 'g', '=', '+', '-', '0'].includes(k);
+}
+
+function normalizeTextarea(raw) {
+    if (!raw || !raw.includes('\r')) return { dom: raw ?? '', crlfs: null };
+    const crlfs = [];
+    const dom = raw.replace(/\r\n?/g, (match, offset) => {
+        if (match.length === 2) crlfs.push(offset);
+        return '\n';
+    });
+    return { dom, crlfs: crlfs.length ? crlfs : null };
+}
+
+function rawToDom(offset, crlfs) {
+    if (!crlfs) return offset;
+    let lo = 0, hi = crlfs.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (crlfs[mid] < offset) lo = mid + 1;
+        else hi = mid;
+    }
+    return offset - lo;
+}
+
+function domToRaw(offset, crlfs) {
+    if (!crlfs) return offset;
+    let lo = 0, hi = crlfs.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (crlfs[mid] - mid < offset) lo = mid + 1;
+        else hi = mid;
+    }
+    return offset + lo;
+}
+
+function isAutofilled(input) {
+    if (typeof input?.matches !== 'function') return false;
+    for (const selector of [':autofill', ':-webkit-autofill']) {
+        try { if (input.matches(selector)) return true; } catch {}
+    }
+    return false;
+}
+
+function moreThanOneGrapheme(text, segmenter = graphemeSegmenter) {
+    if (!segmenter || !text) return false;
+    let count = 0;
+    for (const _ of segmenter.segment(text)) {
+        if (++count > 1) return true;
+    }
+    return false;
+}
+
+function secureKind(event, input) {
+    if (isAutofilled(input)) return 'secure_replace';
+    const type = event?.inputType;
+    if (!type || type === 'insertReplacementText') return 'secure_replace';
+    if (type === 'insertText') {
+        const added = event.data ?? input?.value ?? '';
+        if (moreThanOneGrapheme(added)) return 'secure_replace';
+    }
+    return 'secure';
+}
+
+function applyInputSemantics(field, inputMode, autofill, secure) {
+    const mode = inputMode || 'text';
+    const af = autofill || '';
+    field.inputMode = mode;
+    if (secure) {
+        const nextAf = af || 'current-password';
+        field.autocomplete = nextAf;
+        field.setAttribute('autocomplete', nextAf);
+        field.name = af === 'new-password' ? 'new-password' : 'password';
+        field.setAttribute('autocorrect', 'off');
+        field.setAttribute('autocapitalize', 'off');
+        field.spellcheck = false;
+        field.removeAttribute('enterkeyhint');
+        return;
+    }
+    const noCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
+    const autoCap = noCorrect || mode === 'search' ? 'none'
+        : WORDS_AUTOCAP_AUTOFILL.has(af) ? 'words' : 'sentences';
+    field.setAttribute('autocapitalize', autoCap);
+    field.setAttribute('autocorrect', noCorrect ? 'off' : 'on');
+    field.spellcheck = !noCorrect;
+    if (mode === 'search') field.setAttribute('enterkeyhint', 'search');
+    else field.removeAttribute('enterkeyhint');
+    if (af) {
+        field.autocomplete = af;
+        field.setAttribute('autocomplete', af);
+    } else {
+        field.autocomplete = '';
+        field.removeAttribute('autocomplete');
+    }
+}
+
+function keyEvent(event) {
+    return { kind: 'key', code: event.code, key: event.key, repeated: event.repeat, shift: event.shiftKey,
+        ctrl: event.ctrlKey, alt: event.altKey, cmd: event.metaKey,
+        altGraph: Boolean(event.getModifierState?.('AltGraph')), isMac: IS_MAC };
+}
+
+// Browser file handles opened through optional web file dialog bridge (#2635).
+const pickedFiles = new Map();
+let nextPickedFile = 1;
+
+function formatPickerAccept(filters) {
+    const exts = [];
+    for (const f of filters ?? []) {
+        for (const raw of f?.extensions ?? []) {
+            const ext = String(raw ?? '').replace(/^[* .]+/, '').trim();
+            if (ext && ext !== '*') exts.push(`.${ext}`);
+        }
+    }
+    return [...new Set(exts)].join(',');
+}
+
+function formatFsaTypes(filters) {
+    const out = [];
+    for (const f of filters ?? []) {
+        const exts = [];
+        for (const raw of f?.extensions ?? []) {
+            const ext = String(raw ?? '').replace(/^[* .]+/, '').trim();
+            if (ext && ext !== '*') exts.push(`.${ext}`);
+        }
+        if (!exts.length) continue;
+        const description = String(f?.name ?? '').trim() || exts.join(', ');
+        out.push({ description, accept: { 'application/octet-stream': [...new Set(exts)] } });
+    }
+    return out;
+}
+
+function offerPickedFiles(entries) {
+    const out = [];
+    for (const entry of entries) {
+        const id = nextPickedFile++;
+        pickedFiles.set(id, Object.assign({ claimed: false }, entry));
+        out.push({ id, name: entry.name ?? '' });
+    }
+    return out;
+}
+
+function settlePickedFiles(offered) {
+    for (const { id } of offered ?? []) {
+        if (pickedFiles.get(id)?.claimed === false) pickedFiles.delete(id);
+    }
+}
+
+export function claimPickedFile(id) {
+    const entry = pickedFiles.get(id);
+    if (!entry || entry.claimed) return false;
+    entry.claimed = true;
+    return true;
+}
+
+export function pickedFile(id) { return pickedFiles.get(id)?.file ?? pickedFiles.get(id)?.handle; }
+
+export function releasePickedFile(id) { pickedFiles.delete(id); }
+
+export async function readPickedFile(id) {
+    const entry = pickedFiles.get(id);
+    if (!entry) return undefined;
+    if (entry.kind === 'read' && entry.file) return new Uint8Array(await entry.file.arrayBuffer());
+    if (entry.kind === 'save-fsa' && entry.handle) {
+        const file = await entry.handle.getFile();
+        return new Uint8Array(await file.arrayBuffer());
+    }
+    throw new Error('this browser file handle is write-only');
+}
+
+export async function writePickedFile(id, bytes) {
+    const entry = pickedFiles.get(id);
+    if (!entry) throw new Error('browser file handle is no longer available');
+    if (entry.kind === 'save-fsa' && entry.handle) {
+        const writable = await entry.handle.createWritable();
+        try {
+            await writable.write(bytes);
+            await writable.close();
+        } catch (err) {
+            try { await writable.abort?.(); } catch {}
+            throw err;
+        }
+        return;
+    }
+    if (entry.kind === 'save-download') {
+        const blob = new Blob([bytes]);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = entry.name || 'download';
+        a.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+        document.body?.append?.(a);
+        try { a.click(); } finally { a.remove?.(); }
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return;
+    }
+    throw new Error('browser <input type="file"> handles are read-only');
+}
 
 // Mount alongside Rune's canvas. The page keeps its native text field for screen
 // readers, IMEs and text editing, while Rune owns the model and draws its contents.
-export function mountRuneFields(canvas, send, placeEditor) {
+export function mountRuneFields(canvas, send, placeEditor, { isPopupOpen, isPage = false } = {}) {
     const doc = canvas.ownerDocument;
+    const win = doc.defaultView ?? window;
     const plain = doc.createElement('textarea');
     plain.wrap = 'off';
     plain.setAttribute('aria-label', 'Text input');
+    plain.setAttribute('autocapitalize', 'sentences');
     const password = doc.createElement('input');
     password.type = 'password';
     password.setAttribute('aria-label', 'Password input');
-    password.autocomplete = 'off';
+    password.autocomplete = 'current-password';
+    password.setAttribute('autocomplete', 'current-password');
+    password.setAttribute('autocorrect', 'off');
+    password.setAttribute('autocapitalize', 'off');
     password.spellcheck = false;
 
     const listeners = new AbortController();
     const options = { signal: listeners.signal };
     const active = () => doc.activeElement;
     let mirror = null;
+    let domText = '';
+    let crlfs = null;
     let composing = false;
+    let syncing = false;
+    let domFocused = false;
+    let pendingFieldBlur = false;
+    let focusGen = 0;
+    let reconcileRaf = 0;
+    let reconcileTimer = 0;
+    let reconcileFollowUp = false;
+    const pressedPointers = new Map();
+    const pointerEndTimers = new Map();
+    let pointerGen = 0;
+
+    function activeField() { return mirror ? (mirror.secure ? password : plain) : null; }
+
+    function cancelReconcile() {
+        if (reconcileRaf) {
+            if (typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(reconcileRaf);
+            else clearTimeout(reconcileRaf);
+            reconcileRaf = 0;
+        }
+        if (reconcileTimer) {
+            clearTimeout(reconcileTimer);
+            reconcileTimer = 0;
+        }
+        reconcileFollowUp = false;
+    }
+
+    function clearPointerEndTimer(pid) {
+        const id = pointerEndTimers.get(pid);
+        if (id) {
+            clearTimeout(id);
+            pointerEndTimers.delete(pid);
+        }
+    }
+
+    function clearAllPointerEndTimers() {
+        for (const id of pointerEndTimers.values()) clearTimeout(id);
+        pointerEndTimers.clear();
+    }
+
+    function reconcileFocus(clearPending = false) {
+        if (listeners.signal.aborted || syncing) return false;
+        if (pressedPointers.size > 0) return false;
+        if (clearPending) pendingFieldBlur = false;
+        const field = activeField();
+        if (!mirror || !field || !domFocused || isPopupOpen?.()) return false;
+        if (active() === field) return false;
+        if (typeof doc.hasFocus === 'function' && !doc.hasFocus()) return false;
+        if (doc.hidden) return false;
+        pendingFieldBlur = false;
+        domFocused = false;
+        cancelReconcile();
+        send({ kind: 'fieldBlur', key: mirror.key });
+        return true;
+    }
+
+    function scheduleReconcile(followUp = false) {
+        if (listeners.signal.aborted || !mirror || !domFocused) return;
+        if (followUp) reconcileFollowUp = true;
+        if (reconcileRaf) return;
+        const field = activeField();
+        if (reconcileTimer) {
+            if (active() === field) return;
+            clearTimeout(reconcileTimer);
+            reconcileTimer = 0;
+        }
+        const gen = focusGen;
+        const scheduleBackoff = idx => {
+            if (idx >= RECONCILE_BACKOFF_MS.length || listeners.signal.aborted || gen !== focusGen) {
+                pendingFieldBlur = false;
+                reconcileFollowUp = false;
+                return;
+            }
+            const cur = activeField();
+            if (!mirror || !domFocused || active() !== cur) {
+                reconcileFocus(true);
+                return;
+            }
+            reconcileTimer = setTimeout(() => {
+                reconcileTimer = 0;
+                if (listeners.signal.aborted || gen !== focusGen) return;
+                const last = idx + 1 >= RECONCILE_BACKOFF_MS.length;
+                if (reconcileFocus(last)) return;
+                if (!last && reconcileFollowUp && mirror && domFocused && active() === activeField()) {
+                    scheduleBackoff(idx + 1);
+                } else {
+                    pendingFieldBlur = false;
+                    reconcileFollowUp = false;
+                }
+            }, RECONCILE_BACKOFF_MS[idx]);
+        };
+        const run = () => {
+            reconcileRaf = 0;
+            if (listeners.signal.aborted || gen !== focusGen) return;
+            const more = reconcileFollowUp;
+            if (reconcileFocus(!more)) return;
+            if (more && !listeners.signal.aborted && gen === focusGen && mirror && domFocused && active() === activeField()) {
+                scheduleBackoff(0);
+            } else {
+                pendingFieldBlur = false;
+                reconcileFollowUp = false;
+            }
+        };
+        reconcileRaf = typeof win.requestAnimationFrame === 'function'
+            ? win.requestAnimationFrame(run) : setTimeout(run, 0);
+    }
+
+    function checkFieldBlur() {
+        if (!pendingFieldBlur) return;
+        if (!reconcileFocus(false)) scheduleReconcile(true);
+    }
+
+    function reconcileOnActivity() {
+        if (listeners.signal.aborted || syncing || !mirror || !domFocused || isPopupOpen?.()) return;
+        if (active() === activeField()) return;
+        reconcileFocus(false);
+    }
+
+    function releaseProxyFocus(field) {
+        if (listeners.signal.aborted || mirror || active() !== field || isPopupOpen?.()) return;
+        if (!isPage) canvas.focus({ preventScroll: true });
+        if (active() === field) field.blur?.();
+    }
+
+    const isTempClipboard = event => Boolean(event?.relatedTarget?.hasAttribute?.('data-rune-clipboard'));
+
     for (const field of [plain, password]) {
         const sentKeys = new Set();
-        field.addEventListener('blur', () => sentKeys.clear(), options);
+        const isSecure = field === password;
+        field.hidden = true;
+        field.inert = true;
+        field.tabIndex = -1;
+        field.inputMode = coarsePointer() ? 'none' : 'text';
+        field.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px;pointer-events:none';
+        doc.body.append(field);
+
+        field.addEventListener('focus', () => {
+            if (!listeners.signal.aborted && mirror && field === activeField()) {
+                focusGen += 1;
+                domFocused = true;
+                pendingFieldBlur = false;
+                cancelReconcile();
+            }
+        }, options);
+        const onFieldLostFocus = event => {
+            if (listeners.signal.aborted || syncing || !mirror || field !== activeField() || isTempClipboard(event)) return;
+            pendingFieldBlur = true;
+            queueMicrotask(checkFieldBlur);
+        };
+        field.addEventListener('blur', event => {
+            if (isTempClipboard(event)) return;
+            sentKeys.clear();
+            onFieldLostFocus(event);
+        }, options);
+        field.addEventListener('focusout', onFieldLostFocus, options);
         field.addEventListener('keyup', event => {
             if (sentKeys.delete(event.code)) send({ ...keyEvent(event), kind: 'keyup', field: true });
         }, options);
-        field.hidden = true;
-        field.tabIndex = -1;
-        field.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0;opacity:0;font-size:16px;pointer-events:none';
-        doc.body.append(field);
         field.addEventListener('compositionstart', () => { composing = true; }, options);
         field.addEventListener('compositionend', () => {
             composing = false;
             acceptInput(field);
         }, options);
         field.addEventListener('input', event => {
-            if (!composing && !event.isComposing) acceptInput(field);
+            if (!composing && !event.isComposing) acceptInput(field, event);
+        }, options);
+        field.addEventListener('beforeinput', event => {
+            if (mirror && field !== activeField()) return;
+            if (composing || event.isComposing) return;
+            const inField = Boolean(mirror);
+            const after = !inField ? () => releaseProxyFocus(field) : undefined;
+            if (!inField && event.inputType === 'insertText' && event.data === ' ') {
+                event.preventDefault();
+                send({ kind: 'key', key: ' ', code: 'Space', field: true, isMac: IS_MAC });
+                after?.();
+                return;
+            }
+            if (event.inputType?.startsWith('delete')) {
+                const forward = event.inputType.endsWith('Forward');
+                if (isSecure || !inField) {
+                    const keyName = forward ? 'Delete' : 'Backspace';
+                    if (send({ kind: 'key', key: keyName, code: keyName, alt: event.inputType.includes('Word'), field: true, isMac: IS_MAC })) {
+                        event.preventDefault();
+                    }
+                    after?.();
+                } else {
+                    const atStart = field.selectionStart === 0 && field.selectionEnd === 0;
+                    const atEnd = field.selectionStart === field.value.length && field.selectionEnd === field.value.length;
+                    if (atStart && !forward) {
+                        event.preventDefault();
+                        send({ kind: 'key', key: 'Backspace', code: 'Backspace', alt: event.inputType.includes('Word'), field: true, isMac: IS_MAC });
+                    } else if (atEnd && forward) {
+                        event.preventDefault();
+                        send({ kind: 'key', key: 'Delete', code: 'Delete', alt: event.inputType.includes('Word'), field: true, isMac: IS_MAC });
+                    }
+                }
+            }
         }, options);
         field.addEventListener('keydown', event => {
-            if (composing || event.isComposing) return;
+            if (mirror && field !== activeField()) return;
+            if (composing || event.isComposing || event.keyCode === 229) return;
             if (placeEditor && event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+            const inField = Boolean(mirror);
             // Navigation and undo operate on the full model, beyond the mirrored window.
             // Copy, cut and paste arrive as separate browser clipboard events.
             const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
-            if (chord && ['c', 'v', 'x'].includes(event.key.toLowerCase())) return;
+            if (inField && chord && ['c', 'v', 'x'].includes(String(event.key ?? '').toLowerCase())) return;
             const editing = ['Enter', 'Tab', 'Escape', 'PageUp', 'PageDown', 'Home', 'End',
                 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
-            if (field === password) editing.push('Backspace', 'Delete');
-            if (chord || editing.includes(event.key)) {
-                sentKeys.add(event.code);
-                if (send({ ...keyEvent(event), field: true })) event.preventDefault();
+            if (!inField) {
+                // Hidden proxy still focused for a turn after blur: Space & control keys go to Rune (#2590).
+                editing.push(' ', 'Backspace', 'Delete', 'Insert', 'ContextMenu', 'PrintScreen', 'ScrollLock', 'Pause');
+            } else if (isSecure) {
+                editing.push('Backspace', 'Delete');
+            } else {
+                // Boundary Backspace (offset 0, #1514) and Delete (at end, #1584) fire no DOM input event.
+                if (field.selectionStart === 0 && field.selectionEnd === 0) editing.push('Backspace');
+                if (field.selectionStart === field.value.length && field.selectionEnd === field.value.length) editing.push('Delete');
             }
+            const functionKey = FUNCTION_KEY.test(event.key) && !browserShortcut(event, inField);
+            const mediaKey = MEDIA_KEYS.includes(event.key);
+            const browserNavKey = BROWSER_NAV_KEYS.includes(event.key);
+            const printableAfterBlur = !inField && !chord && typeof event.key === 'string'
+                && Array.from(event.key).length === 1 && !/[\u0000-\u001f\u007f-\u009f]/.test(event.key);
+            if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableAfterBlur && !editing.includes(event.key)) return;
+            const isBrowser = browserShortcut(event, inField);
+            sentKeys.add(event.code);
+            const handled = send({ ...keyEvent(event), field: true });
+            // Let browser shortcuts pass through focused inputs unless consumed (#2613).
+            if (handled || !isBrowser) event.preventDefault();
+            if (!inField) releaseProxyFocus(field);
         }, options);
     }
 
+    const finishPointer = (pid, gen) => {
+        if (gen === undefined || pressedPointers.get(pid) !== gen) return;
+        clearPointerEndTimer(pid);
+        pressedPointers.delete(pid);
+        if (listeners.signal.aborted) return;
+        if (pendingFieldBlur) queueMicrotask(checkFieldBlur);
+        else if (mirror && domFocused && active() !== activeField()) queueMicrotask(reconcileOnActivity);
+    };
+    win.addEventListener('pointerdown', event => {
+        if (typeof event.pointerId === 'number') {
+            clearPointerEndTimer(event.pointerId);
+            pressedPointers.set(event.pointerId, ++pointerGen);
+        }
+    }, { ...options, capture: true, passive: true });
+    const captureEnd = event => {
+        const pid = event.pointerId;
+        const gen = typeof pid === 'number' ? pressedPointers.get(pid) : undefined;
+        if (gen !== undefined) {
+            clearPointerEndTimer(pid);
+            pointerEndTimers.set(pid, setTimeout(() => {
+                pointerEndTimers.delete(pid);
+                finishPointer(pid, gen);
+            }, 0));
+        } else if (pendingFieldBlur) {
+            queueMicrotask(checkFieldBlur);
+        }
+    };
+    const bubbleEnd = event => {
+        const pid = event.pointerId;
+        if (typeof pid === 'number') finishPointer(pid, pressedPointers.get(pid));
+    };
+    for (const type of ['pointerup', 'pointercancel']) {
+        win.addEventListener(type, captureEnd, { ...options, capture: true, passive: true });
+        win.addEventListener(type, bubbleEnd, { ...options, passive: true });
+    }
+    doc.addEventListener('focusin', event => {
+        if (listeners.signal.aborted || syncing || !mirror || !domFocused || isPopupOpen?.()) return;
+        if (event.target === activeField() || event.target?.hasAttribute?.('data-rune-clipboard')) return;
+        pendingFieldBlur = true;
+        queueMicrotask(checkFieldBlur);
+    }, options);
+    for (const type of ['keydown', 'wheel', 'pointermove']) {
+        win.addEventListener(type, reconcileOnActivity, { ...options, capture: true, passive: true });
+    }
+    win.addEventListener('blur', () => {
+        pendingFieldBlur = false;
+        clearAllPointerEndTimers();
+        pressedPointers.clear();
+    }, options);
+    win.addEventListener('focus', () => {
+        if (mirror && domFocused && active() !== activeField()) scheduleReconcile(false);
+    }, options);
+    doc.addEventListener('visibilitychange', () => {
+        if (doc.hidden) {
+            pendingFieldBlur = false;
+            clearAllPointerEndTimers();
+            pressedPointers.clear();
+        } else if (mirror && domFocused && active() !== activeField()) {
+            scheduleReconcile(false);
+        }
+    }, options);
+
     function selection() {
         const backward = plain.selectionDirection === 'backward';
+        const rawStart = domToRaw(plain.selectionStart, crlfs);
+        const rawEnd = domToRaw(plain.selectionEnd, crlfs);
         return {
-            anchor: backward ? plain.selectionEnd : plain.selectionStart,
-            focus: backward ? plain.selectionStart : plain.selectionEnd
+            anchor: backward ? rawEnd : rawStart,
+            focus: backward ? rawStart : rawEnd
         };
     }
 
-    function acceptInput(field) {
-        if (!mirror || field !== active()) return;
+    function applyDomSelection(anchor, focus) {
+        const domAnchor = rawToDom(anchor, crlfs);
+        const domFocus = rawToDom(focus, crlfs);
+        const start = Math.min(domAnchor, domFocus), end = Math.max(domAnchor, domFocus);
+        const dir = domAnchor > domFocus ? 'backward' : 'forward';
+        if (plain.selectionStart !== start || plain.selectionEnd !== end || plain.selectionDirection !== dir) {
+            plain.setSelectionRange(start, end, dir);
+        }
+    }
+
+    function acceptInput(field, event) {
+        if (!mirror || field !== active()) {
+            if (!mirror) field.value = '';
+            return;
+        }
         if (field === password) {
+            const kind = secureKind(event, password);
             const text = password.value;
             password.value = '';
-            if (text && mirror.secure) send({ kind: 'insert', key: mirror.key, text });
-        } else if (!mirror.secure && plain.value !== mirror.text) {
-            send({ kind: 'edit', key: mirror.key, base: mirror.base, expected: mirror.text, text: plain.value, ...selection() });
+            if (mirror.secure && (kind === 'secure_replace' || text)) {
+                send({ kind: 'insert', key: mirror.key, text, ...(kind === 'secure_replace' ? { replace: true } : {}) });
+            }
+        } else if (!mirror.secure) {
+            const domValue = plain.value;
+            if (domValue !== domText) {
+                send({ kind: 'edit', key: mirror.key, base: mirror.base, expected: mirror.text, text: domValue, ...selection() });
+                // Resync hidden textarea if Rune's on_input_change rejected or cleared the edit (#1504).
+                if (mirror && !mirror.secure && plain.value !== domText) {
+                    plain.value = domText;
+                    applyDomSelection(mirror.anchor, mirror.focus);
+                }
+            }
         }
     }
 
     const selected = () => {
-        if (composing || !mirror || mirror.secure || active() !== plain || plain.value !== mirror.text) return;
+        if (syncing || composing || !mirror || mirror.secure || active() !== plain || plain.value !== domText) return;
         const { anchor, focus } = selection();
         if (anchor !== mirror.anchor || focus !== mirror.focus) {
             send({ kind: 'selection', key: mirror.key, base: mirror.base, expected: mirror.text, anchor, focus });
@@ -93,14 +649,22 @@ export function mountRuneFields(canvas, send, placeEditor) {
     };
     plain.addEventListener('select', selected, options);
     doc.addEventListener('selectionchange', selected, options);
-    password.addEventListener('beforeinput', event => {
-        if (!mirror?.secure || composing || !event.inputType.startsWith('delete')) return;
-        const key = event.inputType.endsWith('Backward') ? 'Backspace' : 'Delete';
-        if (send({ kind: 'key', key, code: key, field: true })) event.preventDefault();
-    }, options);
+
+    function focusProxy(field, force = false) {
+        focusGen += 1;
+        pendingFieldBlur = false;
+        cancelReconcile();
+        field.inert = false;
+        field.hidden = false;
+        // Set inputMode before focus() so iOS Safari evaluates the keyboard mode immediately (#2276).
+        field.inputMode = mirror?.inputMode || 'text';
+        if (force || active() !== field) field.focus({ preventScroll: true });
+        if (active() === field) domFocused = true;
+        if (mirror && !mirror.secure && !composing) applyDomSelection(mirror.anchor, mirror.focus);
+    }
 
     return {
-        activeEditor() { return mirror ? (mirror.secure ? password : plain) : null; },
+        activeEditor() { return activeField(); },
         clipboardTarget(target) {
             if (target !== active() || !mirror) return null;
             if (target === password && mirror.secure) return 'password';
@@ -108,45 +672,81 @@ export function mountRuneFields(canvas, send, placeEditor) {
             selected();
             return 'plain';
         },
+        activate(force = false) {
+            if (isPopupOpen?.()) return;
+            const field = activeField();
+            if (field) focusProxy(field, force);
+        },
+        onVisualViewport() {
+            if (mirror && domFocused && active() !== activeField()) scheduleReconcile(false);
+        },
         sync(next, activate = false) {
             const ownedFocus = active() === plain || active() === password;
+            const canvasFocused = active() === canvas;
             if (composing && mirror && next?.key === mirror.key && next.secure === mirror.secure) return;
-            composing = false;
-            mirror = next;
-            plain.hidden = !next || next.secure;
-            password.hidden = !next?.secure;
-            plain.setAttribute('aria-label', next && !next.secure && next.label || 'Text input');
-            password.setAttribute('aria-label', next?.secure && next.label || 'Password input');
-            password.value = '';
-            const text = next && !next.secure ? next.text : '';
-            if (plain.value !== text) plain.value = text;
-            if (next && !next.secure) {
-                const { anchor, focus } = selection();
-                if (anchor !== next.anchor || focus !== next.focus) {
-                    plain.setSelectionRange(Math.min(next.anchor, next.focus), Math.max(next.anchor, next.focus),
-                        next.anchor > next.focus ? 'backward' : 'forward');
+            syncing = true;
+            try {
+                composing = false;
+                mirror = next;
+                const norm = next && !next.secure ? normalizeTextarea(next.text) : { dom: '', crlfs: null };
+                domText = norm.dom;
+                crlfs = norm.crlfs;
+                plain.hidden = !next || next.secure;
+                plain.inert = !next || next.secure;
+                password.hidden = !next?.secure;
+                password.inert = !next?.secure;
+                plain.setAttribute('aria-label', next && !next.secure && next.label || 'Text input');
+                password.setAttribute('aria-label', next?.secure && next.label || 'Password input');
+                password.value = '';
+                if (!next) {
+                    focusGen += 1;
+                    pendingFieldBlur = false;
+                    domFocused = false;
+                    cancelReconcile();
+                    plain.value = '';
+                    const idleMode = coarsePointer() ? 'none' : 'text';
+                    plain.inputMode = idleMode;
+                    password.inputMode = idleMode;
+                } else {
+                    const activeProxy = next.secure ? password : plain;
+                    applyInputSemantics(activeProxy, next.inputMode, next.autofill, next.secure);
+                    if (!next.secure) {
+                        if (plain.value !== domText) plain.value = domText;
+                        applyDomSelection(next.anchor, next.focus);
+                    } else {
+                        plain.value = '';
+                    }
                 }
+                const target = next ? (next.secure ? password : plain) : canvas;
+                placeEditor?.(next ? target : null, next?.key);
+                // Reclaim focus from canvas or activate when editing (skip while popup menu is open, #1463/#1805).
+                if (!isPopupOpen?.()) {
+                    if (next && (ownedFocus || activate || (canvasFocused && !pendingFieldBlur))) {
+                        focusProxy(target, activate);
+                    } else if (!next && ownedFocus && active() !== canvas) {
+                        if (!isPage) canvas.focus({ preventScroll: true });
+                        if (active() === plain || active() === password) active().blur?.();
+                    } else if (next && active() === target) {
+                        domFocused = true;
+                    }
+                }
+            } finally {
+                syncing = false;
             }
-            const target = next ? (next.secure ? password : plain) : canvas;
-            placeEditor?.(next ? target : null, next?.key);
-            if ((ownedFocus || (next && activate)) && active() !== target) target.focus({ preventScroll: true });
         },
         dispose() {
             listeners.abort();
+            cancelReconcile();
+            clearAllPointerEndTimers();
+            pressedPointers.clear();
             mirror = null;
+            domText = '';
+            crlfs = null;
             plain.value = password.value = '';
             plain.remove();
             password.remove();
         }
     };
-}
-
-const IS_MAC = typeof navigator !== 'undefined' && /Mac|iP/.test(navigator.platform || '');
-
-function keyEvent(event) {
-    return { kind: 'key', code: event.code, key: event.key, repeated: event.repeat, shift: event.shiftKey,
-        ctrl: event.ctrlKey, alt: event.altKey, cmd: event.metaKey,
-        altGraph: Boolean(event.getModifierState?.('AltGraph')), isMac: IS_MAC };
 }
 
 // The caller initializes the WASI Preview 1 reactor once, e.g. with wasi.initialize(instance).
@@ -206,10 +806,14 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
     let lastSize, lastInsets;
     const accessibility = wasm.rune_web_accessibility ? mountRuneAccessibility(canvas, send, Boolean(page)) : null;
     const cursor = wasm.rune_web_cursor && mountRuneCursor(canvas);
-    const fields = mountRuneFields(canvas, send, accessibility?.attachEditor);
     const listeners = new AbortController();
     const options = { signal: listeners.signal };
-    const popup = wasm.rune_web_popup && mountRunePopup(canvas, send, fields, listeners.signal);
+    let popup = null;
+    const fields = mountRuneFields(canvas, send, accessibility?.attachEditor, {
+        isPopupOpen: () => Boolean(popup?.isOpen?.()),
+        isPage: Boolean(page)
+    });
+    popup = wasm.rune_web_popup ? mountRunePopup(canvas, send, fields, listeners.signal) : null;
     const clipboard = wasm.rune_web_clipboard && mountRuneClipboard(canvas, fields, send, () => {
         const size = wasm.rune_web_clipboard();
         if (!size) return null;
@@ -233,6 +837,347 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         frames.request();
     });
     let idleRequest = null;
+
+    // Optional WebImageDraw DOM overlay (#2637), feature-detected via `wasm.rune_web_web_images`.
+    let webImagesLayer = null;
+    const webImageNodes = new Map();
+    function ensureWebImagesLayer() {
+        if (webImagesLayer) return webImagesLayer;
+        const doc = canvas.ownerDocument;
+        const layer = doc.createElement('div');
+        layer.setAttribute('data-rune-web-images', '');
+        layer.setAttribute('aria-hidden', 'true');
+        if (page) {
+            layer.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;';
+        } else if (!layout.full && canvas.parentElement) {
+            layer.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;';
+        } else {
+            layer.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;';
+        }
+        if (accessibility?.root?.parentElement) accessibility.root.parentElement.insertBefore(layer, accessibility.root);
+        else canvas.after(layer);
+        webImagesLayer = layer;
+        return layer;
+    }
+    function syncWebImages() {
+        if (typeof wasm.rune_web_web_images !== 'function') return;
+        const size = wasm.rune_web_web_images();
+        if (!size) return;
+        const items = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size)));
+        if (!Array.isArray(items) || !items.length) {
+            if (webImagesLayer) {
+                for (const entry of webImageNodes.values()) (entry.clips[0] ?? entry.img).remove();
+                webImageNodes.clear();
+                webImagesLayer.remove();
+                webImagesLayer = null;
+            }
+            return;
+        }
+        const doc = canvas.ownerDocument;
+        const layer = ensureWebImagesLayer();
+        const seen = new Set();
+        let cursorNode = layer.firstElementChild;
+        for (const item of items) {
+            seen.add(item.id);
+            let entry = webImageNodes.get(item.id);
+            if (!entry) {
+                const img = doc.createElement('img');
+                img.alt = '';
+                img.decoding = 'async';
+                img.draggable = false;
+                img.setAttribute('aria-hidden', 'true');
+                img.setAttribute('data-rune-web-image', String(item.id));
+                entry = { img, clips: [], url: '' };
+                webImageNodes.set(item.id, entry);
+            }
+            const specs = [];
+            if (item.c) specs.push([item.c[0], item.c[1], item.c[2], item.c[3], 0, 0, 0, 0]);
+            if (item.rc) for (const rc of item.rc) specs.push(rc);
+            const dropped = entry.clips.length > specs.length ? entry.clips.splice(specs.length) : [];
+            while (entry.clips.length < specs.length) entry.clips.push(doc.createElement('div'));
+            const rootEl = entry.clips.length > 0 ? entry.clips[0] : entry.img;
+            if (cursorNode === rootEl) cursorNode = cursorNode.nextElementSibling;
+            else while (cursorNode && (cursorNode === entry.img || dropped.includes(cursorNode))) cursorNode = cursorNode.nextElementSibling;
+            for (let k = 0; k < entry.clips.length; k++) {
+                const nextChild = k + 1 < entry.clips.length ? entry.clips[k + 1] : entry.img;
+                if (nextChild.parentElement !== entry.clips[k]) entry.clips[k].insertBefore(nextChild, null);
+            }
+            if (rootEl.parentElement !== layer || rootEl.nextElementSibling !== cursorNode) {
+                layer.insertBefore(rootEl, cursorNode);
+            }
+            for (const old of dropped) old.remove();
+            let ox = 0, oy = 0;
+            for (let k = 0; k < specs.length; k++) {
+                const [cx, cy, cw, ch, tl, tr, br, bl] = specs[k];
+                const el = entry.clips[k];
+                let css = `position:absolute;left:${cx - ox}px;top:${cy - oy}px;width:${cw}px;height:${ch}px;overflow:hidden;pointer-events:none;`;
+                if (tl || tr || br || bl) css += `border-radius:${tl}px ${tr}px ${br}px ${bl}px;`;
+                if (el.style.cssText !== css) el.style.cssText = css;
+                ox = cx; oy = cy;
+            }
+            if (entry.url !== item.u) {
+                entry.url = item.u;
+                entry.img.src = item.u;
+            }
+            const [x, y, w, hPx] = item.r;
+            const fit = item.f ?? 'fill';
+            const pos = item.p ?? '50% 50%';
+            let css = item.m
+                ? `position:absolute;left:0;top:0;width:${w}px;height:${hPx}px;transform-origin:0 0;transform:matrix(${item.m[0]},${item.m[1]},${item.m[2]},${item.m[3]},${item.m[4] - ox},${item.m[5] - oy});`
+                : `position:absolute;left:${x - ox}px;top:${y - oy}px;width:${w}px;height:${hPx}px;`;
+            css += `display:block;margin:0;padding:0;border:0;max-width:none;max-height:none;object-fit:${fit};object-position:${pos};pointer-events:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;`;
+            if (item.rad) css += `border-radius:${item.rad[0]}px ${item.rad[1]}px ${item.rad[2]}px ${item.rad[3]}px;`;
+            if (item.n) css += 'image-rendering:pixelated;';
+            if (item.o !== undefined) css += `opacity:${item.o};`;
+            if (entry.img.style.cssText !== css) entry.img.style.cssText = css;
+        }
+        for (const [id, entry] of webImageNodes) {
+            if (!seen.has(id)) {
+                (entry.clips[0] ?? entry.img).remove();
+                webImageNodes.delete(id);
+            }
+        }
+    }
+
+    // Optional browser file picker bridge (#2635), feature-detected via `wasm.rune_web_file_dialog`.
+    let cancelFilePicker = null;
+    function syncFileDialog() {
+        if (typeof wasm.rune_web_file_dialog !== 'function') return;
+        const size = wasm.rune_web_file_dialog();
+        if (!size) return;
+        const req = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size)));
+        openFilePicker(req.id, req.kind, Boolean(req.multiple), req.filters ?? [], req.fileName ?? '');
+    }
+    function openFilePicker(id, kind, multiple, filters, fileName) {
+        cancelFilePicker?.();
+        const doc = canvas.ownerDocument;
+        const win = doc.defaultView ?? window;
+        const sendDeferred = (event, after) => {
+            queueMicrotask(() => {
+                if (disposed) { after?.(); return; }
+                try { send(event); } finally { after?.(); }
+            });
+        };
+        if (kind === 'save') {
+            const suggestedName = String(fileName || '').trim() || 'download';
+            if (typeof win.showSaveFilePicker === 'function') {
+                const opts = { suggestedName };
+                const types = formatFsaTypes(filters);
+                if (types.length) opts.types = types;
+                let cancelled = false;
+                cancelFilePicker = () => { cancelled = true; cancelFilePicker = null; };
+                let promise;
+                try { promise = win.showSaveFilePicker(opts); }
+                catch (err) {
+                    cancelFilePicker = null;
+                    sendDeferred({ kind: 'fileDialog', id, error: String(err?.message || err || 'save file picker failed') });
+                    return;
+                }
+                Promise.resolve(promise).then(handle => {
+                    cancelFilePicker = null;
+                    if (cancelled || disposed) return;
+                    const offered = offerPickedFiles([{ kind: 'save-fsa', handle, name: handle?.name || suggestedName }]);
+                    try { send({ kind: 'fileDialog', id, files: offered }); } finally { settlePickedFiles(offered); }
+                }, err => {
+                    cancelFilePicker = null;
+                    if (cancelled || disposed) return;
+                    if (err?.name === 'AbortError') send({ kind: 'fileDialog', id, cancel: true });
+                    else send({ kind: 'fileDialog', id, error: String(err?.message || err || 'save file picker failed') });
+                });
+                return;
+            }
+            const offered = offerPickedFiles([{ kind: 'save-download', name: suggestedName }]);
+            sendDeferred({ kind: 'fileDialog', id, files: offered }, () => settlePickedFiles(offered));
+            return;
+        }
+        const input = doc.createElement('input');
+        input.type = 'file';
+        input.multiple = multiple;
+        const accept = formatPickerAccept(filters);
+        if (accept) input.accept = accept;
+        input.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+        doc.body?.append?.(input);
+        let settled = false, focusTimer = 0;
+        const cleanup = () => {
+            if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
+            win.removeEventListener('focus', onFocus);
+            input.remove();
+            if (cancelFilePicker === abort) cancelFilePicker = null;
+        };
+        const abort = () => { settled = true; cleanup(); };
+        const finishCancel = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (!disposed) send({ kind: 'fileDialog', id, cancel: true });
+        };
+        const onFocus = () => {
+            if (settled) return;
+            if (focusTimer) clearTimeout(focusTimer);
+            focusTimer = setTimeout(() => {
+                focusTimer = 0;
+                if (!settled && !(input.files?.length)) finishCancel();
+            }, 300);
+        };
+        input.addEventListener('change', () => {
+            if (settled) return;
+            settled = true;
+            const list = [...(input.files ?? [])];
+            cleanup();
+            if (!list.length) {
+                if (!disposed) send({ kind: 'fileDialog', id, cancel: true });
+                return;
+            }
+            const offered = offerPickedFiles(list.map(file => ({ kind: 'read', file, name: file.name ?? '' })));
+            try { if (!disposed) send({ kind: 'fileDialog', id, files: offered }); }
+            finally { settlePickedFiles(offered); }
+        });
+        input.addEventListener('cancel', finishCancel);
+        win.addEventListener('focus', onFocus);
+        cancelFilePicker = abort;
+        try {
+            input.click();
+        } catch (err) {
+            settled = true;
+            cleanup();
+            sendDeferred({ kind: 'fileDialog', id, error: String(err?.message || err || 'failed to open file picker') });
+        }
+    }
+
+    // Pointer Lock API support (#2212, #2274): plain lock synchronously, upgrade unadjustedMovement in place.
+    let pointerLocked = false, pointerLockPending = false, pointerLockSeq = 0;
+    let pointerLockHasPromise = false, pointerLockCalling = false, pointerLockSyncError = false;
+    let pointerLockUnadjustedFailed = false;
+    function upgradeUnadjustedMovement(seq) {
+        const doc = canvas.ownerDocument;
+        if (disposed || pointerLockUnadjustedFailed || !pointerLocked || pointerLockSeq !== seq) return;
+        if (doc.pointerLockElement !== canvas || typeof canvas.requestPointerLock !== 'function') return;
+        try {
+            const res = canvas.requestPointerLock({ unadjustedMovement: true });
+            if (res && typeof res.then === 'function') {
+                res.then(() => {}, err => {
+                    if (err && err.name === 'NotSupportedError') pointerLockUnadjustedFailed = true;
+                });
+            } else {
+                pointerLockUnadjustedFailed = true;
+            }
+        } catch (err) {
+            if (err && (err.name === 'NotSupportedError' || err.name === 'TypeError')) {
+                pointerLockUnadjustedFailed = true;
+            }
+        }
+    }
+    function requestPointerLock() {
+        if (disposed) return;
+        if (typeof canvas.requestPointerLock !== 'function') {
+            queueMicrotask(() => { if (!disposed) send({ kind: 'pointerLock', locked: false, refused: true }); });
+            return;
+        }
+        const seq = ++pointerLockSeq;
+        pointerLockPending = true;
+        pointerLockHasPromise = false;
+        const fail = () => {
+            if (disposed || pointerLockSeq !== seq) return;
+            pointerLockPending = false;
+            pointerLockHasPromise = false;
+            send({ kind: 'pointerLock', locked: false, refused: true });
+        };
+        try {
+            pointerLockCalling = true;
+            pointerLockSyncError = false;
+            let res;
+            try { res = canvas.requestPointerLock(); }
+            finally { pointerLockCalling = false; }
+            if (res && typeof res.then === 'function') {
+                pointerLockHasPromise = true;
+                pointerLockSyncError = false;
+                res.then(() => {}, fail);
+            } else if (pointerLockSyncError) {
+                pointerLockSyncError = false;
+                fail();
+            }
+        } catch {
+            fail();
+        }
+    }
+    function exitPointerLock() {
+        const doc = canvas.ownerDocument;
+        pointerLockSeq++;
+        pointerLockPending = false;
+        pointerLockHasPromise = false;
+        if (doc.pointerLockElement === canvas && typeof doc.exitPointerLock === 'function') {
+            try { doc.exitPointerLock(); } catch {}
+        }
+    }
+    function syncPointerLock() {
+        if (typeof wasm.rune_web_pointer_lock !== 'function') return;
+        const desired = wasm.rune_web_pointer_lock();
+        if (desired > 0 && !pointerLocked && !pointerLockPending) requestPointerLock();
+        else if (desired < 0 && (pointerLocked || pointerLockPending)) exitPointerLock();
+    }
+
+    // Touch long-press confirmation after 2 animation frames + trailing background task (#1822, #1827, #1873).
+    let touchHoldConfirm = null;
+    let activeTouchId = null;
+    const touchTimestamps = [];
+    function cancelTouchHoldConfirm() {
+        if (!touchHoldConfirm) return;
+        const pending = touchHoldConfirm;
+        touchHoldConfirm = null;
+        pending.cancelled = true;
+        if (pending.raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pending.raf);
+        if (pending.controller) pending.controller.abort();
+        if (pending.timer) clearTimeout(pending.timer);
+    }
+    function scheduleTouchHoldConfirm(attempt) {
+        cancelTouchHoldConfirm();
+        if (disposed) return;
+        const token = { cancelled: false, raf: 0, controller: null, timer: 0 };
+        touchHoldConfirm = token;
+        let yields = 0;
+        const isCancelled = () => token.cancelled || disposed || touchHoldConfirm !== token;
+        const run = () => {
+            token.controller = null;
+            token.timer = 0;
+            if (isCancelled()) return;
+            if (yields < 2 && navigator.scheduling?.isInputPending?.({ includeContinuous: true })) {
+                yields += 1;
+                scheduleTask();
+                return;
+            }
+            touchHoldConfirm = null;
+            send({ kind: 'touchHoldConfirm', attempt });
+        };
+        const scheduleTask = () => {
+            if (typeof globalThis.scheduler?.postTask === 'function') {
+                const controller = typeof AbortController === 'function' ? new AbortController() : null;
+                token.controller = controller;
+                const opts = controller ? { priority: 'background', signal: controller.signal } : { priority: 'background' };
+                Promise.resolve(globalThis.scheduler.postTask(run, opts)).catch(() => {});
+            } else {
+                token.timer = setTimeout(run, 0);
+            }
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            token.raf = requestAnimationFrame(() => {
+                token.raf = 0;
+                if (isCancelled()) return;
+                token.raf = requestAnimationFrame(() => {
+                    token.raf = 0;
+                    if (isCancelled()) return;
+                    scheduleTask();
+                });
+            });
+        } else {
+            scheduleTask();
+        }
+    }
+    function syncTouchHoldConfirm() {
+        if (typeof wasm.rune_web_touch_hold_confirm !== 'function') return;
+        const attempt = wasm.rune_web_touch_hold_confirm();
+        if (attempt > 0) scheduleTouchHoldConfirm(attempt);
+        else if (attempt < 0) cancelTouchHoldConfirm();
+    }
 
     function cancelIdleText() {
         if (idleRequest === null) return;
@@ -279,15 +1224,23 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         popup.show(packet, {x: box.left + packet.x * sx, y: box.top + packet.y * sy, width: packet.minWidth * sx});
     }
 
+    const QUIET_EVENTS = new Set([
+        'pageScroll', 'pageScrollX', 'wheel', 'keyup', 'mods',
+        'visualViewport', 'fieldBlur', 'pointerMotion', 'pointerLock',
+        'touchHold', 'touchHoldConfirm', 'gestureStart', 'clipboardCopyAck', 'fileDialog', 'visibility'
+    ]);
     function send(event) {
         const message = encoder.encode(JSON.stringify(event));
         const pointer = wasm.rune_web_buffer(message.length);
         new Uint8Array(wasm.memory.buffer, pointer, message.length).set(message);
         const handled = wasm.rune_web_event(message.length, now()) !== 0;
-        if (handled || (event.kind !== 'pageScroll' && event.kind !== 'pageScrollX' && event.kind !== 'wheel' && event.kind !== 'keyup' && event.kind !== 'mods')) frames.request();
+        if (handled || !QUIET_EVENTS.has(event.kind)) frames.request();
         readField();
         clipboard?.drain();
         syncPopup();
+        syncPointerLock();
+        syncFileDialog();
+        syncTouchHoldConfirm();
         return handled;
     }
 
@@ -341,11 +1294,17 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         observer.observe(canvas);
     }
 
+    // Pair requestIdleCallback with a one-frame (16ms) setTimeout backstop (#2387).
     let accessibilityIdle = null, accessibilityTimer = null;
     function cancelAccessibilityWork() {
-        if (accessibilityIdle !== null) cancelIdleCallback(accessibilityIdle);
-        if (accessibilityTimer !== null) clearTimeout(accessibilityTimer);
-        accessibilityIdle = accessibilityTimer = null;
+        if (accessibilityIdle !== null) {
+            if (globalThis.cancelIdleCallback) cancelIdleCallback(accessibilityIdle);
+            accessibilityIdle = null;
+        }
+        if (accessibilityTimer !== null) {
+            clearTimeout(accessibilityTimer);
+            accessibilityTimer = null;
+        }
     }
     function syncAccessibility(due = false) {
         const size = due ? wasm.rune_web_flush_accessibility() : wasm.rune_web_accessibility?.();
@@ -353,17 +1312,19 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             // During the idle handoff the canvas still accepts the app's first Tab or key.
             if (initialTab === null && canvas.tabIndex < 0) canvas.tabIndex = 0;
             if (accessibilityIdle !== null || accessibilityTimer !== null) return;
+            const runDue = () => {
+                cancelAccessibilityWork();
+                if (!disposed) syncAccessibility(true);
+            };
             if (globalThis.requestIdleCallback) {
-                accessibilityIdle = requestIdleCallback(() => {
-                    accessibilityIdle = null;
-                    syncAccessibility(true);
-                }, { timeout: 100 });
+                accessibilityTimer = setTimeout(runDue, 16);
+                accessibilityIdle = requestIdleCallback(runDue, { timeout: 100 });
             } else {
-                accessibilityTimer = setTimeout(() => { accessibilityTimer = null; syncAccessibility(true); }, 0);
+                accessibilityTimer = setTimeout(runDue, 0);
             }
         } else if (size === -1) {
-            if (accessibilityTimer !== null) clearTimeout(accessibilityTimer);
-            accessibilityTimer = setTimeout(() => { accessibilityTimer = null; syncAccessibility(true); }, 160);
+            cancelAccessibilityWork();
+            accessibilityTimer = setTimeout(() => { accessibilityTimer = null; if (!disposed) syncAccessibility(true); }, 160);
         } else if (size > 0) {
             cancelAccessibilityWork();
             const bytes = new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size);
@@ -466,7 +1427,9 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             if (page && wasm.rune_web_page?.() === 12) {
                 const [height, top, focused] = new Float32Array(wasm.memory.buffer, wasm.rune_web_buffer(0), 3);
                 page.sync(height, top, focused);
+                if (webImagesLayer) webImagesLayer.style.height = Math.ceil(height) + 'px';
             }
+            syncWebImages();
             syncAccessibility();
             if (accessibility && wasm.rune_web_scroll_x) {
                 const scrollSize = wasm.rune_web_scroll_x();
@@ -492,6 +1455,9 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         readField();
         clipboard?.drain();
         syncPopup();
+        syncPointerLock();
+        syncFileDialog();
+        syncTouchHoldConfirm();
         // Building the view and running Swift tasks can submit decodes. Start them in this turn
         // once the frame and other readers have finished with the shared WASI buffer.
         if (images) {
@@ -521,10 +1487,14 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         }
     }
 
+    let textScaleObserver = null, textScaleProbe = null;
     let disposed = false;
     function dispose() {
         if (disposed) return;
         disposed = true;
+        cancelFilePicker?.();
+        exitPointerLock();
+        cancelTouchHoldConfirm();
         restoredBeforeFirstDraw?.resolve();
         images?.dispose();
         fonts?.dispose();
@@ -533,6 +1503,8 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         cancelIdleText();
         listeners.abort();
         observer?.disconnect();
+        textScaleObserver?.disconnect();
+        textScaleProbe?.remove();
         restoreNaturalSize?.();
         gpu?.dispose();
         underlay?.remove();
@@ -543,6 +1515,9 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         popup?.dispose();
         fields.dispose();
         cancelAccessibilityWork();
+        webImageNodes.clear();
+        webImagesLayer?.remove();
+        webImagesLayer = null;
         accessibility?.dispose();
         if (initialTab === null) canvas.removeAttribute('tabindex');
         layout.dispose();
@@ -550,26 +1525,70 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
     }
 
     try {
+        const focusDocument = canvas.ownerDocument;
+        const focusWindow = focusDocument.defaultView ?? window;
         const fontsReady = runeTextFontsReady(wasm.memory);
+        // Watch DPR with -webkit-device-pixel-ratio fallback for Safari (#2609).
         function watchDisplayScale() {
-            const query = matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)');
+            const dpr = focusWindow.devicePixelRatio || 1;
+            let query = matchMedia('(resolution: ' + dpr + 'dppx)');
+            if (!query.matches) {
+                const webkit = matchMedia('(-webkit-device-pixel-ratio: ' + dpr + ')');
+                if (webkit.matches) query = webkit;
+            }
             query.addEventListener('change', () => { updateSize(); watchDisplayScale(); },
                 { ...options, once: true });
         }
         watchDisplayScale();
         syncWindowTitle();
-        layout.viewport?.watch(updateSize, options);
+        layout.viewport?.watch(updateSize, options, visual => {
+            fields.onVisualViewport?.(visual);
+            if (visual) {
+                send({ kind: 'visualViewport', x: visual[0], y: visual[1], dy: visual[2] });
+            } else {
+                send({ kind: 'visualViewport' });
+            }
+        });
         if (wasm.rune_web_scene) {
             const media = {
                 dark: matchMedia('(prefers-color-scheme: dark)'),
                 reducedMotion: matchMedia('(prefers-reduced-motion: reduce)'),
-                contrast: matchMedia('(prefers-contrast: more)'),
+                reducedTransparency: matchMedia('(prefers-reduced-transparency: reduce)'),
+                contrastMore: matchMedia('(prefers-contrast: more)'),
+                forcedColors: matchMedia('(forced-colors: active)'),
                 hover: matchMedia('(hover: hover)'),
                 coarse: matchMedia('(pointer: coarse)')
             };
-            const update = () => send({ kind: 'preferences',
-                ...Object.fromEntries(Object.entries(media).map(([key, query]) => [key, query.matches])) });
+            const readTextScale = () => {
+                const root = focusDocument.documentElement;
+                const px = root ? parseFloat(focusWindow.getComputedStyle(root).fontSize) : NaN;
+                return Number.isFinite(px) && px > 0 ? px / 16 : 1;
+            };
+            let lastTextScale = readTextScale();
+            textScaleProbe = focusDocument.createElement('div');
+            textScaleProbe.style.cssText = 'position:fixed;top:0;left:0;width:10rem;height:0;visibility:hidden;pointer-events:none';
+            focusDocument.body?.append(textScaleProbe);
+            const update = () => {
+                lastTextScale = readTextScale();
+                send({
+                    kind: 'preferences',
+                    dark: media.dark.matches,
+                    reducedMotion: media.reducedMotion.matches,
+                    reducedTransparency: media.reducedTransparency.matches,
+                    contrast: media.contrastMore.matches || media.forcedColors.matches,
+                    hover: media.hover.matches,
+                    coarse: media.coarse.matches,
+                    systemTextScale: lastTextScale,
+                    languages: preferredLanguages(focusWindow.navigator)
+                });
+            };
+            textScaleObserver = new ResizeObserver(() => {
+                const next = readTextScale();
+                if (next !== lastTextScale) update();
+            });
+            if (textScaleProbe.isConnected) textScaleObserver.observe(textScaleProbe, { box: 'border-box' });
             for (const query of Object.values(media)) query.addEventListener('change', update, options);
+            focusWindow.addEventListener('languagechange', update, options);
             update();
         }
         if (page) {
@@ -583,14 +1602,59 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             if (page && !page.focused && ['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(event.key)) return;
             if (clipboard && (event.ctrlKey || event.metaKey) && !event.altKey && !event.getModifierState?.('AltGraph') &&
                 ['c', 'x', 'v'].includes(event.key.toLowerCase())) return;
-            if (!event.isComposing && send(keyEvent(event))) event.preventDefault();
+            if (event.isComposing) return;
+            const handled = send(keyEvent(event));
+            if (handled || !browserShortcut(event, false)) {
+                if (handled) event.preventDefault();
+            }
         }, options);
         canvas.addEventListener('keyup', event => {
             if (!event.isComposing && send({ ...keyEvent(event), kind: 'keyup' })) event.preventDefault();
         }, options);
+        // Prevent default on primary canvas mousedown so iOS taps keep hidden text field focus (#1441).
+        canvas.addEventListener('mousedown', event => {
+            if (event.button === 0) event.preventDefault();
+        }, { ...options, capture: true });
+        // Pointer Lock lifecycle listeners (#2212, #2274).
+        focusDocument.addEventListener('pointerlockchange', () => {
+            if (disposed) return;
+            const locked = focusDocument.pointerLockElement === canvas;
+            if (locked) {
+                if (pointerLocked) return;
+                if (!pointerLockPending) {
+                    if (typeof focusDocument.exitPointerLock === 'function') {
+                        try { focusDocument.exitPointerLock(); } catch {}
+                    }
+                    return;
+                }
+                pointerLocked = true;
+                pointerLockPending = false;
+                pointerLockHasPromise = false;
+                const seq = pointerLockSeq;
+                send({ kind: 'pointerLock', locked: true });
+                upgradeUnadjustedMovement(seq);
+            } else if (pointerLocked) {
+                pointerLocked = false;
+                pointerLockPending = false;
+                pointerLockHasPromise = false;
+                send({ kind: 'pointerLock', locked: false });
+            }
+        }, options);
+        focusDocument.addEventListener('pointerlockerror', () => {
+            if (disposed || pointerLockHasPromise || !pointerLockPending) return;
+            if (pointerLockCalling) { pointerLockSyncError = true; return; }
+            pointerLockPending = false;
+            send({ kind: 'pointerLock', locked: false, refused: true });
+        }, options);
+        focusDocument.addEventListener('pointermove', event => {
+            if (!pointerLocked || focusDocument.pointerLockElement !== canvas) return;
+            if (event.pointerType && event.pointerType !== 'mouse') return;
+            const dx = typeof event.movementX === 'number' ? event.movementX : 0;
+            const dy = typeof event.movementY === 'number' ? event.movementY : 0;
+            if (dx === 0 && dy === 0) return;
+            send({ kind: 'pointerMotion', dx, dy });
+        }, { ...options, capture: true, passive: true });
         // The canvas, text mirror, and page controls share one browser window.
-        const focusDocument = canvas.ownerDocument;
-        const focusWindow = focusDocument.defaultView ?? window;
         const syncWindowFocus = event => {
             const focused = !focusDocument.hidden && focusDocument.hasFocus();
             if (!send({ kind: 'focus', focused }) && (event?.type === 'blur' || focusDocument.hidden) && !focused) {
@@ -598,13 +1662,37 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             }
         };
         focusWindow.addEventListener('focus', syncWindowFocus, options);
-        focusWindow.addEventListener('blur', syncWindowFocus, options);
+        focusWindow.addEventListener('blur', event => {
+            activeTouchId = null;
+            cancelTouchHoldConfirm();
+            syncWindowFocus(event);
+        }, options);
+        // Visibility change wakes poll and reports window visibility (#1308).
         focusDocument.addEventListener('visibilitychange', () => {
-            if (focusDocument.hidden) syncWindowFocus({ type: 'visibilitychange' });
+            const visible = !focusDocument.hidden;
+            const focused = visible && focusDocument.hasFocus();
+            if (!visible) {
+                activeTouchId = null;
+                cancelTouchHoldConfirm();
+            }
+            send({ kind: 'visibility', visible, focused });
+            if (!visible) syncWindowFocus({ type: 'visibilitychange' });
         }, options);
         queueMicrotask(() => { if (!disposed) syncWindowFocus(); });
         focusWindow.addEventListener('resize', invalidateCanvasRect, options);
         focusWindow.addEventListener('scroll', invalidateCanvasRect, { ...options, capture: true, passive: true });
+        // Browser contextmenu on touch hold (#1827).
+        focusDocument.addEventListener('contextmenu', event => {
+            const touchOrigin = event.target === canvas
+                && activeTouchId !== null
+                && event.button !== 2
+                && (event.pointerType === 'touch' || event.pointerType === undefined || event.pointerType === '');
+            if (touchOrigin) {
+                event.preventDefault();
+                const pid = typeof event.pointerId === 'number' && event.pointerId > 0 ? event.pointerId : activeTouchId;
+                send({ kind: 'touchHold', pointerId: pid });
+            }
+        }, { ...options, capture: true });
         if (!popup) canvas.addEventListener('contextmenu', event => event.preventDefault(), options);
         function localPoint(event) {
             const rect = cachedCanvasRect ?? (cachedCanvasRect = canvas.getBoundingClientRect());
@@ -612,30 +1700,147 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             return { x: (event.clientX - rect.left) * canvas.width / (rect.width * scale),
                      y: (event.clientY - rect.top) * canvas.height / (rect.height * scale) };
         }
+        // Wheel events: ease Firefox line-notches, handle DOM_DELTA_PAGE, preserve unclaimed pinch-zoom (#2609).
         canvas.addEventListener('wheel', event => {
             const point = localPoint(event);
-            if (point && send({ kind: 'wheel', ...point, dx: event.deltaX, dy: event.deltaY,
+            if (!point) return;
+            const handled = send({ kind: 'wheel', ...point, dx: event.deltaX, dy: event.deltaY,
                 deltaMode: event.deltaMode, shift: event.shiftKey, ctrl: event.ctrlKey,
-                alt: event.altKey, cmd: event.metaKey, isMac: IS_MAC })) event.preventDefault();
+                alt: event.altKey, cmd: event.metaKey, isMac: IS_MAC, isFirefox: IS_FIREFOX });
+            if (event.ctrlKey && !handled) return;
+            if (handled) event.preventDefault();
         }, { ...options, passive: false });
+        // Preserve unclaimed Safari pinch-zoom (#2609).
+        if (!page && !config.fitContentHeight) {
+            let gestureActive = false;
+            const ownsGestureTarget = t => t === canvas || (accessibility?.root && t instanceof Node && accessibility.root.contains(t));
+            focusDocument.addEventListener('gesturestart', event => {
+                if (!ownsGestureTarget(event.target)) return;
+                const point = Number.isFinite(event.clientX) && Number.isFinite(event.clientY) ? localPoint(event) : null;
+                gestureActive = send({ kind: 'gestureStart', ...(point ?? {}) });
+                if (gestureActive) event.preventDefault();
+            }, { ...options, passive: false });
+            focusDocument.addEventListener('gesturechange', event => {
+                if (gestureActive && ownsGestureTarget(event.target)) event.preventDefault();
+            }, { ...options, passive: false });
+            focusDocument.addEventListener('gestureend', () => { gestureActive = false; }, { ...options, passive: true });
+        }
+        // Forward wheel, touch, and primary drags over armed external links in the a11y mirror (#2181).
+        if (!page && accessibility?.root) {
+            const a11y = accessibility.root;
+            let forwarding = false, a11yTouchId = null, pendingLinkDrag = null, suppressLinkClickUntil = 0;
+            const forwardPointer = (type, src) => {
+                const init = {
+                    pointerId: src.pointerId ?? 1, pointerType: src.pointerType ?? 'mouse',
+                    isPrimary: src.isPrimary ?? true, button: src.button ?? (type === 'pointermove' ? -1 : 0),
+                    buttons: src.buttons ?? 0, clientX: src.clientX ?? 0, clientY: src.clientY ?? 0,
+                    shiftKey: !!src.shiftKey, ctrlKey: !!src.ctrlKey, altKey: !!src.altKey, metaKey: !!src.metaKey,
+                    bubbles: false, cancelable: true
+                };
+                const ev = typeof PointerEvent === 'function' ? new PointerEvent(type, init) : Object.assign({ type }, init);
+                forwarding = true;
+                try { canvas.dispatchEvent(ev); } finally { forwarding = false; }
+            };
+            a11y.addEventListener('wheel', event => {
+                if (forwarding) return;
+                const init = {
+                    deltaX: event.deltaX ?? 0, deltaY: event.deltaY ?? 0, deltaZ: event.deltaZ ?? 0,
+                    deltaMode: event.deltaMode ?? 0, clientX: event.clientX ?? 0, clientY: event.clientY ?? 0,
+                    shiftKey: !!event.shiftKey, ctrlKey: !!event.ctrlKey, altKey: !!event.altKey, metaKey: !!event.metaKey,
+                    bubbles: false, cancelable: true
+                };
+                const forwarded = typeof WheelEvent === 'function' ? new WheelEvent('wheel', init) : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+                forwarding = true;
+                let ok;
+                try { ok = canvas.dispatchEvent(forwarded); } finally { forwarding = false; }
+                if (ok === false || forwarded.defaultPrevented) event.preventDefault();
+            }, { ...options, passive: false });
+            a11y.addEventListener('dragstart', event => event.preventDefault(), options);
+            a11y.addEventListener('click', event => {
+                if (suppressLinkClickUntil > performance.now()) {
+                    suppressLinkClickUntil = 0;
+                    event.preventDefault();
+                }
+            }, { ...options, capture: true });
+            a11y.addEventListener('pointerdown', event => {
+                if (forwarding) return;
+                if (event.pointerType === 'touch') {
+                    a11yTouchId = event.pointerId;
+                    if (!config.fitContentHeight) event.preventDefault();
+                    forwardPointer('pointerdown', event);
+                } else if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+                    suppressLinkClickUntil = 0;
+                    pendingLinkDrag = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, down: event, active: false };
+                }
+            }, options);
+            a11y.addEventListener('pointermove', event => {
+                if (!forwarding && event.pointerType === 'touch' && a11yTouchId === event.pointerId) {
+                    forwardPointer('pointermove', event);
+                }
+            }, { ...options, passive: true });
+            for (const endType of ['pointerup', 'pointercancel']) {
+                a11y.addEventListener(endType, event => {
+                    if (!forwarding && event.pointerType === 'touch' && a11yTouchId === event.pointerId) {
+                        a11yTouchId = null;
+                        forwardPointer(endType, event);
+                    }
+                }, options);
+            }
+            focusWindow.addEventListener('pointermove', event => {
+                if (forwarding || !pendingLinkDrag || event.pointerId !== pendingLinkDrag.pointerId) return;
+                if (!pendingLinkDrag.active) {
+                    if (Math.hypot(event.clientX - pendingLinkDrag.startX, event.clientY - pendingLinkDrag.startY) <= 4) return;
+                    pendingLinkDrag.active = true;
+                    suppressLinkClickUntil = performance.now() + 500;
+                    forwardPointer('pointerdown', pendingLinkDrag.down);
+                    if (event.target !== canvas) forwardPointer('pointermove', event);
+                } else if (event.target !== canvas) {
+                    forwardPointer('pointermove', event);
+                }
+            }, { ...options, capture: true, passive: true });
+            for (const endType of ['pointerup', 'pointercancel']) {
+                focusWindow.addEventListener(endType, event => {
+                    if (forwarding || !pendingLinkDrag || event.pointerId !== pendingLinkDrag.pointerId) return;
+                    const drag = pendingLinkDrag;
+                    pendingLinkDrag = null;
+                    if (!drag.active) return;
+                    suppressLinkClickUntil = performance.now() + 500;
+                    if (event.target !== canvas) forwardPointer(endType, event);
+                }, { ...options, capture: true, passive: true });
+            }
+        }
         const buttons = ['primary', 'middle', 'secondary', 'back', 'forward'];
         for (const kind of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
             canvas.addEventListener(kind, event => {
                 if (kind === 'pointerdown') cachedCanvasRect = null;
+                if (event.pointerType === 'touch') {
+                    if (kind === 'pointerdown' && activeTouchId === null) activeTouchId = event.pointerId;
+                    else if ((kind === 'pointerup' || kind === 'pointercancel') && event.pointerId === activeTouchId) {
+                        activeTouchId = null;
+                        cancelTouchHoldConfirm();
+                    }
+                    touchTimestamps.push({ id: event.pointerId, ts: event.timeStamp });
+                    if (touchTimestamps.length > MAX_TOUCH_TIMESTAMPS) touchTimestamps.shift();
+                }
                 const point = localPoint(event);
                 if (!point) return;
                 const isSecondary = event.button === 2 || (IS_MAC && event.button === 0 && event.ctrlKey && !event.metaKey);
                 const secondary = isSecondary && popup && event.pointerType !== 'touch';
-                if (kind === 'pointerdown' && !secondary) {
+                if (kind === 'pointerdown' && !secondary && !popup?.isOpen?.()) {
                     canvas.focus({ preventScroll: true });
-                    canvas.setPointerCapture(event.pointerId);
+                    try { canvas.setPointerCapture(event.pointerId); } catch {}
                 }
                 send({ kind, ...point, button: buttons[event.button], pointerType: event.pointerType, pointerId: event.pointerId,
-                    shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, cmd: event.metaKey, isMac: IS_MAC });
+                    shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, cmd: event.metaKey, isMac: IS_MAC,
+                    timeStamp: event.timeStamp });
+                // Activate hidden editing proxy on primary pointer release when a text field took focus (#1763, #1805).
+                if (kind === 'pointerup' && event.button === 0 && !popup?.isOpen?.()) {
+                    fields.activate(true);
+                }
                 if (kind === 'pointerdown' && secondary) {
                     const claim = popupJSON(wasm.rune_web_secondary_claim) ?? {kind:''};
                     if (popup.arm(event, claim)) {
-                        canvas.setPointerCapture(event.pointerId);
+                        try { canvas.setPointerCapture(event.pointerId); } catch {}
                         event.preventDefault();
                     }
                 } else if (kind === 'pointerdown' && (!page || event.pointerType !== 'touch')) event.preventDefault();
@@ -675,7 +1880,7 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             }
         }
         async function presentGPU(renderer) {
-            if (disposed) { renderer.dispose(); return; }
+            if (disposed || !renderer) { renderer?.dispose(); return; }
             frames.pause();
             gpu = renderer;
             force = true;
@@ -719,7 +1924,7 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
                 check();
             });
         }
-        function activateWebGL() {
+        function activateWebGL(waitQuiet = false) {
             let glLost = false;
             canvas.addEventListener('webglcontextlost', event => {
                 event.preventDefault();
@@ -737,26 +1942,35 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
                 if (!sources) return;
                 const pending = restoredBeforeFirstDraw;
                 restoredBeforeFirstDraw = null;
-                try {
-                    presentGPU(new RuneWebGL(canvas, sources, { drawEffect, surfaceTiming })).then(pending?.resolve,
-                        error => { dispose(); if (pending) pending.reject(error); else console.error(error); });
-                } catch (error) {
-                    pending?.reject(error);
-                    dispose();
-                    if (!pending) throw error;
-                }
+                RuneWebGL.create(canvas, sources, { drawEffect, surfaceTiming, isAborted: () => disposed })
+                    .then(renderer => presentGPU(renderer))
+                    .then(pending?.resolve, error => {
+                        dispose();
+                        if (pending) pending.reject(error);
+                        else console.error(error);
+                    });
             }, options);
-            return Promise.all([loadRuneShaders(shaderDirectory), fontsReady]).then(([loaded]) => {
+            const load = Promise.all([loadRuneShaders(shaderDirectory), fontsReady]);
+            const gated = waitQuiet ? load.then(async res => {
+                await waitForQuiet({ signal: listeners.signal });
+                return res;
+            }) : load;
+            return gated.then(async ([loaded]) => {
                 if (disposed) return;
                 sources = loaded;
                 if (glLost) return new Promise((resolve, reject) => { restoredBeforeFirstDraw = { resolve, reject }; });
-                return presentGPU(new RuneWebGL(canvas, sources, { drawEffect, surfaceTiming }));
+                const renderer = await RuneWebGL.create(canvas, sources, { drawEffect, surfaceTiming, isAborted: () => disposed });
+                if (disposed || !renderer) return;
+                return presentGPU(renderer);
             });
         }
         async function activateWebGPU() {
             const { RuneWebGPU } = await import('./rune-webgpu.mjs');
             if (disposed) return;
-            const create = () => RuneWebGPU.create(canvas, {drawGPUEffect, surfaceTiming, onLost});
+            const create = () => RuneWebGPU.create(canvas, {
+                drawGPUEffect, surfaceTiming, onLost,
+                rejectSoftware: cpuFirst && automatic
+            });
             let renderer = await create();
             try {
                 await fontsReady;
@@ -785,15 +1999,17 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             activateWebGPU().catch(error => {
                 if (disposed) return;
                 if (!underlay) dispose();
+                else dispatchGpuFallback(canvas, 'device_lost', String(error?.message ?? error));
                 console.error('Rune could not restore the WebGPU renderer:', error);
                 canvas.dispatchEvent(new CustomEvent('runerenderererror', {detail: error}));
             });
         }
         function startGPU() {
-            if (backend === 'webgl2') return activateWebGL();
+            if (backend === 'webgl2') return activateWebGL(cpuFirst);
             return activateWebGPU().catch(error => {
                 if (disposed || !automatic || gpu) throw error;
-                return activateWebGL();
+                // Wait for quiet before synchronous WebGL2 fallback on a CPU-first page (#1637).
+                return activateWebGL(cpuFirst);
             });
         }
         let ready;
@@ -807,6 +2023,7 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
                 if (!startCPU()) return startGPU();
                 if (globalThis.RUNE_CPU_FIRST !== 'only') return startGPU().catch(error => {
                     if (disposed || gpu) throw error;
+                    dispatchGpuFallback(canvas, 'init', String(error?.message ?? error));
                     console.warn('Rune continues drawing on the CPU:', error);
                 });
             });

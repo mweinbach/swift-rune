@@ -371,44 +371,53 @@ void rune_android_wake(int32_t fd) {
 }
 void rune_android_close_wake(int32_t fd) { close(fd); }
 
-uint32_t rune_android_compose_key(void *raw, uint32_t accent, uint32_t character) {
-    JNIEnv *env = ((ANativeActivity *)raw)->env;
-    jclass map = (*env)->FindClass(env, "android/view/KeyCharacterMap");
-    uint32_t result = 0;
-    if (map) {
-        jmethodID method = (*env)->GetStaticMethodID(env, map, "getDeadChar", "(II)I");
-        if (method) result = (uint32_t)(*env)->CallStaticIntMethod(env, map, method, (jint)accent, (jint)character);
-        (*env)->DeleteLocalRef(env, map);
-    }
-    if ((*env)->ExceptionCheck(env)) {
+static int host_clear_exception(JNIEnv *env) {
+    if (env && (*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
-        return 0;
+        return 1;
     }
+    return 0;
+}
+
+uint32_t rune_android_compose_key(void *raw, uint32_t accent, uint32_t character) {
+    if (!raw) return 0;
+    JNIEnv *env = ((ANativeActivity *)raw)->env;
+    if (!env) return 0;
+    jclass map = (*env)->FindClass(env, "android/view/KeyCharacterMap");
+    if (host_clear_exception(env) || !map) return 0;
+    uint32_t result = 0;
+    jmethodID method = (*env)->GetStaticMethodID(env, map, "getDeadChar", "(II)I");
+    if (!host_clear_exception(env) && method) {
+        jint val = (*env)->CallStaticIntMethod(env, map, method, (jint)accent, (jint)character);
+        if (!host_clear_exception(env)) result = (uint32_t)val;
+    }
+    (*env)->DeleteLocalRef(env, map);
     return result;
 }
 
 static uint32_t unicode_key(Host *h, const AInputEvent *event) {
     // Native key codes are physical; consult Android's active device key character map.
+    if (!h || !h->activity || !h->activity->env) return 0;
     JNIEnv *env = h->activity->env;
     jclass klass = (*env)->FindClass(env, "android/view/KeyCharacterMap");
+    if (host_clear_exception(env) || !klass) return 0;
     uint32_t result = 0;
-    if (klass) {
-        jmethodID load = (*env)->GetStaticMethodID(env, klass, "load", "(I)Landroid/view/KeyCharacterMap;");
-        jmethodID get = (*env)->GetMethodID(env, klass, "get", "(II)I");
-        if (load && get) {
-            jobject map = (*env)->CallStaticObjectMethod(env, klass, load, AInputEvent_getDeviceId(event));
-            if (map) {
-                result = (uint32_t)(*env)->CallIntMethod(env, map, get, AKeyEvent_getKeyCode(event),
-                                                         AKeyEvent_getMetaState(event));
-                (*env)->DeleteLocalRef(env, map);
-            }
+    jmethodID load = (*env)->GetStaticMethodID(env, klass, "load", "(I)Landroid/view/KeyCharacterMap;");
+    if (host_clear_exception(env)) load = NULL;
+    jmethodID get = load ? (*env)->GetMethodID(env, klass, "get", "(II)I") : NULL;
+    if (host_clear_exception(env)) get = NULL;
+    if (load && get) {
+        jobject map = (*env)->CallStaticObjectMethod(env, klass, load, AInputEvent_getDeviceId(event));
+        if (!host_clear_exception(env) && map) {
+            jint val = (*env)->CallIntMethod(env, map, get, AKeyEvent_getKeyCode(event),
+                                             AKeyEvent_getMetaState(event));
+            if (!host_clear_exception(env)) result = (uint32_t)val;
+            (*env)->DeleteLocalRef(env, map);
+        } else if (map) {
+            (*env)->DeleteLocalRef(env, map);
         }
-        (*env)->DeleteLocalRef(env, klass);
     }
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        return 0;
-    }
+    (*env)->DeleteLocalRef(env, klass);
     return result;
 }
 

@@ -2,7 +2,7 @@
 struct Group {
     rect: vec4f, hole: vec4f, color: vec4f, pose: vec4f,
     params: vec4f, data: vec4f, clip: vec4f, fade: vec4u,
-    destination: vec4f, source: vec4f,
+    destination: vec4f, source: vec4f, stops: vec4f,
 };
 @group(0) @binding(0) var<uniform> u: Group;
 @group(0) @binding(1) var image: texture_2d<f32>;
@@ -28,7 +28,7 @@ fn rotate(p: vec2f, angle: f32) -> vec2f {
 
 @fragment fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = position.xy + u.destination.xy;
-    var coverage = clip_alpha(p, u.clip, u.fade) * clamp(u.color.a, 0.0, 1.0);
+    var coverage = clip_alpha_stops(p, u.clip, u.fade, u.stops.xy) * clamp(u.color.a, 0.0, 1.0);
     if u.params.y == 13.0 {
         let half = u.rect.zw * 0.5;
         coverage *= clamp(0.5 - sd_rounded(p - u.rect.xy - half, half, u.hole), 0.0, 1.0);

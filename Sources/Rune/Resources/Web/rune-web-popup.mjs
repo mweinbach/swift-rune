@@ -1,3 +1,31 @@
+import { safeHref } from './rune-web-document-nodes.mjs';
+
+const CSS_COLOR_RE = /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|rgba?\([^;{}<>]+\))$/i;
+
+function pickColor(value, fallback) {
+    return typeof value === 'string' && CSS_COLOR_RE.test(value.trim()) ? value.trim() : fallback;
+}
+
+function pickLength(value, fallback) {
+    return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function visualViewportBox(win) {
+    const layoutW = Number.isFinite(win.innerWidth) && win.innerWidth > 0 ? win.innerWidth : 0;
+    const layoutH = Number.isFinite(win.innerHeight) && win.innerHeight > 0 ? win.innerHeight : 0;
+    const v = win.visualViewport;
+    if (v && Number.isFinite(v.width) && v.width > 0 && Number.isFinite(v.height) && v.height > 0) {
+        const left = Number.isFinite(v.offsetLeft) ? Math.max(0, v.offsetLeft) : 0;
+        const top = Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
+        const right = layoutW > 0 ? Math.min(layoutW, left + v.width) : left + v.width;
+        const bottom = layoutH > 0 ? Math.min(layoutH, top + v.height) : top + v.height;
+        if (right > left && bottom > top) {
+            return { left, top, right, bottom, width: right - left, height: bottom - top };
+        }
+    }
+    return { left: 0, top: 0, right: layoutW, bottom: layoutH, width: layoutW, height: layoutH };
+}
+
 // A canvas owns its app menus. Other secondary clicks use the browser's own menu over
 // an actual text field, selection, link or page instead of offering to save the canvas.
 export function mountRunePopup(canvas, send, fields, signal) {
@@ -24,7 +52,15 @@ export function mountRunePopup(canvas, send, fields, signal) {
         listeners?.abort();
         listeners = null;
         token = null;
-        if (wasOpen && refocus) canvas.focus({preventScroll: true});
+        if (wasOpen && refocus) {
+            // Restore active text field focus on close when editing, else canvas (#1805).
+            const editor = fields?.activeEditor?.();
+            if (editor && editor.isConnected && !editor.inert && !editor.hidden) {
+                editor.focus({preventScroll: true});
+            } else {
+                canvas.focus({preventScroll: true});
+            }
+        }
     }
 
     function answer(id) {
@@ -39,10 +75,18 @@ export function mountRunePopup(canvas, send, fields, signal) {
         disarm();
         if (!packet?.menu) return;
         token = packet.token;
-        const colors = packet.dark
-            ? ['#2b2b2b', '#f2f2f2', '#8f8f8f', '#454545', '#3d3d3d']
-            : ['#fff', '#1a1a1a', '#8c8c8c', '#e0e0e0', '#ebebeb'];
-        const [background, fg, muted, line, hover] = colors;
+        const style = packet.style ?? packet.menu.style ?? {};
+        const defaults = packet.dark
+            ? { background: '#2b2b2b', text: '#f2f2f2', muted: '#8f8f8f', separator: '#454545', highlight: '#3d3d3d' }
+            : { background: '#ffffff', text: '#1a1a1a', muted: '#8c8c8c', separator: '#e0e0e0', highlight: '#ebebeb' };
+        const background = pickColor(style.background ?? style.bg, defaults.background);
+        const fg = pickColor(style.text ?? style.fg, defaults.text);
+        const muted = pickColor(style.muted, defaults.muted);
+        const line = pickColor(style.separator ?? style.line, defaults.separator);
+        const hover = pickColor(style.highlight ?? style.hover, defaults.highlight);
+        const pad = pickLength(style.padding, 4);
+        const radius = pickLength(style.cornerRadius ?? style.radius, 8);
+        const itemRadius = pickLength(style.itemCornerRadius ?? style.itemRadius, 4);
 
         function focus(level, item, pointer = false) {
             if (!item) return;
@@ -62,12 +106,18 @@ export function mountRunePopup(canvas, send, fields, signal) {
         }
 
         function open(spec, left, top, minWidth, parent = null) {
+            const vp = visualViewportBox(win);
+            const maxW = Math.max(40, Math.floor(vp.width - 8));
+            const maxH = Math.max(40, Math.floor(vp.height - 8));
             const menu = doc.createElement('div');
             menu.setAttribute('data-rune-menu', '');
             menu.setAttribute('role', 'menu');
             menu.tabIndex = -1;
-            menu.style.cssText = `position:fixed;z-index:2147483647;box-sizing:border-box;padding:4px;margin:0;max-width:calc(100vw - 8px);max-height:calc(100vh - 8px);overflow:auto;border:1px solid ${line};border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.18);font:13px/18px system-ui,sans-serif;background:${background};color:${fg};user-select:none;outline:none`;
-            menu.style.minWidth = Math.min(Math.max(minWidth, 160), Math.max(0, win.innerWidth - 8)) + 'px';
+            menu.style.cssText = `position:fixed;z-index:2147483647;box-sizing:border-box;padding:${pad}px;margin:0;max-width:${maxW}px;max-height:${maxH}px;overflow:auto;border:1px solid ${line};border-radius:${radius}px;box-shadow:0 4px 16px rgba(0,0,0,.18);font:13px/18px system-ui,sans-serif;background:${background};color:${fg};user-select:none;-webkit-user-select:none;outline:none`;
+            if (Number.isFinite(style.fontSize) && style.fontSize > 0) menu.style.fontSize = `${style.fontSize}px`;
+            if (Number.isFinite(style.lineHeight) && style.lineHeight > 0) menu.style.lineHeight = `${style.lineHeight}px`;
+            if (typeof style.fontFamily === 'string' && style.fontFamily) menu.style.fontFamily = style.fontFamily;
+            menu.style.minWidth = Math.min(Math.max(minWidth, 160), maxW) + 'px';
             const level = {menu, rows: [], active: null, parent};
             levels.push(level);
             for (const entry of spec.items) {
@@ -83,14 +133,14 @@ export function mountRunePopup(canvas, send, fields, signal) {
                     enabled: entry.enabled !== false, submenu: entry.menu};
                 level.rows.push(item);
                 row.setAttribute('role', entry.checked ? 'menuitemcheckbox' : 'menuitem');
-                if (entry.checked) row.setAttribute('aria-checked', 'true');
+                if (entry.checked !== undefined && !item.submenu) row.setAttribute('aria-checked', String(!!entry.checked));
                 if (!item.enabled) row.setAttribute('aria-disabled', 'true');
                 if (item.submenu) {
                     row.setAttribute('aria-haspopup', 'menu');
                     row.setAttribute('aria-expanded', 'false');
                 } else row.dataset.runeMenuId = item.id;
                 row.tabIndex = -1;
-                row.style.cssText = `display:flex;align-items:center;gap:16px;padding:4px 10px 4px 26px;border-radius:4px;position:relative;cursor:default;white-space:nowrap;outline:none;color:${item.enabled ? fg : muted}`;
+                row.style.cssText = `display:flex;align-items:center;gap:16px;padding:4px 10px 4px 26px;border-radius:${itemRadius}px;position:relative;cursor:default;white-space:nowrap;outline:none;color:${item.enabled ? fg : muted}`;
                 const title = doc.createElement('span');
                 title.style.flex = '1';
                 title.textContent = item.title;
@@ -121,14 +171,16 @@ export function mountRunePopup(canvas, send, fields, signal) {
             }
             doc.body.append(menu);
             const rect = menu.getBoundingClientRect();
-            if (left + rect.width > win.innerWidth - 4) {
-                left = parent ? parent.row.getBoundingClientRect().left - rect.width + 4 : win.innerWidth - rect.width - 4;
+            const minL = vp.left + 4, maxR = vp.right - 4;
+            const minT = vp.top + 4, maxB = vp.bottom - 4;
+            if (left + rect.width > maxR) {
+                left = parent ? parent.row.getBoundingClientRect().left - rect.width + 4 : maxR - rect.width;
             }
-            if (top + rect.height > win.innerHeight - 4) {
-                top = !parent && top - rect.height >= 4 ? top - rect.height : win.innerHeight - rect.height - 4;
+            if (top + rect.height > maxB) {
+                top = !parent && top - rect.height >= minT ? top - rect.height : maxB - rect.height;
             }
-            menu.style.left = Math.max(4, left) + 'px';
-            menu.style.top = Math.max(4, top) + 'px';
+            menu.style.left = Math.max(minL, left) + 'px';
+            menu.style.top = Math.max(minT, top) + 'px';
             return level;
         }
 
@@ -139,16 +191,19 @@ export function mountRunePopup(canvas, send, fields, signal) {
             closeFrom(index);
             const rect = item.row.getBoundingClientRect();
             item.row.setAttribute('aria-expanded', 'true');
-            return open(item.submenu, rect.right - 4, rect.top - 5, 0, item);
+            return open(item.submenu, rect.right - 4, rect.top - pad - 1, 0, item);
         }
 
         const top = open(packet.menu, point.x, point.y, point.width);
         top.menu.focus({preventScroll: true});
         const selected = top.rows.find(item => item.id !== undefined && item.id === packet.menu.selected);
         if (selected) {
+            const vp = visualViewportBox(win);
             const bounds = top.menu.getBoundingClientRect();
             const offset = selected.row.getBoundingClientRect().top - bounds.top;
-            top.menu.style.top = Math.max(4, Math.min(win.innerHeight - bounds.height - 4, point.y - offset)) + 'px';
+            const minT = vp.top + 4;
+            const maxT = Math.max(minT, vp.bottom - 4 - bounds.height);
+            top.menu.style.top = Math.max(minT, Math.min(maxT, point.y - offset)) + 'px';
             focus(top, selected);
         }
 
@@ -204,18 +259,22 @@ export function mountRunePopup(canvas, send, fields, signal) {
             doc.body.append(field);
             Object.assign(field.style, {position:'fixed', left:event.clientX - 2 + 'px', top:event.clientY - 2 + 'px',
                 width:'4px', height:'4px', opacity:'0', pointerEvents:'auto', zIndex:'2147483646'});
+            field.getBoundingClientRect();
             field.focus({preventScroll:true});
             nativeCleanup = () => {
                 field.style.cssText = before;
                 if (was?.isConnected && field.parentNode === doc.body) was.insertBefore(field, next?.parentNode === was ? next : null);
             };
         } else {
-            const link = !claim.selection && /^(?:https?:\/\/|mailto:)/.test(claim.href ?? '');
+            const safeUrl = !claim.selection ? safeHref(claim.href) : null;
+            const link = Boolean(safeUrl);
             const target = doc.createElement(link ? 'a' : 'span');
             if (link) {
-                target.href = claim.href;
-                target.target = '_blank';
-                target.rel = 'noopener noreferrer';
+                target.href = safeUrl;
+                if (/^(?:https?:|mailto:)/i.test(safeUrl)) {
+                    target.target = '_blank';
+                    target.rel = 'noopener noreferrer';
+                }
             }
             target.dataset.runeContext = '';
             target.style.cssText = `position:fixed;left:${event.clientX-4}px;top:${event.clientY-4}px;width:8px;height:8px;overflow:hidden;z-index:2147483646;opacity:0;white-space:pre;user-select:text`;
@@ -227,6 +286,7 @@ export function mountRunePopup(canvas, send, fields, signal) {
                 doc.getSelection().removeAllRanges();
                 doc.getSelection().addRange(range);
             }
+            target.getBoundingClientRect();
             nativeCleanup = () => {
                 const selection = doc.getSelection();
                 if (target.contains(selection?.anchorNode)) selection.removeAllRanges();
@@ -238,6 +298,7 @@ export function mountRunePopup(canvas, send, fields, signal) {
 
     // During a captured app press the browser sends contextmenu at different times on macOS
     // and Windows. Keep the decision until the next gesture, independently of pointerup.
+    // Never suppress contextmenu when the browser menu was explicitly armed (#2557).
     canvas.addEventListener('contextmenu', event => {
         if (claimed || levels.length) event.preventDefault();
     }, {signal});
@@ -248,5 +309,11 @@ export function mountRunePopup(canvas, send, fields, signal) {
             disarm();
         }, {capture:true, passive:true, signal});
     }
-    return { show, arm, dispose() { hide(); disarm(); } };
+    return {
+        show,
+        arm,
+        isOpen() { return levels.length > 0; },
+        isBrowserMenuArmed() { return Boolean(nativeCleanup); },
+        dispose() { hide(); disarm(); }
+    };
 }

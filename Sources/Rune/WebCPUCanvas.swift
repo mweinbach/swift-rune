@@ -8,14 +8,27 @@ final class WebCPUCanvas {
     private var rasterUs: Double = 0
     private var paintUs: Double = 0
     private var fillUs: Double = 0
-    private var needsGPU = false
+    private(set) var needsGPU = false
+    private(set) var degraded = false
+    private(set) var blockedOnGPU = false
+    private(set) var lastNeedsGPU: NeedsGpu? = nil
+    private var logMask = WebNeedsGpuLogMask()
 
     init(glyphAtlas: GlyphAtlas? = nil) {
         if let glyphAtlas { painter.attachMasks(to: glyphAtlas) }
     }
 
-    /// An unsupported frame leaves the displayed pixels intact until the GPU is ready.
-    func paint(_ frame: RenderFrame, smoothing: FontSmoothing, compositor: Bool, force: Bool, fillNs: UInt64 = 0) throws {
+    /// An unsupported frame leaves the displayed pixels intact until the GPU is ready, or when
+    /// `allowDegraded` is enabled and the reason is degradable (`#2611`), strips GPU-only features
+    /// so CPU-first startup and fallback stay live.
+    func paint(
+        _ frame: RenderFrame,
+        smoothing: FontSmoothing,
+        compositor: Bool,
+        force: Bool,
+        fillNs: UInt64 = 0,
+        allowDegraded: Bool = false
+    ) throws {
         if target.width != frame.width || target.height != frame.height {
             target = CpuBootTarget(width: frame.width, height: frame.height)
             painter.forget()
@@ -27,15 +40,69 @@ final class WebCPUCanvas {
         paintUs = 0
         fillUs = Double(fillNs) / 1_000
         needsGPU = false
+        degraded = false
+        blockedOnGPU = false
+        lastNeedsGPU = nil
         let scene = CpuBootScene(frame: frame, compositor: compositor, smoothing: smoothing)
         do {
             let result = try painter.paint(scene, into: &target)
             rects = result.rects
             rasterUs = Double(result.report.rasterNs) / 1_000
             paintUs = Double(result.report.totalNs) / 1_000
-        } catch is NeedsGpu {
+        } catch let reason as NeedsGpu {
             needsGPU = true
+            lastNeedsGPU = reason
+            _ = logMask.note(reason)
+            if allowDegraded {
+                switch WebMath.classifyCpuNeedsGpu(reason) {
+                case .paintDegraded:
+                    var fallback = frame
+                    fallback.srgbBlend = true
+                    fallback.surfaces = []
+                    fallback.instances = Self.degradeInstances(frame.instances)
+                    let degradedScene = CpuBootScene(frame: fallback, compositor: false, smoothing: smoothing)
+                    if let result = try? painter.paint(degradedScene, into: &target) {
+                        rects = result.rects
+                        rasterUs = Double(result.report.rasterNs) / 1_000
+                        paintUs = Double(result.report.totalNs) / 1_000
+                        degraded = true
+                    } else {
+                        blockedOnGPU = true
+                    }
+                case .holdPreviousFrame:
+                    blockedOnGPU = true
+                }
+            } else {
+                blockedOnGPU = !reason.isDegradable
+            }
         }
+    }
+
+    /// Strips GPU-only modifiers (effects, backdrop blur, layer blur/rotation) for degraded CPU fallback (`#2611`).
+    private static func degradeInstances(_ instances: [RenderInstance]) -> [RenderInstance] {
+        var out: [RenderInstance] = []
+        out.reserveCapacity(instances.count)
+        for var inst in instances {
+            let kind = inst.params.y
+            if kind == KIND_EFFECT || kind == KIND_BACKDROP_BLUR {
+                continue
+            }
+            if kind == KIND_LAYER {
+                // Drop layer blur (`params.z`) and layer rotation (`border.y`) while preserving opacity/clip scope.
+                inst.params.z = 0
+                inst.border.y = 0
+            }
+            out.append(inst)
+        }
+        return out
+    }
+
+    /// Row-aligned dirty-rect slices clamped to the current framebuffer (`web_math::cpu_canvas::dirty_rect_row_slice`).
+    func dirtyUploadSlices() -> [WebDirtyRectUpload] {
+        guard target.width > 0, target.height > 0 else { return [] }
+        let w = UInt32(target.width)
+        let h = UInt32(target.height)
+        return rects.compactMap { WebMath.dirtyRectRowSlice(canvasWidth: w, canvasHeight: h, rect: $0) }
     }
 
     // Width, height, rectangle count, deferred flag, paint/raster microseconds, exclusive pixel edges, fill microseconds.
@@ -46,7 +113,7 @@ final class WebCPUCanvas {
         words[0] = UInt32(target.width).littleEndian
         words[1] = UInt32(target.height).littleEndian
         words[2] = UInt32(rects.count).littleEndian
-        words[3] = needsGPU ? 1 : 0
+        words[3] = (needsGPU && !degraded) ? 1 : 0
         words[4] = UInt32(truncatingIfNeeded: paintUs.bitPattern).littleEndian
         words[5] = UInt32(paintUs.bitPattern >> 32).littleEndian
         words[6] = UInt32(truncatingIfNeeded: rasterUs.bitPattern).littleEndian

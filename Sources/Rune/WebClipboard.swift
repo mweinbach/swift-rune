@@ -47,22 +47,28 @@ final class WebSystemClipboard: @unchecked Sendable {
 }
 #endif
 
-/// Clipboard events carry the permitted text representations. Navigator.clipboard also supports PNG.
+/// Clipboard events carry the permitted text representations, optional PNG image, and browser `WebFile` descriptors.
 struct WebClipboardContent: Codable {
     var text: String
     var html: String?
     var rtf: String?
     var png: Data?
+    var files: [WebFileDescriptor]?
 
-    init(_ source: ClipboardContent, image: ClipboardImage? = nil) {
+    init(_ source: ClipboardContent, image: ClipboardImage? = nil, files: [WebFileDescriptor]? = nil) {
         text = source.text
         html = source.html
         rtf = source.rtf
         png = (image ?? source.image)?.pngData
+        self.files = files
     }
 
     var untrusted: ClipboardContent {
-        ClipboardContent(text, html: html, rtf: rtf, image: png.flatMap(ClipboardImage.fromPNG)).untrusted()
+        let decodedImage: ClipboardImage? = png.flatMap { data in
+            guard data.count <= ClipboardImage.maxImageBytes else { return nil }
+            return ClipboardImage.fromPNG(data)
+        }
+        return ClipboardContent(text, html: html, rtf: rtf, image: decodedImage).untrusted()
     }
 }
 
@@ -73,6 +79,7 @@ final class WebClipboardSession<State> {
         var id: String?
         var content: WebClipboardContent?
         var forms: String?
+        var allowPlainTextFallback: Bool?
     }
     private enum ReadPurpose {
         case paste(String?)
@@ -87,8 +94,15 @@ final class WebClipboardSession<State> {
     private let host: WebAppHost<State>
     private var requests: [Request] = []
     private var reads: [String: ReadPurpose] = [:]
+    private var pendingWrites: [String: (Result<Void, CopyImageError>) -> Void] = [:]
+    private var latestWriteGeneration: UInt64 = 0
+    private var writeGenerations: [String: UInt64] = [:]
     private var nextID: UInt64 = 0
     private var pendingCut: CutSelection?
+    /// Most recent `WebFile` handles delivered by a browser paste or drop (`#2157`).
+    private(set) var lastPastedWebFiles: [WebFile] = []
+    /// Optional callback invoked when a paste/drop delivers browser `WebFile` handles.
+    var onWebFilesPasted: (([WebFile], Double) -> Bool)?
 
     init(_ host: WebAppHost<State>) {
         self.host = host
@@ -96,6 +110,12 @@ final class WebClipboardSession<State> {
         #if os(WASI)
         WebSystemClipboard.shared.mount(true)
         #endif
+    }
+
+    /// Claims and returns any `WebFile` handles from the latest paste/drop.
+    func takePastedWebFiles() -> [WebFile] {
+        defer { lastPastedWebFiles.removeAll(keepingCapacity: true) }
+        return lastPastedWebFiles
     }
 
     // A native cut first asks for the selection. The page commits the edit only after
@@ -106,7 +126,22 @@ final class WebClipboardSession<State> {
         let content: ClipboardContent
         if let path = rt.focusedPath, let el = rt.focusedInputElement(at: path), let lens = el.handlers.editLens {
             let edit = lens.get(rt.state)
-            guard !el.isSecure, !edit.isSecure, let text = edit.copy(), !forCut || el.hasEditAccess else { return false }
+            guard !el.isSecure, !edit.isSecure, !forCut || (el.hasEditAccess && !el.a11yReadOnly) else { return false }
+            // Consult `El.onInputCopy` override when present (`Wave 1A` / `#2744`).
+            if let onCopy = el.handlers.onInputCopy {
+                var tx = rt.makeTx(at: rt.currentTime)
+                if let custom = onCopy(&rt.state, forCut, &tx) {
+                    rt.applyTx(tx, at: rt.currentTime)
+                    content = custom
+                    if forCut, let text = edit.copy() {
+                        pendingCut = CutSelection(path: path, anchor: edit.anchor, cursor: edit.cursor, text: text)
+                    }
+                    requests.append(Request(operation: "selection", content: WebClipboardContent(content)))
+                    return true
+                }
+                rt.applyTx(tx, at: rt.currentTime)
+            }
+            guard let text = edit.copy() else { return false }
             let html = edit.isRichEnabled ? edit.toHTML(range: edit.selectedUTF8Range) : nil
             content = ClipboardContent(text, html: html)
             if forCut { pendingCut = CutSelection(path: path, anchor: edit.anchor, cursor: edit.cursor, text: text) }
@@ -123,7 +158,7 @@ final class WebClipboardSession<State> {
         guard let cut = pendingCut else { return false }
         pendingCut = nil
         guard let key = rt.focusedPath, key == cut.path, let el = rt.focusedInputElement(at: key),
-              el.hasEditAccess, !el.isSecure, let lens = el.handlers.editLens else { return false }
+              el.hasEditAccess, !el.a11yReadOnly, !el.isSecure, let lens = el.handlers.editLens else { return false }
         let edit = lens.get(rt.state)
         guard !edit.isSecure, edit.anchor == cut.anchor, edit.cursor == cut.cursor,
               edit.selectedText.utf8.elementsEqual(cut.text.utf8) else { return false }
@@ -139,23 +174,44 @@ final class WebClipboardSession<State> {
     func paste(_ value: WebClipboardContent, at now: Double) -> Bool {
         let rt = host.runtime
         guard rt.acceptsPaste else { return false }
-        if let target = rt.pasteTarget, rt.focusedInputElement(at: target)?.hasEditAccess != true { return false }
+        if let target = rt.pasteTarget {
+            guard let el = rt.focusedInputElement(at: target), el.hasEditAccess, !el.a11yReadOnly else { return false }
+        }
+        let forms = rt.pasteForms(rt.pasteTarget)
+        var deliveredWebFiles = false
+        if let descriptors = value.files, !descriptors.isEmpty {
+            let webFiles = WebFile.fromEvent(descriptors)
+            if !webFiles.isEmpty && forms == .all {
+                lastPastedWebFiles = webFiles
+                if let hook = onWebFilesPasted {
+                    deliveredWebFiles = hook(webFiles, now)
+                } else {
+                    deliveredWebFiles = true
+                }
+            }
+        }
         let incoming = RichClipboardPayload(content: value.untrusted)
-        guard !incoming.pasteIsEmpty, let content = incoming.answer(rt.pasteForms(rt.pasteTarget)) else { return false }
+        // A paste or drop carrying only files or an image never pastes empty text into a target that takes neither.
+        if incoming.pasteIsEmpty {
+            return deliveredWebFiles
+        }
+        guard let content = incoming.answer(forms) else { return deliveredWebFiles }
         defer { host.syncField(activate: false) }
         #if os(WASI)
         return WebSystemClipboard.shared.duringPaste(incoming) {
             rt.hostInput(.keyPress) { rt.deliverPaste(content, at: now) }
-        }
+        } || deliveredWebFiles
         #else
-        return rt.hostInput(.keyPress) { rt.deliverPaste(content, at: now) }
+        return rt.hostInput(.keyPress) { rt.deliverPaste(content, at: now) } || deliveredWebFiles
         #endif
     }
 
     func prepareImagePaste() -> Bool {
         let rt = host.runtime
         guard rt.acceptsPaste, rt.pasteForms(rt.pasteTarget) == .all else { return false }
-        if let target = rt.pasteTarget, rt.focusedInputElement(at: target)?.hasEditAccess != true { return false }
+        if let target = rt.pasteTarget {
+            guard let el = rt.focusedInputElement(at: target), el.hasEditAccess, !el.a11yReadOnly else { return false }
+        }
         enqueueRead(.paste(rt.pasteTarget), fromEvent: true)
         return true
     }
@@ -172,6 +228,51 @@ final class WebClipboardSession<State> {
             if !incoming.pasteIsEmpty, let answer = incoming.answer(rt.pasteForms(target)) {
                 rt.pasteResult(target: target, answer)
             }
+        }
+        return true
+    }
+
+    /// Enqueues an explicit async PNG image copy with `CopyImageError` result reporting (`#2328`).
+    @discardableResult
+    func enqueueImageCopy(
+        _ image: ClipboardImage,
+        onResult: @escaping (Result<Void, CopyImageError>) -> Void
+    ) -> String {
+        guard image.pngData.count <= ClipboardImage.maxImageBytes else {
+            onResult(.failure(.tooLarge))
+            return ""
+        }
+        nextID &+= 1
+        latestWriteGeneration &+= 1
+        let id = String(nextID)
+        let gen = latestWriteGeneration
+        // Any prior in-flight copy is now superseded (`#2328`).
+        for (oldId, oldGen) in writeGenerations where oldGen < gen {
+            if let cb = pendingWrites.removeValue(forKey: oldId) {
+                cb(.failure(.superseded))
+            }
+            writeGenerations.removeValue(forKey: oldId)
+        }
+        writeGenerations[id] = gen
+        pendingWrites[id] = onResult
+        let content = WebClipboardContent(ClipboardContent(), image: image)
+        requests.append(Request(operation: "writeImage", id: id, content: content))
+        return id
+    }
+
+    /// Delivers the browser's async clipboard write acknowledgment (`clipboardWriteAck`, `#2328`/`#2744`).
+    @discardableResult
+    func finishWrite(_ id: String, ok: Bool, errorCode: String? = nil) -> Bool {
+        writeGenerations.removeValue(forKey: id)
+        guard let callback = pendingWrites.removeValue(forKey: id) else { return false }
+        if ok {
+            callback(.success(()))
+        } else if errorCode == "too_large" {
+            callback(.failure(.tooLarge))
+        } else if errorCode == "superseded" {
+            callback(.failure(.superseded))
+        } else {
+            callback(.failure(.failed(errorCode ?? "Clipboard write denied by the browser.")))
         }
         return true
     }
@@ -199,13 +300,19 @@ final class WebClipboardSession<State> {
             requests.append(Request(operation: "concealed"))
             return
         }
+        latestWriteGeneration &+= 1
         let content = WebClipboardContent(payload.content, image: payload.image)
         if content.text.isEmpty, content.html == nil, content.rtf == nil, content.png == nil,
            !payload.files.isEmpty || !payload.customPayloads.isEmpty {
             requests.append(Request(operation: "unsupported"))
             return
         }
-        requests.append(Request(operation: "write", content: content))
+        let plainTextFallback = !content.text.isEmpty && content.html == nil && content.png == nil
+        requests.append(Request(
+            operation: "write",
+            content: content,
+            allowPlainTextFallback: plainTextFallback ? true : nil
+        ))
     }
 
     func takeRequests() -> Data? {

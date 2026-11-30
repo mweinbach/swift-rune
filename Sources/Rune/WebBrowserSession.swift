@@ -8,19 +8,24 @@ final class WebBrowserSession {
         var kind: String
         var id, token: String?
         var clipboard: WebClipboardContent?
-        var key, code, pointerType, text, expected: String?
+        var key, code, pointerType, text, expected, error: String?
         var pointerId: Int32?
         var button: PointerButton?
         var base, anchor, focus: Int?
         var x, y, dx, dy, scale: Float?
-        var insets: [Float]?
-        var repeated: Bool?
-        var focused: Bool?
+        var insets, visual: [Float]?
+        var repeated, replace: Bool?
+        var focused, visible, locked, reduced, increased, ok, cancel, secure: Bool?
         var deltaMode: UInt32?
-        var dark, reducedMotion, contrast, hover, coarse: Bool?
+        var dark, reducedMotion, reducedTransparency, contrast, hover, coarse: Bool?
         var shift, ctrl, alt, cmd, field, altGraph, isMac, lostCapture: Bool?
         var action: AccessibilityAction?
-        var number: Double?
+        var number, textScale, systemTextScale, timestampMs, timeStamp, perfNowMs: Double?
+        var colors: [[Double]]?
+        var languages: [String]?
+        var files: [WebFileDescriptor]?
+        var requestId: UInt64?
+        var attempt: UInt64?
     }
 
     private struct FieldUpdate: Encodable {
@@ -65,11 +70,16 @@ final class WebBrowserSession {
     let enableAccessibilityPatches: () -> Void
     let takeAccessibility: () -> Data?
     let takeScrollX: () -> Data?
+    let takeWebImages: () -> Data?
+    let takeFileDialogRequests: () -> Data?
+    let takePointerLockCommand: () -> Int32
+    let fileDialogBridge = WebFileDialogBridge()
 
     init<State>(_ host: WebAppHost<State>) {
         waker = host.runtime.waker
         let config = host.config
         self.config = config
+        let fileBridge = fileDialogBridge
         var lastTitle: String?
         takeWindowTitle = {
             guard let title = host.runtime.windowTitle, title != lastTitle else { return nil }
@@ -101,7 +111,7 @@ final class WebBrowserSession {
             host.runtime.textSystem.invalidateWindowFontFaces()
             host.runtime.invalidateFontFamilyLayout(at: host.runtime.currentTime)
         }
-        let popup = WebPopupSession(host)
+        let popup = WebPopupSession(host, style: host.popupMenuStyle)
         takePopup = popup.take
         secondaryClaim = popup.secondaryClaim
         cancelPopups = { host.runtime.cancelPopups() }
@@ -113,6 +123,13 @@ final class WebBrowserSession {
         deferredAccessibility = { accessibility.deferredPull(host.runtime) }
         enableAccessibilityPatches = accessibility.enablePatches
         takeAccessibility = { accessibility.update(host.runtime) }
+        var webImagesSync = WebImagesSync()
+        takeWebImages = { webImagesSync.takeJSONData(for: host.runtime.webImages()) }
+        takeFileDialogRequests = { fileBridge.takeRequestsJSON() }
+        takePointerLockCommand = {
+            defer { host.pendingPointerLockCommand = 0 }
+            return host.pendingPointerLockCommand
+        }
         var lastScrollX: [ScrollXUpdate] = []
         takeScrollX = {
             guard host.config.webDocument else { return nil }
@@ -136,6 +153,74 @@ final class WebBrowserSession {
         route = { event, now in
             let key = event.key ?? ""
             switch event.kind {
+            case "init":
+                var viewportChanged = false
+                if let insets = event.insets, insets.count == 4 {
+                    viewportChanged = host.runtime.setSafeAreaInsets(SIMD4(insets[0], insets[1], insets[2], insets[3])) || viewportChanged
+                }
+                let snapshot = WebPlatformSnapshot(
+                    dark: event.dark,
+                    reducedMotion: event.reducedMotion ?? event.reduced ?? false,
+                    reducedTransparency: event.reducedTransparency ?? false,
+                    increasedContrast: event.contrast ?? event.increased ?? false,
+                    forcedColors: event.colors,
+                    textScale: event.textScale,
+                    languages: event.languages,
+                    hover: event.hover,
+                    coarse: event.coarse,
+                    focused: event.focused ?? true,
+                    visible: event.visible ?? true,
+                    visualViewport: event.visual
+                )
+                let outcome = host.applyPlatformInit(snapshot, viewportChanged: viewportChanged, at: now)
+                return outcome.action == .commitFrame
+            case "visibility":
+                let action = host.handleVisibility(
+                    visible: event.visible ?? false,
+                    focused: event.focused ?? false,
+                    at: now
+                )
+                return action == .redraw || action == .show
+            case "transparency":
+                let prev = host.runtime.systemReducedTransparency()
+                let next = event.reduced ?? false
+                host.runtime.setSystemReducedTransparency(next)
+                return prev != next
+            case "languages":
+                guard let languages = event.languages else { return false }
+                let prev = host.runtime.systemLanguages()
+                host.runtime.setSystemLanguages(languages)
+                return prev != languages
+            case "textScale", "text_scale":
+                let next = WebMath.parseTextScale(event.textScale ?? event.scale.map(Double.init))
+                let prev = host.runtime.systemTextScale()
+                host.runtime.setSystemTextScale(next)
+                return prev != next
+            case "contrast":
+                let colors = WebMath.parseSystemContrast(event.colors)
+                let increased = (event.increased ?? event.contrast ?? false) || colors != nil
+                let colorsChanged = host.runtime.systemContrast() != colors
+                let incChanged = host.runtime.systemIncreasedContrast() != increased
+                host.runtime.setSystemContrast(colors)
+                host.runtime.setSystemIncreasedContrast(increased)
+                return colorsChanged || incChanged
+            case "viewport", "visualViewport":
+                var changed = false
+                if let insets = event.insets, insets.count == 4 {
+                    changed = host.runtime.setSafeAreaInsets(SIMD4(insets[0], insets[1], insets[2], insets[3])) || changed
+                }
+                if host.setVisualViewport(event.visual) {
+                    changed = true
+                }
+                return changed
+            case "pointerLock", "pointer_lock":
+                return host.handlePointerLock(locked: event.locked ?? false, at: now)
+            case "pointerMotion", "pointer_motion":
+                return host.handlePointerMotion(dx: event.dx ?? 0, dy: event.dy ?? 0, at: now)
+            case "leave":
+                guard !host.runtime.touching(), !host.runtime.pointerLocked() else { return false }
+                host.runtime.pointerExit(at: now)
+                return true
             case "menu":
                 return popup.answer(event.id, token: event.token)
             case "secondaryBrowser":
@@ -149,12 +234,30 @@ final class WebBrowserSession {
                 clipboard.cancelCut()
                 return true
             case "clipboardPaste":
-                guard let value = event.clipboard else { return false }
-                return clipboard.paste(value, at: now)
+                if let value = event.clipboard {
+                    return clipboard.paste(value, at: now)
+                }
+                if let files = event.files, !files.isEmpty {
+                    return clipboard.paste(WebClipboardContent(ClipboardContent(""), files: files), at: now)
+                }
+                return false
             case "clipboardPrepareImagePaste":
                 return clipboard.prepareImagePaste()
             case "clipboardReply":
                 return clipboard.finishRead(key, value: event.clipboard)
+            case "clipboardWriteAck", "clipboardCopyAck":
+                guard let id = event.id ?? event.key else { return false }
+                return clipboard.finishWrite(id, ok: event.ok == true, errorCode: event.error)
+            case "fileDialog", "file_dialog":
+                let reqID = event.requestId ?? event.id.flatMap(UInt64.init)
+                guard let reqID else { return false }
+                let response = WebFileDialogResponse(
+                    id: reqID,
+                    error: event.error,
+                    cancel: event.cancel,
+                    files: event.files
+                )
+                return fileBridge.handleResponse(response)
             case "accessibility":
                 guard let action = event.action, let path = event.key else { return false }
                 let value = event.number.map(AccessibilityActionValue.number) ?? event.text.map(AccessibilityActionValue.text)
@@ -162,6 +265,19 @@ final class WebBrowserSession {
                     ?? host.runtime.accessibilityAction(path, action, value: value, at: now)
                 if handled { host.syncField(activate: true) }
                 return handled
+            case "a11yCustom", "a11y_custom":
+                guard let path = event.key, let actionID = event.id else { return false }
+                let handled = WebAccessibilityProjection.performCustomAction(
+                    path: path,
+                    actionID: actionID,
+                    in: host.runtime,
+                    at: now
+                )
+                if handled { host.syncField(activate: true) }
+                return handled
+            case "a11yFlush", "a11y_flush":
+                accessibility.demandFlush()
+                return false
             case "mods":
                 let mods = Mods(shift: event.shift == true, ctrl: event.ctrl == true,
                                 alt: event.alt == true, cmd: event.cmd == true, logo: event.cmd == true)
@@ -202,6 +318,8 @@ final class WebBrowserSession {
                 _ = host.runtime.finishComposition(at: now)
                 host.runtime.cancelPopups()
                 return true
+            case "fieldBlur", "field_blur":
+                return host.handleFieldBlur(key: key, at: now)
             case "pointerdown", "pointerup", "pointermove", "pointercancel":
                 let mods = Mods(shift: event.shift == true, ctrl: event.ctrl == true,
                                 alt: event.alt == true, cmd: event.cmd == true, logo: event.cmd == true)
@@ -223,15 +341,26 @@ final class WebBrowserSession {
                 if event.isMac == true && button == .primary && event.ctrl == true && event.cmd != true && (event.pointerType ?? "mouse") != "touch" {
                     button = .secondary
                 }
+                let eventTime: Double
+                if (event.pointerType ?? "mouse") == "touch",
+                   let ts = event.timestampMs ?? event.timeStamp, let perfNow = event.perfNowMs {
+                    eventTime = WebMath.webTouchEventTime(rtNow: now, eventTimestampMs: ts, perfNowMs: perfNow)
+                } else {
+                    eventTime = now
+                }
                 host.handlePointer(phase, x: x, y: y, button: button,
                                    pointerType: event.pointerType ?? "mouse",
                                    pointerID: UInt64(bitPattern: Int64(event.pointerId ?? 1)),
-                                   mods: mods, at: now)
+                                   mods: mods, at: eventTime)
                 return true
             case "preferences":
                 guard let dark = event.dark, let motion = event.reducedMotion, let contrast = event.contrast,
                       let hover = event.hover, let coarse = event.coarse else { return false }
                 host.updatePreferences(dark: dark, reducedMotion: motion, increasedContrast: contrast, hover: hover, coarse: coarse)
+                if let rt = event.reducedTransparency { host.runtime.setSystemReducedTransparency(rt) }
+                if let ts = event.textScale ?? event.systemTextScale { host.runtime.setSystemTextScale(WebMath.parseTextScale(ts)) }
+                if let langs = event.languages { host.runtime.setSystemLanguages(langs) }
+                if let colors = event.colors { host.runtime.setSystemContrast(WebMath.parseSystemContrast(colors)) }
                 return true
             case "pageScroll":
                 guard host.config.webDocument, let y = event.y else { return false }
@@ -265,6 +394,9 @@ final class WebBrowserSession {
                 if let insets = event.insets, insets.count == 4 {
                     insetsChanged = host.runtime.setSafeAreaInsets(SIMD4(insets[0], insets[1], insets[2], insets[3]))
                 }
+                if host.setVisualViewport(event.visual) {
+                    insetsChanged = true
+                }
                 if host.config.webDocument, let view = event.dy {
                     return host.runtime.setPageBand(host.runtime.viewport.y, view: view) || resized || insetsChanged
                 }
@@ -294,7 +426,16 @@ final class WebBrowserSession {
                 return true
             case "insert":
                 guard let text = event.text else { return false }
+                if event.replace == true {
+                    return host.handleSecureFieldReplace(key: key, text: text, at: now)
+                }
                 return host.handleSecureFieldInsert(key: key, text: text, at: now)
+            case "secureReplace", "secure_replace":
+                guard let text = event.text else { return false }
+                return host.handleSecureFieldReplace(key: key, text: text, at: now)
+            case "autofill":
+                guard let text = event.text else { return false }
+                return host.handleCredentialPeerAutofill(key: key, text: text, secure: event.secure == true, at: now)
             case "edit", "selection":
                 guard let base = event.base, let expected = event.expected,
                       let anchor = event.anchor, let focus = event.focus else { return false }
@@ -305,6 +446,10 @@ final class WebBrowserSession {
                 }
                 return host.handleFieldSelection(key: key, base: base, expected: expected,
                                                  anchor: anchor, focus: focus, at: now)
+            case "sync":
+                host.invalidateFieldMirror()
+                host.syncField(activate: false)
+                return false
             default: return false
             }
         }
@@ -325,8 +470,14 @@ final class WebBrowserSession {
             let canvas = previous ?? WebCPUCanvas(glyphAtlas: atlas)
             let start = atlas.outlineFillStats.elapsedNs
             let frame = try host.renderGPUFrame(at: now)
-            try canvas.paint(frame, smoothing: host.runtime.fontSmoothing, compositor: host.compositor != nil,
-                             force: force, fillNs: atlas.outlineFillStats.elapsedNs &- start)
+            try canvas.paint(
+                frame,
+                smoothing: host.runtime.fontSmoothing,
+                compositor: host.compositor != nil,
+                force: force,
+                fillNs: atlas.outlineFillStats.elapsedNs &- start,
+                allowDegraded: host.webStart != .gpuFirst
+            )
             return canvas
         }
         paint = { try host.renderFrame(at: $0) }
@@ -354,10 +505,16 @@ final class WebBrowserSession {
         let handled = route(event, now)
         // A rejected or normalised native edit must put the model back into the DOM, even when
         // the framework's mirror has the exact same value as before the event.
-        if event.kind == "edit" || event.kind == "selection" || event.kind == "insert", fieldUpdate == nil {
+        if event.kind == "edit" || event.kind == "selection" || event.kind == "insert"
+            || event.kind == "secureReplace" || event.kind == "secure_replace" || event.kind == "autofill",
+           fieldUpdate == nil {
             fieldUpdate = FieldUpdate(field: currentField(), activate: false)
         }
-        if handled || (event.kind != "pageScroll" && event.kind != "pageScrollX" && event.kind != "wheel" && event.kind != "keyup" && event.kind != "mods") {
+        let noAutoRedraw = event.kind == "pageScroll" || event.kind == "pageScrollX" || event.kind == "wheel"
+            || event.kind == "keyup" || event.kind == "mods" || event.kind == "init"
+            || event.kind == "visibility" || event.kind == "a11yFlush" || event.kind == "a11y_flush"
+            || event.kind == "sync"
+        if handled || !noAutoRedraw {
             drawAfterInput = true
         }
         return handled
@@ -580,6 +737,28 @@ func runeWebScrollX() -> Int {
     guard let data = RuneWebReactor.session?.takeScrollX(), let bytes = RuneWebReactor.reserve(data.count) else { return 0 }
     data.copyBytes(to: bytes.assumingMemoryBound(to: UInt8.self), count: data.count)
     return data.count
+}
+
+/// Synchronizes visible display-only `El.webImage` draws to the browser DOM layer (`#2637`).
+@MainActor @_cdecl("rune_web_web_images")
+func runeWebWebImages() -> Int {
+    guard let data = RuneWebReactor.session?.takeWebImages(), let bytes = RuneWebReactor.reserve(data.count) else { return 0 }
+    data.copyBytes(to: bytes.assumingMemoryBound(to: UInt8.self), count: data.count)
+    return data.count
+}
+
+/// Drains queued handle-based web file picker requests (`#2635`).
+@MainActor @_cdecl("rune_web_file_dialog")
+func runeWebFileDialog() -> Int {
+    guard let data = RuneWebReactor.session?.takeFileDialogRequests(), let bytes = RuneWebReactor.reserve(data.count) else { return 0 }
+    data.copyBytes(to: bytes.assumingMemoryBound(to: UInt8.self), count: data.count)
+    return data.count
+}
+
+/// Returns `1` to request browser Pointer Lock, `-1` to exit Pointer Lock, or `0` for no change (`#2212`).
+@MainActor @_cdecl("rune_web_pointer_lock")
+func runeWebPointerLock() -> Int32 {
+    RuneWebReactor.session?.takePointerLockCommand() ?? 0
 }
 
 /// Incremental CPU-first windows pull the rectangles and then copy each in bounded strips.

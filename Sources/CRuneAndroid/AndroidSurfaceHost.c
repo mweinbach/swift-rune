@@ -346,13 +346,18 @@ static RuneAndroidSurface *allocate_surface_host(
         return NULL;
     }
 
+    // Look up each method clearing any NoSuchMethodError between calls so CheckJNI never aborts.
     s->request_frame_method = (*env)->GetMethodID(env, view_cls, "requestFrameFromNative", "()V");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->request_frame_method = NULL; }
     s->close_requested_method = (*env)->GetMethodID(env, view_cls, "onRuneCloseRequested", "()V");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->close_requested_method = NULL; }
     s->keyboard_method = (*env)->GetMethodID(env, view_cls, "setSoftKeyboardVisible", "(Z)V");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->keyboard_method = NULL; }
     s->attach_handle_method = (*env)->GetMethodID(env, view_cls, "attachNativeHandle", "(J)V");
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s->attach_handle_method = NULL; }
     (*env)->DeleteLocalRef(env, view_cls);
     if (!s->request_frame_method || !s->close_requested_method ||
-        !s->keyboard_method || !s->attach_handle_method || (*env)->ExceptionCheck(env)) {
+        !s->keyboard_method || !s->attach_handle_method) {
         clear_exception(env);
         destroy_surface_host(s);
         return NULL;

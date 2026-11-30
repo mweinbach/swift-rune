@@ -6,9 +6,105 @@ const tags = new Map(Object.entries({
     figure: 'figure', text: 'p', link: 'a', button: 'button'
 }));
 
+const GENERIC_FAMILIES = new Set([
+    'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui',
+    'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'emoji', 'math', 'fangsong'
+]);
+
+// Matches Rust's `open_url::check_href` (#1548): allows http:, https:, mailto:, or a relative
+// path/query/fragment that isn't scheme-relative (`//`). Rejects whitespace, control chars,
+// invalid percent escapes, %00, and unsafe schemes (javascript:, data:, file:, etc.).
+export function safeHref(url) {
+    if (typeof url !== 'string') return null;
+    const s = url.trim();
+    if (!s || s.length > 8192 || /[\s\u0000-\u001f\u007f-\u009f\\"<>^`{|}]/.test(s)) return null;
+    if (/%(?![0-9a-fA-F]{2})|%00/.test(s)) return null;
+    const delim = s.search(/[:/?#]/);
+    if (!s.startsWith('//') && (delim === -1 || s[delim] !== ':')) return s;
+    const colon = s.indexOf(':');
+    if (colon <= 0) return null;
+    const scheme = s.slice(0, colon).toLowerCase();
+    const rest = s.slice(colon + 1);
+    if (scheme === 'http' || scheme === 'https') {
+        if (!rest.startsWith('//')) return null;
+        const after = rest.slice(2);
+        const end = after.search(/[/?#]/);
+        const auth = end === -1 ? after : after.slice(0, end);
+        const tail = end === -1 ? '' : after.slice(end);
+        if (!auth || /[\[\]]/.test(tail)) return null;
+        const at = auth.lastIndexOf('@');
+        const hp = at === -1 ? auth : auth.slice(at + 1);
+        if (at !== -1 && (!auth.slice(0, at) || /[\[\]@]/.test(auth.slice(0, at)))) return null;
+        if (!hp || hp.startsWith('.') || hp.includes('..')) return null;
+        return `${scheme}:${rest}`;
+    }
+    if (scheme === 'mailto') {
+        if (!rest || rest.startsWith('//') || /[\[\]]/.test(rest)) return null;
+        return `${scheme}:${rest}`;
+    }
+    return null;
+}
+
+// Escapes named font families so authored font names cannot break out of CSS declarations (#1548).
+export function sanitizeFontFamily(family) {
+    if (typeof family !== 'string' || !family.trim()) return 'sans-serif';
+    const parts = [];
+    for (const raw of family.split(',')) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        if (/^var\(--[a-zA-Z0-9_-]+(?:,[a-zA-Z0-9\s-]+)?\)$/.test(trimmed)) {
+            parts.push(trimmed);
+            continue;
+        }
+        const unquoted = trimmed.replace(/^["']|["']$/g, '').trim();
+        const lower = unquoted.toLowerCase();
+        if (GENERIC_FAMILIES.has(lower)) {
+            parts.push(lower);
+            continue;
+        }
+        const clean = unquoted.replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
+        if (clean) parts.push(`"${clean}"`);
+    }
+    return parts.length ? parts.join(', ') : 'sans-serif';
+}
+
+// CSSOM `CSS.escape` fallback for `#id` selectors, supporting HTML5 numeric-leading IDs (#2661).
+export function cssEscape(value) {
+    const s = String(value);
+    if (typeof globalThis.CSS?.escape === 'function') return globalThis.CSS.escape(s);
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code === 0) { out += '\uFFFD'; continue; }
+        if (
+            (code >= 0x0001 && code <= 0x001f)
+            || code === 0x007f
+            || (i === 0 && code >= 0x0030 && code <= 0x0039)
+            || (i === 1 && code >= 0x0030 && code <= 0x0039 && s.charCodeAt(0) === 0x002d)
+        ) {
+            out += `\\${code.toString(16)} `;
+            continue;
+        }
+        if (i === 0 && s.length === 1 && code === 0x002d) { out += '\\-'; continue; }
+        if (
+            code >= 0x0080
+            || code === 0x002d || code === 0x005f
+            || (code >= 0x0030 && code <= 0x0039)
+            || (code >= 0x0041 && code <= 0x005a)
+            || (code >= 0x0061 && code <= 0x007a)
+        ) {
+            out += s.charAt(i);
+        } else {
+            out += `\\${s.charAt(i)}`;
+        }
+    }
+    return out;
+}
+
 export function documentTag(node) {
     if (Number.isInteger(node.inlineStart) && Number.isInteger(node.inlineEnd)) return 'a';
     if (node.role === 'heading') return 'h' + Math.max(1, Math.min(6, Math.trunc(node.level) || 2));
+    if (node.role === 'list' && (node.ordered || node.listStart != null || node.tag === 'ol')) return 'ol';
     return tags.get(node.role) ?? 'div';
 }
 
@@ -24,7 +120,7 @@ export function installDocumentSelectionStyle(root) {
             background:transparent; color:transparent; -webkit-tap-highlight-color:transparent
         }
         [data-rune-document-mirror] :where(input,textarea):not(:focus) { caret-color:transparent }
-        [data-rune-document-mirror] :where(ul,li) { list-style:none }
+        [data-rune-document-mirror] :where(ul,ol,li) { list-style:none }
         [data-rune-document-mirror] :focus-visible {
             outline:2px solid var(--rune-focus,Highlight); outline-offset:2px; border-radius:4px
         }
@@ -38,13 +134,15 @@ export function installDocumentSelectionStyle(root) {
 
 function setFont(box, font) {
     const style = box.style;
-    style.fontFamily = font?.family || 'sans-serif';
+    style.fontFamily = sanitizeFontFamily(font?.family);
     style.fontSize = (font?.size ?? 14) + 'px';
     style.fontWeight = font?.weight ?? 'normal';
     style.fontStyle = font?.italic ? 'italic' : 'normal';
     style.lineHeight = font ? font.lineHeight + 'px' : '1.25';
     style.letterSpacing = font ? font.tracking + 'px' : 'normal';
     style.textAlign = font?.align ?? 'start';
+    style.textTransform = font?.textTransform === 'uppercase' || font?.textTransform === 'lowercase'
+        ? font.textTransform : '';
     style.whiteSpace = 'pre-wrap';
     style.overflowWrap = 'break-word';
 }
@@ -183,27 +281,49 @@ function syncScroller(record, node, send) {
     box.style.scrollbarWidth = 'none';
 }
 
+// HTML5 allows any non-empty id without ASCII whitespace, including numeric-leading IDs (#2661).
+function validHtmlId(value) {
+    return typeof value === 'string' && value.length > 0 && !/[\t\n\f\r ]/.test(value);
+}
+
 export function applyDocumentNode(record, node, send) {
     const { box, control } = record;
     if (record.defaultID === undefined) record.defaultID = box.id;
-    const id = node.anchor || record.defaultID;
+    const id = validHtmlId(node.anchor) ? node.anchor : record.defaultID;
     if (box.id !== id) box.id = id;
+    if (box.localName === 'ol' && node.listStart != null) {
+        const start = String(Math.trunc(node.listStart));
+        if (box.getAttribute('start') !== start) box.setAttribute('start', start);
+    } else if (box.hasAttribute('start')) {
+        box.removeAttribute('start');
+    }
     const text = node.role === 'text' || node.role === 'heading';
     const link = box.localName === 'a';
     const button = box.localName === 'button';
     const inline = link && Number.isInteger(node.inlineStart) && Number.isInteger(node.inlineEnd);
     if (button) box.type = 'button';
     if (link) {
-        // Internal link actions also have a Rune ID. Only navigable URLs get an href.
-        if (/^(?:https?:\/\/|mailto:|#)/i.test(node.url ?? '') && !node.states?.includes('disabled')) {
-            if (box.getAttribute('href') !== node.url) box.setAttribute('href', node.url);
-        } else box.removeAttribute('href');
-        if (/#link-\d+$/.test(node.path) && /^(?:https?:\/\/|mailto:)/i.test(box.getAttribute('href') ?? '')) {
+        // Internal link actions also have a Rune ID. Only safe navigable URLs get an href (#1548).
+        const href = !node.states?.includes('disabled') ? safeHref(node.url) : null;
+        if (href) {
+            if (box.getAttribute('href') !== href) box.setAttribute('href', href);
+        } else {
+            box.removeAttribute('href');
+        }
+        const isWebExternal = Boolean(href && /^(?:https?:\/\/|mailto:)/i.test(href));
+        if (/#link-\d+$/.test(node.path) && isWebExternal) {
             box.target = '_blank';
             box.rel = 'noopener noreferrer';
         } else {
             box.removeAttribute('target');
             box.removeAttribute('rel');
+        }
+        // Inline link help mirrors as aria-description (#1739).
+        const desc = node.description ?? node.help;
+        if (desc) {
+            if (box.getAttribute('aria-description') !== desc) box.setAttribute('aria-description', desc);
+        } else if (box.hasAttribute('aria-description')) {
+            box.removeAttribute('aria-description');
         }
         box.style.textDecoration = 'none';
     }
@@ -217,10 +337,10 @@ export function applyDocumentNode(record, node, send) {
         box.style.position = 'absolute';
         setFont(box, node.font);
     }
-    box.style.pointerEvents = node.selectable || link ? 'auto' : 'none';
+    box.style.pointerEvents = node.selectable || (link && !node.states?.includes('disabled')) ? 'auto' : 'none';
     if (text || link || button) {
         box.style.userSelect = box.style.webkitUserSelect = inline ? 'inherit' : node.selectable ? 'text' : 'none';
-        box.style.cursor = link ? 'pointer' : node.selectable ? 'text' : '';
+        box.style.cursor = link && !node.states?.includes('disabled') ? 'pointer' : node.selectable ? 'text' : '';
     }
     if (node.role === 'text') {
         if (node.documentText != null && node.name && node.documentText !== node.name) {

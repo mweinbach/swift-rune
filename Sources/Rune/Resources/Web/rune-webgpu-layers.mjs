@@ -167,12 +167,16 @@ export class RuneWebGPUFrame {
         pass.end();
     }
 
-    composite(encoder, target, source, marker, additive) {
-        const values = new Float32Array(40);
+    composite(encoder, target, source, marker, additive, stops = this.fadeStops) {
+        const values = new Float32Array(44);
         // Preserve all packed clip bits, including encodings which look like float NaNs.
         new Uint8Array(values.buffer).set(new Uint8Array(marker.buffer, marker.byteOffset, marker.byteLength));
         values.set(asRect(target), 32);
         values.set(asRect(source), 36);
+        if (stops) {
+            values[40] = stops[0] ?? 0;
+            values[41] = stops[1] ?? 0;
+        }
         this.pass(encoder, 'composite', target, [this.uniform(values), source.view, this.driver.sampler], { blend: additive });
     }
 
@@ -272,6 +276,7 @@ export class RuneWebGPUFrame {
     render(encoder, scene, root) {
         this.destroyRetired();
         this.encoder = encoder;
+        this.fadeStops = scene.fadeStops ?? [0, 0];
         this.pageIndex = 0;
         this.surfaceEpoch++;
         for (const page of this.pages) page.used = 0;

@@ -73,6 +73,13 @@ export function decodeRuneScene(memory, pointer, length, maxSize, atlasSequence)
         offset += 8;
         duplicate = sequence === atlasSequence;
     }
+    // Optional packed ScrollFade::stops words (2 x uint32 representing exact f32 integers in g.flags.zw).
+    let fadeStops = [0, 0];
+    if (flags & 256) {
+        if (length - offset < 8) throw new Error('Truncated Rune fade stops');
+        fadeStops = [packet.getUint32(offset, true), packet.getUint32(offset + 4, true)];
+        offset += 8;
+    }
     function readAtlas(width, height, channels, bits, fullFlag, patchFlag) {
         const full = !!(bits & fullFlag);
         let x = 0, y = 0, w = width, h = height;
@@ -121,7 +128,7 @@ export function decodeRuneScene(memory, pointer, length, maxSize, atlasSequence)
     const clear = new Float32Array(memory, pointer + 36, 4);
     const instances = new Float32Array(memory, pointer + headerBytes, count * 32);
     return {width, height, count, glyphWidth: glyphPages[0].width, glyphHeight: glyphPages[0].height, glyphPages, imageWidth: imagePages[0].width, imageHeight: imagePages[0].height, imagePages, paged,
-        sequence, duplicate, glyphs, images, surfaces, clear, instances, srgbBlend: !!(flags & 1)};
+        sequence, duplicate, glyphs, images, surfaces, clear, instances, srgbBlend: !!(flags & 1), fadeStops};
 }
 
 // Plain primitives inherit the current binding. Base glyphs can use any image binding.

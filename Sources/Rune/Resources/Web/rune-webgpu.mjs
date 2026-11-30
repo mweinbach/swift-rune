@@ -1,6 +1,6 @@
 import { RuneInstanceUploads } from './rune-instance-uploads.mjs';
 import { RuneCycleScene } from './rune-web-cycles.mjs';
-import { compilePipeline, gpuSummary, scopedGPU, watchGPU } from './rune-webgpu-health.mjs';
+import { compilePipeline, gpuSummary, isSoftwareAdapter, scopedGPU, watchGPU } from './rune-webgpu-health.mjs';
 import { RuneWebGPUFrame } from './rune-webgpu-layers.mjs';
 
 const stride = 128;
@@ -32,14 +32,29 @@ const presentShader = `
 }`;
 
 export class RuneWebGPU {
-    static async create(canvas, { drawGPUEffect, surfaceTiming, onLost } = {}) {
+    static async create(canvas, { drawGPUEffect, surfaceTiming, onLost, rejectSoftware = false, terminalLoss = false } = {}) {
         const api = navigator.gpu;
         if (!api) throw Error('WebGPU is unavailable');
-        const adapter = await api.requestAdapter({powerPreference: 'low-power'});
+        // Leave powerPreference unset so the browser picks the GPU (upstream #1742).
+        const adapter = await api.requestAdapter();
         if (!adapter) throw Error('WebGPU has no compatible adapter');
-        const device = await adapter.requestDevice({label: 'Rune', requiredLimits: {
+        if (rejectSoftware && isSoftwareAdapter(adapter)) {
+            throw Error('WebGPU software fallback adapter rejected under CpuFirst::Auto');
+        }
+        const requiredLimits = {
             maxTextureDimension2D: adapter.limits.maxTextureDimension2D
-        }});
+        };
+        if (typeof adapter.limits.maxBufferSize === 'number') {
+            requiredLimits.maxBufferSize = adapter.limits.maxBufferSize;
+        }
+        if (typeof adapter.limits.maxStorageBufferBindingSize === 'number') {
+            requiredLimits.maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
+        }
+        const device = await adapter.requestDevice({label: 'Rune', requiredLimits});
+        if (rejectSoftware && isSoftwareAdapter(adapter, device)) {
+            device.destroy();
+            throw Error('WebGPU software fallback device rejected under CpuFirst::Auto');
+        }
         const driver = new RuneWebGPU(device, api.getPreferredCanvasFormat(), adapter);
         driver.drawGPUEffect = drawGPUEffect;
         driver.surfaceTiming = surfaceTiming;
@@ -53,13 +68,15 @@ export class RuneWebGPU {
             // Taking a canvas context locks its API. Finish compilation first to allow WebGL fallback.
             driver.context = canvas.getContext('webgpu');
             if (!driver.context) throw Error('WebGPU is unavailable for this canvas');
-            driver.context.configure({device, format: driver.format, viewFormats: [driver.srgbFormat],
-                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
-                alphaMode: 'premultiplied'});
+            await scopedGPU(device, () => {
+                driver.context.configure({device, format: driver.format, viewFormats: [driver.srgbFormat],
+                    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+                    alphaMode: 'premultiplied'});
+            });
             driver.unwatch = watchGPU(device, driver.info.renderer, reason => {
                 driver.lostReason = reason;
                 onLost?.(driver, reason);
-            });
+            }, console.error, terminalLoss);
             return driver;
         } catch (error) {
             driver.dispose();
@@ -170,9 +187,12 @@ export class RuneWebGPU {
         const x = depth ? target.x : 0, y = depth ? target.y : 0;
         const w = depth ? target.width : 0, h = depth ? target.height : 0;
         const pos = offset / 4, srgb = Number(this.srgbBlend);
+        const stopLo = scene?.fadeStops?.[0] ?? 0, stopHi = scene?.fadeStops?.[1] ?? 0;
         if (values[0] !== this.width || values[1] !== this.height || values[4] !== srgb ||
+            values[6] !== stopLo || values[7] !== stopHi ||
             values[pos] !== x || values[pos+1] !== y || values[pos+2] !== w || values[pos+3] !== h) {
             values[0] = this.width; values[1] = this.height; values[4] = srgb; values[5] = srgb;
+            values[6] = stopLo; values[7] = stopHi;
             values[pos] = x; values[pos+1] = y; values[pos+2] = w; values[pos+3] = h;
             d.queue.writeBuffer(slot.buffer, 0, values);
         }

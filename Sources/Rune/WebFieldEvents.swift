@@ -20,17 +20,76 @@ extension WebAppHost {
     /// Password fields send only committed keystrokes. Their model value never enters the browser mirror.
     @discardableResult
     public func handleSecureFieldInsert(key: String, text: String, at now: Double) -> Bool {
-        defer { syncField(activate: false) }
+        defer { invalidateFieldMirror(); syncField(activate: false) }
         guard runtime.focusedPath == key, fieldMirror?.key == key, fieldMirror?.secure == true,
-              let el = runtime.focusedInputElement(at: key), el.hasEditAccess,
+              let el = runtime.focusedInputElement(at: key), el.hasEditAccess, !el.a11yReadOnly,
               let lens = el.handlers.editLens, el.isSecure || lens.get(runtime.state).isSecure else { return false }
         return runtime.keyDown(KeyEvent(key: .text(text), mods: .none), at: now)
+    }
+
+    /// Replaces the focused secure field's whole text as one edit (browser autofill / password manager, `#1607`).
+    @discardableResult
+    public func handleSecureFieldReplace(key: String, text: String, at now: Double) -> Bool {
+        defer { invalidateFieldMirror(); syncField(activate: false) }
+        guard runtime.focusedPath == key,
+              let el = runtime.focusedInputElement(at: key), el.hasEditAccess, !el.a11yReadOnly,
+              let lens = el.handlers.editLens else { return false }
+        let previous = lens.get(runtime.state)
+        guard el.isSecure || previous.isSecure else { return false }
+        var edit = previous
+        edit.cancelPreedit()
+        edit.setSelectionRaw(anchor: 0, cursor: edit.text.utf8.count)
+        edit.insert(text)
+        if !edit.text.utf8.elementsEqual(previous.text.utf8) || edit.cursor != previous.cursor || edit.anchor != previous.anchor {
+            runtime.deliverInputEdit(el: el, previousEdit: previous, newEdit: edit, editLens: lens, at: now)
+            return true
+        }
+        return false
+    }
+
+    /// Applies a browser password-manager autofill targeting the paired credential peer (`#2572`).
+    @discardableResult
+    public func handleCredentialPeerAutofill(key: String, text: String, secure: Bool, at now: Double) -> Bool {
+        defer { invalidateFieldMirror(); syncField(activate: false) }
+        guard !key.isEmpty,
+              let peer = fieldMirror?.peer, peer.key == key, peer.secure == secure,
+              let peerEl = runtime.focusedInputElement(at: key), peerEl.hasEditAccess, !peerEl.a11yReadOnly,
+              let lens = peerEl.handlers.editLens else { return false }
+        let previous = lens.get(runtime.state)
+        guard (peerEl.isSecure || previous.isSecure) == secure else { return false }
+        var edit = previous
+        edit.cancelPreedit()
+        edit.setSelectionRaw(anchor: 0, cursor: edit.text.utf8.count)
+        edit.insert(text)
+        if !edit.text.utf8.elementsEqual(previous.text.utf8) {
+            runtime.deliverInputEdit(el: peerEl, previousEdit: previous, newEdit: edit, editLens: lens, at: now)
+            return true
+        }
+        return false
+    }
+
+    /// Blurs the focused field when the browser's hidden input lost DOM focus externally (`#2313`).
+    /// Ignores stale blur events whose `key` no longer matches `runtime.focusedPath`.
+    @discardableResult
+    public func handleFieldBlur(key: String, at now: Double) -> Bool {
+        guard !key.isEmpty, runtime.focusedPath == key,
+              runtime.focusedInputElement(at: key) != nil else { return false }
+        var tx = runtime.makeTx(at: now)
+        tx.blur()
+        runtime.applyTx(tx, at: now)
+        invalidateFieldMirror()
+        syncField(activate: false)
+        return true
     }
 
     private func applyFieldEvent(
         key: String, base: Int, expected: String, text: String?, anchor: Int, focus: Int, at now: Double
     ) -> Bool {
-        defer { syncField(activate: false) }
+        // Mark mirror stale before syncing so DOM mutations always resync even if `onInputChange` cleared the field (`#1504`).
+        defer {
+            if text != nil { invalidateFieldMirror() }
+            syncField(activate: false)
+        }
         let matches = fieldMirror.map { $0.key == key && $0.base == base && !$0.secure && $0.text.utf8.elementsEqual(expected.utf8) } ?? false
         return runtime.applyNativeFieldChange(key: key, base: base, expected: expected, text: text,
                                               anchor: anchor, focus: focus, at: now, mirrorMatches: matches)
@@ -39,27 +98,51 @@ extension WebAppHost {
 
 extension Runtime {
     /// Apply a UTF-16 selection or text edit from a host input connection to its
-    /// original UTF-8 model window. Reject edits to stale or secure fields.
+    /// original UTF-8 model window. Reject edits to stale, read-only, disabled, or secure fields.
+    /// Preserves existing CRLF line breaks when browsers normalize `<textarea>` newlines to LF (`#1542`).
     @discardableResult
     func applyNativeFieldChange(key: String, base: Int, expected: String, text: String?,
                                 anchor: Int, focus: Int, at now: Double, mirrorMatches: Bool = true) -> Bool {
         InputTime.noteDispatched()
         let dispatch = noteInput(at: now)
         defer { endInputDispatch(dispatch) }
-        guard mirrorMatches, focusedPath == key, let el = focusedInputElement(at: key), el.hasEditAccess, !el.isSecure,
+        guard mirrorMatches, focusedPath == key, let el = focusedInputElement(at: key),
+              el.hasEditAccess, !el.a11yReadOnly, !el.a11yDisabled, !el.isSecure,
               let lens = el.handlers.editLens else { return false }
 
         let previous = lens.get(state)
-        let proposed = text ?? expected
-        guard !previous.isSecure, Self.containsWindow(expected, in: previous.text, at: base),
-              let anchorByte = Self.byteOffset(in: proposed, utf16: anchor),
-              let focusByte = Self.byteOffset(in: proposed, utf16: focus) else { return false }
+        let proposedRaw = text ?? expected
+        guard !previous.isSecure else { return false }
+
+        // Handle browsers normalizing `\r\n` -> `\n` inside `<textarea>` (`#1542`):
+        // if `expected` does not match verbatim at `base`, check whether the model slice
+        // normalizes CRLF -> LF to `expected`, and map UTF-16 offsets back onto the CRLF slice.
+        let modelWindow: String
+        let expectedCRLF: Bool
+        if Self.containsWindow(expected, in: previous.text, at: base) {
+            modelWindow = expected
+            expectedCRLF = false
+        } else if let rawSlice = Self.crlfMatchingWindow(lfExpected: expected, in: previous.text, at: base) {
+            modelWindow = rawSlice
+            expectedCRLF = true
+        } else {
+            return false
+        }
+
+        let proposed = expectedCRLF ? Self.restoreCRLF(fromOriginal: modelWindow, editedLF: proposedRaw) : proposedRaw
+        guard let anchorByte = expectedCRLF
+                ? Self.byteOffsetMappingLFtoCRLF(in: proposed, lfUTF16: anchor)
+                : Self.byteOffset(in: proposed, utf16: anchor),
+              let focusByte = expectedCRLF
+                ? Self.byteOffsetMappingLFtoCRLF(in: proposed, lfUTF16: focus)
+                : Self.byteOffset(in: proposed, utf16: focus)
+        else { return false }
 
         var edit = previous
-        let replacing = text != nil && !expected.utf8.elementsEqual(proposed.utf8)
+        let replacing = text != nil && !modelWindow.utf8.elementsEqual(proposed.utf8)
         if replacing {
             // Limit the edit to its changed scalars, keeping surrounding rich spans, pills and undo history.
-            let change = Self.replacement(from: expected, to: proposed, caret: focusByte)
+            let change = Self.replacement(from: modelWindow, to: proposed, caret: focusByte)
             edit.cancelPreedit()
             edit.setSelectionRaw(anchor: base + change.oldRange.lowerBound, cursor: base + change.oldRange.upperBound)
             edit.snapToPills()
@@ -68,7 +151,7 @@ extension Runtime {
         // A single-line editor may filter a pasted newline, or a pill may enlarge a replacement.
         // In that case Rune's resulting caret and model value must go back to the DOM.
         let matches = Self.containsWindow(proposed, in: edit.text, at: base)
-            && edit.text.utf8.count - proposed.utf8.count == previous.text.utf8.count - expected.utf8.count
+            && edit.text.utf8.count - proposed.utf8.count == previous.text.utf8.count - modelWindow.utf8.count
         if matches {
             edit.setSelectionRaw(anchor: base + anchorByte, cursor: base + focusByte)
             edit.snapToPills()
@@ -92,6 +175,74 @@ extension Runtime {
         return text.utf8.distance(from: text.startIndex, to: scalar)
     }
 
+    /// Maps a DOM LF-only UTF-16 offset into a byte offset inside `crlfText`, treating each `\r\n` as 1 UTF-16 unit (`#1542`).
+    internal static func byteOffsetMappingLFtoCRLF(in crlfText: String, lfUTF16 target: Int) -> Int? {
+        guard target >= 0 else { return nil }
+        let scalars = crlfText.unicodeScalars
+        var idx = scalars.startIndex
+        var units = 0
+        while idx < scalars.endIndex {
+            if units == target {
+                return crlfText.utf8.distance(from: crlfText.startIndex, to: idx)
+            }
+            let s = scalars[idx]
+            let next = scalars.index(after: idx)
+            if s == "\r", next < scalars.endIndex, scalars[next] == "\n" {
+                units += 1
+                idx = scalars.index(after: next)
+            } else {
+                units += s.utf16.count
+                idx = next
+            }
+        }
+        return units == target ? crlfText.utf8.count : nil
+    }
+
+    /// Finds the slice of `value` starting at `base` whose CRLF->LF normalization equals `lfExpected`.
+    internal static func crlfMatchingWindow(lfExpected: String, in value: String, at base: Int) -> String? {
+        let bytes = value.utf8
+        guard base >= 0, let start = bytes.index(bytes.startIndex, offsetBy: base, limitedBy: bytes.endIndex),
+              start.samePosition(in: value.unicodeScalars) != nil else {
+            return nil
+        }
+        let expBytes = Array(lfExpected.utf8)
+        var pos = start
+        var matched = 0
+        while matched < expBytes.count && pos < bytes.endIndex {
+            let b = bytes[pos]
+            if b == 0x0D { // '\r'
+                let next = bytes.index(after: pos)
+                if next < bytes.endIndex && bytes[next] == 0x0A && expBytes[matched] == 0x0A {
+                    pos = bytes.index(after: next)
+                    matched += 1
+                    continue
+                }
+            }
+            guard b == expBytes[matched] else { return nil }
+            pos = bytes.index(after: pos)
+            matched += 1
+        }
+        guard matched == expBytes.count else { return nil }
+        return String(decoding: bytes[start..<pos], as: UTF8.self)
+    }
+
+    /// Re-applies CRLF line breaks from `original` onto an LF-normalized `editedLF` string (`#1542`).
+    internal static func restoreCRLF(fromOriginal original: String, editedLF: String) -> String {
+        guard original.contains("\r\n") else { return editedLF }
+        var out = ""
+        out.reserveCapacity(editedLF.count + 8)
+        var prevWasCR = false
+        for scalar in editedLF.unicodeScalars {
+            if scalar == "\n" && !prevWasCR {
+                out.append("\r\n")
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+            prevWasCR = (scalar == "\r")
+        }
+        return out
+    }
+
     private static func containsWindow(_ window: String, in value: String, at base: Int) -> Bool {
         let bytes = value.utf8
         guard base >= 0, let start = bytes.index(bytes.startIndex, offsetBy: base, limitedBy: bytes.endIndex),
@@ -107,7 +258,7 @@ extension Runtime {
         let after = new.unicodeScalars
         var a = before.startIndex, b = after.startIndex
         var c = before.endIndex, d = after.endIndex
-        let caretIndex = new.utf8.index(new.startIndex, offsetBy: caret)
+        let caretIndex = new.utf8.index(new.startIndex, offsetBy: min(max(0, caret), new.utf8.count))
         while a < c, b < caretIndex, before[a] == after[b] {
             before.formIndex(after: &a)
             after.formIndex(after: &b)

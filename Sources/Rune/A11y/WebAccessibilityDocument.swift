@@ -50,10 +50,14 @@ struct WebDocumentAccessibilityNode: Equatable, Sendable {
     }
 }
 
+/// Allows HTML5 element IDs (ASCII letters, digits, `-`, `_`, including numeric-leading IDs `#2661`),
+/// while rejecting empty strings and whitespace/punctuation.
 func webAnchorID(_ key: String?) -> String? {
-    guard let key, let first = key.utf8.first else { return nil }
-    func letter(_ b: UInt8) -> Bool { (65...90).contains(b) || (97...122).contains(b) }
-    guard letter(first), key.utf8.allSatisfy({ letter($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }) else { return nil }
+    guard let key, !key.isEmpty else { return nil }
+    func allowed(_ b: UInt8) -> Bool {
+        (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b) || b == 45 || b == 95
+    }
+    guard key.utf8.allSatisfy(allowed) else { return nil }
     return key
 }
 
@@ -100,7 +104,12 @@ struct WebAccessibilityDocument<State> {
                 x = model.parentIndex.map { childShift[$0] } ?? 0
                 descendantX = childShift[index]
                 let htmlRole = el.runtimeExtras["htmlRole"] as? String
-                if htmlRole == "article" || htmlRole == "alertdialog" { metadata.role = htmlRole }
+                if htmlRole == "article" || htmlRole == "alertdialog" || htmlRole == "feed" || htmlRole == "scrollbar" || htmlRole == "radiogroup" {
+                    metadata.role = htmlRole
+                }
+                if let url = item.url, WebURLSecurity.checkHref(url) == nil {
+                    item.url = nil
+                }
                 if Self.carriesAnchor(item, htmlRole: htmlRole) {
                     metadata.anchor = webAnchorID(model.key)
                 }
@@ -195,9 +204,12 @@ struct WebAccessibilityDocument<State> {
             var actions: [AccessibilityAction] = item.isDisabled ? [] : [.press]
             if focusable { actions.append(.focus) }
             let label = link.label ?? CopyJoin.copySlice(in: text, range: ranges[k], uncopied: excluded)
-            var child = AccessibilityNode(id: link.id, role: link.role, label: label, help: link.help.map(runeHelpWords),
+            let safeHref = WebURLSecurity.checkHref(link.id)
+            let rawHelp = link.help.map(runeHelpWords)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let linkHelp = (rawHelp != nil && !rawHelp!.isEmpty && rawHelp != label.trimmingCharacters(in: .whitespacesAndNewlines)) ? rawHelp : nil
+            var child = AccessibilityNode(id: link.id, role: link.role, label: label, help: linkHelp,
                                           frame: item.frame, isFocused: focused == k, isFocusable: focusable,
-                                          url: link.id, isDisabled: item.isDisabled, actions: actions)
+                                          url: safeHref, isDisabled: item.isDisabled, actions: actions)
             child.runtimePath = prefix + String(k)
             child.webDocument = .init(inlineRange: start..<end)
             item.children.append(child)

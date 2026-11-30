@@ -104,4 +104,41 @@ void *rune_android_surface_semantics_shim(void *surface);
 
 char *rune_android_surface_read_shader(void *surface, const char *name);
 uint32_t rune_android_surface_compose_key(void *surface, uint32_t accent, uint32_t key);
+
+// MARK: - Wave 1B Android Platform Bridge Shims (haptics, URL opener, SAF picker, IME, selection, logcat)
+
+// Binds or unbinds the active dev.rune.RuneView JNI bridge target (UI thread).
+int32_t rune_android_bind_view_bridge(void *jni_env, void *view_obj);
+void rune_android_unbind_view_bridge(void *jni_env);
+
+// Reads android.os.Build.VERSION.SDK_INT (returns 0 if unavailable).
+int32_t rune_android_sdk_int(void);
+
+// Triggers View.performHapticFeedback(constant) on the active RuneView.
+void rune_android_perform_haptic(int32_t constant);
+
+// Launches an external http:/https:/mailto: URL through RuneView.openUrl(String).
+// Returns non-zero on success.
+int32_t rune_android_open_url(const char *url);
+
+// Synchronizes RuneView's InputConnection / EditorInfo and soft keyboard state.
+void rune_android_set_ime_state(int32_t active, int32_t input_type, int32_t ime_options, int32_t restart);
+void rune_android_update_ime_selection(int32_t sel_start, int32_t sel_end, int32_t comp_start, int32_t comp_end);
+
+// Updates RuneView's native selection handles, floating ActionMode toolbar, and Magnifier.
+void rune_android_update_selection_ui(
+    int32_t has_start, float sx, float st, float sb,
+    int32_t has_end, float ex, float et, float eb,
+    int32_t has_caret, float cx, float ct, float cb,
+    int32_t has_mag, float mx, float my,
+    int32_t toolbar_actions,
+    float tl, float tt, float tr, float tb
+);
+
+// Opens a Storage Access Framework document URI in mode ("r" or "wt") via RuneView.openDocumentFd.
+// Returns an owned POSIX fd >= 0 on success, or -1 on failure.
+int32_t rune_android_open_document_fd(const char *uri, const char *mode);
+
+// Writes a sanitized log message directly to Android logcat.
+void rune_android_logcat_write(int32_t priority, const char *tag, const char *message);
 #endif

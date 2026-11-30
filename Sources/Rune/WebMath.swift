@@ -17,9 +17,10 @@ public extension WebMath {
     enum WebFrameGate: Equatable, Sendable {
         case draw
         case skip
+        case quietTimer
     }
 
-    /// Decides whether a web frame proceeds into `WebHostStep.run` or skips.
+    /// Legacy 2-argument frame gate preserved for callers using `handingOver(waitingForGpu:)`.
     static func webFrameGate(suspended: Bool, draw: WebDrawKind) -> WebFrameGate {
         if suspended {
             return .skip
@@ -28,6 +29,47 @@ public extension WebMath {
         case .handingOver(waitingForGpu: true), .contextLost, .moving:
             return .skip
         case .cpu, .handingOver(waitingForGpu: false), .gpu:
+            return .draw
+        }
+    }
+
+    /// Decides whether a web frame skips, steps before acquiring (`.quietTimer`), or draws (`.draw`).
+    /// Matches upstream `web_math::web_frame_gate` (`#2607`): `.handingOver` always draws so CPU
+    /// animations stay live during `WaitingDone`.
+    static func webFrameGate(
+        suspended: Bool,
+        draw: WebDrawKind,
+        quietCandidate: Bool
+    ) -> WebFrameGate {
+        if suspended {
+            return .skip
+        }
+        switch draw {
+        case .contextLost, .moving:
+            return .skip
+        case .gpu where quietCandidate:
+            return .quietTimer
+        case .cpu, .handingOver, .gpu:
+            return .draw
+        }
+    }
+
+    /// Decides whether a web frame skips, steps before acquiring (`.quietTimer`), or draws (`.draw`)
+    /// directly from `WebDrawMode` (including `.terminalFailed`).
+    static func webFrameGate(
+        suspended: Bool,
+        mode: WebDrawMode,
+        quietCandidate: Bool
+    ) -> WebFrameGate {
+        if suspended {
+            return .skip
+        }
+        switch mode {
+        case .contextLost, .terminalFailed, .moving:
+            return .skip
+        case .gpu where quietCandidate:
+            return .quietTimer
+        case .cpu, .handingOver, .gpu:
             return .draw
         }
     }

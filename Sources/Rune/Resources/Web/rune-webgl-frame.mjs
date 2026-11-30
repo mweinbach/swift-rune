@@ -10,15 +10,25 @@ function halfFloat(bits) {
 }
 
 // Packed parent edge fades and corner radii occupy the last 16 bytes of RenderInstance.
-function bindMarker(gl, layer, marker, isGroup) {
+function bindMarker(gl, layer, marker, isGroup, fadeStops) {
     const u = layer.uniforms;
     const packed = new Uint32Array(marker.buffer, marker.byteOffset + 112, 4);
     const widths = [], offsets = [], corners = [];
     const mixed = (packed[3] & 0x60000000) === 0x60000000;
     const radiusStep = (packed[3] & 0x80000000 ? -1 : 1) * (packed[3] & 0x10000000 ? 2 : 0.5);
+    let stopMask = 0;
     for (let i = 0; i < 4; ++i) {
-        widths.push(halfFloat(packed[i >> 1] >>> ((i & 1) * 16)));
-        offsets.push(((packed[2] >>> (8 * i)) & 255) / 255);
+        let width = halfFloat(packed[i >> 1] >>> ((i & 1) * 16));
+        const raw = (packed[2] >>> (8 * i)) & 255;
+        const isStops = (raw & 128) !== 0;
+        const off = raw & 127;
+        if (isStops) {
+            stopMask |= 1 << i;
+            // Degrade stop-tagged edges to linear fade when the GL layer shader lacks stop uniforms.
+            if (!u.uFadeStops) width = -Math.abs(width);
+        }
+        widths.push(width);
+        offsets.push(off / 127);
         corners.push(mixed ? ((packed[3] >>> (7 * i)) & 127) * radiusStep : marker[31]);
     }
     gl.useProgram(layer.program);
@@ -27,6 +37,8 @@ function bindMarker(gl, layer, marker, isGroup) {
     gl.uniform4fv(u.uClipWidths, widths);
     gl.uniform4fv(u.uClipOffsets, offsets);
     gl.uniform4fv(u.uClipCorners, corners);
+    if (u.uFadeStops) gl.uniform2f(u.uFadeStops, fadeStops?.[0] ?? 0, fadeStops?.[1] ?? 0);
+    if (u.uClipStopMask) gl.uniform1i(u.uClipStopMask, stopMask);
     gl.uniform4fv(u.uRect, marker, 0, 4);
     gl.uniform4fv(u.uRadii, marker, 4, 4);
     // Cached layers use radii to encode their identity rather than a radial hole.
@@ -284,7 +296,7 @@ export class RuneWebFrameRenderer {
         return true;
     }
 
-    render({ instances, count, surfaces, root }) {
+    render({ instances, count, surfaces, root, fadeStops }) {
         const { gl, driver } = this;
         const stack = [{ target: root, additive: false }];
         let first = 0, surface = 0, backdrops = 0, effectIndex = 0;
@@ -317,7 +329,7 @@ export class RuneWebFrameRenderer {
                         const parent = stack.at(-1);
                         const hit = marker[19] >= 0.5 && this.cache.lookup(marker);
                         if (hit) {
-                            bindMarker(gl, driver.layer, marker, true);
+                            bindMarker(gl, driver.layer, marker, true, fadeStops);
                             driver.fullscreen(1, parent.target, hit, hit, parent.additive);
                         } else {
                             target = driver.target(...rect);
@@ -334,7 +346,7 @@ export class RuneWebFrameRenderer {
                     if (!group.target) continue;
                     const source = group.marker[18] >= 0.05 ? this.filters().layer(group.target, group.marker,
                         group.additive, [0, 0, group.target.width, group.target.height]) : group.target;
-                    bindMarker(gl, driver.layer, group.marker, true);
+                    bindMarker(gl, driver.layer, group.marker, true, fadeStops);
                     driver.fullscreen(1, parent.target, source, source, parent.additive);
                     if (group.marker[19] >= 0.5) this.cache.store(group.marker, source);
                     source.inUse = group.target.inUse = false;
@@ -352,7 +364,7 @@ export class RuneWebFrameRenderer {
                     const blurred = this.filters().backdrop(level.target, local);
                     if (blurred === level.target) continue;
                     const combined = driver.target(x, y, width, height, level.target.format);
-                    bindMarker(gl, driver.layer, marker, false);
+                    bindMarker(gl, driver.layer, marker, false, fadeStops);
                     driver.fullscreen(2, combined, level.target, blurred);
                     blurred.inUse = level.target.inUse = false;
                     level.target = combined;
