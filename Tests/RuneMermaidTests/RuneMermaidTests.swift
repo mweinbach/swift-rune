@@ -135,12 +135,12 @@ struct RuneMermaidCoreTests {
         narrow.maxWidth = 420.0
         let room = narrow.maxWidth - CanvasConstants.cardPad * 2.0
         let floored = testScene(wideSeq, paint: narrow)!
-        #expect(abs(floored.scale - 0.6) < 1e-4)
+        #expect(abs(floored.scale - 0.75) < 1e-4)
         #expect(floored.size.x > room)
 
         let fits = testScene(wideSeq, paint: narrow.minScale(0.0))!
         #expect(fits.size.x <= room + 2.01)
-        #expect(fits.scale < 0.6)
+        #expect(fits.scale < 0.75)
         #expect(abs(fits.full.y * fits.scale - fits.size.y) < 0.01)
 
         var roomy = narrow.minScale(0.0)
@@ -183,6 +183,113 @@ struct RuneMermaidCoreTests {
 
         let el: El<Int>? = renderMermaid(titledSrc, theme: roomy, hover: (.edges, roomy.text))
         #expect(el != nil)
+    }
+
+    private func chainSrc(_ nodes: Int) -> String {
+        var s = "flowchart TD\n"
+        for i in 0..<max(0, nodes - 1) {
+            s += "  N\(i) --> N\(i + 1)\n"
+        }
+        return s
+    }
+
+    @Test("maxItems defaults to 400 and opts in to larger flowcharts")
+    func maxItemsDefaultsTo400AndOptsIn() {
+        // 210 nodes + 209 edges = 419 items
+        let chain210 = chainSrc(210)
+        let def = MermaidTheme.neutral(dark: false)
+        let raised = def.maxItems(1_000)
+        #expect(!supportedMermaid(chain210))
+        #expect(!supportedWith(chain210, style: def))
+        #expect((render(chain210, style: def) as El<Int>?) == nil)
+        #expect(supportedWith(chain210, style: raised))
+        #expect((render(chain210, style: raised) as El<Int>?) != nil)
+
+        // 500-edge flowchart (501 nodes + 500 edges = 1,001 items)
+        let chain501 = chainSrc(501)
+        let big = def.maxItems(1_200)
+        #expect((render(chain501, style: def) as El<Int>?) == nil)
+        #expect(supportedWith(chain501, style: big))
+        #expect((render(chain501, style: big) as El<Int>?) != nil)
+
+        // Denser 500-edge layered DAG (250 nodes + 500 edges = 750 items)
+        var dag = "flowchart TD\n"
+        var edges = 0
+        for l in 0..<24 {
+            for w in 0..<10 {
+                if edges >= 500 { break }
+                let u = l * 10 + w
+                dag += "  N\(u) --> N\((l + 1) * 10 + w)\n"
+                edges += 1
+                if edges < 500 {
+                    dag += "  N\(u) -->|e\(edges)| N\((l + 1) * 10 + ((w + 1) % 10))\n"
+                    edges += 1
+                }
+            }
+        }
+        #expect((render(dag, style: def) as El<Int>?) == nil)
+        #expect((render(dag, style: big) as El<Int>?) != nil)
+    }
+
+    @Test("maxItems clamps bounds, ignores directives, and keys scene cache")
+    func maxItemsClampsBoundsIgnoresDirectivesAndKeysSceneCache() {
+        let def = MermaidTheme.neutral(dark: true)
+        #expect(def.maxItems(0).hashValue == def.maxItems(1).hashValue)
+        #expect(def.maxItems(MermaidLimits.maxItemsCeiling).hashValue == def.maxItems(100_000).hashValue)
+        #expect(def.hashValue != def.maxItems(1_000).hashValue)
+
+        let tiny = def.maxItems(0)
+        #expect(supportedWith("flowchart TD\n  A", style: tiny))
+        #expect(!supportedWith("flowchart TD\n  A --> B", style: tiny))
+
+        let over = def.maxItems(100_000)
+        #expect(supportedWith(chainSrc(750), style: over))
+        #expect(!supportedWith(chainSrc(751), style: over))
+
+        let directed = """
+        %%{init: {"maxEdges": 5000, "maxItems": 5000}}%%
+        ---
+        maxEdges: 5000
+        ---
+        \(chainSrc(210))
+        """
+        #expect(!supportedMermaid(directed))
+        #expect((render(directed, style: def) as El<Int>?) == nil)
+        #expect((render(directed, style: def.maxItems(1_000)) as El<Int>?) != nil)
+
+        let src = chainSrc(210)
+        #expect((try? MermaidScenes.built(src, theme: def, hover: nil, prev: nil).result.get()) == nil)
+        #expect((try? MermaidScenes.built(src, theme: def.maxItems(1_000), hover: nil, prev: nil).result.get()) != nil)
+        #expect((try? MermaidScenes.built(src, theme: def, hover: nil, prev: nil).result.get()) == nil)
+    }
+
+    @Test("maxItems preserves dummy and depth bounds and applies across diagram types")
+    func maxItemsPreservesDummyAndDepthBoundsAndAppliesAcrossTypes() {
+        let high = MermaidTheme.neutral(dark: true).maxItems(MermaidLimits.maxItemsCeiling)
+
+        var tangled = ["graph LR"]
+        for i in 0..<130 {
+            tangled.append("N\(i) --> N\((i * 7 + 1) % 130) & N\((i * 13 + 5) % 130)")
+        }
+        let tangledSrc = tangled.joined(separator: "\n")
+        #expect(supportedWith(tangledSrc, style: high))
+        #expect((try? tryRenderScene(tangledSrc, theme: high, hover: nil).get()) == nil)
+
+        let deep = "graph TD\n\(String(repeating: "subgraph s\n", count: 9))A\n\(String(repeating: "end\n", count: 9))"
+        #expect(!supportedWith(deep, style: high))
+
+        let seq = "sequenceDiagram\n" + (0..<450).map { "  A->>B: m\($0)" }.joined(separator: "\n")
+        let pie = "pie\n" + (0..<450).map { "  \"s\($0)\" : 1" }.joined(separator: "\n")
+        let state = "stateDiagram-v2\n" + (0..<220).map { "  S\($0) --> S\($0 + 1)" }.joined(separator: "\n")
+        let cls = "classDiagram\n" + (0..<220).map { "  C\($0) --> C\($0 + 1)" }.joined(separator: "\n")
+        let er = "erDiagram\n" + (0..<220).map { "  E\($0) ||--o{ E\($0 + 1) : r" }.joined(separator: "\n")
+        let gantt = "gantt\n" + (0..<450).map { "  T\($0) :2024-01-01, 1d" }.joined(separator: "\n")
+        let mindmap = "mindmap\nroot\n" + (0..<450).map { "  n\($0)" }.joined(separator: "\n")
+        let xy = "xychart-beta\n  bar [" + Array(repeating: "1", count: 450).joined(separator: ", ") + "]"
+        for src in [seq, pie, state, cls, er, gantt, mindmap, xy] {
+            #expect(!supportedMermaid(src), "default 400 rejects \(src.prefix(20))")
+            #expect(supportedWith(src, style: high), "raised cap accepts \(src.prefix(20))")
+        }
     }
 }
 

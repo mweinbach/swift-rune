@@ -241,7 +241,7 @@ struct LayoutAndRenderTests {
     func lenientReaderTest() {
         struct Words: LenientParser {
             var items: [String] = []
-            var limit: Int = 0
+            var maxLimit: Int = 0
             func mark() -> Int { items.count }
             mutating func undo(_ mark: Int) {
                 if items.count > mark { items.removeSubrange(mark...) }
@@ -250,26 +250,64 @@ struct LayoutAndRenderTests {
                 items.append(s)
                 return !s.hasPrefix("!") && s.allSatisfy { $0.isLetter || $0.isNumber || $0 == "{" || $0 == "}" || $0 == " " }
             }
-            func isOverLimit() -> Bool {
-                limit > 0 && items.count > limit
+            func limit() -> ParseFail? {
+                (maxLimit > 0 && items.count > maxLimit)
+                    ? .itemLimit(limit: maxLimit, kind: "items")
+                    : nil
             }
         }
 
         var reader = LenientReader()
         var parser = Words()
-        for s in ["a", "!bad {", "inner {", "x", "}", "y", "}", "b", "!also bad", "c"] {
-            #expect(reader.read(&parser, statement: s))
+        for (idx, s) in ["a", "!bad {", "inner {", "x", "}", "y", "}", "b", "!also bad", "c"].enumerated() {
+            if case .failure = reader.read(&parser, line: idx + 1, statement: s) {
+                Issue.record("Unexpected failure at \(idx)")
+            }
         }
         #expect(parser.items == ["a", "b", "c"])
 
-        var bounded = Words(limit: 2)
+        var bounded = Words(maxLimit: 2)
         var r2 = LenientReader()
-        var ok = true
-        for s in ["a", "b", "!c", "d"] {
-            ok = r2.read(&bounded, statement: s)
-            if !ok { break }
+        var failure: ParseFail? = nil
+        for (idx, s) in ["a", "b", "!c", "d"].enumerated() {
+            if case let .failure(f) = r2.read(&bounded, line: idx + 1, statement: s) {
+                failure = f
+                break
+            }
         }
-        #expect(!ok)
+        #expect(failure == .itemLimit(limit: 2, kind: "items"))
+    }
+
+    @Test("fenwick crossings matches pairwise on dense layer with parallel edges")
+    func fenwickCrossingsMatchesPairwise() {
+        var nodes: [LayeredLayout.LNode] = (0..<20).map { i in
+            LayeredLayout.LNode(
+                kind: .real(i),
+                rank: i >= 10 ? 1 : 0,
+                size: Vec2(10.0, 10.0),
+                cluster: nil
+            )
+        }
+        var pairs: [(Int, Int)] = []
+        for i in 0..<64 {
+            let u = (i * 3 + 1) % 10
+            let v = (i * 7 + 2) % 10
+            nodes[u].succs.append(10 + v)
+            nodes[10 + v].preds.append(u)
+            pairs.append((u, v))
+        }
+        let layers = [Array(0..<10), Array(10..<20)]
+        var naive = 0
+        for i in 0..<pairs.count {
+            for j in (i + 1)..<pairs.count {
+                let a = pairs[i], b = pairs[j]
+                if (a.0 < b.0 && a.1 > b.1) || (a.0 > b.0 && a.1 < b.1) {
+                    naive += 1
+                }
+            }
+        }
+        #expect(naive > 0)
+        #expect(LayeredLayout.crossings(layers, nodes: nodes) == naive)
     }
 
     @Test("flowchart pieces are keyed by mermaid id across rebuilds")

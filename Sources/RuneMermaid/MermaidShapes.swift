@@ -125,14 +125,14 @@ enum NodeShape: Equatable, Hashable {
 }
 
 enum ShapeRenderer {
-    private static let pad = Vec2(30.0, 22.0)
+    private static let pad = Vec2(28.0, 16.0)
     private static let glyph: Float = 32.0
     private static let stack: Float = 5.0
     private static let linedOffset: Float = 6.0
 
     static func nodeSize(_ shape: NodeShape, labelSize t: Vec2) -> Vec2 {
         let w = t.x + pad.x
-        let h = max(t.y + pad.y, 40.0)
+        let h = max(t.y + pad.y, 36.0)
         let rectW = max(w, 60.0)
         switch shape {
         case .rect, .round, .taggedRect, .note:
@@ -533,7 +533,9 @@ enum ShapeRenderer {
         }
 
         if !shape.isUnlabelled {
-            c.label(label, center: at, font: paint.font, color: textColor, align: .center)
+            // Code on more than one line keeps its left edge, as it does in an editor.
+            let align: TextAlign = (label.code.whole && label.wrap) ? .leading : .center
+            c.label(label, center: at, font: paint.font, color: textColor, align: align)
         }
     }
 }

@@ -12,9 +12,10 @@ enum SankeyParser {
     private static let nodeWidth: Float = 10.0
     private static let pad: Float = 12.0
 
-    static func parse(_ body: [String]) -> SankeyDiagram? {
+    static func parse(_ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<SankeyDiagram, ParseFail> {
         var s = SankeyDiagram()
         var ids: [String: Int] = [:]
+        var skipped = Skipped()
 
         func nodeIndex(_ name: String) -> Int {
             if let existing = ids[name] { return existing }
@@ -24,20 +25,35 @@ enum SankeyParser {
             return next
         }
 
-        for l in body {
+        for line in body {
+            let l = line.text
             let f = parseFields(l)
-            guard f.count >= 3,
-                  let v = Float(f[2].trimmingCharacters(in: .whitespaces)),
-                  v.isFinite, v >= 0.0 else { continue }
+            guard f.count == 3 else {
+                skipped.record(line: line.line, statement: l)
+                continue
+            }
+            guard let v = Float(f[2].trimmingCharacters(in: .whitespaces)),
+                  v.isFinite, v >= 0.0 else {
+                skipped.record(line: line.line, statement: l)
+                continue
+            }
             let a = clean(f[0])
             let b = clean(f[1])
-            if a.isEmpty || b.isEmpty || a == b { continue }
+            if a.isEmpty || b.isEmpty || a == b {
+                skipped.record(line: line.line, statement: l)
+                continue
+            }
             let from = nodeIndex(a)
             let to = nodeIndex(b)
             s.links.append((from, to, v))
-            if s.nodes.count + s.links.count > MermaidLimits.maxItems { return nil }
+            if s.nodes.count + s.links.count > maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
+            }
         }
-        return s.links.isEmpty ? nil : s
+        if s.links.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(s)
     }
 
     private static func parseFields(_ l: String) -> [String] {

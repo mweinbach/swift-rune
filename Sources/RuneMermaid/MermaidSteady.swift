@@ -35,6 +35,19 @@ struct SteadyMemory: Sendable {
     var turned: Bool = false
     var origin: Vec2? = nil
     var size: Vec2 = .zero
+
+    /// About how many bytes it holds, for a cache's budget (`steady::Memory::heap_bytes`).
+    func heapBytes() -> Int {
+        var total = MemoryLayout<SteadyMemory>.size
+        for m in layouts {
+            total += MemoryLayout<SteadyMemo>.size
+                + m.rank.count * MemoryLayout<Int>.stride
+                + m.along.count * MemoryLayout<Float?>.stride
+                + m.depth.count * MemoryLayout<Float>.stride
+                + m.ids.reduce(0) { $0 + MemoryLayout<String>.stride + $1.utf8.count }
+        }
+        return total
+    }
 }
 
 enum SteadyLayout {

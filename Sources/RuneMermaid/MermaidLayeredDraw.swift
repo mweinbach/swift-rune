@@ -124,10 +124,7 @@ enum LayeredDrawer {
     static let entityPad = Vec2(10.0, 5.0)
 
     static func smallFont(_ paint: MermaidTheme) -> TextStyle {
-        var f = paint.font
-        f.size = paint.font.size - 1.0
-        f.lineHeight = paint.font.resolvedLineHeight - 2.0
-        return f
+        MermaidChart.small(paint)
     }
 
     static func drawLayered(
@@ -162,10 +159,9 @@ enum LayeredDrawer {
         paint: MermaidTheme,
         hover: (MermaidHover, Color)?
     ) -> Canvas? {
-        let edgeFont = smallFont(paint)
+        let edgeFont = MermaidChart.small(paint)
+        let titleFont = MermaidChart.bold(edgeFont)
         let labels: [Measured?] = edges.map { e in e.label.map { measureBalanced($0, font: edgeFont) } }
-        var titleFont = edgeFont
-        titleFont.weight = 500.0
         let titles: [Measured] = clusters.map { measureWrap($0.title, font: titleFont, maxWidth: titleWrap) }
 
         guard var canvas = drawIn(
@@ -270,6 +266,7 @@ enum LayeredDrawer {
         }
 
         let clusterBorder = groupBorder(paint)
+        let paths: [[Vec2]] = placed.paths.map { $0.map(pt) }
         var titleBoxes: [(Float, Float, Float, Float)] = []
         let order = (0..<clusters.count).sorted { chainOf($0).count < chainOf($1).count }
         for i in order {
@@ -279,8 +276,13 @@ enum LayeredDrawer {
             let p1 = pt(Vec2(b.2, b.3))
             c.part(.index(.frame, i))
             c.shape(CanvasMath.roundedRect(x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, r: 6.0), fill: paint.clusterFill, border: clusterBorder, width: 1.0)
-            let at = Vec2((p0.x + p1.x - titles[i].size.x) * 0.5, p0.y + titleInset.y)
-            c.labelAt(titles[i], at: at, font: titleFont, color: paint.muted, align: .center)
+            // Titles sit at the top left, as a panel's header does, or past the edges through it.
+            let band = p0.y + titleInset.y + titles[i].size.y * 0.5
+            let at = Vec2(
+                titleX(x0: p0.x, x1: p1.x, w: titles[i].size.x, edges: crossings(paths: paths, y: band, x0: p0.x, x1: p1.x)),
+                p0.y + titleInset.y
+            )
+            c.labelAt(titles[i], at: at, font: titleFont, color: paint.text.alpha(paint.text.a * 0.74), align: .leading)
             if !titles[i].text.isEmpty {
                 titleBoxes.append(ConnectorRenderer.titleBox(titles[i], at: at))
             }
@@ -317,6 +319,51 @@ enum LayeredDrawer {
         return c
     }
 
+    /// Where edges' layout paths cross the line `y` between `x0` and `x1`, left to right.
+    private static func crossings(paths: [[Vec2]], y: Float, x0: Float, x1: Float) -> [Float] {
+        var xs: [Float] = []
+        for p in paths where p.count >= 2 {
+            for k in 0..<(p.count - 1) {
+                let a = p[k]
+                let b = p[k + 1]
+                if (a.y - y) * (b.y - y) <= 0.0 && abs(a.y - b.y) > 1e-3 {
+                    let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+                    if x >= x0 && x <= x1 {
+                        xs.append(x)
+                    }
+                }
+            }
+        }
+        xs.sort { a, b in
+            if a.isNaN { return false }
+            if b.isNaN { return true }
+            return a < b
+        }
+        return xs
+    }
+
+    /// Where a title `w` wide starts in a box from `x0` to `x1`: at the left inset, or else just past
+    /// an edge crossing its band, so no edge runs through it (left of the edges when nothing else fits).
+    static func titleX(x0: Float, x1: Float, w: Float, edges: [Float]) -> Float {
+        let air: Float = 10.0
+        let lo = x0 + titleInset.x
+        let hi = x1 - titleInset.x - w
+        func free(_ x: Float) -> Bool {
+            edges.allSatisfy { e in e < x - air || e > x + w + air }
+        }
+        var candidates: [Float] = []
+        candidates.reserveCapacity(edges.count + 2)
+        candidates.append(lo)
+        for e in edges {
+            candidates.append(e + air + 1.0)
+        }
+        candidates.append(hi)
+        for x in candidates where x >= lo - 0.5 && x <= hi + 0.5 {
+            if free(x) { return x }
+        }
+        return lo
+    }
+
     private static func drawNode(into c: inout Canvas, node: DrawNode, center ctr: Vec2, paint: MermaidTheme) {
         switch node {
         case .start:
@@ -343,9 +390,7 @@ enum LayeredDrawer {
             let x0 = ctr.x - size.x * 0.5, y0 = ctr.y - size.y * 0.5
             let x1 = ctr.x + size.x * 0.5, y1 = ctr.y + size.y * 0.5
             c.shape(CanvasMath.roundedRect(x0: x0, y0: y0, x1: x1, y1: y1, r: 4.0), fill: fill, border: border, width: 1.0)
-            var headFont = paint.font; headFont.weight = 600.0
-            var memFont = paint.font; memFont.size -= 1.0; memFont.lineHeight = paint.font.resolvedLineHeight - 2.0
-            var stereoFont = paint.font; stereoFont.size -= 2.0; stereoFont.lineHeight = paint.font.resolvedLineHeight - 4.0; stereoFont.italic = true
+            let (headFont, memFont, stereoFont) = classFonts(paint)
             var y = y0 + 8.0
             if let st = stereo {
                 c.label(st, center: Vec2(ctr.x, y + st.size.y * 0.5), font: stereoFont, color: paint.muted, align: .center)
@@ -366,8 +411,8 @@ enum LayeredDrawer {
             let (fill, border, textColor) = style.resolve(against: paint)
             let x0 = ctr.x - size.x * 0.5, y0 = ctr.y - size.y * 0.5
             let x1 = ctr.x + size.x * 0.5, y1 = ctr.y + size.y * 0.5
-            var headFont = paint.font; headFont.weight = 600.0
-            var rowFont = paint.font; rowFont.size -= 1.0; rowFont.lineHeight = paint.font.resolvedLineHeight - 2.0
+            let headFont = MermaidChart.bold(paint.font)
+            let rowFont = MermaidChart.small(paint)
             let headH = name.size.y + entityPad.y * 2.0
             c.shape(CanvasMath.roundedRect(x0: x0, y0: y0, x1: x1, y1: y1, r: 4.0), fill: fill, border: border, width: 1.0)
             c.label(name, center: Vec2(ctr.x, y0 + headH * 0.5), font: headFont, color: textColor, align: .center)
@@ -407,6 +452,14 @@ enum LayeredDrawer {
 
     static let personHeight: Float = 30.0
 
+    private static func classFonts(_ paint: MermaidTheme) -> (TextStyle, TextStyle, TextStyle) {
+        var stereo = paint.font
+        stereo.size = paint.font.size - 2.0
+        stereo.lineHeight = paint.font.resolvedLineHeight - 4.0
+        stereo.italic = true
+        return (MermaidChart.bold(paint.font), MermaidChart.small(paint), stereo)
+    }
+
     static func classBox(
         stereo: String?,
         name: String,
@@ -416,9 +469,7 @@ enum LayeredDrawer {
         style: NodeStyle,
         paint: MermaidTheme
     ) -> DrawNode {
-        var headFont = paint.font; headFont.weight = 600.0
-        var memFont = paint.font; memFont.size -= 1.0; memFont.lineHeight = paint.font.resolvedLineHeight - 2.0
-        var stereoFont = paint.font; stereoFont.size -= 2.0; stereoFont.lineHeight = paint.font.resolvedLineHeight - 4.0; stereoFont.italic = true
+        let (headFont, memFont, stereoFont) = classFonts(paint)
 
         let stM = stereo.map { measureWrap("«\($0)»", font: stereoFont, maxWidth: 240.0) }
         let nameM = measureWrap(name, font: headFont, maxWidth: 240.0)

@@ -26,10 +26,12 @@ struct XYChartDiagram: Sendable {
 enum XYChartParser {
     private static let plotHeight: Float = 240.0
 
-    static func parse(header: String, body: [String]) -> XYChartDiagram? {
+    static func parse(header: String, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<XYChartDiagram, ParseFail> {
         var x = XYChartDiagram(horizontal: header.trimmingCharacters(in: .whitespaces) == "horizontal")
         var items = 0
-        for l in body {
+        var skipped = Skipped()
+        for line in body {
+            let l = line.text
             if let rest = word(l, "title") {
                 let t = cleanQuoted(rest)
                 x.title = t.isEmpty ? nil : t
@@ -43,23 +45,34 @@ enum XYChartParser {
                 let (title, _, range) = parseAxis(rest)
                 x.yTitle = title
                 x.yRange = range
-            } else {
-                let match: (XYChartSeries.Kind, String)? =
-                    word(l, "bar").map { (.bar, $0) } ?? word(l, "line").map { (.line, $0) }
-                if let (kind, rest) = match, let open = rest.firstIndex(of: "[") {
-                    let parsed = parseList(String(rest[open...])).compactMap { v -> Float? in
-                        guard let f = Float(v), f.isFinite else { return nil }
-                        return f
-                    }
-                    if parsed.count == parseList(String(rest[open...])).count, !parsed.isEmpty {
-                        items += parsed.count
-                        x.series.append(XYChartSeries(kind: kind, name: cleanQuoted(String(rest[..<open])), values: parsed))
-                    }
+            } else if let (kind, rest): (XYChartSeries.Kind, String) =
+                word(l, "bar").map({ (.bar, $0) }) ?? word(l, "line").map({ (.line, $0) }) {
+                guard let open = rest.firstIndex(of: "[") else {
+                    skipped.record(line: line.line, statement: l)
+                    continue
                 }
+                let rawList = parseList(String(rest[open...]))
+                let parsed = rawList.compactMap { v -> Float? in
+                    guard let f = Float(v), f.isFinite else { return nil }
+                    return f
+                }
+                guard parsed.count == rawList.count, !parsed.isEmpty else {
+                    skipped.record(line: line.line, statement: l)
+                    continue
+                }
+                items += parsed.count
+                x.series.append(XYChartSeries(kind: kind, name: cleanQuoted(String(rest[..<open])), values: parsed))
+            } else {
+                skipped.record(line: line.line, statement: l)
             }
-            if items > MermaidLimits.maxItems { return nil }
+            if items > maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
+            }
         }
-        return x.series.isEmpty ? nil : x
+        if x.series.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(x)
     }
 
     private static func parseAxis(_ rest: String) -> (String, [String], (Float, Float)?) {

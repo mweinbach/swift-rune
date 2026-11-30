@@ -32,11 +32,12 @@ enum RequirementParser {
 
     private static let spacing = LayeredLayout.Spacing(node: 40.0, rank: 56.0, cluster: 16.0)
 
-    static func parse(_ body: [String]) -> RequirementDiagram? {
+    static func parse(_ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<RequirementDiagram, ParseFail> {
         var d = RequirementDiagram(dir: .down, nodes: [], edges: [])
         var ids: [String: Int] = [:]
         var styles = StyleSheet()
         var open: Int? = nil
+        var skipped = Skipped()
 
         func ensureNode(_ rawName: String) -> Int {
             let namePart: String
@@ -63,7 +64,8 @@ enum RequirementParser {
             return idx
         }
 
-        for l in body {
+        for srcLine in body {
+            let l = srcLine.text
             if let i = open {
                 let closes = l.hasSuffix("}")
                 let line = closes ? String(l.dropLast()).trimmingCharacters(in: .whitespaces) : l
@@ -106,9 +108,15 @@ enum RequirementParser {
                 }
             } else if let (kind, rest) = kinds.compactMap({ (w, k) in word(l, w).map { (k, $0) } }).first {
                 let trimmed = rest.trimmingCharacters(in: .whitespaces)
-                guard trimmed.hasSuffix("{") else { continue }
+                guard trimmed.hasSuffix("{") else {
+                    skipped.record(line: srcLine.line, statement: l)
+                    continue
+                }
                 let name = String(trimmed.dropLast()).trimmingCharacters(in: .whitespaces)
-                guard !name.isEmpty else { continue }
+                guard !name.isEmpty else {
+                    skipped.record(line: srcLine.line, statement: l)
+                    continue
+                }
                 let i = ensureNode(name)
                 d.nodes[i].kind = kind
                 open = i
@@ -127,17 +135,22 @@ enum RequirementParser {
                     style: .default,
                     onCluster: (nil, nil)
                 ))
+            } else {
+                skipped.record(line: srcLine.line, statement: l)
             }
 
-            if d.nodes.count + d.edges.count > MermaidLimits.maxItems {
-                return nil
+            if d.nodes.count + d.edges.count > maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
             }
         }
 
         for (name, i) in ids {
             d.nodes[i].style = styles.get(name)
         }
-        return d.nodes.isEmpty ? nil : d
+        if d.nodes.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(d)
     }
 
     private static func parseRelation(_ l: String) -> (String, String, String)? {

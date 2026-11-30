@@ -34,11 +34,12 @@ struct QuadrantDiagram: Sendable {
 enum QuadrantParser {
     private static let hue: Float = 255.0
 
-    static func parse(_ body: [String]) -> QuadrantDiagram? {
+    static func parse(_ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<QuadrantDiagram, ParseFail> {
         var q = QuadrantDiagram()
         var classes: [String: QuadrantLook] = [:]
         var pending: [(String, Vec2, QuadrantLook, String?)] = []
         var any = false
+        var skipped = Skipped()
 
         func splitAxis(_ rest: String) -> [String] {
             if let arrow = rest.range(of: "-->") {
@@ -47,7 +48,8 @@ enum QuadrantParser {
             return [clean(rest), ""]
         }
 
-        for l in body {
+        for line in body {
+            let l = line.text
             if let rest = word(l, "title") {
                 let t = clean(rest)
                 q.title = t.isEmpty ? nil : t
@@ -64,6 +66,8 @@ enum QuadrantParser {
                 if let n = Int(numStr), (1...4).contains(n) {
                     q.names[n - 1] = clean(rest)
                     any = true
+                } else {
+                    skipped.record(line: line.line, statement: l)
                 }
             } else if let rest = word(l, "classDef") {
                 let trimmed = rest.trimmingCharacters(in: .whitespaces)
@@ -75,8 +79,12 @@ enum QuadrantParser {
                     classes[trimmed] = QuadrantLook()
                 }
             } else if let p = parsePoint(l) {
-                if pending.count >= MermaidLimits.maxItems { return nil }
+                if pending.count >= maxItems {
+                    return .failure(.itemLimit(limit: maxItems, kind: "items"))
+                }
                 pending.append(p)
+            } else {
+                skipped.record(line: line.line, statement: l)
             }
         }
 
@@ -84,7 +92,10 @@ enum QuadrantParser {
             let base = cls.flatMap { classes[$0] } ?? QuadrantLook()
             return QuadrantPoint(name: name, at: at, look: look.merged(over: base))
         }
-        return (any || !q.points.isEmpty) ? q : nil
+        if !(any || !q.points.isEmpty) {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(q)
     }
 
     private static func parsePoint(_ l: String) -> (String, Vec2, QuadrantLook, String?)? {

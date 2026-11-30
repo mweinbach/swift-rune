@@ -42,7 +42,7 @@ enum GitParser {
     private static let padX: Float = 6.0
     private static let padY: Float = 2.0
 
-    static func parse(header: String, body: [String]) -> GitGraphDiagram? {
+    static func parse(header: String, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<GitGraphDiagram, ParseFail> {
         let h = header.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: ":"))
         let flow: GitGraphDiagram.Flow
         switch h {
@@ -53,9 +53,10 @@ enum GitParser {
         var g = GitGraphDiagram(flow: flow, branches: [GitBranch(name: "main", order: nil)], commits: [])
         var heads: [Int?] = [nil]
         var cur = 0
+        var skipped = Skipped()
 
         for line in body {
-            for stmt in statements(line) {
+            for stmt in statements(line.text) {
                 let cmd: String
                 let rest: String
                 if let ws = stmt.firstIndex(where: \.isWhitespace) {
@@ -65,7 +66,9 @@ enum GitParser {
                     cmd = stmt
                     rest = ""
                 }
-                if g.commits.count + g.branches.count > MermaidLimits.maxItems { return nil }
+                if g.commits.count + g.branches.count > maxItems {
+                    return .failure(.itemLimit(limit: maxItems, kind: "items"))
+                }
                 func findBranch(_ name: String) -> Int? {
                     g.branches.firstIndex { $0.name == name }
                 }
@@ -106,11 +109,14 @@ enum GitParser {
                     g.commits.append(GitCommit(id: nil, tag: getAttr(a, "tag"), kind: .cherryPick, branch: cur, parents: parents, picked: src))
                     heads[cur] = g.commits.count - 1
                 default:
-                    break
+                    skipped.record(line: line.line, statement: stmt)
                 }
             }
         }
-        return g.commits.isEmpty ? nil : g
+        if g.commits.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(g)
     }
 
     private static func reaches(_ commits: [GitCommit], from: Int, to: Int) -> Bool {

@@ -11,6 +11,94 @@ enum InkFlattener {
         let color: Color
     }
 
+    private struct Backdrop {
+        let areas: [Area]
+        let surface: Color
+        let yMin: Float
+        let yMax: Float
+        let invStrip: Float
+        let strips: [[Int]]
+
+        init(areas: [Area], surface: Color) {
+            self.areas = areas
+            self.surface = surface
+            var yMin = Float.greatestFiniteMagnitude
+            var yMax = -Float.greatestFiniteMagnitude
+            for a in areas {
+                if a.bounds.1.isFinite && a.bounds.3.isFinite {
+                    yMin = min(yMin, a.bounds.1)
+                    yMax = max(yMax, a.bounds.3)
+                }
+            }
+            if areas.count < 16 || yMin > yMax {
+                self.yMin = 0.0
+                self.yMax = 0.0
+                self.invStrip = 0.0
+                self.strips = []
+                return
+            }
+            let span = max(yMax - yMin, 1.0)
+            let count = min(max(Int(ceilf(span / 128.0)), 1), 128)
+            let invStrip = Float(count) / span
+            var strips: [[Int]] = Array(repeating: [], count: count)
+            for (idx, a) in areas.enumerated() {
+                if !a.bounds.1.isFinite || !a.bounds.3.isFinite { continue }
+                let s0 = min(max(Int(floorf((a.bounds.1 - yMin) * invStrip)), 0), count - 1)
+                let s1 = min(max(Int(floorf((a.bounds.3 - yMin) * invStrip)), 0), count - 1)
+                for s in s0...s1 {
+                    strips[s].append(idx)
+                }
+            }
+            self.yMin = yMin
+            self.yMax = yMax
+            self.invStrip = invStrip
+            self.strips = strips
+        }
+
+        func flattenOp(_ op: CanvasOp, at: Int, inks: [Color]) -> CanvasOp {
+            switch op {
+            case let .stroke(points, closed, width, roundCap, color) where InkFlattener.isTranslucent(color):
+                let p = closed ? InkFlattener.centroid(of: points) : InkFlattener.midpoint(of: points)
+                let own = closed ? points : nil
+                let bg = under(p, at: at, own: own)
+                return .stroke(points: points, closed: closed, width: width, roundCap: roundCap, color: InkFlattener.over(color, bg))
+            case let .fill(points, color) where inks.contains(color):
+                let bg = under(InkFlattener.centroid(of: points), at: at, own: nil)
+                return .fill(points: points, color: InkFlattener.over(color, bg))
+            default:
+                return op
+            }
+        }
+
+        func under(_ p: Vec2, at: Int, own: [Vec2]?) -> Color {
+            if strips.isEmpty {
+                var result = surface
+                for a in areas {
+                    if a.at >= at { break }
+                    if let own, own == a.points { continue }
+                    if InkFlattener.inside(p, bounds: a.bounds, points: a.points) {
+                        result = InkFlattener.over(a.color, result)
+                    }
+                }
+                return result
+            }
+            if !p.y.isFinite || p.y < yMin || p.y > yMax {
+                return surface
+            }
+            let s = min(max(Int(floorf((p.y - yMin) * invStrip)), 0), strips.count - 1)
+            var result = surface
+            for idx in strips[s] {
+                let a = areas[idx]
+                if a.at >= at { break }
+                if let own, own == a.points { continue }
+                if InkFlattener.inside(p, bounds: a.bounds, points: a.points) {
+                    result = InkFlattener.over(a.color, result)
+                }
+            }
+            return result
+        }
+    }
+
     static func flatten(ops: inout [CanvasOp], traces: inout [HoverTrace], surface: Color) {
         var inks: [Color] = []
         for op in ops {
@@ -34,54 +122,16 @@ enum InkFlattener {
             }
         }
 
+        let backdrop = Backdrop(areas: areas, surface: surface)
         let n = ops.count
         for i in ops.indices {
-            ops[i] = flattenOp(ops[i], at: i, areas: areas, surface: surface, inks: inks)
+            ops[i] = backdrop.flattenOp(ops[i], at: i, inks: inks)
         }
         for ti in traces.indices {
             for oi in traces[ti].ops.indices {
-                traces[ti].ops[oi] = flattenOp(traces[ti].ops[oi], at: n, areas: areas, surface: surface, inks: inks)
+                traces[ti].ops[oi] = backdrop.flattenOp(traces[ti].ops[oi], at: n, inks: inks)
             }
         }
-    }
-
-    private static func flattenOp(
-        _ op: CanvasOp,
-        at: Int,
-        areas: [Area],
-        surface: Color,
-        inks: [Color]
-    ) -> CanvasOp {
-        switch op {
-        case let .stroke(points, closed, width, roundCap, color) where isTranslucent(color):
-            let p = closed ? centroid(of: points) : midpoint(of: points)
-            let own = closed ? points : nil
-            let bg = under(p, at: at, own: own, areas: areas, surface: surface)
-            return .stroke(points: points, closed: closed, width: width, roundCap: roundCap, color: over(color, bg))
-        case let .fill(points, color) where inks.contains(color):
-            let bg = under(centroid(of: points), at: at, own: nil, areas: areas, surface: surface)
-            return .fill(points: points, color: over(color, bg))
-        default:
-            return op
-        }
-    }
-
-    private static func under(
-        _ p: Vec2,
-        at: Int,
-        own: [Vec2]?,
-        areas: [Area],
-        surface: Color
-    ) -> Color {
-        var result = surface
-        for a in areas {
-            if a.at >= at { break }
-            if let own, own == a.points { continue }
-            if inside(p, bounds: a.bounds, points: a.points) {
-                result = over(a.color, result)
-            }
-        }
-        return result
     }
 
     private static func isTranslucent(_ c: Color) -> Bool {

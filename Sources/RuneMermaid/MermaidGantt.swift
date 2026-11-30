@@ -67,17 +67,17 @@ enum GanttParser {
     private static let barHeight: Float = 22.0
     private static let rowPitch: Float = 28.0
 
-    static func parse(header: String, body: [String]) -> GanttDiagram? {
+    static func parse(header: SourceLine, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<GanttDiagram, ParseFail> {
         var g = GanttDiagram()
         var format = "YYYY-MM-DD"
         var raws: [RawTask] = []
         var inclusive = false
         var weekendFriday = false
         var weekends = false
-        var lines: [String] = []
+        var lines: [(Int, String)] = []
 
         for line in [header] + body {
-            for stmt in statements(line) {
+            for stmt in statements(line.text) {
                 let wordName: String
                 let rest: String
                 if let ws = stmt.firstIndex(where: \.isWhitespace) {
@@ -115,11 +115,11 @@ enum GanttParser {
                             hasDates = true
                         }
                     }
-                    if hasDates { lines.append(stmt) }
+                    if hasDates { lines.append((line.line, stmt)) }
                 case "includes", "todayMarker", "topAxis", "weekday", "displayMode", "click", "accTitle", "accDescr":
                     break
                 default:
-                    lines.append(stmt)
+                    lines.append((line.line, stmt))
                 }
             }
         }
@@ -130,7 +130,8 @@ enum GanttParser {
             g.excludes.weekdays[b] = true
         }
 
-        for stmt in lines {
+        var skipped = Skipped()
+        for (lineNo, stmt) in lines {
             if stmt.hasPrefix("excludes") {
                 let rest = String(stmt.dropFirst("excludes".count))
                 for part in rest.split(whereSeparator: { $0 == "," || $0 == " " }) {
@@ -143,22 +144,34 @@ enum GanttParser {
             }
             if stmt.hasPrefix("section") {
                 let rest = String(stmt.dropFirst("section".count))
-                if g.sections.count + raws.count >= MermaidLimits.maxItems { return nil }
+                if g.sections.count + raws.count >= maxItems {
+                    return .failure(.itemLimit(limit: maxItems, kind: "items"))
+                }
                 g.sections.append(clean(rest))
                 continue
             }
-            guard let colon = stmt.firstIndex(of: ":") else { continue }
+            guard let colon = stmt.firstIndex(of: ":") else {
+                skipped.record(line: lineNo, statement: stmt)
+                continue
+            }
             let name = String(stmt[..<colon])
             let meta = String(stmt[stmt.index(after: colon)...])
             let section = g.sections.isEmpty ? nil : (g.sections.count - 1)
             if let r = parseTask(name: clean(name), section: section, meta: meta, format: format, inclusive: inclusive) {
-                if g.sections.count + raws.count >= MermaidLimits.maxItems { return nil }
+                if g.sections.count + raws.count >= maxItems {
+                    return .failure(.itemLimit(limit: maxItems, kind: "items"))
+                }
                 raws.append(r)
+            } else {
+                skipped.record(line: lineNo, statement: stmt)
             }
         }
 
         g.tasks = resolve(raws, excludes: g.excludes)
-        return g.tasks.isEmpty ? nil : g
+        if g.tasks.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(g)
     }
 
     private static func parseTask(

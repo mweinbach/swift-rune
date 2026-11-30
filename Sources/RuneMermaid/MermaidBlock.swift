@@ -40,7 +40,7 @@ enum BlockParser {
         var span: Int
     }
 
-    static func parse(_ body: [String]) -> BlockDiagram? {
+    static func parse(_ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<BlockDiagram, ParseFail> {
         let root = BlockDiagram.Block(
             id: "",
             label: "",
@@ -53,14 +53,14 @@ enum BlockParser {
         var ids: [String: Int] = [:]
         var stack = [0]
         var styles = StyleSheet()
-        var over = false
+        var limit: ParseFail? = nil
+        var skipped = Skipped()
 
         func budget() -> Bool {
-            if d.blocks.count + d.edges.count >= MermaidLimits.maxItems {
-                over = true
-                return false
+            if limit == nil && d.blocks.count + d.edges.count >= maxItems {
+                limit = .itemLimit(limit: maxItems, kind: "items")
             }
-            return true
+            return limit == nil
         }
 
         func currentGroup() -> Int {
@@ -140,61 +140,83 @@ enum BlockParser {
             return true
         }
 
-        func parseItems(_ s: String) {
+        func parseItems(_ s: String) -> Bool {
             var c = StringScanner(s)
             var items: [Item] = []
             while true {
                 c.skipWS()
                 if c.done { break }
-                guard let it = parseItem(&c) else { return }
+                guard let it = parseItem(&c) else { return false }
                 items.append(it)
             }
+            guard !items.isEmpty else { return false }
             for it in items {
-                _ = add(it)
+                guard add(it) != nil else { return false }
+            }
+            return true
+        }
+
+        func readStatement(_ s: String) -> Bool {
+            if let rest = word(s, "columns") {
+                let n = Int(rest.trimmingCharacters(in: .whitespaces)).map { min(max($0, 1), 24) }
+                let g = currentGroup()
+                if case let .group(_, children) = d.blocks[g].kind {
+                    d.blocks[g].kind = .group(columns: n, children: children)
+                }
+                return true
+            } else if s == "end" {
+                if stack.count > 1 {
+                    stack.removeLast()
+                    return true
+                }
+                return false
+            } else if s == "block" || s.hasPrefix("block:") {
+                let tail = String(s.dropFirst("block".count)).drop(while: { $0 == ":" })
+                let parts = tail.split(separator: ":", omittingEmptySubsequences: false)
+                let id = parts.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+                let spanVal = parts.dropFirst().first.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 1
+                let span = min(max(spanVal, 1), 24)
+                if stack.count > MermaidLimits.maxDepth {
+                    limit = .depthLimit(MermaidLimits.maxDepth)
+                    return false
+                }
+                guard let i = add(Item(id: id, label: "", shape: nil, arrow: nil, span: span)) else {
+                    return false
+                }
+                d.blocks[i].kind = .group(columns: nil, children: [])
+                stack.append(i)
+                return true
+            } else if let rest = word(s, "classDef") {
+                return styles.classDef(rest)
+            } else if let rest = word(s, "class") {
+                return styles.assignClasses(rest)
+            } else if let rest = word(s, "style") {
+                return styles.style(rest)
+            } else if parseEdges(s) {
+                return true
+            } else {
+                return parseItems(s)
             }
         }
 
         for line in body {
-            for s in statements(line) {
-                if let rest = word(s, "columns") {
-                    let n = Int(rest.trimmingCharacters(in: .whitespaces)).map { min(max($0, 1), 24) }
-                    let g = currentGroup()
-                    if case let .group(_, children) = d.blocks[g].kind {
-                        d.blocks[g].kind = .group(columns: n, children: children)
+            for s in statements(line.text) {
+                if !readStatement(s) {
+                    if let fail = limit {
+                        return .failure(fail)
                     }
-                } else if s == "end" {
-                    if stack.count > 1 { stack.removeLast() }
-                } else if s == "block" || s.hasPrefix("block:") {
-                    let tail = String(s.dropFirst("block".count)).drop(while: { $0 == ":" })
-                    let parts = tail.split(separator: ":", omittingEmptySubsequences: false)
-                    let id = parts.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-                    let spanVal = parts.dropFirst().first.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 1
-                    let span = min(max(spanVal, 1), 24)
-                    if stack.count > MermaidLimits.maxDepth {
-                        over = true
-                        return nil
-                    }
-                    if let i = add(Item(id: id, label: "", shape: nil, arrow: nil, span: span)) {
-                        d.blocks[i].kind = .group(columns: nil, children: [])
-                        stack.append(i)
-                    }
-                } else if let rest = word(s, "classDef") {
-                    styles.classDef(rest)
-                } else if let rest = word(s, "class") {
-                    styles.assignClasses(rest)
-                } else if let rest = word(s, "style") {
-                    styles.style(rest)
-                } else if !parseEdges(s) {
-                    parseItems(s)
+                    skipped.record(line: line.line, statement: s)
                 }
-                if over { return nil }
             }
         }
 
         for (id, i) in ids {
             d.blocks[i].style = styles.get(id)
         }
-        return d.blocks.count > 1 ? d : nil
+        if d.blocks.count <= 1 {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(d)
     }
 
     private static func parseItem(_ c: inout StringScanner) -> Item? {

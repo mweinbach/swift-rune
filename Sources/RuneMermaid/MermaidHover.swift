@@ -118,9 +118,19 @@ extension Canvas {
             }
         }
 
+        var byNode: [[Int]] = Array(repeating: [], count: regions.count)
+        for (ti, t) in traces.enumerated() {
+            if t.ends.0 >= 0 && t.ends.0 < byNode.count {
+                byNode[t.ends.0].append(ti)
+            }
+            if t.ends.1 != t.ends.0 && t.ends.1 >= 0 && t.ends.1 < byNode.count {
+                byNode[t.ends.1].append(ti)
+            }
+        }
+
         for v in (0..<regions.count).filter({ drawn($0) }) {
-            let mine = traces.filter { $0.ends.0 == v || $0.ends.1 == v }
-            if mine.isEmpty { continue }
+            if byNode[v].isEmpty { continue }
+            let mine = byNode[v].map { traces[$0] }
             var shapes = mine.flatMap { $0.ops }.map { $0.mapped(by: map).toShape() }
             if reach == .neighbours {
                 var near = mine.flatMap { [$0.ends.0, $0.ends.1] }.filter { drawn($0) }

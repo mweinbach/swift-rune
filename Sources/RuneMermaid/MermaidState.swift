@@ -81,7 +81,8 @@ struct StateParser: LenientParser {
     private var compositeIds: [String: Int] = [:]
     private var inNoteBlock = false
     private var pendingNote: (stateId: String, side: StateNote.Side, lines: [String])?
-    private var overLimit = false
+    private var maxItems: Int = MermaidLimits.maxItems
+    private var parseLimit: ParseFail? = nil
 
     func mark() -> Mark {
         Mark(
@@ -113,16 +114,15 @@ struct StateParser: LenientParser {
         idMap = mark.idMap
     }
 
-    func isOverLimit() -> Bool {
-        overLimit || (diagram.nodes.count + diagram.edges.count + diagram.clusters.count >= MermaidLimits.maxItems)
+    func limit() -> ParseFail? {
+        parseLimit
     }
 
     private mutating func budget() -> Bool {
-        if diagram.nodes.count + diagram.edges.count + diagram.clusters.count >= MermaidLimits.maxItems {
-            overLimit = true
-            return false
+        if parseLimit == nil && diagram.nodes.count + diagram.edges.count + diagram.clusters.count >= maxItems {
+            parseLimit = .itemLimit(limit: maxItems, kind: "items")
         }
-        return true
+        return parseLimit == nil
     }
 
     private func currentCluster() -> Int? {
@@ -390,7 +390,7 @@ struct StateParser: LenientParser {
         if opens {
             if !budget() { return false }
             if scopeStack.count >= MermaidLimits.maxDepth {
-                overLimit = true
+                parseLimit = .depthLimit(MermaidLimits.maxDepth)
                 return false
             }
             let (id, label) = parseIdAndAlias(s)
@@ -544,29 +544,49 @@ struct StateParser: LenientParser {
         return (s, "")
     }
 
-    static func parse(_ header: String, _ body: [String]) -> StateDiagram? {
+    static func parse(_ header: SourceLine, _ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<StateDiagram, ParseFail> {
         var parser = StateParser()
+        parser.maxItems = maxItems
         var reader = LenientReader()
-        for line in body {
-            for stmt in statements(line) {
-                if !reader.read(&parser, statement: stmt) {
-                    return nil
+        for line in [header] + body {
+            if parser.inNoteBlock {
+                let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.lowercased() == "end note" {
+                    parser.inNoteBlock = false
+                    if let pending = parser.pendingNote {
+                        parser.pendingNote = nil
+                        if !parser.addNote(target: pending.stateId, side: pending.side, text: pending.lines.joined(separator: "\n")),
+                           let fail = parser.parseLimit {
+                            return .failure(fail)
+                        }
+                    }
+                } else {
+                    parser.pendingNote?.lines.append(text)
+                }
+                continue
+            }
+            for stmt in statements(line.text) {
+                if case let .failure(fail) = reader.read(&parser, line: line.line, statement: stmt) {
+                    return .failure(fail)
                 }
             }
         }
         if parser.inNoteBlock, let pending = parser.pendingNote {
             parser.inNoteBlock = false
             parser.pendingNote = nil
-            if !parser.addNote(target: pending.stateId, side: pending.side, text: pending.lines.joined(separator: "\n")) && parser.isOverLimit() {
-                return nil
+            if !parser.addNote(target: pending.stateId, side: pending.side, text: pending.lines.joined(separator: "\n")),
+               let fail = parser.parseLimit {
+                return .failure(fail)
             }
         }
         for i in parser.diagram.nodes.indices {
             parser.diagram.nodes[i].style = parser.styleSheet.get(parser.diagram.nodes[i].id)
         }
         parser.resolveComposites()
-        guard !parser.diagram.nodes.isEmpty else { return nil }
-        return parser.diagram
+        if parser.diagram.nodes.isEmpty {
+            return .failure(reader.intoNoItems())
+        }
+        return .success(parser.diagram)
     }
 }
 

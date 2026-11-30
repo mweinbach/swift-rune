@@ -40,7 +40,7 @@ enum LayeredLayout {
         var clusters: [(Float, Float, Float, Float)]
     }
 
-    private enum NodeKind: Equatable {
+    enum NodeKind: Equatable {
         case real(Int)
         case dummy(Int, Bool)
 
@@ -55,7 +55,7 @@ enum LayeredLayout {
         }
     }
 
-    private struct LNode {
+    struct LNode {
         var kind: NodeKind
         var rank: Int
         var size: Vec2
@@ -142,10 +142,12 @@ enum LayeredLayout {
             succ[a].append(i)
             pred[b].append(i)
         }
+        var inTopo = Array(repeating: false, count: n)
         var topo: [Int] = []
         topo.reserveCapacity(n)
         var ready = (0..<n).filter { indeg[$0] == 0 }.reversed().map { $0 }
         while let v = ready.popLast() {
+            inTopo[v] = true
             topo.append(v)
             for i in succ[v].reversed() {
                 let b = ends(i).1
@@ -155,7 +157,7 @@ enum LayeredLayout {
                 }
             }
         }
-        for v in 0..<n where !topo.contains(v) {
+        for (v, seen) in inTopo.enumerated() where !seen {
             topo.append(v)
         }
         var rank = Array(repeating: 0, count: n)
@@ -169,6 +171,7 @@ enum LayeredLayout {
                 rank[v] = succ[v].map { rank[ends($0).1] - span($0) }.min() ?? rank[v]
             }
         }
+        liftIntoClusters(g: g, chains: chains, live: live, ends: ends, pred: pred, topo: topo, span: span, rank: &rank)
         if let m = held {
             for v in topo {
                 let floor = max(rank[v], v < m.rank.count ? m.rank[v] : 0)
@@ -450,63 +453,63 @@ enum LayeredLayout {
         }
 
         // 8. Push overlapping sibling clusters and loose nodes apart.
-        let members: [[Int]] = (0..<g.clusters.count).map { c in
-            (0..<nodes.count).filter { nodeChains[$0].contains(c) }
-        }
-        let pos = positions(layers, count: nodes.count)
-        let firstOnRank: [[Int: Int]] = members.map { m in
-            var at: [Int: Int] = [:]
-            for v in m where at[nodes[v].rank] == nil {
-                at[nodes[v].rank] = v
-            }
-            return at
-        }
-        enum Item {
-            case cluster(Int)
-            case node(Int)
-            var isNode: Bool {
-                if case .node = self { return true }
-                return false
-            }
-        }
-        func itemNodes(_ it: Item) -> [Int] {
-            switch it {
-            case let .cluster(c): members[c]
-            case let .node(v): [layers[nodes[v].rank][pos[v]]]
-            }
-        }
-        func onRank(_ it: Item, _ r: Int) -> Int? {
-            switch it {
-            case let .cluster(c): firstOnRank[c][r]
-            case let .node(v): nodes[v].rank == r ? v : nil
-            }
-        }
-        func leftOf(_ a: Item, _ b: Item, _ ba: (Float, Float, Float, Float), _ bb: (Float, Float, Float, Float)) -> Bool {
-            for u in itemNodes(a) {
-                if let w = onRank(b, nodes[u].rank) {
-                    return pos[u] < pos[w]
+        if !g.clusters.isEmpty {
+            var members: [[Int]] = Array(repeating: [], count: g.clusters.count)
+            for (v, ch) in nodeChains.enumerated() {
+                for c in ch {
+                    members[c].append(v)
                 }
             }
-            return ba.0 + ba.2 <= bb.0 + bb.2
-        }
-
-        for _ in 0..<12 {
-            let boxes = boxesOf(x)
-            var items: [(Int?, Item, (Float, Float, Float, Float))] = []
-            for c in 0..<g.clusters.count where boxes[c].0 <= boxes[c].2 {
-                items.append((g.clusters[c].parent, .cluster(c), boxes[c]))
+            let pos = positions(layers, count: nodes.count)
+            let firstOnRank: [[Int: Int]] = members.map { m in
+                var at: [Int: Int] = [:]
+                for v in m where at[nodes[v].rank] == nil {
+                    at[nodes[v].rank] = v
+                }
+                return at
             }
+            enum Item {
+                case cluster(Int)
+                case node(Int)
+            }
+            func itemNodes(_ it: Item) -> [Int] {
+                switch it {
+                case let .cluster(c): members[c]
+                case let .node(v): [layers[nodes[v].rank][pos[v]]]
+                }
+            }
+            func onRank(_ it: Item, _ r: Int) -> Int? {
+                switch it {
+                case let .cluster(c): firstOnRank[c][r]
+                case let .node(v): nodes[v].rank == r ? v : nil
+                }
+            }
+            func leftOf(_ a: Item, _ b: Item, _ ba: (Float, Float, Float, Float), _ bb: (Float, Float, Float, Float)) -> Bool {
+                for u in itemNodes(a) {
+                    if let w = onRank(b, nodes[u].rank) {
+                        return pos[u] < pos[w]
+                    }
+                }
+                return ba.0 + ba.2 <= bb.0 + bb.2
+            }
+            // Sibling nodes grouped by parent cluster (0 = top-level, c + 1 = inside cluster c).
+            func bucket(_ p: Int?) -> Int { p.map { $0 + 1 } ?? 0 }
+            var nodesByParent: [[Int]] = Array(repeating: [], count: g.clusters.count + 1)
             for v in 0..<n {
-                items.append((g.nodeCluster[v], .node(v), nodeRect(x, v)))
+                nodesByParent[bucket(g.nodeCluster[v])].append(v)
             }
-            var shift = Array(repeating: Float(0), count: nodes.count)
-            var moved = false
-            for i in 0..<items.count {
-                for j in (i + 1)..<items.count {
-                    let (pa, a, ba) = items[i]
-                    let (pb, b, bb) = items[j]
-                    if pa != pb || (a.isNode && b.isNode) || ba.1 >= bb.3 || bb.1 >= ba.3 {
-                        continue
+
+            for _ in 0..<12 {
+                let boxes = boxesOf(x)
+                var clustersByParent: [[(Int, (Float, Float, Float, Float))]] = Array(repeating: [], count: g.clusters.count + 1)
+                for c in 0..<g.clusters.count where boxes[c].0 <= boxes[c].2 {
+                    clustersByParent[bucket(g.clusters[c].parent)].append((c, boxes[c]))
+                }
+                var shift = Array(repeating: Float(0), count: nodes.count)
+                var moved = false
+                func pushPair(_ a: Item, _ ba: (Float, Float, Float, Float), _ b: Item, _ bb: (Float, Float, Float, Float)) {
+                    if ba.1 >= bb.3 || bb.1 >= ba.3 {
+                        return
                     }
                     let ((l, bl), (r, br)) = leftOf(a, b, ba, bb) ? ((a, ba), (b, bb)) : ((b, bb), (a, ba))
                     let d = bl.2 + sp.node * 0.5 - br.0
@@ -518,41 +521,56 @@ enum LayeredLayout {
                         moved = true
                     }
                 }
-            }
-            for (c, b) in boxes.enumerated() where b.0 <= b.2 {
-                let nearLo = max(0, first[c] - 1)
-                let nearHi = last[c] + 1
-                guard nearLo <= nearHi else { continue }
-                for v in n..<nodes.count {
-                    guard case let .dummy(e, _) = nodes[v].kind else { continue }
-                    let (a, z) = ends(e)
-                    if !(nearLo...nearHi).contains(nodes[v].rank) || nodeChains[a].contains(c) || nodeChains[z].contains(c) {
-                        continue
+                for (p, siblings) in clustersByParent.enumerated() where !siblings.isEmpty {
+                    for i in 0..<siblings.count {
+                        let (ca, ba) = siblings[i]
+                        if i + 1 < siblings.count {
+                            for (cb, bb) in siblings[(i + 1)...] {
+                                pushPair(.cluster(ca), ba, .cluster(cb), bb)
+                            }
+                        }
+                        for v in nodesByParent[p] {
+                            pushPair(.cluster(ca), ba, .node(v), nodeRect(x, v))
+                        }
                     }
+                }
+                for (c, b) in boxes.enumerated() where b.0 <= b.2 {
+                    let rLo = max(0, first[c] - 1)
+                    let rHi = min(last[c] + 1, max(0, ranks - 1))
+                    guard rLo <= rHi else { continue }
                     let lo = b.0 - sp.node * 0.5
                     let hi = b.2 + sp.node * 0.5
-                    if x[v] <= lo || x[v] >= hi { continue }
-                    let isLeft: Bool
-                    if let w = firstOnRank[c][nodes[v].rank] {
-                        isLeft = pos[v] < pos[w]
-                    } else {
-                        isLeft = x[v] < (b.0 + b.2) * 0.5
+                    for r in rLo...rHi {
+                        for v in layers[r] {
+                            if v < n || x[v] <= lo || x[v] >= hi { continue }
+                            guard case let .dummy(e, _) = nodes[v].kind else { continue }
+                            let (a, z) = ends(e)
+                            if nodeChains[a].contains(c) || nodeChains[z].contains(c) {
+                                continue
+                            }
+                            let isLeft: Bool
+                            if let w = firstOnRank[c][r] {
+                                isLeft = pos[v] < pos[w]
+                            } else {
+                                isLeft = x[v] < (b.0 + b.2) * 0.5
+                            }
+                            shift[v] += isLeft ? (lo - x[v]) : (hi - x[v])
+                            moved = true
+                        }
                     }
-                    shift[v] += isLeft ? (lo - x[v]) : (hi - x[v])
-                    moved = true
                 }
-            }
-            if !moved { break }
-            for i in 0..<nodes.count { x[i] += shift[i] }
-            for (layer, sep) in zip(layers, seps) {
-                let want = layer.map { x[$0] }
-                let placed = isotonicAbove(
-                    want: want,
-                    weights: Array(repeating: 1.0, count: layer.count),
-                    sep: sep,
-                    floors: layer.map(floorOf)
-                )
-                for (v, p) in zip(layer, placed) { x[v] = p }
+                if !moved { break }
+                for i in 0..<nodes.count { x[i] += shift[i] }
+                for (layer, sep) in zip(layers, seps) {
+                    let want = layer.map { x[$0] }
+                    let placed = isotonicAbove(
+                        want: want,
+                        weights: Array(repeating: 1.0, count: layer.count),
+                        sep: sep,
+                        floors: layer.map(floorOf)
+                    )
+                    for (v, p) in zip(layer, placed) { x[v] = p }
+                }
             }
         }
         let boxes = boxesOf(x)
@@ -608,6 +626,46 @@ enum LayeredLayout {
         return (Placed(centers: centers, paths: paths, labels: labels, clusters: clusters), memo)
     }
 
+    /// A subgraph starts where it's entered: a member nothing leads into ranks with the first member
+    /// an edge from outside reaches, not ahead of it, so a subgraph downstream of another sits after
+    /// it in its own band of ranks instead of straddling it (`layered::lift_into_clusters`).
+    private static func liftIntoClusters(
+        g: Graph,
+        chains: [[Int]],
+        live: [Int],
+        ends: (Int) -> (Int, Int),
+        pred: [[Int]],
+        topo: [Int],
+        span: (Int) -> Int,
+        rank: inout [Int]
+    ) {
+        if g.clusters.isEmpty { return }
+        func chainOf(_ c: Int?) -> [Int] { c.map { chains[$0] } ?? [] }
+        var entry = Array(repeating: Int.max, count: g.clusters.count)
+        for i in live {
+            let (a, b) = ends(i)
+            let from = chainOf(g.nodeCluster[a])
+            for c in chainOf(g.nodeCluster[b]) where !from.contains(c) {
+                entry[c] = min(entry[c], rank[b])
+            }
+        }
+        var lifted = false
+        for v in 0..<rank.count where pred[v].isEmpty {
+            let lo = chainOf(g.nodeCluster[v]).map { entry[$0] }.filter { $0 != Int.max }.max()
+            if let lo, lo > rank[v] {
+                rank[v] = lo
+                lifted = true
+            }
+        }
+        if lifted {
+            for v in topo {
+                for i in pred[v] {
+                    rank[v] = max(rank[v], rank[ends(i).0] + span(i))
+                }
+            }
+        }
+    }
+
     private static func holdOrder(_ layers: inout [[Int]], memo: SteadyMemo, realCount n: Int, chains: [[Int]]) {
         func along(_ v: Int) -> Float? {
             guard v < n, v < memo.along.count else { return nil }
@@ -642,12 +700,19 @@ enum LayeredLayout {
     private static func grouped(_ layer: [Int], keys: [Float], chains: [[Int]], rank: [Float]?) -> [Int] {
         func go(_ items: [(Int, Float)], depth: Int) -> [(Int, Float)] {
             var groups: [(Int?, [(Int, Float)])] = []
+            groups.reserveCapacity(items.count)
+            var index: [Int: Int] = [:]
             for it in items {
-                let c: Int? = depth < chains[it.0].count ? chains[it.0][depth] : nil
-                if let idx = groups.firstIndex(where: { c != nil && $0.0 == c }) {
-                    groups[idx].1.append(it)
+                if depth < chains[it.0].count {
+                    let c = chains[it.0][depth]
+                    if let gi = index[c] {
+                        groups[gi].1.append(it)
+                    } else {
+                        index[c] = groups.count
+                        groups.append((c, [it]))
+                    }
                 } else {
-                    groups.append((c, [it]))
+                    groups.append((nil, [it]))
                 }
             }
             var keyed: [(Float, Int?, [(Int, Float)])] = groups.map { (c, members) in
@@ -671,35 +736,60 @@ enum LayeredLayout {
         return go(items, depth: 0).map(\.0)
     }
 
+    private struct ClusterPair: Hashable {
+        let a: Int
+        let b: Int
+    }
+
     private static func alignClusters(_ layers: inout [[Int]], chains: [[Int]], parents: [Int?]) {
         let k = parents.count
         if k < 2 { return }
-        var lead = Array(repeating: Array(repeating: 0, count: k), count: k)
+        // Sparse lead[(a, b)] for a < b: layers where a precedes b minus those where b precedes a.
+        var lead: [ClusterPair: Int] = [:]
         var meanSum = Array(repeating: Float(0), count: k)
         var meanCount = Array(repeating: 0, count: k)
+        var present = Array(repeating: false, count: k)
+        var seenLayer: [Int] = []
         for layer in layers {
-            var first: [Int?] = Array(repeating: nil, count: k)
+            let denom = Float(max(layer.count, 1))
             for (i, v) in layer.enumerated() {
                 for c in chains[v] {
-                    if first[c] == nil { first[c] = i }
-                    meanSum[c] += Float(i) / Float(max(layer.count, 1))
+                    if !present[c] {
+                        present[c] = true
+                        seenLayer.append(c)
+                    }
+                    meanSum[c] += Float(i) / denom
                     meanCount[c] += 1
                 }
             }
-            for a in 0..<k {
-                for b in 0..<k {
-                    if let ia = first[a], let ib = first[b], ia < ib, parents[a] == parents[b] {
-                        lead[a][b] += 1
-                        lead[b][a] -= 1
+            for idx in 0..<seenLayer.count {
+                let a = seenLayer[idx]
+                let pa = parents[a]
+                if idx + 1 < seenLayer.count {
+                    for b in seenLayer[(idx + 1)...] where parents[b] == pa {
+                        let key = a < b ? ClusterPair(a: a, b: b) : ClusterPair(a: b, b: a)
+                        let delta = a < b ? 1 : -1
+                        lead[key, default: 0] += delta
                     }
                 }
             }
+            for c in seenLayer {
+                present[c] = false
+            }
+            seenLayer.removeAll(keepingCapacity: true)
+        }
+        var behind = Array(repeating: 0, count: k)
+        for (pair, v) in lead {
+            if v > 0 {
+                behind[pair.a] -= 1
+                behind[pair.b] += 1
+            } else if v < 0 {
+                behind[pair.a] += 1
+                behind[pair.b] -= 1
+            }
         }
         let rank: [Float] = (0..<k).map { c in
-            let neg = (0..<k).filter { lead[c][$0] < 0 }.count
-            let pos = (0..<k).filter { lead[c][$0] > 0 }.count
-            let behind = Float(neg - pos)
-            return behind + 0.5 * meanSum[c] / Float(max(meanCount[c], 1))
+            Float(behind[c]) + 0.5 * meanSum[c] / Float(max(meanCount[c], 1))
         }
         for r in 0..<layers.count {
             let keys = (0..<layers[r].count).map { Float($0) }
@@ -707,23 +797,47 @@ enum LayeredLayout {
         }
     }
 
-    private static func crossings(_ layers: [[Int]], nodes: [LNode]) -> Int {
+    static func crossings(_ layers: [[Int]], nodes: [LNode]) -> Int {
         let pos = positions(layers, count: nodes.count)
         var total = 0
+        var edges: [(Int, Int)] = []
+        var bit: [Int] = []
         for layer in layers {
-            var edges: [(Int, Int)] = []
+            edges.removeAll(keepingCapacity: true)
             for v in layer {
                 for w in nodes[v].succs {
                     edges.append((pos[v], pos[w]))
                 }
             }
-            for i in 0..<edges.count {
-                let a = edges[i]
-                for j in (i + 1)..<edges.count {
-                    let b = edges[j]
-                    if (a.0 < b.0 && a.1 > b.1) || (a.0 > b.0 && a.1 < b.1) {
-                        total += 1
+            if edges.count <= 32 {
+                for i in 0..<edges.count {
+                    let a = edges[i]
+                    for j in (i + 1)..<edges.count {
+                        let b = edges[j]
+                        if (a.0 < b.0 && a.1 > b.1) || (a.0 > b.0 && a.1 < b.1) {
+                            total += 1
+                        }
                     }
+                }
+                continue
+            }
+            // Barth-Junger-Mutzel inversion count over (u, v) sorted ascending.
+            edges.sort { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }
+            let m = (edges.map(\.1).max() ?? 0) + 1
+            bit.removeAll(keepingCapacity: true)
+            bit.append(contentsOf: repeatElement(0, count: m + 1))
+            for (seen, (_, y)) in edges.enumerated() {
+                var le = 0
+                var idx = y + 1
+                while idx > 0 {
+                    le += bit[idx]
+                    idx &= idx - 1
+                }
+                total += seen - le
+                idx = y + 1
+                while idx <= m {
+                    bit[idx] += 1
+                    idx += idx & -idx
                 }
             }
         }

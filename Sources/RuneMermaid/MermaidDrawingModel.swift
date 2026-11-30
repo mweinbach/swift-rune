@@ -43,8 +43,19 @@ public struct MermaidDrawingModel: Sendable {
     public func draw<State>(_ marks: (String) -> [TextHighlight]) -> MermaidDrawing<State> {
         withoutActuallyEscaping(marks) { marks in
             let (el, size): (El<State>, Vec2) = shared.scene.drawing(paint: style, marks: marks)
-            return MermaidDrawing(el: el, size: size, surface: style.surface, surfaceBorder: style.surfaceBorder)
+            return MermaidDrawing(el: el, size: size, shared: shared, style: style)
         }
+    }
+
+    /// Serializes this laid-out diagram as a static, self-contained framed-card SVG document
+    /// (surface fill, border, padding, title, fitted scale, paths, and measured `<text>` labels).
+    public func toSvg() -> String {
+        MermaidSVG.render(shared.scene, paint: style, framed: true)
+    }
+
+    /// Like ``toSvg()``, without the surrounding surface card frame or card padding.
+    public func toSvgBare() -> String {
+        MermaidSVG.render(shared.scene, paint: style, framed: false)
     }
 }
 
@@ -58,11 +69,20 @@ public func prepareMermaidDrawing(
     theme: MermaidTheme = .neutral(dark: false),
     hover: (MermaidHover, Color)? = nil
 ) -> MermaidDrawingModel? {
+    try? tryPrepareMermaidDrawing(source, theme: theme, hover: hover).get()
+}
+
+/// Like ``prepareMermaidDrawing(_:theme:hover:)``, returning a ``MermaidError`` explaining why
+/// the source produced no drawable diagram.
+public func tryPrepareMermaidDrawing(
+    _ source: String,
+    theme: MermaidTheme = .neutral(dark: false),
+    hover: (MermaidHover, Color)? = nil
+) -> Result<MermaidDrawingModel, MermaidError> {
     let resolved = resolvedHover(hover, theme: theme)
-    guard let shared = MermaidScenes.built(source, theme: theme, hover: resolved, prev: nil).shared else {
-        return nil
+    return MermaidScenes.built(source, theme: theme, hover: resolved, prev: nil).result.map { shared in
+        MermaidDrawingModel(shared: shared, style: theme)
     }
-    return MermaidDrawingModel(shared: shared, style: theme)
 }
 
 /// `prepare_drawing(src, style, hover, color)` with upstream's argument shape: `.off` draws
@@ -73,9 +93,19 @@ public func prepareDrawing(
     hover: MermaidHover,
     color: Color
 ) -> MermaidDrawingModel? {
+    try? tryPrepareDrawing(source, style: style, hover: hover, color: color).get()
+}
+
+/// Like ``prepareDrawing(_:style:hover:color:)``, returning a ``MermaidError`` explaining why
+/// the source produced no drawable diagram (`rune_mermaid::try_prepare_drawing`).
+public func tryPrepareDrawing(
+    _ source: String,
+    style: MermaidTheme,
+    hover: MermaidHover,
+    color: Color
+) -> Result<MermaidDrawingModel, MermaidError> {
     let pair: (MermaidHover, Color)? = hover != .off ? (hover, color) : nil
-    guard let shared = MermaidScenes.built(source, theme: style, hover: pair, prev: nil).shared else {
-        return nil
+    return MermaidScenes.built(source, theme: style, hover: pair, prev: nil).result.map { shared in
+        MermaidDrawingModel(shared: shared, style: style)
     }
-    return MermaidDrawingModel(shared: shared, style: style)
 }

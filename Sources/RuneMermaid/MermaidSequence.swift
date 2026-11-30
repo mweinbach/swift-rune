@@ -83,24 +83,35 @@ enum SequenceParser {
         ("->", false, .none, false),
     ]
 
-    static func parse(header: String, body: [String]) -> SequenceDiagram? {
+    static func parse(header: SourceLine, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<SequenceDiagram, ParseFail> {
         var p = State()
+        var skipped = Skipped()
         for line in body {
             let people = p.s.participants.count
             let events = p.s.events.count
-            if !p.line(line) {
+            if !p.line(line.text) {
                 p.s.participants = Array(p.s.participants.prefix(people))
                 p.s.events = Array(p.s.events.prefix(events))
                 p.ids = p.ids.filter { $0.value < people }
+                skipped.record(line: line.line, statement: line.text)
             }
-            if p.s.participants.count > 40 || p.s.events.count > MermaidLimits.maxItems || p.depth > MermaidLimits.maxDepth {
-                return nil
+            if p.s.participants.count > 40 {
+                return .failure(.itemLimit(limit: 40, kind: "participants"))
+            }
+            if p.s.events.count > maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
+            }
+            if p.depth > MermaidLimits.maxDepth {
+                return .failure(.depthLimit(MermaidLimits.maxDepth))
             }
         }
         for _ in 0..<p.depth {
             p.s.events.append(.end)
         }
-        return p.s.participants.isEmpty ? nil : p.s
+        if p.s.participants.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(p.s)
     }
 
     private struct State {

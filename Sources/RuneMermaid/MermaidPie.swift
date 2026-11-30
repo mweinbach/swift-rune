@@ -11,10 +11,17 @@ enum PieParser {
     private static let radius: Float = 100.0
     private static let swatch: Float = 12.0
 
-    static func parse(header: String, body: [String]) -> PieDiagram? {
+    static func parse(header: String, body: [String], maxItems: Int = MermaidLimits.maxItems) -> PieDiagram? {
+        let head = SourceLine(line: 1, indent: 0, text: header)
+        let lines = body.enumerated().map { SourceLine(line: $0.offset + 2, indent: 0, text: $0.element) }
+        return try? parse(header: head, body: lines, maxItems: maxItems).get()
+    }
+
+    static func parse(header: SourceLine, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<PieDiagram, ParseFail> {
         var p = PieDiagram(title: nil, showData: false, slices: [])
+        var skipped = Skipped()
         for line in [header] + body {
-            for stmt in statements(line) {
+            for stmt in statements(line.text) {
                 var s = stmt
                 if s.hasPrefix("showData") {
                     p.showData = true
@@ -31,15 +38,26 @@ enum PieParser {
                 if s.isEmpty || s.hasPrefix("accTitle") || s.hasPrefix("accDescr") {
                     continue
                 }
-                guard let colon = s.lastIndex(of: ":") else { continue }
+                guard let colon = s.lastIndex(of: ":") else {
+                    skipped.record(line: line.line, statement: stmt)
+                    continue
+                }
                 let label = String(s[..<colon])
                 let valueStr = String(s[s.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                guard let v = Double(valueStr), v.isFinite, v > 0.0 else { continue }
-                if p.slices.count >= MermaidLimits.maxItems { return nil }
+                guard let v = Double(valueStr), v.isFinite, v > 0.0 else {
+                    skipped.record(line: line.line, statement: stmt)
+                    continue
+                }
+                if p.slices.count >= maxItems {
+                    return .failure(.itemLimit(limit: maxItems, kind: "items"))
+                }
                 p.slices.append((cleanQuoted(label), v))
             }
         }
-        return p.slices.isEmpty ? nil : p
+        if p.slices.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(p)
     }
 
     static func formatNumber(_ v: Double) -> String {

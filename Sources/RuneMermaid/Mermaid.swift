@@ -44,6 +44,15 @@ enum ParsedDiagram {
         }
     }
 
+    var isLayered: Bool {
+        switch self {
+        case .flowchart, .state, .classDiagram, .er, .requirement, .c4:
+            return true
+        default:
+            return false
+        }
+    }
+
     func withFrontTitle(_ frontTitle: String?) -> ParsedDiagram {
         guard let ft = frontTitle, title == nil else { return self }
         switch self {
@@ -66,6 +75,12 @@ enum ParsedDiagram {
         case var .c4(d): d.title = ft; return .c4(d)
         }
     }
+}
+
+struct ParsedMermaid {
+    var kind: String
+    var title: String?
+    var diagram: ParsedDiagram
 }
 
 enum MermaidParser {
@@ -92,7 +107,7 @@ enum MermaidParser {
     static func splitHeader(_ header: String) -> (String, String) {
         if let idx = header.firstIndex(where: { $0.isWhitespace || $0 == ";" }) {
             let kind = String(header[..<idx])
-            let rest = String(header[idx...]).trimmingCharacters(in: .whitespaces)
+            let rest = String(header[header.index(after: idx)...])
             return (kind, rest)
         }
         return (header, "")
@@ -102,138 +117,157 @@ enum MermaidParser {
         supportedKinds.contains(kind)
     }
 
-    static func parse(_ source: String) -> ParsedDiagram? {
-        let (cleaned, frontTitle) = stripFrontMatterAndDirectives(source)
-        let rawLines = cleaned
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-
-        guard let headerIdx = rawLines.firstIndex(where: { line in
-            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !t.isEmpty && !t.hasPrefix("%%")
-        }) else {
-            return nil
-        }
-
-        let header = rawLines[headerIdx].trimmingCharacters(in: .whitespacesAndNewlines)
-        var body: [String] = []
-        var indents: [Int] = []
-        for raw in rawLines[(headerIdx + 1)...] {
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.isEmpty || t.hasPrefix("%%") { continue }
-            let indent = raw.prefix(while: { $0.isWhitespace }).count
-            body.append(t)
-            indents.append(indent)
-        }
-
-        let (headWord, headerRest) = splitHeader(header)
-        let parsed: ParsedDiagram?
-        switch headWord {
-        case "flowchart", "graph":
-            parsed = FlowchartParser.parse(header: headerRest, body: body).map(ParsedDiagram.flowchart)
-        case "sequenceDiagram":
-            parsed = SequenceParser.parse(header: headerRest, body: body).map(ParsedDiagram.sequence)
-        case "stateDiagram", "stateDiagram-v2":
-            parsed = StateParser.parse(headerRest, body).map(ParsedDiagram.state)
-        case "classDiagram", "classDiagram-v2":
-            parsed = ClassParser.parse(headerRest, body).map(ParsedDiagram.classDiagram)
-        case "erDiagram":
-            parsed = ErParser.parse(headerRest, body).map(ParsedDiagram.er)
-        case "gantt":
-            parsed = GanttParser.parse(header: headerRest, body: body).map(ParsedDiagram.gantt)
-        case "pie":
-            parsed = PieParser.parse(header: headerRest, body: body).map(ParsedDiagram.pie)
-        case "mindmap":
-            parsed = MindmapParser.parse(body: body, indents: indents).map(ParsedDiagram.mindmap)
-        case "timeline":
-            parsed = TimelineParser.parse(header: headerRest, body: body).map(ParsedDiagram.timeline)
-        case "journey":
-            parsed = JourneyParser.parse(body).map(ParsedDiagram.journey)
-        case "gitGraph", "gitGraph:":
-            parsed = GitParser.parse(header: headerRest, body: body).map(ParsedDiagram.git)
-        case "quadrantChart":
-            parsed = QuadrantParser.parse(body).map(ParsedDiagram.quadrant)
-        case "xychart-beta", "xychart":
-            parsed = XYChartParser.parse(header: headerRest, body: body).map(ParsedDiagram.xyChart)
-        case "sankey-beta", "sankey":
-            parsed = SankeyParser.parse(body).map(ParsedDiagram.sankey)
-        case "block-beta", "block":
-            parsed = BlockParser.parse(body).map(ParsedDiagram.block)
-        case "requirementDiagram":
-            parsed = RequirementParser.parse(body).map(ParsedDiagram.requirement)
-        case "C4Context", "C4Container", "C4Component", "C4Dynamic", "C4Deployment":
-            parsed = C4Parser.parse(header: headWord, body: body).map(ParsedDiagram.c4)
-        default:
-            parsed = nil
-        }
-        return parsed?.withFrontTitle(frontTitle)
-    }
-
-    static func stripFrontMatterAndDirectives(_ source: String) -> (String, String?) {
-        var s = source.replacingOccurrences(of: "\r\n", with: "\n")
+    /// `source`'s front-matter title, and its lines with their 1-based line numbers and indents,
+    /// without comments, directives and front matter (`rune_mermaid::cleaned`).
+    static func cleaned(_ source: String) -> (frontTitle: String?, lines: [SourceLine]) {
+        let normalized = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        var frontTitle: String? = nil
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        var inDirective = false
+        var filtered: [SourceLine] = []
+        filtered.reserveCapacity(rawLines.count)
 
-        let trimmed = s.drop(while: { $0 == " " || $0 == "\t" || $0 == "\n" })
-        if trimmed.hasPrefix("---") {
-            let afterOpen = trimmed.dropFirst(3)
-            if afterOpen.first == "\n" || afterOpen.first == " " {
-                if let closeRange = afterOpen.range(of: "\n---") {
-                    let fm = String(afterOpen[..<closeRange.lowerBound])
-                    for line in fm.split(separator: "\n") {
-                        let t = line.trimmingCharacters(in: .whitespaces)
-                        if t.hasPrefix("title:") {
-                            let val = cleanQuoted(String(t.dropFirst("title:".count)))
-                            if !val.isEmpty { frontTitle = val }
-                        }
-                    }
-                    let afterClose = afterOpen[closeRange.upperBound...]
-                    if let nl = afterClose.firstIndex(of: "\n") {
-                        s = String(afterClose[afterClose.index(after: nl)...])
-                    } else {
-                        s = ""
-                    }
+        for (idx, rawSub) in rawLines.enumerated() {
+            let raw = String(rawSub)
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let indent: Int
+            let text: String
+            if inDirective || line.hasPrefix("%%{") {
+                if let close = line.range(of: "}%%") {
+                    inDirective = false
+                    indent = 0
+                    text = String(line[close.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    inDirective = true
+                    continue
                 }
+            } else {
+                let trimmedStart = raw.drop(while: { $0.isWhitespace })
+                indent = raw.utf8.count - trimmedStart.utf8.count
+                text = line
+            }
+            if !text.isEmpty && !text.hasPrefix("%%") {
+                filtered.append(SourceLine(line: idx + 1, indent: indent, text: text))
             }
         }
 
-        while let start = s.range(of: "%%{"),
-              let end = s.range(of: "}%%", range: start.upperBound..<s.endIndex) {
-            var removeStart = start.lowerBound
-            while removeStart > s.startIndex {
-                let prev = s.index(before: removeStart)
-                if s[prev] == " " || s[prev] == "\t" {
-                    removeStart = prev
-                } else {
+        var fmTitle: String? = nil
+        var startIndex = 0
+        if filtered.first?.text == "---" {
+            startIndex = 1
+            while startIndex < filtered.count {
+                let l = filtered[startIndex]
+                startIndex += 1
+                if l.text == "---" {
                     break
                 }
+                if l.text.hasPrefix("title:") {
+                    let rest = String(l.text.dropFirst("title:".count))
+                    let t = cleanQuoted(rest)
+                    if !t.isEmpty {
+                        fmTitle = t
+                    }
+                }
             }
-            var removeEnd = end.upperBound
-            while removeEnd < s.endIndex, s[removeEnd] == " " || s[removeEnd] == "\t" {
-                removeEnd = s.index(after: removeEnd)
-            }
-            s.removeSubrange(removeStart..<removeEnd)
+        }
+        let remaining = startIndex < filtered.count ? Array(filtered[startIndex...]) : []
+        return (fmTitle, remaining)
+    }
+
+    /// Legacy helper retained for callers/tests inspecting stripped text + front-matter title.
+    static func stripFrontMatterAndDirectives(_ source: String) -> (String, String?) {
+        let (fmTitle, lines) = cleaned(source)
+        let rejoined = lines.map { String(repeating: " ", count: $0.indent) + $0.text }.joined(separator: "\n")
+        return (rejoined, fmTitle)
+    }
+
+    static func parse(_ source: String) -> ParsedDiagram? {
+        guard let parsed = parseWith(source, maxItems: MermaidLimits.maxItems) else { return nil }
+        return parsed.diagram.withFrontTitle(parsed.title)
+    }
+
+    static func parseWith(_ source: String, maxItems: Int) -> ParsedMermaid? {
+        try? tryParseWith(source, maxItems: maxItems).get()
+    }
+
+    static func tryParseWith(_ source: String, maxItems: Int) -> Result<ParsedMermaid, MermaidError> {
+        let cap = min(max(maxItems, 1), MermaidLimits.maxItemsCeiling)
+        let (fmTitle, lines) = cleaned(source)
+        guard let headerLine = lines.first else {
+            return .failure(.empty)
+        }
+        let (kind, rest) = splitHeader(headerLine.text)
+        let header = SourceLine(line: headerLine.line, indent: 0, text: rest)
+        let body = Array(lines.dropFirst())
+
+        let res: Result<(String?, ParsedDiagram), ParseFail>
+        switch kind {
+        case "flowchart", "graph":
+            res = FlowchartParser.parse(header: header, body: body, maxItems: cap).map { ($0.title, .flowchart($0)) }
+        case "sequenceDiagram":
+            res = SequenceParser.parse(header: header, body: body, maxItems: cap).map { ($0.title, .sequence($0)) }
+        case "stateDiagram", "stateDiagram-v2":
+            res = StateParser.parse(header, body, maxItems: cap).map { ($0.title, .state($0)) }
+        case "classDiagram", "classDiagram-v2":
+            res = ClassParser.parse(header, body, maxItems: cap).map { ($0.title, .classDiagram($0)) }
+        case "erDiagram":
+            res = ErParser.parse(header, body, maxItems: cap).map { ($0.title, .er($0)) }
+        case "gantt":
+            res = GanttParser.parse(header: header, body: body, maxItems: cap).map { ($0.title, .gantt($0)) }
+        case "pie":
+            res = PieParser.parse(header: header, body: body, maxItems: cap).map { ($0.title, .pie($0)) }
+        case "mindmap":
+            res = MindmapParser.parse(body: body, maxItems: cap).map { (nil, .mindmap($0)) }
+        case "timeline":
+            res = TimelineParser.parse(header: rest, body: body, maxItems: cap).map { ($0.title, .timeline($0)) }
+        case "journey":
+            res = JourneyParser.parse(body, maxItems: cap).map { ($0.title, .journey($0)) }
+        case "gitGraph", "gitGraph:":
+            res = GitParser.parse(header: rest, body: body, maxItems: cap).map { (nil, .git($0)) }
+        case "quadrantChart":
+            res = QuadrantParser.parse(body, maxItems: cap).map { ($0.title, .quadrant($0)) }
+        case "xychart-beta", "xychart":
+            res = XYChartParser.parse(header: rest, body: body, maxItems: cap).map { ($0.title, .xyChart($0)) }
+        case "sankey-beta", "sankey":
+            res = SankeyParser.parse(body, maxItems: cap).map { (nil, .sankey($0)) }
+        case "block-beta", "block":
+            res = BlockParser.parse(body, maxItems: cap).map { (nil, .block($0)) }
+        case "requirementDiagram":
+            res = RequirementParser.parse(body, maxItems: cap).map { (nil, .requirement($0)) }
+        case "C4Context", "C4Container", "C4Component", "C4Dynamic", "C4Deployment":
+            res = C4Parser.parse(header: kind, body: body, maxItems: cap).map { ($0.title, .c4($0)) }
+        default:
+            return .failure(.unsupportedDiagram(header: kind))
         }
 
-        return (s, frontTitle)
+        switch res {
+        case let .success((bodyTitle, diagram)):
+            return .success(ParsedMermaid(kind: kind, title: bodyTitle ?? fmTitle, diagram: diagram))
+        case let .failure(fail):
+            return .failure(fail.intoError(diagram: kind))
+        }
     }
 }
 
-/// Whether `source` parses as a supported diagram (`rune_mermaid::supported`).
+/// Whether `source` parses as a supported diagram under the default item limit (400)
+/// (`rune_mermaid::supported`).
 public func supportedMermaid(_ source: String) -> Bool {
-    MermaidParser.parse(source) != nil
+    MermaidParser.parseWith(source, maxItems: MermaidLimits.maxItems) != nil
+}
+
+/// Whether `source` parses as a supported diagram under `style`'s settings (such as
+/// `MermaidTheme.maxItems`) (`rune_mermaid::supported_with`).
+public func supportedWith(_ source: String, style: MermaidTheme) -> Bool {
+    MermaidParser.parseWith(source, maxItems: style.maxItems) != nil
 }
 
 /// Whether `source`, the complete lines of a diagram still arriving, may draw once more arrive.
 public func mayDrawMermaid(_ source: String) -> Bool {
-    let (cleaned, _) = MermaidParser.stripFrontMatterAndDirectives(source)
-    for line in cleaned.split(separator: "\n") {
-        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty || t.hasPrefix("%%") { continue }
-        let (headWord, _) = MermaidParser.splitHeader(t)
-        return MermaidParser.isSupportedKind(headWord)
-    }
-    return true
+    let (_, lines) = MermaidParser.cleaned(source)
+    guard let header = lines.first else { return true }
+    let (headWord, _) = MermaidParser.splitHeader(header.text)
+    return MermaidParser.isSupportedKind(headWord)
 }
 
 /// Whether `source` parses cleanly as a supported Mermaid diagram.
@@ -252,11 +286,62 @@ public func renderMermaid<State>(
     theme: MermaidTheme = .neutral(dark: false),
     hover: (MermaidHover, Color)? = nil
 ) -> El<State>? {
+    try? tryRenderMermaid(source, theme: theme, hover: hover).get()
+}
+
+/// Like ``renderMermaid(_:theme:hover:)``, returning a ``MermaidError`` explaining why `source`
+/// produced no diagram.
+public func tryRenderMermaid<State>(
+    _ source: String,
+    theme: MermaidTheme = .neutral(dark: false),
+    hover: (MermaidHover, Color)? = nil
+) -> Result<El<State>, MermaidError> {
     let resolved = resolvedHover(hover, theme: theme)
-    guard let scene = MermaidScenes.built(source, theme: theme, hover: resolved, prev: nil).scene else {
-        return nil
+    return MermaidScenes.built(source, theme: theme, hover: resolved, prev: nil).result.map { shared in
+        shared.scene.el(paint: theme, streaming: false)
     }
-    return scene.el(paint: theme, streaming: false)
+}
+
+/// Upstream-named `render`: renders `source` in `style` with default edge hover, or `nil` on error.
+public func render<State>(
+    _ source: String,
+    style: MermaidTheme = .neutral(dark: false)
+) -> El<State>? {
+    try? tryRender(source, style: style).get()
+}
+
+/// Upstream-named `try_render`: renders `source` in `style` with default edge hover, returning a
+/// ``MermaidError`` on failure.
+public func tryRender<State>(
+    _ source: String,
+    style: MermaidTheme = .neutral(dark: false)
+) -> Result<El<State>, MermaidError> {
+    tryRenderWithHover(source, style: style, hover: .edges, color: style.text.alpha(0.9))
+}
+
+/// Upstream-named `render_with_hover`: renders `source` with explicit hover mode and highlight
+/// color, or `nil` on failure.
+public func renderWithHover<State>(
+    _ source: String,
+    style: MermaidTheme,
+    hover: MermaidHover,
+    color: Color
+) -> El<State>? {
+    try? tryRenderWithHover(source, style: style, hover: hover, color: color).get()
+}
+
+/// Upstream-named `try_render_with_hover`: renders `source` with explicit hover mode and highlight
+/// color, returning a ``MermaidError`` on failure.
+public func tryRenderWithHover<State>(
+    _ source: String,
+    style: MermaidTheme,
+    hover: MermaidHover,
+    color: Color
+) -> Result<El<State>, MermaidError> {
+    let pair: (MermaidHover, Color)? = hover != .off ? (hover, color) : nil
+    return MermaidScenes.built(source, theme: style, hover: pair, prev: nil).result.map { shared in
+        shared.scene.el(paint: style, streaming: false)
+    }
 }
 
 /// Render a Mermaid diagram while streaming in (`steady` layout holding).
@@ -291,12 +376,108 @@ public func renderMermaidDrawing<State>(
     theme: MermaidTheme = .neutral(dark: false),
     hover: (MermaidHover, Color)? = nil
 ) -> MermaidDrawing<State>? {
+    try? tryRenderMermaidDrawing(source, theme: theme, hover: hover).get()
+}
+
+/// Like ``renderMermaidDrawing(_:theme:hover:)``, returning a ``MermaidError`` on failure.
+public func tryRenderMermaidDrawing<State>(
+    _ source: String,
+    theme: MermaidTheme = .neutral(dark: false),
+    hover: (MermaidHover, Color)? = nil
+) -> Result<MermaidDrawing<State>, MermaidError> {
     let resolved = resolvedHover(hover, theme: theme)
-    guard let scene = MermaidScenes.built(source, theme: theme, hover: resolved, prev: nil).scene else {
-        return nil
+    return MermaidScenes.built(source, theme: theme, hover: resolved, prev: nil).result.map { shared in
+        let (drawingEl, sz): (El<State>, Vec2) = shared.scene.drawing(paint: theme)
+        return MermaidDrawing(el: drawingEl, size: sz, shared: shared, style: theme)
     }
-    let (drawingEl, sz): (El<State>, Vec2) = scene.drawing(paint: theme)
-    return MermaidDrawing(el: drawingEl, size: sz, surface: theme.surface, surfaceBorder: theme.surfaceBorder)
+}
+
+/// Upstream-named `render_drawing`: frameless drawing with explicit hover mode and color,
+/// or `nil` on failure.
+public func renderDrawing<State>(
+    _ source: String,
+    style: MermaidTheme,
+    hover: MermaidHover,
+    color: Color
+) -> MermaidDrawing<State>? {
+    try? tryRenderDrawing(source, style: style, hover: hover, color: color).get()
+}
+
+/// Upstream-named `try_render_drawing`: frameless drawing with explicit hover mode and color,
+/// returning a ``MermaidError`` on failure.
+public func tryRenderDrawing<State>(
+    _ source: String,
+    style: MermaidTheme,
+    hover: MermaidHover,
+    color: Color
+) -> Result<MermaidDrawing<State>, MermaidError> {
+    let pair: (MermaidHover, Color)? = hover != .off ? (hover, color) : nil
+    return MermaidScenes.built(source, theme: style, hover: pair, prev: nil).result.map { shared in
+        let (drawingEl, sz): (El<State>, Vec2) = shared.scene.drawing(paint: style)
+        return MermaidDrawing(el: drawingEl, size: sz, shared: shared, style: style)
+    }
+}
+
+/// Renders `source` in `style` as a static, self-contained framed-card SVG document (surface fill,
+/// border, padding, title, fitted scale/viewBox, paths, and measured `<text>` labels, with no
+/// scripts, images, external fonts, or `url()` references), or `nil` when `source` is outside the
+/// supported subset (`rune_mermaid::render_svg`).
+public func renderSvg(
+    _ source: String,
+    style: MermaidTheme = .neutral(dark: false)
+) -> String? {
+    try? tryRenderSvg(source, style: style).get()
+}
+
+/// Like ``renderSvg(_:style:)``, returning a ``MermaidError`` explaining why `source` produced
+/// no diagram (`rune_mermaid::try_render_svg`).
+public func tryRenderSvg(
+    _ source: String,
+    style: MermaidTheme = .neutral(dark: false)
+) -> Result<String, MermaidError> {
+    MermaidScenes.built(source, theme: style, hover: nil, prev: nil).result.map { shared in
+        MermaidSVG.render(shared.scene, paint: style, framed: true)
+    }
+}
+
+/// Like ``renderSvg(_:style:)``, emitting only the title and fitted diagram without the card frame
+/// or card padding (`rune_mermaid::render_svg_bare`).
+public func renderSvgBare(
+    _ source: String,
+    style: MermaidTheme = .neutral(dark: false)
+) -> String? {
+    try? tryRenderSvgBare(source, style: style).get()
+}
+
+/// Like ``renderSvgBare(_:style:)``, returning a ``MermaidError`` explaining why `source` produced
+/// no diagram (`rune_mermaid::try_render_svg_bare`).
+public func tryRenderSvgBare(
+    _ source: String,
+    style: MermaidTheme = .neutral(dark: false)
+) -> Result<String, MermaidError> {
+    MermaidScenes.built(source, theme: style, hover: nil, prev: nil).result.map { shared in
+        MermaidSVG.render(shared.scene, paint: style, framed: false)
+    }
+}
+
+func tryRenderScene(
+    _ source: String,
+    theme: MermaidTheme,
+    hover: (MermaidHover, Color)? = nil
+) -> Result<MermaidScene, MermaidError> {
+    switch MermaidParser.tryParseWith(source, maxItems: theme.maxItems) {
+    case let .failure(err):
+        return .failure(err)
+    case let .success(parsed):
+        guard let scene = renderScene(parsed.diagram, theme: theme, hover: hover) else {
+            if parsed.diagram.isLayered {
+                return .failure(.layoutLimitExceeded(diagram: parsed.kind))
+            } else {
+                return .failure(.noItems(diagram: parsed.kind, line: nil, statement: nil))
+            }
+        }
+        return .success(scene.withTitle(parsed.title))
+    }
 }
 
 func renderScene(

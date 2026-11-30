@@ -608,13 +608,16 @@ struct MermaidFullParityAuditTests {
 
     @Test("5c.#65 dashed edge to subgraph terminates on cluster border")
     func edgeToSubgraphStopsOnBorderAudit() {
+        // Matches upstream `draw_tests::an_edge_to_a_subgraph_stops_on_its_border`: headless
+        // dotted link terminates directly on the cluster border without reaching inside.
         let chat = """
-        flowchart TD
-          subgraph cluster[Chat]
-            A[Msg]
-            B[Reply]
+        flowchart LR
+          subgraph Thing["The chat (task): has a history"]
+            H1[your point] --> H2[result 1] --> H3[your reply] --> H4[result 2]
           end
-          Out[User] -.-> cluster
+          H4 -->|"newest turn is a question"| N[Needs you]
+          H4 -->|"newest turn is a result you haven't read"| R[Ready]
+          Note[(Note: lasts, has versions)] -.linked.- Thing
         """
         guard case let .flowchart(f) = MermaidParser.parse(chat),
               let c = FlowchartParser.drawCanvas(f, paint: light, hover: nil) else {
@@ -632,6 +635,10 @@ struct MermaidFullParityAuditTests {
             return pts
         }
         #expect(!dashes.isEmpty)
+        let inner = (b.0 + 0.5, b.1 + 0.5, b.2 - 0.5, b.3 - 0.5)
+        for d in dashes {
+            #expect(!d.contains { p in p.x > inner.0 && p.x < inner.2 && p.y > inner.1 && p.y < inner.3 })
+        }
         var minDist = Float.greatestFiniteMagnitude
         for p in dashes.flatMap({ $0 }) {
             let dx = max(b.0 - p.x, p.x - b.2, 0.0)

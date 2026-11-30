@@ -57,7 +57,8 @@ enum ClassParser {
         var activeNs: Int?
         var styles = StyleSheet()
         var members = 0
-        var isOver = false
+        var maxItems: Int = MermaidLimits.maxItems
+        var parseLimit: ParseFail? = nil
 
         func mark() -> Mark {
             Mark(classes: d.classes.count, edges: d.edges.count)
@@ -73,17 +74,17 @@ enum ClassParser {
             ids = ids.filter { $0.value < mark.classes }
         }
 
-        func isOverLimit() -> Bool { isOver }
+        func limit() -> ParseFail? { parseLimit }
 
         mutating func readStatement(_ s: String) -> Bool {
             statement(s)
         }
 
         mutating func budget() -> Bool {
-            if d.classes.count + d.edges.count + d.namespaces.count >= MermaidLimits.maxItems {
-                isOver = true
+            if parseLimit == nil && d.classes.count + d.edges.count + d.namespaces.count >= maxItems {
+                parseLimit = .itemLimit(limit: maxItems, kind: "items")
             }
-            return !isOver
+            return parseLimit == nil
         }
 
         mutating func statement(_ s: String) -> Bool {
@@ -93,7 +94,7 @@ enum ClassParser {
                     return true
                 }
                 addMember(idx, s)
-                return !isOver
+                return parseLimit == nil
             }
             if s == "}" {
                 guard activeNs != nil else { return false }
@@ -156,7 +157,7 @@ enum ClassParser {
                     let member = String(s[s.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
                     guard let id = styles.stripInline(lhs), let idx = ensureClass(id) else { return false }
                     addMember(idx, member)
-                    return !isOver
+                    return parseLimit == nil
                 }
                 return false
             }
@@ -212,7 +213,10 @@ enum ClassParser {
                 return
             }
             members += 1
-            if members > MermaidLimits.maxItems * 4 { isOver = true }
+            let maxMembers = saturatingMul(maxItems, 4)
+            if parseLimit == nil && members > maxMembers {
+                parseLimit = .itemLimit(limit: maxMembers, kind: "members")
+            }
             let cleaned = clean(tildeGenerics(t))
             if cleaned.contains("(") && cleaned.contains(")") {
                 d.classes[idx].methods.append(cleaned)
@@ -306,21 +310,24 @@ enum ClassParser {
         }
     }
 
-    static func parse(_ header: String, _ body: [String]) -> ClassDiagram? {
-        var p = Parser()
+    static func parse(_ header: SourceLine, _ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<ClassDiagram, ParseFail> {
+        var p = Parser(maxItems: maxItems)
         var reader = LenientReader()
         let lines = [header] + body
         for line in lines {
-            for stmt in statements(line) {
-                if !reader.read(&p, statement: stmt) {
-                    return nil
+            for stmt in statements(line.text) {
+                if case let .failure(fail) = reader.read(&p, line: line.line, statement: stmt) {
+                    return .failure(fail)
                 }
             }
         }
         for (id, idx) in p.ids {
             p.d.classes[idx].style = p.styles.get(id)
         }
-        return p.d.classes.isEmpty ? nil : p.d
+        if p.d.classes.isEmpty {
+            return .failure(reader.intoNoItems())
+        }
+        return .success(p.d)
     }
 
     private static func validClassId(_ s: String) -> Bool {

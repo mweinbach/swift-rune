@@ -236,4 +236,28 @@ struct StateClassERTests {
         #expect(d.entities[1].attrs.count == 1)
         #expect(MermaidParser.parse("erDiagram\n  nothing here at all") == nil)
     }
+
+    @Test("ER lastToken splits after multibyte whitespace")
+    func erLastTokenMultibyteWhitespace() {
+        let a = ErParser.lastToken("zero or more DRIVER")
+        #expect(a?.0 == "zero or more " && a?.1 == "DRIVER")
+        let b = ErParser.lastToken("zero or more\u{00A0}DRIVER")
+        #expect(b?.0 == "zero or more\u{00A0}" && b?.1 == "DRIVER")
+        let c = ErParser.lastToken("zero or more\u{3000}DRIVER")
+        #expect(c?.0 == "zero or more\u{3000}" && c?.1 == "DRIVER")
+        #expect(ErParser.lastToken("DRIVER") == nil)
+    }
+
+    @Test("ER worded relation with multibyte whitespace before target")
+    func erWordedRelationMultibyteWhitespace() {
+        for ws in ["\u{00A0}", "\u{3000}"] {
+            let d = er("erDiagram\n  CAR 1 to zero or more\(ws)NAMED-DRIVER : allows")
+            #expect(d.entities[d.edges[0].from].id == "CAR")
+            #expect(d.edges[0].start == .onlyOne)
+            #expect(d.edges[0].line == .solid)
+            #expect(d.edges[0].end == .zeroOrMore)
+            #expect(d.entities[d.edges[0].to].id == "NAMED-DRIVER")
+            #expect(d.edges[0].label == "allows")
+        }
+    }
 }

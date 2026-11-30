@@ -25,8 +25,18 @@ enum ConnectorRenderer {
         }
     }
 
+    /// An edge label's text: the diagram's text, a little quieter than a node's.
+    private static func labelInk(_ paint: MermaidTheme) -> Color {
+        paint.text.alpha(paint.text.a * 0.86)
+    }
+
+    /// The chip under an edge label: `back` (what it sits on) lifted a shade toward the text.
+    private static func labelChip(back: Color, paint: MermaidTheme) -> Color {
+        overColor(paint.text.alpha(0.05), back)
+    }
+
     private static func pen(_ e: LayeredEdge, paint: MermaidTheme) -> (Color, Float) {
-        let width = e.style.width ?? (e.line == .thick ? 2.5 : 1.25)
+        let width = e.style.width ?? (e.line == .thick ? 2.75 : 1.5)
         let dark = paint.nodeFill.toOKLab()[0] < 0.5
         let color = e.style.stroke.map { adaptStroke(base: paint.line, color: $0, dark: dark) } ?? paint.line
         return (color, width)
@@ -56,6 +66,10 @@ enum ConnectorRenderer {
             }
             return (r, gap)
         }
+        let allGaps: [(Int, (Float, Float, Float, Float))] = routes.enumerated().compactMap { (j, o) in
+            guard let g = o?.1 else { return nil }
+            return (j, g)
+        }
 
         for (i, e) in edges.enumerated() {
             c.part(.index(.edge, i))
@@ -65,23 +79,34 @@ enum ConnectorRenderer {
             var litLabel: (Int, (Float, Float, Float, Float), Color)? = nil
 
             if let (r, gap) = routes[i] {
-                var runs = [r.curve]
-                var obstacles: [(Float, Float, Float, Float)] = []
-                if let g = gap { obstacles.append(g) }
-                obstacles.append(contentsOf: titles)
-                for (j, other) in routes.enumerated() where j != i {
-                    if let g = other?.1 { obstacles.append(g) }
+                var loX = Float.greatestFiniteMagnitude
+                var loY = Float.greatestFiniteMagnitude
+                var hiX = -Float.greatestFiniteMagnitude
+                var hiY = -Float.greatestFiniteMagnitude
+                for p in r.curve {
+                    loX = min(loX, p.x); loY = min(loY, p.y)
+                    hiX = max(hiX, p.x); hiY = max(hiY, p.y)
                 }
-                for rect in obstacles {
+                func hitsCurve(_ rect: (Float, Float, Float, Float)) -> Bool {
+                    hiX >= rect.0 && loX <= rect.2 && hiY >= rect.1 && loY <= rect.3
+                }
+
+                var runs = [r.curve]
+                if let g = gap, hitsCurve(g) {
+                    runs = runs.flatMap { outside(curve: $0, rect: g) }
+                }
+                for rect in titles where hitsCurve(rect) {
                     runs = runs.flatMap { outside(curve: $0, rect: rect) }
+                }
+                for (j, g) in allGaps where j != i && hitsCurve(g) {
+                    runs = runs.flatMap { outside(curve: $0, rect: g) }
                 }
                 drawConnector(into: &c, runs: runs, tips: ((r.tipStart, r.dirStart), (r.tipEnd, r.dirEnd)), edge: e, paint: paint)
                 if let m = labels[i], let at = r.label, let g = gap {
-                    if ctx.onBorder(g) {
-                        c.fill(CanvasMath.roundedRect(x0: g.0, y0: g.1, x1: g.2, y1: g.3, r: 4.0), color: back)
-                    }
+                    let chip = (g.0 + 1.0, g.1 + 1.0, g.2 - 1.0, g.3 - 1.0)
+                    c.fill(CanvasMath.roundedRect(x0: chip.0, y0: chip.1, x1: chip.2, y1: chip.3, r: 4.0), color: labelChip(back: back, paint: paint))
                     litLabel = (c.labels.count, g, back)
-                    c.label(m, center: at, font: font, color: paint.muted, align: .center)
+                    c.label(m, center: at, font: font, color: labelInk(paint), align: .center)
                 }
             } else {
                 let s = labels[i].map { labelBox($0).x } ?? 0.0
@@ -89,7 +114,7 @@ enum ConnectorRenderer {
                 if let m = labels[i] {
                     let b = labelBox(m)
                     litLabel = (c.labels.count, (at.x, at.y - b.y * 0.5, at.x + b.x, at.y + b.y * 0.5), back)
-                    c.label(m, center: Vec2(at.x + s * 0.5, at.y), font: font, color: paint.muted, align: .center)
+                    c.label(m, center: Vec2(at.x + s * 0.5, at.y), font: font, color: labelInk(paint), align: .center)
                 }
             }
 

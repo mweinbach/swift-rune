@@ -22,9 +22,11 @@ enum JourneyParser {
     private static let faceRadius: Float = 11.0
     private static let dotRadius: Float = 4.5
 
-    static func parse(_ body: [String]) -> JourneyDiagram? {
+    static func parse(_ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<JourneyDiagram, ParseFail> {
         var j = JourneyDiagram()
-        for l in body {
+        var skipped = Skipped()
+        for line in body {
+            let l = line.text
             if let rest = word(l, "title") {
                 let s = clean(rest)
                 j.title = s.isEmpty ? nil : s
@@ -40,8 +42,13 @@ enum JourneyParser {
             let parts = l.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
             guard parts.count >= 2,
                   let score = Float(parts[1].trimmingCharacters(in: .whitespaces)),
-                  score.isFinite else { continue }
-            if j.tasks.count + j.sections.count >= MermaidLimits.maxItems { return nil }
+                  score.isFinite else {
+                skipped.record(line: line.line, statement: l)
+                continue
+            }
+            if j.tasks.count + j.sections.count >= maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
+            }
             var actors: [Int] = []
             let rawActors = parts.count >= 3 ? parts[2] : ""
             for a in rawActors.split(separator: ",").map({ clean(String($0)) }).filter({ !$0.isEmpty }) {
@@ -64,7 +71,10 @@ enum JourneyParser {
                 section: sec
             ))
         }
-        return j.tasks.isEmpty ? nil : j
+        if j.tasks.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(j)
     }
 
     private static func actorHue(_ i: Int) -> Float {

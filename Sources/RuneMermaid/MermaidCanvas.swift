@@ -5,11 +5,16 @@ enum CanvasConstants {
     static let cardPad: Float = 16.0
     static let titleGap: Float = 12.0
     static let wrapWidth: Float = 200.0
+    static let codeWrapWidth: Float = 320.0
 }
 
 enum MermaidTextMeasurer {
-    static func measure(_ s: String, font: TextStyle, maxWidth: Float? = nil) -> Vec2 {
-        TextMeasure.measure(s, style: font, maxWidth: maxWidth)
+    static func measure(_ s: String, spans: [RichSpan] = [], font: TextStyle, maxWidth: Float? = nil) -> Vec2 {
+        if spans.isEmpty {
+            return TextMeasure.measure(s, style: font, maxWidth: maxWidth)
+        }
+        let flat = RichSpanFlattener.flatten(spans, in: s, base: font)
+        return TextMeasure.measure(s, spans: flat, style: font, maxWidth: maxWidth)
     }
 }
 
@@ -17,32 +22,41 @@ struct Measured: Equatable {
     var text: String = ""
     var size: Vec2 = .zero
     var wrap: Bool = false
+    var code: MermaidCode = MermaidCode()
 
     static let empty = Measured()
 }
 
 func measureText(_ s: String, font: TextStyle) -> Measured {
-    measureWrap(s, font: font, maxWidth: CanvasConstants.wrapWidth)
+    let m = measureWrap(s, font: font, maxWidth: CanvasConstants.wrapWidth)
+    if m.wrap && m.code.whole {
+        return measureWrap(s, font: font, maxWidth: CanvasConstants.codeWrapWidth)
+    }
+    return m
 }
 
 func measureWrap(_ s: String, font: TextStyle, maxWidth: Float) -> Measured {
     guard !s.isEmpty else { return .empty }
-    let full = MermaidTextMeasurer.measure(s, font: font, maxWidth: nil)
+    let (text, code) = MermaidCode.split(s)
+    let spans = code.spans(font: font, pill: nil)
+    let full = MermaidTextMeasurer.measure(text, spans: spans, font: font, maxWidth: nil)
     if full.x <= maxWidth {
-        return Measured(text: s, size: full, wrap: false)
+        return Measured(text: text, size: full, wrap: false, code: code)
     }
-    let wrapped = MermaidTextMeasurer.measure(s, font: font, maxWidth: maxWidth)
-    return Measured(text: s, size: wrapped, wrap: true)
+    let wrapped = MermaidTextMeasurer.measure(text, spans: spans, font: font, maxWidth: maxWidth)
+    return Measured(text: text, size: wrapped, wrap: true, code: code)
 }
 
 func measureBalanced(_ s: String, font: TextStyle) -> Measured {
     var m = measureText(s, font: font)
-    if !m.wrap { return m }
+    // Code breaks where its line runs out, as an editor wraps it, not into even lines.
+    if !m.wrap || m.code.whole { return m }
+    let spans = m.code.spans(font: font, pill: nil)
     var lo: Float = 0.0
     var hi: Float = m.size.x
     while hi - lo > 1.0 {
         let mid = (lo + hi) * 0.5
-        let sz = MermaidTextMeasurer.measure(s, font: font, maxWidth: mid)
+        let sz = MermaidTextMeasurer.measure(m.text, spans: spans, font: font, maxWidth: mid)
         if sz.y > m.size.y + 0.5 {
             lo = mid
         } else {
@@ -51,6 +65,19 @@ func measureBalanced(_ s: String, font: TextStyle) -> Measured {
         }
     }
     return m
+}
+
+/// What code inside a prose label sits on: a faint wash of the text colour.
+func codePill(_ paint: MermaidTheme) -> Color {
+    paint.text.alpha(paint.surface.toOKLab()[0] < 0.5 ? 0.09 : 0.07)
+}
+
+func mermaidTitleFont(_ paint: MermaidTheme) -> TextStyle {
+    var f = paint.font
+    f.size = paint.font.size + 1.0
+    f.lineHeight = paint.font.resolvedLineHeight + 2.0
+    f.weight = 600.0
+    return f
 }
 
 func overColor(_ top: Color, _ bottom: Color) -> Color {
@@ -105,12 +132,33 @@ enum CanvasOp: Equatable {
 
 struct CanvasLabel {
     let text: String
+    let code: MermaidCode
     let at: Vec2
     let size: Vec2
     let font: TextStyle
     let color: Color
     let wrap: Bool
     let align: TextAlign
+
+    init(
+        text: String,
+        code: MermaidCode = MermaidCode(),
+        at: Vec2,
+        size: Vec2,
+        font: TextStyle,
+        color: Color,
+        wrap: Bool,
+        align: TextAlign
+    ) {
+        self.text = text
+        self.code = code
+        self.at = at
+        self.size = size
+        self.font = font
+        self.color = color
+        self.wrap = wrap
+        self.align = align
+    }
 }
 
 struct Canvas {
@@ -196,7 +244,7 @@ struct Canvas {
 
     mutating func labelAt(_ m: Measured, at: Vec2, font: TextStyle, color: Color, align: TextAlign) {
         guard !m.text.isEmpty else { return }
-        labels.append(CanvasLabel(text: m.text, at: at, size: m.size, font: font, color: color, wrap: m.wrap, align: align))
+        labels.append(CanvasLabel(text: m.text, code: m.code, at: at, size: m.size, font: font, color: color, wrap: m.wrap, align: align))
     }
 
     mutating func append(_ other: Canvas) {
@@ -307,6 +355,7 @@ struct Canvas {
         if ops.isEmpty && labels.isEmpty { return nil }
         var copy = self
         InkFlattener.flatten(ops: &copy.ops, traces: &copy.traces, surface: paint.surface)
+        let pill = codePill(paint)
         let b = copy.drawn()
         let pad = 1.0 / scale
         let map: (Vec2) -> Vec2 = { p in
@@ -315,7 +364,7 @@ struct Canvas {
         let (pieces, labelKeys) = PartSplitter.split(canvas: copy, map: map)
         let hovers = copy.hovers(map: map)
         let mappedLabels = copy.labels.map {
-            CanvasLabel(text: $0.text, at: map($0.at), size: $0.size, font: $0.font, color: $0.color, wrap: $0.wrap, align: $0.align)
+            CanvasLabel(text: $0.text, code: $0.code, at: map($0.at), size: $0.size, font: $0.font, color: $0.color, wrap: $0.wrap, align: $0.align)
         }
         let full = Vec2(b.2 - b.0 + 2.0 * pad, b.3 - b.1 + 2.0 * pad)
         let size = Vec2(full.x * scale, full.y * scale)
@@ -330,7 +379,9 @@ struct Canvas {
             labelKeys: labelKeys,
             hovers: hovers,
             lit: lit,
-            ops: copy.ops
+            pill: pill,
+            ops: copy.ops,
+            opsOffset: Vec2(pad - b.0, pad - b.1)
         )
     }
 }
@@ -354,7 +405,9 @@ struct MermaidScene: @unchecked Sendable {
     let labelKeys: [LabelKey]
     let hovers: [HoverSpot]
     let lit: Color
+    let pill: Color
     let ops: [CanvasOp]
+    let opsOffset: Vec2
 
     func withTitle(_ title: String?) -> MermaidScene {
         var copy = self
@@ -419,6 +472,9 @@ struct MermaidScene: @unchecked Sendable {
         func makeLabel(_ l: CanvasLabel, color: Color) -> El<State> {
             var t = text(l.text) as El<State>
             t = t.font(l.font).color(color).textAlign(l.align).w(l.size.x + 2.0)
+            if !l.code.isEmpty {
+                t = t.spans(l.code.spans(font: l.font, pill: pill)).spanRadius(3.0)
+            }
             if !l.wrap { t = t.noWrap() }
             return t
         }
@@ -489,11 +545,7 @@ struct MermaidScene: @unchecked Sendable {
     }
 
     private func titleFont(_ paint: MermaidTheme) -> TextStyle {
-        var f = paint.font
-        f.size = paint.font.size + 1.0
-        f.lineHeight = paint.font.resolvedLineHeight + 2.0
-        f.weight = 600.0
-        return f
+        mermaidTitleFont(paint)
     }
 }
 

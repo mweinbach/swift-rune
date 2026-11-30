@@ -28,18 +28,24 @@ enum MindmapParser {
     private static let gapY: Float = 10.0
     private static let wrapWidth: Float = 150.0
 
-    static func parse(body: [String], indents: [Int]) -> MindmapDiagram? {
+    static func parse(body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<MindmapDiagram, ParseFail> {
         var nodes: [MindmapNode] = []
         var stack: [(Int, Int)] = []
+        var skipped = Skipped()
 
-        for (i, line) in body.enumerated() {
-            let l = line.trimmingCharacters(in: .whitespaces)
+        for line in body {
+            let l = line.text.trimmingCharacters(in: .whitespaces)
             if l.hasPrefix("::icon(") || l.hasPrefix(":::") || l.hasPrefix("accTitle") || l.hasPrefix("accDescr") {
                 continue
             }
-            guard let (text, look) = parseNode(l) else { continue }
-            if nodes.count >= MermaidLimits.maxItems { return nil }
-            let indent = i < indents.count ? indents[i] : 0
+            guard let (text, look) = parseNode(l) else {
+                skipped.record(line: line.line, statement: l)
+                continue
+            }
+            if nodes.count >= maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
+            }
+            let indent = line.indent
             let id = nodes.count
             if id == 0 {
                 nodes.append(MindmapNode(text: text, look: look, depth: 0, children: []))
@@ -51,12 +57,17 @@ enum MindmapParser {
             }
             let parent = stack.last?.1 ?? 0
             let depth = nodes[parent].depth + 1
-            if depth > MermaidLimits.maxDepth { return nil }
+            if depth > MermaidLimits.maxDepth {
+                return .failure(.depthLimit(MermaidLimits.maxDepth))
+            }
             nodes[parent].children.append(id)
             nodes.append(MindmapNode(text: text, look: look, depth: depth, children: []))
             stack.append((indent, id))
         }
-        return nodes.isEmpty ? nil : MindmapDiagram(nodes: nodes)
+        if nodes.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(MindmapDiagram(nodes: nodes))
     }
 
     private static func parseNode(_ raw: String) -> (String, MindmapNode.Look)? {

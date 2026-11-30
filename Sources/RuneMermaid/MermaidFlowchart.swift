@@ -36,8 +36,8 @@ struct FlowchartLink {
 enum FlowchartParser {
     private static let spacing = LayeredLayout.Spacing(node: 36.0, rank: 44.0, cluster: 14.0)
 
-    static func parse(header: String, body: [String]) -> FlowchartDiagram? {
-        let trimmedHeader = header.trimmingCharacters(in: .whitespaces)
+    static func parse(header: SourceLine, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<FlowchartDiagram, ParseFail> {
+        let trimmedHeader = header.text.trimmingCharacters(in: .whitespaces)
         let dirStr: String
         let rest: String
         if let idx = trimmedHeader.firstIndex(where: { $0.isWhitespace || $0 == ";" }) {
@@ -48,12 +48,17 @@ enum FlowchartParser {
             rest = ""
         }
         let dir = DiagramDirection.parse(dirStr) ?? .down
-        var p = State(dir: dir)
+        var p = State(dir: dir, maxItems: maxItems)
+        var skipped = Skipped()
+        let head = SourceLine(line: header.line, indent: 0, text: rest)
 
-        for line in [rest] + body {
-            for stmt in statements(line) {
-                if !p.statement(stmt) && p.over {
-                    return nil
+        for line in [head] + body {
+            for stmt in statements(line.text) {
+                if !p.statement(stmt) {
+                    if let fail = p.limit {
+                        return .failure(fail)
+                    }
+                    skipped.record(line: line.line, statement: stmt)
                 }
             }
         }
@@ -69,7 +74,10 @@ enum FlowchartParser {
             p.f.edges[i].style = st
         }
         resolveSubgraphEndpoints(&p.f)
-        return p.f.nodes.isEmpty ? nil : p.f
+        if p.f.nodes.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(p.f)
     }
 
     static func draw(_ f: FlowchartDiagram, paint: MermaidTheme, hover: (MermaidHover, Color)?) -> MermaidScene? {
@@ -180,18 +188,19 @@ enum FlowchartParser {
         var defaultEdgeStyle = EdgeStyle.default
         var edgeStyles: [Int: EdgeStyle] = [:]
         var edgeIds: Set<String> = []
-        var over = false
+        var maxItems: Int
+        var limit: ParseFail? = nil
 
-        init(dir: DiagramDirection) {
+        init(dir: DiagramDirection, maxItems: Int) {
             self.f = FlowchartDiagram(title: nil, dir: dir, nodes: [], edges: [], subgraphs: [])
+            self.maxItems = maxItems
         }
 
         mutating func budget() -> Bool {
-            if f.nodes.count + f.edges.count + f.subgraphs.count >= MermaidLimits.maxItems {
-                over = true
-                return false
+            if limit == nil && f.nodes.count + f.edges.count + f.subgraphs.count >= maxItems {
+                limit = .itemLimit(limit: maxItems, kind: "items")
             }
-            return true
+            return limit == nil
         }
 
         mutating func statement(_ s: String) -> Bool {
@@ -217,7 +226,7 @@ enum FlowchartParser {
                 }
                 guard budget() else { return false }
                 if stack.count >= MermaidLimits.maxDepth {
-                    over = true
+                    limit = .depthLimit(MermaidLimits.maxDepth)
                     return false
                 }
                 f.subgraphs.append(FlowchartSubgraph(id: sgId, title: title, parent: stack.last))

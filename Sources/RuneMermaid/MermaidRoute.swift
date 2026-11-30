@@ -18,6 +18,8 @@ struct EdgeRoute {
 }
 
 struct RouteCtx {
+    private typealias CachedRoute = ([Vec2], Vec2?)
+
     let placed: LayeredLayout.Placed
     var sizes: [Vec2]
     var shapes: [NodeShape]
@@ -25,12 +27,20 @@ struct RouteCtx {
     let across: Bool
     var ends: [(Int, Int)]
     var centers: [Vec2]
-    let real: Int
     var outlines: [[Vec2]]
     var titles: [(Float, Float, Float, Float)] = []
     var slots: [[Float?]] = []
     var homes: [[Int]] = []
     var stops: [Int] = []
+    private var twins: [Bool]
+    private var nodeBoxes: [(Float, Float, Float, Float)]
+    private var nodeGrid: SpatialGrid
+    private var labelRects: [(Int, (Float, Float, Float, Float))]
+    private var labelGrid: SpatialGrid
+    private var clusterRects: [(Int, (Float, Float, Float, Float))]
+    private var clusterGrid: SpatialGrid
+    private var cachedFlip: Bool = false
+    private var cached: [CachedRoute?] = []
 
     init(
         placed: LayeredLayout.Placed,
@@ -47,11 +57,36 @@ struct RouteCtx {
         self.across = across
         self.ends = ends
         self.centers = placed.centers
-        self.real = sizes.count
         let swap: (Vec2) -> Vec2 = { p in across ? Vec2(p.y, p.x) : p }
         self.outlines = (0..<sizes.count).map { v in
             ShapeRenderer.outline(shape: shapes[v], center: swap(placed.centers[v]), size: sizes[v]).map(swap)
         }
+        self.twins = RouteMath.computeTwins(ends)
+        let nodeBoxes: [(Float, Float, Float, Float)] = (0..<sizes.count).map { v in
+            let c = placed.centers[v]
+            let s = swap(sizes[v])
+            return (
+                c.x - s.x * 0.5 - RouteConstants.nodeGap,
+                c.y - s.y * 0.5 - RouteConstants.nodeGap,
+                c.x + s.x * 0.5 + RouteConstants.nodeGap,
+                c.y + s.y * 0.5 + RouteConstants.nodeGap
+            )
+        }
+        self.nodeBoxes = nodeBoxes
+        self.nodeGrid = SpatialGrid(boxes: nodeBoxes)
+        let labelRects: [(Int, (Float, Float, Float, Float))] = (0..<labels.count).compactMap { j in
+            guard let at = placed.labels[j], let s = labels[j] else { return nil }
+            return (j, (at.x - s.x * 0.5, at.y - s.y * 0.5, at.x + s.x * 0.5, at.y + s.y * 0.5))
+        }
+        self.labelRects = labelRects
+        self.labelGrid = SpatialGrid(items: labelRects) { $0.1 }
+        let clusterRects: [(Int, (Float, Float, Float, Float))] = placed.clusters.enumerated().compactMap { (c, b) in
+            guard b != (0, 0, 0, 0) else { return nil }
+            let g = RouteConstants.clusterGap
+            return (c, (b.0 - g, b.1 - g, b.2 + g, b.3 + g))
+        }
+        self.clusterRects = clusterRects
+        self.clusterGrid = SpatialGrid(items: clusterRects) { $0.1 }
     }
 
     func withHomes(_ nodeHomes: [[Int]], chains: [[Int]]) -> RouteCtx {
@@ -60,15 +95,8 @@ struct RouteCtx {
         return copy
     }
 
-    private func foreign(_ i: Int) -> [(Float, Float, Float, Float)] {
-        let (from, to) = ends[i]
-        func home(_ v: Int, _ c: Int) -> Bool {
-            v < homes.count && homes[v].contains(c)
-        }
-        return placed.clusters.enumerated().compactMap { (c, b) in
-            if b == (0, 0, 0, 0) || home(from, c) || home(to, c) { return nil }
-            return b
-        }
+    private func inHome(_ v: Int, _ c: Int) -> Bool {
+        v < homes.count && homes[v].contains(c)
     }
 
     func withClusterEnds(_ on: [(Int?, Int?)]) -> RouteCtx {
@@ -102,6 +130,9 @@ struct RouteCtx {
                 }
             }
         }
+        if !boxes.isEmpty {
+            copy.twins = RouteMath.computeTwins(copy.ends)
+        }
         return copy
     }
 
@@ -111,6 +142,11 @@ struct RouteCtx {
             let a = screen(Vec2(r.0, r.1))
             let b = screen(Vec2(r.2, r.3))
             return (a.x, a.y, b.x, b.y)
+        }
+        if !copy.titles.isEmpty {
+            copy.labelRects.removeAll { $0.0 == Int.max }
+            copy.labelRects.append(contentsOf: copy.titles.map { (Int.max, $0) })
+            copy.labelGrid = SpatialGrid(items: copy.labelRects) { $0.1 }
         }
         return copy
     }
@@ -126,15 +162,20 @@ struct RouteCtx {
             let which: Int
         }
         var list: [EndEntry] = []
+        var cachedRoutes: [CachedRoute?] = Array(repeating: nil, count: ends.count)
         for i in 0..<ends.count {
             let (from, to) = ends[i]
             if from == to || i >= placed.paths.count || placed.paths[i].count < 2 { continue }
-            let r = route(i, flip: flip, insets: (0, 0))
-            let a = screen(r.tipStart)
-            let b = screen(r.tipEnd)
-            func side(_ d: Vec2) -> Int { screen(d).y > 0 ? -1 : 1 }
-            list.append(EndEntry(node: from, side: side(r.dirStart), portX: a.x, otherX: b.x, edge: i, which: 0))
-            list.append(EndEntry(node: to, side: side(r.dirEnd), portX: b.x, otherX: a.x, edge: i, which: 1))
+            let (anchors, at) = routeAnchors(i, flip: flip)
+            let n = anchors.count
+            let s0 = ieeeSign(anchors[1].y - anchors[0].y)
+            let s1 = ieeeSign(anchors[n - 1].y - anchors[n - 2].y)
+            let a = anchors[0]
+            let b = anchors[n - 1]
+            func side(_ dy: Float) -> Int { dy > 0 ? -1 : 1 }
+            list.append(EndEntry(node: from, side: side(-s0), portX: a.x, otherX: b.x, edge: i, which: 0))
+            list.append(EndEntry(node: to, side: side(s1), portX: b.x, otherX: a.x, edge: i, which: 1))
+            cachedRoutes[i] = (anchors, at)
         }
         list.sort {
             if $0.node != $1.node { return $0.node < $1.node }
@@ -155,10 +196,13 @@ struct RouteCtx {
             for (xVal, item) in zip(xs, group) {
                 if abs(xVal - item.portX) > 0.5 {
                     copy.slots[item.edge][item.which] = xVal
+                    cachedRoutes[item.edge] = nil
                 }
             }
             start = end
         }
+        copy.cachedFlip = flip
+        copy.cached = cachedRoutes
         return copy
     }
 
@@ -258,43 +302,53 @@ struct RouteCtx {
         return true
     }
 
-    private func labelBoxes(skip: Int) -> [(Float, Float, Float, Float)] {
-        var out: [(Float, Float, Float, Float)] = []
-        for j in 0..<labels.count where j != skip {
-            if let at = placed.labels[j], let s = labels[j] {
-                out.append((at.x - s.x * 0.5, at.y - s.y * 0.5, at.x + s.x * 0.5, at.y + s.y * 0.5))
-            }
-        }
-        out.append(contentsOf: titles)
-        return out
-    }
-
     private func isClear(edge: Int, a: Vec2, b: Vec2, ends: (Int, Int)) -> Bool {
-        let c = RouteMath.cubic(a, b)
-        var pts: [Vec2] = []
-        for i in 0..<(c.count - 1) {
-            let w0 = c[i], w1 = c[i + 1]
-            let steps = Int(max(ceilf(CanvasMath.dist(w0, w1) / 3.0), 1.0))
-            for k in 0..<steps {
-                pts.append(CanvasMath.lerp(w0, w1, Float(k) / Float(steps)))
+        let q = (min(a.x, b.x) - 1e-3, min(a.y, b.y) - 1e-3, max(a.x, b.x) + 1e-3, max(a.y, b.y) + 1e-3)
+        var nodes: [Int] = []
+        nodeGrid.query(q) { v in
+            if v != ends.0 && v != ends.1 && SpatialBox.overlaps(nodeBoxes[v], q) {
+                nodes.append(v)
             }
         }
-        pts.append(b)
-        let boxes = labelBoxes(skip: edge)
-        let foreignBoxes = foreign(edge)
-        let g = RouteConstants.clusterGap
-        for p in pts {
-            for v in 0..<real where v != ends.0 && v != ends.1 {
+        if nodes.count > 1 {
+            nodes.sort()
+            var deduped: [Int] = []
+            deduped.reserveCapacity(nodes.count)
+            for v in nodes where deduped.last != v {
+                deduped.append(v)
+            }
+            nodes = deduped
+        }
+        var boxes: [(Float, Float, Float, Float)] = []
+        labelGrid.query(q) { idx in
+            let (j, r) = labelRects[idx]
+            if j != edge && SpatialBox.overlaps(r, q) && !boxes.contains(where: { $0 == r }) {
+                boxes.append(r)
+            }
+        }
+        let (from, to) = self.ends[edge]
+        var foreignBoxes: [(Float, Float, Float, Float)] = []
+        clusterGrid.query(q) { idx in
+            let (c, r) = clusterRects[idx]
+            if SpatialBox.overlaps(r, q) && !inHome(from, c) && !inHome(to, c) && !foreignBoxes.contains(where: { $0 == r }) {
+                foreignBoxes.append(r)
+            }
+        }
+        if nodes.isEmpty && boxes.isEmpty && foreignBoxes.isEmpty {
+            return true
+        }
+        return RouteMath.cubicSamplesOk(a, b) { p in
+            for v in nodes {
                 if !clearOf(v, p: p, gap: RouteConstants.nodeGap) { return false }
             }
             for r in boxes {
                 if p.x >= r.0 && p.x <= r.2 && p.y >= r.1 && p.y <= r.3 { return false }
             }
             for r in foreignBoxes {
-                if p.x >= r.0 - g && p.x <= r.2 + g && p.y >= r.1 - g && p.y <= r.3 + g { return false }
+                if p.x >= r.0 && p.x <= r.2 && p.y >= r.1 && p.y <= r.3 { return false }
             }
+            return true
         }
-        return true
     }
 
     private func ieeeSign(_ v: Float) -> Float {
@@ -302,13 +356,39 @@ struct RouteCtx {
     }
 
     func route(_ i: Int, flip: Bool, insets: (Float, Float)) -> EdgeRoute {
-        let (from, to) = ends[i]
+        var anchors: [Vec2]
+        let at: Vec2?
+        if flip == cachedFlip, i < cached.count, let hit = cached[i] {
+            (anchors, at) = hit
+        } else {
+            (anchors, at) = routeAnchors(i, flip: flip)
+        }
+        let n = anchors.count
+        let s0 = ieeeSign(anchors[1].y - anchors[0].y)
+        let s1 = ieeeSign(anchors[n - 1].y - anchors[n - 2].y)
+        let tipStart = anchors[0]
+        let tipEnd = anchors[n - 1]
+        if abs(anchors[1].y - anchors[0].y) > insets.0 + 4.0 {
+            anchors[0].y += s0 * insets.0
+        }
+        if abs(anchors[n - 1].y - anchors[n - 2].y) > insets.1 + 4.0 {
+            anchors[n - 1].y -= s1 * insets.1
+        }
+        return EdgeRoute(
+            curve: RouteMath.curve(anchors).map { screen($0) },
+            tipStart: screen(tipStart),
+            tipEnd: screen(tipEnd),
+            dirStart: screen(Vec2(0, -s0)),
+            dirEnd: screen(Vec2(0, s1)),
+            label: at.map { screen($0) }
+        )
+    }
+
+    private func routeAnchors(_ i: Int, flip: Bool) -> ([Vec2], Vec2?) {
         var path = placed.paths[i]
         if flip { path.reverse() }
         let label = placed.labels[i]
-        let twin = ends.enumerated().contains { (j, pair) in
-            j != i && (pair == (from, to) || pair == (to, from))
-        }
+        let twin = twins[i]
         let labelAt = label.flatMap { l in path.firstIndex(of: l) }
         var anchors = computeAnchors(i, path: path, all: twin, at: nil)
         var at = label
@@ -334,26 +414,7 @@ struct RouteCtx {
                 }
             }
         }
-
-        let n = anchors.count
-        let s0 = ieeeSign(anchors[1].y - anchors[0].y)
-        let s1 = ieeeSign(anchors[n - 1].y - anchors[n - 2].y)
-        let tipStart = anchors[0]
-        let tipEnd = anchors[n - 1]
-        if abs(anchors[1].y - anchors[0].y) > insets.0 + 4.0 {
-            anchors[0].y += s0 * insets.0
-        }
-        if abs(anchors[n - 1].y - anchors[n - 2].y) > insets.1 + 4.0 {
-            anchors[n - 1].y -= s1 * insets.1
-        }
-        return EdgeRoute(
-            curve: RouteMath.curve(anchors).map { screen($0) },
-            tipStart: screen(tipStart),
-            tipEnd: screen(tipEnd),
-            dirStart: screen(Vec2(0, -s0)),
-            dirEnd: screen(Vec2(0, s1)),
-            label: at.map { screen($0) }
-        )
+        return (anchors, at)
     }
 
     private func computeAnchors(_ i: Int, path: [Vec2], all: Bool, at: Int?) -> [Vec2] {
@@ -436,10 +497,25 @@ struct RouteCtx {
         let r0 = portReach(from), r1 = portReach(to)
         var xs = path.dropFirst().dropLast().map(\.x)
         xs.append(contentsOf: [c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1])
+        var xa: [Float] = []
+        var xb: [Float] = []
+        xa.reserveCapacity(min(xs.count, 16))
+        xb.reserveCapacity(min(xs.count, 16))
+        for x in xs {
+            let a = min(max(x, c0 - r0), c0 + r0)
+            if !xa.contains(where: { $0.bitPattern == a.bitPattern }) {
+                xa.append(a)
+            }
+            let b = min(max(x, c1 - r1), c1 + r1)
+            if !xb.contains(where: { $0.bitPattern == b.bitPattern }) {
+                xb.append(b)
+            }
+        }
         var pairs: [(Float, Float)] = []
-        for a in xs {
-            for b in xs {
-                pairs.append((min(max(a, c0 - r0), c0 + r0), min(max(b, c1 - r1), c1 + r1)))
+        pairs.reserveCapacity(xa.count * xb.count)
+        for a in xa {
+            for b in xb {
+                pairs.append((a, b))
             }
         }
         func best(_ input: [(Float, Float)]) -> [Vec2]? {
@@ -484,28 +560,92 @@ struct RouteCtx {
             Vec2(p.x - hw, p.y + hh),
             p,
         ]
-        for v in 0..<real {
+        let rect = (p.x - hw, p.y - hh, p.x + hw, p.y + hh)
+        var nodesOk = true
+        nodeGrid.query(rect) { v in
+            if !nodesOk { return }
             let c = centers[v], s = self.size(v)
             let apart = abs(p.x - c.x) > hw + s.x * 0.5 || abs(p.y - c.y) > hh + s.y * 0.5
             if !apart {
-                if corners.contains(where: { RouteMath.inside(outlines[v], $0) }) { return false }
-                if outlines[v].contains(where: { abs($0.x - p.x) <= hw && abs($0.y - p.y) <= hh }) { return false }
+                let clearCorners = !corners.contains(where: { RouteMath.inside(outlines[v], $0) })
+                let clearOutline = !outlines[v].contains(where: { abs($0.x - p.x) <= hw && abs($0.y - p.y) <= hh })
+                if !(clearCorners && clearOutline) {
+                    nodesOk = false
+                }
             }
         }
-        let rect = (p.x - hw, p.y - hh, p.x + hw, p.y + hh)
-        if placed.clusters.contains(where: { $0 != (0, 0, 0, 0) && RouteMath.straddles(rect, $0) }) {
-            return false
-        }
-        for r in labelBoxes(skip: i) {
-            if !(p.x + hw < r.0 || p.x - hw > r.2 || p.y + hh < r.1 || p.y - hh > r.3) {
-                return false
+        if !nodesOk { return false }
+        var bordersOk = true
+        clusterGrid.query(rect) { idx in
+            let (c, _) = clusterRects[idx]
+            if bordersOk && RouteMath.straddles(rect, placed.clusters[c]) {
+                bordersOk = false
             }
         }
-        return true
+        if !bordersOk { return false }
+        var labelsOk = true
+        labelGrid.query(rect) { idx in
+            let (j, r) = labelRects[idx]
+            if labelsOk && j != i && !(p.x + hw < r.0 || p.x - hw > r.2 || p.y + hh < r.1 || p.y - hh > r.3) {
+                labelsOk = false
+            }
+        }
+        return labelsOk
     }
 }
 
 enum RouteMath {
+    private struct EdgePairKey: Hashable {
+        let lo: Int
+        let hi: Int
+    }
+
+    static func computeTwins(_ ends: [(Int, Int)]) -> [Bool] {
+        var counts: [EdgePairKey: Int] = [:]
+        counts.reserveCapacity(ends.count)
+        for (a, b) in ends {
+            counts[EdgePairKey(lo: min(a, b), hi: max(a, b)), default: 0] += 1
+        }
+        return ends.map { (a, b) in (counts[EdgePairKey(lo: min(a, b), hi: max(a, b))] ?? 0) > 1 }
+    }
+
+    static func cubicSamplesOk(_ a: Vec2, _ b: Vec2, ok: (Vec2) -> Bool) -> Bool {
+        func segOk(_ w0: Vec2, _ w1: Vec2) -> Bool {
+            let steps = Int(max(ceilf(CanvasMath.dist(w0, w1) / 3.0), 1.0))
+            for k in 0..<steps {
+                if !ok(CanvasMath.lerp(w0, w1, Float(k) / Float(steps))) {
+                    return false
+                }
+            }
+            return true
+        }
+        if abs(b.x - a.x) < 0.25 {
+            return segOk(a, b) && ok(b)
+        }
+        let dy = b.y - a.y
+        let c1 = Vec2(a.x, a.y + dy * 0.5)
+        let c2 = Vec2(b.x, b.y - dy * 0.5)
+        let len = CanvasMath.dist(a, c1) + CanvasMath.dist(c1, c2) + CanvasMath.dist(c2, b)
+        let steps = Int(min(max(ceilf(len / 3.0), 8.0), 96.0))
+        var prev = a
+        for s in 1...steps {
+            let t = Float(s) / Float(steps)
+            let u = 1.0 - t
+            let b0 = u * u * u
+            let b1 = 3.0 * u * u * t
+            let b2 = 3.0 * u * t * t
+            let b3 = t * t * t
+            let cur = Vec2(
+                b0 * a.x + b1 * c1.x + b2 * c2.x + b3 * b.x,
+                b0 * a.y + b1 * c1.y + b2 * c2.y + b3 * b.y
+            )
+            if !segOk(prev, cur) {
+                return false
+            }
+            prev = cur
+        }
+        return ok(b)
+    }
     static func cubic(_ a: Vec2, _ b: Vec2) -> [Vec2] {
         let dy = b.y - a.y
         if abs(b.x - a.x) < 0.25 { return [a, b] }

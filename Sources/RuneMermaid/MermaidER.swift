@@ -36,7 +36,8 @@ enum ErParser {
         var open: Int?
         var styles = StyleSheet()
         var attrs = 0
-        var isOver = false
+        var maxItems: Int = MermaidLimits.maxItems
+        var parseLimit: ParseFail? = nil
 
         func mark() -> Mark {
             Mark(entities: d.entities.count, edges: d.edges.count)
@@ -52,17 +53,22 @@ enum ErParser {
             ids = ids.filter { $0.value < mark.entities }
         }
 
-        func isOverLimit() -> Bool { isOver }
+        func limit() -> ParseFail? { parseLimit }
 
         mutating func readStatement(_ s: String) -> Bool {
             statement(s)
         }
 
         mutating func budget() -> Bool {
-            if d.entities.count + d.edges.count >= MermaidLimits.maxItems || attrs > MermaidLimits.maxItems * 4 {
-                isOver = true
+            if parseLimit == nil {
+                let maxAttrs = saturatingMul(maxItems, 4)
+                if d.entities.count + d.edges.count >= maxItems {
+                    parseLimit = .itemLimit(limit: maxItems, kind: "items")
+                } else if attrs > maxAttrs {
+                    parseLimit = .itemLimit(limit: maxAttrs, kind: "attributes")
+                }
             }
-            return !isOver
+            return parseLimit == nil
         }
 
         mutating func statement(_ s: String) -> Bool {
@@ -224,20 +230,23 @@ enum ErParser {
         }
     }
 
-    static func parse(_ header: String, _ body: [String]) -> ErDiagram? {
-        var p = Parser()
+    static func parse(_ header: SourceLine, _ body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<ErDiagram, ParseFail> {
+        var p = Parser(maxItems: maxItems)
         var reader = LenientReader()
         for line in [header] + body {
-            for stmt in statements(line) {
-                if !reader.read(&p, statement: stmt) {
-                    return nil
+            for stmt in statements(line.text) {
+                if case let .failure(fail) = reader.read(&p, line: line.line, statement: stmt) {
+                    return .failure(fail)
                 }
             }
         }
         for (id, idx) in p.ids {
             p.d.entities[idx].style = p.styles.get(id)
         }
-        return p.d.entities.isEmpty ? nil : p.d
+        if p.d.entities.isEmpty {
+            return .failure(reader.intoNoItems())
+        }
+        return .success(p.d)
     }
 
     private static func validId(_ s: String) -> Bool {
@@ -330,8 +339,17 @@ enum ErParser {
         return (String(t[..<ws]), String(t[ws...]))
     }
 
-    private static func lastToken(_ s: String) -> (String, String)? {
-        let t = s.trimmingCharacters(in: .whitespaces)
+    static func lastToken(_ s: String) -> (String, String)? {
+        var end = s.endIndex
+        while end > s.startIndex {
+            let prev = s.index(before: end)
+            if s[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        let t = s[..<end]
         if t.hasSuffix("\"") {
             let withoutEnd = t.dropLast()
             guard let startQ = withoutEnd.lastIndex(of: "\"") else { return nil }
@@ -413,11 +431,8 @@ enum ErDrawer {
         paint: MermaidTheme,
         hover: (MermaidHover, Color)? = nil
     ) -> MermaidScene? {
-        var headFont = paint.font
-        headFont.weight = 600.0
-        var rowFont = paint.font
-        rowFont.size = paint.font.size - 1.0
-        rowFont.lineHeight = paint.font.resolvedLineHeight - 2.0
+        let headFont = MermaidChart.bold(paint.font)
+        let rowFont = MermaidChart.small(paint)
 
         let nodes: [DrawNode] = d.entities.map { e in
             let name = measureWrap(e.label, font: headFont, maxWidth: 220.0)

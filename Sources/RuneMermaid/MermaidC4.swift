@@ -54,16 +54,22 @@ enum C4Parser {
 
     private static let spacing = LayeredLayout.Spacing(node: 44.0, rank: 64.0, cluster: 20.0)
 
-    static func parse(header: String, body: [String]) -> C4Diagram? {
+    static func parse(header: String, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<C4Diagram, ParseFail> {
         let dynamic = header == "C4Dynamic"
         var d = C4Diagram()
         var ids: [String: Int] = [:]
         var rels: [Rel] = []
         var stack: [Int] = []
+        var skipped = Skipped()
 
-        for l in body {
+        for line in body {
+            let l = line.text
             if l.hasPrefix("}") {
-                if !stack.isEmpty { stack.removeLast() }
+                if stack.isEmpty {
+                    skipped.record(line: line.line, statement: l)
+                } else {
+                    stack.removeLast()
+                }
                 continue
             }
             if let rest = word(l, "title") {
@@ -73,13 +79,18 @@ enum C4Parser {
             }
             guard let open = l.firstIndex(of: "("),
                   let close = l.lastIndex(of: ")"),
-                  open < close else { continue }
+                  open < close else {
+                skipped.record(line: line.line, statement: l)
+                continue
+            }
             let name = String(l[..<open]).trimmingCharacters(in: .whitespaces)
             let (args, named) = parseArgs(String(l[l.index(after: open)..<close]))
             func arg(_ i: Int) -> String { i < args.count ? args[i] : "" }
 
             if let kind = parseBoundary(name) {
-                if stack.count >= MermaidLimits.maxDepth { return nil }
+                if stack.count >= MermaidLimits.maxDepth {
+                    return .failure(.depthLimit(MermaidLimits.maxDepth))
+                }
                 let ty: String?
                 if args.count > 2 && !args[2].isEmpty {
                     ty = args[2]
@@ -93,7 +104,10 @@ enum C4Parser {
                     stack.append(d.boundaries.count - 1)
                 }
             } else if let (base, store, external) = parseElement(name) {
-                guard let alias = args.first, !alias.isEmpty else { continue }
+                guard let alias = args.first, !alias.isEmpty else {
+                    skipped.record(line: line.line, statement: l)
+                    continue
+                }
                 var (techn, descr) = (base == .container || base == .component) ? (arg(2), arg(3)) : ("", arg(2))
                 techn = named["techn"] ?? techn
                 descr = named["descr"] ?? descr
@@ -112,10 +126,12 @@ enum C4Parser {
                 func get(_ i: Int) -> String { i < a.count ? a[i] : "" }
                 let techn = named["techn"] ?? get(3)
                 rels.append(Rel(from: get(0), to: get(1), label: get(2), techn: techn, both: both, way: way))
+            } else if !name.hasPrefix("Update") {
+                skipped.record(line: line.line, statement: l)
             }
 
-            if d.elements.count + d.boundaries.count + rels.count > MermaidLimits.maxItems {
-                return nil
+            if d.elements.count + d.boundaries.count + rels.count > maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
             }
         }
 
@@ -147,7 +163,10 @@ enum C4Parser {
                 onCluster: (nil, nil)
             ))
         }
-        return d.elements.isEmpty ? nil : d
+        if d.elements.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(d)
     }
 
     private static func parseArgs(_ s: String) -> ([String], [String: String]) {

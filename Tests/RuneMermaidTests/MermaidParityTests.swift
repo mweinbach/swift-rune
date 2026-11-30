@@ -1157,7 +1157,7 @@ struct MermaidParityTests {
                     let b = boxes
                         .filter { $0.0 <= r.0 && $0.2 >= r.2 && $0.1 <= r.1 && $0.3 >= r.3 }
                         .min { ($0.2 - $0.0) < ($1.2 - $1.0) }!
-                    #expect(abs((b.0 + b.2) / 2.0 - (r.0 + r.2) / 2.0) < 0.5)
+                    #expect(r.0 >= b.0 + 11.5 && r.1 <= b.1 + 8.0)
                     let band = (b.0, b.1, b.2, r.3)
                     for n in c.labels where !titles.contains(n.text) {
                         let o = rect(n)
@@ -1265,6 +1265,101 @@ struct MermaidParityTests {
         for x: Float in [-1.0, -0.01, -0.0, 0.0, 0.003_130_8, 0.040_45, 0.5, 1.0, 1.5] {
             #expect(InkFlattener.enc(x).bitPattern == refEnc(x).bitPattern, "enc \(x)")
             #expect(InkFlattener.dec(x).bitPattern == refDec(x).bitPattern, "dec \(x)")
+        }
+    }
+
+    @Test("chained subgraphs sit one after another along flow without straddling")
+    func chainedSubgraphsSitOneAfterAnother() {
+        let packages = """
+        flowchart LR
+          subgraph Server["packages/server"]
+            WD["workerd.ts"]
+          end
+          subgraph Env["packages/core/src/environment"]
+            EH["host.ts ★"]
+            EV["environment.ts (available)"]
+            EL["local.ts + files.ts (stream, realpath)"]
+          end
+          subgraph Consumers["packages/core/src"]
+            FS["filesystem.ts (unified read)"]
+            LP["location + project + worktree"]
+            VM["vcs + mcp/pool"]
+          end
+          WD -->|"unavailableLayer"| EH
+          EH --> LP
+          EH --> VM
+          EV --> FS
+          EL --> FS
+        """
+
+        func bounds(_ pts: [Vec2]) -> (Float, Float, Float, Float) {
+            var x0 = Float.greatestFiniteMagnitude, y0 = Float.greatestFiniteMagnitude
+            var x1 = -Float.greatestFiniteMagnitude, y1 = -Float.greatestFiniteMagnitude
+            for p in pts {
+                x0 = min(x0, p.x); y0 = min(y0, p.y)
+                x1 = max(x1, p.x); y1 = max(y1, p.y)
+            }
+            return (x0, y0, x1, y1)
+        }
+        func rect(_ l: CanvasLabel) -> (Float, Float, Float, Float) {
+            (l.at.x, l.at.y, l.at.x + l.size.x, l.at.y + l.size.y)
+        }
+        func hits(_ a: Vec2, _ b: Vec2, _ r: (Float, Float, Float, Float)) -> Bool {
+            var t0: Float = 0.0, t1: Float = 1.0
+            let dx = b.x - a.x, dy = b.y - a.y
+            for (p, q) in [(-dx, a.x - r.0), (dx, r.2 - a.x), (-dy, a.y - r.1), (dy, r.3 - a.y)] {
+                if abs(p) < 1e-6 { if q < 0 { return false } }
+                else {
+                    let t = q / p
+                    if p < 0 { t0 = max(t0, t) } else { t1 = min(t1, t) }
+                    if t0 > t1 { return false }
+                }
+            }
+            return true
+        }
+
+        for width: Float in [680.0, 4000.0] {
+            var paint = MermaidTheme.neutral(dark: true)
+            paint.maxWidth = width
+            guard case let .flowchart(f)? = MermaidParser.parse(packages) else {
+                Issue.record("packages flowchart failed to parse")
+                return
+            }
+            let c = FlowchartParser.drawCanvas(f, paint: paint, hover: nil)!
+            let boxes: [(Float, Float, Float, Float)] = c.ops.compactMap { op in
+                if case let .fill(pts, col) = op, col == paint.clusterFill {
+                    return bounds(pts)
+                }
+                return nil
+            }
+            #expect(boxes.count == 3)
+            let vertical = c.turned
+            for i in 0..<(boxes.count - 1) {
+                let endPrev = vertical ? boxes[i].3 : boxes[i].2
+                let startNext = vertical ? boxes[i + 1].1 : boxes[i + 1].0
+                #expect(endPrev < startNext, "subgraph \(i) ends before \(i + 1) begins at width \(width)")
+            }
+            let envTargets = ["host.ts ★", "environment.ts (available)", "local.ts + files.ts (stream, realpath)"]
+            let envCoords: [Float] = envTargets.map { target in
+                let lbl = c.labels.first { $0.text.replacingOccurrences(of: "\n", with: " ") == target }!
+                return vertical ? (lbl.at.y + lbl.size.y * 0.5) : (lbl.at.x + lbl.size.x * 0.5)
+            }
+            for x in envCoords {
+                #expect(abs(x - envCoords[0]) < 1.0, "environment members share a rank at width \(width): \(envCoords)")
+            }
+            let lines: [[Vec2]] = c.ops.compactMap { op in
+                if case let .stroke(pts, closed, _, _, _) = op, !closed { return pts }
+                return nil
+            }
+            for t in ["packages/server", "packages/core/src/environment", "packages/core/src"] {
+                let lbl = c.labels.first { $0.text == t }!
+                let r = rect(lbl)
+                for pts in lines where pts.count >= 2 {
+                    for k in 0..<(pts.count - 1) {
+                        #expect(!hits(pts[k], pts[k + 1], r), "edge crosses \(t) at width \(width)")
+                    }
+                }
+            }
         }
     }
 }

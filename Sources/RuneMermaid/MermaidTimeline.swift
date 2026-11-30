@@ -20,11 +20,13 @@ enum TimelineParser {
     private static let padX: Float = 10.0
     private static let padY: Float = 7.0
 
-    static func parse(header: String, body: [String]) -> TimelineDiagram? {
+    static func parse(header: String, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<TimelineDiagram, ParseFail> {
         let h = header.trimmingCharacters(in: .whitespaces)
         var t = TimelineDiagram(down: h == "TD" || h == "TB")
         var items = 0
-        for l in body {
+        var skipped = Skipped()
+        for line in body {
+            let l = line.text
             if let rest = word(l, "title") {
                 let s = clean(rest)
                 t.title = s.isEmpty ? nil : s
@@ -42,17 +44,24 @@ enum TimelineParser {
             let time = parts.isEmpty ? "" : parts.removeFirst()
             let events = parts.filter { !$0.isEmpty }
             items += events.count + (time.isEmpty ? 0 : 1)
-            if items > MermaidLimits.maxItems { return nil }
+            if items > maxItems {
+                return .failure(.itemLimit(limit: maxItems, kind: "items"))
+            }
             if time.isEmpty {
                 if !t.periods.isEmpty {
                     t.periods[t.periods.count - 1].events.append(contentsOf: events)
+                } else {
+                    skipped.record(line: line.line, statement: l)
                 }
                 continue
             }
             let section = t.sections.isEmpty ? nil : (t.sections.count - 1)
             t.periods.append(TimelinePeriod(time: time, events: events, section: section))
         }
-        return t.periods.isEmpty ? nil : t
+        if t.periods.isEmpty {
+            return .failure(skipped.intoNoItems())
+        }
+        return .success(t)
     }
 
     private static func periodHue(_ t: TimelineDiagram, _ i: Int) -> Float {
