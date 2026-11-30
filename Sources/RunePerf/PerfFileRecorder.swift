@@ -217,6 +217,9 @@ public final class PerfFileRecorder: @unchecked Sendable {
     public static let checkEverySeconds: TimeInterval = 2.0
     public static let memoryLogIntervalMs: UInt64 = 30_000
     public static let maxBufferedMemoryLines = 20
+    /// Log lines held at most while a burst goes on: a full backlog is written then, so a burst
+    /// that never goes quiet holds bounded memory and still reaches the log (`MAX_LINES`).
+    public static let maxBufferedLogLines = 256
     public static let incidentSlots = 16
     /// How long the recorder waits with nothing to write before `PerfConfig.onIdle(_:)` runs (`IDLE`).
     public static let idleSeconds: TimeInterval = 10.0
@@ -227,51 +230,73 @@ public final class PerfFileRecorder: @unchecked Sendable {
     private init() {}
     #else
     final class SharedHealth: @unchecked Sendable {
-        let lock = NSLock()
+        private let condition = NSCondition()
         var dropped: UInt64 = 0
         var errors: UInt64 = 0
         var stop: Bool = false
 
         func incrementDropped() {
-            lock.lock()
+            condition.lock()
             dropped += 1
-            lock.unlock()
+            condition.unlock()
         }
 
         func incrementErrors() -> UInt64 {
-            lock.lock()
+            condition.lock()
             errors += 1
             let v = errors
-            lock.unlock()
+            condition.unlock()
             return v
         }
 
         func setStop() {
-            lock.lock()
+            condition.lock()
             stop = true
-            lock.unlock()
+            condition.broadcast()
+            condition.unlock()
+        }
+
+        /// Wakes any thread parked in `waitUntilStopped(timeout:)` (matching `Recorder::wake`).
+        func wake() {
+            condition.lock()
+            condition.broadcast()
+            condition.unlock()
+        }
+
+        /// Parks until `timeout` elapses or `setStop()` wakes the waiter. Returns `true` if stopped.
+        func waitUntilStopped(timeout: TimeInterval) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            if stop { return true }
+            let deadline = Date().addingTimeInterval(timeout)
+            while !stop {
+                if !condition.wait(until: deadline) {
+                    break
+                }
+            }
+            return stop
         }
 
         var isStopped: Bool {
-            lock.lock()
-            defer { lock.unlock() }
+            condition.lock()
+            defer { condition.unlock() }
             return stop
         }
 
         var droppedCount: UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
+            condition.lock()
+            defer { condition.unlock() }
             return dropped
         }
 
         var errorCount: UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
+            condition.lock()
+            defer { condition.unlock() }
             return errors
         }
     }
 
-    fileprivate final class BoundedSampleQueue: @unchecked Sendable {
+    internal final class BoundedSampleQueue: @unchecked Sendable {
         private let condition = NSCondition()
         private var buffer: [FrameSample] = []
         private var closed = false
@@ -340,7 +365,7 @@ public final class PerfFileRecorder: @unchecked Sendable {
     private let stateLock = NSLock()
     private var shutDown = false
 
-    private init(
+    internal init(
         startNanos: UInt64,
         queue: BoundedSampleQueue,
         health: SharedHealth,
@@ -448,9 +473,7 @@ public final class PerfFileRecorder: @unchecked Sendable {
             defer { closeFileLock(fd) }
 
             while try !tryLock(fd) {
-                if health.isStopped { return }
-                Thread.sleep(forTimeInterval: 0.1)
-                if health.isStopped { return }
+                if health.waitUntilStopped(timeout: 0.1) { return }
             }
 
             let writer = PerfStoreWriter(config: config, startNanos: startNanos, health: health)
@@ -645,6 +668,10 @@ final class PerfStoreWriter {
     private(set) var flushDue: Date?
     private(set) var wroteAnything = false
 
+    internal var pendingLineCount: Int {
+        lines.count
+    }
+
     private final class HookGate: @unchecked Sendable {
         let lock = NSLock()
         var inFlightCount = 0
@@ -690,6 +717,9 @@ final class PerfStoreWriter {
                 "frame": Self.sampleDictionary(sample),
             ])
             flushDue = Date().addingTimeInterval(config.quietFlushDelaySeconds)
+            if lines.count >= PerfFileRecorder.maxBufferedLogLines {
+                flush()
+            }
         }
         let recent = stats.recentFrames
         if let incident = detector.detectFrame(

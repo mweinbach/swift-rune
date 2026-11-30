@@ -15,6 +15,19 @@ final class NativeWindowsNotifications: NotificationBackend, @unchecked Sendable
     var isAvailable: Bool { lock.withLock { $0.identity != nil } }
     var isAppFocused: Bool { rune_notify_win_focused() != 0 }
 
+    func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        guard let app = lock.withLock({ $0.identity?.id }) else {
+            completion(.unavailable)
+            return
+        }
+        let raw = app.withCString(encodedAs: UTF16.self) { rune_notify_windows_setting($0) }
+        completion(WindowsToastContent.permission(fromNotificationSetting: raw))
+    }
+
+    func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        permission(completion)
+    }
+
     func register(_ identity: NotificationIdentity) -> Result<Void, NotificationError> {
         configure(identity, write: true)
     }

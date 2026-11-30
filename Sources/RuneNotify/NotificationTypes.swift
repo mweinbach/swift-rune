@@ -6,6 +6,67 @@ public enum RuneNotifyConstants {
     public static let actionKey = "rune.action"
     /// User-info key prefix carrying text entered into a reply action.
     public static let inputPrefix = "rune.input."
+    /// User-info key carrying the XDG activation token on Linux (`Click::activation_token`).
+    public static let activationTokenKey = "rune.activation_token"
+}
+
+/// Whether the system allows this app to deliver notifications (`rune_notify::Permission`).
+public enum NotificationPermission: String, Sendable, Equatable, Hashable, CaseIterable {
+    /// Notifications are allowed (macOS `Authorized` / `Ephemeral`, Windows `Enabled`, Linux
+    /// with an active notification backend).
+    case allowed
+    /// Notifications are allowed quietly, delivered to Notification Center without banners or
+    /// sound (macOS `Provisional`).
+    case provisional
+    /// The user has not been asked yet (macOS `NotDetermined`); call `requestPermission` to
+    /// ask without posting a notification.
+    case notDetermined
+    /// Notifications are turned off (macOS `Denied`; Windows `DisabledForApplication`,
+    /// `DisabledForUser`, `DisabledByGroupPolicy`, or `DisabledByManifest`).
+    case denied
+    /// This process cannot check or post notifications (not a `.app` bundle on macOS, not
+    /// registered or adopted on Windows, no notification server on Linux, or an unsupported
+    /// platform).
+    case unavailable
+
+    /// Whether notifications can be delivered (`.allowed` or `.provisional`).
+    public var isAllowed: Bool {
+        switch self {
+        case .allowed, .provisional:
+            return true
+        case .notDetermined, .denied, .unavailable:
+            return false
+        }
+    }
+
+    /// Maps Apple's `UNAuthorizationStatus` raw value (`NSInteger`) to `NotificationPermission`.
+    public static func fromUNAuthorizationStatus(_ status: Int) -> NotificationPermission {
+        switch status {
+        case 0:
+            return .notDetermined
+        case 1:
+            return .denied
+        case 2, 4:
+            return .allowed
+        case 3:
+            return .provisional
+        default:
+            return .unavailable
+        }
+    }
+
+    /// Maps WinRT `Windows.UI.Notifications.NotificationSetting` raw value (`Int32`) to
+    /// `NotificationPermission`.
+    public static func fromWindowsNotificationSetting(_ setting: Int32) -> NotificationPermission {
+        switch setting {
+        case 0:
+            return .allowed
+        case 1, 2, 3, 4:
+            return .denied
+        default:
+            return .unavailable
+        }
+    }
 }
 
 /// Interactive action attached to a notification.
@@ -143,6 +204,26 @@ public struct Notification: Sendable, Equatable, Hashable {
         return copy
     }
 
+    /// Whether the notification plays the system's default notification sound. Silent by default (`false`).
+    ///
+    /// - Linux: outside Flatpak (`org.freedesktop.Notifications`), `false` sends
+    ///   `suppress-sound: true` and `true` sends `sound-name: "message-new-instant"`. Inside
+    ///   Flatpak (`org.freedesktop.portal.Notification`), portal v2+ sends `sound: "silent"` or
+    ///   `sound: "default"`; portal v1 ignores it.
+    /// - Windows: `false` emits `<audio silent="true"/>`; `true` uses the system toast sound.
+    /// - macOS: `false` stays silent; `true` requests sound authorization and plays the default
+    ///   notification sound.
+    public func sound(_ enabled: Bool) -> Notification {
+        var copy = self
+        copy.sound = enabled ? .default : .none
+        return copy
+    }
+
+    /// Whether this notification is configured to play a sound (`sound != .none`).
+    public var isSoundEnabled: Bool {
+        sound != .none
+    }
+
     public func urgency(_ urgency: NotificationUrgency) -> Notification {
         var copy = self
         copy.urgency = urgency
@@ -186,6 +267,13 @@ public struct NotificationClick: Sendable, Equatable {
     public func input(for id: String) -> String? {
         let targetKey = RuneNotifyConstants.inputPrefix + id
         return info.first(where: { $0.0 == targetKey })?.1
+    }
+
+    /// Linux: the XDG activation token the notification server sent with the click, for the app
+    /// to raise its window with (on Wayland, a window can't take focus without one). `nil`
+    /// elsewhere, or from a server that sends none.
+    public var activationToken: String? {
+        self.get(RuneNotifyConstants.activationTokenKey)
     }
 }
 

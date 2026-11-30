@@ -75,6 +75,11 @@ enum WindowsToastContent {
         return raw.count < 16 ? String(repeating: "0", count: 16 - raw.count) + raw : raw
     }
 
+    /// Maps WinRT `Windows.UI.Notifications.NotificationSetting` raw value to `NotificationPermission`.
+    static func permission(fromNotificationSetting setting: Int32) -> NotificationPermission {
+        NotificationPermission.fromWindowsNotificationSetting(setting)
+    }
+
     static func validScheme(_ scheme: String) -> String? {
         guard (2...255).contains(scheme.utf8.count), let first = scheme.first, first.isASCII, first.isLetter,
               scheme.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+-.".contains($0)) }) else { return nil }

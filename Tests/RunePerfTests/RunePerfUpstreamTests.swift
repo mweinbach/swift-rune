@@ -857,4 +857,127 @@ struct RunePerfUpstreamTests {
             #expect(calls.withLock { $0 } == 0)
         }
     }
+
+    private static func loggedFrameCount(in directory: URL) throws -> Int {
+        var total = 0
+        for name in ["perf.log.1", "perf.log"] {
+            let url = directory.appendingPathComponent(name)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            for line in text.split(separator: "\n") {
+                let obj = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+                if (obj["kind"] as? String) == "frame" {
+                    total += 1
+                }
+            }
+        }
+        return total
+    }
+
+    @Test func aShortBurstWaitsForQuietAndWritesOnce() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("runeperf-short-burst-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let config = PerfConfig(directory: dir, app: "fixture")
+        let health = PerfFileRecorder.SharedHealth()
+        let writer = PerfStoreWriter(
+            config: config,
+            startNanos: DispatchTime.now().uptimeNanoseconds,
+            health: health
+        )
+        for n: UInt64 in 0..<40 {
+            writer.accept(FrameSample(
+                window: 0,
+                seq: n * 100,
+                outcome: .drawn,
+                updateMs: 300.0,
+                renderMs: 1.0,
+                timestampMs: n * 100
+            ))
+        }
+        #expect(writer.pendingLineCount == 40)
+        #expect(writer.flushDue != nil)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("perf.log").path))
+        writer.flush()
+        #expect(try Self.loggedFrameCount(in: dir) == 40)
+    }
+
+    @Test func aSustainedBurstHoldsABoundedBacklogAndLosesNoLine() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("runeperf-sustained-burst-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let config = PerfConfig(directory: dir, app: "fixture")
+        let health = PerfFileRecorder.SharedHealth()
+        let writer = PerfStoreWriter(
+            config: config,
+            startNanos: DispatchTime.now().uptimeNanoseconds,
+            health: health
+        )
+        let maxLines = PerfFileRecorder.maxBufferedLogLines
+        let total = maxLines * 3 + 5
+        for k in 0..<total {
+            let atMs = UInt64(k) * 100
+            writer.accept(FrameSample(
+                window: 0,
+                seq: atMs,
+                outcome: .drawn,
+                updateMs: 300.0,
+                renderMs: 1.0,
+                timestampMs: atMs
+            ))
+            #expect(writer.pendingLineCount < maxLines, "\(writer.pendingLineCount) lines held after \(k) frames")
+        }
+        #expect(try Self.loggedFrameCount(in: dir) == maxLines * 3)
+        #expect(writer.flushDue != nil)
+        writer.flush()
+        #expect(try Self.loggedFrameCount(in: dir) == total)
+        #expect(health.errorCount == 0)
+    }
+
+    @Test func shutdownAndDropWakeAParkedWorker() {
+        for shut in [true, false] {
+            let health = PerfFileRecorder.SharedHealth()
+            let queue = PerfFileRecorder.BoundedSampleQueue(capacity: PerfFileRecorder.queueCapacity)
+            let doneSem = DispatchSemaphore(value: 0)
+            let goneSem = DispatchSemaphore(value: 0)
+
+            // Parks as the wait for another owner's lock does, for far longer than the test runs.
+            let worker = Thread {
+                defer { doneSem.signal() }
+                while !health.isStopped {
+                    _ = health.waitUntilStopped(timeout: 3600)
+                }
+                goneSem.signal()
+            }
+            worker.start()
+
+            let holder = PortableLock<PerfFileRecorder?>(initialState: PerfFileRecorder(
+                startNanos: DispatchTime.now().uptimeNanoseconds,
+                queue: queue,
+                health: health,
+                doneSemaphore: doneSem
+            ))
+            let stopperDone = DispatchSemaphore(value: 0)
+            let stopper = Thread {
+                defer { stopperDone.signal() }
+                var owned = holder.withLock { slot -> PerfFileRecorder? in
+                    let r = slot
+                    slot = nil
+                    return r
+                }
+                if shut {
+                    owned?.shutdown()
+                } else {
+                    // Dropping the sole reference invokes `deinit`, which stops & wakes the worker.
+                    owned = nil
+                }
+            }
+            stopper.start()
+            #expect(goneSem.wait(timeout: .now() + 30) == .success, "shut \(shut): the worker still sleeps")
+            #expect(stopperDone.wait(timeout: .now() + 30) == .success)
+        }
+    }
 }

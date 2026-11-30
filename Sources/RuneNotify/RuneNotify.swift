@@ -18,6 +18,36 @@ public final class NotificationService: Sendable {
         backend.isAppFocused
     }
 
+    /// Reads the system's notification permission for this app without prompting the user or
+    /// posting a notification (`rune_notify::permission`).
+    public func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        backend.permission(completion)
+    }
+
+    /// Async convenience wrapper around `permission(_:)`.
+    public func permission() async -> NotificationPermission {
+        await withCheckedContinuation { continuation in
+            backend.permission { status in
+                continuation.resume(returning: status)
+            }
+        }
+    }
+
+    /// Asks the user for notification permission without posting a notification
+    /// (`rune_notify::request_permission`).
+    public func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        backend.requestPermission(completion)
+    }
+
+    /// Async convenience wrapper around `requestPermission(_:)`.
+    public func requestPermission() async -> NotificationPermission {
+        await withCheckedContinuation { continuation in
+            backend.requestPermission { status in
+                continuation.resume(returning: status)
+            }
+        }
+    }
+
     /// Registers an application identity (no-op on Apple platforms where identity comes from the bundle).
     public func register(_ identity: NotificationIdentity) {
         _ = backend.register(identity)
@@ -85,10 +115,27 @@ public final class NotificationService: Sendable {
 
 /// Top-level convenience namespace matching upstream `rune-notify`.
 public enum RuneNotify {
+    public typealias Permission = NotificationPermission
     public static let shared = NotificationService(backend: PlatformDefaultNotificationBackend.shared)
 
     public static var isAvailable: Bool { shared.isAvailable }
     public static var isAppFocused: Bool { shared.isAppFocused }
+
+    public static func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        shared.permission(completion)
+    }
+
+    public static func permission() async -> NotificationPermission {
+        await shared.permission()
+    }
+
+    public static func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        shared.requestPermission(completion)
+    }
+
+    public static func requestPermission() async -> NotificationPermission {
+        await shared.requestPermission()
+    }
 
     public static func register(_ identity: NotificationIdentity) {
         shared.register(identity)

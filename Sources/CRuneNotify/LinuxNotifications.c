@@ -1,18 +1,27 @@
 #include "CRuneNotify.h"
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <gio/gio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define SERVICE "org.freedesktop.Notifications"
 #define OBJECT_PATH "/org/freedesktop/Notifications"
+#define PORTAL_SERVICE "org.freedesktop.portal.Desktop"
+#define PORTAL_PATH "/org/freedesktop/portal/desktop"
+#define PORTAL_INTERFACE "org.freedesktop.portal.Notification"
+#define PROBE_TIMEOUT_MS 2000
 #define TIMEOUT_MS 3000
+#define RPC_TIMEOUT_MS 5000
 
 struct RuneNotifyLinux {
     GDBusConnection *bus;
     GMainContext *context;
     GMainLoop *loop;
     GThread *thread;
-    guint signal_subscription, owner_subscription;
+    guint signal_subscription, owner_subscription, portal_subscription;
+    int portal;
+    uint32_t portal_version;
     RuneNotifyLinuxEvent event;
 };
 
@@ -22,6 +31,63 @@ struct RuneNotifyLinuxMessage {
     GPtrArray *actions;
     char *reply_placeholder, *reply_label;
 };
+
+static int is_flatpak(void) {
+    const char *id = getenv("FLATPAK_ID");
+    if (id && *id) return 1;
+    return access("/.flatpak-info", F_OK) == 0;
+}
+
+static uint32_t probe_portal_version(GDBusConnection *bus) {
+    GVariant *reply = g_dbus_connection_call_sync(bus, PORTAL_SERVICE, PORTAL_PATH,
+        "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", PORTAL_INTERFACE, "version"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, PROBE_TIMEOUT_MS, NULL, NULL);
+    if (!reply) return 0;
+    GVariant *boxed = NULL;
+    g_variant_get(reply, "(v)", &boxed);
+    uint32_t version = 0;
+    if (boxed && g_variant_is_of_type(boxed, G_VARIANT_TYPE_UINT32))
+        version = g_variant_get_uint32(boxed);
+    if (boxed) g_variant_unref(boxed);
+    g_variant_unref(reply);
+    return version;
+}
+
+static void portal_signal_received(GDBusConnection *bus, const gchar *sender, const gchar *path,
+                                   const gchar *interface, const gchar *name, GVariant *parameters,
+                                   gpointer user_data) {
+    RuneNotifyLinux *client = user_data;
+    (void)bus; (void)sender; (void)path; (void)interface;
+    if (strcmp(name, "ActionInvoked") != 0 ||
+        !g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ssav)")))
+        return;
+    const char *id = NULL;
+    const char *action = NULL;
+    GVariant *params = NULL;
+    g_variant_get(parameters, "(&s&s@av)", &id, &action, &params);
+    if (params) {
+        GVariantIter iter;
+        GVariant *elem = NULL;
+        g_variant_iter_init(&iter, params);
+        while ((elem = g_variant_iter_next_value(&iter))) {
+            GVariant *unboxed = g_variant_get_variant(elem);
+            if (unboxed && g_variant_is_of_type(unboxed, G_VARIANT_TYPE_VARDICT)) {
+                const char *token = NULL;
+                if (g_variant_lookup(unboxed, "activation-token", "&s", &token) && token && *token) {
+                    client->event(client, RUNE_NOTIFY_PORTAL_TOKEN, id, 0, token);
+                    g_variant_unref(unboxed);
+                    g_variant_unref(elem);
+                    break;
+                }
+            }
+            if (unboxed) g_variant_unref(unboxed);
+            g_variant_unref(elem);
+        }
+        g_variant_unref(params);
+    }
+    client->event(client, RUNE_NOTIFY_PORTAL_ACTION, id, 0, action);
+}
 
 static void signal_received(GDBusConnection *bus, const gchar *sender, const gchar *path,
                             const gchar *interface, const gchar *name, GVariant *parameters,
@@ -56,8 +122,12 @@ static gpointer run_signals(gpointer data) {
     RuneNotifyLinux *client = data;
     g_main_context_push_thread_default(client->context);
     g_main_loop_run(client->loop);
-    g_dbus_connection_signal_unsubscribe(client->bus, client->signal_subscription);
-    g_dbus_connection_signal_unsubscribe(client->bus, client->owner_subscription);
+    if (client->portal_subscription)
+        g_dbus_connection_signal_unsubscribe(client->bus, client->portal_subscription);
+    if (client->signal_subscription)
+        g_dbus_connection_signal_unsubscribe(client->bus, client->signal_subscription);
+    if (client->owner_subscription)
+        g_dbus_connection_signal_unsubscribe(client->bus, client->owner_subscription);
     g_main_context_pop_thread_default(client->context);
     return NULL;
 }
@@ -73,16 +143,29 @@ RuneNotifyLinux *rune_notify_linux_connect(RuneNotifyLinuxEvent event) {
     RuneNotifyLinux *client = g_new0(RuneNotifyLinux, 1);
     client->bus = bus;
     client->event = event;
+    if (is_flatpak()) {
+        uint32_t version = probe_portal_version(bus);
+        if (version > 0) {
+            client->portal = 1;
+            client->portal_version = version;
+        }
+    }
     client->context = g_main_context_new();
     client->loop = g_main_loop_new(client->context, FALSE);
     /* Bind subscriptions to this process's own context. RuneNotify also works in
        command-line clients that have no GTK or SDL event loop. */
     g_main_context_push_thread_default(client->context);
-    client->signal_subscription = g_dbus_connection_signal_subscribe(bus, SERVICE, SERVICE,
-        NULL, OBJECT_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, signal_received, client, NULL);
-    client->owner_subscription = g_dbus_connection_signal_subscribe(bus, "org.freedesktop.DBus",
-        "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", SERVICE,
-        G_DBUS_SIGNAL_FLAGS_NONE, signal_received, client, NULL);
+    if (client->portal) {
+        client->portal_subscription = g_dbus_connection_signal_subscribe(bus, PORTAL_SERVICE,
+            PORTAL_INTERFACE, "ActionInvoked", PORTAL_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+            portal_signal_received, client, NULL);
+    } else {
+        client->signal_subscription = g_dbus_connection_signal_subscribe(bus, SERVICE, SERVICE,
+            NULL, OBJECT_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, signal_received, client, NULL);
+        client->owner_subscription = g_dbus_connection_signal_subscribe(bus, "org.freedesktop.DBus",
+            "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", SERVICE,
+            G_DBUS_SIGNAL_FLAGS_NONE, signal_received, client, NULL);
+    }
     g_main_context_pop_thread_default(client->context);
     client->thread = g_thread_new("rune-notifications", run_signals, client);
     return client;
@@ -126,7 +209,17 @@ int rune_notify_linux_connected(RuneNotifyLinux *client) {
     return client && !g_dbus_connection_is_closed(client->bus);
 }
 
+int rune_notify_linux_is_portal(RuneNotifyLinux *client) {
+    return client ? client->portal : 0;
+}
+
+uint32_t rune_notify_linux_portal_version(RuneNotifyLinux *client) {
+    return client ? client->portal_version : 0;
+}
+
 int rune_notify_linux_available(RuneNotifyLinux *client) {
+    if (!client || g_dbus_connection_is_closed(client->bus)) return 0;
+    if (client->portal) return client->portal_version > 0 ? 1 : 0;
     GDBusMessage *reply = capabilities(client);
     if (!reply) return 0;
     g_object_unref(reply);
@@ -203,6 +296,52 @@ int rune_notify_linux_remove(RuneNotifyLinux *client, const char *owner, uint32_
     GVariant *reply = g_dbus_connection_call_sync(client->bus, owner, OBJECT_PATH, SERVICE,
         "CloseNotification", g_variant_new("(u)", number), G_VARIANT_TYPE_UNIT,
         G_DBUS_CALL_FLAGS_NO_AUTO_START, TIMEOUT_MS, NULL, NULL);
+    if (!reply) return 0;
+    g_variant_unref(reply);
+    return 1;
+}
+
+int rune_notify_linux_portal_post(RuneNotifyLinux *client, const char *id, const char *title,
+    const char *body, const char *default_action, const char *const *button_labels,
+    const char *const *button_actions, size_t button_count, const char *sound) {
+    if (!client || !client->portal || !id || !title) return 0;
+    GVariantBuilder map;
+    g_variant_builder_init(&map, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&map, "{sv}", "title", g_variant_new_string(title));
+    if (body && *body)
+        g_variant_builder_add(&map, "{sv}", "body", g_variant_new_string(body));
+    g_variant_builder_add(&map, "{sv}", "default-action",
+        g_variant_new_string((default_action && *default_action) ? default_action : "default"));
+    if (button_count > 0 && button_labels && button_actions) {
+        GVariantBuilder buttons;
+        g_variant_builder_init(&buttons, G_VARIANT_TYPE("aa{sv}"));
+        for (size_t i = 0; i < button_count; i++) {
+            GVariantBuilder btn;
+            g_variant_builder_init(&btn, G_VARIANT_TYPE_VARDICT);
+            g_variant_builder_add(&btn, "{sv}", "label",
+                g_variant_new_string(button_labels[i] ? button_labels[i] : ""));
+            g_variant_builder_add(&btn, "{sv}", "action",
+                g_variant_new_string(button_actions[i] ? button_actions[i] : ""));
+            g_variant_builder_add_value(&buttons, g_variant_builder_end(&btn));
+        }
+        g_variant_builder_add(&map, "{sv}", "buttons", g_variant_builder_end(&buttons));
+    }
+    if (sound && *sound)
+        g_variant_builder_add(&map, "{sv}", "sound", g_variant_new_string(sound));
+    GVariant *reply = g_dbus_connection_call_sync(client->bus, PORTAL_SERVICE, PORTAL_PATH,
+        PORTAL_INTERFACE, "AddNotification",
+        g_variant_new("(s@a{sv})", id, g_variant_builder_end(&map)),
+        G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, RPC_TIMEOUT_MS, NULL, NULL);
+    if (!reply) return 0;
+    g_variant_unref(reply);
+    return 1;
+}
+
+int rune_notify_linux_portal_remove(RuneNotifyLinux *client, const char *id) {
+    if (!client || !client->portal || !id) return 0;
+    GVariant *reply = g_dbus_connection_call_sync(client->bus, PORTAL_SERVICE, PORTAL_PATH,
+        PORTAL_INTERFACE, "RemoveNotification", g_variant_new("(s)", id), G_VARIANT_TYPE_UNIT,
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, RPC_TIMEOUT_MS, NULL, NULL);
     if (!reply) return 0;
     g_variant_unref(reply);
     return 1;

@@ -20,6 +20,8 @@ final class NotifyLock<State>: @unchecked Sendable {
 public protocol NotificationBackend: Sendable {
     var isAvailable: Bool { get }
     var isAppFocused: Bool { get }
+    func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void)
+    func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void)
     func post(_ notification: Notification) -> Bool
     func remove(ids: [String])
     func setClickHandler(_ handler: (@Sendable (NotificationClick) -> Void)?)
@@ -32,6 +34,14 @@ public protocol NotificationBackend: Sendable {
 }
 
 public extension NotificationBackend {
+    func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        completion(.unavailable)
+    }
+
+    func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        permission(completion)
+    }
+
     func register(_ identity: NotificationIdentity) -> Result<Void, NotificationError> {
         .success(())
     }
@@ -58,6 +68,9 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
     private struct State: @unchecked Sendable {
         var available: Bool = true
         var appFocused: Bool = false
+        var permissionOverride: NotificationPermission?
+        var requestPermissionResult: NotificationPermission?
+        var requestPermissionCount: Int = 0
         var registeredIdentity: NotificationIdentity?
         var activeNotifications: [Notification] = []
         var postedHistory: [Notification] = []
@@ -91,6 +104,39 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
 
     public func setAppFocused(_ focused: Bool) {
         lock.withLock { $0.appFocused = focused }
+    }
+
+    public func setPermission(_ permission: NotificationPermission?) {
+        lock.withLock { $0.permissionOverride = permission }
+    }
+
+    public func setRequestPermissionResult(_ result: NotificationPermission?) {
+        lock.withLock { $0.requestPermissionResult = result }
+    }
+
+    public var requestPermissionCount: Int {
+        lock.withLock { $0.requestPermissionCount }
+    }
+
+    public func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        let status = lock.withLock { state -> NotificationPermission in
+            guard state.available else { return .unavailable }
+            return state.permissionOverride ?? .allowed
+        }
+        completion(status)
+    }
+
+    public func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        let status = lock.withLock { state -> NotificationPermission in
+            state.requestPermissionCount += 1
+            guard state.available else { return .unavailable }
+            if let result = state.requestPermissionResult {
+                state.permissionOverride = result
+                return result
+            }
+            return state.permissionOverride ?? .allowed
+        }
+        completion(status)
     }
 
     public func post(_ notification: Notification) -> Bool {
@@ -134,7 +180,8 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
     public func simulateClick(
         notificationId: String,
         actionId: String? = nil,
-        inputText: String? = nil
+        inputText: String? = nil,
+        activationToken: String? = nil
     ) -> NotificationClick {
         let (click, handler) = lock.withLock { state -> (NotificationClick, (@Sendable (NotificationClick) -> Void)?) in
             var pairs = state.activeNotifications.first(where: { $0.id == notificationId })?.info ?? []
@@ -144,6 +191,9 @@ public final class MockNotificationBackend: NotificationBackend, @unchecked Send
                     pairs.append((RuneNotifyConstants.inputPrefix + actionId, inputText))
                 }
                 pairs.append((RuneNotifyConstants.actionKey, actionId))
+            }
+            if let activationToken {
+                pairs.append((RuneNotifyConstants.activationTokenKey, activationToken))
             }
             let click = NotificationClick(id: notificationId, info: pairs)
             state.deliveredClicks.append(click)

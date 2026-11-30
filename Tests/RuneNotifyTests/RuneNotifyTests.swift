@@ -402,4 +402,273 @@ struct RuneNotifyTests {
         }
         #expect(!failing.post(note))
     }
+
+    @Test func notificationSoundDefaultsFalseAndCanOptIn() {
+        let silent = Notification(id: "n-1", title: "Quiet")
+        #expect(!silent.isSoundEnabled)
+        #expect(silent.sound == .none)
+
+        let loud = silent.sound(true)
+        #expect(loud.isSoundEnabled)
+        #expect(loud.sound == .default)
+
+        let mutedAgain = loud.sound(false)
+        #expect(!mutedAgain.isSoundEnabled)
+        #expect(mutedAgain.sound == .none)
+    }
+
+    @Test func permissionIsAllowedCoversAllowedAndProvisional() {
+        #expect(NotificationPermission.allowed.isAllowed)
+        #expect(NotificationPermission.provisional.isAllowed)
+        #expect(!NotificationPermission.notDetermined.isAllowed)
+        #expect(!NotificationPermission.denied.isAllowed)
+        #expect(!NotificationPermission.unavailable.isAllowed)
+    }
+
+    @Test func unAuthorizationStatusMapsToPermission() {
+        #expect(NotificationPermission.fromUNAuthorizationStatus(0) == .notDetermined)
+        #expect(NotificationPermission.fromUNAuthorizationStatus(1) == .denied)
+        #expect(NotificationPermission.fromUNAuthorizationStatus(2) == .allowed)
+        #expect(NotificationPermission.fromUNAuthorizationStatus(3) == .provisional)
+        #expect(NotificationPermission.fromUNAuthorizationStatus(4) == .allowed)
+        #expect(NotificationPermission.fromUNAuthorizationStatus(-1) == .unavailable)
+        #expect(NotificationPermission.fromUNAuthorizationStatus(99) == .unavailable)
+    }
+
+    #if !os(Linux)
+    @Test func unavailableProcessReportsUnavailablePermission() async {
+        let permResult = NotifyLock<NotificationPermission?>(initialState: nil)
+        RuneNotify.permission { p in
+            permResult.withLock { $0 = p }
+        }
+        #expect(permResult.withLock { $0 } == .unavailable)
+        #expect(await RuneNotify.permission() == .unavailable)
+
+        let reqResult = NotifyLock<NotificationPermission?>(initialState: nil)
+        RuneNotify.requestPermission { p in
+            reqResult.withLock { $0 = p }
+        }
+        #expect(reqResult.withLock { $0 } == .unavailable)
+        #expect(await RuneNotify.requestPermission() == .unavailable)
+    }
+    #endif
+
+    @Test func mockBackendPermissionAndActivationToken() async {
+        let mock = MockNotificationBackend(available: true)
+        let service = NotificationService(backend: mock)
+
+        #expect(await service.permission() == .allowed)
+        mock.setPermission(.notDetermined)
+        #expect(await service.permission() == .notDetermined)
+        mock.setRequestPermissionResult(.allowed)
+        #expect(await service.requestPermission() == .allowed)
+        #expect(mock.requestPermissionCount == 1)
+        #expect(await service.permission() == .allowed)
+
+        mock.setAvailable(false)
+        #expect(await service.permission() == .unavailable)
+        #expect(await service.requestPermission() == .unavailable)
+
+        mock.setAvailable(true)
+        _ = service.post(Notification(id: "tok-1", title: "Token"))
+        let click = mock.simulateClick(notificationId: "tok-1", actionId: "open", activationToken: "xdg-token-42")
+        #expect(click.activationToken == "xdg-token-42")
+        #expect(click.action == "open")
+    }
+
+    #if canImport(UserNotifications)
+    @Test func macosAuthOptionsIncludeSoundOnlyWhenRequested() {
+        let badge: UInt = 1 << 0
+        let sound: UInt = 1 << 1
+        let alert: UInt = 1 << 2
+        #expect(UserNotificationsBackend.authorizationOptions(sound: false).rawValue == (badge | alert))
+        #expect(UserNotificationsBackend.authorizationOptions(sound: true).rawValue == (badge | alert | sound))
+        #expect(UserNotificationsBackend.presentationOptions(hasSound: false) == [.list, .banner])
+        #expect(UserNotificationsBackend.presentationOptions(hasSound: true) == [.list, .banner, .sound])
+    }
+
+    @Test func authorizationRequestsAlertAndBadgeWithoutSound() {
+        final class SeenBox: @unchecked Sendable {
+            static let shared = SeenBox()
+            let lock = NSLock()
+            var options: UInt = 0
+        }
+
+        let fakeClass: AnyClass = {
+            if let existing = objc_getClass("RuneMacFakeCenter") as? AnyClass {
+                return existing
+            }
+            let cls: AnyClass = objc_allocateClassPair(NSObject.self, "RuneMacFakeCenter", 0)!
+            let imp: @convention(c) (AnyObject, Selector, UInt, @convention(block) (ObjCBool, AnyObject?) -> Void) -> Void = {
+                _, _, options, done in
+                SeenBox.shared.lock.lock()
+                SeenBox.shared.options = options
+                SeenBox.shared.lock.unlock()
+                done(ObjCBool(false), nil)
+            }
+            class_addMethod(
+                cls,
+                NSSelectorFromString("requestAuthorizationWithOptions:completionHandler:"),
+                unsafeBitCast(imp, to: IMP.self),
+                "v@:Q@?"
+            )
+            objc_registerClassPair(cls)
+            return cls
+        }()
+
+        SeenBox.shared.lock.lock()
+        SeenBox.shared.options = 0
+        SeenBox.shared.lock.unlock()
+
+        let completed = NotifyLock(initialState: false)
+        let center: NSObject = (fakeClass as! NSObject.Type).init()
+        UserNotificationsBackend.requestAuthorization(on: center) { _, _ in
+            completed.withLock { $0 = true }
+        }
+
+        let badge: UInt = 1 << 0
+        let sound: UInt = 1 << 1
+        let alert: UInt = 1 << 2
+        SeenBox.shared.lock.lock()
+        let options = SeenBox.shared.options
+        SeenBox.shared.lock.unlock()
+
+        #expect(completed.withLock { $0 })
+        #expect((options & badge) != 0)
+        #expect((options & alert) != 0)
+        #expect((options & sound) == 0)
+        #expect(options == (badge | alert))
+    }
+
+    @Test func macosPermissionReadsAuthorizationStatusFromCenter() {
+        final class FakeSettingsState: @unchecked Sendable {
+            static let shared = FakeSettingsState()
+            let lock = NSLock()
+            var status: Int = 0
+            var passNull: Bool = false
+        }
+
+        let settingsClass: AnyClass = {
+            if let existing = objc_getClass("RuneMacFakeNotificationSettings") as? AnyClass {
+                return existing
+            }
+            let cls: AnyClass = objc_allocateClassPair(NSObject.self, "RuneMacFakeNotificationSettings", 0)!
+            let statusImp: @convention(c) (AnyObject, Selector) -> Int = { _, _ in
+                FakeSettingsState.shared.lock.lock()
+                defer { FakeSettingsState.shared.lock.unlock() }
+                return FakeSettingsState.shared.status
+            }
+            class_addMethod(
+                cls,
+                NSSelectorFromString("authorizationStatus"),
+                unsafeBitCast(statusImp, to: IMP.self),
+                "q@:"
+            )
+            objc_registerClassPair(cls)
+            return cls
+        }()
+
+        let centerClass: AnyClass = {
+            if let existing = objc_getClass("RuneMacFakeSettingsCenter") as? AnyClass {
+                return existing
+            }
+            let cls: AnyClass = objc_allocateClassPair(NSObject.self, "RuneMacFakeSettingsCenter", 0)!
+            let getImp: @convention(c) (AnyObject, Selector, @convention(block) (AnyObject?) -> Void) -> Void = {
+                _, _, done in
+                FakeSettingsState.shared.lock.lock()
+                let isNull = FakeSettingsState.shared.passNull
+                FakeSettingsState.shared.lock.unlock()
+                if isNull {
+                    done(nil)
+                    return
+                }
+                let cls = objc_getClass("RuneMacFakeNotificationSettings") as! NSObject.Type
+                done(cls.init())
+            }
+            class_addMethod(
+                cls,
+                NSSelectorFromString("getNotificationSettingsWithCompletionHandler:"),
+                unsafeBitCast(getImp, to: IMP.self),
+                "v@:@?"
+            )
+            objc_registerClassPair(cls)
+            return cls
+        }()
+        _ = settingsClass
+
+        let cases: [(Int, Bool, NotificationPermission)] = [
+            (0, false, .notDetermined),
+            (1, false, .denied),
+            (2, false, .allowed),
+            (3, false, .provisional),
+            (4, false, .allowed),
+            (0, true, .unavailable),
+        ]
+        for (raw, passNull, expected) in cases {
+            FakeSettingsState.shared.lock.lock()
+            FakeSettingsState.shared.status = raw
+            FakeSettingsState.shared.passNull = passNull
+            FakeSettingsState.shared.lock.unlock()
+
+            let got = NotifyLock<NotificationPermission?>(initialState: nil)
+            let center: NSObject = (centerClass as! NSObject.Type).init()
+            UserNotificationsBackend.readPermission(on: center) { perm in
+                got.withLock { $0 = perm }
+            }
+            #expect(got.withLock { $0 } == expected)
+        }
+    }
+
+    @Test func macosRequestPermissionRequestsAlertAndBadgeAndMapsResult() {
+        final class FakeReqState: @unchecked Sendable {
+            static let shared = FakeReqState()
+            let lock = NSLock()
+            var seenOptions: UInt = 0
+            var grant: Bool = false
+        }
+
+        let centerClass: AnyClass = {
+            if let existing = objc_getClass("RuneMacFakeRequestPermCenter") as? AnyClass {
+                return existing
+            }
+            let cls: AnyClass = objc_allocateClassPair(NSObject.self, "RuneMacFakeRequestPermCenter", 0)!
+            let reqImp: @convention(c) (AnyObject, Selector, UInt, @convention(block) (ObjCBool, AnyObject?) -> Void) -> Void = {
+                _, _, options, done in
+                FakeReqState.shared.lock.lock()
+                FakeReqState.shared.seenOptions = options
+                let grant = FakeReqState.shared.grant
+                FakeReqState.shared.lock.unlock()
+                done(ObjCBool(grant), nil)
+            }
+            class_addMethod(
+                cls,
+                NSSelectorFromString("requestAuthorizationWithOptions:completionHandler:"),
+                unsafeBitCast(reqImp, to: IMP.self),
+                "v@:Q@?"
+            )
+            objc_registerClassPair(cls)
+            return cls
+        }()
+
+        for (grant, expected) in [(true, NotificationPermission.allowed), (false, NotificationPermission.denied)] {
+            FakeReqState.shared.lock.lock()
+            FakeReqState.shared.seenOptions = 0
+            FakeReqState.shared.grant = grant
+            FakeReqState.shared.lock.unlock()
+
+            let got = NotifyLock<NotificationPermission?>(initialState: nil)
+            let center: NSObject = (centerClass as! NSObject.Type).init()
+            UserNotificationsBackend.requestPermission(on: center) { perm in
+                got.withLock { $0 = perm }
+            }
+
+            FakeReqState.shared.lock.lock()
+            let seen = FakeReqState.shared.seenOptions
+            FakeReqState.shared.lock.unlock()
+
+            #expect(got.withLock { $0 } == expected)
+            #expect(seen == UserNotificationsBackend.authorizationOptions(sound: false).rawValue)
+        }
+    }
+    #endif
 }

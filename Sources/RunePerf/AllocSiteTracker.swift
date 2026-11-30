@@ -156,17 +156,18 @@ public final class AllocTracker: @unchecked Sendable {
     @discardableResult
     public func recordAllocation(pointer: UInt64, size: Int, frames: [UInt64]? = nil) -> Bool {
         guard pointer != 0, size > 0 else { return false }
+        guard let _inside = AllocSiteInsideGuard.enter() else { return false }
 
         lock.lock()
-        defer { lock.unlock() }
-
         countdownBytes -= size
         if countdownBytes > 0 {
+            lock.unlock()
             return false
         }
         while countdownBytes <= 0 {
             countdownBytes += intervalBytes
         }
+        lock.unlock()
 
         let capturedFrames: [UInt64]
         if let frames {
@@ -182,6 +183,9 @@ public final class AllocTracker: @unchecked Sendable {
         }
 
         let hash = Self.hashFrames(capturedFrames)
+
+        lock.lock()
+        defer { lock.unlock() }
 
         // If the same pointer is re-recorded before free, retire the previous live record first.
         if let previous = livePointers.removeValue(forKey: pointer) {
@@ -209,13 +213,14 @@ public final class AllocTracker: @unchecked Sendable {
         livePointers[pointer] = LiveRecord(siteHash: hash, size: size64)
         totalLiveBytes += size64
         totalLiveBlocks += 1
+        _ = consume _inside
         return true
     }
 
     /// Records a deallocation for `pointer`, decrementing live bytes and block count if tracked.
     @discardableResult
     public func recordFree(pointer: UInt64) -> Bool {
-        guard pointer != 0 else { return false }
+        guard pointer != 0, !AllocSiteSampler.isThreadInside else { return false }
 
         lock.lock()
         defer { lock.unlock() }
@@ -286,5 +291,383 @@ public final class AllocTracker: @unchecked Sendable {
         totalLiveBytes = 0
         totalLiveBlocks = 0
         lock.unlock()
+    }
+}
+
+// MARK: - Upstream procwatch::alloc::sites Sampler & Re-entrancy Guard
+
+/// System callbacks invoked by `AllocSiteSampler` (`crates/procwatch/src/alloc/sites.rs::Host`).
+///
+/// `zeroed` and `release` run under the sampler's lock and must not allocate; `capture` and
+/// `startDumper` run outside the lock with the thread marked `AllocSiteInsideGuard`, so any
+/// nested allocations pass through unsampled.
+public protocol AllocSiteHost {
+    func capture(into frames: inout [UInt]) throws -> Int
+    /// Returns a fresh zeroed read-write region of `size` bytes, or `nil`.
+    func zeroed(size: Int) -> UnsafeMutableRawPointer?
+    /// Releases a region previously allocated by `zeroed(size:)`.
+    func release(region: UnsafeMutableRawPointer, size: Int)
+    func startDumper()
+}
+
+/// Marks the current thread as inside the allocation-site sampler until destroyed (including on
+/// thrown errors), preventing nested sampling or lock re-entry (`procwatch::alloc::sites::Inside`).
+public struct AllocSiteInsideGuard: ~Copyable {
+    private init() {}
+
+    /// Enters the sampler on the current thread. Returns `nil` when this thread is already marked
+    /// inside (leaving the outer mark intact).
+    public static func enter() -> AllocSiteInsideGuard? {
+        if AllocSiteSampler.swapThreadInside(true) {
+            return nil
+        }
+        return AllocSiteInsideGuard()
+    }
+
+    deinit {
+        AllocSiteSampler.setThreadInside(false)
+    }
+}
+
+/// Open-addressed allocation-site sampler matching `crates/procwatch/src/alloc/sites.rs::Sampler`.
+///
+/// Marks the calling thread inside before stack capture, releases the site-table region if live
+/// table allocation fails, and starts the dumper only after releasing the table lock.
+public final class AllocSiteSampler: @unchecked Sendable {
+    /// One sample per this many bytes asked for (`INTERVAL = 32 << 10`).
+    public static let interval: Int = 32 << 10
+    public static let framesCount: Int = 28
+    public static let sitesCapacity: Int = 1 << 13
+    public static let liveCapacity: Int = 1 << 16
+    public static let filterBits: Int = 1 << 22
+    /// Fibonacci hashing multiplier at this pointer width (`GOLDEN`).
+    public static let golden: UInt = UInt.bitWidth == 64 ? 0x9E37_79B9_7F4A_7C15 : 0x9E37_79B9
+
+    public struct SiteEntry: Sendable {
+        public var hash: UInt64 = 0
+        public var liveBytes: Int64 = 0
+        public var liveBlocks: Int64 = 0
+        public var sampledBytes: UInt64 = 0
+        public var frames: (
+            UInt, UInt, UInt, UInt, UInt, UInt, UInt,
+            UInt, UInt, UInt, UInt, UInt, UInt, UInt,
+            UInt, UInt, UInt, UInt, UInt, UInt, UInt,
+            UInt, UInt, UInt, UInt, UInt, UInt, UInt
+        ) = (
+            0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0
+        )
+        public var depth: UInt8 = 0
+
+        public mutating func setFrames(_ list: [UInt]) {
+            let count = min(list.count, AllocSiteSampler.framesCount)
+            depth = UInt8(count)
+            withUnsafeMutablePointer(to: &frames) { ptr in
+                ptr.withMemoryRebound(to: UInt.self, capacity: AllocSiteSampler.framesCount) { buf in
+                    for i in 0..<count {
+                        buf[i] = list[i]
+                    }
+                }
+            }
+        }
+    }
+
+    public struct LiveEntry: Sendable, Equatable {
+        public var ptr: UInt = 0
+        public var site: UInt32 = 0
+        public var weight: Int = 0
+    }
+
+    private struct Tables {
+        var sites: UnsafeMutablePointer<SiteEntry>?
+        var live: UnsafeMutablePointer<LiveEntry>?
+        var usedSites: Int = 0
+    }
+
+    #if os(WASI)
+    private final class ThreadLocalBox: @unchecked Sendable {
+        var inside = false
+        var until = AllocSiteSampler.interval
+    }
+    private static let wasiTLS = ThreadLocalBox()
+    #else
+    private static let insideKey = "dev.rune.procwatch.allocSites.inside"
+    private static let untilKey = "dev.rune.procwatch.allocSites.until"
+    #endif
+
+    private let tableLock = NSLock()
+    private let stateLock = NSLock()
+    private var _isLocked = false
+    private var _isReady = false
+    private var _dropped: UInt64 = 0
+    private var tables = Tables()
+    private var filter: [UInt64]
+
+    public init() {
+        self.filter = [UInt64](repeating: 0, count: Self.filterBits / 64)
+    }
+
+    public var isLocked: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isLocked
+    }
+
+    public var isReady: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isReady
+    }
+
+    public var droppedCount: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _dropped
+    }
+
+    public static var isThreadInside: Bool {
+        #if os(WASI)
+        return wasiTLS.inside
+        #else
+        return (Thread.current.threadDictionary[insideKey] as? Bool) ?? false
+        #endif
+    }
+
+    static func setThreadInside(_ value: Bool) {
+        #if os(WASI)
+        wasiTLS.inside = value
+        #else
+        Thread.current.threadDictionary[insideKey] = value
+        #endif
+    }
+
+    static func swapThreadInside(_ newValue: Bool) -> Bool {
+        #if os(WASI)
+        let prev = wasiTLS.inside
+        wasiTLS.inside = newValue
+        return prev
+        #else
+        let dict = Thread.current.threadDictionary
+        let prev = (dict[insideKey] as? Bool) ?? false
+        dict[insideKey] = newValue
+        return prev
+        #endif
+    }
+
+    /// Returns the weight to sample a request of `size` bytes with when this thread is due a sample.
+    public static func due(_ size: Int) -> Int? {
+        if size >= interval {
+            return size
+        }
+        #if os(WASI)
+        let left = wasiTLS.until - size
+        if left > 0 {
+            wasiTLS.until = left
+            return nil
+        }
+        wasiTLS.until = left + interval
+        return interval
+        #else
+        let dict = Thread.current.threadDictionary
+        let current = (dict[untilKey] as? Int) ?? interval
+        let left = current - size
+        if left > 0 {
+            dict[untilKey] = left
+            return nil
+        }
+        dict[untilKey] = left + interval
+        return interval
+        #endif
+    }
+
+    public static func filterBit(_ ptr: UInt) -> (word: Int, bit: UInt64) {
+        let shift = UInt.bitWidth - filterBits.trailingZeroBitCount
+        let h = ((ptr >> 4) &* golden) >> shift
+        return (Int(h / 64), UInt64(1) << UInt64(h % 64))
+    }
+
+    public static func liveSlot(_ ptr: UInt) -> Int {
+        Int(((ptr >> 4) &* golden) & UInt(liveCapacity - 1))
+    }
+
+    public static func siteHash(_ frames: [UInt]) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for f in frames {
+            h = (h ^ UInt64(f)) &* 0x100_0000_01b3
+        }
+        return h | 1
+    }
+
+    /// Runs `body` on this thread without sampling what it allocates or frees (`unsampled`).
+    public static func unsampled<T>(_ body: () throws -> T) rethrows -> T {
+        let _inside = AllocSiteInsideGuard.enter()
+        let result = try body()
+        _ = consume _inside
+        return result
+    }
+
+    private func lock() {
+        tableLock.lock()
+        stateLock.lock()
+        _isLocked = true
+        stateLock.unlock()
+    }
+
+    private func unlock() {
+        stateLock.lock()
+        _isLocked = false
+        stateLock.unlock()
+        tableLock.unlock()
+    }
+
+    private func filterBitIsSet(word: Int, bit: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (filter[word] & bit) != 0
+    }
+
+    private func setFilterBit(word: Int, bit: UInt64) {
+        stateLock.lock()
+        filter[word] |= bit
+        stateLock.unlock()
+    }
+
+    private func incrementDropped() {
+        stateLock.lock()
+        _dropped &+= 1
+        stateLock.unlock()
+    }
+
+    /// Records a newly allocated block of `size` bytes at `pointer`.
+    public func allocated<H: AllocSiteHost>(host: H, pointer ptr: UInt, size: Int) throws {
+        guard let weight = Self.due(size) else { return }
+        guard let _inside = AllocSiteInsideGuard.enter() else { return }
+        var frames = [UInt](repeating: 0, count: Self.framesCount)
+        let depth = min(try host.capture(into: &frames), Self.framesCount)
+        lock()
+        let made = recordUnlocked(host: host, ptr: ptr, weight: weight, frames: Array(frames.prefix(depth)))
+        unlock()
+        // After unlocking: a thread's start allocates, and the lock is not reentrant.
+        if made {
+            host.startDumper()
+        }
+        _ = consume _inside
+    }
+
+    /// Records that the block at `pointer` was freed.
+    public func freed(pointer ptr: UInt) {
+        let (word, bit) = Self.filterBit(ptr)
+        if Self.isThreadInside || !filterBitIsSet(word: word, bit: bit) {
+            return
+        }
+        lock()
+        forgetUnlocked(ptr: ptr)
+        unlock()
+    }
+
+    /// Returns all currently live sampled blocks as `(pointer, weight, siteLiveBytes)`.
+    public func liveSamples() -> [(pointer: UInt, weight: Int, siteLiveBytes: Int64)] {
+        lock()
+        defer { unlock() }
+        guard let sitesPtr = tables.sites, let livePtr = tables.live else {
+            return []
+        }
+        var out: [(pointer: UInt, weight: Int, siteLiveBytes: Int64)] = []
+        for j in 0..<Self.liveCapacity {
+            let entry = livePtr[j]
+            if entry.ptr > 1 {
+                let liveBytes = sitesPtr[Int(entry.site)].liveBytes
+                out.append((pointer: entry.ptr, weight: entry.weight, siteLiveBytes: liveBytes))
+            }
+        }
+        return out
+    }
+
+    private func recordUnlocked<H: AllocSiteHost>(
+        host: H,
+        ptr: UInt,
+        weight: Int,
+        frames: [UInt]
+    ) -> Bool {
+        let made = (tables.sites == nil)
+        if made {
+            let sitesSize = Self.sitesCapacity * MemoryLayout<SiteEntry>.stride
+            guard let sitesRaw = host.zeroed(size: sitesSize) else {
+                return false
+            }
+            let liveSize = Self.liveCapacity * MemoryLayout<LiveEntry>.stride
+            guard let liveRaw = host.zeroed(size: liveSize) else {
+                host.release(region: sitesRaw, size: sitesSize)
+                return false
+            }
+            tables.sites = sitesRaw.bindMemory(to: SiteEntry.self, capacity: Self.sitesCapacity)
+            tables.live = liveRaw.bindMemory(to: LiveEntry.self, capacity: Self.liveCapacity)
+            stateLock.lock()
+            _isReady = true
+            stateLock.unlock()
+        }
+        insertUnlocked(ptr: ptr, weight: weight, frames: frames)
+        return made
+    }
+
+    private func insertUnlocked(ptr: UInt, weight: Int, frames: [UInt]) {
+        guard let sitesPtr = tables.sites, let livePtr = tables.live else { return }
+        let hash = Self.siteHash(frames)
+        var i = Int(truncatingIfNeeded: hash) & (Self.sitesCapacity - 1)
+        let siteIndex: Int
+        while true {
+            if sitesPtr[i].hash == hash {
+                siteIndex = i
+                break
+            }
+            if sitesPtr[i].hash == 0 {
+                if tables.usedSites * 4 > Self.sitesCapacity * 3 {
+                    incrementDropped()
+                    return
+                }
+                tables.usedSites += 1
+                sitesPtr[i].hash = hash
+                sitesPtr[i].setFrames(frames)
+                siteIndex = i
+                break
+            }
+            i = (i + 1) & (Self.sitesCapacity - 1)
+        }
+
+        var j = Self.liveSlot(ptr)
+        for _ in 0..<Self.liveCapacity {
+            if livePtr[j].ptr <= 1 {
+                livePtr[j] = LiveEntry(ptr: ptr, site: UInt32(siteIndex), weight: weight)
+                sitesPtr[siteIndex].liveBytes += Int64(weight)
+                sitesPtr[siteIndex].liveBlocks += 1
+                sitesPtr[siteIndex].sampledBytes &+= UInt64(weight)
+                let (word, bit) = Self.filterBit(ptr)
+                setFilterBit(word: word, bit: bit)
+                return
+            }
+            j = (j + 1) & (Self.liveCapacity - 1)
+        }
+        incrementDropped()
+    }
+
+    private func forgetUnlocked(ptr: UInt) {
+        guard let sitesPtr = tables.sites, let livePtr = tables.live else { return }
+        var j = Self.liveSlot(ptr)
+        for _ in 0..<Self.liveCapacity {
+            let entry = livePtr[j]
+            if entry.ptr == 0 {
+                return
+            }
+            if entry.ptr == ptr {
+                let idx = Int(entry.site)
+                sitesPtr[idx].liveBytes -= Int64(entry.weight)
+                sitesPtr[idx].liveBlocks -= 1
+                livePtr[j].ptr = 1
+                return
+            }
+            j = (j + 1) & (Self.liveCapacity - 1)
+        }
     }
 }

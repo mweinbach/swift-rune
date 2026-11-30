@@ -74,14 +74,21 @@ struct RunePerfTests {
     }
     #endif
 
-    @Test func darwinProcessSamplerReportsNonZeroMemoryAndThreads() {
+    /// XNU raises the lifetime peak only when a ledger credit is checked, so a read can find
+    /// the footprint a page or so above its peak (seen: 16 KiB). Allow 1 MiB: a misread field
+    /// is far off, and a zero peak still fails (`procwatch/src/tests.rs::peak_keeps_up`).
+    private static func peakKeepsUp(footprint: UInt64, peak: UInt64) -> Bool {
+        peak > 0 && peak &+ (1 << 20) >= footprint
+    }
+
+    @Test func darwinProcessSamplerReportsNonZeroMemoryAndThreads() throws {
         let usage = RunePerf.sampleUsage()
         #expect(usage.residentBytes > 0)
         #expect(usage.virtualBytes > 0)
         if let footprint = usage.footprintBytes {
             #expect(footprint > 0)
             if let peak = usage.footprintPeakBytes {
-                #expect(peak >= footprint)
+                #expect(Self.peakKeepsUp(footprint: footprint, peak: peak))
             }
         }
         if let fds = usage.openFDs {
@@ -102,14 +109,22 @@ struct RunePerfTests {
         let snapshot = RunePerf.snapshot()
         #expect(snapshot.pid == ProcessInfo.processInfo.processIdentifier)
         #expect(snapshot.usage.residentBytes > 0)
+        if let footprint = snapshot.usage.footprintBytes, let peak = snapshot.usage.footprintPeakBytes {
+            #expect(footprint > 0 && Self.peakKeepsUp(footprint: footprint, peak: peak))
+        }
         #expect(!snapshot.threads.isEmpty)
         #expect(snapshot.exitedThreadCpuSeconds >= 0)
 
         #if os(macOS)
         // A thread that burns >=0.3s of thread CPU time and exits is reflected in exitedThreadCpuSeconds.
         let before = ProcessSampler.snapshot()
+        let burnerIDBox = PortableLock<UInt64?>(initialState: nil)
+        let unmanagedBox = Unmanaged.passRetained(burnerIDBox)
         var thread: pthread_t?
-        let rc = pthread_create(&thread, nil, { _ in
+        let rc = pthread_create(&thread, nil, { rawPtr in
+            let box = Unmanaged<PortableLock<UInt64?>>.fromOpaque(rawPtr).takeRetainedValue()
+            let burnerName = "procwatch-exited-cpu"
+            pthread_setname_np(burnerName)
             func threadCpuSeconds() -> Double {
                 var ts = timespec(tv_sec: 0, tv_nsec: 0)
                 clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
@@ -124,13 +139,28 @@ struct RunePerfTests {
                 }
             }
             withUnsafePointer(to: acc) { _ = $0 }
+            let me = ProcessSampler.snapshot()
+            let id = me.threads.first(where: { $0.name == burnerName })?.id
+            box.withLock { $0 = id }
             return nil
-        }, nil)
+        }, unmanagedBox.toOpaque())
         #expect(rc == 0)
+        if rc != 0 {
+            unmanagedBox.release()
+        }
         if let thread {
             #expect(pthread_join(thread, nil) == 0)
         }
-        let after = ProcessSampler.snapshot()
+        let burnerID = try #require(burnerIDBox.withLock { $0 })
+        // `pthread_join` returns once the thread is done in user space; the kernel drops it from
+        // the task's thread list, and folds its CPU time into the exited total, a moment later.
+        // Until then its time still counts as a live thread's.
+        let reapDeadline = Date().addingTimeInterval(5.0)
+        var after = ProcessSampler.snapshot()
+        while after.threads.contains(where: { $0.id == burnerID }) && Date() < reapDeadline {
+            Thread.sleep(forTimeInterval: 0.001)
+            after = ProcessSampler.snapshot()
+        }
         #expect(after.exitedThreadCpuSeconds - before.exitedThreadCpuSeconds > 0.2)
         #endif
     }

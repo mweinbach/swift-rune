@@ -86,4 +86,30 @@ struct WindowsToastContentTests {
             #expect(WindowsToastContent.tag(for: input) == rustHex)
         }
     }
+
+    @Test func windowsToastXMLHonorsSoundOption() {
+        let silentXML = WindowsToastContent.xml(
+            Notification(id: "n-1", title: "Quiet").body("Body"),
+            scheme: nil,
+            background: false
+        )
+        #expect(silentXML.contains("<audio silent=\"true\"/>"))
+
+        let soundXML = WindowsToastContent.xml(
+            Notification(id: "n-2", title: "Loud").body("Body").sound(true),
+            scheme: nil,
+            background: false
+        )
+        #expect(!soundXML.contains("<audio silent=\"true\"/>"))
+    }
+
+    @Test func windowsNotificationSettingMapsToPermission() {
+        #expect(WindowsToastContent.permission(fromNotificationSetting: 0) == .allowed)
+        #expect(WindowsToastContent.permission(fromNotificationSetting: 1) == .denied)
+        #expect(WindowsToastContent.permission(fromNotificationSetting: 2) == .denied)
+        #expect(WindowsToastContent.permission(fromNotificationSetting: 3) == .denied)
+        #expect(WindowsToastContent.permission(fromNotificationSetting: 4) == .denied)
+        #expect(WindowsToastContent.permission(fromNotificationSetting: -1) == .unavailable)
+        #expect(WindowsToastContent.permission(fromNotificationSetting: 99) == .unavailable)
+    }
 }

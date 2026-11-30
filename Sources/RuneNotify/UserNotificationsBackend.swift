@@ -1,5 +1,6 @@
 import Foundation
 #if canImport(UserNotifications)
+import ObjectiveC
 import os
 import UserNotifications
 #if os(macOS)
@@ -27,6 +28,21 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
 
     public override init() {
         super.init()
+    }
+
+    /// Authorization options requested from `UNUserNotificationCenter`.
+    ///
+    /// Always requests `.badge` alongside `.alert` so macOS does not suppress
+    /// `NSDockTile.badgeLabel` and exposes the "Badge application icon" toggle in System Settings.
+    /// `.sound` is added only when a notification opts in via `Notification.sound(true)` /
+    /// `Notification.sound(.default)` / `Notification.sound(.named(_))`.
+    public static func authorizationOptions(sound: Bool) -> UNAuthorizationOptions {
+        sound ? [.badge, .alert, .sound] : [.badge, .alert]
+    }
+
+    /// Presentation options returned from `userNotificationCenter(_:willPresent:withCompletionHandler:)`.
+    public static func presentationOptions(hasSound: Bool) -> UNNotificationPresentationOptions {
+        hasSound ? [.list, .banner, .sound] : [.list, .banner]
     }
 
     /// True when running inside a `.app` bundle with a valid bundle identifier.
@@ -65,14 +81,132 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         #endif
     }
 
+    public func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        guard isAvailable else {
+            completion(.unavailable)
+            return
+        }
+        Self.readPermission(on: UNUserNotificationCenter.current(), completion: completion)
+    }
+
+    public func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        guard isAvailable else {
+            completion(.unavailable)
+            return
+        }
+        Self.requestPermission(on: UNUserNotificationCenter.current(), completion: completion)
+    }
+
+    /// Reads authorization status from `center` (a real `UNUserNotificationCenter` or an ObjC
+    /// stand-in implementing `getNotificationSettingsWithCompletionHandler:`).
+    internal static func readPermission(
+        on center: AnyObject,
+        completion: @escaping @Sendable (NotificationPermission) -> Void
+    ) {
+        let callback = NotifyLock<(@Sendable (NotificationPermission) -> Void)?>(initialState: completion)
+        let deliver: @Sendable (NotificationPermission) -> Void = { status in
+            let cb = callback.withLock { slot -> (@Sendable (NotificationPermission) -> Void)? in
+                let taken = slot
+                slot = nil
+                return taken
+            }
+            cb?(status)
+        }
+
+        if let realCenter = center as? UNUserNotificationCenter {
+            realCenter.getNotificationSettings { settings in
+                deliver(NotificationPermission.fromUNAuthorizationStatus(settings.authorizationStatus.rawValue))
+            }
+            return
+        }
+
+        let sel = NSSelectorFromString("getNotificationSettingsWithCompletionHandler:")
+        guard let cls: AnyClass = object_getClass(center),
+              let method = class_getInstanceMethod(cls, sel) else {
+            deliver(.unavailable)
+            return
+        }
+        typealias GetSettingsIMP = @convention(c) (
+            AnyObject,
+            Selector,
+            @convention(block) (AnyObject?) -> Void
+        ) -> Void
+        let imp = unsafeBitCast(method_getImplementation(method), to: GetSettingsIMP.self)
+        imp(center, sel) { settings in
+            guard let settings else {
+                deliver(.unavailable)
+                return
+            }
+            let statusSel = NSSelectorFromString("authorizationStatus")
+            guard let settingsClass: AnyClass = object_getClass(settings),
+                  let statusMethod = class_getInstanceMethod(settingsClass, statusSel) else {
+                deliver(.unavailable)
+                return
+            }
+            typealias AuthStatusIMP = @convention(c) (AnyObject, Selector) -> Int
+            let statusImp = unsafeBitCast(method_getImplementation(statusMethod), to: AuthStatusIMP.self)
+            let raw = statusImp(settings, statusSel)
+            deliver(NotificationPermission.fromUNAuthorizationStatus(raw))
+        }
+    }
+
+    /// Requests authorization (badge + alert, matching silent default) on `center` without posting.
+    internal static func requestPermission(
+        on center: AnyObject,
+        completion: @escaping @Sendable (NotificationPermission) -> Void
+    ) {
+        requestAuthorization(on: center, options: authorizationOptions(sound: false)) { granted, _ in
+            completion(granted ? .allowed : .denied)
+        }
+    }
+
+    /// Invokes `requestAuthorizationWithOptions:completionHandler:` on `center` (a real
+    /// `UNUserNotificationCenter` or an ObjC stand-in).
+    internal static func requestAuthorization(
+        on center: AnyObject,
+        options: UNAuthorizationOptions = UserNotificationsBackend.authorizationOptions(sound: false),
+        completion: @escaping @Sendable (Bool, (any Error)?) -> Void
+    ) {
+        let callback = NotifyLock<(@Sendable (Bool, (any Error)?) -> Void)?>(initialState: completion)
+        let deliver: @Sendable (Bool, (any Error)?) -> Void = { granted, error in
+            let cb = callback.withLock { slot -> (@Sendable (Bool, (any Error)?) -> Void)? in
+                let taken = slot
+                slot = nil
+                return taken
+            }
+            cb?(granted, error)
+        }
+
+        if let realCenter = center as? UNUserNotificationCenter {
+            realCenter.requestAuthorization(options: options) { granted, error in
+                deliver(granted, error)
+            }
+            return
+        }
+
+        let sel = NSSelectorFromString("requestAuthorizationWithOptions:completionHandler:")
+        guard let cls: AnyClass = object_getClass(center),
+              let method = class_getInstanceMethod(cls, sel) else {
+            deliver(false, nil)
+            return
+        }
+        typealias RequestAuthIMP = @convention(c) (
+            AnyObject,
+            Selector,
+            UInt,
+            @convention(block) (ObjCBool, AnyObject?) -> Void
+        ) -> Void
+        let imp = unsafeBitCast(method_getImplementation(method), to: RequestAuthIMP.self)
+        imp(center, sel, options.rawValue) { granted, errorObj in
+            deliver(granted.boolValue, errorObj as? any Error)
+        }
+    }
+
     public func post(_ notification: Notification) -> Bool {
         guard isAvailable else { return false }
 
         let center = UNUserNotificationCenter.current()
-        var options: UNAuthorizationOptions = [.alert]
-        if notification.sound != .none {
-            options.insert(.sound)
-        }
+        let options = Self.authorizationOptions(sound: notification.sound != .none)
 
         center.requestAuthorization(options: options) { [weak self] granted, _ in
             guard granted, let self else { return }
@@ -267,11 +401,7 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        var options: UNNotificationPresentationOptions = [.list, .banner]
-        if notification.request.content.sound != nil {
-            options.insert(.sound)
-        }
-        completionHandler(options)
+        completionHandler(Self.presentationOptions(hasSound: notification.request.content.sound != nil))
     }
 }
 #endif
@@ -325,6 +455,22 @@ public final class LinuxNotifySendBackend: NotificationBackend, @unchecked Senda
     }
 
     public var isAppFocused: Bool { native?.isAppFocused ?? false }
+
+    public func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        if let availableOverride {
+            completion(LinuxNotificationFormat.permission(forAvailable: availableOverride))
+            return
+        }
+        if let native {
+            native.permission(completion)
+            return
+        }
+        completion(LinuxNotificationFormat.permission(forAvailable: isAvailable))
+    }
+
+    public func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        permission(completion)
+    }
 
     public func register(_ identity: NotificationIdentity) -> Result<Void, NotificationError> {
         adopt(identity)
@@ -446,6 +592,25 @@ public final class WindowsToastBackend: NotificationBackend, @unchecked Sendable
         #else
         false
         #endif
+    }
+
+    public func permission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        #if os(Windows)
+        if let native {
+            native.permission(completion)
+            return
+        }
+        #endif
+        guard isAvailable else {
+            completion(.unavailable)
+            return
+        }
+        let hasIdentity = lock.withLock { $0.identity != nil }
+        completion(hasIdentity ? .allowed : .unavailable)
+    }
+
+    public func requestPermission(_ completion: @escaping @Sendable (NotificationPermission) -> Void) {
+        permission(completion)
     }
 
     public func register(_ identity: NotificationIdentity) -> Result<Void, NotificationError> {

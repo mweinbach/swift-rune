@@ -194,4 +194,19 @@ int32_t rune_notify_windows_remove(const wchar_t *app, const wchar_t *tag) {
     delete removed;
     return hr;
 }
+
+int32_t rune_notify_windows_setting(const wchar_t *app) {
+    if (!app || !*app) return -1;
+    RoInitializeWrapper apartment(RO_INIT_MULTITHREADED);
+    if (FAILED(apartment) && HRESULT(apartment) != RPC_E_CHANGED_MODE) return -1;
+    ComPtr<IToastNotificationManagerStatics> manager;
+    if (FAILED(RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_UI_Notifications_ToastNotificationManager).Get(),
+        IID_PPV_ARGS(&manager)))) return -1;
+    ComPtr<IToastNotifier> notifier;
+    if (FAILED(manager->CreateToastNotifierWithId(HStringReference(app).Get(), &notifier))) return -1;
+    NotificationSetting setting = NotificationSetting_Enabled;
+    if (FAILED(notifier->get_Setting(&setting))) return -1;
+    return static_cast<int32_t>(setting);
+}
 #endif
