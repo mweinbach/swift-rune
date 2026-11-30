@@ -173,13 +173,15 @@ public func parseTreeAt(_ raw: String) throws -> [TreeTime] {
     return out
 }
 
-/// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with `.json`,
-/// otherwise `<base>.<index>.json` (`tooling.rs::tree_at_path`).
+/// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with `.json`
+/// and has a non-empty stem before `.json`, otherwise `<base>.<index>.json` (`tooling.rs::tree_at_path`).
 public func treeAtPath(_ base: String, index: Int) -> String {
-    let url = URL(fileURLWithPath: base)
-    if url.pathExtension == "json" {
-        let stem = url.deletingPathExtension().path
-        return "\(stem).\(index).json"
+    if base.hasSuffix(".json") {
+        let lastSlash = base.lastIndex(of: "/")
+        let fileName = lastSlash.map { base[base.index(after: $0)...] } ?? base[...]
+        if fileName.count > 5 {
+            return String(base.dropLast(5)) + ".\(index).json"
+        }
     }
     return "\(base).\(index).json"
 }

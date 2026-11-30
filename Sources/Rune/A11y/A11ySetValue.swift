@@ -369,7 +369,7 @@ public extension Runtime {
     func accessibilitySelectText(_ id: String, range: Range<Int>, at now: Double = 0) -> Bool {
         guard let i = a11yTargetIndex(id), a11yAllowed(i) else { return false }
         let el = flatNodes[i].el
-        guard !el.isA11yEffectivelyDisabled, el.hasEditAccess, !el.isSecure,
+        guard !isNodeDisabled(i), el.hasEditAccess, !el.isSecure,
               let lens = el.handlers.editLens, !lens.get(state).isSecure else { return false }
         return a11yEdit(index: i, at: now) { edit in
             let anchor = edit.clampScalarBoundary(range.lowerBound)
@@ -392,12 +392,33 @@ public extension Runtime {
         return false
     }
 
+    /// Whether node `idx` is disabled via `El.disabled(true)` or `El.ariaDisabled(true)` on itself or an ancestor (`runtime/input/secondary.rs::node_disabled`).
+    internal func isNodeDisabled(_ idx: Int) -> Bool {
+        var walk: Int? = idx
+        while let cur = walk, cur >= 0, cur < flatNodes.count {
+            if flatNodes[cur].el.isA11yEffectivelyDisabled { return true }
+            walk = flatNodes[cur].parentIndex
+        }
+        return false
+    }
+
+    /// Whether node `idx` is hard-disabled via `El.disabled(true)` on itself or an ancestor (blocks focus in addition to activation).
+    internal func isNodeHardDisabled(_ idx: Int) -> Bool {
+        var walk: Int? = idx
+        while let cur = walk, cur >= 0, cur < flatNodes.count {
+            if flatNodes[cur].el.a11yDisabled { return true }
+            walk = flatNodes[cur].parentIndex
+        }
+        return false
+    }
+
     /// Runs `SetValue` (`a11y/actions.rs`, commits 5b4bf76d9, 7be8b01be, 09c3da724, 23493b069):
-    /// - Disabled (`disabled(true)` or `ariaDisabled(true)`) controls reject `SetValue`.
+    /// - Disabled (`disabled(true)` or `ariaDisabled(true)` on self or ancestor) controls reject `SetValue`.
     /// - An editable non-read-only field takes `.text(...)` and replaces its text through its editor.
     /// - A control with `El.onSetValue` takes `.number(...)` directly, clamped to usable bounds.
     /// - A control with `El.onStep` takes `.number(...)` as whole steps from its current value,
     ///   updating the mounted range value in place so repeated pre-commit `SetValue` requests do not stack.
+    /// - Unhandled `SetValue` on non-read-only, non-range elements delegates to ancestor `El.onA11yAction`.
     @discardableResult
     internal func performAccessibilitySetValue(
         _ id: String,
@@ -406,7 +427,7 @@ public extension Runtime {
     ) -> Bool {
         guard let idx = a11yTargetIndex(id), a11yAllowed(idx) else { return false }
         let node = flatNodes[idx]
-        guard !node.el.isA11yEffectivelyDisabled else { return false }
+        guard !isNodeDisabled(idx) else { return false }
         let readOnly = isNodeReadOnly(idx)
 
         if node.el.hasEditAccess, !readOnly, case .text(let text)? = value {
@@ -444,10 +465,10 @@ public extension Runtime {
             dirtyCommit(at: now)
             return true
         }
-        if node.el.hasEditAccess && node.el.a11yReadOnly {
+        if node.el.hasEditAccess && readOnly {
             return false
         }
-        return false
+        return dispatchDelegatedA11yAction(for: idx, action: .setValue, at: now)
     }
 
     /// Invokes a custom accessibility action registered via `El.a11yAction` / `El.onA11yAction`
@@ -456,7 +477,7 @@ public extension Runtime {
     func accessibilityCustomAction(_ id: String, actionID: Int32, at now: Double = 0) -> Bool {
         guard let idx = a11yTargetIndex(id), a11yAllowed(idx) else { return false }
         let node = flatNodes[idx]
-        guard !node.el.isA11yEffectivelyDisabled else { return false }
+        guard !isNodeDisabled(idx) else { return false }
         guard let match = node.el.resolvedCustomA11yActions.first(where: { $0.action.id == actionID }) else {
             return false
         }
@@ -473,7 +494,7 @@ public extension Runtime {
     func accessibilityCustomAction(_ id: String, name: String, at now: Double = 0) -> Bool {
         guard let idx = a11yTargetIndex(id), a11yAllowed(idx) else { return false }
         let node = flatNodes[idx]
-        guard !node.el.isA11yEffectivelyDisabled else { return false }
+        guard !isNodeDisabled(idx) else { return false }
         guard let match = node.el.resolvedCustomA11yActions.first(where: { $0.action.name == name }) else {
             return false
         }
@@ -486,11 +507,12 @@ public extension Runtime {
 
     /// Nearest live, enabled, allowed strict ancestor of `idx` with `El.onA11yAction` delegate (commit 793c9eb0f).
     internal func a11yActionAncestor(of idx: Int) -> Int? {
+        guard !isNodeDisabled(idx) else { return nil }
         var walk = flatNodes[idx].parentIndex
         while let anc = walk, flatNodes.indices.contains(anc) {
             guard a11yAllowed(anc) else { return nil }
             let el = flatNodes[anc].el
-            if !el.isA11yEffectivelyDisabled && el.a11yActionDelegate != nil {
+            if !isNodeDisabled(anc) && el.a11yActionDelegate != nil {
                 return anc
             }
             walk = flatNodes[anc].parentIndex
@@ -503,13 +525,13 @@ public extension Runtime {
     internal func dispatchDelegatedA11yAction(for idx: Int, action: AccessibilityAction, at now: Double) -> Bool {
         guard a11yAllowed(idx) else { return false }
         let targetNode = flatNodes[idx]
-        guard !targetNode.el.isA11yEffectivelyDisabled else { return false }
+        guard !isNodeDisabled(idx) else { return false }
         var delegates: [ErasedA11yActionDelegate<State>] = []
         var walk = targetNode.parentIndex
         while let anc = walk, flatNodes.indices.contains(anc) {
             guard a11yAllowed(anc) else { break }
             let el = flatNodes[anc].el
-            if !el.isA11yEffectivelyDisabled, let delegate = el.a11yActionDelegate {
+            if !isNodeDisabled(anc), let delegate = el.a11yActionDelegate {
                 delegates.append(delegate)
             }
             walk = flatNodes[anc].parentIndex
@@ -573,17 +595,17 @@ public extension Runtime {
         guard allowed && !node.effectiveInert else { return [] }
         var actions: [AccessibilityAction] = []
         // `El.ariaDisabled` keeps `.focus` while gating activation actions behind `enabled`.
-        let focusAllowed = !el.a11yDisabled
-        if focusAllowed && (el.focusable || (el.hasEditAccess && !el.isA11yEffectivelyDisabled)) {
+        let focusAllowed = !isNodeHardDisabled(node.index)
+        let enabled = !isNodeDisabled(node.index)
+        if focusAllowed && (el.focusable || (el.hasEditAccess && enabled)) {
             if el.focusable { actions.append(.focus) }
         }
-        let enabled = !el.isA11yEffectivelyDisabled
         guard enabled else { return actions }
 
         let role = resolvedRole ?? el.role
         let steps = el.hasAuthoredHandlers && el.handlers.onStep != nil
         let setsValue = el.hasAuthoredHandlers && el.handlers.onSetValue != nil
-        let isReadOnly = (readOnly ?? el.a11yReadOnly) || (el.hasEditLens && !el.hasEditAccess)
+        let isReadOnly = (readOnly ?? isNodeReadOnly(node.index)) || (el.hasEditLens && !el.hasEditAccess)
         let pressable = a11yPressable(el)
         let hasDelegatedClick = delegatedA11y && AccessibilityRoleRules.compositeItem(role)
         if pressable || el.hasEditLens || hasDelegatedClick ||
@@ -613,7 +635,7 @@ public extension Runtime {
     /// Additional canonical dump action names beyond `AccessibilityAction` cases (`a11y/dump.rs::ACTIONS`).
     internal func a11yNodeExtraActions(_ node: FlatNode, allowed: Bool = true, isSecure: Bool = false, readOnly: Bool? = nil) -> [String] {
         let el = node.el
-        let enabled = allowed && !el.isA11yEffectivelyDisabled && !node.effectiveInert
+        let enabled = allowed && !isNodeDisabled(node.index) && !node.effectiveInert
         guard enabled else { return [] }
         var extra: [String] = []
         if (el.hasAuthoredHandlers && el.handlers.onSecondaryClick != nil) || el._cold?.imageMenu != nil {
@@ -622,7 +644,7 @@ public extension Runtime {
         if !el.resolvedCustomA11yActions.isEmpty {
             extra.append("custom-action")
         }
-        let isReadOnly = (readOnly ?? el.a11yReadOnly) || (el.hasEditLens && !el.hasEditAccess)
+        let isReadOnly = (readOnly ?? isNodeReadOnly(node.index)) || (el.hasEditLens && !el.hasEditAccess)
         if el.hasEditAccess {
             if !isReadOnly { extra.append("replace-selected-text") }
             if !isSecure { extra.append("set-text-selection") }
@@ -642,22 +664,29 @@ public extension Runtime {
     }
 
     /// Whether `a11y_action` takes `action` on node `node` (`a11y/actions.rs`, commit 23493b069):
-    /// disabled controls (`disabled(true)` or `ariaDisabled(true)`) reject activation actions while
-    /// `ariaDisabled(true)` still permits `.focus`.
+    /// disabled controls (`disabled(true)` or `ariaDisabled(true)` on self or ancestor) reject activation
+    /// actions while `ariaDisabled(true)` still permits `.focus`.
     internal func a11yTakes(_ action: AccessibilityAction, on node: FlatNode) -> Bool {
         let el = node.el
-        let enabled = !el.isA11yEffectivelyDisabled
+        let enabled = !isNodeDisabled(node.index)
         switch action {
         // `(Click, None) if pressable` / `(Click, None) if input` (focus).
         case .press: return enabled && (a11yPressable(el) || el.handlers.editLens != nil)
         case .expand, .collapse:
             return enabled && action == AccessibilityAction.disclosure(expanded: el.a11yExpanded, pressable: a11yPressable(el))
         // `(Focus, None) if focusable`: `ariaDisabled` stays focusable when `focusable` is true.
-        case .focus: return !el.a11yDisabled && (el.focusable || (enabled && el.hasEditAccess))
+        case .focus: return !isNodeHardDisabled(node.index) && (el.focusable || (enabled && el.hasEditAccess))
         // `(Increment | Decrement, None) if steps`.
         case .increment, .decrement: return enabled && el.handlers.onStep != nil
         case .setValue:
-            return enabled && ((el.hasEditAccess && !el.a11yReadOnly) || el.handlers.onSetValue != nil || el.handlers.onStep != nil)
+            return AccessibilityTreeBuilder.offersSetValue(
+                enabled: enabled,
+                editable: el.hasEditAccess,
+                readOnly: isNodeReadOnly(node.index) || (el.hasEditLens && !el.hasEditAccess),
+                steps: el.hasAuthoredHandlers && el.handlers.onStep != nil,
+                setsValue: el.hasAuthoredHandlers && el.handlers.onSetValue != nil,
+                range: el.effectiveA11yRange
+            )
         case .scrollIntoView: return true
         }
     }

@@ -2466,7 +2466,10 @@ public enum HeadlessRunner {
                     if case let .awaitKey(waitKey, waitS) = s.action {
                         if runtime.find(waitKey) == nil {
                             let startWaitNs = RuneExecutionContext.uptimeNanoseconds
-                            let deadlineWaitNs = startWaitNs &+ UInt64(max(0.0, waitS) * 1_000_000_000.0)
+                            let clampedWaitS = waitS.isFinite ? min(max(0.0, waitS), 1_000_000_000.0) : 1_000_000_000.0
+                            let deltaNs = UInt64(clampedWaitS * 1_000_000_000.0)
+                            let (sumWaitNs, waitOverflow) = startWaitNs.addingReportingOverflow(deltaNs)
+                            let deadlineWaitNs = waitOverflow ? UInt64.max : sumWaitNs
                             while true {
                                 drainSharedUpdates(at: runtime.currentTime)
                                 lastCaptured = try captureFrame(at: runtime.currentTime)
@@ -2648,13 +2651,15 @@ public enum HeadlessRunner {
                     case .popupPick(let id):
                         try? runtime.resolvePopup(id)
                     case .fileDialogAnswer(let url):
-                        if let pending = runtime.takeFileDialog() {
+                        if runtime.hasOpenFilesDialog() {
+                            try? runtime.resolveFileDialogFiles(url.map { [$0] }, at: animNow)
+                        } else if let pending = runtime.takeFileDialog() {
                             runtime.answerFileDialog(pending.id, .success(url))
+                        } else {
+                            try? runtime.resolveFileDialog(url)
                         }
                     case .fileDialogFiles(let urls):
-                        if let pending = runtime.takeFileDialog() {
-                            runtime.answerFileDialog(pending.id, .success(urls.first))
-                        }
+                        try? runtime.resolveFileDialogFiles(urls, at: animNow)
                     case .awaitKey:
                         break
                     }
@@ -3748,8 +3753,13 @@ private final class TracePresentsQueue {
 #if !os(WASI) && canImport(Dispatch)
 /// Off-thread trace file writer matching `tooling/trace.rs::TraceOut` so frame submission never blocks on disk I/O.
 private final class TraceBackgroundWriter: @unchecked Sendable {
+    private final class HandleBox: @unchecked Sendable {
+        var fileHandle: FileHandle?
+        init(_ fh: FileHandle) { self.fileHandle = fh }
+    }
+
     private let queue = DispatchQueue(label: "rune.trace.writer", qos: .utility)
-    private var fileHandle: FileHandle?
+    private let box: HandleBox
     private let path: String
 
     init(path: String) throws {
@@ -3760,24 +3770,26 @@ private final class TraceBackgroundWriter: @unchecked Sendable {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         FileManager.default.createFile(atPath: path, contents: nil)
-        self.fileHandle = try FileHandle(forWritingTo: url)
+        self.box = HandleBox(try FileHandle(forWritingTo: url))
     }
 
     func enqueue(_ batch: [String]) {
         guard !batch.isEmpty else { return }
         let payload = Data((batch.joined(separator: "\n") + "\n").utf8)
-        queue.async { [weak self] in
-            guard let fh = self?.fileHandle else { return }
+        let handleBox = box
+        queue.async {
+            guard let fh = handleBox.fileHandle else { return }
             try? fh.write(contentsOf: payload)
         }
     }
 
     func flushAndClose() {
+        let handleBox = box
         queue.sync {
-            if let fh = fileHandle {
+            if let fh = handleBox.fileHandle {
                 try? fh.synchronize()
                 try? fh.close()
-                fileHandle = nil
+                handleBox.fileHandle = nil
             }
         }
     }

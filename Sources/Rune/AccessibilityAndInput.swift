@@ -687,6 +687,8 @@ public enum AccessibilityTreeBuilder {
             root: element,
             ancestors: [],
             inheritedInert: false,
+            inheritedDisabled: false,
+            inheritedHardDisabled: false,
             inheritedSecure: false,
             inheritedDelegatedA11y: false,
             parentRole: .group,
@@ -713,6 +715,8 @@ public enum AccessibilityTreeBuilder {
         root: El<State>,
         ancestors: [El<State>],
         inheritedInert: Bool,
+        inheritedDisabled: Bool,
+        inheritedHardDisabled: Bool,
         inheritedSecure: Bool,
         inheritedDelegatedA11y: Bool,
         parentRole: ElementRole,
@@ -724,7 +728,8 @@ public enum AccessibilityTreeBuilder {
         let inert = inheritedInert || element.isInert
         let allowed = modalRoute?.isEmpty != false
         let isAriaDisabled = element.isAriaDisabled
-        let effectivelyDisabled = element.isA11yEffectivelyDisabled
+        let hardDisabled = inheritedHardDisabled || element.a11yDisabled
+        let effectivelyDisabled = inheritedDisabled || element.isA11yEffectivelyDisabled
 
         let nodeId = element.keyId ?? path
         let absRect = MotionRect.fromXYWH(
@@ -757,7 +762,7 @@ public enum AccessibilityTreeBuilder {
         }
 
         let enabled = !effectivelyDisabled && !inert && allowed
-        let focusAllowed = !element.a11yDisabled && !inert && allowed
+        let focusAllowed = !hardDisabled && !inert && allowed
         let keyboardTarget = focusAllowed && element.focusable && (element.role != .presentation || element.explicitlyFocusable)
         let childDelegatedA11y: Bool = {
             if !allowed || inert { return false }
@@ -785,6 +790,8 @@ public enum AccessibilityTreeBuilder {
                     root: root,
                     ancestors: childAncestors,
                     inheritedInert: inert,
+                    inheritedDisabled: effectivelyDisabled,
+                    inheritedHardDisabled: hardDisabled,
                     inheritedSecure: isSecure,
                     inheritedDelegatedA11y: childDelegatedA11y,
                     parentRole: nextParentRole,
@@ -797,7 +804,7 @@ public enum AccessibilityTreeBuilder {
 
         guard let semanticRole = AccessibilityRoleRules.projectedRole(
             for: element,
-            takesFocus: element.focusable && !element.a11yDisabled,
+            takesFocus: element.focusable && !hardDisabled,
             keyboardTarget: keyboardTarget
         ) else {
             appendChildren(to: &nodes, nextParentRole: parentRole, nextParentListStart: parentListStart)

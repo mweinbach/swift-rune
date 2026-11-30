@@ -1414,15 +1414,19 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     }
 
     public func isFileDialogOpen() -> Bool {
-        runtime.fileDialogJSON() != nil
+        runtime.fileDialogJSON() != nil || runtime.hasOpenFilesDialog()
     }
 
     public func resolveFileDialog(_ url: URL?) throws {
+        if runtime.hasOpenFilesDialog() {
+            try runtime.resolveFileDialogFiles(url.map { [$0] })
+            return
+        }
         try runtime.resolveFileDialog(url)
     }
 
     public func resolveFileDialogFiles(_ urls: [URL]?) throws {
-        try runtime.resolveFileDialog(urls?.first)
+        try runtime.resolveFileDialogFiles(urls)
     }
 
     public func backdropDark() -> Bool? {

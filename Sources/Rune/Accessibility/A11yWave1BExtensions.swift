@@ -444,6 +444,22 @@ public extension El {
         runtimeExtras[Self.a11yDelegateExtraKey] as? ErasedA11yActionDelegate<State>
     }
 
+    internal static func liftA11yActionDelegateBox<Parent>(
+        to _: Parent.Type,
+        from raw: Any?,
+        isValid: @escaping () -> Bool,
+        get: @escaping () -> State?,
+        set: @escaping (State) -> Void
+    ) -> Any? {
+        guard let box = raw as? ErasedA11yActionDelegate<State> else { return nil }
+        return ErasedA11yActionDelegate<Parent> { _, targetKey, action, tx in
+            guard isValid(), var child = get() else { return false }
+            let handled = box.handle(&child, targetKey, action, &tx)
+            set(child)
+            return handled
+        }
+    }
+
     /// Attaches an `InlineIcon` with accessible `label` and optional `help` tooltip (`InlineIcon::label` / `help`, commit 07ed376ae).
     func inlineIcon(
         at byteOffset: Int,

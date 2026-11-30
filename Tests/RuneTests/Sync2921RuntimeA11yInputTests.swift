@@ -307,4 +307,190 @@ struct Sync2921RuntimeA11yInputTests {
         let sel = TextSelection(texts: [], text: "abc", truncated: true)
         #expect(sel.truncated())
     }
+
+    // MARK: - Auditor #131 Regression Tests
+
+    @Test func edgeBandAllowsClicksAndPerpendicularDragsAndInnermostWins() {
+        struct S {
+            var clicks = 0
+            var outerEdgeDrags = 0
+            var innerEdgeDrags = 0
+            var vDragCount = 0
+        }
+        let rt = Runtime(state: S(), viewport: Vec2(300, 200)) { _, _ -> El<S> in
+            el().key("outer").w(300).h(200)
+                .onEdgeDrag(.left, width: 30) { s, _, _ in s.outerEdgeDrags += 1 }
+                .child(
+                    el().key("inner").absolute(x: 0, y: 0).w(200).h(200)
+                        .onEdgeDrag(.left, width: 30) { s, _, _ in s.innerEdgeDrags += 1 }
+                        .onDrag { s, d, _ in if d.phase == .move { s.vDragCount += 1 } }
+                        .child(
+                            el().key("edge-btn").absolute(x: 4, y: 10).w(22).h(22).bg(Self.blue)
+                                .onClick { s in s.clicks += 1 }
+                        )
+                )
+        }
+        _ = rt.renderFrame(at: 0)
+
+        // 1. Clicking a button inside the left edge band is NOT swallowed.
+        rt.pointerDown(at: Vec2(12, 20), at: 0.1)
+        rt.pointerUp(at: Vec2(12, 20), at: 0.12)
+        #expect(rt.state.clicks == 1)
+        #expect(rt.state.outerEdgeDrags == 0 && rt.state.innerEdgeDrags == 0)
+
+        // 2. Perpendicular (vertical) drag inside left edge band aborts edge drag & runs normal drag.
+        rt.pointerDown(at: Vec2(10, 60), at: 0.2)
+        rt.pointerMove(to: Vec2(10, 100), at: 0.25)
+        rt.pointerUp(at: Vec2(10, 120), at: 0.3)
+        #expect(rt.state.vDragCount >= 1)
+        #expect(rt.state.outerEdgeDrags == 0 && rt.state.innerEdgeDrags == 0)
+
+        // 3. Inward horizontal drag claims edge drag on innermost ancestor (`inner`, not `outer`).
+        rt.pointerDown(at: Vec2(10, 80), at: 0.4)
+        rt.pointerMove(to: Vec2(50, 80), at: 0.45)
+        rt.pointerUp(at: Vec2(80, 80), at: 0.5)
+        #expect(rt.state.innerEdgeDrags >= 2)
+        #expect(rt.state.outerEdgeDrags == 0)
+    }
+
+    @Test func windowBlurReleasesPointerLockAndEdgeDragAndDeduplicatesFocusLost() {
+        struct S {
+            var focusLostCount = 0
+            var edgeCancelled = false
+        }
+        let rt = Runtime(state: S(), viewport: Vec2(300, 200)) { _, _ -> El<S> in
+            el().key("root").w(300).h(200)
+                .onEdgeDrag(.left, width: 24) { s, d, _ in
+                    if d.isCancelled { s.edgeCancelled = true }
+                }
+                .child(
+                    el().key("field").absolute(x: 40, y: 10).w(100).h(30).focusable(true)
+                        .onFocusLost { s, _ in s.focusLostCount += 1 }
+                )
+                .child(
+                    el().key("lockbox").absolute(x: 40, y: 60).w(120).h(80)
+                        .pointerLock { _, _, _ in }
+                )
+        }
+        _ = rt.renderFrame(at: 0)
+
+        // Capture pointer lock, focus "field", then blur window:
+        // blur must release pointer lock and fire onFocusLost once (deduplicated).
+        rt.pointerDown(at: Vec2(80, 90), at: 0.1)
+        #expect(rt.takePointerLockEffect() == .grab)
+        #expect(rt.isPointerLocked)
+
+        rt.accessibilityAction("field", .focus, at: 0.11)
+        #expect(rt.state.focusLostCount == 0)
+        rt.dispatchFocus(false, at: 0.2)
+        #expect(!rt.isPointerLocked)
+        #expect(rt.takePointerLockEffect() == .ungrab)
+        #expect(rt.state.focusLostCount == 1)
+
+        // Blurring in-app focus while already window-blurred must not double-fire onFocusLost.
+        rt.update(at: 0.25) { _, tx in tx.blur() }
+        _ = rt.renderFrame(at: 0.25)
+        #expect(rt.state.focusLostCount == 1)
+
+        // Regain focus, start edge drag, then blur window -> cancels edge drag.
+        rt.dispatchFocus(true, at: 0.3)
+        rt.pointerDown(at: Vec2(10, 150), at: 0.35)
+        rt.pointerMove(to: Vec2(40, 150), at: 0.36)
+        rt.dispatchFocus(false, at: 0.4)
+        #expect(rt.state.edgeCancelled)
+    }
+
+    @Test func linkHoverLeaveFiresOnceDropHoverWithinFiresAndCaretBrowseMultibyteSnaps() throws {
+        struct S {
+            var linkHoverEvents: [String?] = []
+            var dropWithinStates: [Bool] = []
+        }
+        let multiText = "aé🚀z\n12345"
+        let rt = Runtime(state: S(), viewport: Vec2(300, 200)) { _, _ -> El<S> in
+            col().key("root").w(300).h(200)
+                .onDropHoverWithin { s, inside, _ in s.dropWithinStates.append(inside) }
+                .child(
+                    text("Visit Docs now").key("link-lbl").w(200).h(24)
+                        .link(TextLink(6..<10, id: "docs"))
+                        .onLink { _, _, _ in }
+                        .onLinkHover { s, id, _, _ in s.linkHoverEvents.append(id) }
+                )
+                .child(
+                    text(multiText).key("multi").w(200).h(60).selectable(true).caretBrowsing(true)
+                )
+        }
+        _ = rt.renderFrame(at: 0)
+
+        // Link hover enter & leave -> leave fires exactly once.
+        let lbl = try #require(rt.elements().first(where: { $0.key == "link-lbl" }))
+        // Move over "Docs" link then move outside link-lbl
+        var entered = false
+        for dx in stride(from: Float(20), through: Float(120), by: 4) {
+            rt.pointerMove(to: Vec2(lbl.rect[0] + dx, lbl.rect[1] + 10), at: 0.1 + Double(dx) * 0.001)
+            if rt.state.linkHoverEvents.contains("docs") {
+                entered = true
+                break
+            }
+        }
+        #expect(entered)
+        let beforeLeaveCount = rt.state.linkHoverEvents.count
+        rt.pointerMove(to: Vec2(250, 180), at: 0.3)
+        #expect(rt.state.linkHoverEvents.count == beforeLeaveCount + 1)
+        #expect(rt.state.linkHoverEvents.last == Optional<String>.none)
+
+        // `El.onDropHoverWithin` enter & exit via `fileDrop`.
+        let sampleFile = DroppedFile(url: URL(fileURLWithPath: "/tmp/sample.txt"))
+        _ = rt.receiveFileDrop(.entered([sampleFile], at: Vec2(50, 50)), at: 0.4)
+        _ = rt.receiveFileDrop(.exited, at: 0.45)
+        #expect(rt.state.dropWithinStates == [true, false])
+
+        // Caret-browsing ArrowUp from line 2 into multibyte UTF-8 line 1 lands on a valid UTF-8 scalar boundary.
+        let multiNode = try #require(rt.flatNodes.first(where: { $0.key == "multi" }))
+        let line2Start = multiText.utf8.count - 5 // "12345"
+        rt.setCaretBrowse(path: multiNode.path, byteOffset: line2Start + 3, extendSelection: false)
+        #expect(rt.handleCaretBrowseKey(KeyEvent(key: .arrowUp), at: 0.5))
+        let pos = try #require(rt.caretBrowsePosition)
+        let bytes = Array(multiText.utf8)
+        if pos.byteOffset < bytes.count {
+            #expect((bytes[pos.byteOffset] & 0xC0) != 0x80)
+        }
+    }
+
+    @Test func imageMenuValidatesAddressAndSavesBytesToFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rune-img-menu-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let outURL = dir.appendingPathComponent("saved.png")
+        let payload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])
+
+        let rt = Runtime(state: 0, viewport: Vec2(200, 120)) { _, _ -> El<Int> in
+            col().key("root").w(200).h(120)
+                .child(
+                    el().key("bad-addr").w(80).h(40)
+                        .imageMenu(ImageMenu(save: .bytes(payload), fileName: "saved.png", address: "javascript:alert(1)"))
+                )
+        }
+        _ = rt.renderFrame(at: 0)
+        rt.pointerDown(at: Vec2(20, 20), button: .secondary, at: 0.1)
+        _ = rt.renderFrame(at: 0.11)
+        let popupResult = try #require(rt.takePopup())
+        guard case .success(let popup) = popupResult else {
+            Issue.record("Expected popup show, got \(popupResult)")
+            return
+        }
+        let itemIds = popup.menu.entries.compactMap { entry -> String? in
+            if case .item(let item) = entry { return item.id }
+            return nil
+        }
+        #expect(!itemIds.contains("copy-image-address"))
+        #expect(itemIds.contains("save-image-as"))
+
+        try rt.resolvePopup("save-image-as")
+        _ = rt.renderFrame(at: 0.2)
+        let dialog = try #require(rt.takeFileDialog())
+        rt.answerFileDialog(dialog.id, .success(outURL))
+        _ = rt.renderFrame(at: 0.25)
+        let written = try Data(contentsOf: outURL)
+        #expect(written == payload)
+    }
 }

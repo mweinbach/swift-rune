@@ -161,7 +161,11 @@ extension Runtime {
                 let col = offset - ls
                 let prevEnd = ls - 1
                 let prevStart = lineStart(prevEnd)
-                setCaretBrowse(path: node.path, byteOffset: min(prevEnd, prevStart + col), extendSelection: extend)
+                var target = min(prevEnd, prevStart + col)
+                while target > prevStart && target < utf8.count && (utf8[target] & 0xC0) == 0x80 {
+                    target -= 1
+                }
+                setCaretBrowse(path: node.path, byteOffset: target, extendSelection: extend)
             } else if let gPos = posInGroup, gPos > 0 {
                 let prevNode = flatNodes[groupSelectable[gPos - 1]]
                 let prevLen = selectableNodeText(prevNode)?.utf8.count ?? 0
@@ -173,7 +177,11 @@ extension Runtime {
                 let col = offset - lineStart(offset)
                 let nextStart = le + 1
                 let nextEnd = lineEnd(nextStart)
-                setCaretBrowse(path: node.path, byteOffset: min(nextEnd, nextStart + col), extendSelection: extend)
+                var target = min(nextEnd, nextStart + col)
+                while target > nextStart && target < utf8.count && (utf8[target] & 0xC0) == 0x80 {
+                    target -= 1
+                }
+                setCaretBrowse(path: node.path, byteOffset: target, extendSelection: extend)
             } else if let gPos = posInGroup, gPos + 1 < groupSelectable.count {
                 let nextNode = flatNodes[groupSelectable[gPos + 1]]
                 setCaretBrowse(path: nextNode.path, byteOffset: 0, extendSelection: extend)
@@ -204,7 +212,7 @@ extension Runtime {
         }
         guard let idx = menuNodeIdx else { return false }
         let node = flatNodes[idx]
-        guard !node.effectiveInert, !node.el.a11yDisabled, let spec = node.el._cold?.imageMenu else { return false }
+        guard !node.effectiveInert, !isNodeDisabled(idx), let spec = node.el._cold?.imageMenu else { return false }
 
         let pixels = spec.pixels ?? node.el.pixelsPayload
         var menu = PopupMenu()
@@ -217,34 +225,51 @@ extension Runtime {
             menu = menu.item("save-image-as", RuneLabels.shared.label(for: .saveImageAs))
             hasItems = true
         }
-        if let addr = spec.address, !addr.isEmpty {
+        let validAddress: String? = spec.address.flatMap { try? UrlOpener.validate($0) }
+        if validAddress != nil {
             menu = menu.item("copy-image-address", RuneLabels.shared.label(for: .copyImageAddress))
             hasItems = true
         }
         guard hasItems else { return false }
 
+        let saveSource = spec.save
+        let saveFileName = spec.fileName
         enqueuePopupRequest(ErasedPopupRequest(
             menu: menu,
             anchor: .point(windowPos.x, windowPos.y),
-            onPick: { [weak self] _, pickedId, tx in
-                guard let self, let pickedId else { return }
+            onPick: { _, pickedId, tx in
+                guard let pickedId else { return }
                 switch pickedId {
                 case "copy-image":
                     if let px = pixels {
                         tx.copyImage(px)
                     }
                 case "copy-image-address":
-                    if let addr = spec.address {
+                    if let addr = validAddress {
                         tx.copyText(addr)
                     }
                 case "save-image-as":
-                    // Route through standard save dialog request when available.
-                    let opts = FileDialogOptions(fileName: spec.fileName)
-                    tx.saveFile(opts) { (_: inout State, _: FileDialogResult, _: inout Tx) in }
+                    guard let source = saveSource else { break }
+                    let opts = FileDialogOptions(fileName: saveFileName)
+                    tx.saveFile(opts) { (_: inout State, result: FileDialogResult, _: inout Tx) in
+                        guard case .success(let destURL?) = result else { return }
+                        switch source {
+                        case .bytes(let data):
+                            try? data.write(to: destURL, options: .atomic)
+                        case .filePath(let srcPath):
+                            let resolved = URL(fileURLWithPath: srcPath).resolvingSymlinksInPath()
+                            guard let vals = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                                  vals.isRegularFile == true,
+                                  let size = vals.fileSize,
+                                  size >= 0 && size <= 256 * 1024 * 1024 else { return }
+                            if let data = try? Data(contentsOf: resolved) {
+                                try? data.write(to: destURL, options: .atomic)
+                            }
+                        }
+                    }
                 default:
                     break
                 }
-                _ = self
             },
             isFieldMenu: false
         ))
@@ -335,11 +360,6 @@ extension Runtime {
             var tx = makeTx(at: now)
             enterHandler(&state, nextLinkId, nextLinkRect, &tx)
             applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
-        } else if nextPath == nil, let prevPath, let pIdx = nodeByPath[prevPath],
-                  let leaveHandler = flatNodes[pIdx].el.handlers.onLinkHover {
-            var tx = makeTx(at: now)
-            leaveHandler(&state, nil, nil, &tx)
-            applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
         }
     }
 
@@ -359,10 +379,6 @@ extension Runtime {
         guard let pending = sync2921.activeFieldMenuIntercept else { return }
         sync2921.activeFieldMenuIntercept = nil
         guard let picked else { return }
-        if activeModalPath != nil && pending.deferredModalPick {
-            sync2921.deferredFieldMenuPick = (targetPath: pending.targetPath, picked: picked)
-            return
-        }
         dispatchCustomOrBuiltinFieldMenuPick(pending: pending, picked: picked, at: now)
     }
 

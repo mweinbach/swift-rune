@@ -197,8 +197,7 @@ extension Runtime {
             word: targetWord,
             suggestions: targetSuggestions,
             spellToggleEnabled: spellToggle?.enabled,
-            capturedLanguages: capturedLanguages,
-            deferredModalPick: activeModalPath != nil
+            capturedLanguages: capturedLanguages
         )
 
         // App-level `App.onFieldMenu` interception (`00af793d2`).

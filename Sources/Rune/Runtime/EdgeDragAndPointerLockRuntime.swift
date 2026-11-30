@@ -10,7 +10,7 @@ extension Runtime {
         let topHit = hitTest(at: windowPos, predicate: { _ in true })
         let topIdx = topHit?.node.index
 
-        // Walk from outermost ancestor down (or paint-order eligible nodes whose subtree owns the hit).
+        // Walk from innermost hit node up through ancestors (`edge_drag.rs:105`: innermost matching ancestor wins).
         let candidates: [Int]
         if let topIdx {
             var chain: [Int] = []
@@ -19,10 +19,9 @@ extension Runtime {
                 chain.append(i)
                 cur = flatNodes[i].parentIndex
             }
-            // Ancestor claims edge swipe first (`on_edge_drag`: outermost first!).
-            candidates = chain.reversed()
+            candidates = chain
         } else {
-            candidates = flatNodes.indices.filter { !flatNodes[$0].el.handlers.edgeDrags.isEmpty }
+            candidates = flatNodes.indices.reversed().filter { !flatNodes[$0].el.handlers.edgeDrags.isEmpty }
         }
 
         let safe = cxSettings.safeAreaInsets // [top, right, bottom, left]
@@ -74,6 +73,7 @@ extension Runtime {
                     startWindow: windowPos,
                     startLocal: startLocal,
                     lastWindow: windowPos,
+                    scale: scale,
                     nodeSize: Vec2(rect.width / scale, rect.height / scale),
                     direction: node.flow == .rtl ? .rtl : .ltr,
                     mods: mods,
@@ -105,7 +105,8 @@ extension Runtime {
         if !cap.started {
             let slop: Float = 4.0
             let dist = hypotf(dx, dy)
-            guard dist >= slop else { return true }
+            // Stay passive under slop so taps/clicks inside the edge band complete normally.
+            guard dist >= slop else { return false }
             // Verify movement matches the edge's inward direction; otherwise release to normal gestures.
             let inward: Bool
             switch cap.edge {
@@ -117,6 +118,14 @@ extension Runtime {
             guard inward else {
                 sync2921.activeEdgeDrag = nil
                 return false
+            }
+            // Take over from any underlying tap/press/drag/touch once inward slop is crossed.
+            if let tid = cap.touchId {
+                if isTouching {
+                    touchUp(id: tid, at: windowPos, time: now, cancelled: true)
+                }
+            } else {
+                cancelPointerForTouchHold(at: now)
             }
             cap.started = true
             let stepDelta = Vec2(windowPos.x - cap.startWindow.x, windowPos.y - cap.startWindow.y)
@@ -161,8 +170,8 @@ extension Runtime {
         at now: Double
     ) {
         let local = Vec2(
-            cap.startLocal.x + (windowPos.x - cap.startWindow.x),
-            cap.startLocal.y + (windowPos.y - cap.startWindow.y)
+            cap.startLocal.x + (windowPos.x - cap.startWindow.x) / cap.scale,
+            cap.startLocal.y + (windowPos.y - cap.startWindow.y) / cap.scale
         )
         var drag = Drag(
             window: windowPos,

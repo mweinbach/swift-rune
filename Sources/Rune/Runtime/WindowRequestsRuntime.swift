@@ -130,44 +130,64 @@ extension Runtime {
         return sync2921.pendingUrgentFrame
     }
 
-    /// Returns pending `Tx.openUrlThen` requests as `(id, url, sameTab)` tuples for the host to dispatch.
+    /// Drains and returns queued `Tx.openUrlThen` requests as `(id, url, sameTab)` tuples for the host to dispatch.
+    /// Callbacks remain stored in flight until delivered via `resolveOpenUrlThen(_:result:at:)`.
     public func takeOpenUrlThen() -> [(id: UInt64, url: String, sameTab: Bool)] {
-        sync2921.pendingOpenUrlThen.map { ($0.id, $0.request.url, $0.request.sameTab) }
+        defer { sync2921.queuedOpenUrlThen.removeAll(keepingCapacity: true) }
+        return sync2921.queuedOpenUrlThen
     }
 
     /// Delivers the async result of a `Tx.openUrlThen` request back to its callback.
     @discardableResult
     public func resolveOpenUrlThen(_ id: UInt64, result: Result<Void, OpenUrlError>, at now: Double? = nil) -> Bool {
-        guard let idx = sync2921.pendingOpenUrlThen.firstIndex(where: { $0.id == id }) else { return false }
-        let entry = sync2921.pendingOpenUrlThen.remove(at: idx)
+        sync2921.queuedOpenUrlThen.removeAll { $0.id == id }
+        guard let request = sync2921.inFlightOpenUrlThen.removeValue(forKey: id) else { return false }
         let t = now ?? currentTime
         var tx = makeTx(at: t)
         var stateBox: Any = state
-        if entry.request.invoke(&stateBox, result, &tx), let updated = stateBox as? State {
+        if request.invoke(&stateBox, result, &tx), let updated = stateBox as? State {
             state = updated
         }
         applyTx(tx, at: t)
         return true
     }
 
-    /// Returns pending `Tx.openFiles` requests as `(id, options)` tuples.
+    /// Drains and returns queued `Tx.openFiles` requests as `(id, options)` tuples.
+    /// Callbacks remain stored in flight until delivered via `resolveOpenFiles(_:result:at:)`.
     public func takeOpenFiles() -> [(id: UInt64, options: FileDialogOptions)] {
-        sync2921.pendingOpenFiles.map { ($0.id, $0.request.options) }
+        defer { sync2921.queuedOpenFiles.removeAll(keepingCapacity: true) }
+        return sync2921.queuedOpenFiles
     }
 
     /// Delivers the async result of a `Tx.openFiles` multi-file picker back to its callback.
     @discardableResult
     public func resolveOpenFiles(_ id: UInt64, result: FileDialogFilesResult, at now: Double? = nil) -> Bool {
-        guard let idx = sync2921.pendingOpenFiles.firstIndex(where: { $0.id == id }) else { return false }
-        let entry = sync2921.pendingOpenFiles.remove(at: idx)
+        sync2921.queuedOpenFiles.removeAll { $0.id == id }
+        guard let request = sync2921.inFlightOpenFiles.removeValue(forKey: id) else { return false }
         let t = now ?? currentTime
         var tx = makeTx(at: t)
         var stateBox: Any = state
-        if entry.request.invoke(&stateBox, result, &tx), let updated = stateBox as? State {
+        if request.invoke(&stateBox, result, &tx), let updated = stateBox as? State {
             state = updated
         }
         applyTx(tx, at: t)
         return true
+    }
+
+    /// Whether a multi-file `Tx.openFiles` dialog request is currently queued or in flight.
+    public func hasOpenFilesDialog() -> Bool {
+        !sync2921.queuedOpenFiles.isEmpty || !sync2921.inFlightOpenFiles.isEmpty
+    }
+
+    /// Headless convenience resolving whichever multi-file (`Tx.openFiles`) or single-file
+    /// dialog is currently open (`runtime/input/api.rs::resolve_file_dialog_files`).
+    public func resolveFileDialogFiles(_ urls: [URL]?, at now: Double? = nil) throws {
+        if let id = sync2921.queuedOpenFiles.first?.id ?? sync2921.inFlightOpenFiles.keys.min() {
+            let res: FileDialogFilesResult = urls.map { .success($0.map(\.path)) } ?? .success(nil)
+            _ = resolveOpenFiles(id, result: res, at: now)
+            return
+        }
+        try resolveFileDialog(urls?.first)
     }
 
     /// Drains all Wave 1A/1B `Tx` requests into `sync2921` during `applyTxResolved`.
@@ -227,15 +247,16 @@ extension Runtime {
             for req in tx.openUrlThenRequests {
                 let id = sync2921.nextOpenUrlThenId
                 sync2921.nextOpenUrlThenId &+= 1
-                sync2921.pendingOpenUrlThen.append((id: id, request: req))
-                _ = try? urlOpener.open(req.url, sameTab: req.sameTab)
+                sync2921.queuedOpenUrlThen.append((id: id, url: req.url, sameTab: req.sameTab))
+                sync2921.inFlightOpenUrlThen[id] = req
             }
         }
         if !tx.openFilesRequests.isEmpty {
             for req in tx.openFilesRequests {
                 let id = sync2921.nextOpenFilesId
                 sync2921.nextOpenFilesId &+= 1
-                sync2921.pendingOpenFiles.append((id: id, request: req))
+                sync2921.queuedOpenFiles.append((id: id, options: req.options))
+                sync2921.inFlightOpenFiles[id] = req
             }
         }
         if !tx.addedFonts.isEmpty {
@@ -514,14 +535,27 @@ extension Runtime {
         }
     }
 
-    /// Applies an offered `LayoutSeed` on commit 0 if viewport and scale match (`seed_layout_reads`).
+    /// Applies an offered `LayoutSeed` on commit 1 (before first layout settles) if viewport, scale,
+    /// and zoom match (`layout_seed.rs:seed_layout_reads`).
     internal func applyOfferedLayoutSeedIfNeeded() -> Bool {
-        guard viewCommitCount == 0 else { return false }
+        guard viewCommitCount <= 1 else { return false }
         switch sync2921.layoutSeedStatus {
         case .given:
             return true
         case .offered(let seed):
             sync2921.layoutSeedStatus = .none
+            if seed.zoom.isFinite && seed.zoom > 0.05 && seed.zoom <= 8.0
+                && abs(seed.zoom - cxSettings.zoomState.k) > 1e-5 {
+                let prevWhy = commitWhyPending
+                cxSettings.zoomState.k = seed.zoom
+                let (zVp, zScale) = cxSettings.zoomState.view()
+                cxSettings.isApplyingZoom = true
+                viewport = zVp
+                pixelScale = zScale
+                cxSettings.isApplyingZoom = false
+                needsCommit = false
+                commitWhyPending = prevWhy
+            }
             let fits = abs(seed.scale - pixelScale) < 1e-4
                 && seed.viewport.count == 2
                 && abs(seed.viewport[0] - viewport.x) < 0.01
@@ -530,6 +564,7 @@ extension Runtime {
             for (k, r) in seed.rects {
                 layoutSeen.rects[k] = r
             }
+            sync2921.offeredSeedRects = seed.rects
             sync2921.layoutSeedStatus = .given
             return true
         case .none, .checked:
@@ -543,6 +578,7 @@ extension Runtime {
             sync2921.layoutSeedStatus = .checked
             LaunchMarks.mark(held ? "layout.seed.held" : "layout.seed.moved")
         }
+        sync2921.offeredSeedRects = nil
         if viewCommitCount <= 1, sync2921.firstLayoutSeed == nil, let seed = layoutSeed() {
             sync2921.firstLayoutSeed = seed
         }

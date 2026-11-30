@@ -71,9 +71,9 @@ extension Runtime {
         case .started:
             sync2921.activeTouches[id] = TouchPoint(id: id, pos: pos, startPos: pos, time: time)
             if sync2921.activeTouches.count == 1 {
-                if beginEdgeDragIfMatched(at: pos, touchId: id, mods: .none, at: time) {
-                    return true
-                }
+                // Arm edge-drag candidate passively without blocking single-finger tap/scroll
+                // until inward slop is actually crossed (`edge_drag.rs` + `touch_machine.rs`).
+                _ = beginEdgeDragIfMatched(at: pos, touchId: id, mods: .none, at: time)
                 let axis = touchDragAxisConstraint(at: pos)
                 sync2921.touchMultiPhase = .oneFinger(id: id, axisLocked: axis)
                 return false

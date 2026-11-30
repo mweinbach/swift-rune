@@ -172,10 +172,23 @@ extension Runtime {
             ran = dispatchKitWindowFocusHandlers(focused, at: now, why: CommitWhy.input)
             endInputDispatch(mark, queuedAction: true)
         }
-        guard !focused else { return ran }
+        guard !focused else {
+            sync2921.lastWindowBlurredFocusPath = nil
+            return ran
+        }
         let finished = finishComposition(at: now)
         let keysLost = physicalWithFallback(.focusLost, fallbackKey: nil, at: now)
-        return ran || finished || keysLost
+        var focusLostRan = false
+        if let fp = focusedPath, let fIdx = nodeByPath[fp], flatNodes.indices.contains(fIdx) {
+            sync2921.lastWindowBlurredFocusPath = fp
+            if let onFocusLost = flatNodes[fIdx].el.handlers.onFocusLost {
+                var tx = makeTx(at: now)
+                onFocusLost(&state, &tx)
+                applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                focusLostRan = true
+            }
+        }
+        return ran || finished || keysLost || focusLostRan
     }
 
     private func dispatchKitWindowFocusHandlers(_ focused: Bool, at now: Double, why: UInt16) -> Bool {

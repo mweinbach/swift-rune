@@ -257,6 +257,23 @@ public extension AccessibilityTreeBuilder {
             }
             return false
         }
+        func isElementDisabled(_ i: Int) -> Bool {
+            var walk: Int? = i
+            while let cur = walk, elements.indices.contains(cur) {
+                let info = elements[cur]
+                if info.disabled || info.a11yInput?.ariaDisabled == true { return true }
+                walk = info.parentIndex
+            }
+            return false
+        }
+        func isElementHardDisabled(_ i: Int) -> Bool {
+            var walk: Int? = i
+            while let cur = walk, elements.indices.contains(cur) {
+                if elements[cur].disabled { return true }
+                walk = elements[cur].parentIndex
+            }
+            return false
+        }
         func hasSecureAncestor(_ i: Int) -> Bool {
             var walk = elements[i].parentIndex
             while let p = walk, elements.indices.contains(p) {
@@ -270,7 +287,7 @@ public extension AccessibilityTreeBuilder {
             if info.a11yHidden || info.exiting || info.opacity <= 0.01 || hasSecureAncestor(i) { return .hidden }
             if info.a11yInput?.modalMember == false && !info.modalAncestor { return .hidden }
             let input = info.a11yInput
-            let takesFocus = info.focusable && !info.disabled
+            let takesFocus = info.focusable && !isElementHardDisabled(i)
             let keyboardTarget = takesFocus && !info.inert &&
                 (info.role != .presentation || input?.explicitFocus == true)
             let role = AccessibilityRoleRules.projectedRole(
@@ -321,11 +338,12 @@ public extension AccessibilityTreeBuilder {
         }
 
         func hasDelegatedAncestor(_ i: Int) -> Bool {
+            guard !isElementDisabled(i) else { return false }
             var walk = elements[i].parentIndex
             while let p = walk, elements.indices.contains(p) {
                 let info = elements[p]
                 if info.inert || info.exiting || info.a11yInput?.modalMember == false { return false }
-                if !info.disabled && info.a11yInput?.ariaDisabled != true && info.a11yInput?.hasActionDelegate == true {
+                if !isElementDisabled(p) && info.a11yInput?.hasActionDelegate == true {
                     return true
                 }
                 walk = info.parentIndex
@@ -342,10 +360,10 @@ public extension AccessibilityTreeBuilder {
                 ? AccessibilityTreeEdges.hasAncestorOrSelf(idx, count: elements.count, parent: { elements[$0].parentIndex }, matching: { elements[$0].a11yInput?.explicitInert == true })
                 : info.inert
             let isAriaDisabled = input?.ariaDisabled == true
-            let effectivelyDisabled = info.disabled || isAriaDisabled
+            let effectivelyDisabled = isElementDisabled(idx)
             let allowed = !outsideModal && !inert
             let enabled = !effectivelyDisabled && allowed
-            let focusAllowed = !info.disabled && allowed
+            let focusAllowed = !isElementHardDisabled(idx) && allowed
             let isReadOnly = isElementReadOnly(idx) || (input?.isInput == true && input?.editable == false)
 
             let isTextField = input?.isInput == true
@@ -766,6 +784,21 @@ public extension Runtime {
             return under
         }()
 
+        let (nodeDisabled, nodeHardDisabled): ([Bool], [Bool]) = {
+            let n = flatNodes.count
+            var disabled = [Bool](repeating: false, count: n)
+            var hardDisabled = [Bool](repeating: false, count: n)
+            for i in 0..<n {
+                let p = mounts[i].parent
+                let parentDisabled = p.map { $0 < i ? disabled[$0] : false } ?? false
+                let parentHard = p.map { $0 < i ? hardDisabled[$0] : false } ?? false
+                let el = flatNodes[i].el
+                disabled[i] = parentDisabled || el.isA11yEffectivelyDisabled
+                hardDisabled[i] = parentHard || el.a11yDisabled
+            }
+            return (disabled, hardDisabled)
+        }()
+
         func projection(_ i: Int) -> AccessibilityTreeEdges.Projection {
             let mounted = mounts[i]
             if isExiting(mounted.id) {
@@ -777,7 +810,7 @@ public extension Runtime {
             if modalVisible == nil && activeModalPath != nil && !modalMemberPaths.contains(mounted.path) && !modalAncestorPaths.contains(mounted.path) {
                 return .hidden
             }
-            if reuseSemantic, storage.slots[i].inert == mounted.inert, let cached = storage.slots[i].projection {
+            if reuseSemantic, !nodeHardDisabled[i], storage.slots[i].inert == mounted.inert, let cached = storage.slots[i].projection {
                 return cached
             }
             return authoredProjection(i)
@@ -788,7 +821,7 @@ public extension Runtime {
             if el.isA11yHidden || el.opacity <= 0.01 || flatNodes[i].key == "__v_top_spacer" || flatNodes[i].key == "__v_bot_spacer" {
                 result = .hidden
             } else {
-                let takesFocus = nodeTakesFocus(el, webFocus: webFocus)
+                let takesFocus = nodeTakesFocus(el, webFocus: webFocus) && !nodeHardDisabled[i]
                 let keyboardTarget = takesFocus && !flatNodes[i].effectiveInert && (el.role != .presentation || el.explicitlyFocusable)
                 if let role = AccessibilityRoleRules.projectedRole(for: el, takesFocus: takesFocus, keyboardTarget: keyboardTarget) {
                     result = .node(role)
@@ -798,7 +831,7 @@ public extension Runtime {
             }
             changes += 1
             // LiveText / liveRangeValue updates the flat element in place and can change role/value.
-            if reuseSemantic, el.liveText == nil, el._cold?.liveRangeValueBinding == nil {
+            if reuseSemantic, !nodeHardDisabled[i], el.liveText == nil, el._cold?.liveRangeValueBinding == nil {
                 storage.slots[i] = .init(projection: result, inert: flatNodes[i].effectiveInert)
             }
             return result
@@ -902,12 +935,13 @@ public extension Runtime {
         }
 
         func hasDelegatedAncestor(_ idx: Int) -> Bool {
+            guard !nodeDisabled[idx] else { return false }
             var walk = mounts[idx].parent
             while let p = walk, flatNodes.indices.contains(p) {
                 let allowedP = !mounts[p].inert && (activeModalPath == nil || modalMemberPaths.contains(mounts[p].path)) && !isExiting(mounts[p].id)
                 if !allowedP { return false }
                 let pEl = flatNodes[p].el
-                if !pEl.isA11yEffectivelyDisabled && pEl.a11yActionDelegate != nil { return true }
+                if !nodeDisabled[p] && pEl.a11yActionDelegate != nil { return true }
                 walk = mounts[p].parent
             }
             return false
@@ -1026,8 +1060,9 @@ public extension Runtime {
             let virtualOwner = virtualAt[idx]
             let parentList = mounted.parent.flatMap { virtualAt[$0] }
             if reuseSemantic, virtualOwner == nil, parentList == nil,
-               let cached = storage.slots[idx].template, cached.insideScroll == insideScroll {
-                if let branch = refreshStaticBranch(cached, at: idx) { return branch }
+               let cached = storage.slots[idx].template, cached.insideScroll == insideScroll,
+               cached.node.isDisabled == (nodeDisabled[idx] || mounted.inert) {
+                if !nodeDisabled[idx], let branch = refreshStaticBranch(cached, at: idx) { return branch }
                 // A normal projection may filter or promote children in this subtree.
                 cached.branch = nil
                 let wasPublished = cached.snapshot == previousSnapshot
@@ -1121,9 +1156,9 @@ public extension Runtime {
                 : node.effectiveInert
             let allowed = !outsideModal && !inert
             let isAriaDisabled = el.isAriaDisabled
-            let effectivelyDisabled = el.isA11yEffectivelyDisabled
+            let effectivelyDisabled = nodeDisabled[idx]
             let enabled = !effectivelyDisabled && allowed
-            let focusAllowed = !el.a11yDisabled && allowed
+            let focusAllowed = !nodeHardDisabled[idx] && allowed
             var nodeReadOnly = false
             var roWalk: Int? = idx
             while let cur = roWalk {
@@ -1512,9 +1547,9 @@ public extension Runtime {
                 return dispatchDelegatedA11yAction(for: flatIdx, action: action, at: now)
             }
             // `(Click, None) if input => A11yAct::Focus(None)` → `set_focus(path, true)`.
-            // `ariaDisabled` stays focusable for `.focus` (`!flat.el.a11yDisabled`).
+            // `ariaDisabled` stays focusable for `.focus` (`!isNodeHardDisabled(flatIdx)`).
             if action == .focus || (action == .press && !a11yPressable(flat.el) && flat.el.handlers.editLens != nil) {
-                guard !flat.el.a11yDisabled else { return false }
+                guard !isNodeHardDisabled(flatIdx) else { return false }
                 setFocus(path: flat.path, keyboard: true, at: now)
                 focusedLinkIndex = nil
                 dirtyCommit(at: now)
@@ -1533,7 +1568,7 @@ public extension Runtime {
             let all = elements()
             let target = all.first(where: { $0.path == id }) ?? all.first(where: { matchesAuthoredKey($0.key, id) })
             guard let target, !target.inert, let parent = target.parentIndex, all.indices.contains(parent),
-                  let owner = a11yTargetIndex(all[parent].path), a11yAllowed(owner), !flatNodes[owner].el.a11yDisabled,
+                  let owner = a11yTargetIndex(all[parent].path), a11yAllowed(owner), !isNodeHardDisabled(owner),
                   let box = linkBoxesByPath[all[parent].path]?.first(where: {
                       target.path == "\(all[parent].path)#link-\($0.linkIndex)"
                   }) else { return false }
@@ -1545,7 +1580,7 @@ public extension Runtime {
                 focusedKey = box.link.id
                 dirtyCommit(at: now)
             case .press:
-                guard !text.el.isA11yEffectivelyDisabled, let onLink = text.el.handlers.onLink else { return false }
+                guard !isNodeDisabled(owner), let onLink = text.el.handlers.onLink else { return false }
                 var tx = makeTx(at: now)
                 onLink(&state, box.link.id, &tx)
                 applyTx(tx, at: now)
@@ -1559,7 +1594,7 @@ public extension Runtime {
         case .focus, .press, .expand, .collapse, .setValue, .scrollIntoView:
             return false
         case .increment, .decrement:
-            guard let flatIdx, !flatNodes[flatIdx].el.isA11yEffectivelyDisabled,
+            guard let flatIdx, !isNodeDisabled(flatIdx),
                   let onStep = flatNodes[flatIdx].el.handlers.onStep else {
                 return false
             }

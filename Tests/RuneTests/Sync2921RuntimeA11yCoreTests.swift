@@ -331,6 +331,21 @@ struct Sync2921RuntimeA11yCoreTests {
         let seed = rt.layoutSeed()
         #expect(seed != nil)
         #expect(seed?.rects["card"] != nil)
+        #expect(rt.firstLayoutSeed != nil)
+        #expect(rt.firstLayoutSeed?.rects["card"] != nil)
+
+        // Offering a seed before commit 1 populates firstLayoutSeed on commit 1.
+        let rtSeeded = Runtime(state: S(), viewport: Vec2(300, 200)) { _, cx in
+            _ = cx.layout("card")
+            return el().key("root").w(300).h(200)
+                .child(el().key("card").w(120).h(60).bg(Self.blue))
+        }
+        if let seed {
+            rtSeeded.offerLayoutSeed(seed)
+        }
+        _ = rtSeeded.renderFrame(at: 0)
+        #expect(rtSeeded.firstLayoutSeed != nil)
+        #expect(rtSeeded.firstLayoutSeed?.rects["card"] != nil)
 
         rt.update(at: 0.1) { _, tx in
             tx.haptic(.selection)
@@ -379,13 +394,18 @@ struct Sync2921RuntimeA11yCoreTests {
         #expect(rt.takeHoldFrame() != nil)
         #expect(rt.takeUrgentFrame() == true)
 
+        // `takeOpenUrlThen` drains queue on first call without eagerly double-opening in `urlOpener`.
+        #expect(rt.takeUrlRequests().isEmpty)
         let pendingUrls = rt.takeOpenUrlThen()
         #expect(pendingUrls.count == 1)
+        #expect(rt.takeOpenUrlThen().isEmpty)
         rt.resolveOpenUrlThen(pendingUrls[0].id, result: .success(()), at: 0.2)
         #expect(rt.state.openedUrlOk == true)
 
+        // `takeOpenFiles` drains queue on first call while keeping in-flight callback resolvable.
         let pendingFiles = rt.takeOpenFiles()
         #expect(pendingFiles.count == 1)
+        #expect(rt.takeOpenFiles().isEmpty)
         rt.resolveOpenFiles(pendingFiles[0].id, result: .success(["/a", "/b"]), at: 0.2)
         #expect(rt.state.openedFileCount == 2)
 

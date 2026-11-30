@@ -365,6 +365,15 @@ extension El {
                 ) {
                     extras[El<Parent>.onSelectionChangeExtraKey] = mapped
                 }
+                if let mappedDelegate = El<State>.liftA11yActionDelegateBox(
+                    to: Parent.self,
+                    from: extras[El<State>.a11yDelegateExtraKey],
+                    isValid: isValid,
+                    get: get,
+                    set: set
+                ) {
+                    extras[El<Parent>.a11yDelegateExtraKey] = mappedDelegate
+                }
                 dst.runtimeExtras = extras
             }
         }

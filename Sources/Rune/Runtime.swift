@@ -5280,6 +5280,10 @@ public final class Runtime<State> {
         }
         layoutSeen.reads = pass.reads
         layoutSeen.rects = finalSeen
+        let seedHeld = sync2921.offeredSeedRects.map { offered in
+            finalSeen.count == offered.count && finalSeen.allSatisfy { k, v in offered[k] == v }
+        } ?? false
+        finishLayoutSeedCheck(held: seedHeld)
 
         viewHelpLook = pass.helpLook
         virtualSelectionSources = pass.virtualExpansion.selectionSources
@@ -12414,8 +12418,10 @@ public final class Runtime<State> {
             }
         }
 
-        if button == .primary, beginEdgeDragIfMatched(at: pos, touchId: nil, mods: mods, at: now) {
-            return
+        if button == .primary {
+            // Arm edge-drag candidate passively without blocking clicks or perpendicular drags
+            // inside the edge band until inward slop (>= 4 pt) is crossed.
+            _ = beginEdgeDragIfMatched(at: pos, touchId: nil, mods: mods, at: now)
         }
 
         if button != .primary {
@@ -14225,12 +14231,43 @@ public final class Runtime<State> {
         fileDropState.handle(phase)
         flightRecorder.record(kind: "fileDrop", at: now)
         var dropFeedbackAccepted = false
+        func updateDropHoverWithin(at point: Vec2?) {
+            var nextPaths: Set<String> = []
+            if let point, let topHit = hitTestDetailed(at: point, predicate: { _ in true }) {
+                var cur: Int? = topHit.node.index
+                while let i = cur, flatNodes.indices.contains(i) {
+                    let n = flatNodes[i]
+                    if !n.effectiveInert, !n.el.a11yDisabled, n.el.handlers.drop?.onDropHoverWithin != nil {
+                        nextPaths.insert(n.path)
+                    }
+                    cur = n.parentIndex
+                }
+            }
+            let leaving = sync2921.activeDropHoverWithinPaths.subtracting(nextPaths)
+            let entering = nextPaths.subtracting(sync2921.activeDropHoverWithinPaths)
+            sync2921.activeDropHoverWithinPaths = nextPaths
+            for path in leaving {
+                if let idx = nodeByPath[path], let onWithin = flatNodes[idx].el.handlers.drop?.onDropHoverWithin {
+                    var tx = makeTx(at: now)
+                    onWithin(&state, false, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                }
+            }
+            for path in entering {
+                if let idx = nodeByPath[path], let onWithin = flatNodes[idx].el.handlers.drop?.onDropHoverWithin {
+                    var tx = makeTx(at: now)
+                    onWithin(&state, true, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                }
+            }
+        }
         switch phase {
         case .entered(let files, at: let pt):
             let urls = files.map(\.url)
             sync2921.activeDragPaths = urls
             sync2921.activeDragMods = slice2State.currentMods
             sync2921.activeDragOperations = .copy
+            updateDropHoverWithin(at: pt)
             if let hit = hitTestDetailed(at: pt, predicate: { $0.el.handlers.drop != nil }),
                let spec = hit.node.el.handlers.drop {
                 let pEv = PointerEvent(
@@ -14260,6 +14297,7 @@ public final class Runtime<State> {
         case .hovered(at: let pt):
             let urls = sync2921.activeDragPaths
             sync2921.activeDragMods = slice2State.currentMods
+            updateDropHoverWithin(at: pt)
             if let hit = hitTestDetailed(at: pt, predicate: { $0.el.handlers.drop != nil }),
                let spec = hit.node.el.handlers.drop {
                 let pEv = PointerEvent(
@@ -14289,6 +14327,7 @@ public final class Runtime<State> {
         case .dropped(let files, at: _):
             sync2921.activeDragPaths = files.map(\.url)
             defer {
+                updateDropHoverWithin(at: nil)
                 sync2921.activeDragPaths = []
                 sync2921.activeDragMods = .none
                 sync2921.activeDragOperations = []
@@ -14306,6 +14345,7 @@ public final class Runtime<State> {
             }
             return accepted
         case .exited:
+            updateDropHoverWithin(at: nil)
             sync2921.activeDragPaths = []
             sync2921.activeDragMods = .none
             sync2921.activeDragOperations = []
@@ -15142,6 +15182,11 @@ public final class Runtime<State> {
             inputMachines.pendingKeysLost = false
             inputMachines.pendingKeysLostTime = nil
             if cancelPointerForFocusLoss(at: t) { cancelOrHoverDirty = true }
+            if releasePointerLock(at: t) { cancelOrHoverDirty = true }
+            if sync2921.activeEdgeDrag != nil {
+                cancelActiveEdgeDrag(at: t)
+                cancelOrHoverDirty = true
+            }
         }
         if let hook = onFocus {
             handledFocus = true

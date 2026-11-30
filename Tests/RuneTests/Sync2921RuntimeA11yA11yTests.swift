@@ -1032,4 +1032,88 @@ struct Sync2921RuntimeA11yA11yTests {
         #expect(host.lastSpoken.contains(where: { $0.text.contains("Saved") }))
     }
     #endif
+
+    @Test("Ancestor disabled/ariaDisabled blocks descendant activation, a11yTakes(.setValue) respects ancestor readOnly/range usability, and unhandled setValue delegates")
+    func ancestorDisabledSetValueTakesAndDelegation() throws {
+        struct S {
+            var clicks = 0
+            var customHits = 0
+            var edit = TextEdit("hello")
+            var roEdit = TextEdit("locked")
+            var delegated: [(String, AccessibilityAction)] = []
+        }
+        let rt = Runtime(state: S(), viewport: Vec2(360, 260), systemDark: true) { _, _ -> El<S> in
+            let hardBox: El<S> = col().key("hard-box").disabled(true).children([
+                el().key("hard-btn").role(.button).label("Hard").focusable(true).size(80, 24)
+                    .onClick { st, _ in st.clicks += 1 }
+                    .a11yAction("act", label: "Act") { st, _ in st.customHits += 1 },
+                textInput(key: "hard-in", \S.edit).singleLine().label("Hard input"),
+            ])
+            let ariaBox: El<S> = col().key("aria-box").ariaDisabled(true).children([
+                el().key("aria-btn").role(.button).label("Soft").focusable(true).size(80, 24)
+                    .onClick { st, _ in st.clicks += 1 },
+            ])
+            let roWrap: El<S> = col().key("ro-wrap").readOnly(true).onA11yAction { st, target, action, _ in
+                st.delegated.append((target, action))
+                return true
+            }.child(
+                textInput(key: "ro-field", \S.roEdit).singleLine().label("ReadOnly")
+            )
+            let delList: El<S> = col().key("del-list").role(.listbox).onA11yAction { st, target, action, _ in
+                st.delegated.append((target, action))
+                return true
+            }.children([
+                el().key("opt-1").role(.option).label("Item 1").focusable(true).size(100, 24),
+                el().key("bad-slider").role(.slider).label("Bad")
+                    .rangeValue(5, min: 10, max: 0).rangeStep(1).size(100, 20)
+                    .onStep { _, _, _ in },
+            ])
+            return col().size(360, 260).children([hardBox, ariaBox, roWrap, delList])
+        }
+        rt.frame(at: 0)
+
+        let snap = rt.accessibilitySnapshot()
+        let hardBtn = try #require(findNode(snap, "hard-btn"))
+        #expect(hardBtn.isDisabled)
+        #expect(!hardBtn.isFocusable)
+        #expect(hardBtn.actions.isEmpty)
+        #expect(hardBtn.customActions.isEmpty)
+        #expect(!rt.accessibilityAction("hard-btn", .press, at: 0.1))
+        #expect(!rt.accessibilityAction("hard-btn", .focus, at: 0.1))
+        #expect(!rt.accessibilityCustomAction("hard-btn", name: "act", at: 0.1))
+        #expect(!rt.accessibilityAction("hard-in", .setValue, value: .text("nope"), at: 0.1))
+        #expect(rt.state.clicks == 0 && rt.state.customHits == 0 && rt.state.edit.text == "hello")
+
+        let ariaBtn = try #require(findNode(snap, "aria-btn"))
+        #expect(ariaBtn.isDisabled)
+        #expect(ariaBtn.isFocusable)
+        #expect(ariaBtn.actions.contains(.focus))
+        #expect(!ariaBtn.actions.contains(.press))
+        #expect(rt.accessibilityAction("aria-btn", .focus, at: 0.15))
+        #expect(!rt.accessibilityAction("aria-btn", .press, at: 0.15))
+        #expect(rt.state.clicks == 0)
+
+        // AccessibilityTreeBuilder.project(elements:...) agrees on inherited disabled.
+        let elSnap = AccessibilityTreeBuilder.project(elements: rt.elements(), focusedPath: nil, viewport: Vec2(360, 260))
+        #expect(findNode(elSnap, "hard-btn")?.isDisabled == true)
+        #expect(findNode(elSnap, "hard-btn")?.actions.isEmpty == true)
+        #expect(findNode(elSnap, "aria-btn")?.isDisabled == true)
+        #expect(findNode(elSnap, "aria-btn")?.actions.contains(.press) == false)
+
+        // Read-only input inside ancestor readOnly rejects SetValue and does NOT bubble to delegate.
+        let roFlat = try #require(rt.flatNodes.first { $0.key == "ro-field" })
+        #expect(!rt.a11yTakes(.setValue, on: roFlat))
+        #expect(!rt.accessibilityAction("ro-field", .setValue, value: .text("changed"), at: 0.2))
+        #expect(rt.state.roEdit.text == "locked")
+        #expect(rt.state.delegated.isEmpty)
+
+        // Unusable range slider reports a11yTakes(.setValue) == false.
+        let badFlat = try #require(rt.flatNodes.first { $0.key == "bad-slider" })
+        #expect(!rt.a11yTakes(.setValue, on: badFlat))
+
+        // Unhandled SetValue on plain option delegates to ancestor El.onA11yAction.
+        #expect(rt.accessibilityAction("opt-1", .setValue, value: .text("x"), at: 0.25))
+        #expect(rt.state.delegated.count == 1)
+        #expect(rt.state.delegated.first?.0 == "opt-1" && rt.state.delegated.first?.1 == AccessibilityAction.setValue)
+    }
 }

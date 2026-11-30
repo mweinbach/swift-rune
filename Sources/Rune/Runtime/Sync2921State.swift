@@ -93,6 +93,7 @@ internal struct ActiveEdgeDragCapture<State> {
     var startWindow: Vec2
     var startLocal: Vec2
     var lastWindow: Vec2
+    var scale: Float
     var nodeSize: Vec2
     var direction: Direction
     var mods: Mods
@@ -173,7 +174,6 @@ internal struct PendingFieldMenuIntercept {
     var suggestions: [String]
     var spellToggleEnabled: Bool?
     var capturedLanguages: [String]
-    var deferredModalPick: Bool = false
 }
 
 // MARK: - VirtualItems Container State (`crates/rune/src/runtime/virtual_items/mod.rs`)
@@ -206,9 +206,11 @@ internal struct Sync2921RuntimeState<State> {
     var pendingRepresentedFile: URL?? = nil
     var pendingHoldFrameMaxSeconds: Double? = nil
     var pendingUrgentFrame: Bool = false
-    var pendingOpenUrlThen: [(id: UInt64, request: TxOpenUrlThenRequest)] = []
+    var queuedOpenUrlThen: [(id: UInt64, url: String, sameTab: Bool)] = []
+    var inFlightOpenUrlThen: [UInt64: TxOpenUrlThenRequest] = [:]
     var nextOpenUrlThenId: UInt64 = 1
-    var pendingOpenFiles: [(id: UInt64, request: TxOpenFilesRequest)] = []
+    var queuedOpenFiles: [(id: UInt64, options: FileDialogOptions)] = []
+    var inFlightOpenFiles: [UInt64: TxOpenFilesRequest] = [:]
     var nextOpenFilesId: UInt64 = 1
     var pendingPollRequested: Bool = false
     var pendingAddedFonts: [Data] = []
@@ -250,7 +252,6 @@ internal struct Sync2921RuntimeState<State> {
     // Field menu customization & `App.onFieldMenu` / `Tx.resolveFieldMenu`
     var fieldMenuInterceptor: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     var activeFieldMenuIntercept: PendingFieldMenuIntercept? = nil
-    var deferredFieldMenuPick: (targetPath: String, picked: String)? = nil
 
     // Matched-geometry handovers from `scene.takeHandovers()`
     var lastMatchedHandovers: [MatchedHandover] = []
@@ -276,6 +277,7 @@ internal struct Sync2921RuntimeState<State> {
 
     // LayoutSeed startup seeding
     var layoutSeedStatus: LayoutSeedStatus = .none
+    var offeredSeedRects: [String: [Float]?]? = nil
     var firstLayoutSeed: LayoutSeed? = nil
 
     // Media keys opt-in & dead-key state

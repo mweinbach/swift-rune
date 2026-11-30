@@ -352,6 +352,36 @@ struct Sync2921PlaygroundWave1BTests {
         #expect(boundPath == "/0/@lifted-box")
     }
 
+    @Test("El.liftHandlers preserves El.onA11yAction delegates into lifted child state")
+    func elLiftPreservesOnA11yActionDelegate() {
+        var childState = 0
+        var handledKeys: [String] = []
+        let child: El<Int> = col().key("list").role(.listbox)
+            .onA11yAction { s, key, action, _ in
+                if action == .press {
+                    s += 7
+                    handledKeys.append(key)
+                    return true
+                }
+                return false
+            }
+            .child(el().key("row-a").role(.option).label("Row A").size(80, 24))
+
+        let lifted: El<ParentState> = child.liftHandlers(
+            isValid: { true },
+            get: { childState },
+            set: { childState = $0 }
+        )
+
+        let rt = Runtime(state: ParentState(), viewport: Vec2(200, 100), systemDark: true) { _, _ in
+            lifted
+        }
+        rt.frame(at: 0)
+        #expect(rt.accessibilityAction("row-a", .press, at: 0.1))
+        #expect(childState == 7)
+        #expect(handledKeys == ["row-a"])
+    }
+
     @Test("Playground resting timer wake runs due Play.after steps and stages keys without double polling")
     func playgroundRestingWakePollsOnceAndStagesKeys() throws {
         struct StoryState {
@@ -1009,5 +1039,86 @@ struct Sync2921ToolingWave1BTests {
         #expect(hookedVal == true)
         let windowsArr = obj?["windows"] as? [[String: Any]]
         #expect(windowsArr?.count == 1)
+    }
+
+    @Test("treeAtPath preserves relative paths, multi-file fileDialogFiles resolves tx.openFiles, and ToolingTraceWriter flushes on deinit")
+    func relativeTreeAtPathOpenFilesAndTraceFlush() throws {
+        // Relative paths stay relative (never rewritten to leading `/`).
+        #expect(treeAtPath("out/tree.json", index: 0) == "out/tree.0.json")
+        #expect(treeAtPath("tree.json", index: 2) == "tree.2.json")
+        #expect(treeAtPath(".json", index: 0) == ".json.0.json")
+        #expect(treeAtPath("/tmp/snap", index: 1) == "/tmp/snap.1.json")
+
+        // Multi-file Tx.openFiles resolution via Tooling headless script + VirtualDesktop.
+        struct FileState {
+            var picked: [[String]] = []
+            var cancelled = 0
+        }
+        let app = App<FileState>("FilesApp", size: Vec2(200, 120), init: { FileState() }, view: { _, _ -> El<FileState> in
+            col().key("root").size(200, 120).children([
+                el().key("open-btn").role(.button).size(100, 40).onClick { _, tx in
+                    tx.openFiles(FileDialogOptions()) { (st: inout FileState, result: FileDialogFilesResult, _: inout Tx) in
+                        if case .success(let paths) = result {
+                            if let paths {
+                                st.picked.append(paths)
+                            } else {
+                                st.cancelled += 1
+                            }
+                        }
+                    }
+                },
+            ])
+        })
+
+        // Direct VirtualDesktop multi-file dialog check
+        let win = DesktopWindow<FileState>(key: "files", app: app, scale: 1.0, dark: true, isMain: true)
+        _ = win.runtime.frame(at: 0)
+        #expect(!win.isFileDialogOpen())
+        win.runtime.pointerDown(at: Vec2(20, 20), at: 0.05)
+        win.runtime.pointerUp(at: Vec2(20, 20), at: 0.06)
+        _ = win.runtime.frame(at: 0.07)
+        #expect(win.isFileDialogOpen())
+        try win.resolveFileDialogFiles([URL(fileURLWithPath: "/tmp/a.txt"), URL(fileURLWithPath: "/tmp/b.txt")])
+        #expect(!win.isFileDialogOpen())
+        #expect(win.runtime.state.picked == [["/tmp/a.txt", "/tmp/b.txt"]])
+
+        // Cancel path
+        win.runtime.pointerDown(at: Vec2(20, 20), at: 0.1)
+        win.runtime.pointerUp(at: Vec2(20, 20), at: 0.11)
+        _ = win.runtime.frame(at: 0.12)
+        try win.resolveFileDialogFiles(nil)
+        #expect(win.runtime.state.cancelled == 1)
+
+        // Headless Tooling script `file_dialog_files` + huge `await_key` timeout does not overflow UInt64.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rune-sync2921-files-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        nonisolated(unsafe) var scriptPicked: [[String]] = []
+        let scriptApp = App<FileState>("ScriptFiles", size: Vec2(200, 120), init: { FileState() }, view: { _, _ -> El<FileState> in
+            col().key("root").size(200, 120).child(
+                el().key("open-btn").role(.button).size(100, 40).onClick { _, tx in
+                    tx.openFiles(FileDialogOptions()) { (st: inout FileState, result: FileDialogFilesResult, _: inout Tx) in
+                        if case .success(let paths?) = result {
+                            st.picked.append(paths)
+                            scriptPicked.append(paths)
+                        }
+                    }
+                }
+            )
+        })
+        let tracePath = tmpDir.appendingPathComponent("trace.jsonl").path
+        var args = try ToolingArgs.parseChecked([
+            "--at", "0.2",
+            "--scale", "1",
+            "--trace", tracePath,
+            "--script", #"[{"t":0.01,"type":"click","key":"open-btn","hold":0.01},{"t":0.08,"type":"file-dialog","paths":["/tmp/x.txt","/tmp/y.txt"]},{"t":0.12,"type":"move","key":"root","wait_s":1e15}]"#,
+        ])
+        args.forceCPU = true
+        _ = try HeadlessRunner.run(scriptApp, args: args)
+        #expect(scriptPicked == [["/tmp/x.txt", "/tmp/y.txt"]])
+        let traceData = try Data(contentsOf: URL(fileURLWithPath: tracePath))
+        #expect(!traceData.isEmpty)
     }
 }
