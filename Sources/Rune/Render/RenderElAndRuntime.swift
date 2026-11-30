@@ -2442,6 +2442,7 @@ extension Runtime {
             }
 
             let layerStartIdx = instances.count
+            var innerLayerStartIdx = layerStartIdx
             let surfaceStartIdx = newSurfaces.count
             let glyphFixupStartIdx = glyphFixups.count
             let imageFixupStartIdx = imageFixups.count
@@ -2655,6 +2656,59 @@ extension Runtime {
                 )
             }
 
+            // 1b. Self-fading backdrop effect slot (`b171244f2`, `layers.rs:419-442` + `slots.rs::push_backdrop_effect`):
+            // A backdrop effect slot whose compositor applies `EffectSite.opacity` emits ahead of
+            // this element's own opacity-only layer (and ahead of its fill, border, and shadows),
+            // matching `El.backdropBlur`: self-fades keep seeing the real backdrop, while fading
+            // ancestors still isolate as Backdrop Roots.
+            let ownLayerIsNonOpacity = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4
+                || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer
+            var effectEmitted = false
+            if !ownLayerIsNonOpacity,
+               let eff = effectSpec,
+               eff.wantsBackdrop,
+               el._cold?.effectAppliesOpacity == true {
+                effectEmitted = true
+                let slotOpacity = (paintEffOpacity * el.elPaintAlpha * hairlineAlpha).clamped(to: 0...1)
+                let effectBleedPt = eff.bleed * max(sc.x, sc.y)
+                let effectVisible = !clipMisses && (
+                    (visibleClipPt.width > 0 && visibleClipPt.height > 0)
+                    || (effectBleedPt > 0
+                        && effRect.right + effectBleedPt >= parentClip.rectPt.x
+                        && effRect.x - effectBleedPt <= parentClip.rectPt.right
+                        && effRect.bottom + effectBleedPt >= parentClip.rectPt.y
+                        && effRect.y - effectBleedPt <= parentClip.rectPt.bottom)
+                )
+                if effectVisible && effOpacity > 0.001 && slotOpacity > 0.001 {
+                    let mark32 = UInt32(truncatingIfNeeded: eff.id)
+                    let packedMark = SIMD4<Float>(
+                        Float(mark32 & 0xFFFF),
+                        Float((mark32 >> 16) & 0xFFFF),
+                        0,
+                        0
+                    )
+                    let effScale = scale * sc.x
+                    var slotInst = RenderInstance(
+                        rect: rectPx,
+                        radii: radiiPx,
+                        fill: SIMD4<Float>(0, 0, 0, slotOpacity),
+                        border: packedMark,
+                        params: SIMD4<Float>(1.0, KIND_EFFECT, eff.bleed * effScale, effScale),
+                        uv: eff.data,
+                        clip: rectClip,
+                        fade: scopeBaseFade
+                    )
+                    if let (_, roundR) = activeRounded {
+                        slotInst.roundClipCorners(roundR)
+                    }
+                    instances.append(slotInst)
+                    marks.append(mark32)
+                    if blurHole == nil {
+                        blurHole = clampSignedCornerRadius(radiiPx, width: rectPx.z, height: rectPx.w)
+                    }
+                }
+            }
+
             if needsLayer {
                 var layerFade = scopeBaseFade
                 if let (_, roundR) = activeRounded {
@@ -2700,6 +2754,7 @@ extension Runtime {
                         pivot: turnPivot
                     )
                 }
+                innerLayerStartIdx = instances.count
                 instances.append(scopeInst)
                 marks.append(0)
             }
@@ -3114,45 +3169,48 @@ extension Runtime {
             }
 
             // 6. Effect slot (`El.effect`, `runtime/paint/slots.rs`)
-            if let eff = effectSpec {
-                let mark32 = UInt32(truncatingIfNeeded: eff.id)
-                let packedMark = SIMD4<Float>(
-                    Float(mark32 & 0xFFFF),
-                    Float((mark32 >> 16) & 0xFFFF),
-                    0,
-                    0
-                )
-                let effScale = scale * sc.x
+            if !effectEmitted, let eff = effectSpec {
                 let appliesOpacity = el._cold?.effectAppliesOpacity ?? false
-                let slotInst = RenderInstance(
-                    rect: rectPx,
-                    radii: radiiPx,
-                    fill: SIMD4<Float>(0, 0, 0, appliesOpacity ? localOpacity : 1.0),
-                    border: packedMark,
-                    params: SIMD4<Float>(eff.wantsBackdrop ? 1.0 : 0.0, KIND_EFFECT, eff.bleed * effScale, effScale),
-                    uv: eff.data,
-                    clip: activeClip,
-                    fade: activeFade
-                )
-                if appliesOpacity || localOpacity >= 1.0 {
-                    instances.append(slotInst)
-                    marks.append(mark32)
-                } else {
-                    var layerBegin = RenderInstance.beginLayer(
-                        bounds: rectPx,
-                        clip: activeClip,
-                        spec: LayerSpec(opacity: localOpacity, blend: .sourceOver, blur: 0, clipRadius: 0)
+                let slotOpacity = localOpacity.clamped(to: 0...1)
+                if !appliesOpacity || slotOpacity > 0.001 {
+                    let mark32 = UInt32(truncatingIfNeeded: eff.id)
+                    let packedMark = SIMD4<Float>(
+                        Float(mark32 & 0xFFFF),
+                        Float((mark32 >> 16) & 0xFFFF),
+                        0,
+                        0
                     )
-                    layerBegin.fade = activeFade
-                    instances.append(layerBegin)
-                    marks.append(0)
-                    var innerSlot = slotInst
-                    innerSlot.clip = NO_CLIP
-                    innerSlot.fade = .zero
-                    instances.append(innerSlot)
-                    marks.append(mark32)
-                    instances.append(RenderInstance.endLayer())
-                    marks.append(0)
+                    let effScale = scale * sc.x
+                    let slotInst = RenderInstance(
+                        rect: rectPx,
+                        radii: radiiPx,
+                        fill: SIMD4<Float>(0, 0, 0, appliesOpacity ? slotOpacity : 1.0),
+                        border: packedMark,
+                        params: SIMD4<Float>(eff.wantsBackdrop ? 1.0 : 0.0, KIND_EFFECT, eff.bleed * effScale, effScale),
+                        uv: eff.data,
+                        clip: activeClip,
+                        fade: activeFade
+                    )
+                    if appliesOpacity || slotOpacity >= 1.0 {
+                        instances.append(slotInst)
+                        marks.append(mark32)
+                    } else {
+                        var layerBegin = RenderInstance.beginLayer(
+                            bounds: rectPx,
+                            clip: activeClip,
+                            spec: LayerSpec(opacity: slotOpacity, blend: .sourceOver, blur: 0, clipRadius: 0)
+                        )
+                        layerBegin.fade = activeFade
+                        instances.append(layerBegin)
+                        marks.append(0)
+                        var innerSlot = slotInst
+                        innerSlot.clip = NO_CLIP
+                        innerSlot.fade = .zero
+                        instances.append(innerSlot)
+                        marks.append(mark32)
+                        instances.append(RenderInstance.endLayer())
+                        marks.append(0)
+                    }
                 }
             }
 
@@ -4207,7 +4265,7 @@ extension Runtime {
                 finishPaint()
             }
 
-            return (true, subtreeDynamic, paintEffOpacity, effBlur, rectPx, radiiPx, effInert, nextChildClip, nextChildTransform, isDissolveScope, needsLayer, outerLayerStarts, cacheEligible, myElementIndex, layerStartIdx, surfaceStartIdx, glyphFixupStartIdx, imageFixupStartIdx, nodeScaleMotion, activeClip, activeFade, effScale, nodePaintHash, elideCache)
+            return (true, subtreeDynamic, paintEffOpacity, effBlur, rectPx, radiiPx, effInert, nextChildClip, nextChildTransform, isDissolveScope, needsLayer, outerLayerStarts, cacheEligible, myElementIndex, innerLayerStartIdx, surfaceStartIdx, glyphFixupStartIdx, imageFixupStartIdx, nodeScaleMotion, activeClip, activeFade, effScale, nodePaintHash, elideCache)
         }
 
         @inline(never)
@@ -4270,7 +4328,7 @@ extension Runtime {
             }
 
             if needsLayer {
-                let innerLayerIdx = layerStartIdx + outerLayerStarts.count
+                let innerLayerIdx = layerStartIdx
                 func truncateLayerChildren(signature: UInt64) {
                     while let last = elidedLayers.last, last.index >= innerLayerIdx {
                         elidedLayers.removeLast()
