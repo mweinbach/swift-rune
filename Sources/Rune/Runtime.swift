@@ -785,6 +785,7 @@ public final class Runtime<State> {
         if let raw = getenv("RUNE_TEXT_SUBPIXEL") { env["RUNE_TEXT_SUBPIXEL"] = String(cString: raw) }
         if let raw = getenv("RUNE_TEXT_PANEL") { env["RUNE_TEXT_PANEL"] = String(cString: raw) }
         if let raw = getenv("RUNE_TEXT_LCD_FILTER") { env["RUNE_TEXT_LCD_FILTER"] = String(cString: raw) }
+        if let raw = getenv("RUNE_TEXT_OLED_SUBPIXEL") { env["RUNE_TEXT_OLED_SUBPIXEL"] = String(cString: raw) }
         return env
     }
 
@@ -804,20 +805,23 @@ public final class Runtime<State> {
         let envSub = env["RUNE_TEXT_SUBPIXEL"].flatMap(SubpixelLayoutPreference.parse)
         let envPanel = env["RUNE_TEXT_PANEL"].flatMap(DisplayPanelPreference.parse)
         let envFilter = env["RUNE_TEXT_LCD_FILTER"].flatMap(LcdFilterMode.parse)
+        let envOledSub = env["RUNE_TEXT_OLED_SUBPIXEL"].flatMap(TextDisplayPolicy.parseBoolEnv)
         let hasDisplayOrPolicy = displayRenderingInfo != nil
             || textDisplayPolicy != .default
-            || envSub != nil || envPanel != nil || envFilter != nil
+            || envSub != nil || envPanel != nil || envFilter != nil || envOledSub != nil
         let explicitSub = textDisplayPolicy.subpixelLayout.explicitLayout ?? envSub?.explicitLayout
         let explicitStripeRequest = explicitSub?.isStripe == true
         let liveWindowsClearTypeLCD = (displayRenderingInfo?.osClearTypeEnabled == true)
             && !profile.oledMode && Double(scale) < 2.0 && profile.effectiveSubpixel.isStripe
-        let subpixelDenied = (explicitSub == .some(.none))
+        let subpixelDenied = !profile.effectiveSubpixel.isSubpixel && (
+            (explicitSub == .some(.none))
             || profile.oledMode
             || Double(scale) >= 2.0
             || !opaqueTarget
             || !dualSourceSupported
             || displayRenderingInfo?.osClearTypeEnabled == false
             || displayRenderingInfo?.subpixelLayout == .some(.none)
+        )
         let context = ResolvedTextContext(
             profile: profile,
             hasDisplayOrPolicy: hasDisplayOrPolicy,

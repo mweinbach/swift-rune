@@ -707,4 +707,785 @@ struct EndToEndSubpixelOLEDTests {
         #expect(mounted.isSubset(of: rt.textSystem.layoutKeys()))
         #expect(rt.textSystem.layoutKeys().contains { $0.authText == "prepared offscreen text" })
     }
+
+    // MARK: - 4. Wave 4 End-to-End 2D Subpixel Geometry & OLED Tests
+
+    private func maxChannelDiff(_ a: [UInt8], _ b: [UInt8]) -> Int {
+        precondition(a.count == b.count)
+        return zip(a, b).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
+    }
+
+    private func pixelAt(_ rgba: [UInt8], width: Int, x: Int, y: Int) -> (r: Int, g: Int, b: Int, a: Int) {
+        let i = (y * width + x) * 4
+        return (Int(rgba[i]), Int(rgba[i + 1]), Int(rgba[i + 2]), Int(rgba[i + 3]))
+    }
+
+    private func pixelLuma(_ rgba: [UInt8], width: Int, x: Int, y: Int) -> Int {
+        let p = pixelAt(rgba, width: width, x: x, y: y)
+        return (p.r + p.g + p.b) / 3
+    }
+
+    /// Aggregates directional channel sums on crisp vertical (left/right) and horizontal (top/bottom)
+    /// white-on-black glyph edges, isolating pure horizontal vs pure vertical transitions.
+    private struct EdgeSignatures {
+        var leftCount = 0
+        var leftR = 0, leftG = 0, leftB = 0
+        var rightCount = 0
+        var rightR = 0, rightG = 0, rightB = 0
+        var topCount = 0
+        var topR = 0, topG = 0, topB = 0
+        var bottomCount = 0
+        var bottomR = 0, bottomG = 0, bottomB = 0
+    }
+
+    private func measureEdgeSignatures(_ rgba: [UInt8], width: Int, height: Int) -> EdgeSignatures {
+        var sig = EdgeSignatures()
+        guard width >= 4, height >= 4 else { return sig }
+        for y in 1..<(height - 1) {
+            for x in 1..<(width - 1) {
+                let p = pixelAt(rgba, width: width, x: x, y: y)
+                let luma = (p.r + p.g + p.b) / 3
+                guard luma > 10 && luma < 245 else { continue }
+                let dx = pixelLuma(rgba, width: width, x: x + 1, y: y) - pixelLuma(rgba, width: width, x: x - 1, y: y)
+                let dy = pixelLuma(rgba, width: width, x: x, y: y + 1) - pixelLuma(rgba, width: width, x: x, y: y - 1)
+                if abs(dx) >= 60 && abs(dy) <= 15 {
+                    if dx > 0 {
+                        sig.leftCount += 1
+                        sig.leftR += p.r; sig.leftG += p.g; sig.leftB += p.b
+                    } else {
+                        sig.rightCount += 1
+                        sig.rightR += p.r; sig.rightG += p.g; sig.rightB += p.b
+                    }
+                } else if abs(dy) >= 60 && abs(dx) <= 15 {
+                    if dy > 0 {
+                        sig.topCount += 1
+                        sig.topR += p.r; sig.topG += p.g; sig.topB += p.b
+                    } else {
+                        sig.bottomCount += 1
+                        sig.bottomR += p.r; sig.bottomG += p.g; sig.bottomB += p.b
+                    }
+                }
+            }
+        }
+        return sig
+    }
+
+    @Test("Conversion helpers, lcdOutlineCoverageMode, ClearType 2D fallback, and rotation cache discriminators")
+    func conversionHelpersCoverageModesAndContextGating() {
+        // 1. SubpixelGeometryDescriptor -> RenderSubpixelGeometry bit-exact packing.
+        let pentile = SubpixelGeometryDescriptor.pentileDiamond
+        let renderGeom = pentile.toRenderSubpixelGeometry()
+        let packed = pentile.packedUniforms
+        #expect(renderGeom.red == packed.0)
+        #expect(renderGeom.green == packed.1)
+        #expect(renderGeom.blue == packed.2)
+        #expect(renderGeom.params == packed.3)
+        #expect(renderGeom.isActive)
+
+        // 2. toOutlineSubpixel2D: cached atlas zeroes horizontal R/B offsets for parity-flip geometry
+        //    while preserving offsetY and Metamer filter radii; non-cached preserves exact offsets.
+        let direct2D = pentile.toOutlineSubpixel2D(forCachedAtlas: false)
+        #expect(direct2D.red == SIMD4<Float>(-0.25, 0.0, 0.70, 0.65))
+        #expect(direct2D.green == SIMD4<Float>(0.0, 0.0, 0.50, 0.50))
+        #expect(direct2D.blue == SIMD4<Float>(0.25, 0.0, 0.70, 0.65))
+        #expect(direct2D.strength == 0.75)
+
+        let cachedPentile2D = pentile.toOutlineSubpixel2D(forCachedAtlas: true)
+        #expect(cachedPentile2D.red == SIMD4<Float>(0.0, 0.0, 0.70, 0.65))
+        #expect(cachedPentile2D.green == SIMD4<Float>(0.0, 0.0, 0.50, 0.50))
+        #expect(cachedPentile2D.blue == SIMD4<Float>(0.0, 0.0, 0.70, 0.65))
+        #expect(cachedPentile2D.strength == 0.75)
+
+        let customParityY = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: -0.25, offsetY: 0.15, filterRadiusX: 0.68, filterRadiusY: 0.64),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: -0.10, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.25, offsetY: 0.15, filterRadiusX: 0.68, filterRadiusY: 0.64),
+            checkerboardParityFlip: true,
+            subpixelStrength: 0.80
+        )
+        let cachedCustomParity = customParityY.toOutlineSubpixel2D(forCachedAtlas: true)
+        #expect(cachedCustomParity.red == SIMD4<Float>(0.0, 0.15, 0.68, 0.64))
+        #expect(cachedCustomParity.blue == SIMD4<Float>(0.0, 0.15, 0.68, 0.64))
+
+        let qdCached = SubpixelGeometryDescriptor.qdOledTriangular.toOutlineSubpixel2D(forCachedAtlas: true)
+        #expect(qdCached == SubpixelGeometryDescriptor.qdOledTriangular.toOutlineSubpixel2D(forCachedAtlas: false))
+        #expect(qdCached.red == SubpixelGeometryDescriptor.qdOledTriangular.red.packed)
+
+        // 3. lcdOutlineCoverageMode maps 1D horizontal (3/5/6), vertical (7/8/9), 2D (10/11/12), grayscale (0).
+        #expect(lcdOutlineCoverageMode(layout: .none, filter: .box3) == 0)
+        #expect(lcdOutlineCoverageMode(layout: .unknown, filter: .fir5) == 0)
+        for h: DisplaySubpixelLayout in [.rgb, .bgr] {
+            #expect(lcdOutlineCoverageMode(layout: h, filter: .box3) == 3)
+            #expect(lcdOutlineCoverageMode(layout: h, filter: .fir5) == 5)
+            #expect(lcdOutlineCoverageMode(layout: h, filter: .light5) == 6)
+        }
+        for v: DisplaySubpixelLayout in [.vrgb, .vbgr] {
+            #expect(lcdOutlineCoverageMode(layout: v, filter: .box3) == 7)
+            #expect(lcdOutlineCoverageMode(layout: v, filter: .fir5) == 8)
+            #expect(lcdOutlineCoverageMode(layout: v, filter: .light5) == 9)
+        }
+        let all2D: [DisplaySubpixelLayout] = [
+            .pentileDiamond, .qdOledTriangular, .sStripeRgb, .sStripeGrb,
+            .largeBlueRgb, .woledRwbg, .woledRgwb, .custom,
+        ]
+        for layout2D in all2D {
+            #expect(lcdOutlineCoverageMode(layout: layout2D, filter: .box3) == 10)
+            #expect(lcdOutlineCoverageMode(layout: layout2D, filter: .fir5) == 11)
+            #expect(lcdOutlineCoverageMode(layout: layout2D, filter: .light5) == 12)
+        }
+
+        // 4. ResolvedTextContext.effectiveSubpixel: 2D activates Windfoil modes and forces ClearType to `.none`.
+        let qdRt = Runtime<Int>(state: 0, viewport: Vec2(64, 32), pixelScale: 1) { _, _ in text("H") }
+        qdRt.clearColor = .white
+        qdRt.setTextDisplayPolicy(.qdOledSubpixel)
+        qdRt.syncTextDisplayContext()
+        let qdCtx = qdRt.textSystem.displayContext
+        #expect(qdCtx.effectiveSubpixel(for: .windfoil, dualSourceSupported: true) == .qdOledTriangular)
+        #expect(qdCtx.effectiveSubpixel(for: .windfoilChromium, dualSourceSupported: true) == .qdOledTriangular)
+        #expect(qdCtx.effectiveSubpixel(for: .windfoilRgb, dualSourceSupported: true) == .qdOledTriangular)
+        #expect(qdCtx.effectiveSubpixel(for: .clearType, dualSourceSupported: true) == .none)
+        #expect(qdCtx.effectiveSubpixel(for: .slug, dualSourceSupported: true) == .none)
+        #expect(qdCtx.effectiveSubpixel(for: .on, dualSourceSupported: true) == .none)
+
+        // Real RGB-stripe OLED under auto + oledSubpixelRendering enables Windfoil & ClearType at 1x, downgrades at 2x.
+        let joled1x = DisplayRenderingInfo(scale: 1.0, subpixelLayout: .rgb, panelTechnology: .rgbStripeOled)
+        qdRt.setTextDisplayPolicy(TextDisplayPolicy.default.oledSubpixelRendering(true))
+        qdRt.setDisplayRenderingInfo(joled1x)
+        let joledCtx1x = qdRt.textSystem.displayContext
+        #expect(joledCtx1x.effectiveSubpixel(for: .windfoil, dualSourceSupported: true) == .rgb)
+        #expect(joledCtx1x.effectiveSubpixel(for: .windfoilChromium, dualSourceSupported: true) == .rgb)
+        #expect(joledCtx1x.effectiveSubpixel(for: .windfoilRgb, dualSourceSupported: true) == .rgb)
+        #expect(joledCtx1x.effectiveSubpixel(for: .clearType, dualSourceSupported: true) == .rgb)
+
+        qdRt.pixelScale = 2.0
+        qdRt.setDisplayRenderingInfo(DisplayRenderingInfo(scale: 2.0, subpixelLayout: .rgb, panelTechnology: .rgbStripeOled))
+        let joledCtx2x = qdRt.textSystem.displayContext
+        #expect(joledCtx2x.effectiveSubpixel(for: .windfoilChromium, dualSourceSupported: true) == .none)
+        #expect(joledCtx2x.effectiveSubpixel(for: .windfoilRgb, dualSourceSupported: true) == .none)
+
+        // 5. DesktopMaskKeyDiscriminator isolates all 4 rotations of QD-OLED via geometryHash even with identical effectiveSubpixel.
+        qdRt.pixelScale = 1.0
+        qdRt.setTextDisplayPolicy(.qdOledSubpixel)
+        var rotDiscriminators: Set<ResolvedTextContext.DesktopMaskKeyDiscriminator> = []
+        for deg: UInt16 in [0, 90, 180, 270] {
+            qdRt.setDisplayRenderingInfo(DisplayRenderingInfo(scale: 1.0, panelTechnology: .qdOled, rotationDegrees: deg))
+            let disc = qdRt.textSystem.displayContext.desktopMaskKeyDiscriminator(for: .windfoilChromium)
+            #expect(disc.subpixelMode == DisplaySubpixelLayout.qdOledTriangular.rawValue)
+            #expect(disc.geometryHash != 0)
+            rotDiscriminators.insert(disc)
+        }
+        #expect(rotDiscriminators.count == 4)
+    }
+
+    #if canImport(Metal)
+    @MainActor
+    private func renderAllBackends(
+        _ frame: RenderFrame,
+        metal: MetalRenderer,
+        maxDiffMetalCPU: Int = 3,
+        maxDiffGLCPU: Int = 3,
+        label: String
+    ) throws -> (metal: [UInt8], cpu: [UInt8]) {
+        let gpu = try metal.renderOffscreen(frame).rgba
+        var cpuTarget = CpuBootTarget(width: frame.width, height: frame.height)
+        _ = try CpuBoot.paint(CpuBootScene(frame: frame), into: &cpuTarget, threads: 1)
+        var cpu = cpuTarget.toRGBA8Tight()
+        // MetalRenderer.renderOffscreen and withTestGLTarget unpremultiply pixels with 0 < a < 255;
+        // normalize CpuBoot's premultiplied RGBA8 identically before pixel-wise parity comparison.
+        if frame.clearColor.w < 1.0 {
+            for i in stride(from: 0, to: cpu.count, by: 4) {
+                let a = cpu[i + 3]
+                if a > 0 && a < 255 {
+                    let af = Float(a) / 255.0
+                    cpu[i] = UInt8(min(255.0, (Float(cpu[i]) / af).rounded()))
+                    cpu[i + 1] = UInt8(min(255.0, (Float(cpu[i + 1]) / af).rounded()))
+                    cpu[i + 2] = UInt8(min(255.0, (Float(cpu[i + 2]) / af).rounded()))
+                }
+            }
+        }
+
+        let mcDiff = maxChannelDiff(gpu, cpu)
+        #expect(mcDiff <= maxDiffMetalCPU, "\(label): Metal vs CPU max channel diff=\(mcDiff)")
+
+        #if (os(macOS) || os(Linux) || os(Windows)) && canImport(CRuneOffscreenGL)
+        try withTestGLTarget { gl, capture in
+            let support = gl.prepareOutlineText(lcd: true)
+            if support.outlines && support.lcd {
+                let glPixels = try capture(frame.width, frame.height) { try gl.draw(frame) }.rgba
+                let gcDiff = maxChannelDiff(glPixels, cpu)
+                #expect(gcDiff <= maxDiffGLCPU, "\(label): OpenGL vs CPU max channel diff=\(gcDiff)")
+            }
+        }
+        #endif
+        return (gpu, cpu)
+    }
+
+    @Test("1. PenTile Diamond uses direct uv.x == 5 path, alternates (px + py) & 1 R/B parity, widens R/B Metamer aperture, and matches across Metal/GL/CPU")
+    @MainActor func pentileDiamondEndToEnd() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        let runtime = Runtime<Int>(state: 0, viewport: Vec2(88, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("HI").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+            )
+        }
+        runtime.clearColor = .black
+        runtime.srgbBlend = true
+        runtime.setTextDisplayPolicy(.pentile.lcdFilter(.box3))
+
+        let frame = renderer.frame(runtime, at: 0)
+        #expect(frame.subpixelGeometry == SubpixelGeometryDescriptor.pentileDiamond.toRenderSubpixelGeometry())
+        #expect(frame.requestsLCD)
+        let glyphs = frame.instances.filter { $0.params.y == KIND_GLYPH }
+        #expect(!glyphs.isEmpty)
+        // PenTile MUST bypass resting position-independent R8 caching and emit direct outlines (`border.w == 2, uv.x == 5`).
+        #expect(glyphs.allSatisfy { $0.radii.w > 0 && $0.border.w == 2 && $0.uv.x == 5.0 && $0.uv.y == 0.0 })
+
+        // Defense-in-depth: GlyphAtlas.lcdMask also refuses checkerboardParityFlip geometries.
+        let shaped = runtime.textSystem.shape(text: "H", style: TextStyle(size: 26).smoothing(.windfoilChromium),
+                                              maxWidth: nil, pixelScale: 1, emitGlyphs: true)
+        if let group = shaped.glyphs.first?.outlineGroup {
+            #expect(runtime.textSystem.glyphAtlas.lcdMask(for: group, layout: .pentileDiamond, filter: .box3) == nil)
+        }
+
+        let (gpu, _) = try renderAllBackends(frame, metal: renderer, label: "PenTile Diamond")
+        #expect(chromaticStats(gpu).colored > 15)
+
+        // Verify screen-space ((px + py) & 1) checkerboard R/B alternation on rising vertical stem edges:
+        //   - Even parity ((x + y) & 1 == 0): R at -0.25 (outside), B at +0.25 (inside) -> B > R
+        //   - Odd parity  ((x + y) & 1 == 1): parity flip swaps R/B -> R > B
+        var evenBminusR = 0
+        var oddRminusB = 0
+        var evenCount = 0
+        var oddCount = 0
+        var metamerSkirtPixels = 0
+        for y in 1..<(frame.height - 1) {
+            for x in 1..<(frame.width - 1) {
+                let p = pixelAt(gpu, width: frame.width, x: x, y: y)
+                // Metamer low-pass wider R/B aperture (rx = 0.70) extends soft chroma just outside sharp Green (rx = 0.50).
+                if p.g <= 2 && max(p.r, p.b) >= 8 {
+                    metamerSkirtPixels += 1
+                }
+                let luma = (p.r + p.g + p.b) / 3
+                guard luma > 15 && luma < 240 else { continue }
+                let dx = pixelLuma(gpu, width: frame.width, x: x + 1, y: y) - pixelLuma(gpu, width: frame.width, x: x - 1, y: y)
+                let dy = pixelLuma(gpu, width: frame.width, x: x, y: y + 1) - pixelLuma(gpu, width: frame.width, x: x, y: y - 1)
+                if dx >= 60 && abs(dy) <= 15 {
+                    if ((x + y) & 1) == 0 {
+                        evenBminusR += (p.b - p.r)
+                        evenCount += 1
+                    } else {
+                        oddRminusB += (p.r - p.b)
+                        oddCount += 1
+                    }
+                }
+            }
+        }
+        #expect(evenCount >= 4 && oddCount >= 4, "Expected rising vertical edge pixels on both parities")
+        #expect(evenBminusR > 60, "Even checkerboard parity should favor Blue on rising edge (sum B-R=\(evenBminusR))")
+        #expect(oddRminusB > 60, "Odd checkerboard parity should flip to favor Red on rising edge (sum R-B=\(oddRminusB))")
+        #expect(metamerSkirtPixels > 0, "Expected wider R/B Metamer aperture skirt outside sharp Green support")
+    }
+
+    @Test("2. S-Stripe RGB vs S-Stripe GRB produce full-height large Blue right edge and exact vertical R<->G swap across Metal/GL/CPU")
+    @MainActor func sStripeRgbVsGrbEndToEnd() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        func renderSStripe(_ policy: TextDisplayPolicy, label: String) throws -> (frame: RenderFrame, rgba: [UInt8]) {
+            let runtime = Runtime<Int>(state: 0, viewport: Vec2(96, 48), pixelScale: 1) { _, _ in
+                el().wFull().hFull().center().child(
+                    text("H=").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+                )
+            }
+            runtime.clearColor = .black
+            runtime.srgbBlend = true
+            runtime.setTextDisplayPolicy(policy.lcdFilter(.fir5))
+
+            let frame = renderer.frame(runtime, at: 0)
+            let glyphs = frame.instances.filter { $0.params.y == KIND_GLYPH }
+            #expect(!glyphs.isEmpty)
+            // Resting non-parity 2D geometry uses cached 3×-wide [R, G, B] R8 atlas (`radii.x == 1.0, radii.w == 0`).
+            #expect(glyphs.allSatisfy { $0.radii.x == 1.0 && $0.radii.w == 0 && $0.uv.z == 0 })
+            #expect(frame.requestsLCD)
+            let (gpu, _) = try renderAllBackends(frame, metal: renderer, label: label)
+            return (frame, gpu)
+        }
+
+        let rgb = try renderSStripe(.sStripe, label: "S-Stripe RGB")
+        let grb = try renderSStripe(.sStripeGrb, label: "S-Stripe GRB")
+        #expect(rgb.frame.subpixelGeometry == SubpixelGeometryDescriptor.sStripeRgb.toRenderSubpixelGeometry())
+        #expect(grb.frame.subpixelGeometry == SubpixelGeometryDescriptor.sStripeGrb.toRenderSubpixelGeometry())
+
+        // Exact pixel-for-pixel R <-> G swap with identical Blue channel!
+        var swappedRGCount = 0
+        for i in stride(from: 0, to: rgb.rgba.count, by: 4) {
+            #expect(abs(Int(rgb.rgba[i]) - Int(grb.rgba[i + 1])) <= 1)
+            #expect(abs(Int(rgb.rgba[i + 1]) - Int(grb.rgba[i])) <= 1)
+            #expect(abs(Int(rgb.rgba[i + 2]) - Int(grb.rgba[i + 2])) <= 1)
+            if abs(Int(rgb.rgba[i]) - Int(rgb.rgba[i + 1])) > 10 { swappedRGCount += 1 }
+        }
+        #expect(swappedRGCount > 15, "Expected distinct vertical R/G separation on horizontal bars")
+
+        let sigRgb = measureEdgeSignatures(rgb.rgba, width: rgb.frame.width, height: rgb.frame.height)
+        let sigGrb = measureEdgeSignatures(grb.rgba, width: grb.frame.width, height: grb.frame.height)
+        // Left vertical edge (inside right): Blue (+0.25) > R, G (-0.25). Right vertical edge: R, G > Blue.
+        #expect(sigRgb.leftCount > 0 && sigRgb.leftB > sigRgb.leftR && sigRgb.leftB > sigRgb.leftG)
+        #expect(sigRgb.rightCount > 0 && sigRgb.rightR > sigRgb.rightB && sigRgb.rightG > sigRgb.rightB)
+        // Top horizontal edge (inside down): S-Stripe RGB has G (+0.25) > B (0) > R (-0.25); GRB swaps to R > B > G.
+        #expect(sigRgb.topCount > 0 && sigRgb.topG > sigRgb.topB && sigRgb.topB > sigRgb.topR)
+        #expect(sigGrb.topCount > 0 && sigGrb.topR > sigGrb.topB && sigGrb.topB > sigGrb.topG)
+        // Bottom horizontal edge (inside up): S-Stripe RGB has R > B > G; GRB has G > B > R.
+        #expect(sigRgb.bottomCount > 0 && sigRgb.bottomR > sigRgb.bottomB && sigRgb.bottomB > sigRgb.bottomG)
+        #expect(sigGrb.bottomCount > 0 && sigGrb.bottomG > sigGrb.bottomB && sigGrb.bottomB > sigGrb.bottomR)
+    }
+
+    @Test("3. Asymmetric Large-Blue RGB shifts R < G < B horizontally with wider Blue reconstruction ramp across Metal/GL/CPU")
+    @MainActor func asymmetricLargeBlueEndToEnd() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        let runtime = Runtime<Int>(state: 0, viewport: Vec2(88, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("HI").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+            )
+        }
+        runtime.clearColor = .black
+        runtime.srgbBlend = true
+        runtime.setTextDisplayPolicy(.largeBlue.lcdFilter(.box3))
+
+        let frame = renderer.frame(runtime, at: 0)
+        #expect(frame.subpixelGeometry == SubpixelGeometryDescriptor.largeBlueRgb.toRenderSubpixelGeometry())
+        #expect(frame.requestsLCD)
+        let glyphs = frame.instances.filter { $0.params.y == KIND_GLYPH }
+        #expect(!glyphs.isEmpty && glyphs.allSatisfy { $0.radii.x == 1.0 && $0.radii.w == 0 && $0.uv.z == 0 })
+
+        let (gpu, _) = try renderAllBackends(frame, metal: renderer, label: "Large-Blue RGB")
+        let sig = measureEdgeSignatures(gpu, width: frame.width, height: frame.height)
+        // Horizontal order R (-0.375) < G (-0.125) < B (+0.250):
+        // Left edge (inside +X): B > G > R. Right edge (inside -X): R > G > B.
+        #expect(sig.leftCount > 0 && sig.leftB > sig.leftG && sig.leftG > sig.leftR)
+        #expect(sig.rightCount > 0 && sig.rightR > sig.rightG && sig.rightG > sig.rightB)
+
+        // Wider Blue filterRadiusX (0.62 vs Green 0.52) bounds Blue's maximum horizontal 1-px slope
+        // (`<= 1 / (2 * 0.62)`) strictly below sharper Green's slope (`<= 1 / (2 * 0.52)`) on vertical stems,
+        // and produces distinct output from standard equal-width RGB stripe.
+        let stdRt = Runtime<Int>(state: 0, viewport: Vec2(88, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("HI").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+            )
+        }
+        stdRt.clearColor = .black
+        stdRt.srgbBlend = true
+        stdRt.setTextDisplayPolicy(.lcdRGB.lcdFilter(.box3))
+        let stdPx = try renderer.renderOffscreen(renderer.frame(stdRt, at: 0)).rgba
+        #expect(gpu != stdPx)
+
+        var maxGreenStep = 0
+        var maxBlueStep = 0
+        for y in 1..<(frame.height - 1) {
+            for x in 1..<(frame.width - 1) {
+                let c = pixelAt(gpu, width: frame.width, x: x, y: y)
+                let next = pixelAt(gpu, width: frame.width, x: x + 1, y: y)
+                let dy = abs(pixelLuma(gpu, width: frame.width, x: x, y: y + 1) - pixelLuma(gpu, width: frame.width, x: x, y: y - 1))
+                if dy <= 10 {
+                    maxGreenStep = max(maxGreenStep, abs(next.g - c.g))
+                    maxBlueStep = max(maxBlueStep, abs(next.b - c.b))
+                }
+            }
+        }
+        #expect(maxBlueStep > 100 && maxGreenStep > maxBlueStep + 10,
+                "Wider Blue aperture (rx=0.62) should have gentler peak slope than sharper Green (rx=0.52): maxGreenStep=\(maxGreenStep), maxBlueStep=\(maxBlueStep)")
+    }
+
+    @Test("4. QD-OLED Triangular (explicit & detected opt-in) compensates vertical fringing and rotates axes cleanly across 0/90/180 degrees with cache invalidation")
+    @MainActor func qdOledTriangularAndRotationEndToEnd() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        // A. Detected QD-OLED with `oledSubpixelRendering: true` resolves to rotated QD-OLED triangular + fir5
+        //    and matches explicit `.qdOledSubpixel.lcdFilter(.fir5)` bit-for-bit.
+        let runtime = Runtime<Int>(state: 0, viewport: Vec2(96, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("H=").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+            )
+        }
+        runtime.clearColor = .black
+        runtime.srgbBlend = true
+        runtime.setTextDisplayPolicy(TextDisplayPolicy.default.oledSubpixelRendering(true))
+
+        // 0° orientation
+        let qd0 = DisplayRenderingInfo(scale: 1.0, subpixelLayout: .rgb, panelTechnology: .qdOled, rotationDegrees: 0)
+        #expect(runtime.setDisplayRenderingInfo(qd0))
+        let frame0 = renderer.frame(runtime, at: 0)
+        #expect(frame0.subpixelGeometry == SubpixelGeometryDescriptor.qdOledTriangular.toRenderSubpixelGeometry())
+        #expect(frame0.requestsLCD)
+        let glyphs0 = frame0.instances.filter { $0.params.y == KIND_GLYPH }
+        #expect(!glyphs0.isEmpty && glyphs0.allSatisfy { $0.radii.x == 1.0 && $0.radii.w == 0 && $0.uv.z == 0 })
+        let (px0, _) = try renderAllBackends(frame0, metal: renderer, label: "QD-OLED 0°")
+
+        // Verify explicit `.qdOledSubpixel.lcdFilter(.fir5)` produces identical pixels at 0°.
+        let explicitRt = Runtime<Int>(state: 0, viewport: Vec2(96, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("H=").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+            )
+        }
+        explicitRt.clearColor = .black
+        explicitRt.srgbBlend = true
+        explicitRt.setTextDisplayPolicy(.qdOledSubpixel.lcdFilter(.fir5))
+        let explicitPx = try renderer.renderOffscreen(renderer.frame(explicitRt, at: 0)).rgba
+        #expect(maxChannelDiff(px0, explicitPx) == 0)
+
+        // Verify resting cached 2D R8 atlas matches direct `uv.x == 5` outline rendering within 2 LSB!
+        let shaped = runtime.textSystem.shape(text: "H=", style: TextStyle(size: 26).smoothing(.windfoilChromium),
+                                              maxWidth: nil, pixelScale: 1, emitGlyphs: true)
+        if let firstGroup = shaped.glyphs.first?.outlineGroup,
+           let cachedEntry = runtime.textSystem.glyphAtlas.lcdMask(
+               for: firstGroup, layout: .qdOledTriangular, filter: .fir5, geometry: .qdOledTriangular
+           ) {
+            let rect = SIMD4<Float>(10, 10, firstGroup.size.x, firstGroup.size.y)
+            let ink = SIMD4<Float>(1, 1, 1, 1)
+            let gamma = runtime.textSystem.coverageExponent(ink, mode: .windfoilChromium, srgbBlend: true)
+            let cachedQuad = RenderInstance(
+                rect: rect,
+                radii: SIMD4(1.0, 0, 0, 0),
+                fill: ink,
+                params: SIMD4(0, KIND_GLYPH, Float(cachedEntry.page), gamma),
+                uv: SIMD4(Float(cachedEntry.pixelOrigin.x), Float(cachedEntry.pixelOrigin.y), 0, 0)
+            )
+            var directInsts: [RenderInstance] = []
+            var directMarks: [UInt32] = []
+            #expect(firstGroup.appendInstances(
+                into: &directInsts, marks: &directMarks, rect: rect,
+                ink: ink, gamma: gamma,
+                subpixelLayout: .qdOledTriangular, lcdFilter: .fir5, clip: NO_CLIP, fade: .zero
+            ))
+            #expect(directInsts.allSatisfy { $0.border.w == 2 && $0.uv.x == 5.0 && $0.uv.y == LcdFilterMode.fir5.abiCode })
+            let snapshot = runtime.textSystem.glyphAtlas.framePages()
+            let outlines = try #require(runtime.textSystem.glyphAtlas.withOutlineStore { $0.snapshot(requestsLCD: true) })
+            var singleCachedFrame = RenderFrame(
+                width: frame0.width, height: frame0.height, srgbBlend: true, clearColor: frame0.clearColor,
+                glyphs: snapshot.bases[0], glyphPages: snapshot.bases.count > 1 ? snapshot.bases : [],
+                outlines: nil, instances: [cachedQuad],
+                subpixelGeometry: frame0.subpixelGeometry
+            )
+            singleCachedFrame.glyphPageFills = snapshot.fills
+            let singleDirectFrame = RenderFrame(
+                width: frame0.width, height: frame0.height, srgbBlend: true, clearColor: frame0.clearColor,
+                outlines: outlines, instances: directInsts,
+                subpixelGeometry: frame0.subpixelGeometry
+            )
+            let cachedSingle = try renderer.renderOffscreen(singleCachedFrame).rgba
+            let directSingle = try renderer.renderOffscreen(singleDirectFrame).rgba
+            #expect(maxChannelDiff(cachedSingle, directSingle) <= 2)
+        }
+
+        // Physical 0° QD-OLED: Green top (-0.25), R bottom-left (-0.25, +0.25), B bottom-right (+0.25, +0.25).
+        // Top horizontal edge (inside down): R & B > G. Bottom horizontal edge (inside up): G > R & B.
+        let sig0 = measureEdgeSignatures(px0, width: frame0.width, height: frame0.height)
+        #expect(sig0.topCount > 0 && sig0.topR > sig0.topG && sig0.topB > sig0.topG)
+        #expect(sig0.bottomCount > 0 && sig0.bottomG > sig0.bottomR && sig0.bottomG > sig0.bottomB)
+        #expect(sig0.leftCount > 0 && sig0.leftB > sig0.leftG && sig0.leftG > sig0.leftR)
+
+        // B. Rotate SAME runtime to 90° CW -> cache MUST invalidate cleanly & rotate compensation axes!
+        let qd90 = DisplayRenderingInfo(scale: 1.0, subpixelLayout: .rgb, panelTechnology: .qdOled, rotationDegrees: 90)
+        #expect(runtime.setDisplayRenderingInfo(qd90))
+        let frame90 = renderer.frame(runtime, at: 0.05)
+        #expect(frame90.subpixelGeometry == SubpixelGeometryDescriptor.qdOledTriangular.rotated(by: 90).toRenderSubpixelGeometry())
+        let (px90, _) = try renderAllBackends(frame90, metal: renderer, label: "QD-OLED 90°")
+        #expect(px90 != px0, "90° rotation must invalidate caches and change rendered pixels")
+
+        // At 90° CW: Green moves to (+0.25, 0) [right], Red to (-0.25, -0.25) [top-left], Blue to (-0.25, +0.25) [bottom-left].
+        // Left vertical edge (inside right): G > R, B! Top horizontal edge (inside down): B > G > R!
+        let sig90 = measureEdgeSignatures(px90, width: frame90.width, height: frame90.height)
+        #expect(sig90.leftCount > 0 && sig90.leftG > sig90.leftR && sig90.leftG > sig90.leftB)
+        #expect(sig90.rightCount > 0 && sig90.rightR > sig90.rightG && sig90.rightB > sig90.rightG)
+        #expect(sig90.topCount > 0 && sig90.topB > sig90.topG && sig90.topG > sig90.topR)
+
+        // C. Rotate SAME runtime to 180° -> vertical fringe compensation inverts vs 0°!
+        let qd180 = DisplayRenderingInfo(scale: 1.0, subpixelLayout: .rgb, panelTechnology: .qdOled, rotationDegrees: 180)
+        #expect(runtime.setDisplayRenderingInfo(qd180))
+        let frame180 = renderer.frame(runtime, at: 0.10)
+        #expect(frame180.subpixelGeometry == SubpixelGeometryDescriptor.qdOledTriangular.rotated(by: 180).toRenderSubpixelGeometry())
+        let (px180, _) = try renderAllBackends(frame180, metal: renderer, label: "QD-OLED 180°")
+        #expect(px180 != px0 && px180 != px90)
+
+        // At 180°: Green at (0, +0.25) [bottom], R/B at (y = -0.25) [top].
+        // Top horizontal edge (inside down): G > R, B! Bottom horizontal edge (inside up): R, B > G!
+        let sig180 = measureEdgeSignatures(px180, width: frame180.width, height: frame180.height)
+        #expect(sig180.topCount > 0 && sig180.topG > sig180.topR && sig180.topG > sig180.topB)
+        #expect(sig180.bottomCount > 0 && sig180.bottomR > sig180.bottomG && sig180.bottomB > sig180.bottomG)
+
+        // D. Rotate back to 0° -> reproduces 0° output cleanly with no stale 180° GPU atlas residue!
+        #expect(runtime.setDisplayRenderingInfo(qd0))
+        let frameBack0 = renderer.frame(runtime, at: 0.15)
+        let (pxBack0, _) = try renderAllBackends(frameBack0, metal: renderer, label: "QD-OLED back to 0°")
+        #expect(maxChannelDiff(pxBack0, px0) == 0)
+    }
+
+    @Test("5. LG WOLED RWBG places Green right of Blue while newer WOLED RGWB places Green between Red and Blue across Metal/GL/CPU")
+    @MainActor func woledRwbgVsRgwbEndToEnd() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        func renderWoled(_ policy: TextDisplayPolicy, label: String) throws -> (frame: RenderFrame, rgba: [UInt8]) {
+            let runtime = Runtime<Int>(state: 0, viewport: Vec2(88, 48), pixelScale: 1) { _, _ in
+                el().wFull().hFull().center().child(
+                    text("HI").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+                )
+            }
+            runtime.clearColor = .black
+            runtime.srgbBlend = true
+            runtime.setTextDisplayPolicy(policy.lcdFilter(.fir5))
+
+            let frame = renderer.frame(runtime, at: 0)
+            let glyphs = frame.instances.filter { $0.params.y == KIND_GLYPH }
+            #expect(!glyphs.isEmpty && glyphs.allSatisfy { $0.radii.x == 1.0 && $0.radii.w == 0 && $0.uv.z == 0 })
+            let (gpu, _) = try renderAllBackends(frame, metal: renderer, label: label)
+            return (frame, gpu)
+        }
+
+        let rwbg = try renderWoled(.woledRwbg, label: "WOLED RWBG")
+        let rgwb = try renderWoled(.woledRgwb, label: "WOLED RGWB")
+        #expect(rwbg.frame.subpixelGeometry == SubpixelGeometryDescriptor.woledRwbg.toRenderSubpixelGeometry())
+        #expect(rgwb.frame.subpixelGeometry == SubpixelGeometryDescriptor.woledRgwb.toRenderSubpixelGeometry())
+        #expect(rwbg.rgba != rgwb.rgba)
+
+        // WOLED RWBG (R=-0.375, B=+0.125, G=+0.375): left edge G > B > R, right edge R > B > G.
+        let sigRwbg = measureEdgeSignatures(rwbg.rgba, width: rwbg.frame.width, height: rwbg.frame.height)
+        #expect(sigRwbg.leftCount > 0 && sigRwbg.leftG > sigRwbg.leftB && sigRwbg.leftB > sigRwbg.leftR)
+        #expect(sigRwbg.rightCount > 0 && sigRwbg.rightR > sigRwbg.rightB && sigRwbg.rightB > sigRwbg.rightG)
+
+        // WOLED RGWB (R=-0.375, G=-0.125, B=+0.375): left edge B > G > R, right edge R > G > B.
+        let sigRgwb = measureEdgeSignatures(rgwb.rgba, width: rgwb.frame.width, height: rgwb.frame.height)
+        #expect(sigRgwb.leftCount > 0 && sigRgwb.leftB > sigRgwb.leftG && sigRgwb.leftG > sigRgwb.leftR)
+        #expect(sigRgwb.rightCount > 0 && sigRgwb.rightR > sigRgwb.rightG && sigRgwb.rightG > sigRgwb.rightB)
+    }
+
+    @Test("6. Real RGB-Stripe OLED uses horizontal RGB + OLED halation/stem-darkening at 1x and auto-downgrades to grayscale at 2x Retina")
+    @MainActor func rgbStripeOledEndToEnd() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        // 1x: Standard horizontal RGB stripe + OLED halation mitigation on white-on-black.
+        func renderWhiteOnBlack(policy: TextDisplayPolicy, scale: Float = 1, display: DisplayRenderingInfo? = nil) throws -> (RenderFrame, [UInt8]) {
+            let rt = Runtime<Int>(state: 0, viewport: Vec2(96, 44), pixelScale: scale) { _, _ in
+                el().wFull().hFull().center().child(
+                    text("HI").font(TextStyle(size: 20).smoothing(.windfoilChromium)).color(.white)
+                )
+            }
+            rt.clearColor = .black
+            rt.srgbBlend = true
+            if let display { rt.setDisplayRenderingInfo(display) }
+            rt.setTextDisplayPolicy(policy)
+            let frame = renderer.frame(rt, at: 0)
+            let (gpu, _) = try renderAllBackends(frame, metal: renderer, label: "RGB-Stripe OLED scale=\(scale)")
+            return (frame, gpu)
+        }
+
+        let (oledFrame, oledPx) = try renderWhiteOnBlack(policy: .rgbStripeOled.lcdFilter(.fir5))
+        let (_, lcdPx) = try renderWhiteOnBlack(policy: .lcdRGB.lcdFilter(.fir5))
+        #expect(oledFrame.subpixelGeometry == .none)
+        #expect(oledFrame.requestsLCD)
+        let oledGlyphs = oledFrame.instances.filter { $0.params.y == KIND_GLYPH }
+        #expect(!oledGlyphs.isEmpty && oledGlyphs.allSatisfy { $0.radii.x == DisplaySubpixelLayout.rgb.abiCode && $0.radii.w == 0 })
+        #expect(chromaticStats(oledPx).colored > 10)
+        // Standard horizontal RGB edge ordering: left B > G > R, right R > G > B.
+        let sig = measureEdgeSignatures(oledPx, width: oledFrame.width, height: oledFrame.height)
+        #expect(sig.leftCount > 0 && sig.leftB > sig.leftG && sig.leftG > sig.leftR)
+        #expect(sig.rightCount > 0 && sig.rightR > sig.rightG && sig.rightG > sig.rightB)
+        // OLED halation compensation reduces white-on-black blooming compared to LCD RGB!
+        #expect(totalLuma(oledPx) > 500 && totalLuma(oledPx) < totalLuma(lcdPx))
+
+        // 1x dark-on-light small text: OLED stem darkening stays active on `.rgbStripeOled`.
+        func renderSmallDark(stem: Bool) throws -> (rgba: [UInt8], radius: Float) {
+            let rt = Runtime<Int>(state: 0, viewport: Vec2(96, 36), pixelScale: 1) { _, _ in
+                el().wFull().hFull().center().child(
+                    text("Hello").font(TextStyle(size: 13).smoothing(.windfoilChromium)).color(.black)
+                )
+            }
+            rt.clearColor = .white
+            rt.srgbBlend = true
+            rt.setTextDisplayPolicy(TextDisplayPolicy.rgbStripeOled.stemDarkening(stem))
+            let frame = renderer.frame(rt, at: 0)
+            let shaped = rt.textSystem.shape(text: "Hello", style: TextStyle(size: 13).smoothing(.windfoilChromium),
+                                             maxWidth: nil, pixelScale: 1, emitGlyphs: true)
+            let r = shaped.glyphs.compactMap { $0.outlineGroup?.glyphs.first?.outline.radius }.first ?? 0
+            return (try renderer.renderOffscreen(frame).rgba, r)
+        }
+        let stemOn = try renderSmallDark(stem: true)
+        let stemOff = try renderSmallDark(stem: false)
+        #expect(stemOn.radius > 0.08 && stemOff.radius == 0)
+        #expect(totalDarkness(stemOn.rgba) > totalDarkness(stemOff.rgba))
+
+        // 2x Retina under auto (detected JOLED RGB-stripe OLED + oledSubpixelRendering: true) auto-downgrades to grayscale!
+        let joled2x = DisplayRenderingInfo(scale: 2.0, subpixelLayout: .rgb, panelTechnology: .rgbStripeOled)
+        let (retinaFrame, retinaPx) = try renderWhiteOnBlack(
+            policy: TextDisplayPolicy.rgbStripeOled.subpixelLayout(.auto),
+            scale: 2.0,
+            display: joled2x
+        )
+        #expect(!retinaFrame.requestsLCD)
+        #expect(retinaFrame.instances.filter { $0.params.y == KIND_GLYPH }.allSatisfy { $0.radii.x == 0 && $0.border.w != 2 })
+        #expect(chromaticStats(retinaPx).maxDiff == 0)
+    }
+
+    @Test("7. Custom 2D Subpixel Geometry renders accurately across Metal/GL/CPU, invalidates cache on modification, and honors parity-flip direct bypass")
+    @MainActor func custom2DSubpixelGeometryEndToEnd() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        // Custom A: Red top (-0.35), Green center, Blue bottom (+0.35) -> top edge of white-on-black `=` has B > G > R.
+        let customA = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: 0.0, offsetY: -0.35, filterRadiusX: 0.52, filterRadiusY: 0.54),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.0, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.35, filterRadiusX: 0.52, filterRadiusY: 0.54),
+            checkerboardParityFlip: false,
+            subpixelStrength: 0.90
+        )
+        // Custom B: swapped vertically (Red bottom +0.35, Blue top -0.35) -> top edge flips to R > G > B!
+        let customB = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.35, filterRadiusX: 0.52, filterRadiusY: 0.54),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.0, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.0, offsetY: -0.35, filterRadiusX: 0.52, filterRadiusY: 0.54),
+            checkerboardParityFlip: false,
+            subpixelStrength: 0.90
+        )
+        // Custom C: parity-flipping custom geometry -> must bypass resting R8 atlas and emit direct `border.w == 2, uv.x == 5`.
+        let customParity = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: -0.30, offsetY: 0.0, filterRadiusX: 0.65, filterRadiusY: 0.60),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.0, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.30, offsetY: 0.0, filterRadiusX: 0.65, filterRadiusY: 0.60),
+            checkerboardParityFlip: true,
+            subpixelStrength: 0.80
+        )
+
+        let runtime = Runtime<Int>(state: 0, viewport: Vec2(88, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("H=").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+            )
+        }
+        runtime.clearColor = .black
+        runtime.srgbBlend = true
+
+        // Render Custom A
+        runtime.setTextDisplayPolicy(.customSubpixel(customA))
+        let frameA = renderer.frame(runtime, at: 0)
+        #expect(frameA.subpixelGeometry == customA.toRenderSubpixelGeometry())
+        #expect(frameA.instances.filter { $0.params.y == KIND_GLYPH }.allSatisfy { $0.radii.x == 1.0 && $0.radii.w == 0 })
+        let (pxA, _) = try renderAllBackends(frameA, metal: renderer, label: "Custom 2D A")
+        let sigA = measureEdgeSignatures(pxA, width: frameA.width, height: frameA.height)
+        #expect(sigA.topCount > 0 && sigA.topB > sigA.topG && sigA.topG > sigA.topR)
+
+        // Mutate to Custom B on SAME runtime (effectiveSubpixel remains `.custom`, geometryHash changes!)
+        runtime.setTextDisplayPolicy(.customSubpixel(customB))
+        let frameB = renderer.frame(runtime, at: 0.05)
+        #expect(frameB.subpixelGeometry == customB.toRenderSubpixelGeometry())
+        let (pxB, _) = try renderAllBackends(frameB, metal: renderer, label: "Custom 2D B")
+        #expect(pxA != pxB, "Changing customSubpixelGeometry must invalidate caches cleanly")
+        let sigB = measureEdgeSignatures(pxB, width: frameB.width, height: frameB.height)
+        #expect(sigB.topCount > 0 && sigB.topR > sigB.topG && sigB.topG > sigB.topB)
+
+        // Mutate to Custom C (checkerboardParityFlip == true) -> bypasses resting atlas -> direct `border.w == 2, uv.x == 5`!
+        runtime.setTextDisplayPolicy(.customSubpixel(customParity))
+        let frameC = renderer.frame(runtime, at: 0.10)
+        #expect(frameC.subpixelGeometry == customParity.toRenderSubpixelGeometry())
+        let glyphsC = frameC.instances.filter { $0.params.y == KIND_GLYPH }
+        #expect(!glyphsC.isEmpty && glyphsC.allSatisfy { $0.radii.w > 0 && $0.border.w == 2 && $0.uv.x == 5.0 })
+        let (pxC, _) = try renderAllBackends(frameC, metal: renderer, label: "Custom 2D Parity")
+        #expect(chromaticStats(pxC).colored > 10)
+    }
+
+    @Test("8. Safety gates: all 2D arrangements gracefully downgrade to grayscale on translucent targets, isolated layers, and Retina >= 2x under auto")
+    @MainActor func all2DSafetyGatesDowngradeToGrayscale() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+
+        let customGeom = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: -0.25, offsetY: -0.15, filterRadiusX: 0.55, filterRadiusY: 0.55),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.15, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.25, offsetY: -0.15, filterRadiusX: 0.55, filterRadiusY: 0.55)
+        )
+        let policies2D: [(String, TextDisplayPolicy)] = [
+            ("PenTile", .pentile),
+            ("QD-OLED 2D", .qdOledSubpixel),
+            ("S-Stripe RGB", .sStripe),
+            ("S-Stripe GRB", .sStripeGrb),
+            ("Large-Blue", .largeBlue),
+            ("WOLED RWBG", .woledRwbg),
+            ("WOLED RGWB", .woledRgwb),
+            ("Custom 2D", .customSubpixel(customGeom)),
+        ]
+
+        // A. Translucent targets (`clearColor.a < 1.0`): all 2D policies resolve to grayscale with zero chromatic fringing.
+        for (label, policy) in policies2D {
+            let rt = Runtime<Int>(state: 0, viewport: Vec2(72, 36), pixelScale: 1) { _, _ in
+                el().wFull().hFull().center().child(
+                    text("Hg").font(TextStyle(size: 20).smoothing(.windfoilChromium)).color(.white)
+                )
+            }
+            rt.clearColor = Color.black.alpha(0.5)
+            rt.srgbBlend = true
+            rt.setTextDisplayPolicy(policy)
+            let frame = renderer.frame(rt, at: 0)
+            #expect(!frame.requestsLCD, "Translucent \(label) must not request LCD")
+            #expect(frame.subpixelGeometry == .none, "Translucent \(label) must clear subpixelGeometry")
+            #expect(frame.instances.filter { $0.params.y == KIND_GLYPH }.allSatisfy { $0.radii.x == 0 && $0.border.w != 2 })
+            let (gpu, cpu) = try renderAllBackends(frame, metal: renderer, label: "Translucent \(label)")
+            #expect(chromaticStats(gpu).maxDiff == 0, "Translucent \(label) Metal must be pure grayscale")
+            #expect(chromaticStats(cpu).maxDiff == 0, "Translucent \(label) CPU must be pure grayscale")
+        }
+
+        // B. Isolated layers (`el().opacity(0.85)`): both cached 2D and direct parity 2D downgrade to grayscale!
+        for (label, policy) in policies2D {
+            let rt = Runtime<Int>(state: 0, viewport: Vec2(72, 36), pixelScale: 1) { _, _ in
+                el().wFull().hFull().center().child(
+                    el().opacity(0.85).child(
+                        text("Hg").font(TextStyle(size: 20).smoothing(.windfoilChromium)).color(.white)
+                    )
+                )
+            }
+            rt.clearColor = .black
+            rt.srgbBlend = true
+            rt.setTextDisplayPolicy(policy)
+            let frame = renderer.frame(rt, at: 0)
+            #expect(frame.instances.contains { $0.params.y == KIND_LAYER }, "Layer \(label) should emit KIND_LAYER")
+            let (gpu, cpu) = try renderAllBackends(frame, metal: renderer, label: "Layer \(label)")
+            #expect(totalLuma(gpu) > 200, "Layer \(label) should draw visible grayscale ink")
+            #expect(chromaticStats(gpu).maxDiff == 0, "Layer \(label) Metal must downgrade to grayscale")
+            #expect(chromaticStats(cpu).maxDiff == 0, "Layer \(label) CPU must downgrade to grayscale")
+        }
+
+        // C. Retina >= 2x under auto mode with `oledSubpixelRendering: true`: every detected OLED panel stays pure grayscale.
+        let oledPanels: [DisplayPanelTechnology] = [
+            .qdOled, .woled, .woledRgwb, .pentileOled, .sStripeOled, .rgbStripeOled,
+        ]
+        for panel in oledPanels {
+            let rt = Runtime<Int>(state: 0, viewport: Vec2(72, 36), pixelScale: 2) { _, _ in
+                el().wFull().hFull().center().child(
+                    text("Hg").font(TextStyle(size: 18).smoothing(.windfoilChromium)).color(.white)
+                )
+            }
+            rt.clearColor = .black
+            rt.srgbBlend = true
+            rt.setDisplayRenderingInfo(DisplayRenderingInfo(scale: 2.0, subpixelLayout: .rgb, panelTechnology: panel))
+            rt.setTextDisplayPolicy(TextDisplayPolicy.default.oledSubpixelRendering(true))
+            let frame = renderer.frame(rt, at: 0)
+            #expect(!frame.requestsLCD, "Retina 2x auto \(panel) must not request LCD")
+            #expect(frame.subpixelGeometry == .none, "Retina 2x auto \(panel) must not carry 2D subpixelGeometry")
+            #expect(frame.instances.filter { $0.params.y == KIND_GLYPH }.allSatisfy { $0.radii.x == 0 && $0.border.w != 2 })
+            let (gpu, cpu) = try renderAllBackends(frame, metal: renderer, label: "Retina 2x \(panel)")
+            #expect(chromaticStats(gpu).maxDiff == 0, "Retina 2x \(panel) Metal must be pure grayscale")
+            #expect(chromaticStats(cpu).maxDiff == 0, "Retina 2x \(panel) CPU must be pure grayscale")
+        }
+    }
+    #endif
 }

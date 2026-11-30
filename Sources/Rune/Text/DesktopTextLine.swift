@@ -164,6 +164,7 @@ struct DesktopMaskKey: Hashable {
     var displayProfileBits: UInt16 = 0
     var subpixelMode: UInt8 = 0
     var lcdFilterMode: UInt8 = 0
+    var geometryHash: UInt32 = 0
     #if os(WASI)
     var browserRGB: UInt32 = 0xffffff
     var browserCell: SIMD4<Int32>? = nil
@@ -307,6 +308,7 @@ private final class DesktopOutlineIndex {
         let displayProfileBits: UInt16
         let subpixelMode: UInt8
         let lcdFilterMode: UInt8
+        let geometryHash: UInt32
     }
 
     private let lock = NSLock()
@@ -731,8 +733,8 @@ private final class DesktopTextRun {
         let profile = ctx.profile
         let effectiveSubpixel = ctx.effectiveSubpixel(for: smoothing, dualSourceSupported: true)
         let lcdFilter = ctx.effectiveLcdFilter
-        let subpixelActive = effectiveSubpixel.isStripe && smoothing != .slug
-        let packedCoverage = subpixelActive ? ResolvedTextContext.packedLCDCoverage(layout: effectiveSubpixel, filter: lcdFilter) : 0
+        let subpixelActive = effectiveSubpixel.isSubpixel && smoothing != .slug
+        let packedCoverage = subpixelActive ? lcdOutlineCoverageMode(layout: effectiveSubpixel, filter: lcdFilter) : 0
         let firPad = subpixelActive ? GlyphOutline.firPadding(forCoverage: packedCoverage) : (padX: Float(0), padY: Float(0))
         let usesOLEDDilation = profile.oledMode && profile.stemDarkeningEnabled
         let size = SIMD2(tile.z, tile.w)
@@ -740,7 +742,8 @@ private final class DesktopTextRun {
         let keyDisc = ctx.desktopMaskKeyDiscriminator(for: smoothing)
         let tileKey = DesktopOutlineIndex.Tile(bounds: tile, owner: owner, smoothing: smoothing,
                                                inkBucket: inkBucket, displayProfileBits: keyDisc.profileBits,
-                                               subpixelMode: keyDisc.subpixelMode, lcdFilterMode: keyDisc.lcdFilterMode)
+                                               subpixelMode: keyDisc.subpixelMode, lcdFilterMode: keyDisc.lcdFilterMode,
+                                               geometryHash: keyDisc.geometryHash)
         let reach: Float = (smoothing == .windfoil || usesOLEDDilation || firPad.padX > 0 || firPad.padY > 0) ? 2 : 0
         return atlas.withOutlineStore { store -> TextOutlineGroup? in
             if let group = index.group(for: tileKey, store: store) { return group }
@@ -1037,6 +1040,7 @@ final class DesktopGlyphInk: @unchecked Sendable {
         variant.displayProfileBits = disc.profileBits
         variant.subpixelMode = disc.subpixelMode
         variant.lcdFilterMode = disc.lcdFilterMode
+        variant.geometryHash = disc.geometryHash
         guard let entry = run.maskEntry(key: variant, size: size, owner: owner, cache: true, atlas: atlas, fallback: { nil }),
               let covered = atlas.desktopCoveredRows(of: entry, columns: columns) else { return (source, rect) }
         var glyph = source
@@ -1786,6 +1790,7 @@ final class DesktopTextLine {
                 key.displayProfileBits = keyDisc.profileBits
                 key.subpixelMode = keyDisc.subpixelMode
                 key.lcdFilterMode = keyDisc.lcdFilterMode
+                key.geometryHash = keyDisc.geometryHash
                 #if os(Linux) || os(Windows) || os(Android)
                 if cache && smoothing.isOutlineMode {
                     key.outlineMode = smoothing

@@ -932,7 +932,7 @@ extension Runtime {
             let mode = requested == .systemDefault ? textSystem.smoothing : requested
             guard mode.isOutlineMode, let prepare = textSystem.outlineRendererSupport else { return nil }
             let desiredSubpixel = displayCtx.effectiveSubpixel(for: mode, dualSourceSupported: true)
-            let wantsLCD = desiredSubpixel.isStripe
+            let wantsLCD = desiredSubpixel.isSubpixel
             let support: (outlines: Bool, lcd: Bool)
             if let known = outlineSupport[wantsLCD] {
                 support = known
@@ -943,7 +943,7 @@ extension Runtime {
             }
             guard support.outlines else { return nil }
             let activeLayout = support.lcd ? desiredSubpixel : .none
-            return (mode.drawn(lcdOK: activeLayout.isStripe), activeLayout, displayCtx.effectiveLcdFilter)
+            return (mode.drawn(lcdOK: activeLayout.isSubpixel), activeLayout, displayCtx.effectiveLcdFilter)
         }
 
         func directOutlineMode(_ requested: FontSmoothing, node: NodeId, moving: Bool)
@@ -953,11 +953,14 @@ extension Runtime {
             let (path, effects) = textSystem.outlinePaths.step(node: node.rawValue, frame: moving ? .moving : .resting)
             if !effects.isEmpty { elSliceRenderState.cacheScaleFramePending = true }
             let desiredSubpixel = displayCtx.effectiveSubpixel(for: mode, dualSourceSupported: true)
-            let wantsLCD = desiredSubpixel.isStripe
+            let wantsLCD = desiredSubpixel.isSubpixel
             guard path.emit == .outline || wantsLCD else { return (nil, .none, .box3, false) }
             guard let resolved = supportedOutlineMode(mode, moving: path.emit == .outline),
-                  path.emit == .outline || resolved.lcdLayout.isStripe else { return (nil, .none, .box3, false) }
-            return (resolved.mode, resolved.lcdLayout, resolved.lcdFilter, path.emit == .atlas && resolved.lcdLayout.isStripe)
+                  path.emit == .outline || resolved.lcdLayout.isSubpixel else { return (nil, .none, .box3, false) }
+            let bypassRestingAtlas = resolved.lcdLayout.is2DNonStripe
+                && (displayCtx.subpixelGeometry?.checkerboardParityFlip == true)
+            return (resolved.mode, resolved.lcdLayout, resolved.lcdFilter,
+                    path.emit == .atlas && resolved.lcdLayout.isSubpixel && !bypassRestingAtlas)
         }
 
         elSliceRenderState.cacheScaleFramePending = false
@@ -1462,10 +1465,16 @@ extension Runtime {
             }
             if let outlineMode, let group = glyph.outlineGroup ?? desktopOutline {
                 if outlineGeneration == nil { outlineGeneration = textSystem.glyphAtlas.withOutlineStore { $0.generation } }
-                if lcdMask, lcdLayout.isStripe, group.generation == outlineGeneration,
-                   let sample = textSystem.glyphAtlas.lcdMask(for: group, layout: lcdLayout, filter: lcdFilter) {
+                if lcdMask, !forceScaled, lcdLayout.isSubpixel, group.generation == outlineGeneration,
+                   let sample = textSystem.glyphAtlas.lcdMask(
+                       for: group, layout: lcdLayout, filter: lcdFilter, geometry: displayCtx.subpixelGeometry
+                   ) {
+                    // 2D non-stripe cached R8 atlas masks (modes 10/11/12) are packed 3× horizontally in
+                    // [R, G, B] order, so the bitmap sampler reads them with `radii.x = 1.0` (horizontal RGB).
+                    // Classic 1D stripes use `lcdLayout.abiCode` (`1` RGB, `2` BGR, `3` VRGB, `4` VBGR).
+                    let sampledLayoutCode: Float = lcdLayout.is2DNonStripe ? 1.0 : lcdLayout.abiCode
                     glyphFixups.append((instances.count, sample.uv, rect.z, rect.w, sample.page, forceScaled))
-                    instances.append(RenderInstance(rect: rect, radii: SIMD4(lcdLayout.abiCode, 0, 0, 0), fill: ink,
+                    instances.append(RenderInstance(rect: rect, radii: SIMD4(sampledLayoutCode, 0, 0, 0), fill: ink,
                         params: SIMD4(0, KIND_GLYPH, 0, textSystem.coverageExponent(ink, mode: outlineMode, srgbBlend: srgbBlend)),
                         uv: sample.uv, clip: clip, fade: fade))
                     marks.append(0)
@@ -1476,7 +1485,7 @@ extension Runtime {
                                      gamma: textSystem.coverageExponent(ink, mode: outlineMode, srgbBlend: srgbBlend),
                                      subpixelLayout: lcdLayout, lcdFilter: lcdFilter, clip: clip, fade: fade) {
                     usedOutlines = true
-                    usedLCD = usedLCD || lcdLayout.isStripe
+                    usedLCD = usedLCD || lcdLayout.isSubpixel
                     return
                 }
             }
@@ -4275,7 +4284,7 @@ extension Runtime {
                     }
                     if canRetain, instances.count - firstDraw == labelGlyphs.count,
                        glyphFixups.count - firstFixup == labelGlyphs.count,
-                       !lcdLayout.isStripe,
+                       !lcdLayout.isSubpixel,
                        labelGlyphs.allSatisfy({ !$0.hasLCDMask }),
                        instances[firstDraw...].allSatisfy({ $0.params.y == KIND_GLYPH && $0.radii.x == 0 && $0.radii.w == 0 }) {
                         var draws: [RetainedLabelDraws.Draw] = []
@@ -4915,7 +4924,8 @@ extension Runtime {
             surfaces: newSurfaces,
             materials: materials,
             fadeStops: frameFadeStops,
-            residentTracker: residentCacheTracker
+            residentTracker: residentCacheTracker,
+            subpixelGeometry: displayCtx.profile.subpixelGeometry?.toRenderSubpixelGeometry() ?? .none
         )
         if usedOutlines || (usedLCD && textSystem.glyphAtlas.hasOutlineRecords) {
             output.outlines = textSystem.glyphAtlas.withOutlineStore { $0.snapshot(requestsLCD: usedLCD) }

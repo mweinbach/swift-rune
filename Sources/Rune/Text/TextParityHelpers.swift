@@ -374,6 +374,66 @@ extension ResolvedTextDisplayProfile {
     public static let headlessDefault = ResolvedTextDisplayProfile()
 }
 
+extension SubpixelGeometryDescriptor {
+    /// Packs this 2D subpixel geometry descriptor into the 64-byte GPU / CPU Boot uniform block.
+    public func toRenderSubpixelGeometry() -> RenderSubpixelGeometry {
+        let (g0, g1, g2, g3) = packedUniforms
+        return RenderSubpixelGeometry(red: g0, green: g1, blue: g2, params: g3)
+    }
+
+    /// Converts this 2D subpixel geometry descriptor into the CPU outline rasterizer payload.
+    ///
+    /// When `forCachedAtlas && checkerboardParityFlip`, horizontal `red.offsetX` / `blue.offsetX`
+    /// are zeroed while preserving `offsetY` and the sharp-Green / wider-low-pass-R/B Metamer
+    /// filter radii so a position-independent atlas mask never bakes the wrong checkerboard parity.
+    public func toOutlineSubpixel2D(forCachedAtlas: Bool) -> OutlineSubpixel2D {
+        if forCachedAtlas && checkerboardParityFlip {
+            return OutlineSubpixel2D(
+                red: SIMD4<Float>(0, red.offsetY, red.filterRadiusX, red.filterRadiusY),
+                green: green.packed,
+                blue: SIMD4<Float>(0, blue.offsetY, blue.filterRadiusX, blue.filterRadiusY),
+                strength: subpixelStrength
+            )
+        }
+        return OutlineSubpixel2D(
+            red: red.packed,
+            green: green.packed,
+            blue: blue.packed,
+            strength: subpixelStrength
+        )
+    }
+}
+
+/// Maps `(layout, filter)` to the packed R8 outline rasterizer coverage mode:
+/// - Horizontal stripes (`.rgb`, `.bgr`): `3` (`.box3`), `5` (`.fir5`), `6` (`.light5`)
+/// - Vertical stripes (`.vrgb`, `.vbgr`): `7` (`.box3`), `8` (`.fir5`), `9` (`.light5`)
+/// - 2D non-stripe (`layout.is2DNonStripe`): `10` (`.box3`), `11` (`.fir5`), `12` (`.light5`)
+/// - Grayscale (`.none`, `.unknown`): `0`
+internal func lcdOutlineCoverageMode(layout: DisplaySubpixelLayout, filter: LcdFilterMode) -> UInt32 {
+    if layout.isHorizontal {
+        switch filter {
+        case .box3: return 3
+        case .fir5: return 5
+        case .light5: return 6
+        }
+    }
+    if layout.isVertical {
+        switch filter {
+        case .box3: return 7
+        case .fir5: return 8
+        case .light5: return 9
+        }
+    }
+    if layout.is2DNonStripe {
+        switch filter {
+        case .box3: return 10
+        case .fir5: return 11
+        case .light5: return 12
+        }
+    }
+    return 0
+}
+
 /// Resolved per-surface text display & subpixel gating context passed from `Runtime` to `TextSystem`/`GlyphAtlas`.
 internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
     var profile: ResolvedTextDisplayProfile
@@ -389,6 +449,11 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
     var srgbBlend: Bool
     var opaqueTarget: Bool
 
+    /// Active rotated 2D subpixel geometry from `profile`, or `nil` for grayscale / 1D stripes.
+    var subpixelGeometry: SubpixelGeometryDescriptor? { profile.subpixelGeometry }
+    /// Deterministic non-zero FNV-1a hash of `subpixelGeometry` (`0` when `subpixelGeometry == nil`).
+    var geometryHash: UInt32 { profile.geometryHash }
+
     static let headlessDefault = ResolvedTextContext(
         profile: .headlessDefault,
         hasDisplayOrPolicy: false,
@@ -400,7 +465,7 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
         opaqueTarget: true
     )
 
-    /// Returns the effective subpixel stripe layout for `mode` given runtime dual-source support.
+    /// Returns the effective subpixel layout (1D stripe or 2D non-stripe) for `mode` given runtime dual-source support.
     func effectiveSubpixel(for mode: FontSmoothing, dualSourceSupported: Bool) -> DisplaySubpixelLayout {
         guard dualSourceSupported, opaqueTarget else { return .none }
         let resolved = (mode == .systemDefault) ? FontSmoothing.platformDefault : mode
@@ -410,12 +475,25 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
             }
             return .none
         }
+        // 2D non-stripe subpixel geometry (PenTile, QD-OLED, S-Stripe, Large-Blue, WOLED RWBG/RGWB, custom).
+        // DirectWrite `.clearType` (`DWRITE_TEXTURE_CLEARTYPE_3x1`) only supports equal-width horizontal
+        // RGB/BGR, so `.clearType` returns `.none` (grayscale FLAT) while Windfoil non-native modes execute
+        // full 2D geometry-aware subpixel rendering.
+        if profile.uses2DSubpixelGeometry {
+            if resolved == .windfoil || resolved == .windfoilChromium || resolved == .windfoilRgb {
+                return profile.effectiveSubpixel
+            }
+            return .none
+        }
+        if profile.effectiveSubpixel.is2DNonStripe {
+            return .none
+        }
         if profile.effectiveSubpixel.isStripe {
             if resolved.isLCD {
                 return profile.effectiveSubpixel
             }
             if (resolved == .windfoil || resolved == .windfoilChromium)
-                && (explicitStripeRequest || liveWindowsClearTypeLCD) {
+                && (explicitStripeRequest || liveWindowsClearTypeLCD || profile.effectivePanel == .rgbStripeOled) {
                 return profile.effectiveSubpixel
             }
             return .none
@@ -426,44 +504,32 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
         return resolved.isLCD ? .rgb : .none
     }
 
-    /// Effective 1D LCD defringing filter (`.box3` for headless default parity; `profile.lcdFilter` otherwise).
+    /// Effective 1D/2D LCD defringing filter (`.box3` for headless default parity; `profile.lcdFilter` otherwise).
     var effectiveLcdFilter: LcdFilterMode {
         hasDisplayOrPolicy ? profile.lcdFilter : .box3
     }
 
-    /// Packed R8 atlas coverage mode (`3/5/6` horizontal, `7/8/9` vertical, `0` grayscale).
+    /// Packed R8 atlas coverage mode (`3/5/6` horizontal, `7/8/9` vertical, `10/11/12` 2D non-stripe, `0` grayscale).
     static func packedLCDCoverage(layout: DisplaySubpixelLayout, filter: LcdFilterMode) -> UInt32 {
-        if layout.isHorizontal {
-            switch filter {
-            case .box3: return 3
-            case .fir5: return 5
-            case .light5: return 6
-            }
-        }
-        if layout.isVertical {
-            switch filter {
-            case .box3: return 7
-            case .fir5: return 8
-            case .light5: return 9
-            }
-        }
-        return 0
+        lcdOutlineCoverageMode(layout: layout, filter: filter)
     }
 
     /// Cache discriminator separating headless default (`display == nil`) from 1× flat /
-    /// ClearType-off displays that share identical `profile.cacheKeyBits` while changing
-    /// `effectiveSubpixel(for:)` or `effectiveLcdFilter`.
+    /// ClearType-off displays and isolating 2D display rotations & custom subpixel geometries
+    /// (`geometryHash`) even when `effectiveSubpixel` enum case is unchanged.
     struct DesktopMaskKeyDiscriminator: Equatable, Hashable, Sendable {
         let profileBits: UInt16
         let subpixelMode: UInt8
         let lcdFilterMode: UInt8
+        let geometryHash: UInt32
     }
 
     func desktopMaskKeyDiscriminator(for smoothing: FontSmoothing) -> DesktopMaskKeyDiscriminator {
         DesktopMaskKeyDiscriminator(
             profileBits: profile.cacheKeyBits,
             subpixelMode: effectiveSubpixel(for: smoothing, dualSourceSupported: true).rawValue,
-            lcdFilterMode: effectiveLcdFilter.rawValue
+            lcdFilterMode: effectiveLcdFilter.rawValue,
+            geometryHash: profile.geometryHash
         )
     }
 

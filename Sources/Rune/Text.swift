@@ -1170,6 +1170,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         var displayProfileBits: UInt16 = 0
         var subpixelMode: UInt8 = 0
         var lcdFilterMode: UInt8 = 0
+        var geometryHash: UInt32 = 0
         var allowFontSmoothing: Bool = true
         var smoothingLevel: UInt8 = UInt8(AppleFontSmoothingPreference.defaultLevel)
     }
@@ -2282,6 +2283,7 @@ public final class GlyphAtlas: @unchecked Sendable {
             displayProfileBits: profile.cacheKeyBits,
             subpixelMode: effectiveSubpixel.rawValue,
             lcdFilterMode: lcdFilter.rawValue,
+            geometryHash: profile.geometryHash,
             allowFontSmoothing: pipeline.dilate,
             smoothingLevel: UInt8(clamping: smoothingLevel)
         )
@@ -3016,19 +3018,33 @@ public final class GlyphAtlas: @unchecked Sendable {
         }
     }
     /// Each displayed subpixel pixel samples three adjacent R8 texels horizontally (`3*w × h`,
-    /// coverage modes `3/5/6`) or vertically (`w × 3*h`, coverage modes `7/8/9`). Warm draws keep
-    /// the tripled tile until its page or outline generation is recycled. Supports both single-glyph
-    /// uncropped outlines and multi-glyph / cropped resting desktop `TextOutlineGroup`s.
+    /// coverage modes `3/5/6` for 1D RGB/BGR or `10/11/12` for non-parity 2D geometries in `[R, G, B]`
+    /// order) or vertically (`w × 3*h`, coverage modes `7/8/9`). Warm draws keep the tripled tile until
+    /// its page or outline generation is recycled. Parity-dependent 2D geometries (e.g. PenTile RGGB
+    /// diamond with `checkerboardParityFlip == true`) return `nil` so callers emit direct screen-space
+    /// outlines (`border.w = 2, uv.x = 5`). Supports both single-glyph uncropped outlines and
+    /// multi-glyph / cropped resting desktop `TextOutlineGroup`s.
     internal func lcdMask(
         for group: TextOutlineGroup,
         layout: DisplaySubpixelLayout = .rgb,
-        filter: LcdFilterMode = .box3
+        filter: LcdFilterMode = .box3,
+        geometry: SubpixelGeometryDescriptor? = nil
     ) -> Entry? {
-        let coverage = ResolvedTextContext.packedLCDCoverage(layout: layout, filter: filter)
+        let coverage = lcdOutlineCoverageMode(layout: layout, filter: filter)
         guard coverage != 0,
               let w = Int(exactly: group.size.x), let h = Int(exactly: group.size.y),
               w > 0, h > 0, !group.glyphs.isEmpty else { return nil }
-        let horiz = layout.isHorizontal
+        let is2D = layout.is2DNonStripe
+        let resolvedGeom: SubpixelGeometryDescriptor?
+        if is2D {
+            resolvedGeom = geometry ?? lock.withLock { _displayContext.profile.subpixelGeometry } ?? layout.effectiveGeometry()
+            guard let g = resolvedGeom, !g.checkerboardParityFlip else { return nil }
+        } else {
+            resolvedGeom = nil
+        }
+        let subpixel2D = resolvedGeom?.toOutlineSubpixel2D(forCachedAtlas: true) ?? .none
+        let geomHash: UInt32 = resolvedGeom?.stableHash32 ?? 0
+        let horiz = layout.isHorizontal || is2D
         let vert = layout.isVertical
         let packedW = horiz ? w * 3 : w
         let packedH = vert ? h * 3 : h
@@ -3043,7 +3059,8 @@ public final class GlyphAtlas: @unchecked Sendable {
                 let profileBits = _displayContext.profile.cacheKeyBits
                 let key = TextOutlineMaskKey(
                     generation: group.generation, record: o.record, hint: o.hint, size: SIMD2(w, h),
-                    pen: o.pen, scale: o.scale, radius: o.radius, coverage: coverage, displayProfileBits: profileBits
+                    pen: o.pen, scale: o.scale, radius: o.radius, coverage: coverage,
+                    displayProfileBits: profileBits, geometryHash: geomHash
                 )
                 if let hit = lcdOutlineMasks[key] {
                     touchLocked(page: hit.page, texels: UInt32(packedW * packedH))
@@ -3051,7 +3068,7 @@ public final class GlyphAtlas: @unchecked Sendable {
                 }
                 let packedPen = SIMD2(horiz ? 3 * o.pen.x : o.pen.x, vert ? 3 * o.pen.y : o.pen.y)
                 let fill = OutlineFillParams(record: o.record, hint: o.hint, scale: o.scale, radius: o.radius,
-                                             pen: packedPen, coverage: coverage)
+                                             pen: packedPen, coverage: coverage, subpixel2D: subpixel2D)
                 let start = RuneExecutionContext.uptimeNanoseconds
                 let mask: (valid: Bool, bytes: [UInt8]?) = withOutlineStore { store in
                     guard store.generation == group.generation else { return (false, nil) }
@@ -3077,12 +3094,17 @@ public final class GlyphAtlas: @unchecked Sendable {
 
         // General path: multi-glyph or cropped resting desktop TextOutlineGroup packed via DesktopOutlineTile.
         guard group.glyphs.allSatisfy({ $0.outline.coverage != 1 }),
-              let tile = DesktopOutlineTile(group: group, logicalWidth: w, logicalHeight: h, lcdCoverage: coverage) else {
+              let tile = DesktopOutlineTile(
+                group: group, logicalWidth: w, logicalHeight: h,
+                lcdCoverage: coverage, subpixel2D: subpixel2D
+              ) else {
             return nil
         }
         return lock.withLock {
             let profileBits = _displayContext.profile.cacheKeyBits
-            let key = TextOutlineGroupMaskKey(group: group, coverage: coverage, displayProfileBits: profileBits)
+            let key = TextOutlineGroupMaskKey(
+                group: group, coverage: coverage, displayProfileBits: profileBits, geometryHash: geomHash
+            )
             if let hit = lcdGroupMasks[key] {
                 touchLocked(page: hit.page, texels: UInt32(packedW * packedH))
                 return hit
@@ -4066,7 +4088,7 @@ public final class TextSystem: @unchecked Sendable {
             hasDisplayOrPolicy: !isDefault,
             explicitStripeRequest: profile.effectiveSubpixel.isStripe,
             liveWindowsClearTypeLCD: false,
-            subpixelDenied: !isDefault && !profile.effectiveSubpixel.isStripe,
+            subpixelDenied: !isDefault && !profile.effectiveSubpixel.isSubpixel,
             scale: (scale.isFinite && scale > 0) ? scale : 1.0,
             srgbBlend: displayContext.srgbBlend,
             opaqueTarget: displayContext.opaqueTarget

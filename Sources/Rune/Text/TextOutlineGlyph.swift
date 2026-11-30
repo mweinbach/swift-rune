@@ -66,12 +66,14 @@ struct TextOutlineMaskKey: Hashable {
     let radius: Float
     var coverage: UInt32 = 3
     var displayProfileBits: UInt16 = 0
+    var geometryHash: UInt32 = 0
 }
 
 struct TextOutlineGroupMaskKey: Hashable {
     let group: TextOutlineGroup
     let coverage: UInt32
     let displayProfileBits: UInt16
+    var geometryHash: UInt32 = 0
 }
 
 struct TextOutlineFillStats: Sendable {
@@ -175,9 +177,9 @@ final class TextOutlineStorage {
         } else {
             hint = 0
         }
-        let subpixelActive = effectiveSubpixel.isStripe && smoothing != .slug
+        let subpixelActive = effectiveSubpixel.isSubpixel && smoothing != .slug
         let coverage: UInt32 = smoothing == .slug ? 1 : (subpixelActive ? 2 : 0)
-        let packedCoverage = subpixelActive ? ResolvedTextContext.packedLCDCoverage(layout: effectiveSubpixel, filter: lcdFilter) : 0
+        let packedCoverage = subpixelActive ? lcdOutlineCoverageMode(layout: effectiveSubpixel, filter: lcdFilter) : 0
         let pad = subpixelActive ? GlyphOutline.firPadding(forCoverage: packedCoverage) : (padX: Float(0), padY: Float(0))
         var outline = GlyphOutline(pen: SIMD2(phase, 0), scale: ppem / face.upem,
                                    zoom: 1, record: record.record, hint: hint, radius: Float(weight), coverage: coverage)
@@ -336,16 +338,17 @@ extension TextOutlineGroup {
                         subpixelLayout: lcd ? .rgb : .none, lcdFilter: .box3, clip: clip, fade: fade)
     }
 
-    /// Appends direct outline instances using the shared Wave 1 GPU/CPU Boot subpixel ABI:
-    /// when `subpixelLayout.isStripe` and the glyph is not Slug (`coverage != 1`), emits
-    /// `border.w = 2`, `uv.x = subpixelLayout.abiCode`, `uv.y = lcdFilter.abiCode`.
+    /// Appends direct outline instances using the shared GPU / CPU Boot subpixel ABI:
+    /// when `subpixelLayout.isSubpixel` (1D stripe `1...4` or 2D non-stripe `5`) and the glyph
+    /// is not Slug (`coverage != 1`), emits `border.w = 2`, `uv.x = subpixelLayout.abiCode`,
+    /// `uv.y = lcdFilter.abiCode`.
     func appendInstances(into instances: inout [RenderInstance], marks: inout [UInt32], rect: SIMD4<Float>,
                          ink: SIMD4<Float>, gamma: Float, subpixelLayout: DisplaySubpixelLayout,
                          lcdFilter: LcdFilterMode, clip: SIMD4<Float>, fade: SIMD4<UInt32>) -> Bool {
         guard !glyphs.isEmpty, size.x > 0, size.y > 0 else { return false }
         let zoom = rect.z / size.x
         guard zoom.isFinite, zoom > 0, abs(zoom - rect.w / size.y) < 0.001 * zoom else { return false }
-        let useSubpixel = subpixelLayout.isStripe
+        let useSubpixel = subpixelLayout.isSubpixel
         for glyph in glyphs {
             let r = glyph.rect
             let o = glyph.outline
