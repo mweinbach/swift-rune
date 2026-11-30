@@ -69,5 +69,48 @@ struct RuneLightTimingTests {
         #expect(measuredMilliseconds > 0)
         #expect(renderer.readTimings() == nil)
     }
+
+    @Test(.enabled(if: try driverHasTimerCounters(), "The GL driver has no timer counters"))
+    func glFramesAreTimedOnlyOnceAsked() throws {
+        let context = try OffscreenGLContext()
+        defer { context.close() }
+        let renderer = try LightGLRenderer(resolve: OffscreenGLContext.resolve)
+        defer { renderer.close() }
+
+        var error = [CChar](repeating: 0, count: 256)
+        let capacity = error.count
+        let passes = try #require(rune_gl_pass_open(OffscreenGLContext.resolve, &error, capacity))
+        defer { rune_gl_pass_close(passes) }
+        let width = 128, height = 96
+        var source = RuneGLPassTarget()
+        try #require(rune_gl_pass_target(passes, RuneGLPassRGBA8, Int32(width), Int32(height), 1,
+                                         &source, &error, capacity) != 0)
+        defer { rune_gl_pass_delete_target(passes, &source) }
+        rune_gl_pass_clear(passes, source, 0.2, 0.1, 0.4, 1)
+
+        let scene = LightScene(
+            prims: [Prim.rect(20, 30, 17, 11).emissive(SIMD3(1, 0.8, 0.5))],
+            lights: [Light.point(39, 36, 24)]
+        )
+        func frame() throws {
+            _ = try context.withFramebuffer(width: width, height: height) {
+                try renderer.render(scene: scene, width: width, height: height, baseTexture: source.texture, textTexture: 0)
+            }
+        }
+
+        #expect(!renderer.timing())
+        try frame()
+        #expect(renderer.readTimings(wait: true) == nil)
+        #expect(renderer.timing())
+
+        try frame()
+        let sample = try #require(renderer.readTimings(wait: true))
+        #expect(sample.total >= 0)
+
+        renderer.setTiming(false)
+        #expect(!renderer.timing())
+        try frame()
+        #expect(renderer.readTimings(wait: true) == nil)
+    }
 }
 #endif

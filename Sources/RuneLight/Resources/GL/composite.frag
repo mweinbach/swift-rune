@@ -67,6 +67,7 @@ void main() {
     uint fl = 0u;
     float rim = 0.0;
     bool emissive = false;
+    bool unlit = false;
     if (id > 0u) {
         Prim pr = primAt(int(id) - 1);
         const vec2 e = vec2(0.5, 0.0);
@@ -78,6 +79,7 @@ void main() {
         gloss = pr.mat.x;
         rough = pr.mat.y;
         emissive = (fl & F_EMIT) != 0u;
+        unlit = (fl & F_UNLIT) != 0u;
         if ((fl & F_RAISED) != 0u) {
             float bw = max(pr.z.z, 0.5);
             float x = clamp(-sd / bw, 0.0, 1.0);
@@ -163,8 +165,12 @@ void main() {
     if (emissive) {
         col = base.rgb * max(lightf, vec3(1.0)) + spec * 0.25;
     }
+    if (unlit) {
+        col = base.rgb;
+        spec = vec3(0.0);
+    }
 
-    vec3 tf = mix(vec3(1.0), clamp(lightf, vec3(F.text.x), vec3(F.text.y)), F.text.z);
+    vec3 tf = unlit ? vec3(1.0) : mix(vec3(1.0), clamp(lightf, vec3(F.text.x), vec3(F.text.y)), F.text.z);
     col = col * (1.0 - text.a) + text.rgb * tf + spec * text.a * F.text.w;
     col = col + airc * (1.0 - 0.6 * text.a);
 

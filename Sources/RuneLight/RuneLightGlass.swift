@@ -8,6 +8,17 @@ public let maxGlass = 8
 public let maxGlassLights = 32
 public let glassPyramidLevels: UInt32 = 7
 
+/// Thick refracting glass over a lit frame (see `RuneLightShaders.glassShader` / `GL/glass.frag` for the optics).
+///
+/// Example:
+/// ```swift
+/// let card = Glass.rounded(x, y, w, h, radius: 40.0 * s)
+///     .thickness(36.0 * s)
+///     .bevel(28.0 * s)
+///     .gap(10.0 * s)
+/// try glass.render(commandBuffer: cmd, glass: [card], lights: lights, settings: GlassSettings(), backdrop: lit, fluence: gi.inspect().fluence, target: target)
+/// ```
+///
 /// One glass slab, in device pixels. 96 bytes (`6 × SIMD4<Float>`).
 public struct Glass: Sendable, Equatable {
     public var a: SIMD4<Float>

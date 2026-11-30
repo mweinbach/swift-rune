@@ -7,10 +7,11 @@ import Testing
 
 @Suite("RuneLight ABI Parity Tests")
 struct RuneLightABITests {
-    @Test("Swift RuneLight GPU struct sizes and every field offset match ABI specification")
+    @Test("Swift RuneLight GPU struct sizes, alignment, and every field offset match ABI specification")
     func swiftStructOffsetsMatchABISpec() {
         #expect(MemoryLayout<Prim>.size == 96)
         #expect(MemoryLayout<Prim>.stride == 96)
+        #expect(MemoryLayout<Prim>.alignment == 16)
         #expect(MemoryLayout<Prim>.offset(of: \.rect) == 0)
         #expect(MemoryLayout<Prim>.offset(of: \.radii) == 16)
         #expect(MemoryLayout<Prim>.offset(of: \.z) == 32)
@@ -20,6 +21,7 @@ struct RuneLightABITests {
 
         #expect(MemoryLayout<Light>.size == 64)
         #expect(MemoryLayout<Light>.stride == 64)
+        #expect(MemoryLayout<Light>.alignment == 16)
         #expect(MemoryLayout<Light>.offset(of: \.pos) == 0)
         #expect(MemoryLayout<Light>.offset(of: \.color) == 16)
         #expect(MemoryLayout<Light>.offset(of: \.axis) == 32)
@@ -27,6 +29,7 @@ struct RuneLightABITests {
 
         #expect(MemoryLayout<LightFrameUniforms>.size == 144)
         #expect(MemoryLayout<LightFrameUniforms>.stride == 144)
+        #expect(MemoryLayout<LightFrameUniforms>.alignment == 16)
         #expect(MemoryLayout<LightFrameUniforms>.offset(of: \.sf) == 0)
         #expect(MemoryLayout<LightFrameUniforms>.offset(of: \.gs) == 16)
         #expect(MemoryLayout<LightFrameUniforms>.offset(of: \.ambient) == 32)
@@ -39,6 +42,7 @@ struct RuneLightABITests {
 
         #expect(MemoryLayout<CascadeUniforms>.size == 16)
         #expect(MemoryLayout<CascadeUniforms>.stride == 16)
+        #expect(MemoryLayout<CascadeUniforms>.alignment == 4)
         #expect(MemoryLayout<CascadeUniforms>.offset(of: \.level) == 0)
         #expect(MemoryLayout<CascadeUniforms>.offset(of: \.count) == 4)
         #expect(MemoryLayout<CascadeUniforms>.offset(of: \.merge) == 8)
@@ -46,6 +50,7 @@ struct RuneLightABITests {
 
         #expect(MemoryLayout<Glass>.size == 96)
         #expect(MemoryLayout<Glass>.stride == 96)
+        #expect(MemoryLayout<Glass>.alignment == 16)
         #expect(MemoryLayout<Glass>.offset(of: \.a) == 0)
         #expect(MemoryLayout<Glass>.offset(of: \.b) == 16)
         #expect(MemoryLayout<Glass>.offset(of: \.r) == 32)
@@ -55,11 +60,13 @@ struct RuneLightABITests {
 
         #expect(MemoryLayout<GlassLight>.size == 32)
         #expect(MemoryLayout<GlassLight>.stride == 32)
+        #expect(MemoryLayout<GlassLight>.alignment == 16)
         #expect(MemoryLayout<GlassLight>.offset(of: \.pos) == 0)
         #expect(MemoryLayout<GlassLight>.offset(of: \.color) == 16)
 
         #expect(MemoryLayout<GlassUniforms>.size == 48)
         #expect(MemoryLayout<GlassUniforms>.stride == 48)
+        #expect(MemoryLayout<GlassUniforms>.alignment == 16)
         #expect(MemoryLayout<GlassUniforms>.offset(of: \.size) == 0)
         #expect(MemoryLayout<GlassUniforms>.offset(of: \.misc) == 16)
         #expect(MemoryLayout<GlassUniforms>.offset(of: \.shadow) == 32)
@@ -82,6 +89,7 @@ struct RuneLightABITests {
             ("F_EMIT", flagEmissive),
             ("F_RAISED", flagRaised),
             ("F_HINT", flagGIHint),
+            ("F_UNLIT", flagUnlit),
         ]
         for (name, expected) in flags {
             try checkUintConst("commonPrelude", in: RuneLightShaders.commonPrelude, name: name, expected: expected)
@@ -126,9 +134,21 @@ struct RuneLightABITests {
         }
     }
 
+    @Test("All RuneLight MSL shaders compile cleanly via MTLDevice.makeLibrary(source:)")
+    func allMSLShadersCompileFromSource() throws {
+        guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
+        for entry in RuneLightShaders.builtinShaderSources {
+            let lib = try device.makeLibrary(source: entry.source, options: nil)
+            #expect(
+                lib.functionNames.contains(entry.requiredFunction),
+                "\(entry.name): compiled MSL library missing required function \(entry.requiredFunction)"
+            )
+        }
+    }
+
     @Test("Metal compiled uniform, storage, and glass struct layouts match Swift ABI")
     func metalUniformStorageAndGlassLayoutsMatchSwift() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
 
         // 1. gbuffer render pipeline (Frame, Prim)
         let gbufLib = try device.makeLibrary(source: RuneLightShaders.gbufferShader, options: nil)
@@ -225,6 +245,43 @@ struct RuneLightABITests {
             bufferIndex: 1,
             expectedSize: MemoryLayout<CascadeUniforms>.stride,
             expectedFields: cascadeFields
+        )
+
+        // 3b. composite render pipeline (Frame, Prim, Light)
+        let compLib = try device.makeLibrary(source: RuneLightShaders.compositeShader, options: nil)
+        let compVs: MTLFunction = try #require(compLib.makeFunction(name: "composite_vertex"))
+        let compFs: MTLFunction = try #require(compLib.makeFunction(name: "composite_fragment"))
+        let compDesc = MTLRenderPipelineDescriptor()
+        compDesc.vertexFunction = compVs
+        compDesc.fragmentFunction = compFs
+        compDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        var compReflOpt: MTLAutoreleasedRenderPipelineReflection?
+        _ = try device.makeRenderPipelineState(
+            descriptor: compDesc,
+            options: [.bindingInfo, .bufferTypeInfo],
+            reflection: &compReflOpt
+        )
+        let compRefl = try #require(compReflOpt)
+        try verifyBufferStruct(
+            label: "light_composite.fragment.Frame",
+            bindings: compRefl.fragmentBindings,
+            bufferIndex: 0,
+            expectedSize: MemoryLayout<LightFrameUniforms>.stride,
+            expectedFields: frameFields
+        )
+        try verifyBufferStruct(
+            label: "light_composite.fragment.Prim",
+            bindings: compRefl.fragmentBindings,
+            bufferIndex: 1,
+            expectedSize: MemoryLayout<Prim>.stride,
+            expectedFields: primFields
+        )
+        try verifyBufferStruct(
+            label: "light_composite.fragment.Light",
+            bindings: compRefl.fragmentBindings,
+            bufferIndex: 2,
+            expectedSize: MemoryLayout<Light>.stride,
+            expectedFields: lightFields
         )
 
         // 4. glass render pipeline (GlassU, Glass, GLight)

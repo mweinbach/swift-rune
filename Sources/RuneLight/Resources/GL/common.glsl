@@ -21,6 +21,8 @@ const uint F_OCC = 1u;
 const uint F_EMIT = 2u;
 const uint F_RAISED = 4u;
 const uint F_HINT = 8u;
+// Its own pixels show the designed colour, untouched by any light.
+const uint F_UNLIT = 16u;
 
 float w_smoothstep(float e0, float e1, float x) {
     if (e0 == e1) {

@@ -8,7 +8,10 @@ public let maxLights = 8
 public let flagOccluder: UInt32 = 1
 public let flagEmissive: UInt32 = 2
 public let flagRaised: UInt32 = 4
+/// Seen only by the GI tracer's distance field: marks where `LightScene.emission` may glow. Never a surface.
 public let flagGIHint: UInt32 = 8
+/// Its own pixels skip lighting and show the designed colour; it still casts, occludes and glows into the GI.
+public let flagUnlit: UInt32 = 16
 public let lightCascades: UInt32 = 5
 public let giScale: Float = 0.125
 
@@ -129,6 +132,13 @@ public struct Prim: Sendable, Equatable {
         copy.emit = SIMD4<Float>(rgb.x, rgb.y, rgb.z, 0.0)
         let on = rgb.x > 0.0 || rgb.y > 0.0 || rgb.z > 0.0
         return copy.setting(flagEmissive, on)
+    }
+
+    /// Draw this surface at its designed colour: no ambient, direct light, GI or specular on its own pixels (text
+    /// on it too); exposure and the air in front (shafts, bulbs) still apply. With `emissive`, a glowing element
+    /// that lights its neighbours but keeps its hue under a lamp.
+    public func unlit() -> Prim {
+        setting(flagUnlit, true)
     }
 
     public func giHint() -> Prim {

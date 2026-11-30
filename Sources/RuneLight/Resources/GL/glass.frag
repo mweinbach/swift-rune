@@ -167,11 +167,12 @@ vec3 g_ui_at(
     return mix(sharp, blur, g_smoothstep(1.0, 3.0, radius));
 }
 
-float g_shadow(Glass g, vec2 p) {
+// The glass's shadow at p, given the shape's distance d there.
+float g_shadow(Glass g, vec2 p, float d) {
     float blur = max(u.shadow.z, 1e-3);
-    float d = g_sdf(g, p - u.shadow.xy * g.p1.w);
-    float s = 1.0 - g_smoothstep(-blur, blur * 1.6, d);
-    float contact = 1.0 - g_smoothstep(0.0, 10.0, g_sdf(g, p));
+    float ds = g_sdf(g, p - u.shadow.xy * g.p1.w);
+    float s = 1.0 - g_smoothstep(-blur, blur * 1.6, ds);
+    float contact = 1.0 - g_smoothstep(0.0, 10.0, d);
     return clamp((s * 0.7 + contact * 0.3) * u.misc.z * g.p1.w, 0.0, 0.9);
 }
 
@@ -182,7 +183,7 @@ vec3 g_floor_at(
 ) {
     vec3 c = g_ui_at(q, radius);
     float dq = g_sdf(g, q);
-    float sh = g_shadow(g, q);
+    float sh = g_shadow(g, q, dq);
     vec3 flu = texture(uTex1, q / u.size.xy).rgb;
     float bevel = max(g.p0.y, 1.0);
     float rz = (-dq - bevel * 0.45) / (bevel * 0.22);
@@ -273,45 +274,59 @@ vec4 g_shade(
     float ior = g.p1.x;
     float disp = g.p1.y;
     float frost = g.p1.z;
-    float B = disp / (1.0 / (0.4 * 0.4) - 1.0 / (0.7 * 0.7));
-    float A = ior - B / (0.55 * 0.55);
-    float n_lo = A + B / (0.7 * 0.7);
-    float n_hi = A + B / (0.4 * 0.4);
-    GlassPath a = g_trace(g, p, n, zt, n_lo);
-    GlassPath b = g_trace(g, p, n, zt, n_hi);
     vec3 trans = vec3(0.0);
-    vec3 wsum = vec3(0.0);
-    for (int i = 0; i < 8; i += 1) {
-        float k = float(i) / 7.0;
-        vec3 w = g_spectrum(i);
+    if (abs(disp) < 1e-5) {
+        // No dispersion: every wavelength takes the same path and the spectrum sums to white, so one trace at the
+        // base IOR is the whole transmission.
+        GlassPath a = g_trace(g, p, n, zt, ior);
         vec3 c;
-        float len;
-        float tout;
-        if (a.floor && b.floor) {
-            vec2 q = mix(b.q, a.q, k);
-            len = mix(b.len, a.len, k);
-            tout = mix(b.t_out, a.t_out, k);
-            c = g_floor_at(g, q, max(frost * (6.0 + len * 0.35), fp));
-        } else if (!a.floor && !b.floor) {
-            vec3 dir = normalize(mix(b.dir, a.dir, k));
-            len = mix(b.len, a.len, k);
-            tout = mix(b.t_out, a.t_out, k);
-            c = g_env(dir);
+        if (a.floor) {
+            c = g_floor_at(g, a.q, max(frost * (6.0 + a.len * 0.35), fp));
         } else {
-            GlassPath pa = (k > 0.5) ? a : b;
-            len = pa.len;
-            tout = pa.t_out;
-            if (pa.floor) {
-                c = g_floor_at(g, pa.q, max(frost * (6.0 + len * 0.35), fp));
-            } else {
-                c = g_env(pa.dir);
-            }
+            c = g_env(normalize(a.dir));
         }
-        vec3 beer = exp(-g.tint.rgb * len);
-        trans = trans + w * c * beer * tout;
-        wsum = wsum + w;
+        trans = c * exp(-g.tint.rgb * a.len) * a.t_out;
+    } else {
+        // Cauchy: n(lambda) = A + B/lambda^2, with n(550) = ior and n(400) - n(700) = disp.
+        float B = disp / (1.0 / (0.4 * 0.4) - 1.0 / (0.7 * 0.7));
+        float A = ior - B / (0.55 * 0.55);
+        float n_lo = A + B / (0.7 * 0.7);
+        float n_hi = A + B / (0.4 * 0.4);
+        GlassPath a = g_trace(g, p, n, zt, n_lo);
+        GlassPath b = g_trace(g, p, n, zt, n_hi);
+        vec3 wsum = vec3(0.0);
+        for (int i = 0; i < 8; i += 1) {
+            float k = float(i) / 7.0;
+            vec3 w = g_spectrum(i);
+            vec3 c;
+            float len;
+            float tout;
+            if (a.floor && b.floor) {
+                vec2 q = mix(b.q, a.q, k);
+                len = mix(b.len, a.len, k);
+                tout = mix(b.t_out, a.t_out, k);
+                c = g_floor_at(g, q, max(frost * (6.0 + len * 0.35), fp));
+            } else if (!a.floor && !b.floor) {
+                vec3 dir = normalize(mix(b.dir, a.dir, k));
+                len = mix(b.len, a.len, k);
+                tout = mix(b.t_out, a.t_out, k);
+                c = g_env(dir);
+            } else {
+                GlassPath pa = (k > 0.5) ? a : b;
+                len = pa.len;
+                tout = pa.t_out;
+                if (pa.floor) {
+                    c = g_floor_at(g, pa.q, max(frost * (6.0 + len * 0.35), fp));
+                } else {
+                    c = g_env(pa.dir);
+                }
+            }
+            vec3 beer = exp(-g.tint.rgb * len);
+            trans = trans + w * c * beer * tout;
+            wsum = wsum + w;
+        }
+        trans = trans / wsum;
     }
-    trans = trans / wsum;
 
     vec3 v_up = vec3(0.0, 0.0, 1.0);
     float F = g_fresnel(n.z, 1.0, ior);
@@ -391,7 +406,7 @@ void main() {
         float spec_var = min(0.5 * (dot(dn, dn) + dot(dm, dm)), 0.18);
         float fp = clamp(max(length(dFdx(q0)), length(qy)) * 0.5 - 0.5, 0.0, 24.0);
         if (g.p1.w > 0.0 && d <= reach) {
-            vec3 outside = col * (1.0 - g_shadow(g, p));
+            vec3 outside = col * (1.0 - g_shadow(g, p, d));
             float bevel = max(g.p0.y, 1.0);
             if (d > 1.0) {
                 col = outside;

@@ -125,13 +125,14 @@ struct RuneLightParityTests {
 
     @Test("Growing prim buffer preserves visibility target and lazy GI allocation matches targets.rs")
     func rendererVisibilityInspectAndTimings() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
         let w = 256
         let h = 160
         let renderer = try LightRenderer(device: device, width: UInt32(w), height: UInt32(h), outputFormat: .rgba8Unorm)
         #expect(renderer.visibilityTexture.width == 128)
         #expect(renderer.visibilityTexture.height == 80)
+        #expect(!renderer.timing())
+        #expect(!renderer.hasCounterSampleBuffer)
 
         let baseTex = try makeTexture(device: device, format: .rgba16Float, width: w, height: h)
         let textTex = try makeTexture(device: device, format: .rgba16Float, width: w, height: h)
@@ -166,6 +167,7 @@ struct RuneLightParityTests {
         #expect(renderer.computePasses == 2)
 
         // Turning GI on allocates its targets and records scene + 5 cascades + fluence.
+        renderer.setTiming(true)
         let cmdGI = try #require(queue.makeCommandBuffer())
         let giScene = LightScene(
             prims: makePrims(8),
@@ -187,21 +189,74 @@ struct RuneLightParityTests {
         #expect(insOn.own.count == Int(lightCascades))
         #expect(renderer.computePasses == 2 + 2 + lightCascades)
 
-        let timings = try #require(renderer.readTimings(commandBuffer: cmdGI))
-        #expect(timings.total >= 0)
-        #expect(timings.raster >= 0)
-        #expect(timings.field >= 0)
-        #expect(timings.shadows >= 0)
-        #expect(timings.gi >= 0)
-        #expect(timings.giScene >= 0)
-        #expect(timings.fluence >= 0)
-        #expect(timings.cascades.allSatisfy { $0 >= 0 })
+        if renderer.supportsTimestamps {
+            let timings = try #require(renderer.readTimings(commandBuffer: cmdGI))
+            #expect(timings.total >= 0)
+            #expect(timings.raster >= 0)
+            #expect(timings.field >= 0)
+            #expect(timings.shadows >= 0)
+            #expect(timings.gi >= 0)
+            #expect(timings.giScene >= 0)
+            #expect(timings.fluence >= 0)
+            #expect(timings.cascades.allSatisfy { $0 >= 0 })
+        } else {
+            #expect(renderer.readTimings(commandBuffer: cmdGI) == nil)
+        }
+    }
+
+    @Test("Frames record pass timings only once asked (targets.rs frames_are_timed_only_once_asked)")
+    func framesAreTimedOnlyOnceAsked() throws {
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
+        let w = 256
+        let h = 160
+        let renderer = try LightRenderer(device: device, width: UInt32(w), height: UInt32(h), outputFormat: .rgba8Unorm)
+        let baseTex = try makeTexture(device: device, format: .rgba16Float, width: w, height: h)
+        let textTex = try makeTexture(device: device, format: .rgba16Float, width: w, height: h)
+        let targetTex = try makeTexture(device: device, format: .rgba8Unorm, width: w, height: h)
+        try clearTexture(queue: queue, tex: baseTex, color: MTLClearColor(red: 0.2, green: 0.2, blue: 0.25, alpha: 1))
+        try clearTexture(queue: queue, tex: textTex, color: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
+
+        let scene = LightScene(prims: makePrims(8), lights: [Light.point(60, 40, 120)])
+
+        func renderFrame() throws -> MTLCommandBuffer {
+            let cmd = try #require(queue.makeCommandBuffer())
+            #expect(renderer.render(scene: scene, commandBuffer: cmd, baseTexture: baseTex, textTexture: textTex, targetTexture: targetTex))
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            #expect(cmd.status == .completed)
+            return cmd
+        }
+
+        // Off by default: no counter sample buffer allocated, no timestamps recorded.
+        #expect(!renderer.timing())
+        #expect(!renderer.hasCounterSampleBuffer)
+        let cmd1 = try renderFrame()
+        #expect(renderer.computePasses == 2)
+        #expect(!renderer.lastFrameTimed, "an untimed frame recorded timestamps")
+        #expect(!renderer.hasCounterSampleBuffer, "an untimed frame allocated a counter sample buffer")
+        #expect(renderer.readTimings(commandBuffer: cmd1) == nil, "an untimed frame read as timed")
+        #expect(renderer.timing(), "reading timings turns timing on")
+
+        // Next frame is timed when the device supports stage-boundary timestamps.
+        let cmd2 = try renderFrame()
+        #expect(renderer.computePasses == 2)
+        #expect(renderer.lastFrameTimed == renderer.supportsTimestamps)
+        #expect(renderer.hasCounterSampleBuffer == renderer.supportsTimestamps)
+        #expect((renderer.readTimings(commandBuffer: cmd2) != nil) == renderer.supportsTimestamps)
+
+        // Turning timing off stops recording timestamps and clears last-frame timed state.
+        renderer.setTiming(false)
+        #expect(!renderer.timing())
+        let cmd3 = try renderFrame()
+        #expect(renderer.computePasses == 2)
+        #expect(!renderer.lastFrameTimed, "turning timing off kept recording timestamps")
+        #expect(renderer.readTimings(commandBuffer: cmd3) == nil, "an untimed frame read the previous frame's times")
+        #expect(renderer.timing(), "reading timings turns timing back on for the next frame")
     }
 
     @Test("Torch beam profile focuses spotlight cone in composite pass")
     func torchBeamFocusesConeAndRollsOffSpill() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
         let w = 160
         let h = 160
         let renderer = try LightRenderer(device: device, width: UInt32(w), height: UInt32(h), outputFormat: .rgba16Float)
@@ -236,8 +291,7 @@ struct RuneLightParityTests {
 
     @Test("GI cascades propagate emissive prims and LightScene.emission into composite")
     func giEmissiveAndExtraEmissionLightNeighbors() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
         let w = 128
         let h = 128
         let renderer = try LightRenderer(device: device, width: UInt32(w), height: UInt32(h), outputFormat: .rgba16Float)
@@ -274,8 +328,7 @@ struct RuneLightParityTests {
 
     @Test("GlassRenderer.render builds frost pyramid, refracts with dispersion, and casts shadow")
     func glassRendererRefractsWithFrostAndShadow() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
         let w = 160
         let h = 160
         let glass = try GlassRenderer(device: device, width: UInt32(w), height: UInt32(h), pixelFormat: .rgba16Float)
@@ -344,8 +397,7 @@ struct RuneLightParityTests {
 
     @Test("Steady frames reuse render targets, uniform buffers, and glass pyramid without allocation")
     func steadyFrameReusesTargetsAndBuffers() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
         let renderer = try LightRenderer(device: device, width: 64, height: 64, outputFormat: .rgba16Float)
         let baseTex = try makeTexture(device: device, format: .rgba16Float, width: 64, height: 64)
         let textTex = try makeTexture(device: device, format: .rgba16Float, width: 64, height: 64)

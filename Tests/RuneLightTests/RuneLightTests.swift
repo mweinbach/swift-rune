@@ -32,6 +32,11 @@ struct RuneLightTests {
         #expect((card.flags & flagOccluder) != 0)
         #expect((card.flags & flagRaised) != 0)
         #expect((card.flags & flagEmissive) != 0)
+        #expect((card.flags & flagUnlit) == 0)
+        let unlitCard = card.unlit()
+        #expect((unlitCard.flags & flagUnlit) == flagUnlit)
+        #expect((unlitCard.flags & flagEmissive) == flagEmissive)
+        #expect((unlitCard.flags & flagOccluder) == flagOccluder)
         #expect(card.z.x == 2)
         #expect(card.z.y == 26)
         #expect(card.z.z == 8)
@@ -74,8 +79,8 @@ struct RuneLightTests {
 
     #if canImport(Metal)
     @Test func activeLightingDetectionAndUniforms() throws {
-        guard MTLCreateSystemDefaultDevice() != nil else { return }
-        let renderer = try LightRenderer(width: 640, height: 360)
+        guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
+        let renderer = try LightRenderer(device: device, width: 640, height: 360)
         let flat = Prim.rect(10, 10, 100, 50)
         let emptyScene = LightScene(prims: [flat], lights: [])
         #expect(!renderer.hasActiveLighting(emptyScene))
@@ -90,9 +95,9 @@ struct RuneLightTests {
     }
 
     @Test func metalLightingAndGlassPipelinesCompileOnHostDevice() throws {
-        guard MTLCreateSystemDefaultDevice() != nil else { return }
-        let lightRenderer = try LightRenderer(width: 320, height: 240)
-        let glassRenderer = try GlassRenderer()
+        guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
+        let lightRenderer = try LightRenderer(device: device, width: 320, height: 240)
+        let glassRenderer = try GlassRenderer(device: device)
         #expect(lightRenderer.fieldSize == (160, 120))
         #expect(glassRenderer.device.name.isEmpty == false)
     }

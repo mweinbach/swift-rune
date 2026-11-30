@@ -41,6 +41,8 @@ public enum RuneLightShaders: Sendable {
     constant uint F_EMIT = 2u;
     constant uint F_RAISED = 4u;
     constant uint F_HINT = 8u;
+    // Its own pixels show the designed colour, untouched by any light.
+    constant uint F_UNLIT = 16u;
 
     inline float w_smoothstep(float e0, float e1, float x) {
         if (e0 == e1) {
@@ -705,12 +707,14 @@ public enum RuneLightShaders: Sendable {
         uint fl = 0u;
         float rim = 0.0f;
         bool emissive = false;
+        bool unlit = false;
         if (id > 0u) {
             Prim pr = prims[id - 1u];
             fl = flags_of(pr);
             gloss = pr.mat.x;
             rough = pr.mat.y;
             emissive = (fl & F_EMIT) != 0u;
+            unlit = (fl & F_UNLIT) != 0u;
             if ((fl & F_RAISED) != 0u) {
                 float bw = max(pr.z.z, 0.5f);
                 float x = clamp(-sd / bw, 0.0f, 1.0f);
@@ -796,8 +800,12 @@ public enum RuneLightShaders: Sendable {
         if (emissive) {
             col = base.rgb * max(lightf, float3(1.0f)) + spec * 0.25f;
         }
+        if (unlit) {
+            col = base.rgb;
+            spec = float3(0.0f);
+        }
 
-        float3 tf = mix(float3(1.0f), clamp(lightf, float3(F.text.x), float3(F.text.y)), F.text.z);
+        float3 tf = unlit ? float3(1.0f) : mix(float3(1.0f), clamp(lightf, float3(F.text.x), float3(F.text.y)), F.text.z);
         col = col * (1.0f - text.a) + text.rgb * tf + spec * text.a * F.text.w;
         col = col + airc * (1.0f - 0.6f * text.a);
 
@@ -985,11 +993,12 @@ public enum RuneLightShaders: Sendable {
         return mix(sharp, blur, g_smoothstep(1.0f, 3.0f, radius));
     }
 
-    inline float g_shadow(constant GlassU &u, Glass g, float2 p) {
+    // The glass's shadow at p, given the shape's distance d there.
+    inline float g_shadow(constant GlassU &u, Glass g, float2 p, float d) {
         float blur = max(u.shadow.z, 1e-3f);
-        float d = g_sdf(g, p - u.shadow.xy * g.p1.w);
-        float s = 1.0f - g_smoothstep(-blur, blur * 1.6f, d);
-        float contact = 1.0f - g_smoothstep(0.0f, 10.0f, g_sdf(g, p));
+        float ds = g_sdf(g, p - u.shadow.xy * g.p1.w);
+        float s = 1.0f - g_smoothstep(-blur, blur * 1.6f, ds);
+        float contact = 1.0f - g_smoothstep(0.0f, 10.0f, d);
         return clamp((s * 0.7f + contact * 0.3f) * u.misc.z * g.p1.w, 0.0f, 0.9f);
     }
 
@@ -1005,7 +1014,7 @@ public enum RuneLightShaders: Sendable {
     ) {
         float3 c = g_ui_at(u, backdrop, pyramid, samp, q, radius);
         float dq = g_sdf(g, q);
-        float sh = g_shadow(u, g, q);
+        float sh = g_shadow(u, g, q, dq);
         float3 flu = fluence.sample(samp, q / u.size.xy, level(0.0f)).rgb;
         float bevel = max(g.p0.y, 1.0f);
         float rz = (-dq - bevel * 0.45f) / (bevel * 0.22f);
@@ -1102,45 +1111,59 @@ public enum RuneLightShaders: Sendable {
         float ior = g.p1.x;
         float disp = g.p1.y;
         float frost = g.p1.z;
-        float B = disp / (1.0f / (0.4f * 0.4f) - 1.0f / (0.7f * 0.7f));
-        float A = ior - B / (0.55f * 0.55f);
-        float n_lo = A + B / (0.7f * 0.7f);
-        float n_hi = A + B / (0.4f * 0.4f);
-        GlassPath a = g_trace(g, p, n, zt, n_lo);
-        GlassPath b = g_trace(g, p, n, zt, n_hi);
         float3 trans = float3(0.0f);
-        float3 wsum = float3(0.0f);
-        for (int i = 0; i < 8; i += 1) {
-            float k = float(i) / 7.0f;
-            float3 w = g_spectrum(i);
+        if (abs(disp) < 1e-5f) {
+            // No dispersion: every wavelength takes the same path and the spectrum sums to white, so one trace at the
+            // base IOR is the whole transmission.
+            GlassPath a = g_trace(g, p, n, zt, ior);
             float3 c;
-            float len;
-            float tout;
-            if (a.floor && b.floor) {
-                float2 q = mix(b.q, a.q, k);
-                len = mix(b.len, a.len, k);
-                tout = mix(b.t_out, a.t_out, k);
-                c = g_floor_at(u, backdrop, pyramid, fluence, samp, g, q, max(frost * (6.0f + len * 0.35f), fp));
-            } else if (!a.floor && !b.floor) {
-                float3 dir = normalize(mix(b.dir, a.dir, k));
-                len = mix(b.len, a.len, k);
-                tout = mix(b.t_out, a.t_out, k);
-                c = g_env(u, dir);
+            if (a.floor) {
+                c = g_floor_at(u, backdrop, pyramid, fluence, samp, g, a.q, max(frost * (6.0f + a.len * 0.35f), fp));
             } else {
-                GlassPath pa = (k > 0.5f) ? a : b;
-                len = pa.len;
-                tout = pa.t_out;
-                if (pa.floor) {
-                    c = g_floor_at(u, backdrop, pyramid, fluence, samp, g, pa.q, max(frost * (6.0f + len * 0.35f), fp));
-                } else {
-                    c = g_env(u, pa.dir);
-                }
+                c = g_env(u, normalize(a.dir));
             }
-            float3 beer = exp(-g.tint.rgb * len);
-            trans = trans + w * c * beer * tout;
-            wsum = wsum + w;
+            trans = c * exp(-g.tint.rgb * a.len) * a.t_out;
+        } else {
+            // Cauchy: n(lambda) = A + B/lambda^2, with n(550) = ior and n(400) - n(700) = disp.
+            float B = disp / (1.0f / (0.4f * 0.4f) - 1.0f / (0.7f * 0.7f));
+            float A = ior - B / (0.55f * 0.55f);
+            float n_lo = A + B / (0.7f * 0.7f);
+            float n_hi = A + B / (0.4f * 0.4f);
+            GlassPath a = g_trace(g, p, n, zt, n_lo);
+            GlassPath b = g_trace(g, p, n, zt, n_hi);
+            float3 wsum = float3(0.0f);
+            for (int i = 0; i < 8; i += 1) {
+                float k = float(i) / 7.0f;
+                float3 w = g_spectrum(i);
+                float3 c;
+                float len;
+                float tout;
+                if (a.floor && b.floor) {
+                    float2 q = mix(b.q, a.q, k);
+                    len = mix(b.len, a.len, k);
+                    tout = mix(b.t_out, a.t_out, k);
+                    c = g_floor_at(u, backdrop, pyramid, fluence, samp, g, q, max(frost * (6.0f + len * 0.35f), fp));
+                } else if (!a.floor && !b.floor) {
+                    float3 dir = normalize(mix(b.dir, a.dir, k));
+                    len = mix(b.len, a.len, k);
+                    tout = mix(b.t_out, a.t_out, k);
+                    c = g_env(u, dir);
+                } else {
+                    GlassPath pa = (k > 0.5f) ? a : b;
+                    len = pa.len;
+                    tout = pa.t_out;
+                    if (pa.floor) {
+                        c = g_floor_at(u, backdrop, pyramid, fluence, samp, g, pa.q, max(frost * (6.0f + len * 0.35f), fp));
+                    } else {
+                        c = g_env(u, pa.dir);
+                    }
+                }
+                float3 beer = exp(-g.tint.rgb * len);
+                trans = trans + w * c * beer * tout;
+                wsum = wsum + w;
+            }
+            trans = trans / wsum;
         }
-        trans = trans / wsum;
 
         float3 v_up = float3(0.0f, 0.0f, 1.0f);
         float F = g_fresnel(n.z, 1.0f, ior);
@@ -1213,7 +1236,7 @@ public enum RuneLightShaders: Sendable {
             float fpx = max(length(dfdx(q0)), length(dfdy(q0)));
             float fp = clamp(fpx * 0.5f - 0.5f, 0.0f, 24.0f);
             if (g.p1.w > 0.0f && d <= reach) {
-                float3 outside = col * (1.0f - g_shadow(u, g, p));
+                float3 outside = col * (1.0f - g_shadow(u, g, p, d));
                 float bevel = max(g.p0.y, 1.0f);
                 if (d > 1.0f) {
                     col = outside;
@@ -1266,20 +1289,27 @@ public enum RuneLightShaders: Sendable {
     }
     """
 
-    #if canImport(Metal)
     public static var resourceBundle: Bundle { Bundle.module }
 
-    public static var precompileEntries: [PrecompiledMetallib.ShaderEntry] {
+    /// Cross-platform list of all built-in MSL shader sources for GPU-free hash verification.
+    public static var builtinShaderSources: [(name: String, source: String, requiredFunction: String)] {
         [
-            PrecompiledMetallib.ShaderEntry(name: "light_gbuffer", source: gbufferShader, requiredFunction: "gbuffer_vertex"),
-            PrecompiledMetallib.ShaderEntry(name: "light_field", source: fieldShader, requiredFunction: "field_kernel"),
-            PrecompiledMetallib.ShaderEntry(name: "light_shadow", source: shadowShader, requiredFunction: "shadow_kernel"),
-            PrecompiledMetallib.ShaderEntry(name: "light_gi_scene", source: giSceneShader, requiredFunction: "gi_scene_kernel"),
-            PrecompiledMetallib.ShaderEntry(name: "light_gi_cascade", source: giCascadeShader, requiredFunction: "gi_cascade_kernel"),
-            PrecompiledMetallib.ShaderEntry(name: "light_gi_fluence", source: giFluenceShader, requiredFunction: "gi_fluence_kernel"),
-            PrecompiledMetallib.ShaderEntry(name: "light_composite", source: compositeShader, requiredFunction: "composite_vertex"),
-            PrecompiledMetallib.ShaderEntry(name: "light_glass", source: glassShader, requiredFunction: "glass_vertex"),
+            ("light_gbuffer", gbufferShader, "gbuffer_vertex"),
+            ("light_field", fieldShader, "field_kernel"),
+            ("light_shadow", shadowShader, "shadow_kernel"),
+            ("light_gi_scene", giSceneShader, "gi_scene_kernel"),
+            ("light_gi_cascade", giCascadeShader, "gi_cascade_kernel"),
+            ("light_gi_fluence", giFluenceShader, "gi_fluence_kernel"),
+            ("light_composite", compositeShader, "composite_vertex"),
+            ("light_glass", glassShader, "glass_vertex"),
         ]
+    }
+
+    #if canImport(Metal)
+    public static var precompileEntries: [PrecompiledMetallib.ShaderEntry] {
+        builtinShaderSources.map {
+            PrecompiledMetallib.ShaderEntry(name: $0.name, source: $0.source, requiredFunction: $0.requiredFunction)
+        }
     }
     #endif
 }

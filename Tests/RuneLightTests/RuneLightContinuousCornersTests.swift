@@ -156,8 +156,7 @@ struct RuneLightContinuousCornersTests {
 
     @Test("LightRenderer gbuffer, distance field, and RuneLightCPU match Rune continuous corners")
     func lightGbufferFieldAndCpuMatchRuneContinuousCorners() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
         let uberRenderer = try MetalRenderer()
 
         let rect = SIMD4<Float>(8, 8, 80, 64)
@@ -271,8 +270,7 @@ struct RuneLightContinuousCornersTests {
 
     @Test("GlassRenderer continuous corners match Rune uber shader")
     func glassContinuousCornersMatchRuneUberShader() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
+        guard let (device, queue) = RuneLightTestSupport.requireMetalDevice() else { return }
         let uberRenderer = try MetalRenderer()
 
         let rect = SIMD4<Float>(8, 8, 80, 64)

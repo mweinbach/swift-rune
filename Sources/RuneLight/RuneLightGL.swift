@@ -35,7 +35,10 @@ public final class LightGLRenderer {
     /// Texel (x, y) in the first band measures light 0 at Rune pixel (2*x + 1, 2*y + 1).
     public private(set) var visibilityTexture: UInt32?
 
-    private var timing: LightGLTiming?
+    internal var glTiming: LightGLTiming?
+    internal var glResolve: RuneGLResolve?
+    internal var timingEnabled: Bool = false
+    internal var lastFrameTimed: Bool = false
 
     /// Enable asynchronous GPU pass timings while this renderer's context is current.
     /// Returns false when the driver exposes no usable timer queries. On GLES this
@@ -43,19 +46,19 @@ public final class LightGLRenderer {
     @discardableResult
     public func enableTimings(resolve: RuneGLResolve) -> Bool {
         guard device != nil else { return false }
-        if timing == nil { timing = LightGLTiming(resolve: resolve) }
-        return timing != nil
+        glResolve = resolve
+        timingEnabled = true
+        if glTiming == nil { glTiming = LightGLTiming(resolve: resolve) }
+        return glTiming != nil
     }
 
     /// Stop measuring and release outstanding queries in the current context.
     public func disableTimings() {
-        timing?.close(contextIsCurrent: true)
-        timing = nil
+        timingEnabled = false
+        lastFrameTimed = false
+        glTiming?.close(contextIsCurrent: true)
+        glTiming = nil
     }
-
-    /// Consume the oldest completed GPU frame in milliseconds, optionally waiting for it.
-    /// Up to three samples queue; the renderer skips timing while that queue is full.
-    public func readTimings(wait: Bool = false) -> LightTimings? { timing?.read(wait: wait) }
 
     private enum Pass: String, CaseIterable {
         case field, gbuffer, shadow, giScene = "gi-scene", cascade, fluence, composite
@@ -127,6 +130,7 @@ public final class LightGLRenderer {
         let capacity = error.count
         guard let device = rune_gl_pass_open(resolve, &error, capacity) else { throw Self.error(error) }
         self.device = device
+        self.glResolve = resolve
         adapterName = String(cString: rune_gl_pass_adapter(device))
         do {
             let load = shaderSource ?? Self.shader
@@ -174,8 +178,11 @@ public final class LightGLRenderer {
     private func release(contextIsCurrent: Bool) {
         guard let device else { return }
         let current = contextIsCurrent ? device : nil
-        timing?.close(contextIsCurrent: current != nil)
-        timing = nil
+        glTiming?.close(contextIsCurrent: current != nil)
+        glTiming = nil
+        glResolve = nil
+        timingEnabled = false
+        lastFrameTimed = false
         for value in programs.values { rune_gl_pass_delete_program(current, value) }
         programs.removeAll()
         fluenceTexture = nil
@@ -294,7 +301,18 @@ public final class LightGLRenderer {
         var block = [UInt8](repeating: 0, count: 160 + maxLights * 64)
         withUnsafeBytes(of: &frame) { block.replaceSubrange(0..<144, with: $0) }
         scene.lights.prefix(maxLights).withUnsafeBytes { block.replaceSubrange(160..<(160 + $0.count), with: $0) }
-        let sample = timing?.begin() == true ? timing : nil
+        var sample: LightGLTiming?
+        if timingEnabled {
+            if glTiming == nil, let resolve = glResolve {
+                glTiming = LightGLTiming(resolve: resolve)
+            }
+            if glTiming?.begin() == true {
+                sample = glTiming
+            }
+        } else if glTiming != nil {
+            glTiming?.close(contextIsCurrent: true)
+            glTiming = nil
+        }
         defer { sample?.cancel() }
         func draw(_ pass: Pass, _ dst: RuneGLPassTarget, _ textures: [UInt32],
                   stage: SIMD4<UInt32> = .zero, instances: Int32 = 1) throws {
@@ -356,7 +374,12 @@ public final class LightGLRenderer {
                  stage: SIMD4(0, 0, textTexture == 0 ? 0 : 1, 0))
         fluenceTexture = fluence != 0 ? fluence : nil
         visibilityTexture = shadows.texture
-        sample?.end()
+        if let sample {
+            sample.end()
+            lastFrameTimed = true
+        } else if !timingEnabled {
+            lastFrameTimed = false
+        }
         return true
     }
 }

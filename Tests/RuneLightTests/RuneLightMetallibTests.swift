@@ -20,10 +20,65 @@ struct RuneLightMetallibTests {
         #endif
     }
 
+    @Test("Cross-platform, GPU-free freshness guard: bundled metallib headers and manifest hashes match live MSL")
+    func everyBuiltinRuneLightShaderSourceMatchesPrecompiledTable() throws {
+        let env = ProcessInfo.processInfo.environment
+        if env["RUNE_METAL_CAPTURE"] != nil || env["RUNE_DUMP_METALLIB_DIR"] != nil {
+            return
+        }
+
+        let bundle = RuneLightShaders.resourceBundle
+        let manifestURL = bundle.url(forResource: "manifest", withExtension: "tsv", subdirectory: "Metal")
+            ?? bundle.url(forResource: "manifest", withExtension: "tsv")
+            ?? bundle.resourceURL?.appendingPathComponent("Metal/manifest.tsv")
+        let resolvedManifestURL = try #require(manifestURL, "Missing RuneLight Resources/Metal/manifest.tsv")
+        let manifestText = try String(contentsOf: resolvedManifestURL, encoding: .utf8)
+        var recorded: [String: String] = [:]
+        for line in manifestText.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let parts = trimmed.split(separator: "\t", omittingEmptySubsequences: true)
+            if parts.count >= 2 {
+                recorded[String(parts[0])] = String(parts[1]).lowercased()
+            }
+        }
+        #expect(!recorded.isEmpty, "RuneLight Metal/manifest.tsv must not be empty")
+
+        let entries = RuneLightShaders.builtinShaderSources
+        var stale: [String] = []
+        var expected: [String: String] = [:]
+        for entry in entries {
+            for platform in ["macos", "ios", "ios_sim"] {
+                let libURL = bundle.url(forResource: entry.name, withExtension: "metallib", subdirectory: "Metal/\(platform)")
+                    ?? bundle.resourceURL?.appendingPathComponent("Metal/\(platform)/\(entry.name).metallib")
+                let url = try #require(libURL, "Missing \(platform)/\(entry.name).metallib")
+                let data = try Data(contentsOf: url)
+                let magic = data.prefix(4)
+                #expect(
+                    magic == Data("MTLB".utf8) && data.count > 1024,
+                    "Sources/RuneLight/Resources/Metal/\(platform)/\(entry.name).metallib must be a valid Metal library binary"
+                )
+            }
+            let hash = RuneLightTestSupport.fnv64Hex(entry.source)
+            expected[entry.name] = hash
+            if recorded[entry.name] != hash {
+                stale.append("\(entry.name) (recorded=\(recorded[entry.name] ?? "missing"), live=\(hash))")
+            }
+        }
+        #expect(
+            stale.isEmpty,
+            "Precompiled RuneLight Metal manifest is stale for: \(stale.joined(separator: ", ")); run scripts/precompile-metal-shaders.sh on a Mac"
+        )
+        #expect(
+            recorded == expected,
+            "Sources/RuneLight/Resources/Metal/manifest.tsv differs from RuneLightShaders.builtinShaderSources; run scripts/precompile-metal-shaders.sh on a Mac"
+        )
+    }
+
     @Test("RuneLight bundled metallibs match live MSL hashes and compile")
     func bundledRuneLightMetallibsAreFresh() throws {
         #if canImport(Metal)
-        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
 
         for entry in RuneLightShaders.precompileEntries {
             let result = try PrecompiledMetallib.loadLibraryWithOrigin(
@@ -76,7 +131,10 @@ struct RuneLightMetallibTests {
     @Test("Every builtin pipeline in RuneFX and RuneLight loads from precompiled metallibs with zero misses")
     func everyBuiltinPipelineIsPrecompiled() throws {
         #if canImport(Metal)
-        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        if ProcessInfo.processInfo.environment["RUNE_METAL_CAPTURE"] != nil {
+            return
+        }
+        guard let (device, _) = RuneLightTestSupport.requireMetalDevice() else { return }
         let actual = try ShaderLibraryCache.loadsForTesting {
             let fx = try FxRenderer(device: device, pixelFormat: .bgra8Unorm_srgb)
             fx.addFormat(.rgba16Float)

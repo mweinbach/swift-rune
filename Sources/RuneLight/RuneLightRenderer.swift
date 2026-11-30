@@ -78,10 +78,26 @@ public final class LightRenderer: @unchecked Sendable {
         )
     }
 
-    private let counterSampleBuffer: MTLCounterSampleBuffer?
-    private var timedGI: Bool = false
-    private weak var lastCommandBuffer: MTLCommandBuffer?
+    /// Whether the Metal device supports stage-boundary timestamp counter sampling.
+    public let supportsTimestamps: Bool
+    /// Made lazily on the first timed frame (`Timing.swift`).
+    internal var counterSampleBuffer: MTLCounterSampleBuffer?
+    internal let timingLock = NSLock()
+    /// Record pass times: set by `setTiming(_:)` or the first `readTimings(commandBuffer:)`.
+    internal var timingEnabled: Bool = false
+    /// Whether the last recorded frame wrote timestamps.
+    internal var lastFrameTimed: Bool = false
+    /// Whether the last timed frame ran GI; without it the GI counter samples aren't written.
+    internal var timedGI: Bool = false
+    internal weak var lastCommandBuffer: MTLCommandBuffer?
 
+    internal var hasCounterSampleBuffer: Bool {
+        counterSampleBuffer != nil
+    }
+
+    /// `width`×`height` device px output in `outputFormat`. Float targets (`.rgba16Float`, `.rgba32Float`)
+    /// receive linear light; other non-sRGB targets receive a manual sRGB encode plus ±1 LSB dither.
+    /// Pass times are recorded only once timing is on (`setTiming(_:)`) and the device supports timestamps.
     public init(
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
         width: UInt32,
@@ -225,17 +241,9 @@ public final class LightRenderer: @unchecked Sendable {
         self.visTex = targets.vis
         self.airTex = targets.air
 
-        if device.supportsCounterSampling(.atStageBoundary),
-           let tsSet = device.counterSets?.first(where: { $0.name == MTLCommonCounterSet.timestamp.rawValue }) {
-            let csDesc = MTLCounterSampleBufferDescriptor()
-            csDesc.label = "light timings"
-            csDesc.counterSet = tsSet
-            csDesc.storageMode = .shared
-            csDesc.sampleCount = 22
-            self.counterSampleBuffer = try? device.makeCounterSampleBuffer(descriptor: csDesc)
-        } else {
-            self.counterSampleBuffer = nil
-        }
+        self.supportsTimestamps = device.supportsCounterSampling(.atStageBoundary)
+            && (device.counterSets?.contains(where: { $0.name == MTLCommonCounterSet.timestamp.rawValue }) ?? false)
+        self.counterSampleBuffer = nil
     }
 
     private static func makePrimBuffer(device: MTLDevice, capacity: Int) -> MTLBuffer? {
@@ -330,6 +338,7 @@ public final class LightRenderer: @unchecked Sendable {
     ) -> Bool {
         guard hasActiveLighting(scene) else {
             computePasses = 0
+            lastFrameTimed = false
             return false
         }
 
@@ -368,17 +377,25 @@ public final class LightRenderer: @unchecked Sendable {
         }
         memcpy(frameBuffer.contents(), &frameU, MemoryLayout<LightFrameUniforms>.stride)
 
+        let frameTimed = timing() && supportsTimestamps
+        if frameTimed && counterSampleBuffer == nil {
+            counterSampleBuffer = Self.makeCounterSampleBuffer(device: device)
+        }
+        let activeSampleBuffer: MTLCounterSampleBuffer? = frameTimed ? counterSampleBuffer : nil
+        lastFrameTimed = activeSampleBuffer != nil
+        timedGI = false
+
         var passes: UInt32 = 0
 
         func attachComputeTimestamps(_ desc: MTLComputePassDescriptor, start: Int, end: Int) {
-            guard let counterSampleBuffer else { return }
-            desc.sampleBufferAttachments[0]?.sampleBuffer = counterSampleBuffer
+            guard let activeSampleBuffer else { return }
+            desc.sampleBufferAttachments[0]?.sampleBuffer = activeSampleBuffer
             desc.sampleBufferAttachments[0]?.startOfEncoderSampleIndex = start
             desc.sampleBufferAttachments[0]?.endOfEncoderSampleIndex = end
         }
         func attachRenderTimestamps(_ desc: MTLRenderPassDescriptor, start: Int, end: Int) {
-            guard let counterSampleBuffer else { return }
-            desc.sampleBufferAttachments[0]?.sampleBuffer = counterSampleBuffer
+            guard let activeSampleBuffer else { return }
+            desc.sampleBufferAttachments[0]?.sampleBuffer = activeSampleBuffer
             desc.sampleBufferAttachments[0]?.startOfVertexSampleIndex = start
             desc.sampleBufferAttachments[0]?.endOfFragmentSampleIndex = end
         }
@@ -450,13 +467,12 @@ public final class LightRenderer: @unchecked Sendable {
         }
 
         // 4. Radiance cascades GI (scene media -> cascades top down -> fluence)
-        timedGI = false
         if giEnabled,
            let emitTex = giEmitTex,
            let occTex = giOccTex,
            let fluTex = giFluenceTex,
            giMergedTexs.count == Int(lightCascades) {
-            timedGI = (counterSampleBuffer != nil)
+            timedGI = (activeSampleBuffer != nil)
             let tg = MTLSize(width: 8, height: 8, depth: 1)
             let giGroups = MTLSize(
                 width: max((Int(giSize.0) + 7) / 8, 1),
@@ -595,57 +611,6 @@ public final class LightRenderer: @unchecked Sendable {
             texel: 1.0 / giScale,
             fieldSize: fieldSize
         )
-    }
-
-    public func readTimings(commandBuffer: MTLCommandBuffer? = nil) -> LightTimings? {
-        let cb = commandBuffer ?? lastCommandBuffer
-        guard let cb else {
-            return nil
-        }
-        if cb.status != .completed && cb.status != .error {
-            cb.waitUntilCompleted()
-        }
-        guard cb.status == .completed else {
-            return nil
-        }
-        let elapsedMs = max((cb.gpuEndTime - cb.gpuStartTime) * 1000.0, 0.0)
-        var t = LightTimings()
-        t.total = elapsedMs
-        if let counterSampleBuffer,
-           let data = try? counterSampleBuffer.resolveCounterRange(0..<22),
-           data.count >= 22 * MemoryLayout<MTLCounterResultTimestamp>.stride {
-            let totalSpan = data.withUnsafeBytes { raw -> Double in
-                let stamps = raw.bindMemory(to: MTLCounterResultTimestamp.self)
-                let start = stamps[0].timestamp
-                let end = stamps[21].timestamp
-                guard start != UInt64.max, end != UInt64.max, end > start else { return 0.0 }
-                return Double(end - start)
-            }
-            func sampleMs(_ a: Int, _ b: Int) -> Double {
-                guard totalSpan > 0.0 else { return 0.0 }
-                return data.withUnsafeBytes { raw in
-                    let stamps = raw.bindMemory(to: MTLCounterResultTimestamp.self)
-                    let ta = stamps[a].timestamp
-                    let tb = stamps[b].timestamp
-                    guard ta != UInt64.max, tb != UInt64.max, tb >= ta else { return 0.0 }
-                    return Double(tb - ta) / totalSpan * elapsedMs
-                }
-            }
-            t.field = sampleMs(2, 3)
-            t.shadows = sampleMs(4, 5)
-            if timedGI {
-                t.giScene = sampleMs(6, 7)
-                for n in 0..<Int(lightCascades) {
-                    t.cascades[n] = sampleMs(8 + 2 * n, 9 + 2 * n)
-                }
-                t.fluence = sampleMs(18, 19)
-                t.gi = t.giScene + t.cascades.reduce(0.0, +) + t.fluence
-            }
-            t.raster = max(0.0, t.total - t.field - t.shadows - t.gi)
-        } else {
-            t.raster = elapsedMs
-        }
-        return t
     }
 }
 #elseif canImport(CRuneGL) && (os(Linux) || os(Windows))
