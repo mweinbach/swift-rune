@@ -93,7 +93,7 @@ public enum RollingTextDiff {
                 return RollingSlot(
                     key: freshKey(),
                     glyph: glyph,
-                    enter: .rolled,
+                    enter: .faded,
                     enterDelay: Double(step) * RollingTextLimits.staggerSeconds
                 )
             }
@@ -284,6 +284,7 @@ public final class RollingTextStore: @unchecked Sendable {
         var value: String
         var numericValue: Double?
         var slots: [RollingSlot]
+        var hasSeenGlyphs: Bool
         var byteCost: Int
     }
 
@@ -291,6 +292,7 @@ public final class RollingTextStore: @unchecked Sendable {
         var previous: [(glyph: String, key: String)]
         var numericValue: Double?
         var nextSeq: UInt64
+        var isFresh: Bool
     }
 
     private let lock = NSLock()
@@ -348,12 +350,14 @@ public final class RollingTextStore: @unchecked Sendable {
         defer { lock.unlock() }
 
         let prevEntry = entries[key]
+        let entryIsFresh = prevEntry.map { !$0.hasSeenGlyphs && $0.slots.isEmpty } ?? true
         let snap = Rune.snapshot(
             "RollingTextStore::\(key)",
             CommitSnapshotState(
                 previous: prevEntry?.slots.map { (glyph: $0.glyph, key: $0.key) } ?? [],
                 numericValue: prevEntry?.numericValue,
-                nextSeq: nextSeq
+                nextSeq: nextSeq,
+                isFresh: entryIsFresh
             )
         )
         let previous = snap.previous
@@ -367,7 +371,7 @@ public final class RollingTextStore: @unchecked Sendable {
             trailing: trailing,
             nextSeq: &nextSeq
         )
-        if previous.isEmpty {
+        if snap.isFresh {
             slots = slots.map {
                 RollingSlot(key: $0.key, glyph: $0.glyph, enter: .kept, enterDelay: 0)
             }
@@ -389,6 +393,7 @@ public final class RollingTextStore: @unchecked Sendable {
             value: value,
             numericValue: nextNumeric,
             slots: slots,
+            hasSeenGlyphs: !snap.isFresh || !slots.isEmpty,
             byteCost: entryBytes
         )
         totalBytes += entryBytes

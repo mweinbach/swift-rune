@@ -404,6 +404,15 @@ struct Sync2921KitControlsTests {
         click(rtDis, at: Vec2(rDis[0] + rDis[2] - 10.0, rDis[1] + rDis[3] * 0.5), now: &now)
         #expect(!rtDis.accessibilityAction("slider", .increment, at: now))
         #expect(rtDis.state.value == 0.4 && rtDis.state.events.isEmpty)
+
+        // 6. Forced .hover and .pressed composite hover/pressed over c.knob (matching k.surfaceState).
+        let kVis = Kit.neutral(dark: true)
+        let hoverSlider = Slider<S>("s-hover", value: 0.5).state(.hover).build(kVis)
+        let pressSlider = Slider<S>("s-press", value: 0.5).state(.pressed).build(kVis)
+        let hoverKnob = try #require(hoverSlider.children.first { $0.keyId == "knob" })
+        let pressKnob = try #require(pressSlider.children.first { $0.keyId == "knob" })
+        #expect(hoverKnob.background == kitOver(kVis.c.hover, kVis.c.knob))
+        #expect(pressKnob.background == kitOver(kVis.c.pressed, kVis.c.knob))
     }
 
     // MARK: - 4. ColorPicker & Hsv (`controls/color_picker/tests.rs`)
@@ -645,6 +654,14 @@ struct Sync2921KitControlsTests {
         _ = store2.update(key: "rep", value: "1 tool")
         let rep = store2.update(key: "rep", value: "2 tool")
         #expect(rep.first?.glyph == "2" && rep.first?.enter == .rolled)
+
+        // Fresh label enters as .kept, whereas a previously-seen label cleared to "" and regrown enters as .faded!
+        let store3 = RollingTextStore()
+        let freshSlots = store3.update(key: "cleared", value: "hi")
+        #expect(freshSlots.allSatisfy { $0.enter == .kept })
+        _ = store3.update(key: "cleared", value: "")
+        let regrown = store3.update(key: "cleared", value: "abc")
+        #expect(regrown.count == 3 && regrown.allSatisfy { $0.enter == .faded })
 
         // RTL text gets .rtl dir; Latin/digits get .ltr dir.
         let ltrEl = RollingText<Int>(key: "d1", value: "12 items").stagger(0.02).build()

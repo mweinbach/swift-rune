@@ -286,15 +286,12 @@ public struct Slider<State> {
             .rounded(knobD * 0.5)
             .border(1.0, c.borderBase)
         // Use hoverSurface rather than pressBg on knob so primaryPressHitPredicate walks up to
-        // `control` (which owns `onDrag`), keeping clicks directly on the knob draggable.
-        let knobBg: Color = switch visualState {
-        case .hover: c.hover
-        case .pressed: c.pressed
-        default: c.knob
-        }
+        // `control` (which owns `onDrag`), keeping clicks directly on the knob draggable, while
+        // compositing hover/pressed overlays over `c.knob` to match `k.surfaceState`.
+        let knobBase: Color = visualState == .pressed ? kitOver(c.pressed, c.knob) : c.knob
         knob = k.hoverSurface(
             knob,
-            base: knobBg,
+            base: knobBase,
             hover: c.hover,
             forcedHover: visualState == .hover,
             liveHover: !disabled && visualState == .rest
