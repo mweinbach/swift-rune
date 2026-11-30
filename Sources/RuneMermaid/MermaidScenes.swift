@@ -297,12 +297,7 @@ enum MermaidScenes {
     private static let threadKey = "com.rune.mermaid.scenes.state"
 
     private static func threadState() -> ThreadState {
-        if let state = Thread.current.threadDictionary[threadKey] as? ThreadState {
-            return state
-        }
-        let state = ThreadState()
-        Thread.current.threadDictionary[threadKey] = state
-        return state
+        runeExecutionLocal(forKey: threadKey, create: ThreadState.init)
     }
 
     static var buildCount: Int {

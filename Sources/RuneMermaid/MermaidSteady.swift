@@ -61,17 +61,15 @@ enum SteadyLayout {
         }
     }
 
+    private final class BuildSlot {
+        var current: BuildState?
+    }
+
     private static let threadKey = "com.rune.mermaid.steady.build"
 
     private static var currentBuild: BuildState? {
-        get { Thread.current.threadDictionary[threadKey] as? BuildState }
-        set {
-            if let newValue {
-                Thread.current.threadDictionary[threadKey] = newValue
-            } else {
-                Thread.current.threadDictionary.removeObject(forKey: threadKey)
-            }
-        }
+        get { runeExecutionLocal(forKey: threadKey, create: BuildSlot.init).current }
+        set { runeExecutionLocal(forKey: threadKey, create: BuildSlot.init).current = newValue }
     }
 
     /// Runs `body`, holding its layouts to `prev`'s, and returns what they laid out.

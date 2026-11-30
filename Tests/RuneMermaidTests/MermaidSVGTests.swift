@@ -169,4 +169,21 @@ struct MermaidSVGTests {
         }
         #expect(!prose.contains("monospace"))
     }
+
+    @Test("fmtNum handles non-finite and extreme finite Floats without trapping")
+    func fmtNumHandlesExtremeFloatsSafely() {
+        func format(_ v: Float) -> String {
+            var s = ""
+            MermaidSVG.fmtNum(&s, v)
+            return s
+        }
+        #expect(format(.nan) == "0")
+        #expect(format(.infinity) == "0")
+        #expect(format(-.infinity) == "0")
+        #expect(format(-0.0) == "0")
+        #expect(format(12.30) == "12.3")
+        #expect(format(-0.05) == "-0.05")
+        #expect(!format(Float.greatestFiniteMagnitude).isEmpty)
+        #expect(format(-Float.greatestFiniteMagnitude).hasPrefix("-"))
+    }
 }

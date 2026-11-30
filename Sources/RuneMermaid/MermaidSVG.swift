@@ -337,12 +337,14 @@ enum MermaidSVG {
         }
     }
 
-    private static func fmtNum(_ out: inout String, _ v: Float) {
+    static func fmtNum(_ out: inout String, _ v: Float) {
         if !v.isFinite {
             out.append("0")
             return
         }
-        let scaled = Int64((Double(v) * 100.0).rounded())
+        // Clamp scaled value within exact Double->Int64 bounds so extreme finite Floats never trap.
+        let clamped = min(max((Double(v) * 100.0).rounded(), -9_007_199_254_740_991.0), 9_007_199_254_740_991.0)
+        let scaled = Int64(clamped)
         if scaled == 0 {
             out.append("0")
             return
@@ -350,7 +352,7 @@ enum MermaidSVG {
         if scaled < 0 {
             out.append("-")
         }
-        let mag = scaled < 0 ? -scaled : scaled
+        let mag = scaled.magnitude
         let whole = mag / 100
         let frac = mag % 100
         out.append(String(whole))
@@ -368,7 +370,12 @@ enum MermaidSVG {
     }
 
     private static func fmtAlpha(_ out: inout String, _ a: Float) {
-        let scaled = Int64((Double(a) * 1000.0).rounded())
+        if !a.isFinite {
+            out.append("0")
+            return
+        }
+        let clamped = min(max(Double(a), 0.0), 1.0)
+        let scaled = Int64((clamped * 1000.0).rounded())
         if scaled <= 0 {
             out.append("0")
             return
