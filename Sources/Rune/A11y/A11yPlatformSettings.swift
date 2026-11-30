@@ -2,6 +2,8 @@ import Foundation
 
 #if os(macOS) && canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit) && !os(watchOS)
+import UIKit
 #endif
 
 // MARK: - Headings on macOS (`vendor/accesskit_macos.patch`, upstream #975)
@@ -51,6 +53,132 @@ public enum AccessibilityRoleRules {
         }
     }
 
+    /// Roles whose accessible name AccessKit/platform readers derive from descendant labels (`roles::named_by_accesskit`).
+    internal static func isNamedByAccessKit(_ role: ElementRole) -> Bool {
+        switch role {
+        case .button, .checkbox, .radio, .link, .menuItem:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Default live-region politeness for `role` / `rawRole` when `El.liveRegion` isn't explicitly set (`roles::default_live`).
+    public static func defaultLive(role: ElementRole, rawRole: String? = nil) -> LiveRegion? {
+        if rawRole == "log" { return .polite }
+        if rawRole == "feed" { return nil }
+        switch role {
+        case .status: return .polite
+        case .alert: return .assertive
+        default: return nil
+        }
+    }
+
+    /// Container roles that own an ordered set of items (`size_of_set` / ARIA `aria-setsize`, `roles::ordered_set`).
+    /// Plain tables, grids, and rows are excluded so cell properties never overwrite a row's set size.
+    public static func orderedSet(role: ElementRole, rawRole: String? = nil) -> Bool {
+        if rawRole == "feed" { return true }
+        if rawRole == "log" || rawRole == "scrollbar" { return false }
+        switch role {
+        case .group, .list, .listbox, .menu, .menuBar, .radiogroup, .tabList, .tree, .treeGrid:
+            return true
+        default:
+            return rawRole == "rowgroup"
+        }
+    }
+
+    /// Whether `role` is an ordered-set item inside `container` (`position_in_set` / ARIA `aria-posinset`,
+    /// `roles::ordered_set_item_in`, commit e565a1e39).
+    public static func orderedSetItem(
+        role: ElementRole,
+        inContainer container: ElementRole,
+        containerRawRole: String? = nil
+    ) -> Bool {
+        switch role {
+        case .article, .listItem, .option, .menuItem, .menuItemCheckbox, .menuItemRadio,
+             .radio, .tab, .treeItem:
+            return true
+        case .row:
+            return orderedSet(role: container, rawRole: containerRawRole)
+        default:
+            return false
+        }
+    }
+
+    /// Composite-widget and table item roles that advertise `press` (`Action::Click`) when an enabled
+    /// ancestor installs `El.onA11yAction` and the item has no `onPress` of its own (`roles::composite_item`, commit 793c9eb0f).
+    public static func compositeItem(_ role: ElementRole) -> Bool {
+        switch role {
+        case .option, .treeItem, .row, .cell, .gridCell, .tab,
+             .menuItem, .menuItemCheckbox, .menuItemRadio:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Tabular containers (`row_count` / `column_count`, ARIA `aria-rowcount` / `aria-colcount`, `roles::table_container`).
+    public static func tableContainer(_ role: ElementRole) -> Bool {
+        switch role {
+        case .grid, .table, .treeGrid: return true
+        default: return false
+        }
+    }
+
+    /// Non-dialog WAI-ARIA popup roles (`menu`, `listbox`, `tree`, `grid`, `treegrid`, `roles::popup_modal`, commit 31a075f99):
+    /// not exposed as `aria-modal`, and when opened as an anchored `El.modal` keep their trigger and enclosing modal readable.
+    public static func popupModal(_ role: ElementRole) -> Bool {
+        switch role {
+        case .menu, .listbox, .tree, .grid, .treeGrid: return true
+        default: return false
+        }
+    }
+
+    /// Canonical role override string for roles not represented as separate `ElementRole` cases
+    /// (`"feed"`, `"scrollbar"`, `"log"`, `"list-marker"`).
+    public static func roleNameOverride(rawRole: String?, resolvedRole: ElementRole, isInput: Bool = false, isSecure: Bool = false) -> String? {
+        if isInput {
+            if isSecure { return nil }
+            if rawRole == "combobox" || resolvedRole == .combobox { return "editable-combo-box" }
+            return nil
+        }
+        switch rawRole {
+        case "feed": return "feed"
+        case "scrollbar": return "scroll-bar"
+        case "log": return "log"
+        case "list-marker": return "list-marker"
+        default: return nil
+        }
+    }
+
+    /// Effective `aria-roledescription` (WAI-ARIA 1.2, commit 1c5daa960): omitted when unset, blank,
+    /// or the element has no valid accessible role (an unroled implicit layout container or scroll view).
+    public static func effectiveRoleDescription(
+        authoredRole: ElementRole,
+        rawRole: String?,
+        resolvedRole: ElementRole,
+        explicitGroup: Bool,
+        hasInput: Bool,
+        authoredDescription: String?
+    ) -> String? {
+        guard let desc = authoredDescription,
+              desc.unicodeScalars.contains(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+            return nil
+        }
+        if authoredRole == .presentation || rawRole == "none" || rawRole == "presentation" {
+            return nil
+        }
+        if hasInput { return desc }
+        if authoredRole == .group {
+            let knownRaw = rawRole == "feed" || rawRole == "scrollbar" || rawRole == "log" || rawRole == "list-marker"
+            if !knownRaw {
+                let hasRole = explicitGroup || (resolvedRole != .group && resolvedRole != .scrollView)
+                return hasRole ? desc : nil
+            }
+        }
+        return desc
+    }
+
     /// A group that takes its own keys (`El::on_key`) and no press (a game's surface: arrows,
     /// Space) is no button even when it steers by drag: Return or Space doesn't press it. As the
     /// web mirror has it, a labelled one stays a group.
@@ -65,15 +193,31 @@ public enum AccessibilityRoleRules {
     }
 
     /// The exposed role after applying the optional roles from Rune's `a11y/roles.rs`.
-    /// A keyboard-reachable decorative element still has a focus target.
+    /// A keyboard-reachable decorative element, an explicit `role("group")` with a role description,
+    /// or an element declaring custom accessibility actions still enters the tree as `.group`.
     internal static func projectedRole(
         _ role: ElementRole, keyed: Bool, labelled: @autoclosure () -> Bool,
         pressable: @autoclosure () -> Bool, takesFocus: Bool,
         keyboardTarget: Bool, input: Bool, modal: Bool, scrolls: Bool,
         hasText: @autoclosure () -> Bool, hasImage: @autoclosure () -> Bool,
-        terminal: @autoclosure () -> Bool = false
+        terminal: @autoclosure () -> Bool = false,
+        rawRole: String? = nil,
+        explicitGroup: Bool = false,
+        hasRoleDescription: Bool = false,
+        hasCustomActions: Bool = false,
+        secure: Bool = false,
+        multiline: Bool = false
     ) -> ElementRole? {
-        if input { return role == .searchbox ? .searchbox : .textInput }
+        if input {
+            return AccessibilityTreeBuilder.textFieldRole(secure: secure, multiline: multiline, authoredRole: role)
+        }
+        if let rawRole {
+            switch rawRole {
+            case "feed", "scrollbar", "log": return .group
+            case "list-marker": return .text
+            default: break
+            }
+        }
         switch role {
         case .group:
             if modal { return .dialog }
@@ -82,6 +226,7 @@ public enum AccessibilityRoleRules {
             if hasText() { return .text }
             if keyed || labelled() { return hasImage() ? .image : .group }
             if terminal() { return .group }
+            if explicitGroup && hasRoleDescription { return .group }
         case .icon:
             if keyed || labelled() { return .image }
         case .separator:
@@ -93,17 +238,34 @@ public enum AccessibilityRoleRules {
         default:
             return role
         }
-        return keyboardTarget ? .group : nil
+        return (keyboardTarget || hasCustomActions) ? .group : nil
     }
 
     internal static func projectedRole<State>(for el: borrowing El<State>, takesFocus: Bool, keyboardTarget: Bool) -> ElementRole? {
-        projectedRole(el.role, keyed: el.keyId != nil, labelled: AccessibilityNameSource.nonblank(el.a11yLabel) != nil,
-                      pressable: el.a11yPressable, takesFocus: takesFocus, keyboardTarget: keyboardTarget,
-                      input: el.hasEditLens, modal: el.isModal, scrolls: !el.layout.scrollAxes.isEmpty,
-                      hasText: AccessibilityNameSource.nonblank(el.plainText) != nil ||
-                        el.richSpans?.contains { AccessibilityNameSource.nonblank($0.text) != nil } == true,
-                      hasImage: el.pixelsPayload != nil || el.imagePayload != nil || el.surfacePayload != nil,
-                      terminal: el.terminalGridPayload != nil)
+        let spoken = A11ySpokenText.spokenText(for: el)
+        let hasText = AccessibilityNameSource.nonblank(spoken) != nil || el.isSecure && (el.plainText != nil || el.richSpans != nil)
+        let hasRoleDesc = AccessibilityNameSource.nonblank(el.a11yRoleDescription) != nil
+        let hasCustom = !el.resolvedCustomA11yActions.isEmpty
+        return projectedRole(
+            el.role,
+            keyed: el.keyId != nil,
+            labelled: AccessibilityNameSource.nonblank(el.a11yLabel) != nil,
+            pressable: el.a11yPressable,
+            takesFocus: takesFocus,
+            keyboardTarget: keyboardTarget,
+            input: el.hasEditLens,
+            modal: el.isModal,
+            scrolls: !el.layout.scrollAxes.isEmpty,
+            hasText: hasText,
+            hasImage: el.pixelsPayload != nil || el.imagePayload != nil || el.surfacePayload != nil,
+            terminal: el.terminalGridPayload != nil,
+            rawRole: el.a11yRawRole,
+            explicitGroup: el.a11yExplicitGroup,
+            hasRoleDescription: hasRoleDesc,
+            hasCustomActions: hasCustom,
+            secure: el.isSecure,
+            multiline: el.isMultilineField
+        )
     }
 
     public static func role<State>(for el: El<State>, focusable: Bool) -> ElementRole {
@@ -167,28 +329,149 @@ public extension SystemPreferences {
         return false
         #endif
     }
+
+    /// `RUNE_REDUCE_TRANSPARENCY=1`: `reducedTransparency()` on, for captures and checks
+    /// (`platform/preferences.rs::reduced_transparency_preset`, commit 707f6d6f5).
+    static func reducedTransparencyPreset(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        env["RUNE_REDUCE_TRANSPARENCY"] == "1"
+    }
+
+    /// Decodes Windows' `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
+    /// `EnableTransparency` DWORD: `0` means transparency effects are off (reduce transparency);
+    /// `1` or a missing value means transparency effects are on (`windows_enable_transparency_is_reduced`).
+    static func windowsEnableTransparencyIsReduced(_ value: UInt32?) -> Bool {
+        value == 0
+    }
+
+    /// Whether the system asks apps to reduce transparency: macOS's Reduce Transparency
+    /// (Accessibility > Display), iOS's Reduce Transparency (`UIAccessibility.isReduceTransparencyEnabled`),
+    /// or `RUNE_REDUCE_TRANSPARENCY=1` (`platform/preferences.rs::reduced_transparency`, commit 707f6d6f5).
+    static func reducedTransparency(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        if reducedTransparencyPreset(env) { return true }
+        #if os(macOS) && canImport(AppKit)
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        #elseif canImport(UIKit) && !os(watchOS)
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { UIAccessibility.isReduceTransparencyEnabled }
+        }
+        return false
+        #else
+        return false
+        #endif
+    }
+}
+
+// MARK: - System Text Scale (`platform/text_scale.rs`, commit b59a49220)
+
+/// System text-size scale factor (`Cx.systemTextScale()`, `RUNE_TEXT_SCALE`, commit b59a49220).
+public enum SystemTextScale {
+    /// Default text-size scale factor when no OS preference or preset is active.
+    public static let defaultScale: Float = 1.0
+    /// Lower bound for a sanitized text-size scale factor (0.25).
+    public static let minScale: Float = 0.25
+    /// Upper bound for a sanitized text-size scale factor (5.0).
+    public static let maxScale: Float = 5.0
+    /// Apple's default iOS Dynamic Type body font size (`UIContentSizeCategoryLarge`), in points.
+    public static let iosDefaultBodyPoints: Double = 17.0
+
+    /// Sanitizes a positive finite scale factor into `0.25...5.0`, rejecting zero, negative, NaN, or infinite values.
+    public static func sanitize(_ scale: Float) -> Float? {
+        guard scale.isFinite, scale > 0 else { return nil }
+        return min(max(scale, minScale), maxScale)
+    }
+
+    /// Converts a double-precision scale factor into a sanitized `Float`.
+    public static func fromDouble(_ scale: Double) -> Float? {
+        guard scale.isFinite, scale > 0 else { return nil }
+        return sanitize(Float(scale))
+    }
+
+    /// Converts Windows' `TextScaleFactor` DWORD percentage (e.g. `150` -> `1.5`) into a sanitized scale factor.
+    public static func fromWindowsPercent(_ percent: UInt32) -> Float? {
+        guard percent > 0 else { return nil }
+        return sanitize(Float(percent) / 100.0)
+    }
+
+    /// Converts an iOS Dynamic Type body point size into a scale factor relative to 17 pt `Large`.
+    public static func fromIOSBodyPoints(_ points: Double) -> Float? {
+        fromDouble(points / iosDefaultBodyPoints)
+    }
+
+    /// Maps an iOS `UIContentSizeCategory` string (raw `UICTContentSizeCategory*` or symbolic
+    /// `UIContentSizeCategory*`) to Apple's HIG body scale relative to 17 pt `Large`.
+    public static func fromIOSCategory(_ category: String) -> Float? {
+        let pt: Double
+        switch category {
+        case "UICTContentSizeCategoryXS", "UIContentSizeCategoryExtraSmall": pt = 14.0
+        case "UICTContentSizeCategoryS", "UIContentSizeCategorySmall": pt = 15.0
+        case "UICTContentSizeCategoryM", "UIContentSizeCategoryMedium": pt = 16.0
+        case "UICTContentSizeCategoryL", "UIContentSizeCategoryLarge": pt = 17.0
+        case "UICTContentSizeCategoryXL", "UIContentSizeCategoryExtraLarge": pt = 19.0
+        case "UICTContentSizeCategoryXXL", "UIContentSizeCategoryExtraExtraLarge": pt = 21.0
+        case "UICTContentSizeCategoryXXXL", "UIContentSizeCategoryExtraExtraExtraLarge": pt = 23.0
+        case "UICTContentSizeCategoryAccessibilityM", "UIContentSizeCategoryAccessibilityMedium": pt = 28.0
+        case "UICTContentSizeCategoryAccessibilityL", "UIContentSizeCategoryAccessibilityLarge": pt = 33.0
+        case "UICTContentSizeCategoryAccessibilityXL", "UIContentSizeCategoryAccessibilityExtraLarge": pt = 40.0
+        case "UICTContentSizeCategoryAccessibilityXXL", "UIContentSizeCategoryAccessibilityExtraExtraLarge": pt = 47.0
+        case "UICTContentSizeCategoryAccessibilityXXXL", "UIContentSizeCategoryAccessibilityExtraExtraExtraLarge": pt = 53.0
+        default: return nil
+        }
+        return fromIOSBodyPoints(pt)
+    }
+
+    /// Parses a `RUNE_TEXT_SCALE` value (e.g. `"1.5"`).
+    public static func parseEnv(_ raw: String) -> Float? {
+        Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap(sanitize)
+    }
+
+    /// `RUNE_TEXT_SCALE=<factor>` capture/test preset.
+    public static func preset(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Float? {
+        env["RUNE_TEXT_SCALE"].flatMap(parseEnv)
+    }
+
+    /// Samples the system text-size scale factor (honoring `RUNE_TEXT_SCALE` ahead of OS; `1.0` on macOS).
+    public static func current(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Float {
+        if let p = preset(env) { return p }
+        #if canImport(UIKit) && !os(watchOS)
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                let pt = Double(UIFont.preferredFont(forTextStyle: .body).pointSize)
+                return fromIOSBodyPoints(pt) ?? defaultScale
+            }
+        }
+        return defaultScale
+        #else
+        return defaultScale
+        #endif
+    }
 }
 
 public extension Runtime {
-    /// The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`), never the machine's own
-    /// settings, so a headless snap shows an app in a contrast theme or under Increase Contrast
-    /// and runs stay reproducible (`tooling.rs` `runtime_for`, #981).
+    /// The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`, `RUNE_REDUCE_TRANSPARENCY`,
+    /// `RUNE_TEXT_SCALE`), never the machine's own settings, so headless snaps stay reproducible
+    /// (`tooling.rs::runtime_for`, #981, #2575, #2576).
     func applyCapturePresets(_ env: [String: String] = ProcessInfo.processInfo.environment) {
         setSystemContrast(SystemPreferences.contrastPreset(env))
         setSystemIncreasedContrast(SystemPreferences.increasedContrastPreset(env))
+        setSystemReducedTransparency(SystemPreferences.reducedTransparencyPreset(env))
+        if let scale = SystemTextScale.preset(env) {
+            setSystemTextScale(scale)
+        }
     }
 
-    /// What a native window reads of the system as it opens (reduced motion is read into the
-    /// runtime as it is made): the contrast theme and Increase Contrast (`window.rs`).
+    /// What a native window reads of the system as it opens: contrast theme, Increase Contrast,
+    /// Reduce Transparency, and system text scale (`window.rs`).
     func readSystemContrastSettings() {
         setSystemContrast(SystemPreferences.current().contrast)
         setSystemIncreasedContrast(SystemPreferences.increasedContrast())
+        setSystemReducedTransparency(SystemPreferences.reducedTransparency())
+        setSystemTextScale(SystemTextScale.current())
     }
 
     /// The system's accessibility settings changed (the a11y inbox's `settings`, macOS's
-    /// `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`): reduced motion, the
-    /// contrast theme and Increase Contrast are read again at once. `forceReducedMotion`: the
-    /// launch's `--reduced-motion` flag, which the system can't turn off.
+    /// `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`): reduced motion, contrast,
+    /// Increase Contrast, Reduce Transparency, and system text scale are read again at once.
+    /// `forceReducedMotion`: the launch's `--reduced-motion` flag, which the system can't turn off.
     @discardableResult
     func readSystemAccessibilitySettings(forceReducedMotion: Bool = false) -> Bool {
         let wasDirty = needsCommit
@@ -196,6 +479,8 @@ public extension Runtime {
         setSystemReducedMotion(forceReducedMotion || prefs.reducedMotion)
         setSystemContrast(prefs.contrast)
         setSystemIncreasedContrast(SystemPreferences.increasedContrast())
+        setSystemReducedTransparency(SystemPreferences.reducedTransparency())
+        setSystemTextScale(SystemTextScale.current())
         return !wasDirty && needsCommit
     }
 }

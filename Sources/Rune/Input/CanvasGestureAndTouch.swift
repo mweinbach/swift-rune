@@ -3,6 +3,34 @@ import RuneMotion
 
 // Wheel lock types (`WheelOwner`, `WheelRun`, `WheelPhaseState`, `WheelLock`) live in `WheelLock.swift`.
 
+// MARK: - WheelEvent Fluent Builders (`c719534e1`, `ecbe830bd`)
+
+public extension WheelEvent {
+    func at(_ x: Float, _ y: Float) -> WheelEvent {
+        var copy = self; copy.x = x; copy.y = y; return copy
+    }
+
+    func mods(_ mods: Mods) -> WheelEvent {
+        var copy = self; copy.mods = mods; return copy
+    }
+
+    func phase(_ phase: GesturePhase) -> WheelEvent {
+        var copy = self; copy.phase = phase; return copy
+    }
+
+    func momentum(_ momentum: Bool) -> WheelEvent {
+        var copy = self; copy.momentum = momentum; return copy
+    }
+
+    func precise(_ precise: Bool) -> WheelEvent {
+        var copy = self; copy.precise = precise; return copy
+    }
+
+    func touch(_ touch: Bool) -> WheelEvent {
+        var copy = self; copy.touch = touch; return copy
+    }
+}
+
 // MARK: - Runtime Canvas Gesture, Wheel Lock & Touch
 
 private enum WheelStart {
@@ -131,13 +159,39 @@ extension Runtime {
         releaseHoverHold()
         let targetPos = pos ?? pointerPosition
 
+        // Upstream #2005 (`El.modalWheelOutside` / `wheelDismissBelow`): dismiss active modal on
+        // outside wheel and allow the wheel to repost beneath.
+        if let mPath = activeModalPath, let mIdx = nodeByPath[mPath] {
+            let modalEl = flatNodes[mIdx].el
+            let wantsWheelDismiss = (modalEl._cold?.modalWheelOutside == true) || (modalEl._cold?.wheelDismissBelow == true)
+            if wantsWheelDismiss {
+                let insideModal = modalMemberPaths.contains { memberPath in
+                    if let geom = hitGeometryByPath[memberPath] { return geom.contains(targetPos) }
+                    if let r = presentedRectByPath[memberPath] ?? nodeByPath[memberPath].map({ flatNodes[$0].targetRect }) {
+                        return halfOpenContains(r, targetPos)
+                    }
+                    return false
+                }
+                if !insideModal, let dismiss = modalEl.handlers.modalDismiss {
+                    var tx = makeTx(at: now, mods: event.mods)
+                    dismiss(&state, &tx)
+                    applyTx(tx, at: now)
+                    flushPendingCommitIfNeeded(at: now)
+                }
+            }
+        }
+
         if event.phase == .began {
             wheelBegan(now: now)
         }
         let moved = event.dx != 0 || event.dy != 0
         if moved {
             dismissHelp(at: now)
-            wheelDeltaArrived(dx: event.dx, dy: event.dy, now: now)
+            // Shift + vertical wheel turns horizontal for scroll locking (`215ee1e6a`).
+            let (lockDx, lockDy): (Float, Float) = (event.mods.shift && !event.mods.ctrl && event.dx == 0 && event.dy != 0 && !event.precise)
+                ? (event.dy, 0)
+                : (event.dx, event.dy)
+            wheelDeltaArrived(dx: lockDx, dy: lockDy, now: now)
         }
         if moved || event.phase != .changed {
             var ev = event
@@ -154,14 +208,38 @@ extension Runtime {
         }
     }
 
-    /// `gesture.rs` `run_wheel`: the handler holding the delta's gesture hears it, else each
-    /// handler under the pointer until one takes it, else it scrolls. Each delta keeps its own
-    /// gesture's owner and axis policy (`WheelLock.ownerOf` / `setOwner`), so one of an older
-    /// gesture still reaches the owner its own gesture picked.
+    /// `gesture.rs` `run_wheel`: bubbles `onWheel` past scroll views (`215ee1e6a`); if a locked owner
+    /// declines, unpicks and continues bubbling to outer ancestors; two-finger `WheelEvent.touch` never
+    /// falls through to scroll views (`ecbe830bd`).
     private func runWheel(gesture: AttemptToken, _ ev: WheelEvent, phased: Bool, at targetPos: Vec2, moved: Bool, now: Double) {
         inputMachines.wheelLock.syncGesture(gesture)
         var handled = false
         var start = WheelStart.unknown
+
+        func bubbleWheel(from firstIdx: Int?) {
+            var walkIdx = firstIdx
+            while let i = walkIdx, i < flatNodes.count {
+                let node = flatNodes[i]
+                if !hoverAllowed(i) || subtreeExiting(i) { break }
+                if let onWheel = node.el.handlers.onWheel {
+                    let local = wheelLocalPoint(for: node, at: targetPos)
+                    var localEv = ev
+                    localEv.x = local.x
+                    localEv.y = local.y
+                    var tx = makeTx(at: now, mods: ev.mods)
+                    let took = Tx.took(onWheel(&state, localEv, &tx), &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                    if took {
+                        inputMachines.wheelLock.setOwner(gesture, .handler(node.path))
+                        handled = true
+                        break
+                    }
+                }
+                if node.el.isModal { break }
+                walkIdx = node.parentIndex
+            }
+        }
+
         switch inputMachines.wheelLock.ownerOf(gesture) {
         case .handler(let ownerPath)?:
             if let idx = nodeByPath[ownerPath],
@@ -175,43 +253,31 @@ extension Runtime {
                 var tx = makeTx(at: now, mods: ev.mods)
                 let took = Tx.took(onWheel(&state, localEv, &tx), &tx)
                 applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
-                _ = took
-                handled = true
+                if took {
+                    handled = true
+                } else {
+                    inputMachines.wheelLock.setOwner(gesture, .unpicked)
+                    bubbleWheel(from: flatNodes[idx].parentIndex)
+                }
             } else {
                 inputMachines.wheelLock.setOwner(gesture, .unpicked)
+                let hit = gestureStartIndex(at: targetPos)
+                start = .at(hit)
+                bubbleWheel(from: hit)
             }
         case .unpicked?:
             let hit = gestureStartIndex(at: targetPos)
             start = .at(hit)
-            if let startIdx = hit {
-                var walkIdx: Int? = startIdx
-                while let i = walkIdx, i < flatNodes.count {
-                    let node = flatNodes[i]
-                    if !hoverAllowed(i) || subtreeExiting(i) { break }
-                    if let onWheel = node.el.handlers.onWheel {
-                        let local = wheelLocalPoint(for: node, at: targetPos)
-                        var localEv = ev
-                        localEv.x = local.x
-                        localEv.y = local.y
-                        var tx = makeTx(at: now, mods: ev.mods)
-                        let took = Tx.took(onWheel(&state, localEv, &tx), &tx)
-                        applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
-                        if took {
-                            inputMachines.wheelLock.setOwner(gesture, .handler(node.path))
-                            handled = true
-                            break
-                        }
-                    }
-                    if !node.el.layout.scrollAxes.isEmpty || node.el.isModal { break }
-                    walkIdx = node.parentIndex
-                }
-            }
+            bubbleWheel(from: hit)
         case .vertical?, .horizontal?, nil:
             break
         }
 
-        if !handled && moved {
-            wheelScrollLocked(gesture: gesture, dx: ev.dx, dy: ev.dy, notch: ev.notch, phased: phased, at: targetPos, start: start, now: now)
+        if !handled && moved && !ev.touch {
+            let (scrollDx, scrollDy): (Float, Float) = (ev.mods.shift && !ev.mods.ctrl && ev.dx == 0 && ev.dy != 0 && !ev.precise)
+                ? (ev.dy, 0)
+                : (ev.dx, ev.dy)
+            wheelScrollLocked(gesture: gesture, dx: scrollDx, dy: scrollDy, notch: ev.notch, phased: phased, at: targetPos, start: start, now: now)
         }
     }
 
@@ -367,10 +433,18 @@ extension Runtime {
         }
     }
 
-    /// Converts Ctrl+wheel `dy` into a magnification gesture when an `onMagnify` handler sits under `pos` (`gesture.rs:111`).
+    /// Converts Ctrl+wheel `dy` (or line `ticks`) into a magnification gesture when an `onMagnify`
+    /// handler sits under `pos` (`gesture.rs:111`, #1431/#1779): positive `dy` (wheel away from user)
+    /// zooms IN; line-delta `ticks` zooms by `1.2^ticks - 1`, matching Chromium.
     @discardableResult
-    public func pinchWheel(dy: Float, at pos: Vec2, now: Double = 0) -> Bool {
-        guard dy != 0 else { return false }
+    public func pinchWheel(dy: Float, ticks: Float? = nil, at pos: Vec2, now: Double = 0) -> Bool {
+        let delta: Float
+        if let ticks, ticks != 0, ticks.isFinite {
+            delta = powf(1.2, ticks) - 1.0
+        } else {
+            guard dy != 0, dy.isFinite else { return false }
+            delta = dy / 200.0
+        }
         guard let startIdx = gestureStartIndex(at: pos) else { return false }
         var walkIdx: Int? = startIdx
         var hasHandler = false
@@ -385,7 +459,7 @@ extension Runtime {
             walkIdx = n.parentIndex
         }
         guard hasHandler else { return false }
-        return magnify(MagnifyEvent(delta: -dy / 200.0, x: pos.x, y: pos.y), at: pos, now: now)
+        return magnify(MagnifyEvent(delta: delta, x: pos.x, y: pos.y), at: pos, now: now)
     }
 
     /// Routes mouse button press for primary, secondary (release-captured), and middle/back/forward buttons (`gesture.rs:179`).
@@ -431,6 +505,9 @@ extension Runtime {
     /// Event timestamps measure movement. A live host schedules a long press on the clock
     /// its next frame will use, including when the last frame preceded a long idle interval.
     internal func touch(id: UInt64, phase: TouchPhase, at pos: Vec2, time: Double, holdClock: Double?) {
+        if interceptMultiOrEdgeTouch(id: id, phase: phase, at: pos, time: time) {
+            return
+        }
         switch phase {
         case .started:
             touchDown(id: id, at: pos, time: time, holdClock: holdClock)

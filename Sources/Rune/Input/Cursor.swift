@@ -210,6 +210,56 @@ public enum Cursor: Sendable, Hashable {
         case .image: return nil
         }
     }
+
+    /// Bundled 2x PNG fallback cursor image for variants that some OSes lack natively
+    /// (matches `crates/rune/src/input/cursor.rs::windows_image`).
+    public static func bundledImage(for cursor: Cursor) -> CursorImage? {
+        switch cursor {
+        case .alias: return loadBundledPNG(named: "alias", hot: SIMD2<Float>(7, 4), crisp: true)
+        case .copy: return loadBundledPNG(named: "copy", hot: SIMD2<Float>(7, 4), crisp: true)
+        case .cell: return loadBundledPNG(named: "cell", hot: SIMD2<Float>(7, 7), crisp: true)
+        case .grab: return loadBundledPNG(named: "grab", hot: SIMD2<Float>(13, 13), crisp: true)
+        case .grabbing: return loadBundledPNG(named: "grabbing", hot: SIMD2<Float>(13, 13), crisp: true)
+        case .zoomIn: return loadBundledPNG(named: "zoom_in", hot: SIMD2<Float>(6, 6), crisp: true)
+        case .zoomOut: return loadBundledPNG(named: "zoom_out", hot: SIMD2<Float>(6, 6), crisp: true)
+        default: return nil
+        }
+    }
+
+    /// Pan cursor bitmap for middle-click autoscroll (`crates/rune/src/input/cursor.rs::pan`).
+    public static func panImage(axes: (horizontal: Bool, vertical: Bool), velocity: (x: Float, y: Float)) -> CursorImage? {
+        let east = velocity.x > 0
+        let west = velocity.x < 0
+        let south = velocity.y > 0
+        let north = velocity.y < 0
+        let name: String
+        switch (north, south, east, west) {
+        case (true, _, true, _): name = "pan_north_east"
+        case (true, _, _, true): name = "pan_north_west"
+        case (true, _, _, _): name = "pan_north"
+        case (_, true, true, _): name = "pan_south_east"
+        case (_, true, _, true): name = "pan_south_west"
+        case (_, true, _, _): name = "pan_south"
+        case (_, _, true, _): name = "pan_east"
+        case (_, _, _, true): name = "pan_west"
+        default:
+            switch (axes.horizontal, axes.vertical) {
+            case (true, false): name = "pan_middle_horizontal"
+            case (false, true): name = "pan_middle_vertical"
+            default: name = "pan_middle"
+            }
+        }
+        return loadBundledPNG(named: name, hot: SIMD2<Float>(16, 16), crisp: true)
+    }
+
+    private static func loadBundledPNG(named name: String, hot: SIMD2<Float>, crisp: Bool) -> CursorImage? {
+        guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "Cursors")
+            ?? Bundle.module.url(forResource: name, withExtension: "png"),
+              let data = try? Data(contentsOf: url), !data.isEmpty else {
+            return nil
+        }
+        return CursorImage(png: data, hot: hot, crisp: crisp)
+    }
 }
 
 #if os(macOS)
@@ -225,7 +275,7 @@ public final class MacOSCursorCache {
 
     public func cursor(for spec: Cursor) -> NSCursor {
         switch spec {
-        case .default, .progress, .wait:
+        case .default:
             return .arrow
         case .pointer:
             return .pointingHand
@@ -239,12 +289,18 @@ public final class MacOSCursorCache {
             return .operationNotAllowed
         case .move, .allScroll:
             return .openHand
-        case .resizeColumn, .resizeEw:
+        case .resizeColumn:
             return .resizeLeftRight
-        case .resizeRow, .resizeNs:
+        case .resizeRow:
             return .resizeUpDown
-        case .resizeNwse, .resizeNesw:
-            return .crosshair
+        case .resizeEw:
+            return namedCursor(["resizeLeftRightCursor"]) ?? .resizeLeftRight
+        case .resizeNs:
+            return namedCursor(["resizeUpDownCursor"]) ?? .resizeUpDown
+        case .resizeNwse:
+            return namedCursor(["_windowResizeNorthWestSouthEastCursor"]) ?? .crosshair
+        case .resizeNesw:
+            return namedCursor(["_windowResizeNorthEastSouthWestCursor"]) ?? .crosshair
         case .resizeN:
             return .resizeUp
         case .resizeE:
@@ -253,33 +309,41 @@ public final class MacOSCursorCache {
             return .resizeDown
         case .resizeW:
             return .resizeLeft
-        case .crosshair, .cell:
+        case .crosshair:
+            return .crosshair
+        case .cell:
+            if let img = Cursor.bundledImage(for: .cell), let cur = customCursor(for: img) {
+                return cur
+            }
             return .crosshair
         case .alias:
             return .dragLink
         case .copy:
             return .dragCopy
         case .help:
-            return .arrow
+            return namedCursor(["_helpCursor"]) ?? .arrow
+        case .progress, .wait:
+            return namedCursor(["busyButClickableCursor"]) ?? .arrow
         case .zoomIn:
-            if #available(macOS 10.15, *), let sel = NSSelectorFromString("_zoomInCursor") as Selector?,
-               NSCursor.responds(to: sel),
-               let cur = NSCursor.perform(sel)?.takeUnretainedValue() as? NSCursor {
-                return cur
-            }
-            return .arrow
+            return namedCursor(["zoomInCursor", "_zoomInCursor"]) ?? .arrow
         case .zoomOut:
-            if #available(macOS 10.15, *), let sel = NSSelectorFromString("_zoomOutCursor") as Selector?,
-               NSCursor.responds(to: sel),
-               let cur = NSCursor.perform(sel)?.takeUnretainedValue() as? NSCursor {
-                return cur
-            }
-            return .arrow
+            return namedCursor(["zoomOutCursor", "_zoomOutCursor"]) ?? .arrow
         case .hidden:
             return transparentCursor()
         case .image(let img):
             return customCursor(for: img) ?? .arrow
         }
+    }
+
+    private func namedCursor(_ selectors: [String]) -> NSCursor? {
+        for name in selectors {
+            let sel = NSSelectorFromString(name)
+            if NSCursor.responds(to: sel),
+               let cur = NSCursor.perform(sel)?.takeUnretainedValue() as? NSCursor {
+                return cur
+            }
+        }
+        return nil
     }
 
     public func apply(_ spec: Cursor) {

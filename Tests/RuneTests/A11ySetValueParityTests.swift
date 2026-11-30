@@ -118,19 +118,24 @@ struct A11ySetValueParityTests {
         #expect(AccessibilityTreeBuilder.setValueSteps(target: 0.5, range: A11yRange(value: 0, min: 0, max: 1, step: 0.25)) == 2)
     }
 
-    @Test("SetValue with a NaN number moves nothing and never traps (`a11y/actions.rs:76-79`, Rust `as i32`)")
+    @Test("SetValue ignores non-finite targets and unusable ranges without panicking (`a11y/actions.rs`, commit 7be8b01be)")
     func setValueNaNIsNoMovement() {
         let r = A11yRange(value: 3, min: 0, max: 10, step: 1)
         #expect(AccessibilityTreeBuilder.setValueSteps(target: .nan, range: r) == nil)
         #expect(AccessibilityTreeBuilder.setValueSteps(target: 5, range: A11yRange(value: .nan, min: 0, max: 10, step: 1)) == nil)
         #expect(AccessibilityTreeBuilder.setValueSteps(target: 5, range: A11yRange(value: 3, min: .nan, max: .nan, step: 1)) == nil)
-        #expect(AccessibilityTreeBuilder.setValueSteps(target: 5, range: A11yRange(value: 3, min: .nan, max: 10, step: 1)) == 7,
-                "Rust's f64::min/max ignore a NaN bound: the range is [10, 10]")
-        #expect(AccessibilityTreeBuilder.setValueSteps(target: .infinity, range: r) == 7, "an infinite target clamps into the range")
-        #expect(AccessibilityTreeBuilder.setValueSteps(target: 5, range: A11yRange(value: -.infinity, min: -.infinity, max: 10, step: 1)) == Int(Int32.max),
-                "an infinite distance saturates as `as i32` does")
+        #expect(AccessibilityTreeBuilder.setValueSteps(target: 5, range: A11yRange(value: 3, min: .nan, max: 10, step: 1)) == nil,
+                "unusable range with NaN bound is rejected (commit 7be8b01be)")
+        #expect(AccessibilityTreeBuilder.setValueSteps(target: .infinity, range: r) == nil,
+                "non-finite target is ignored on valid range (commit 7be8b01be)")
+        #expect(AccessibilityTreeBuilder.setValueSteps(target: -.infinity, range: r) == nil)
+        #expect(AccessibilityTreeBuilder.setValueSteps(target: 5, range: A11yRange(value: -.infinity, min: -.infinity, max: 10, step: 1)) == nil,
+                "unusable range with infinite bound/value is rejected (commit 7be8b01be)")
+        #expect(AccessibilityTreeBuilder.setValueSteps(target: 1e308, range: A11yRange(value: -1e308, min: -1e308, max: 1e308, step: 1)) == Int(Int32.max),
+                "finite huge range saturates to Int32.max")
         let rt = formRuntime()
         #expect(!rt.accessibilityAction("volume", .setValue, value: .number(.nan), at: 0.1))
+        #expect(!rt.accessibilityAction("volume", .setValue, value: .number(.infinity), at: 0.1))
         rt.frame(at: 0.1)
         #expect(rt.state.level == 0)
     }
@@ -190,7 +195,7 @@ struct A11ySetValueParityTests {
         var level = 2
     }
 
-    @Test("a disabled stepper offers nothing but still runs what is asked (`actions.rs:32-81`, `el/a11y.rs:211-218`)")
+    @Test("a disabled stepper offers nothing and rejects activation actions (`actions.rs`, commit 23493b069)")
     func disabledStepperStillSteps() {
         let rt = Runtime(state: Stepper(), viewport: Vec2(400, 200), systemDark: true) { s, _ in
             col().child(
@@ -202,15 +207,15 @@ struct A11ySetValueParityTests {
         }
         rt.frame(at: 0.0)
         #expect(actions(find(parse(rt.accessibilityJSON()), "level")).isEmpty, "a disabled control is not actionable")
-        #expect(rt.accessibilityAction("level", .increment, at: 0.01))
+        #expect(!rt.accessibilityAction("level", .increment, at: 0.01))
         rt.frame(at: 0.01)
-        #expect(rt.state.level == 3)
-        #expect(rt.accessibilityAction("level", .decrement, at: 0.02))
+        #expect(rt.state.level == 2)
+        #expect(!rt.accessibilityAction("level", .decrement, at: 0.02))
         rt.frame(at: 0.02)
         #expect(rt.state.level == 2)
-        #expect(rt.accessibilityAction("level", .setValue, value: .number(5), at: 0.03))
+        #expect(!rt.accessibilityAction("level", .setValue, value: .number(5), at: 0.03))
         rt.frame(at: 0.03)
-        #expect(rt.state.level == 5)
+        #expect(rt.state.level == 2)
         #expect(!rt.accessibilityAction("level", .press, at: 0.04), "no press handler, no press")
     }
 

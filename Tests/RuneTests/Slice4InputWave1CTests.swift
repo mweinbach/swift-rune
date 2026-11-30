@@ -66,11 +66,11 @@ struct Slice4InputWave1CTests {
         #expect(rt.state.wheels.count == 5)
         #expect(rt.state.wheels[4].2 == false)
 
-        // 4. pinchWheel synthesizes Magnify gesture when handler exists, else falls back cleanly.
+        // 4. pinchWheel synthesizes Magnify gesture when handler exists (#1431/#1779: positive dy zooms in).
         let consumed = rt.pinchWheel(dy: 20.0, at: Vec2(40, 25), now: 0.20)
         #expect(consumed == true)
         #expect(rt.state.magnifies.count == 1)
-        #expect(abs(rt.state.magnifies[0] - (-20.0 / 200.0)) < 1e-4)
+        #expect(abs(rt.state.magnifies[0] - (20.0 / 200.0)) < 1e-4)
 
         // 5. buttonDown / buttonUp route non-primary buttons (.middle) & populate tx.mods.
         let heldMods = Mods(shift: true, alt: true)

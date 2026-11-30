@@ -475,8 +475,13 @@ extension Runtime {
     }
 
     internal static func hoverHitPredicate(_ node: FlatNode) -> Bool {
+        if node.el._cold?.hoverPassesBelow == true {
+            return false
+        }
         let h = node.el.handlers
+        let c = node.el._cold
         return node.el.hoverBg != nil || node.el.pressBg != nil || node.el.pressColor != nil ||
+               c?.hoverFill != nil || c?.pressFill != nil || c?.hoverBorder != nil || c?.pressBorder != nil || c?.pressOffset != nil ||
                node.el.isHoverGroup || node.el.isHoverAlone ||
                (!node.el.hasKitHoverDelays && h.onHover != nil) || h.onClick != nil || h.onClickPress != nil ||
                h.onMiddlePress != nil ||

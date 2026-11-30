@@ -83,8 +83,142 @@ enum AnchorLayoutHelper {
         }
     }
 
+    /// Intersects boundary rect `[x0, y0, x1, y1]` with the window viewport (`anchor.rs::intersect_window`).
+    static func intersectWindow(_ b: [Float], viewport: Vec2) -> [Float] {
+        let x0 = b[0].clamped(to: 0...max(0, viewport.x))
+        let y0 = b[1].clamped(to: 0...max(0, viewport.y))
+        let x1 = b[2].clamped(to: x0...max(x0, viewport.x))
+        let y1 = b[3].clamped(to: y0...max(y0, viewport.y))
+        return [x0, y0, x1, y1]
+    }
+
+    /// Places an anchored overlay of `size` next to `trigger = [x0, y0, x1, y1]` inside `bounds = [x0, y0, x1, y1]`,
+    /// returning `(x, y, resolvedSide, resolvedAlign)` (`crates/rune/src/runtime/anchor.rs::anchor_position`).
+    static func anchorPositionInBounds(
+        _ a: Anchor,
+        trigger t: [Float],
+        size: (Float, Float),
+        bounds: [Float]
+    ) -> (x: Float, y: Float, side: Side, align: Align) {
+        let (w, h) = size
+        let margin: Float = 8.0
+        let leftMin = bounds[0] + margin
+        let topMin = bounds[1] + margin
+        let rightMax = bounds[2] - margin
+        let bottomMax = bounds[3] - margin
+        func along(_ lo: Float, _ hi: Float, _ len: Float) -> Float {
+            switch a.align {
+            case .start: return lo
+            case .center: return (lo + hi - len) * 0.5
+            case .end: return hi - len
+            }
+        }
+        var side = a.side
+        var align = a.align
+        var x: Float
+        var y: Float
+        switch a.side {
+        case .top:
+            x = along(t[0], t[2], w)
+            y = t[1] - h - a.gap
+        case .bottom:
+            x = along(t[0], t[2], w)
+            y = t[3] + a.gap
+        case .left:
+            x = t[0] - w - a.gap
+            y = along(t[1], t[3], h)
+        case .right:
+            x = t[2] + a.gap
+            y = along(t[1], t[3], h)
+        }
+        // Flip side when the other side fits.
+        switch a.side {
+        case .bottom where y + h > bottomMax && t[1] - h - a.gap >= topMin:
+            y = t[1] - h - a.gap
+            side = .top
+        case .top where y < topMin && t[3] + a.gap + h <= bottomMax:
+            y = t[3] + a.gap
+            side = .bottom
+        case .right where x + w > rightMax && t[0] - w - a.gap >= leftMin:
+            x = t[0] - w - a.gap
+            side = .left
+        case .left where x < leftMin && t[2] + a.gap + w <= rightMax:
+            x = t[2] + a.gap
+            side = .right
+        default:
+            break
+        }
+        // Flip alignment when it overflows and the other end fits, then clamp along cross axis.
+        let vertical = (a.side == .top || a.side == .bottom)
+        if vertical {
+            switch a.align {
+            case .end where x < leftMin && t[0] + w <= rightMax:
+                x = t[0]
+                align = .start
+            case .start where x + w > rightMax && t[2] - w >= leftMin:
+                x = t[2] - w
+                align = .end
+            default:
+                break
+            }
+            let maxX = max(leftMin, rightMax - w)
+            x = x.clamped(to: leftMin...maxX)
+            y = max(y, topMin)
+        } else {
+            switch a.align {
+            case .end where y < topMin && t[1] + h <= bottomMax:
+                y = t[1]
+                align = .start
+            case .start where y + h > bottomMax && t[3] - h >= topMin:
+                y = t[3] - h
+                align = .end
+            default:
+                break
+            }
+            let maxY = max(topMin, bottomMax - h)
+            y = y.clamped(to: topMin...maxY)
+            x = max(x, leftMin)
+        }
+        if a.round {
+            return (floorf(x + 0.5), floorf(y + 0.5), side, align)
+        }
+        return (x, y, side, align)
+    }
+
+    /// Main-axis fit bound for `.anchoredFit` inside `bounds` (`anchor.rs::fit_bound`).
+    static func fitBoundInBounds(_ a: Anchor, trigger t: [Float], length len: Float, bounds: [Float]) -> Float? {
+        let margin: Float = 8.0
+        let before: Float
+        let after: Float
+        switch a.side {
+        case .top, .bottom:
+            before = t[1] - a.gap - (bounds[1] + margin)
+            after = bounds[3] - margin - (t[3] + a.gap)
+        case .left, .right:
+            before = t[0] - a.gap - (bounds[0] + margin)
+            after = bounds[2] - margin - (t[2] + a.gap)
+        }
+        let (own, other) = (a.side == .top || a.side == .left) ? (before, after) : (after, before)
+        if len <= own || len <= other { return nil }
+        return max(0, floorf(max(own, other) - 0.5))
+    }
+
+    /// Cross-axis fit bound for `.anchoredFit` submenus inside `bounds` (`00af793d2`).
+    static func crossFitBoundInBounds(_ a: Anchor, length len: Float, bounds: [Float]) -> Float? {
+        let margin: Float = 8.0
+        let room: Float
+        switch a.side {
+        case .top, .bottom:
+            room = (bounds[2] - bounds[0]) - 2 * margin
+        case .left, .right:
+            room = (bounds[3] - bounds[1]) - 2 * margin
+        }
+        guard room > 0, len > room else { return nil }
+        return max(0, floorf(room))
+    }
+
     /// Computes unscaled layout origin `(unx, uny)`, zoomed target size/position `(ax, ay)`,
-    /// scale factor `zoom`, and normalized attach pivot for an anchored overlay (`anchor.rs:240-273`).
+    /// scale factor `zoom`, normalized attach pivot, and resolved `(side, align)` (`anchor.rs:240-273`).
     static func zoomedPlacement(
         anchor: Anchor,
         triggerZoomed: MotionRect,
@@ -92,24 +226,29 @@ enum AnchorLayoutHelper {
         localSize: Vec2,
         overlayOwnScale: Vec2,
         hasScaleTrack: Bool = false,
-        viewport: Vec2
-    ) -> (unscaledOrigin: Vec2, zoom: Float, attachNorm: Vec2) {
+        viewport: Vec2,
+        boundaryRect: MotionRect? = nil
+    ) -> (unscaledOrigin: Vec2, zoom: Float, attachNorm: Vec2, side: Side, align: Align) {
         let zoom = (!anchor.unscaled && !hasScaleTrack && overlayOwnScale == Vec2(1, 1)) ? max(0.001, anchorScale) : 1.0
         var zoomedAnchor = anchor
         zoomedAnchor.gap = anchor.gap * zoom
         let w = localSize.x * zoom
         let h = localSize.y * zoom
         let trigger = [triggerZoomed.left, triggerZoomed.top, triggerZoomed.right, triggerZoomed.bottom]
-        let (ax, ay) = anchorPosition(zoomedAnchor, trigger: trigger, size: (w, h), viewport: (viewport.x, viewport.y))
+        let bounds = boundaryRect.map { intersectWindow([$0.left, $0.top, $0.right, $0.bottom], viewport: viewport) }
+            ?? [0, 0, viewport.x, viewport.y]
+        let placed = anchorPositionInBounds(zoomedAnchor, trigger: trigger, size: (w, h), bounds: bounds)
+        let ax = placed.x
+        let ay = placed.y
         if abs(zoom - 1.0) <= 1e-5 {
-            return (Vec2(ax, ay), 1.0, Vec2(0.5, 0.5))
+            return (Vec2(ax, ay), 1.0, Vec2(0.5, 0.5), placed.side, placed.align)
         }
         let pivot = attachPoint(zoomedAnchor, trigger: trigger, box: [ax, ay, ax + w, ay + h])
         let unx = pivot.x + (ax - pivot.x) / zoom
         let uny = pivot.y + (ay - pivot.y) / zoom
         let normX = w > 1e-4 ? (pivot.x - ax) / w : 0.5
         let normY = h > 1e-4 ? (pivot.y - ay) / h : 0.5
-        return (Vec2(unx, uny), zoom, Vec2(normX, normY))
+        return (Vec2(unx, uny), zoom, Vec2(normX, normY), placed.side, placed.align)
     }
 
     static func collectFitBounds<State>(
@@ -135,13 +274,17 @@ enum AnchorLayoutHelper {
 
             if let a = el.anchor,
                let anchorNode = earlier.first(where: { $0.key == a.key }) {
+                let boundaryRect: MotionRect? = a.boundaryKey.flatMap { bKey in
+                    earlier.first(where: { $0.key == bKey })?.zoomedTarget
+                }
                 let placement = zoomedPlacement(
                     anchor: a,
                     triggerZoomed: anchorNode.zoomedTarget,
                     anchorScale: anchorNode.scale,
                     localSize: Vec2(local.width, local.height),
                     overlayOwnScale: el.scale,
-                    viewport: viewport
+                    viewport: viewport,
+                    boundaryRect: boundaryRect
                 )
                 worldX = placement.unscaledOrigin.x
                 worldY = placement.unscaledOrigin.y
@@ -152,10 +295,16 @@ enum AnchorLayoutHelper {
                     zoomedAnchor.gap = a.gap * zoom
                     let zt = anchorNode.zoomedTarget
                     let trigger = [zt.left, zt.top, zt.right, zt.bottom]
+                    let bounds = boundaryRect.map { intersectWindow([$0.left, $0.top, $0.right, $0.bottom], viewport: viewport) }
+                        ?? [0, 0, viewport.x, viewport.y]
                     let vertical = (a.side == .top || a.side == .bottom)
                     let len = vertical ? local.height : local.width
-                    if let bound = anchorFitBound(zoomedAnchor, trigger: trigger, length: len * zoom, viewport: (viewport.x, viewport.y)) {
+                    if let bound = fitBoundInBounds(zoomedAnchor, trigger: trigger, length: len * zoom, bounds: bounds) {
                         boundsToApply.append((indexPath, vertical, bound / zoom))
+                    }
+                    let crossLen = vertical ? local.width : local.height
+                    if let crossBound = crossFitBoundInBounds(zoomedAnchor, length: crossLen * zoom, bounds: bounds) {
+                        boundsToApply.append((indexPath, !vertical, crossBound / zoom))
                     }
                 }
             }
@@ -217,6 +366,34 @@ enum AnchorLayoutHelper {
         solved = LayoutEngine.compute(root: rootInput, viewport: viewport)
     }
 
+    private static let activeBoundaryDictKey = "rune.anchor.activeBoundaryRects"
+
+    /// Pushes resolved `anchoredIn(key)` boundary rects for the active paint frame on this thread.
+    static func pushActiveBoundaryRects(_ rects: [String: MotionRect]) {
+        guard !rects.isEmpty else { return }
+        let locals = RuneExecutionContext.locals
+        var stack = (locals[activeBoundaryDictKey] as? [[String: MotionRect]]) ?? []
+        stack.append(rects)
+        locals[activeBoundaryDictKey] = stack
+    }
+
+    static func popActiveBoundaryRects() {
+        let locals = RuneExecutionContext.locals
+        guard var stack = locals[activeBoundaryDictKey] as? [[String: MotionRect]], !stack.isEmpty else { return }
+        stack.removeLast()
+        if stack.isEmpty {
+            locals[activeBoundaryDictKey] = nil
+        } else {
+            locals[activeBoundaryDictKey] = stack
+        }
+    }
+
+    static func activeBoundaryRect(for key: String) -> MotionRect? {
+        guard let stack = RuneExecutionContext.locals[activeBoundaryDictKey] as? [[String: MotionRect]],
+              let top = stack.last else { return nil }
+        return top[key]
+    }
+
     /// Computes paint-time inherited transform for an anchored overlay from its anchor's currently drawn rect
     /// and ancestor zoom (`src/runtime/anchor.rs:240-269`).
     static func anchoredPaintTransform(
@@ -226,7 +403,8 @@ enum AnchorLayoutHelper {
         hasScaleTrack: Bool = false,
         anchorDrawnRect: MotionRect,
         anchorInheritedZoom: Float,
-        viewport: Vec2
+        viewport: Vec2,
+        boundaryRect: MotionRect? = nil
     ) -> PresentedTransform {
         let k = (!anchor.unscaled && !hasScaleTrack && ownElScale == Vec2(1, 1)) ? max(0.001, anchorInheritedZoom) : 1.0
         let zoomedAnchor: Anchor
@@ -240,7 +418,12 @@ enum AnchorLayoutHelper {
         let w = baseRect.width * ownElScale.x * k
         let h = baseRect.height * ownElScale.y * k
         let trigger = [anchorDrawnRect.left, anchorDrawnRect.top, anchorDrawnRect.right, anchorDrawnRect.bottom]
-        let (ax, ay) = anchorPosition(zoomedAnchor, trigger: trigger, size: (w, h), viewport: (viewport.x, viewport.y))
+        let effectiveBoundary = boundaryRect ?? anchor.boundaryKey.flatMap { activeBoundaryRect(for: $0) }
+        let bounds = effectiveBoundary.map { intersectWindow([$0.left, $0.top, $0.right, $0.bottom], viewport: viewport) }
+            ?? [0, 0, viewport.x, viewport.y]
+        let placed = anchorPositionInBounds(zoomedAnchor, trigger: trigger, size: (w, h), bounds: bounds)
+        let ax = placed.x
+        let ay = placed.y
         let pivot = attachPoint(zoomedAnchor, trigger: trigger, box: [ax, ay, ax + w, ay + h])
         if abs(k - 1.0) <= 1e-5 {
             return PresentedTransform(

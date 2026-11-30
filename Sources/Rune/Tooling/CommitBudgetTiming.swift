@@ -117,7 +117,13 @@ extension CommitBudget {
 
     /// Whether commits are timed against a budget (`budget::on`).
     @inline(__always)
-    static var isOn: Bool { currentBudgetMs() != nil }
+    static var isOn: Bool {
+        #if os(WASI)
+        return false
+        #else
+        return currentBudgetMs() != nil
+        #endif
+    }
 
     /// This thread's phase times, the commits underway on it (one inside another counts toward
     /// the outer one), and when the last line printed with the commits it left out since.

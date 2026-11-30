@@ -129,13 +129,55 @@ public final class InteractionNames {
         return hash
     }
 
+    /// Decodes one keyed path segment (`runtime/commit/path.rs::decode_key_segment`).
+    /// Returns `nil` for empty segments, multi-segment strings, or unkeyed `#<digits>` segments.
+    public static func decodeKeySegment(_ seg: Substring) -> String? {
+        guard !seg.isEmpty, !seg.contains("/") else { return nil }
+        if seg.first == "#" {
+            let tail = seg.dropFirst()
+            if !tail.isEmpty && tail.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                return nil
+            }
+        }
+        guard seg.hasPrefix("#!") else {
+            return String(seg)
+        }
+        let body = seg.dropFirst(2)
+        guard body.contains("%") else {
+            return String(body)
+        }
+        let bytes = Array(body.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == UInt8(ascii: "%"), i + 2 < bytes.count {
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                if b1 == UInt8(ascii: "2") && b2 == UInt8(ascii: "F") {
+                    out.append(UInt8(ascii: "/"))
+                    i += 3
+                    continue
+                }
+                if b1 == UInt8(ascii: "2") && b2 == UInt8(ascii: "5") {
+                    out.append(UInt8(ascii: "%"))
+                    i += 3
+                    continue
+                }
+            }
+            out.append(bytes[i])
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     /// Writes `path`'s last `keep` keyed segments, normalized, joined by `/`.
     public static func normalize(path: String, keep: Int) -> String {
-        let keyed = path.split(separator: "/").filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        let keyed = path.split(separator: "/").compactMap(decodeKeySegment)
         let dropCount = max(0, keyed.count - keep)
         var parts: [String] = []
         for seg in keyed.dropFirst(dropCount) {
-            parts.append(normalizeSegment(String(seg)))
+            parts.append(normalizeSegment(seg))
         }
         return parts.joined(separator: "/")
     }
@@ -1056,11 +1098,16 @@ public enum InteractionFrameMachine {
 public enum InteractionGate {
     public static let defaultEndpoint = "127.0.0.1:27686"
 
-    public static func wanted(perfEnv: String?, otelEnv: String?, headless: Bool) -> Bool {
+    public static func wanted(
+        perfEnv: String?,
+        otelEnv: String?,
+        headless: Bool,
+        ambientOtel: Bool = true
+    ) -> Bool {
         switch perfEnv?.trimmingCharacters(in: .whitespacesAndNewlines) {
         case "0": return false
         case "1": return true
-        default: return !headless && otelEnv.flatMap(loopback) != nil
+        default: return ambientOtel && !headless && otelEnv.flatMap(loopback) != nil
         }
     }
 
@@ -1096,16 +1143,30 @@ public enum InteractionGate {
     private static let enabledForProcess = isEnabled()
 
     public static var isOn: Bool {
+        #if os(WASI)
+        return false
+        #else
         if let forced = forceOnForTesting { return forced }
         return enabledForProcess
+        #endif
     }
 
     public static func isEnabled(headless: Bool = false) -> Bool {
-        wanted(
-            perfEnv: setting("RUNE_PERF"),
-            otelEnv: setting("OTEL_EXPORTER_OTLP_ENDPOINT"),
-            headless: headless
+        #if os(WASI)
+        return false
+        #else
+        let perf = setting("RUNE_PERF")
+        let ambient = toolingDevEnabled()
+        let otel: String? = (ambient || perf?.trimmingCharacters(in: .whitespacesAndNewlines) == "1")
+            ? setting("OTEL_EXPORTER_OTLP_ENDPOINT")
+            : nil
+        return wanted(
+            perfEnv: perf,
+            otelEnv: otel,
+            headless: headless,
+            ambientOtel: ambient
         )
+        #endif
     }
 
     private static func setting(_ name: String) -> String? {
@@ -1392,6 +1453,7 @@ public final class InteractionTracker {
     private var sentCountInWindow: UInt32 = 0
     private var activePhases = false
     private var phaseTimes = [Double](repeating: 0, count: InteractionPhase.allCases.count)
+    private var cpuMark: ThreadCpuMark? = nil
 
     private static let phaseDictKey = "rune.interaction.activePhases"
 
@@ -1491,8 +1553,57 @@ public final class InteractionTracker {
         if case .built(let b) = frameState {
             finished = finishWith(submittedNs: b.atNs, presentsAtNs: nil, slowMs: slowMs, overloaded: overloaded)
         }
+        let keep: Bool
+        if case .open = frameState { keep = true } else { keep = false }
+        if !keep { cpuMark = nil }
         _ = InteractionFrameMachine.step(&frameState, event: .begin(atNs: nowNs, queued: queued, cpuMs: queued ? cpuMs : nil))
         return finished
+    }
+
+    /// Raw thread CPU mark overload (`interaction.rs::Tracker::frame_begins`, commit `f537f2b1a`):
+    /// captures a raw `ThreadCpuMark` at frame start and converts elapsed CPU when `built` runs,
+    /// preserving the open frame's initial mark on nested `frameBegins`.
+    public func frameBeginsWithMark(
+        queued: Bool,
+        nowNs: UInt64,
+        mark: () -> ThreadCpuMark?,
+        slowMs: Double = InteractionTracker.defaultSlowMs,
+        overloaded: Bool = false
+    ) -> Finished? {
+        var finished: Finished? = nil
+        if case .built(let b) = frameState {
+            finished = finishWith(submittedNs: b.atNs, presentsAtNs: nil, slowMs: slowMs, overloaded: overloaded)
+        }
+        let keep: Bool
+        if case .open = frameState { keep = true } else { keep = false }
+        let captured = queued ? mark() : nil
+        if !keep { cpuMark = captured }
+        let startCpu: Double? = captured != nil ? 0.0 : nil
+        _ = InteractionFrameMachine.step(&frameState, event: .begin(atNs: nowNs, queued: queued, cpuMs: startCpu))
+        return finished
+    }
+
+    /// Completes the timed frame by converting the saved `ThreadCpuMark` via `since` (`interaction.rs::Tracker::built`).
+    public func builtWithMark(
+        shaped: UInt32,
+        nodes: Int,
+        nowNs: UInt64,
+        since: (ThreadCpuMark) -> Double?,
+        stacks: InteractionStacks? = nil,
+        slowMs: Double = InteractionTracker.defaultSlowMs,
+        overloaded: Bool = false
+    ) -> SlowFrameReport? {
+        let elapsedMs = cpuMark.flatMap(since).map { $0 / 1_000_000.0 }
+        cpuMark = nil
+        return built(
+            shaped: shaped,
+            nodes: nodes,
+            nowNs: nowNs,
+            cpuMs: elapsedMs,
+            stacks: stacks,
+            slowMs: slowMs,
+            overloaded: overloaded
+        )
     }
 
     public func noted(note: InteractionNote, arrivedNs: UInt64?, startedNs: UInt64, handlerMs: Double) {

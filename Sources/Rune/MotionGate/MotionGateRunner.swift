@@ -77,6 +77,7 @@ private final class RuntimeMotionTelemetry: @unchecked Sendable {
     var virtualTime: Double = 0
     var commitWhy: UInt16 = 0
     var lastScrollOffsets: [String: Vec2] = [:]
+    var pathByNodeId: [NodeId: String] = [:]
     var cachedGrid: (instances: [RenderInstance], glyphs: MotionGateRasterGlyphs, scale: Float, grid: MotionGateGrid)?
 }
 
@@ -88,6 +89,9 @@ public final class MotionGateSampler: @unchecked Sendable {
 
     public init<S>(runtime rt: Runtime<S>, hz: Double = 120.0) {
         rt.motionRasterGlyphs = MotionGateRasterGlyphs()
+        for node in rt.flatNodes {
+            telemetry.pathByNodeId[node.nodeId] = node.path
+        }
         self.rec = MotionGateRecording(size: (rt.viewport.x, rt.viewport.y), hz: hz)
     }
 
@@ -118,6 +122,10 @@ public final class MotionGateRun<S>: @unchecked Sendable {
         rt.motionRasterGlyphs = MotionGateRasterGlyphs()
         tel.virtualTime = 0.0
         _ = rt.frame(at: 0.0)
+        for node in rt.flatNodes {
+            tel.pathByNodeId[node.nodeId] = node.path
+        }
+        _ = rt.takeRawMatchedHandovers()
         tel.lastScrollOffsets = rt.scrollOffsets
         self.rec = MotionGateRecording(size: (rt.viewport.x, rt.viewport.y), hz: hz)
         self.dt = 1.0 / hz
@@ -134,6 +142,10 @@ public final class MotionGateRun<S>: @unchecked Sendable {
             tel.virtualTime += dt
             _ = rt.frame(at: tel.virtualTime)
         }
+        for node in rt.flatNodes {
+            tel.pathByNodeId[node.nodeId] = node.path
+        }
+        _ = rt.takeRawMatchedHandovers()
         tel.lastScrollOffsets = rt.scrollOffsets
     }
 
@@ -158,7 +170,9 @@ public final class MotionGateRun<S>: @unchecked Sendable {
                 return changed
             }
         }
+        let t0 = RuneExecutionContext.hostUptime
         _ = rt.frame(at: tel.virtualTime)
+        rec.frameCpuMs.append(Float(max(0.0, RuneExecutionContext.hostUptime - t0) * 1000.0))
         if originalPoll != nil {
             rt.poll = originalPoll
         }
@@ -260,8 +274,50 @@ private enum MotionGateSampleHelper {
         let moved = offsets != telemetry.lastScrollOffsets
         telemetry.lastScrollOffsets = offsets
         let els = rt.elements()
+        let frame = rec.frames
         rec.commits(scrolling: moved || rt.frameHadScrollSinceLastFrame || els.contains(where: \.scrolling), why: why)
         rec.sampleWith(els, paints: rt.paints())
+
+        // Update NodeId -> path table for mounted nodes, keeping prior entries so leaving sources resolve.
+        for node in rt.flatNodes {
+            telemetry.pathByNodeId[node.nodeId] = node.path
+        }
+        var scrollSamples: [MotionGateScrollSample] = []
+        for node in rt.flatNodes where node.el.layout.scrollAxes.contains(.vertical) {
+            if let maxExt = rt.scrollMaxExtents[node.path] {
+                let hold = rt.slice2State.pixelHolds[node.path] ?? .unseen
+                let offsetY: Float
+                switch hold {
+                case .unseen:
+                    let extraY = rt.slice2State.scrollExtraYByPath[node.path]
+                        ?? rt.slice2State.scrollSlacks[node.path]?.height
+                        ?? 0
+                    offsetY = (rt.scrollOffsets[node.path]?.y ?? 0) + extraY
+                case .stepping, .holding:
+                    offsetY = hold.y
+                }
+                scrollSamples.append(MotionGateScrollSample(
+                    path: node.path,
+                    offsetY: offsetY,
+                    maxY: maxExt.y,
+                    pinned: rt.wasPinnedToBottom.contains(node.path)
+                ))
+            }
+        }
+        rec.scrollSamples(scrollSamples)
+
+        for h in rt.takeRawMatchedHandovers() {
+            guard let fromPath = telemetry.pathByNodeId[h.from],
+                  let toPath = telemetry.pathByNodeId[h.to] else { continue }
+            let fromRect: [Float] = [h.start.left, h.start.top, h.start.right - h.start.left, h.start.bottom - h.start.top]
+            let toRect: [Float]
+            if let presented = rt.presentedRectByPath[toPath] {
+                toRect = [presented.left, presented.top, presented.right - presented.left, presented.bottom - presented.top]
+            } else {
+                toRect = [h.end.left, h.end.top, h.end.right - h.end.left, h.end.bottom - h.end.top]
+            }
+            rec.handover(frame: frame, from: fromPath, to: toPath, fromRect: fromRect, toRect: toRect)
+        }
 
         let grid: MotionGateGrid?
         if let gridOverride {

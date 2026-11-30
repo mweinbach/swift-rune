@@ -414,13 +414,21 @@ internal extension Runtime {
                 if abs(target - 1.0) > 1e-5 {
                     scene.set(nid, Props.PRESS_SCALE, 1.0)
                     pressScaleTrackOwners.insert(nid)
-                    scene.animate(nid, Props.PRESS_SCALE, to: target, spring: MotionTokens.INSTANT)
+                    if let pm = node.el._cold?.pressMotionAnims {
+                        scene.store.set(nid, Props.PRESS_SCALE, to: target, anim: pm.down, at: scene.now)
+                    } else {
+                        scene.animate(nid, Props.PRESS_SCALE, to: target, spring: MotionTokens.INSTANT)
+                    }
                 }
             } else {
                 let curTarget = scene.store.target(nid, Props.PRESS_SCALE)
                 if curTarget == nil || abs(curTarget! - target) > 1e-5 {
-                    let sp = isDown ? MotionTokens.INSTANT : MotionTokens.POP
-                    scene.animate(nid, Props.PRESS_SCALE, to: target, spring: sp)
+                    if let pm = node.el._cold?.pressMotionAnims {
+                        scene.store.set(nid, Props.PRESS_SCALE, to: target, anim: isDown ? pm.down : pm.up, at: scene.now)
+                    } else {
+                        let sp = isDown ? MotionTokens.INSTANT : MotionTokens.POP
+                        scene.animate(nid, Props.PRESS_SCALE, to: target, spring: sp)
+                    }
                 }
             }
         }
@@ -480,10 +488,29 @@ internal extension Runtime {
                     newSubscriptions.append(px.subscribe(liveLane.waker))
                 }
             }
+            if !exiting, let rotSrc = node.el._cold?.liveRotationBinding?.live.source {
+                sampled = true
+                let oid = ObjectIdentifier(rotSrc)
+                if seenTokens.insert(oid).inserted {
+                    newSubscriptions.append(rotSrc.subscribe(liveLane.waker))
+                }
+            }
+            if !exiting, let rangeSrc = node.el._cold?.liveRangeValueBinding?.live.source {
+                sampled = true
+                let oid = ObjectIdentifier(rangeSrc)
+                if seenTokens.insert(oid).inserted {
+                    newSubscriptions.append(rangeSrc.subscribe(liveLane.waker))
+                }
+            }
         }
 
         for index in layoutObservers.liveSources {
             subscribeNode(flatNodes[index], exiting: false)
+        }
+        for i in flatNodes.indices {
+            if flatNodes[i].el._cold?.liveRotationBinding != nil || flatNodes[i].el._cold?.liveRangeValueBinding != nil {
+                subscribeNode(flatNodes[i], exiting: false)
+            }
         }
         for (nid, snap) in exitingSnapshots where nodeIndexById[nid] == nil && scene.contains(nid) {
             subscribeNode(snap, exiting: true)

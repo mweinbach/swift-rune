@@ -79,6 +79,99 @@ public struct AccessibilityAnnouncement: Sendable, Equatable {
     }
 }
 
+/// Copy-on-write cold storage for rare Wave 1B properties on `AccessibilityNode`.
+/// Keeps `AccessibilityNode`'s inline value size compact for low stack usage and fast tree copies.
+private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatable {
+    var roleNameOverride: String?
+    var roleDescription: String?
+    var listStyle: AccessibilityListStyle?
+    var listStart: UInt64?
+    var rowCount: Int?
+    var columnCount: Int?
+    var rowIndex: Int?
+    var columnIndex: Int?
+    var controls: [String] = []
+    var owns: [String] = []
+    var hasPopup: HasPopup?
+    var orientation: Orientation?
+    var autoComplete: AutoComplete?
+    var current: Current?
+    var inputMode: InputMode?
+    var autofill: Autofill?
+    var isAriaDisabled = false
+    var isRequired = false
+    var isMultiselectable = false
+    var liveRegionOff = false
+    var customActions: [AccessibilityCustomAction] = []
+    var extraActions: [String] = []
+    var modalHiddenLiveRegions: [AccessibilityIdentity: UInt64] = [:]
+
+    func copy() -> AccessibilityNodeWave1BStorage {
+        let c = AccessibilityNodeWave1BStorage()
+        c.roleNameOverride = roleNameOverride
+        c.roleDescription = roleDescription
+        c.listStyle = listStyle
+        c.listStart = listStart
+        c.rowCount = rowCount
+        c.columnCount = columnCount
+        c.rowIndex = rowIndex
+        c.columnIndex = columnIndex
+        c.controls = controls
+        c.owns = owns
+        c.hasPopup = hasPopup
+        c.orientation = orientation
+        c.autoComplete = autoComplete
+        c.current = current
+        c.inputMode = inputMode
+        c.autofill = autofill
+        c.isAriaDisabled = isAriaDisabled
+        c.isRequired = isRequired
+        c.isMultiselectable = isMultiselectable
+        c.liveRegionOff = liveRegionOff
+        c.customActions = customActions
+        c.extraActions = extraActions
+        c.modalHiddenLiveRegions = modalHiddenLiveRegions
+        return c
+    }
+
+    var isDefault: Bool {
+        roleNameOverride == nil && roleDescription == nil && listStyle == nil && listStart == nil &&
+        rowCount == nil && columnCount == nil && rowIndex == nil && columnIndex == nil &&
+        controls.isEmpty && owns.isEmpty && hasPopup == nil && orientation == nil &&
+        autoComplete == nil && current == nil && inputMode == nil && autofill == nil &&
+        !isAriaDisabled && !isRequired && !isMultiselectable && !liveRegionOff &&
+        customActions.isEmpty && extraActions.isEmpty && modalHiddenLiveRegions.isEmpty
+    }
+
+    static func == (lhs: AccessibilityNodeWave1BStorage, rhs: AccessibilityNodeWave1BStorage) -> Bool {
+        lhs === rhs || (
+            lhs.roleNameOverride == rhs.roleNameOverride &&
+            lhs.roleDescription == rhs.roleDescription &&
+            lhs.listStyle == rhs.listStyle &&
+            lhs.listStart == rhs.listStart &&
+            lhs.rowCount == rhs.rowCount &&
+            lhs.columnCount == rhs.columnCount &&
+            lhs.rowIndex == rhs.rowIndex &&
+            lhs.columnIndex == rhs.columnIndex &&
+            lhs.controls == rhs.controls &&
+            lhs.owns == rhs.owns &&
+            lhs.hasPopup == rhs.hasPopup &&
+            lhs.orientation == rhs.orientation &&
+            lhs.autoComplete == rhs.autoComplete &&
+            lhs.current == rhs.current &&
+            lhs.inputMode == rhs.inputMode &&
+            lhs.autofill == rhs.autofill &&
+            lhs.isAriaDisabled == rhs.isAriaDisabled &&
+            lhs.isRequired == rhs.isRequired &&
+            lhs.isMultiselectable == rhs.isMultiselectable &&
+            lhs.liveRegionOff == rhs.liveRegionOff &&
+            lhs.customActions == rhs.customActions &&
+            lhs.extraActions == rhs.extraActions &&
+            lhs.modalHiddenLiveRegions == rhs.modalHiddenLiveRegions
+        )
+    }
+}
+
 /// Platform-independent semantic accessibility node projected from a laid-out `El<State>`.
 public struct AccessibilityNode: Sendable, Equatable {
     public var id: String
@@ -134,10 +227,208 @@ public struct AccessibilityNode: Sendable, Equatable {
     #if os(macOS) && canImport(AppKit)
     internal var fieldLayout: A11yFieldLayout?
     #endif
+    private var _w1b: AccessibilityNodeWave1BStorage?
+
+    private mutating func ensureW1B() -> AccessibilityNodeWave1BStorage {
+        if let existing = _w1b {
+            if isKnownUniquelyReferenced(&_w1b) {
+                return existing
+            }
+            let copy = existing.copy()
+            _w1b = copy
+            return copy
+        }
+        let box = AccessibilityNodeWave1BStorage()
+        _w1b = box
+        return box
+    }
+
+    /// Canonical role name override for Wave 1B roles not represented as separate `ElementRole` cases
+    /// (e.g. `"feed"`, `"scroll-bar"`, `"log"`, `"list-marker"`, `"editable-combo-box"`).
+    public var roleNameOverride: String? {
+        get { _w1b?.roleNameOverride }
+        set { if _w1b != nil || newValue != nil { ensureW1B().roleNameOverride = newValue } }
+    }
+    /// WAI-ARIA `aria-roledescription` (`El.roleDescription`, commit 1c5daa960).
+    public var roleDescription: String? {
+        get { _w1b?.roleDescription }
+        set { if _w1b != nil || newValue != nil { ensureW1B().roleDescription = newValue } }
+    }
+    /// List marker style for ordered/styled list items (`accesskit::ListStyle`, commit 6aa631952).
+    public var listStyle: AccessibilityListStyle? {
+        get { _w1b?.listStyle }
+        set { if _w1b != nil || newValue != nil { ensureW1B().listStyle = newValue } }
+    }
+    /// Ordered list starting index (`El.listStart`, commit 6aa631952).
+    public var listStart: UInt64? {
+        get { _w1b?.listStart }
+        set { if _w1b != nil || newValue != nil { ensureW1B().listStart = newValue } }
+    }
+    /// ARIA `aria-rowcount` (`El.rowCount`, commit e565a1e39).
+    public var rowCount: Int? {
+        get { _w1b?.rowCount }
+        set { if _w1b != nil || newValue != nil { ensureW1B().rowCount = newValue } }
+    }
+    /// ARIA `aria-colcount` (`El.columnCount`, commit e565a1e39).
+    public var columnCount: Int? {
+        get { _w1b?.columnCount }
+        set { if _w1b != nil || newValue != nil { ensureW1B().columnCount = newValue } }
+    }
+    /// 0-based ARIA row index (`El.rowIndex`, dumped 1-based, commit e565a1e39).
+    public var rowIndex: Int? {
+        get { _w1b?.rowIndex }
+        set { if _w1b != nil || newValue != nil { ensureW1B().rowIndex = newValue } }
+    }
+    /// 0-based ARIA column index (`El.columnIndex`, dumped 1-based, commit e565a1e39).
+    public var columnIndex: Int? {
+        get { _w1b?.columnIndex }
+        set { if _w1b != nil || newValue != nil { ensureW1B().columnIndex = newValue } }
+    }
+    /// Resolved target IDs for ARIA `aria-controls` (`El.controls`, commit 23493b069).
+    public var controls: [String] {
+        get { _w1b?.controls ?? [] }
+        set { if _w1b != nil || !newValue.isEmpty { ensureW1B().controls = newValue } }
+    }
+    /// Resolved target IDs for ARIA `aria-owns` (`El.owns`, commit 23493b069).
+    public var owns: [String] {
+        get { _w1b?.owns ?? [] }
+        set { if _w1b != nil || !newValue.isEmpty { ensureW1B().owns = newValue } }
+    }
+    /// ARIA `aria-haspopup` (`El.hasPopup`, commit 23493b069).
+    public var hasPopup: HasPopup? {
+        get { _w1b?.hasPopup }
+        set { if _w1b != nil || newValue != nil { ensureW1B().hasPopup = newValue } }
+    }
+    /// ARIA `aria-orientation` (`El.orientation`, commit 23493b069).
+    public var orientation: Orientation? {
+        get { _w1b?.orientation }
+        set { if _w1b != nil || newValue != nil { ensureW1B().orientation = newValue } }
+    }
+    /// ARIA `aria-autocomplete` (`El.autoComplete`, commit 2de04de14).
+    public var autoComplete: AutoComplete? {
+        get { _w1b?.autoComplete }
+        set { if _w1b != nil || newValue != nil { ensureW1B().autoComplete = newValue } }
+    }
+    /// ARIA `aria-current` (`El.current`, commit bab759549).
+    public var current: Current? {
+        get { _w1b?.current }
+        set { if _w1b != nil || newValue != nil { ensureW1B().current = newValue } }
+    }
+    /// Virtual keyboard input mode (`El.inputMode`).
+    public var inputMode: InputMode? {
+        get { _w1b?.inputMode }
+        set { if _w1b != nil || newValue != nil { ensureW1B().inputMode = newValue } }
+    }
+    /// Autofill hint (`El.autofill`).
+    public var autofill: Autofill? {
+        get { _w1b?.autofill }
+        set { if _w1b != nil || newValue != nil { ensureW1B().autofill = newValue } }
+    }
+    /// True when disabled via `El.ariaDisabled(true)` (focusable-but-disabled, commit 23493b069).
+    public var isAriaDisabled: Bool {
+        get { _w1b?.isAriaDisabled ?? false }
+        set { if _w1b != nil || newValue { ensureW1B().isAriaDisabled = newValue } }
+    }
+    /// ARIA `aria-required` (`El.required`, commit 23493b069).
+    public var isRequired: Bool {
+        get { _w1b?.isRequired ?? false }
+        set { if _w1b != nil || newValue { ensureW1B().isRequired = newValue } }
+    }
+    /// ARIA `aria-multiselectable` (`El.multiselectable`, commit 23493b069).
+    public var isMultiselectable: Bool {
+        get { _w1b?.isMultiselectable ?? false }
+        set { if _w1b != nil || newValue { ensureW1B().isMultiselectable = newValue } }
+    }
+    /// True when live region is explicitly `LiveRegion.off` (commit 1a9fe6739) or muted after modal close (commit 41316d519).
+    public var liveRegionOff: Bool {
+        get { _w1b?.liveRegionOff ?? false }
+        set { if _w1b != nil || newValue { ensureW1B().liveRegionOff = newValue } }
+    }
+    /// Named custom accessibility actions (`El.a11yAction` / `El.onA11yAction`, commit ca29ccaaa).
+    public var customActions: [AccessibilityCustomAction] {
+        get { _w1b?.customActions ?? [] }
+        set { if _w1b != nil || !newValue.isEmpty { ensureW1B().customActions = newValue } }
+    }
+    /// Additional canonical dump action names beyond `AccessibilityAction` cases.
+    public var extraActions: [String] {
+        get { _w1b?.extraActions ?? [] }
+        set { if _w1b != nil || !newValue.isEmpty { ensureW1B().extraActions = newValue } }
+    }
+    /// Root-level record of live regions pruned solely by an active modal `(identity -> spokenSig)`.
+    internal var modalHiddenLiveRegions: [AccessibilityIdentity: UInt64] {
+        get { _w1b?.modalHiddenLiveRegions ?? [:] }
+        set { if _w1b != nil || !newValue.isEmpty { ensureW1B().modalHiddenLiveRegions = newValue } }
+    }
+
+    public static func == (lhs: AccessibilityNode, rhs: AccessibilityNode) -> Bool {
+        let w1bEqual: Bool
+        switch (lhs._w1b, rhs._w1b) {
+        case (nil, nil): w1bEqual = true
+        case (let a?, nil): w1bEqual = a.isDefault
+        case (nil, let b?): w1bEqual = b.isDefault
+        case (let a?, let b?): w1bEqual = a == b
+        }
+        guard w1bEqual else { return false }
+        #if os(macOS) && canImport(AppKit)
+        if lhs.fieldLayout != rhs.fieldLayout { return false }
+        #endif
+        return lhs.id == rhs.id &&
+            lhs.runtimePath == rhs.runtimePath &&
+            lhs.webDocument == rhs.webDocument &&
+            lhs.role == rhs.role &&
+            lhs.label == rhs.label &&
+            lhs.value == rhs.value &&
+            lhs.help == rhs.help &&
+            lhs.placeholder == rhs.placeholder &&
+            lhs.range == rhs.range &&
+            lhs.frame == rhs.frame &&
+            lhs.isFocused == rhs.isFocused &&
+            lhs.isFocusable == rhs.isFocusable &&
+            lhs.isSelected == rhs.isSelected &&
+            lhs.selectedState == rhs.selectedState &&
+            lhs.isExpanded == rhs.isExpanded &&
+            lhs.level == rhs.level &&
+            lhs.positionInSet == rhs.positionInSet &&
+            lhs.sizeOfSet == rhs.sizeOfSet &&
+            lhs.keyboardShortcut == rhs.keyboardShortcut &&
+            lhs.url == rhs.url &&
+            lhs.activeDescendantKey == rhs.activeDescendantKey &&
+            lhs.sortAscending == rhs.sortAscending &&
+            lhs.isDisabled == rhs.isDisabled &&
+            lhs.isReadOnly == rhs.isReadOnly &&
+            lhs.isInvalid == rhs.isInvalid &&
+            lhs.isBusy == rhs.isBusy &&
+            lhs.toggled == rhs.toggled &&
+            lhs.liveRegion == rhs.liveRegion &&
+            lhs.clipsChildren == rhs.clipsChildren &&
+            lhs.scrollX == rhs.scrollX &&
+            lhs.scrollY == rhs.scrollY &&
+            lhs.scrollYMax == rhs.scrollYMax &&
+            lhs.textSelection == rhs.textSelection &&
+            lhs.characterCount == rhs.characterCount &&
+            lhs.characterLengths == rhs.characterLengths &&
+            lhs.characterPositions == rhs.characterPositions &&
+            lhs.characterWidths == rhs.characterWidths &&
+            lhs.wordStarts == rhs.wordStarts &&
+            lhs.isModal == rhs.isModal &&
+            lhs.isSecure == rhs.isSecure &&
+            lhs.actions == rhs.actions &&
+            lhs.children == rhs.children &&
+            lhs.keepsControlContent == rhs.keepsControlContent
+    }
+
+    /// Effective live-region value including explicit `.off` (`LiveRegion.off`).
+    public var effectiveLiveRegion: LiveRegion? {
+        if liveRegionOff { return .off }
+        guard let liveRegion else { return nil }
+        return liveRegion == .assertive ? .assertive : .polite
+    }
 
     public init(
         id: String,
         role: ElementRole,
+        roleNameOverride: String? = nil,
+        roleDescription: String? = nil,
         label: String? = nil,
         value: String? = nil,
         help: String? = nil,
@@ -152,16 +443,34 @@ public struct AccessibilityNode: Sendable, Equatable {
         level: Int? = nil,
         positionInSet: Int? = nil,
         sizeOfSet: Int? = nil,
+        listStyle: AccessibilityListStyle? = nil,
+        listStart: UInt64? = nil,
+        rowCount: Int? = nil,
+        columnCount: Int? = nil,
+        rowIndex: Int? = nil,
+        columnIndex: Int? = nil,
         keyboardShortcut: String? = nil,
         url: String? = nil,
         activeDescendant: String? = nil,
+        controls: [String] = [],
+        owns: [String] = [],
+        hasPopup: HasPopup? = nil,
+        orientation: Orientation? = nil,
+        autoComplete: AutoComplete? = nil,
+        current: Current? = nil,
+        inputMode: InputMode? = nil,
+        autofill: Autofill? = nil,
         sortAscending: Bool? = nil,
         isDisabled: Bool = false,
+        isAriaDisabled: Bool = false,
         isReadOnly: Bool = false,
+        isRequired: Bool = false,
+        isMultiselectable: Bool = false,
         isInvalid: Bool = false,
         isBusy: Bool = false,
         toggled: A11yChecked? = nil,
         liveRegion: LiveRegionPoliteness? = nil,
+        liveRegionOff: Bool = false,
         clipsChildren: Bool = false,
         scrollX: Float? = nil,
         scrollY: Float? = nil,
@@ -175,6 +484,8 @@ public struct AccessibilityNode: Sendable, Equatable {
         isModal: Bool = false,
         isSecure: Bool = false,
         actions: [AccessibilityAction] = [],
+        customActions: [AccessibilityCustomAction] = [],
+        extraActions: [String] = [],
         children: [AccessibilityNode] = []
     ) {
         self.id = id
@@ -217,6 +528,37 @@ public struct AccessibilityNode: Sendable, Equatable {
         self.isSecure = isSecure
         self.actions = actions
         self.children = children
+        if roleNameOverride != nil || roleDescription != nil || listStyle != nil || listStart != nil ||
+            rowCount != nil || columnCount != nil || rowIndex != nil || columnIndex != nil ||
+            !controls.isEmpty || !owns.isEmpty || hasPopup != nil || orientation != nil ||
+            autoComplete != nil || current != nil || inputMode != nil || autofill != nil ||
+            isAriaDisabled || isRequired || isMultiselectable || liveRegionOff ||
+            !customActions.isEmpty || !extraActions.isEmpty {
+            let box = AccessibilityNodeWave1BStorage()
+            box.roleNameOverride = roleNameOverride
+            box.roleDescription = roleDescription
+            box.listStyle = listStyle
+            box.listStart = listStart
+            box.rowCount = rowCount
+            box.columnCount = columnCount
+            box.rowIndex = rowIndex
+            box.columnIndex = columnIndex
+            box.controls = controls
+            box.owns = owns
+            box.hasPopup = hasPopup
+            box.orientation = orientation
+            box.autoComplete = autoComplete
+            box.current = current
+            box.inputMode = inputMode
+            box.autofill = autofill
+            box.isAriaDisabled = isAriaDisabled
+            box.isRequired = isRequired
+            box.isMultiselectable = isMultiselectable
+            box.liveRegionOff = liveRegionOff
+            box.customActions = customActions
+            box.extraActions = extraActions
+            self._w1b = box
+        }
     }
 }
 
@@ -254,6 +596,10 @@ public enum AccessibilityTreeBuilder {
         AccessibilityNameSource.words(of: element, source: { AccessibilityNameSource($0) }, children: { $0.children })
     }
 
+    private static func contentWords<State>(of element: El<State>) -> String? {
+        AccessibilityNameSource.contentWords(of: element, source: { AccessibilityNameSource($0) }, children: { $0.children })
+    }
+
     private static func relatedWords<State>(key: String?, ancestors: [El<State>]) -> String? {
         guard let key else { return nil }
         func findFirst(in scope: El<State>) -> El<State>? {
@@ -271,6 +617,46 @@ public enum AccessibilityTreeBuilder {
             if let target = findFirst(in: scope) {
                 if let name = words(of: target) { return name }
             }
+        }
+        return nil
+    }
+
+    private static func relatedTargetKey<State>(
+        key: String?,
+        selfEl: El<State>,
+        ancestors: [El<State>],
+        root: El<State>
+    ) -> String? {
+        guard let key, !key.isEmpty else { return nil }
+        func isUsable(_ el: El<State>) -> Bool {
+            guard !el.isA11yHidden, el.opacity > 0.01 else { return false }
+            return AccessibilityRoleRules.projectedRole(for: el, takesFocus: el.focusable, keyboardTarget: el.focusable && !el.isA11yEffectivelyDisabled) != nil
+        }
+        func findFirst(in scope: El<State>, skipSelf: Bool) -> El<State>? {
+            for child in scope.children {
+                if !child.isA11yHidden, child.opacity > 0.01, !child.isSecure {
+                    if matchesAuthoredKey(child.keyId, key), isUsable(child) {
+                        return child
+                    }
+                    if let hit = findFirst(in: child, skipSelf: false) {
+                        return hit
+                    }
+                }
+            }
+            _ = skipSelf
+            return nil
+        }
+        // Own subtree first, then enclosing ancestors, then root fallback; never self.
+        if let hit = findFirst(in: selfEl, skipSelf: true), !matchesAuthoredKey(selfEl.keyId, hit.keyId) {
+            return hit.keyId
+        }
+        for scope in ancestors.reversed() {
+            if let hit = findFirst(in: scope, skipSelf: false), !matchesAuthoredKey(selfEl.keyId, hit.keyId) {
+                return hit.keyId
+            }
+        }
+        if let hit = findFirst(in: root, skipSelf: false), !matchesAuthoredKey(selfEl.keyId, hit.keyId) {
+            return hit.keyId
         }
         return nil
     }
@@ -298,7 +684,14 @@ public enum AccessibilityTreeBuilder {
             origin: origin,
             focusedKey: focusedKey,
             path: path,
-            ancestors: [], inheritedInert: false, modalRoute: routeToModal(element)?[...],
+            root: element,
+            ancestors: [],
+            inheritedInert: false,
+            inheritedSecure: false,
+            inheritedDelegatedA11y: false,
+            parentRole: .group,
+            parentListStart: nil,
+            modalRoute: routeToModal(element)?[...],
             to: &roots
         )
         let implicitWindow = !keptRoot && element.role == .group && !element.isA11yHidden && element.opacity > 0.01
@@ -317,11 +710,21 @@ public enum AccessibilityTreeBuilder {
         origin: Vec2,
         focusedKey: String?,
         path: String,
-        ancestors: [El<State>], inheritedInert: Bool, modalRoute: ArraySlice<Int>?,
+        root: El<State>,
+        ancestors: [El<State>],
+        inheritedInert: Bool,
+        inheritedSecure: Bool,
+        inheritedDelegatedA11y: Bool,
+        parentRole: ElementRole,
+        parentListStart: UInt64?,
+        modalRoute: ArraySlice<Int>?,
         to nodes: inout [AccessibilityNode]
     ) -> Bool {
-        guard !element.isA11yHidden, element.opacity > 0.01 else { return false }
+        guard !inheritedSecure, !element.isA11yHidden, element.opacity > 0.01 else { return false }
         let inert = inheritedInert || element.isInert
+        let allowed = modalRoute?.isEmpty != false
+        let isAriaDisabled = element.isAriaDisabled
+        let effectivelyDisabled = element.isA11yEffectivelyDisabled
 
         let nodeId = element.keyId ?? path
         let absRect = MotionRect.fromXYWH(
@@ -331,125 +734,285 @@ public enum AccessibilityTreeBuilder {
             layout.layout.localRect.height
         )
 
-        func appendChildren(to children: inout [AccessibilityNode]) {
-            let childOrigin = Vec2(absRect.x, absRect.y)
-            let childAncestors = ancestors + [element]
-            for i in 0..<min(element.children.count, layout.children.count) {
-                if let next = modalRoute?.first, i != next { continue }
-                appendNode(element: element.children[i], layout: layout.children[i], state: state,
-                           origin: childOrigin, focusedKey: focusedKey, path: "\(element.storageKeyId ?? path)/#\(i)",
-                           ancestors: childAncestors, inheritedInert: inert,
-                           modalRoute: modalRoute?.isEmpty == false ? modalRoute?.dropFirst() : nil, to: &children)
-            }
-        }
-        let enabled = !element.a11yDisabled && !inert && modalRoute?.isEmpty != false
-        let keyboardTarget = enabled && element.focusable && (element.role != .presentation || element.explicitlyFocusable)
-        guard let semanticRole = AccessibilityRoleRules.projectedRole(for: element, takesFocus: element.focusable,
-                                                                      keyboardTarget: keyboardTarget) else {
-            appendChildren(to: &nodes)
-            return false
-        }
-        var projectedChildren: [AccessibilityNode] = []
-        appendChildren(to: &projectedChildren)
-
-        var actions: [AccessibilityAction] = []
-        if enabled {
-            let handlers = element.handlers
-            let pressable = handlers.hasPress
-            if pressable {
-                actions.append(.press)
-            }
-            if element.focusable {
-                actions.append(.focus)
-            }
-            if let disclosure = AccessibilityAction.disclosure(expanded: element.a11yExpanded, pressable: pressable) {
-                actions.append(disclosure)
-            }
-            if element.role == .slider {
-                actions.append(.increment)
-                actions.append(.decrement)
-            }
-        }
-        // `a11y/node.rs:231-240`: SetValue rides on `onStep` with a stated step, or on edit access.
-        if AccessibilityTreeBuilder.offersSetValue(
-            enabled: enabled,
-            editable: element.hasEditAccess,
-            steps: element.handlers.onStep != nil,
-            range: element.a11yRange
-        ) {
-            appendAction(.setValue, to: &actions)
-        }
-        if ancestors.contains(where: { !$0.layout.scrollAxes.isEmpty }) { actions.append(.scrollIntoView) }
-
         var value: String? = element.a11yValue ?? element.a11ySelected
         var fieldSelection: [Int]?
         var isSecure = element.isSecure
-        // `RoleCtx::multiline` (`a11y/node.rs:31`): a field that is not single-line.
         var multiline = element.isMultilineField
         if let state, let editLens = element.handlers.editLens {
             let edit = editLens.get(state)
             multiline = edit.multiline
             isSecure = isSecure || edit.isSecure
-            value = isSecure ? nil : edit.text
-            fieldSelection = isSecure ? nil : [0, edit.anchor, 0, edit.cursor]
+            if isSecure {
+                value = nil
+                fieldSelection = nil
+            } else {
+                let hasReplaced = A11ySpokenText.hasReplacedLabels(pills: element.pillChips)
+                if hasReplaced && edit.preedit == nil, let spoken = A11ySpokenText.spokenText(for: element) {
+                    value = spoken
+                } else {
+                    value = edit.text
+                }
+                fieldSelection = [0, edit.anchor, 0, edit.cursor]
+            }
         }
 
-        let resolvedRole: ElementRole = element.handlers.editLens != nil || ((element.role == .textInput || element.role == .searchbox) && (isSecure || multiline))
+        let enabled = !effectivelyDisabled && !inert && allowed
+        let focusAllowed = !element.a11yDisabled && !inert && allowed
+        let keyboardTarget = focusAllowed && element.focusable && (element.role != .presentation || element.explicitlyFocusable)
+        let childDelegatedA11y: Bool = {
+            if !allowed || inert { return false }
+            if !effectivelyDisabled && element.a11yActionDelegate != nil { return true }
+            return inheritedDelegatedA11y
+        }()
+
+        func appendChildren(
+            to children: inout [AccessibilityNode],
+            nextParentRole: ElementRole,
+            nextParentListStart: UInt64?
+        ) {
+            guard !isSecure else { return }
+            let childOrigin = Vec2(absRect.x, absRect.y)
+            let childAncestors = ancestors + [element]
+            for i in 0..<min(element.children.count, layout.children.count) {
+                if let next = modalRoute?.first, i != next { continue }
+                appendNode(
+                    element: element.children[i],
+                    layout: layout.children[i],
+                    state: state,
+                    origin: childOrigin,
+                    focusedKey: focusedKey,
+                    path: "\(element.storageKeyId ?? path)/#\(i)",
+                    root: root,
+                    ancestors: childAncestors,
+                    inheritedInert: inert,
+                    inheritedSecure: isSecure,
+                    inheritedDelegatedA11y: childDelegatedA11y,
+                    parentRole: nextParentRole,
+                    parentListStart: nextParentListStart,
+                    modalRoute: modalRoute?.isEmpty == false ? modalRoute?.dropFirst() : nil,
+                    to: &children
+                )
+            }
+        }
+
+        guard let semanticRole = AccessibilityRoleRules.projectedRole(
+            for: element,
+            takesFocus: element.focusable && !element.a11yDisabled,
+            keyboardTarget: keyboardTarget
+        ) else {
+            appendChildren(to: &nodes, nextParentRole: parentRole, nextParentListStart: parentListStart)
+            return false
+        }
+
+        let isTextField = element.handlers.editLens != nil
+            || ((element.role == .textInput || element.role == .searchbox || element.role == .combobox || element.role == .spinbutton)
+                && (isSecure || multiline))
+        let resolvedRole: ElementRole = isTextField
             ? AccessibilityTreeBuilder.textFieldRole(secure: isSecure, multiline: multiline, authoredRole: element.role)
             : semanticRole
+        let roleOverride = AccessibilityRoleRules.roleNameOverride(
+            rawRole: element.a11yRawRole,
+            resolvedRole: resolvedRole,
+            isInput: element.hasEditLens,
+            isSecure: isSecure
+        )
+
+        var projectedChildren: [AccessibilityNode] = []
+        appendChildren(
+            to: &projectedChildren,
+            nextParentRole: resolvedRole,
+            nextParentListStart: resolvedRole == .list ? element._cold?.a11yListStart : nil
+        )
+
+        let effectiveRange = element.effectiveA11yRange
+        let inheritedReadOnly = ancestors.contains(where: { $0.a11yReadOnly })
+        let isReadOnly = element.a11yReadOnly || inheritedReadOnly || (element.hasEditLens && !element.hasEditAccess)
+        let customActionList = element.resolvedCustomA11yActions.map(\.action)
+
+        var actions: [AccessibilityAction] = []
+        var extraActions: [String] = []
+        // `El.ariaDisabled` keeps focusability and advertises `.focus` while gating activation actions.
+        if focusAllowed && element.focusable {
+            actions.append(.focus)
+        }
+        if enabled {
+            let handlers = element.handlers
+            let pressable = handlers.hasPress
+            if pressable || element.hasEditLens || (inheritedDelegatedA11y && AccessibilityRoleRules.compositeItem(resolvedRole)) {
+                appendAction(.press, to: &actions)
+            }
+            if handlers.onSecondaryClick != nil || element._cold?.imageMenu != nil {
+                extraActions.append("context-menu")
+            }
+            if !customActionList.isEmpty {
+                extraActions.append("custom-action")
+            }
+            if let disclosure = AccessibilityAction.disclosure(expanded: element.a11yExpanded, pressable: pressable) {
+                appendAction(disclosure, to: &actions)
+            }
+            if element.role == .slider || handlers.onStep != nil {
+                appendAction(.increment, to: &actions)
+                appendAction(.decrement, to: &actions)
+            }
+            if AccessibilityTreeBuilder.offersSetValue(
+                enabled: enabled,
+                editable: element.hasEditAccess,
+                readOnly: isReadOnly,
+                steps: handlers.onStep != nil,
+                setsValue: handlers.onSetValue != nil,
+                range: effectiveRange
+            ) {
+                appendAction(.setValue, to: &actions)
+            }
+            if element.hasEditAccess {
+                if !isReadOnly { extraActions.append("replace-selected-text") }
+                if !isSecure { extraActions.append("set-text-selection") }
+            }
+            if !element.layout.scrollAxes.isEmpty {
+                if element.layout.scrollAxes.contains(.vertical) {
+                    extraActions.append("scroll-up")
+                    extraActions.append("scroll-down")
+                }
+                if element.layout.scrollAxes.contains(.horizontal) {
+                    extraActions.append("scroll-left")
+                    extraActions.append("scroll-right")
+                }
+                extraActions.append("set-scroll-offset")
+            }
+        }
+        if allowed && ancestors.contains(where: { !$0.layout.scrollAxes.isEmpty }) {
+            appendAction(.scrollIntoView, to: &actions)
+        }
+
         let labelledByText = relatedWords(key: element.a11yLabelledBy, ancestors: ancestors)
         let describedByText = relatedWords(key: element.a11yDescribedBy, ancestors: ancestors)
         let givenName = AccessibilityNameSource.nonblank(element.a11yLabel) ?? labelledByText
+        let spokenOwnText = isSecure ? nil : A11ySpokenText.spokenText(for: element)
+        let spokenNonBlank = AccessibilityNameSource.nonblank(spokenOwnText)
         let controlName = AccessibilityRoleRules.controlName(
             given: givenName, role: resolvedRole, isDefaultButton: element.isDefaultButton, secure: isSecure,
             words: words(of: element)
         )
-        let label = controlName ?? (isSecure ? "Password" : element.plainText)
-        let resolvedHelp = element.a11yDescription ?? describedByText ?? element.a11yHelp
-        let isFocused = enabled && matchesAuthoredKey(element.keyId, focusedKey)
+        let contentNameForHelp: String? = (givenName == nil && spokenNonBlank == nil && AccessibilityRoleRules.isNamedByAccessKit(resolvedRole) && !isSecure)
+            ? contentWords(of: element)
+            : nil
+        let existingName = controlName ?? spokenNonBlank ?? contentNameForHelp
+        let helpAsName: String? = existingName == nil
+            ? AccessibilityNameSource.helpName(help: element.a11yHelp, helpWhenTruncated: element.isHelpWhenTruncated)
+            : nil
+        let effectiveControlName = controlName ?? helpAsName
+        let label = effectiveControlName ?? (isSecure ? nil : (element.hasEditLens ? nil : spokenOwnText))
+        let helpDescription = helpAsName != nil
+            ? nil
+            : AccessibilityNameSource.helpDescription(
+                help: element.a11yHelp,
+                helpWhenTruncated: element.isHelpWhenTruncated,
+                textCut: false,
+                name: existingName
+            )
+        let resolvedHelp = AccessibilityNameSource.nonblank(element.a11yDescription) ?? describedByText ?? helpDescription
+        let resolvedRoleDescription = AccessibilityRoleRules.effectiveRoleDescription(
+            authoredRole: element.role,
+            rawRole: element.a11yRawRole,
+            resolvedRole: resolvedRole,
+            explicitGroup: element.a11yExplicitGroup,
+            hasInput: element.hasEditLens,
+            authoredDescription: element.a11yRoleDescription
+        )
+        let isFocused = focusAllowed && matchesAuthoredKey(element.keyId, focusedKey)
         let selectableRole = [.listItem, .option, .tab, .treeItem, .gridCell, .row].contains(resolvedRole)
         let selectedState: Bool? = (selectableRole || element.itemSelected) ? element.itemSelected : nil
 
-        var projectedSelection = fieldSelection
-        if let grid = element.terminalGridPayload {
+        var projectedSelection = isSecure ? nil : fieldSelection
+        if !isSecure, let grid = element.terminalGridPayload {
             let projected = Self.projectTerminalGrid(grid, nodeId: nodeId, bounds: absRect)
             projectedChildren.append(contentsOf: projected.children)
             projectedSelection = projected.selection
         }
+        // Named bare inline icons (`InlineIcon.label`) expose as `.image` children.
+        if !isSecure && element.a11yRawRole != "list-marker" {
+            for (k, chip) in element.pillChips.enumerated() where chip.isBare && chip.inlineImage == nil {
+                guard let iconLabel = AccessibilityNameSource.nonblank(chip.label) else { continue }
+                let iconHelp = AccessibilityNameSource.nonblank(chip.help).flatMap { $0 == iconLabel ? nil : $0 }
+                projectedChildren.append(AccessibilityNode(
+                    id: "\(nodeId)#icon-\(k)",
+                    role: .image,
+                    label: iconLabel,
+                    help: iconHelp,
+                    frame: absRect
+                ))
+            }
+        }
+
+        let effLive = element.effectiveA11yLiveRegion
+        let resolvedControls: [String] = {
+            guard !isSecure, let target = relatedTargetKey(key: element._cold?.a11yControls, selfEl: element, ancestors: ancestors, root: root) else { return [] }
+            return [target]
+        }()
+        let resolvedOwns: [String] = {
+            guard !isSecure, let target = relatedTargetKey(key: element._cold?.a11yOwns, selfEl: element, ancestors: ancestors, root: root) else { return [] }
+            return [target]
+        }()
+        let resolvedListStyle: AccessibilityListStyle? =
+            (resolvedRole == .listItem && parentRole == .list && parentListStart != nil) ? .numeric : nil
+        // Only `dialog` and `alertdialog` carry modal state; popup widgets omit modal state (commit 31a075f99).
+        let exposedModal = element.isModal && (resolvedRole == .dialog || resolvedRole == .alertDialog)
 
         var node = AccessibilityNode(
             id: nodeId,
             role: resolvedRole,
+            roleNameOverride: roleOverride,
+            roleDescription: resolvedRoleDescription,
             label: label,
-            value: value,
+            value: isSecure ? nil : value,
             help: resolvedHelp,
             placeholder: element.placeholder,
-            range: element.a11yRange,
+            range: effectiveRange,
             frame: absRect,
             isFocused: isFocused,
-            isFocusable: enabled && element.focusable,
+            isFocusable: focusAllowed && element.focusable,
             isSelected: element.itemSelected,
             selectedState: selectedState,
             isExpanded: element.a11yExpanded,
             level: element.a11yLevel.map { max(0, $0 - 1) },
             positionInSet: element.a11yPosInSet.map { max(1, $0.position) - 1 },
             sizeOfSet: element.a11yPosInSet?.size,
+            listStyle: resolvedListStyle,
+            listStart: element._cold?.a11yListStart,
+            rowCount: element._cold?.a11yRowCount,
+            columnCount: element._cold?.a11yColumnCount,
+            rowIndex: element._cold?.a11yRowIndex.map { max(1, $0) - 1 },
+            columnIndex: element._cold?.a11yColumnIndex.map { max(1, $0) - 1 },
             keyboardShortcut: element.a11yShortcutHint,
             url: element.a11yHref,
-            activeDescendant: element.a11yActiveDescendant,
+            activeDescendant: isSecure ? nil : element.a11yActiveDescendant,
+            controls: resolvedControls,
+            owns: resolvedOwns,
+            hasPopup: isSecure ? nil : element._cold?.a11yHasPopup,
+            orientation: element._cold?.a11yOrientation,
+            autoComplete: isSecure ? nil : element._cold?.a11yAutoComplete,
+            current: element._cold?.a11yCurrent,
+            inputMode: element._cold?.inputMode,
+            autofill: element._cold?.autofill,
             sortAscending: element.a11ySorted,
-            isDisabled: element.a11yDisabled || inert,
-            isReadOnly: element.a11yReadOnly,
+            isDisabled: effectivelyDisabled || inert,
+            isAriaDisabled: isAriaDisabled,
+            isReadOnly: isReadOnly,
+            isRequired: element._cold?.a11yRequired ?? false,
+            isMultiselectable: element._cold?.a11yMultiselectable ?? false,
             isInvalid: element.a11yInvalid,
             isBusy: element.a11yBusy,
             toggled: element.a11yChecked,
-            liveRegion: element.a11yLive,
+            liveRegion: effLive?.politeness,
+            liveRegionOff: effLive == .off,
             clipsChildren: element.layout.clipOverflow,
             textSelection: projectedSelection,
-            isModal: element.isModal,
+            isModal: exposedModal,
             isSecure: isSecure,
             actions: actions,
-            children: controlChildren(projectedChildren, role: resolvedRole, name: isSecure ? nil : controlName)
+            customActions: enabled ? customActionList : [],
+            extraActions: extraActions,
+            children: controlChildren(projectedChildren, role: resolvedRole, name: isSecure ? nil : effectiveControlName)
         )
         node.keepsControlContent = element.keepsControlContent
         nodes.append(node)
@@ -539,7 +1102,16 @@ public enum AppKitAccessibilityMapper {
         return NSAccessibility.Subrole(rawValue: name)
     }
 
-    public static func nsRole(for role: ElementRole) -> NSAccessibility.Role {
+    public static func nsRole(for role: ElementRole, roleNameOverride: String? = nil) -> NSAccessibility.Role {
+        if let override = roleNameOverride {
+            switch override {
+            case "scroll-bar", "scrollbar": return .scrollBar
+            case "editable-combo-box": return .comboBox
+            case "list-marker": return .staticText
+            case "feed", "log": return .group
+            default: break
+            }
+        }
         switch role {
         case .scrollView: return .scrollArea
         case .presentation, .group, .figure, .article: return .group
@@ -591,12 +1163,13 @@ public enum AppKitAccessibilityMapper {
         parent: AnyObject? = nil,
         onAction: (@Sendable (String, AccessibilityAction) -> Void)? = nil,
         onSelectText: (@Sendable (String, Range<Int>) -> Void)? = nil,
-        onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)? = nil
+        onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)? = nil,
+        onCustomAction: (@Sendable (String, Int32) -> Void)? = nil
     ) -> RuneNSAccessibilityElement {
         let transform = (parent as? NSView).map(RuneAXTextField.viewToScreen) ?? .identity
         func build(_ node: AccessibilityNode, parent: AnyObject?) -> RuneNSAccessibilityElement {
             let el = makeElement(node, parent: parent, onAction: onAction, onSelectText: onSelectText,
-                                 onSetValue: onSetValue, viewToScreen: transform)
+                                 onSetValue: onSetValue, onCustomAction: onCustomAction, viewToScreen: transform)
             el.setAccessibilityChildren(node.children.map { build($0, parent: el) })
             return el
         }
@@ -610,29 +1183,34 @@ public enum AppKitAccessibilityMapper {
         onAction: (@Sendable (String, AccessibilityAction) -> Void)?,
         onSelectText: (@Sendable (String, Range<Int>) -> Void)?,
         onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)?,
+        onCustomAction: (@Sendable (String, Int32) -> Void)? = nil,
         reusing existing: RuneNSAccessibilityElement? = nil,
         viewToScreen: @autoclosure () -> CGAffineTransform = .identity
     ) -> RuneNSAccessibilityElement {
-        if !node.isSecure, node.role == .textInput || node.role == .multilineTextInput || node.role == .searchbox,
+        let supportsTextRanges = !node.isSecure
+            && (node.role == .textInput || node.role == .multilineTextInput || node.role == .searchbox
+                || node.role == .combobox || node.role == .spinbutton)
+        if supportsTextRanges,
            let text = node.value, let selection = node.textSelection,
            selection.count == 4, selection[0] == 0, selection[2] == 0 {
+            let canSelect = node.actions.contains(.setValue) || node.extraActions.contains("set-text-selection")
             let snapshot = RuneAXTextField.Snapshot(text: text, anchor: selection[1], focus: selection[3],
                                                     layout: node.fieldLayout, viewToScreen: viewToScreen(),
                                                     target: node.runtimePath ?? node.id,
-                                                    select: node.actions.contains(.setValue) ? onSelectText : nil)
+                                                    select: canSelect ? onSelectText : nil)
             if let field = existing as? RuneAXTextField, field.nodeId.utf8.elementsEqual(node.id.utf8) {
                 field.replaceSnapshot(snapshot)
-                field.update(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue)
+                field.update(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue, onCustomAction: onCustomAction)
                 return field
             }
             return RuneAXTextField(node: node, parent: parent, snapshot: snapshot,
-                                   onAction: onAction, onSetValue: onSetValue)
+                                   onAction: onAction, onSetValue: onSetValue, onCustomAction: onCustomAction)
         }
         if let existing, !(existing is RuneAXTextField), existing.nodeId.utf8.elementsEqual(node.id.utf8) {
-            existing.update(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue)
+            existing.update(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue, onCustomAction: onCustomAction)
             return existing
         }
-        return RuneNSAccessibilityElement(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue)
+        return RuneNSAccessibilityElement(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue, onCustomAction: onCustomAction)
     }
 }
 
@@ -641,9 +1219,16 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     public let nodeId: String
     private struct Actions {
         let supported: [AccessibilityAction]
+        let customActions: [AccessibilityCustomAction]
         let target: String
         let perform: (@Sendable (String, AccessibilityAction) -> Void)?
         let setValue: (@Sendable (String, AccessibilityActionValue) -> Void)?
+        let performCustomAction: (@Sendable (String, Int32) -> Void)?
+        let isReadOnly: Bool
+        let isAriaDisabled: Bool
+        let ariaCurrent: String?
+        let hasPopup: String?
+        let autoComplete: String?
     }
 
     /// The native host resolves direct children on the first AppKit query. A client can
@@ -676,43 +1261,102 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     private var actionState: Actions
     private var actions: Actions { actionsLock.withLock { actionState } }
     public var supportedActions: [AccessibilityAction] { actions.supported }
+    /// WAI-ARIA `aria-current` token (`AXARIACurrent`, commit bab759549).
+    public var ariaCurrentValue: String? { actions.ariaCurrent }
+    /// WAI-ARIA `aria-haspopup` token (`AXHasPopup`, commit 23493b069).
+    public var hasPopupValue: String? { actions.hasPopup }
+    /// WAI-ARIA `aria-autocomplete` token (`AXAutoComplete`, commit 2de04de14).
+    public var autoCompleteValue: String? { actions.autoComplete }
+    /// True when disabled via `El.ariaDisabled(true)`.
+    public var isAriaDisabledElement: Bool { actions.isAriaDisabled }
+    /// Registered custom accessibility action descriptors (`El.a11yAction`).
+    public var customActionDescriptors: [AccessibilityCustomAction] { actions.customActions }
+
+    /// Resolves custom AX attributes exposed beyond `NSAccessibilityElement` setters
+    /// (`AXARIACurrent`, `AXHasPopup`, `AXAutoComplete`).
+    public func accessibilityCustomAttributeValue(_ attribute: String) -> Any? {
+        let current = actions
+        switch attribute {
+        case "AXARIACurrent": return current.ariaCurrent
+        case "AXHasPopup": return current.hasPopup
+        case "AXAutoComplete": return current.autoComplete
+        default: return nil
+        }
+    }
 
     public init(
         node: AccessibilityNode,
         parent: AnyObject?,
         onAction: (@Sendable (String, AccessibilityAction) -> Void)?,
-        onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)? = nil
+        onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)? = nil,
+        onCustomAction: (@Sendable (String, Int32) -> Void)? = nil
     ) {
         self.nodeId = node.id
-        self.actionState = Actions(supported: node.actions, target: node.runtimePath ?? node.id,
-                                   perform: onAction, setValue: onSetValue)
+        self.actionState = Actions(
+            supported: node.actions,
+            customActions: node.isDisabled ? [] : node.customActions,
+            target: node.runtimePath ?? node.id,
+            perform: onAction,
+            setValue: onSetValue,
+            performCustomAction: onCustomAction,
+            isReadOnly: node.isReadOnly,
+            isAriaDisabled: node.isAriaDisabled,
+            ariaCurrent: node.current?.rawValue,
+            hasPopup: node.isSecure ? nil : node.hasPopup?.rawValue,
+            autoComplete: node.isSecure ? nil : node.autoComplete?.rawValue
+        )
         super.init()
-        update(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue)
+        update(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue, onCustomAction: onCustomAction)
     }
 
     internal func update(
         node: AccessibilityNode, parent: AnyObject?,
         onAction: (@Sendable (String, AccessibilityAction) -> Void)?,
-        onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)?
+        onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)?,
+        onCustomAction: (@Sendable (String, Int32) -> Void)? = nil
     ) {
         actionsLock.withLock {
-            actionState = Actions(supported: node.actions, target: node.runtimePath ?? node.id,
-                                  perform: onAction, setValue: onSetValue)
+            actionState = Actions(
+                supported: node.actions,
+                customActions: node.isDisabled ? [] : node.customActions,
+                target: node.runtimePath ?? node.id,
+                perform: onAction,
+                setValue: onSetValue,
+                performCustomAction: onCustomAction,
+                isReadOnly: node.isReadOnly,
+                isAriaDisabled: node.isAriaDisabled,
+                ariaCurrent: node.current?.rawValue,
+                hasPopup: node.isSecure ? nil : node.hasPopup?.rawValue,
+                autoComplete: node.isSecure ? nil : node.autoComplete?.rawValue
+            )
         }
 
-        setAccessibilityRole(AppKitAccessibilityMapper.nsRole(for: node.role))
+        setAccessibilityRole(AppKitAccessibilityMapper.nsRole(for: node.role, roleNameOverride: node.roleNameOverride))
+        setAccessibilityRoleDescription(node.roleDescription)
         setAccessibilitySubrole(node.isSecure ? .secureTextField : AppKitAccessibilityMapper.subrole(node.role))
         if node.isModal || isAccessibilityModal() { setAccessibilityModal(node.isModal) }
         setAccessibilityParent(parent)
         setAccessibilityIdentifier(node.id)
-        setAccessibilityEnabled(!node.isDisabled)
+        setAccessibilityEnabled(!node.isDisabled && !node.isAriaDisabled)
+        setAccessibilityRequired(node.isRequired)
+        if let orientation = node.orientation {
+            setAccessibilityOrientation(orientation == .horizontal ? .horizontal : .vertical)
+        } else if accessibilityOrientation() != .unknown {
+            setAccessibilityOrientation(.unknown)
+        }
         setAccessibilityLabel(node.label)
         if node.role == .heading {
             // A heading's value is its level, as WebKit and Chromium give VoiceOver
             // (`vendor/accesskit_macos.patch`, #975), checked before the text value.
             super.setAccessibilityValue(NSNumber(value: AccessibilityHeading.macLevelValue(level: node.level)))
         } else if !(self is RuneAXTextField) {
-            super.setAccessibilityValue(node.isSecure ? nil : node.value)
+            if let value = node.isSecure ? nil : node.value {
+                super.setAccessibilityValue(value)
+            } else if let range = node.range, !node.isSecure, range.value.isFinite {
+                super.setAccessibilityValue(NSNumber(value: range.value))
+            } else {
+                super.setAccessibilityValue(nil)
+            }
         }
         setAccessibilityHelp(node.help)
         setAccessibilityFrame(CGRect(
@@ -730,7 +1374,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
 
     /// A client may keep its handle after the underlying node is gone.
     internal func invalidate() {
-        update(node: AccessibilityNode(id: nodeId, role: .presentation), parent: nil, onAction: nil, onSetValue: nil)
+        update(node: AccessibilityNode(id: nodeId, role: .presentation), parent: nil, onAction: nil, onSetValue: nil, onCustomAction: nil)
         resolveChildren(using: nil)
         setAccessibilityChildren([])
         setAccessibilityElement(false)
@@ -747,6 +1391,22 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     public override func accessibilityPerformIncrement() -> Bool { perform(.increment) }
     public override func accessibilityPerformDecrement() -> Bool { perform(.decrement) }
 
+    /// Exposes `El.a11yAction` custom actions to VoiceOver's Actions rotor (`vendor/accesskit_macos.patch`, commit ca29ccaaa).
+    public override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        let current = actions
+        guard !current.customActions.isEmpty else { return nil }
+        return current.customActions.map { ca in
+            let target = current.target
+            let actionID = ca.id
+            let handler = current.performCustomAction
+            return NSAccessibilityCustomAction(name: ca.description) {
+                guard let handler else { return false }
+                handler(target, actionID)
+                return true
+            }
+        }
+    }
+
     // VoiceOver uses this action name on systems predating the public macOS 26 constant.
     private static let scrollToVisible = NSAccessibility.Action(rawValue: "AXScrollToVisible")
 
@@ -760,11 +1420,15 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
         if action == Self.scrollToVisible { _ = perform(.scrollIntoView) }
     }
 
-    /// VoiceOver may set the value only where the node offers `SetValue`.
+    /// VoiceOver may set the value only where the node offers `SetValue` and is not read-only;
+    /// `accessibilityCustomActions` is allowed only when custom actions are present.
     public override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
         if selector == #selector(NSAccessibilityElement.setAccessibilityValue(_:)) {
             let current = actions
-            return current.supported.contains(.setValue) && current.setValue != nil
+            return current.supported.contains(.setValue) && current.setValue != nil && !current.isReadOnly
+        }
+        if selector == #selector(NSAccessibilityElement.accessibilityCustomActions) {
+            return !actions.customActions.isEmpty
         }
         return super.isAccessibilitySelectorAllowed(selector)
     }
@@ -773,7 +1437,7 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
     /// `ActionRequest { action: SetValue, data: Value(..) / NumericValue(..) }`.
     public override func setAccessibilityValue(_ accessibilityValue: Any?) {
         let current = actions
-        guard current.supported.contains(.setValue), let setValueHandler = current.setValue else {
+        guard current.supported.contains(.setValue), !current.isReadOnly, let setValueHandler = current.setValue else {
             super.setAccessibilityValue(accessibilityValue)
             return
         }

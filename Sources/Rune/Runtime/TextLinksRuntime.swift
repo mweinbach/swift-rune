@@ -369,15 +369,27 @@ internal extension Runtime {
         return nil
     }
 
-    /// Resolves link cursor shape (`.pointer` unless overridden by `.cursor(...)` other than text selection `.text`).
+    /// Resolves link cursor shape (`El.linkCursor` if set, else `.pointer` unless overridden by `.cursor(...)` other than `.text`).
     func linkCursor(atPath path: String, at pos: Vec2) -> Cursor? {
         guard let idx = nodeByPath[path], !flatNodes[idx].effectiveInert else { return nil }
         let el = flatNodes[idx].el
         guard hasActiveTextLinks(el), linkIndex(atPath: path, at: pos) != nil else { return nil }
+        if let explicit = el._cold?.linkCursor {
+            return explicit
+        }
         if let c = el.attachedCursor, c != .text {
             return c
         }
         return .pointer
+    }
+
+    /// First drawn line box `[x, y, w, h]` of link `linkIdx` on `path` (`Tx::link_rect`, #2097).
+    func firstLinkLineRect(atPath path: String, linkIndex: Int) -> [Float]? {
+        guard let box = linkBoxesByPath[path]?.first(where: { $0.linkIndex == linkIndex }) else { return nil }
+        if let first = box.windowRects.first {
+            return [first.x, first.y, first.z, first.w]
+        }
+        return [box.visibleUnion.x, box.visibleUnion.y, box.visibleUnion.z, box.visibleUnion.w]
     }
 
     /// Keeps `focusedLinkIndex` and `focusedKey` synchronized with `focusedPath`.
@@ -433,6 +445,9 @@ internal extension Runtime {
         let k = min(max(0, focusedLinkIndex ?? 0), links.count - 1)
         guard let onLink = flatNodes[idx].el.handlers.onLink else { return false }
         focusVisible = true
+        let prevLinkRect = sync2921.activeLinkRectForTx
+        sync2921.activeLinkRectForTx = firstLinkLineRect(atPath: fPath, linkIndex: k)
+        defer { sync2921.activeLinkRectForTx = prevLinkRect }
         var tx = makeTx(at: now)
         onLink(&state, links[k].id, &tx)
         applyTx(tx, at: now)
@@ -494,7 +509,14 @@ internal extension Runtime {
             return false
         }
         if button == .secondary {
-            guard node.el.handlers.onLinkSecondary != nil else { return false }
+            let hasCustom = resolveOnLinkSecondary(from: node.index) != nil
+            let hasDefaultMenu: Bool = {
+                guard node.el._cold?.linkMenuEnabled != false,
+                      let box = linkBoxesByPath[node.path]?.first(where: { $0.linkIndex == linkIdx }),
+                      let href = node.el.a11yHref ?? (box.link.id.contains("://") ? box.link.id : nil) else { return false }
+                return (try? UrlOpener.validate(href)) != nil
+            }()
+            guard hasCustom || hasDefaultMenu else { return false }
             pressedLink = TextLinkTarget(path: node.path, key: node.key, linkIndex: linkIdx, button: .secondary)
             dirtyCommit(at: now, why: CommitWhy.input)
             return true
@@ -518,6 +540,9 @@ internal extension Runtime {
               let box = linkBoxesByPath[pl.path]?.first(where: { $0.linkIndex == pl.linkIndex }) else {
             return true
         }
+        let prevLinkRect = sync2921.activeLinkRectForTx
+        sync2921.activeLinkRectForTx = firstLinkLineRect(atPath: pl.path, linkIndex: pl.linkIndex)
+        defer { sync2921.activeLinkRectForTx = prevLinkRect }
         if button == .secondary {
             if let onSec = resolveOnLinkSecondary(from: idx) {
                 let rect = presentedRectByPath[pl.path] ?? flatNodes[idx].targetRect
@@ -533,6 +558,8 @@ internal extension Runtime {
                 var tx = makeTx(at: now, button: .secondary)
                 onSec(&state, box.link.id, press, &tx)
                 applyTx(tx, at: now)
+            } else if let href = flatNodes[idx].el.a11yHref ?? (box.link.id.contains("://") ? box.link.id : nil) {
+                _ = openDefaultLinkMenuIfApplicable(node: flatNodes[idx], href: href, at: pos, at: now)
             }
         } else if (button == .primary || button == .middle), let onLink = flatNodes[idx].el.handlers.onLink {
             var tx = makeTx(at: now, button: button, mods: mods)

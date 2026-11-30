@@ -100,7 +100,7 @@ struct DesktopInputZoomTests {
         #expect(runtime.state.wheel?.dy == 120 / zoom)
         #expect(runtime.state.wheel?.x == 55 && runtime.state.wheel?.y == 40)
         runtime.desktopWheel(dx: 0, dy: -20, at: point, mods: Mods(ctrl: true), now: 0.5)
-        #expect(runtime.state.magnify?.delta == 0.1)
+        #expect(runtime.state.magnify?.delta == -0.1)
         #expect(runtime.state.wheel?.dy == 120 / zoom)
     }
 

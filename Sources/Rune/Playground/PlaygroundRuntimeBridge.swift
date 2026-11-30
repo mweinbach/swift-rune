@@ -482,6 +482,8 @@ extension Runtime {
 
     private func leavePlaygroundStage(wasOpen: Bool, keepSideFocus: Bool, at now: Double) {
         guard let live = playgroundLive else { return }
+        live.restingPolledAt = nil
+        live.pendingRestingKeys.removeAll()
         if wasOpen {
             cxSettings.setTimeScale(live.appTimeScale, at: now)
         } else {
@@ -513,10 +515,62 @@ extension Runtime {
         syncPlaygroundRegion()
     }
 
-    // MARK: - Poll & Choreographed Key Presses (`stage.rs`, `runtime/frame.rs`)
+    // MARK: - Poll & Choreographed Key Presses (`stage.rs`, `runtime/frame.rs`, `#1537`)
+
+    /// Polls the open playground story during a resting window timer wake (`#1537`), running due
+    /// `Play.after` steps and staging any `Play.press` keys for the frame it asks for.
+    /// Returns `true` when the story changed state, queued pressed keys, or requested frame work.
+    @discardableResult
+    public func pollPlaygroundRestingWake(at now: Double) -> Bool {
+        guard let live = playgroundLive, live.polls else { return false }
+        var tx = Tx()
+        let (changed, wakeAfter) = live.pollStage(at: now, appState: &state, tx: &tx)
+        if let wakeAfter {
+            let due = now + wakeAfter
+            if nextWakeDeadline == nil || due < nextWakeDeadline! {
+                nextWakeDeadline = due
+            }
+            pendingUpdateWakes.append((scheduledAt: now, delay: wakeAfter))
+        }
+        let keys = live.takePressed()
+        let asksFrame = changed
+            || !keys.isEmpty
+            || tx.isForceCommitRequested
+            || tx.settleRequested
+            || tx.requestUrgentFrameRequested
+            || tx.requestPollRequested
+            || (tx.blurFocusRequested && focusedPath != nil)
+        applyTx(tx, at: now, markDirtyIfNotLiveOnly: changed, why: changed ? CommitWhy.poll : 0)
+        if changed {
+            framePollChanged()
+        }
+        if asksFrame {
+            live.restingPolledAt = now
+            if !keys.isEmpty {
+                live.pendingRestingKeys.append(contentsOf: keys)
+                needsCommit = true
+                commitWhyPending |= CommitWhy.input
+            }
+        }
+        return asksFrame
+    }
 
     internal func pollPlaygroundIfNeeded(at now: Double) {
-        guard let live = playgroundLive, live.polls else { return }
+        guard let live = playgroundLive else { return }
+        if live.restingPolledAt != nil {
+            live.restingPolledAt = nil
+            if !live.pendingRestingKeys.isEmpty {
+                let keys = live.pendingRestingKeys
+                live.pendingRestingKeys.removeAll()
+                commitPolledChangeApart(at: now, routed: true)
+                for ev in keys {
+                    _ = routePlaygroundStageKey(ev, at: now)
+                    live.played += 1
+                }
+            }
+            return
+        }
+        guard live.polls else { return }
         commitInputApartFromFramePoll(at: now, polls: true)
         var tx = Tx()
         let (changed, wakeAfter) = live.pollStage(at: now, appState: &state, tx: &tx)

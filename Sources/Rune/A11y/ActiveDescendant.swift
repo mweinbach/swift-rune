@@ -15,6 +15,7 @@ extension Runtime {
     // Resolve the selector against the mounted frame before an editor can publish another.
     private func nativeFocusRedirect() -> (owner: String, target: String)? {
         guard let focusedPath, let index = nodeByPath[focusedPath],
+              !flatNodes[index].el.isSecure,
               let selector = flatNodes[index].el.a11yActiveDescendant, !selector.isEmpty else { return nil }
 
         func matches(_ i: Int) -> Bool {

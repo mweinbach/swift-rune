@@ -18,7 +18,14 @@ public let MOTION_GATE_RULES: [MotionGateRule] = [
     MotionGateRule(kind: "pop-in", threshold: 0.5, means: "mounts at or above this opacity, at full size, with no fade, growth or scale (and no ancestor transitioning)"),
     MotionGateRule(kind: "pop-out", threshold: 0.5, means: "unmounts at or above this opacity: it vanished instead of leaving"),
     MotionGateRule(kind: "cut-exit", threshold: 0.05, means: "unmounts above this opacity, below pop-out's: a fade cut short"),
+    MotionGateRule(kind: "bad-handover", threshold: 2.0, means: "a recorded matched handover whose target was not born on the same frame, within this many pt of the source's last drawn rect, or at its opacity"),
     MotionGateRule(kind: "jump", threshold: 2.0, means: "an edge moves at least this many pt in one frame between still frames, where it shows (its visible part, or what it holds that shows, moves with it, or it brings what it holds into view with no input)"),
+    MotionGateRule(kind: "step-snap", threshold: 3.0, means: "a visible edge steps at least this many pt in one frame from rest with no user input, even when followed by settle frames"),
+    MotionGateRule(kind: "excursion", threshold: 2.0, means: "a visible element's screen-space y travels out and back by at least this many pt within 2 s with no user input (total variation minus net displacement)"),
+    MotionGateRule(kind: "ink-overlap", threshold: 0.15, means: "two non-ancestor visible ink leaves overlap by more than this share of the smaller leaf"),
+    MotionGateRule(kind: "scroll-fight", threshold: 2.0, means: "a pinned scroll's offset moves against its content extent or reverses by at least this many pt within 0.5 s with no user scroll"),
+    MotionGateRule(kind: "transient-dwell", threshold: 0.12, means: "a visible element or its words appear and vanish or change again in under this many seconds with no user input"),
+    MotionGateRule(kind: "invariant", threshold: 0.0, means: "a declarative motion invariant supplied by the app failed on one or more frames"),
     MotionGateRule(kind: "offset-jump", threshold: 2.0, means: "a jump of a scroll's content: every row in it moved by the same delta in one frame"),
     MotionGateRule(kind: "appear-then-jump", threshold: 2.0, means: "mounts, then moves at least this many pt on its next frame"),
     MotionGateRule(kind: "jerk", threshold: 10.0, means: "a moving edge's per-frame step changes by more than this many pt from one frame to the next"),
@@ -63,6 +70,7 @@ public enum MotionGateSnapFlags {
     public static let live: UInt8 = 8
     public static let virtual: UInt8 = 16
     public static let text: UInt8 = 32
+    public static let button: UInt8 = 64
     public static let ink: UInt8 = 128
 }
 
@@ -98,6 +106,8 @@ public struct ElementMotionMeta: Sendable, Equatable {
 public struct MotionGateSnap: Sendable {
     public var rect: [Float] // [x, y, w, h]
     public var vis: [Float]  // [x, y, w, h]
+    /// Tight laid-out ink bounds for text leaves, clipped to `vis`, when present.
+    public var textRect: [Float]?
     public var op: Float
     public var scale: Float
     public var flags: UInt8
@@ -107,6 +117,7 @@ public struct MotionGateSnap: Sendable {
     public init(
         rect: [Float],
         vis: [Float],
+        textRect: [Float]? = nil,
         op: Float,
         scale: Float,
         flags: UInt8,
@@ -115,6 +126,7 @@ public struct MotionGateSnap: Sendable {
     ) {
         self.rect = rect
         self.vis = vis
+        self.textRect = textRect
         self.op = op
         self.scale = scale
         self.flags = flags
@@ -126,15 +138,17 @@ public struct MotionGateSnap: Sendable {
 public final class MotionGateTrack: @unchecked Sendable {
     public var path: String
     public var parent: Int?
+    public var role: String
     public var frames: [(Int, MotionGateSnap)] = []
     public var text: String?
     public var words: [(Int, String)] = []
     public var edits: [(Int, String)] = []
     public var paint: [MotionGatePaint?] = []
 
-    public init(path: String, parent: Int? = nil) {
+    public init(path: String, parent: Int? = nil, role: String = "group") {
         self.path = path
         self.parent = parent
+        self.role = role
     }
 
     private func frameIndex(at k: Int) -> Int? {
@@ -185,7 +199,7 @@ public final class MotionGateRecording: @unchecked Sendable {
     public var size: (Float, Float)
     public var hz: Double
     public var tracks: [MotionGateTrack] = []
-    private var index: [String: Int] = [:]
+    internal var index: [String: Int] = [:]
     public var inputs: [(Int, String)] = []
     public var frames: Int = 0
     public var start: Int = 0
@@ -197,6 +211,12 @@ public final class MotionGateRecording: @unchecked Sendable {
     public var instant: [Bool] = []
     public var grids: [MotionGateGrid?] = []
     public var tips: [[Float]?] = []
+    /// `El.matched` handovers recorded during the run.
+    public var handovers: [MotionGateHandover] = []
+    /// Per frame: vertical scroll viewport snapshots.
+    public var scrollTracks: [[MotionGateScrollSample]] = []
+    /// Per frame: wall/CPU frame time in milliseconds (for `MotionGateCellMetrics.hitchMsPerS`).
+    public var frameCpuMs: [Float] = []
 
     public struct PaintKey: Hashable, Sendable {
         public let path: String
@@ -226,6 +246,22 @@ public final class MotionGateRecording: @unchecked Sendable {
             grids.append(contentsOf: repeatElement(nil, count: index - grids.count))
         }
         grids.append(grid)
+    }
+
+    /// Records the scroll viewport snapshots for the frame just sampled.
+    public func scrollSamples(_ samples: [MotionGateScrollSample]) {
+        let target = max(0, frames - 1)
+        if scrollTracks.count > target {
+            scrollTracks.removeSubrange(target...)
+        } else if scrollTracks.count < target {
+            scrollTracks.append(contentsOf: repeatElement([], count: target - scrollTracks.count))
+        }
+        scrollTracks.append(samples)
+    }
+
+    /// Records one `El.matched` handover on `frame`.
+    public func handover(frame: Int, from: String, to: String, fromRect: [Float], toRect: [Float]) {
+        handovers.append(MotionGateHandover(frame: frame, from: from, to: to, fromRect: fromRect, toRect: toRect))
     }
 
     @discardableResult
@@ -290,6 +326,7 @@ public final class MotionGateRecording: @unchecked Sendable {
             if e.liveIntent != 0 || m.liveIntent != 0 { flags |= MotionGateSnapFlags.live }
             if e.virtualExtent || m.virtualExtent { flags |= MotionGateSnapFlags.virtual }
             if e.role == .text { flags |= MotionGateSnapFlags.text }
+            if e.role == .button { flags |= MotionGateSnapFlags.button }
             if ink[i] { flags |= MotionGateSnapFlags.ink }
 
             let tr = tracks[t]
@@ -297,6 +334,7 @@ public final class MotionGateRecording: @unchecked Sendable {
                 continue
             }
             tr.parent = parent ?? tr.parent
+            tr.role = e.role.rawValue
             if tr.text == nil, let txt = e.text, !txt.isEmpty {
                 tr.text = txt
             }
@@ -311,11 +349,24 @@ public final class MotionGateRecording: @unchecked Sendable {
                     tr.edits.append((k, words))
                 }
             }
+            let textRect: [Float]? = e.textSize.flatMap { ts in
+                guard ts.count >= 2, ts[0] > 0.0, ts[1] > 0.0 else { return nil }
+                let insetL = e.inset.count > 0 ? e.inset[0] : 0.0
+                let insetT = e.inset.count > 1 ? e.inset[1] : 0.0
+                let insetR = e.inset.count > 2 ? e.inset[2] : 0.0
+                let insetB = e.inset.count > 3 ? e.inset[3] : 0.0
+                let iw = max(0.0, e.rect[2] - insetL - insetR)
+                let ih = max(0.0, e.rect[3] - insetT - insetB)
+                let raw: [Float] = [e.rect[0] + insetL, e.rect[1] + insetT, min(ts[0], iw), min(ts[1], ih)]
+                let clipped = MotionGateCheckHelpers.meet(raw, e.visible)
+                return MotionGateCheckHelpers.rectArea(clipped) > 0.0 ? clipped : nil
+            }
             tr.frames.append((
                 k,
                 MotionGateSnap(
                     rect: e.rect,
                     vis: e.visible,
+                    textRect: textRect,
                     op: e.opacity,
                     scale: e.scale,
                     flags: flags,
@@ -327,7 +378,12 @@ public final class MotionGateRecording: @unchecked Sendable {
                 while tr.paint.count < tr.frames.count - 1 {
                     tr.paint.append(nil)
                 }
-                tr.paint.append(paints[PaintKey(path: e.path, exiting: e.exiting)])
+                var paint = paints[PaintKey(path: e.path, exiting: e.exiting)]
+                if var p = paint, !p.cornersExplicit, e.cornerRadii.count == 4, e.cornerRadii.contains(where: { $0 != 0 }) {
+                    p.corners = e.cornerRadii
+                    paint = p
+                }
+                tr.paint.append(paint)
             }
         }
     }
@@ -335,7 +391,7 @@ public final class MotionGateRecording: @unchecked Sendable {
 
 // MARK: - Helpers & Checker Entry Point
 
-private enum MotionGateCheckHelpers {
+internal enum MotionGateCheckHelpers {
     static let axes = ["x", "y", "w", "h"]
 
     static func rectArea(_ r: [Float]) -> Float {
@@ -352,6 +408,11 @@ private enum MotionGateCheckHelpers {
 
     static func seen(_ s: MotionGateSnap, _ size: (Float, Float)) -> Bool {
         s.op > 0.02 && rectArea(onWindow(s.vis, size)) >= 1.0
+    }
+
+    /// True when a user input (not an `event…` data arrival) landed in `a...b`.
+    static func userInputBetween(_ rec: MotionGateRecording, _ a: Int, _ b: Int) -> Bool {
+        rec.inputs.contains { $0.0 >= a && $0.0 <= b && !$0.1.hasPrefix("event") }
     }
 
     static func edge(_ s: MotionGateSnap, _ axis: Int) -> Float {
@@ -504,9 +565,11 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
         }
     }
 
+    let paired = MotionGateHandovers.check(rec, out: &out)
     var left: [Int: [(Int, MotionGateSnap)]] = [:]
     for k in deaths.keys.sorted() {
         for i in outermost(deaths[k]!) {
+            if paired.deaths.contains(MotionGateHandovers.FrameTrack(frame: k, track: i)) { continue }
             guard let last = tr[i].at(k - 1) else { continue }
             if !MotionGateCheckHelpers.seen(last, size) ||
                 MotionGateCheckHelpers.rectArea(last.vis) < 16.0 ||
@@ -547,6 +610,7 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
 
     for k in births.keys.sorted() {
         for i in outermost(births[k]!) {
+            if paired.births.contains(MotionGateHandovers.FrameTrack(frame: k, track: i)) { continue }
             let t = tr[i]
             guard let first = t.at(k) else { continue }
             if first.op < motionGateRule("pop-in") ||
@@ -644,8 +708,8 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
             func clipped(_ j: Int) -> Bool {
                 MotionGateCheckHelpers.rectArea(MotionGateCheckHelpers.onWindow(fs[j].1.vis, size)) + 1.0 < MotionGateCheckHelpers.rectArea(fs[j].1.rect)
             }
-            func quiet(_ j: Int) -> Bool {
-                (fs[j].1.flags & (MotionGateSnapFlags.live | MotionGateSnapFlags.virtual)) != 0 ||
+            func hidden(_ j: Int) -> Bool {
+                (fs[j].1.flags & MotionGateSnapFlags.virtual) != 0 ||
                 !MotionGateCheckHelpers.seen(fs[j].1, size) ||
                 fs[j].1.op < motionGateRule("faint")
             }
@@ -657,18 +721,20 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
             for j in 1..<fs.count {
                 guard let step = d[j - 1] else { continue }
                 let k = fs[j].0
-                if k <= rec.start || quiet(j) || quiet(j - 1) || ((fs[j].1.flags & MotionGateSnapFlags.growing) != 0 && axis == 3) {
+                if k <= rec.start || hidden(j) || hidden(j - 1) || ((fs[j].1.flags & MotionGateSnapFlags.growing) != 0 && axis == 3) {
                     continue
                 }
+                let live = ((fs[j].1.flags | fs[j - 1].1.flags) & MotionGateSnapFlags.live) != 0
                 let scrolling = ((fs[j].1.flags | fs[j - 1].1.flags) & MotionGateSnapFlags.scrolling) != 0
-                let before = j >= 2 ? (d[j - 2] ?? 0.0) : 0.0
+                let prevStep: Float? = j >= 2 ? d[j - 2] : nil
+                let before = prevStep ?? 0.0
                 let after = j < d.count ? (d[j] ?? 0.0) : 0.0
                 let name = motionGateShort(t.path)
                 func riders(_ entering: Bool) -> Int {
                     (clipped(j) || clipped(j - 1)) ? carried(i, k, axis, step, entering: entering) : 0
                 }
 
-                if abs(step) >= motionGateRule("jump") && abs(before) < 0.5 && abs(after) < 0.5 {
+                if !live && abs(step) >= motionGateRule("jump") && abs(before) < 0.5 && abs(after) < 0.5 {
                     let cut = axis < 2 && inputBetween(k - 1, k) && abs(MotionGateCheckHelpers.ownEdge(fs[j].1, axis) - MotionGateCheckHelpers.ownEdge(fs[j - 1].1, axis)) < 0.25
                     if (scrolling && inputBetween(k - 1, k)) || cut || riding(i, k, axis, step) || pushed(i, k, axis, step) || grew(k) {
                         continue
@@ -685,7 +751,22 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
                         frame: k,
                         detail: String(format: "%@ %.1f → %.1f (%+.1f pt) in one frame%@", MotionGateCheckHelpers.axes[axis], MotionGateCheckHelpers.edge(fs[j - 1].1, axis), MotionGateCheckHelpers.edge(fs[j].1, axis), step, extra)
                     )))
-                } else if !scrolling && abs(step - before) > motionGateRule("jerk") && abs(before) >= 0.5 && abs(step) >= 0.5 {
+                } else if abs(step) >= motionGateRule("step-snap")
+                    && (prevStep.map { abs($0) < 0.5 } ?? false)
+                    && abs(after) >= 0.5
+                    && (after * step <= 0.0 || abs(after) <= abs(step) * 0.75)
+                    && !MotionGateCheckHelpers.userInputBetween(rec, k - 1, k)
+                    && !(k < rec.instant.count && rec.instant[k])
+                    && !(t.paintAt(k)?.instant ?? false) {
+                    if riding(i, k, axis, step) || grew(k) { continue }
+                    if abs(vd(j)) < motionGateRule("step-snap") && riders(true) == 0 { continue }
+                    geo.append((i, MotionGateFinding(
+                        kind: "step-snap",
+                        element: name,
+                        frame: k,
+                        detail: String(format: "%@ %.1f → %.1f (%+.1f pt) from rest, then %+.1f pt", MotionGateCheckHelpers.axes[axis], MotionGateCheckHelpers.edge(fs[j - 1].1, axis), MotionGateCheckHelpers.edge(fs[j].1, axis), step, after)
+                    )))
+                } else if !live && !scrolling && abs(step - before) > motionGateRule("jerk") && abs(before) >= 0.5 && abs(step) >= 0.5 {
                     if riding(i, k, axis, step) { continue }
                     if j >= 2 && abs(vd(j) - vd(j - 1)) <= motionGateRule("jerk") && riders(false) == 0 { continue }
                     geo.append((i, MotionGateFinding(
@@ -864,9 +945,11 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
         }
     }
 
+    MotionGateExcursion.check(rec, loops: loops, out: &geo)
+
     // Deduplicate child riding parent
     struct RepKey: Hashable { let i: Int; let kind: String; let frame: Int }
-    let parentDupKinds: Set<String> = ["reversal", "overshoot", "jiggle", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"]
+    let parentDupKinds: Set<String> = ["reversal", "overshoot", "jiggle", "excursion", "step-snap", "flicker", "jerk", "fade-snap", "snap", "flash", "changes-twice"]
     let reported = Set(geo.map { RepKey(i: $0.0, kind: $0.1.kind, frame: $0.1.frame) })
     for (i, f) in geo {
         var p = tr[i].parent
@@ -948,6 +1031,10 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
 
     MotionGateLoops.checkJumps(rec, out: &out)
     MotionGateCommits.scrollCommits(rec, out: &out)
+    MotionGateScroll.check(rec, out: &out)
+    MotionGateScroll.unpinned(rec, out: &out)
+    MotionGateOverlap.check(rec, out: &out)
+    MotionGateTransientDwell.transientDwell(rec, loops: loops, parents: parents, out: &out)
     MotionGateKicks.kicks(rec, loops: loops, out: &out)
 
     // Remount
@@ -996,37 +1083,6 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
                 frame: k,
                 detail: "\"\(String(words.prefix(40)))\" leaves as a copy mounts at \(motionGateShort(copy.path))"
             ))
-        }
-    }
-
-    // Unpinned
-    func touched(_ a: Int, _ b: Int) -> Bool {
-        rec.inputs.contains { $0.0 >= a && $0.0 <= b && !$0.1.hasPrefix("event") }
-    }
-    for t in tr {
-        guard let pIdx = t.parent else { continue }
-        let parent = tr[pIdx]
-        var pinned: Int? = nil
-        for (k, s) in t.frames {
-            let viewport = parent.at(k).map { v in (0..<4).allSatisfy { abs(v.rect[$0] - s.vis[$0]) < 0.5 } } ?? false
-            if !viewport || s.rect[3] <= s.vis[3] + 1.0 {
-                pinned = nil
-                continue
-            }
-            let below = s.rect[1] + s.rect[3] - (s.vis[1] + s.vis[3])
-            if abs(below) < 0.5 {
-                pinned = k
-                continue
-            }
-            if let p = pinned, k > rec.start && below >= motionGateRule("unpinned") && !touched(p, k) {
-                out.append(MotionGateFinding(
-                    kind: "unpinned",
-                    element: motionGateShort(t.path),
-                    frame: k,
-                    detail: String(format: "its end, pinned at frame %d, is %.1f pt below the viewport", p, below)
-                ))
-                pinned = nil
-            }
         }
     }
 
@@ -1082,7 +1138,7 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
     }
 
     // Load swap suppression
-    let loadKinds: Set<String> = ["pop-in", "pop-out", "jump", "offset-jump", "appear-then-jump", "fade-snap"]
+    let loadKinds: Set<String> = ["pop-in", "pop-out", "jump", "step-snap", "offset-jump", "appear-then-jump", "fade-snap"]
     out.removeAll { f in
         loadKinds.contains(f.kind) && rec.loads.contains(where: { f.frame >= $0 && f.frame <= $0 + 2 })
     }
@@ -1095,7 +1151,7 @@ public func motionGateCheck(_ rec: MotionGateRecording) -> [MotionGateFinding] {
 
 // MARK: - Sub-Checkers (`loops`, `kicks`, `commits`, `painted`, `regions`)
 
-private enum MotionGateLoops {
+internal enum MotionGateLoops {
     static func playsOut(_ t: MotionGateTrack) -> Bool {
         guard t.frames.count >= 2 else { return false }
         for idx in 1..<t.frames.count {
@@ -1114,7 +1170,7 @@ private enum MotionGateLoops {
         }
         let wraps = steps.contains { $0.1.1 < $0.0.1 - 0.5 }
         let toEnd = (ph.last.map { $0.0 + 1 == n } ?? false) && (steps.last.map { $0.1.1 != $0.0.1 } ?? false)
-        return (wraps || toEnd) && !playsOut(t)
+        return wraps || (toEnd && !playsOut(t))
     }
 
     static func findLoops(_ rec: MotionGateRecording) -> Set<Int> {
@@ -1339,11 +1395,14 @@ private enum MotionGatePainted {
     static func intentFor(_ kind: String) -> MotionIntent {
         switch kind {
         case "overshoot": return .overshoot
+        case "excursion": return .bounce
         case "reversal": return [.recoil, .jiggle]
         case "jiggle": return .jiggle
         case "jerk", "stop-start": return .impulse
+        case "step-snap": return [.step, .impulse]
         case "jump", "appear-then-jump", "offset-jump", "changes-twice": return .step
         case "pop-in", "pop-out", "cut-exit", "fade-snap", "text-swap": return .cut
+        case "transient-dwell": return [.pulse, .cut]
         case "flicker", "flash": return .pulse
         case "snap": return [.step, .cut]
         default: return .none
@@ -1413,7 +1472,7 @@ private enum MotionGatePainted {
                     return max(one(k), one(k - 1))
                 }
                 func pointerChanged(_ a: Int, _ b: Int) -> Bool {
-                    guard ch.name == "fill" || ch.name == "text-color", max(a, 1) <= b else { return false }
+                    guard (ch.name == "fill" || ch.name == "border" || ch.name == "gradient" || ch.name == "text-color"), max(a, 1) <= b else { return false }
                     return (max(a, 1)...b).contains { j in
                         guard let cur = at[j], let prev = at[j - 1] else { return false }
                         return cur.1.pointer != prev.1.pointer
@@ -1536,7 +1595,7 @@ private enum MotionGateRegions {
 
     static func paintedDiffers(_ t: MotionGateTrack, _ k: Int) -> Bool {
         guard let a = t.paintAt(k - 1), let b = t.paintAt(k) else { return false }
-        return a.colors != b.colors || a.sizes != b.sizes || a.gradientEnd != b.gradientEnd || a.effect != b.effect ||
+        return a.colors != b.colors || a.sizes != b.sizes || a.corners != b.corners || a.gradientEnd != b.gradientEnd || a.effect != b.effect ||
             a.image?.0 != b.image?.0 || a.image?.1 != b.image?.1
     }
 
@@ -1558,6 +1617,7 @@ private enum MotionGateRegions {
                 }
             }
         }
+        var overlapCache: [[Float]]? = nil
         for (i, t) in rec.tracks.enumerated() {
             let pp = k >= 2 ? t.at(k - 2) : nil
             let p = t.at(k - 1)
@@ -1590,7 +1650,40 @@ private enum MotionGateRegions {
             let travelling = d1 > 0.25 && around > 0.25 && d1 <= 3.0 * around + 2.0
             let words = (t.words + t.edits).contains { $0.0 + 1 >= k && $0.0 <= k + 1 }
             let live = shown.contains { ($0.flags & MotionGateSnapFlags.live) != 0 }
-            if travelling || words || live || loops.contains(i) { span(bitBlocked) }
+            if travelling || live || loops.contains(i) {
+                span(bitBlocked)
+            } else if words {
+                // Only veto cells under word changes that are not overlapped by two distinct leaves.
+                let overlap: [[Float]]
+                if let cached = overlapCache {
+                    overlap = cached
+                } else {
+                    let computed = MotionGateOverlap.overlapRects(rec, frame: k)
+                    overlapCache = computed
+                    overlap = computed
+                }
+                for s in [p, c, nx].compactMap({ $0 }) {
+                    if s.vis[2] <= 0.0 && s.vis[3] <= 0.0 { continue }
+                    let wp = pad + cell
+                    let x0 = max(0, Int(floor((s.vis[0] - wp) / cell)))
+                    let y0 = max(0, Int(floor((s.vis[1] - wp) / cell)))
+                    let x1 = min(w, max(0, Int(ceil((s.vis[0] + s.vis[2] + wp) / cell))))
+                    let y1 = min(h, max(0, Int(ceil((s.vis[1] + s.vis[3] + wp) / cell))))
+                    if y0 < y1 && x0 < x1 {
+                        for y in y0..<y1 {
+                            for x in x0..<x1 {
+                                let cellRect: [Float] = [Float(x) * cell, Float(y) * cell, cell, cell]
+                                let hitsOverlap = overlap.contains { o in
+                                    MotionGateCheckHelpers.rectArea(MotionGateCheckHelpers.meet(o, cellRect)) > 0.0
+                                }
+                                if !hitsOverlap {
+                                    mark(cellRect, 0.0, bitBlocked)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if MotionGatePainted.marked(t, frame: k, kind: "flash") { span(bitPulse) }
             if MotionGatePainted.marked(t, frame: k, kind: "snap") { span(bitCut) }
             if MotionGatePainted.marked(t, frame: k, kind: "changes-twice") { span(bitStep) }
@@ -1716,7 +1809,7 @@ private enum MotionGateRegions {
         let kinds: Set<String>
         switch kind {
         case "flash": kinds = ["flash", "flicker"]
-        case "snap": kinds = ["snap", "fade-snap", "pop-in", "pop-out", "cut-exit", "jump", "offset-jump", "appear-then-jump", "text-swap"]
+        case "snap": kinds = ["snap", "fade-snap", "pop-in", "pop-out", "cut-exit", "jump", "step-snap", "offset-jump", "appear-then-jump", "text-swap"]
         default: kinds = ["changes-twice", "stop-start"]
         }
         return found.contains { f in

@@ -78,7 +78,25 @@ public struct MotionGatePaint: Sendable, Equatable {
     public static let sShadow = 4
 
     public var colors: [Color]
-    public var sizes: [Float]
+    public var sizes: [Float] {
+        didSet {
+            if !cornersExplicit && sizes.count > Self.sRadius && oldValue.count > Self.sRadius && sizes[Self.sRadius] != oldValue[Self.sRadius] {
+                let r = sizes[Self.sRadius]
+                _corners = [r, r, r, r]
+            }
+        }
+    }
+    private var _corners: [Float]
+    internal var cornersExplicit: Bool = false
+    /// All four presented corner radii, in points `[TL, TR, BR, BL]`, so a single joined corner
+    /// snapping is caught even when the leading corner stays put.
+    public var corners: [Float] {
+        get { _corners }
+        set {
+            cornersExplicit = true
+            _corners = newValue.count == 4 ? newValue : Array((newValue + [0, 0, 0, 0]).prefix(4))
+        }
+    }
     public var gradientEnd: Color
     public var effect: SIMD4<Float>?
     public var image: (UInt64, UInt64)?
@@ -91,6 +109,7 @@ public struct MotionGatePaint: Sendable, Equatable {
     public init(
         colors: [Color] = Array(repeating: .transparent, count: MotionGatePaint.colorCount),
         sizes: [Float] = Array(repeating: 0, count: MotionGatePaint.sizeCount),
+        corners: [Float]? = nil,
         gradientEnd: Color = .transparent,
         effect: SIMD4<Float>? = nil,
         image: (UInt64, UInt64)? = nil,
@@ -101,7 +120,16 @@ public struct MotionGatePaint: Sendable, Equatable {
         pointer: SIMD2<Float> = .zero
     ) {
         self.colors = colors.count == Self.colorCount ? colors : Array((colors + Array(repeating: .transparent, count: Self.colorCount)).prefix(Self.colorCount))
-        self.sizes = sizes.count == Self.sizeCount ? sizes : Array((sizes + Array(repeating: 0, count: Self.sizeCount)).prefix(Self.sizeCount))
+        let normSizes = sizes.count == Self.sizeCount ? sizes : Array((sizes + Array(repeating: 0, count: Self.sizeCount)).prefix(Self.sizeCount))
+        self.sizes = normSizes
+        if let corners {
+            self._corners = corners.count == 4 ? corners : Array((corners + [0, 0, 0, 0]).prefix(4))
+            self.cornersExplicit = true
+        } else {
+            let r = normSizes[Self.sRadius]
+            self._corners = [r, r, r, r]
+            self.cornersExplicit = false
+        }
         self.gradientEnd = gradientEnd
         self.effect = effect
         self.image = image
@@ -115,6 +143,7 @@ public struct MotionGatePaint: Sendable, Equatable {
     public static func == (lhs: MotionGatePaint, rhs: MotionGatePaint) -> Bool {
         lhs.colors == rhs.colors &&
         lhs.sizes == rhs.sizes &&
+        lhs.corners == rhs.corners &&
         lhs.gradientEnd == rhs.gradientEnd &&
         lhs.effect == rhs.effect &&
         lhs.image?.0 == rhs.image?.0 &&
@@ -139,6 +168,15 @@ public struct MotionGatePaint: Sendable, Equatable {
         (colors[Self.cBorder].a > 0.02 && sizes[Self.sBorder] > 0.0) ||
         colors[Self.cGradient].a > 0.02 ||
         sizes[Self.sBackdrop] > 0.0
+    }
+
+    /// Whether it paints its own box (fill, border, gradient, outline, shadow, backdrop, image or effect).
+    public var paintsBox: Bool {
+        showsCorners ||
+        colors[Self.cOutline].a > 0.02 ||
+        colors[Self.cShadow].a > 0.02 ||
+        image != nil ||
+        effect != nil
     }
 
     public var opaque: Bool {
@@ -255,7 +293,7 @@ public enum MotionGatePaintUtils {
             return ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, (a.2 + b.2) * 0.5, (a.3 + b.3) * 0.5, (a.4 + b.4) * 0.5, (a.5 + b.5) * 0.5)
         }, weight: { _, r in areaWeight(rectArea(r)) }),
         Channel(name: "outline", embed: { labVec($0.colors[MotionGatePaint.cOutline]) }, weight: { _, r in areaWeight(ringArea(r, width: 2.0) * 6.0) }),
-        Channel(name: "radius", embed: { sizeVec($0.sizes[MotionGatePaint.sRadius], unit: 3.0) }, weight: { p, _ in p.showsCorners ? 1.0 : 0.0 }),
+        Channel(name: "radius", embed: { ($0.corners[0] / 3.0, $0.corners[1] / 3.0, $0.corners[2] / 3.0, $0.corners[3] / 3.0, 0.0, 0.0) }, weight: { p, r in (p.showsCorners && rectArea(r) >= 16.0) ? 1.0 : 0.0 }),
         Channel(name: "border-width", embed: { sizeVec($0.sizes[MotionGatePaint.sBorder], unit: 1.0) }, weight: { p, _ in p.colors[MotionGatePaint.cBorder].a > 0.05 ? 1.0 : 0.0 }),
         Channel(name: "blur", embed: { sizeVec($0.sizes[MotionGatePaint.sBlur], unit: 2.0) }, weight: { _, _ in 1.0 }),
         Channel(name: "backdrop-blur", embed: { sizeVec($0.sizes[MotionGatePaint.sBackdrop], unit: 4.0) }, weight: { _, _ in 1.0 }),
@@ -303,7 +341,13 @@ public enum MotionGatePaintUtils {
             return c.hex()
         }
         switch channel {
-        case "radius": return String(format: "%.1f", p.sizes[MotionGatePaint.sRadius])
+        case "radius":
+            let c = p.corners
+            if abs(c[0] - c[1]) < 0.05 && abs(c[0] - c[2]) < 0.05 && abs(c[0] - c[3]) < 0.05 {
+                return String(format: "%.1f", c[0])
+            } else {
+                return String(format: "[%.1f %.1f %.1f %.1f]", c[0], c[1], c[2], c[3])
+            }
         case "border-width": return String(format: "%.1f", p.sizes[MotionGatePaint.sBorder])
         case "blur": return String(format: "%.1f", p.sizes[MotionGatePaint.sBlur])
         case "backdrop-blur": return String(format: "%.1f", p.sizes[MotionGatePaint.sBackdrop])

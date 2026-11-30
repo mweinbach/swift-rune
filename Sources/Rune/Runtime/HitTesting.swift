@@ -1,24 +1,66 @@
 import Foundation
 
-/// An element found by `Runtime.elementAt` / `elementAtWith` / `elementAtIn`.
-/// Matches `crates/rune/src/runtime/elements.rs` `Picked`.
+/// An element found by `Runtime.elementAt` / `elementsAt` / `elementAtWith` / `elementAtIn`.
+/// Matches `crates/rune/src/runtime/pick.rs` `Picked`.
+/// `Equatable` compares element identity (`path` and `key`), ignoring geometry and attached data.
 public struct Picked: Sendable, Equatable {
     public let path: String
     public let key: String?
+    internal let rectValue: [Float]
+    internal let localPoint: [Float]
+    /// `El.data` values from the picked element up to the root, nearest first.
+    internal let dataChain: [any Sendable]
 
-    public init(path: String, key: String?) {
+    public init(
+        path: String,
+        key: String?,
+        rect: [Float] = [0, 0, 0, 0],
+        local: [Float] = [0, 0],
+        dataChain: [any Sendable] = []
+    ) {
         self.path = path
         self.key = key
+        self.rectValue = rect
+        self.localPoint = local
+        self.dataChain = dataChain
+    }
+
+    public static func == (lhs: Picked, rhs: Picked) -> Bool {
+        lhs.path == rhs.path && lhs.key == rhs.key
+    }
+
+    /// The picked element's drawn `[x, y, w, h]` rect in window points (`Picked::rect`).
+    public func rect() -> [Float] {
+        rectValue
+    }
+
+    /// The queried point in this element's unscaled local coordinates `[x, y]` (`Picked::local`).
+    public func local() -> [Float] {
+        localPoint
+    }
+
+    /// Nearest `El.data(_:)` value of type `T` on the picked element or any ancestor (`Picked::data`).
+    public func data<T: Sendable>(as type: T.Type = T.self) -> T? {
+        for item in dataChain {
+            if let typed = item as? T {
+                return typed
+            }
+        }
+        return nil
     }
 }
 
-/// Options for `Runtime.elementAtWith` and `Runtime.containsWith`.
-/// Matches `crates/rune/src/runtime/elements.rs` `Pick`.
+/// Options for `Runtime.elementAtWith`, `elementsAtWith`, and `containsWith`.
+/// Matches `crates/rune/src/runtime/pick.rs` `Pick`.
 public struct Pick: Sendable, Equatable {
     public var includeTransparent: Bool
+    public var onlyInteractive: Bool
+    public var onlyDropTargets: Bool
 
-    public init(transparent: Bool = false) {
+    public init(transparent: Bool = false, interactive: Bool = false, dropTargets: Bool = false) {
         self.includeTransparent = transparent
+        self.onlyInteractive = interactive
+        self.onlyDropTargets = dropTargets
     }
 
     public static var `default`: Pick { Pick() }
@@ -27,6 +69,20 @@ public struct Pick: Sendable, Equatable {
     public func transparent(_ on: Bool = true) -> Self {
         var copy = self
         copy.includeTransparent = on
+        return copy
+    }
+
+    /// Only find interactive hit targets (`Pick::interactive`).
+    public func interactive(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.onlyInteractive = on
+        return copy
+    }
+
+    /// Only find drop targets (`Pick::drop_targets`).
+    public func dropTargets(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.onlyDropTargets = on
         return copy
     }
 }

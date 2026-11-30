@@ -106,12 +106,13 @@ internal final class NativeWindowTrace {
     #endif
 
     func submitted(_ runtime: any NativeTraceRuntime, at time: Double, started: Double,
-                   target: Double?, sequence: UInt64?, continuous: Bool) {
+                   target: Double?, sequence: UInt64?, continuous: Bool, hz: Double? = nil) {
         guard let writer, !closed, !reachedLimit else { return }
         // A user event can restart animation after a long idle. The previous frame's
         // request determines whether the gap leading into this submit is cadence.
         let timing = TraceFrameTiming(targetMs: target.map { ($0 - start) * 1000 },
-                                      drawable: sequence, continuous: previousRequestedFrame || keepsDrawing)
+                                      drawable: sequence, continuous: previousRequestedFrame || keepsDrawing,
+                                      hz: hz)
         previousRequestedFrame = continuous
         runtime.writeNativeTrace(writer, tMs: (time - start) * 1000,
                                  cpuMs: (time - started) * 1000, timing: timing)

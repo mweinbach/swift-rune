@@ -262,9 +262,10 @@ internal extension Runtime {
 
     /// Syncs `el.looping` specs after `scene.commit` using `LoopClock`'s per-node animation lead time.
     /// `cut` (`settleAll`) only finishes finite sequences; periodic loops preserve phase across commits and settles.
-    func syncMotionLoops(specs: [(id: NodeId, spec: LoopSpec)], at _: Double, cut: Bool) {
+    func syncMotionLoops(specs: [(id: NodeId, spec: LoopSpec)], times: [NodeId: UInt32] = [:], at _: Double, cut: Bool) {
         loopRuntime.sync(
             specs: specs,
+            times: times,
             startFor: { elSliceRenderState.loopCatchUp.loopStart(id: $0, scene: scene) },
             sceneContains: { scene.contains($0) },
             reducedMotion: reducedMotion,

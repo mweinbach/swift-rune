@@ -829,6 +829,7 @@ public enum DesktopInputKind: Equatable, Sendable {
     case fling(vx: Float, vy: Float)
     case keyDown(KeyEvent)
     case fileDrop(FileDropPhase)
+    case pointerMotion(dx: Float, dy: Float)
 
     public var isDown: Bool {
         if case .down = self { return true }
@@ -853,6 +854,7 @@ public enum DesktopInputKind: Equatable, Sendable {
         case .fling: return "Fling"
         case .keyDown: return "Key"
         case .fileDrop: return "Files"
+        case .pointerMotion: return "PointerMotion"
         }
     }
 }
@@ -880,6 +882,12 @@ public protocol DesktopMember: AnyObject {
     func reopenCandidate() -> DesktopReopenCandidate
     func runReopenHook(hasVisibleWindows: Bool) -> Bool
     func reopen() -> DesktopChanges
+    func runPowerHook(_ event: PowerEvent)
+    func closeRequested()
+    func quitRequested() -> QuitResponse?
+    func isFileDialogOpen() -> Bool
+    func resolveFileDialog(_ url: URL?) throws
+    func resolveFileDialogFiles(_ urls: [URL]?) throws
     func backdropDark() -> Bool?
     func treeJSON(at t: Double) -> [String: Any]
     func renderFrame(scale: Float) -> Frame?
@@ -887,6 +895,12 @@ public protocol DesktopMember: AnyObject {
 
 public extension DesktopMember {
     func resizeBy(dw: Float, dh: Float) {}
+    func runPowerHook(_ event: PowerEvent) {}
+    func closeRequested() {}
+    func quitRequested() -> QuitResponse? { nil }
+    func isFileDialogOpen() -> Bool { false }
+    func resolveFileDialog(_ url: URL?) throws {}
+    func resolveFileDialogFiles(_ urls: [URL]?) throws {}
 }
 
 private protocol DesktopCaptureWindow: AnyObject {
@@ -938,9 +952,15 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     private let appShared: AppShared<State>?
     private var shortcutGuard: ShortcutGuard?
     private let onCloseHook: ((inout State, inout Tx) -> Bool)?
+    private let onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)?
+    private let onQuitRequestHook: ((inout State, inout Tx) -> QuitResponse)?
+    private let onPowerHook: ((inout State, PowerEvent, inout Tx) -> Void)?
     private let onReopenHook: ((inout State, Bool, inout Tx) -> Bool)?
     private let waker: Waker
     private let sharedWakeFlag: DesktopWakeFlag
+    public var resizeAnchor: ResizeAnchor
+    public var sizeLimits: ((Float, Float), (Float, Float)?)
+    private var visibleWorkArea: [Float] = [0, 0, 1920, 1080]
 
     public init(
         key: String = "main",
@@ -1019,7 +1039,12 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             self.shortcutGuard = ShortcutGuard.attach(shared: appShared, wake: w, headless: true)
         }
         self.onCloseHook = rt.onClose
+        self.onCloseRequestHook = spec.onCloseRequest
+        self.onQuitRequestHook = spec.onQuitRequest
+        self.onPowerHook = spec.onPower
         self.onReopenHook = rt.onReopen
+        self.resizeAnchor = spec.options.resizeAnchor
+        self.sizeLimits = spec.options.sizeLimits(appMin: spec.appSpec.minSize.map { ($0.x, $0.y) })
         self.keepRunning = spec.keepRunning
         self.isPanel = spec.macosWindow.nonactivatingPanel || spec.macosWindow.launcher
         self.isMain = isMain
@@ -1067,7 +1092,14 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     }
 
     public func start(desktop: VirtualDesktop) {
-        let f = desktop.openAt(position: position, size: (frame[2], frame[3]))
+        let display = desktop.displayAt(position)
+        visibleWorkArea = display.frame.map(Float.init)
+        var targetH = frame[3]
+        if runtime.fitHeight {
+            let clamped = WindowFrame.clampSize((frame[2], runtime.contentHeight() * runtime.zoom()), min: sizeLimits.0, max: sizeLimits.1)
+            targetH = clamped.1
+        }
+        let f = desktop.openAt(position: position, size: (frame[2], targetH))
         frame = f
         runtime.viewport = Vec2(f[2], f[3])
         _ = runtime.setWindowOrigin(Vec2(f[0], f[1]))
@@ -1181,19 +1213,68 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         applyFitOrResize()
     }
 
+    public static func anchoredFrame(
+        from current: [Float],
+        toSize nextSize: (Float, Float),
+        anchor: ResizeAnchor,
+        scale: Float
+    ) -> [Float] {
+        guard current.count == 4 else { return [0, 0, nextSize.0, nextSize.1] }
+        let dw = nextSize.0 - current[2]
+        let dh = nextSize.1 - current[3]
+        let dx: Float
+        switch anchor {
+        case .topLeft, .left, .bottomLeft: dx = 0
+        case .top, .center, .bottom: dx = -dw * 0.5
+        case .topRight, .right, .bottomRight: dx = -dw
+        }
+        let dy: Float
+        switch anchor {
+        case .topLeft, .top, .topRight: dy = 0
+        case .left, .center, .right: dy = -dh * 0.5
+        case .bottomLeft, .bottom, .bottomRight: dy = -dh
+        }
+        let raw = [current[0] + dx, current[1] + dy, nextSize.0, nextSize.1]
+        guard scale > 0 else { return raw }
+        func snap(_ v: Float) -> Float { (v * scale).rounded() / scale }
+        let snappedW = max(1.0, snap(raw[2]))
+        let snappedH = max(1.0, snap(raw[3]))
+        let snappedX: Float
+        switch anchor {
+        case .topRight, .right, .bottomRight:
+            snappedX = snap(current[0] + current[2]) - snappedW
+        case .top, .center, .bottom:
+            snappedX = snap(current[0] + current[2] * 0.5 - snappedW * 0.5)
+        case .topLeft, .left, .bottomLeft:
+            snappedX = snap(raw[0])
+        }
+        let snappedY: Float
+        switch anchor {
+        case .bottomLeft, .bottom, .bottomRight:
+            snappedY = snap(current[1] + current[3]) - snappedH
+        case .left, .center, .right:
+            snappedY = snap(current[1] + current[3] * 0.5 - snappedH * 0.5)
+        case .topLeft, .top, .topRight:
+            snappedY = snap(raw[1])
+        }
+        return [snappedX, snappedY, snappedW, snappedH]
+    }
+
     private func applyFitOrResize() {
         let scale = runtime.windowScale()
         if let req = runtime.takeWindowFrameRequest(), let reqSize = req.size {
-            let nextW = max(1, reqSize.0)
-            let nextH = max(1, reqSize.1)
-            frame[2] = nextW
-            frame[3] = nextH
-            runtime.setWindowViewport(Vec2(nextW, nextH), pixelScale: scale)
+            let clamped = WindowFrame.clampSize(reqSize, min: sizeLimits.0, max: sizeLimits.1)
+            let next = Self.anchoredFrame(from: frame, toSize: clamped, anchor: resizeAnchor, scale: scale)
+            frame = next
+            runtime.setWindowViewport(Vec2(next[2], next[3]), pixelScale: scale)
+            _ = runtime.setWindowOrigin(Vec2(next[0], next[1]))
         } else if runtime.fitHeight {
-            let fittedH = max(1, runtime.contentHeight() * runtime.zoom())
-            if abs(fittedH - frame[3]) > 0.5 {
-                frame[3] = fittedH
-                runtime.setWindowViewport(Vec2(frame[2], fittedH), pixelScale: scale)
+            let clamped = WindowFrame.clampSize((frame[2], runtime.contentHeight() * runtime.zoom()), min: sizeLimits.0, max: sizeLimits.1)
+            if abs(clamped.1 - frame[3]) > 0.5 {
+                let next = Self.anchoredFrame(from: frame, toSize: clamped, anchor: resizeAnchor, scale: scale)
+                frame = next
+                runtime.setWindowViewport(Vec2(next[2], next[3]), pixelScale: scale)
+                _ = runtime.setWindowOrigin(Vec2(next[0], next[1]))
             }
         }
     }
@@ -1253,6 +1334,21 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             _ = runtime.keyDown(ev, at: currentTime)
         case .fileDrop(let phase):
             runtime.fileDrop(phase, at: currentTime)
+        case let .pointerMotion(dx, dy):
+            let targetIdx: Int? = {
+                if let p = runtime.pressedPath, let i = runtime.nodeByPath[p], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
+                    return i
+                }
+                if let f = runtime.focusedPath, let i = runtime.nodeByPath[f], runtime.flatNodes[i].el.handlers.pointerLockHandler != nil {
+                    return i
+                }
+                return runtime.flatNodes.firstIndex(where: { $0.el.handlers.pointerLockHandler != nil })
+            }()
+            if let targetIdx, let handler = runtime.flatNodes[targetIdx].el.handlers.pointerLockHandler {
+                runtime.update(at: currentTime) { state, tx in
+                    handler(&state, Vec2(dx, dy), &tx)
+                }
+            }
         }
     }
 
@@ -1295,12 +1391,46 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         return DesktopChanges(front: true, keys: true)
     }
 
+    public func runPowerHook(_ event: PowerEvent) {
+        guard !life.isFinished, let hook = onPowerHook else { return }
+        runtime.update(at: currentTime) { state, tx in hook(&state, event, &tx) }
+    }
+
+    public func closeRequested() {
+        guard life.closes(keepRunning: keepRunning, headless: true) else { return }
+        if let hook = onCloseRequestHook {
+            var decision: CloseResponse = .close
+            runtime.update(at: currentTime) { state, tx in decision = hook(&state, &tx) }
+            guard decision == .close else { return }
+        }
+        close()
+    }
+
+    public func quitRequested() -> QuitResponse? {
+        guard !life.isFinished, let hook = onQuitRequestHook else { return nil }
+        var decision: QuitResponse = .quit
+        runtime.update(at: currentTime) { state, tx in decision = hook(&state, &tx) }
+        return decision
+    }
+
+    public func isFileDialogOpen() -> Bool {
+        runtime.fileDialogJSON() != nil
+    }
+
+    public func resolveFileDialog(_ url: URL?) throws {
+        try runtime.resolveFileDialog(url)
+    }
+
+    public func resolveFileDialogFiles(_ urls: [URL]?) throws {
+        try runtime.resolveFileDialog(urls?.first)
+    }
+
     public func backdropDark() -> Bool? {
         runtime.backdropDark() ?? runtime.systemDark
     }
 
     public func treeJSON(at t: Double) -> [String: Any] {
-        runtime.treeJSON(realTime: t)
+        runtime.enrichedTreeJSON(realTime: t, applyHook: false)
     }
 
     public func renderFrame(scale: Float) -> Frame? {
@@ -1650,16 +1780,31 @@ public final class VirtualDesk {
             }
         }
 
-        let endTime: Double
-        if let expr = args.atMarkExpr {
-            endTime = try ToolingArgs.resolveMarkTime(expr, marks: markTimes)
-        } else if let atMark = args.atMark {
-            endTime = max(0.0, (markTimes[atMark.name] ?? 0.0) + atMark.offset)
-        } else if let at = args.atTime {
-            endTime = max(0.0, at)
-        } else {
-            endTime = max(0.0, sortedSteps.last?.t ?? 0.0)
+        let treeFrames: [(frame: Int, index: Int)] = try args.treeAt.enumerated().map { idx, specTime in
+            let t: Double
+            switch specTime {
+            case .seconds(let sec):
+                t = sec
+            case .mark(let expr):
+                t = try ToolingArgs.resolveMarkTime(expr, marks: markTimes)
+            }
+            return (frame: max(0, Int((t * fps).rounded())), index: idx)
         }
+
+        let snapTime: Double
+        if let expr = args.atMarkExpr {
+            snapTime = try ToolingArgs.resolveMarkTime(expr, marks: markTimes)
+        } else if let atMark = args.atMark {
+            snapTime = max(0.0, (markTimes[atMark.name] ?? 0.0) + atMark.offset)
+        } else if let at = args.atTime {
+            snapTime = max(0.0, at)
+        } else {
+            snapTime = max(0.0, sortedSteps.last?.t ?? 0.0)
+        }
+        let snapFrame = snapTime > 0 ? max(1, Int(ceil(snapTime * fps - 1e-9))) : 0
+        let maxTreeFrame = treeFrames.map(\.frame).max() ?? 0
+        let stepCount = max(snapFrame, maxTreeFrame)
+        let endTime = max(snapTime, Double(stepCount) / fps)
 
         // Initial t = 0.0 drain & render before any t > 0 script events.
         desk.drain(desktop: desktop, t: 0.0)
@@ -1672,6 +1817,7 @@ public final class VirtualDesk {
 
         var stepIdx = 0
         var lastDown: (Float, Float) = (0, 0)
+        var dragTarget: (Float, Float)? = nil
         func resolvePoint(_ step: ScriptStep) throws -> (Float, Float) {
             switch step.position {
             case .xy(let x, let y):
@@ -1681,6 +1827,18 @@ public final class VirtualDesk {
                     throw ToolingError.invalidArgument("script: no element with key \"\(k)\" in a visible window")
                 }
                 return pt
+            case let .toward(k, fraction):
+                if dragTarget == nil {
+                    guard let pt = desk.find(key: k) else {
+                        throw ToolingError.invalidArgument("script: no element with key \"\(k)\" in a visible window")
+                    }
+                    dragTarget = pt
+                }
+                let target = dragTarget ?? lastDown
+                return (
+                    lastDown.0 + (target.0 - lastDown.0) * fraction,
+                    lastDown.1 + (target.1 - lastDown.1) * fraction
+                )
             case .relative where step.action.usesCurrentPointer:
                 return desk.pointerLocation() ?? (0, 0)
             case .relative(let dx, let dy):
@@ -1688,8 +1846,11 @@ public final class VirtualDesk {
             }
         }
 
+        let selectedIndex = members.firstIndex(where: { $0 === selected }) ?? 0
+
         func applyStep(_ step: ScriptStep, at t: Double) throws {
             desk.drain(desktop: desktop, t: t)
+            if case .down = step.action { dragTarget = nil }
             let pt = try resolvePoint(step)
             switch step.action {
             case .move:
@@ -1698,7 +1859,12 @@ public final class VirtualDesk {
                 lastDown = pt
                 desk.pointerInput(kind: .down(button, mods), at: pt)
             case .up(let button, let mods):
+                dragTarget = nil
                 desk.pointerInput(kind: .up(button, mods), at: pt)
+            case let .pointerMotion(dx, dy):
+                if let k = desk.focus.focusedIndex {
+                    desk.members[k].input(.pointerMotion(dx: dx, dy: dy), at: (0, 0))
+                }
             case let .scroll(dx, dy):
                 desk.pointerInput(kind: .scroll(dx: dx, dy: dy), at: pt)
             case .wheel(let w):
@@ -1716,12 +1882,43 @@ public final class VirtualDesk {
                     desk.members[k].input(.keyDown(ev), at: (0, 0))
                 }
             case .keyUp, .physical, .physicalKey, .shortcut, .paste, .ime,
-                 .resize, .resizeDelta, .mark, .openUrl, .popupPick, .fileDialogAnswer:
+                 .resize, .resizeDelta, .mark, .openUrl, .popupPick, .awaitKey:
                 break
             case .windowFocus(let focused):
                 desk.setActive(focused)
             case .reopen:
                 desk.reopen(accessory: options.accessory, desktop: desktop, t: t)
+            case .power(let ev):
+                for m in desk.members {
+                    m.runPowerHook(ev)
+                }
+            case .closeRequest:
+                let i = desk.focus.keyIndex ?? selectedIndex
+                if desk.members.indices.contains(i) {
+                    desk.members[i].closeRequested()
+                }
+            case .quitRequest:
+                for m in desk.members {
+                    if m.quitRequested() == .defer {
+                        break
+                    }
+                }
+            case .openFiles:
+                throw ToolingError.invalidArgument("script open_files: files open in a single window's run (`--script` without a desktop)")
+            case .fileDialogAnswer(let url):
+                let openIdx = ([desk.focus.keyIndex].compactMap { $0 } + desk.zOrder.reversed())
+                    .first(where: { desk.members[$0].isFileDialogOpen() })
+                let idx = openIdx ?? desk.focus.keyIndex ?? selectedIndex
+                if desk.members.indices.contains(idx) {
+                    try desk.members[idx].resolveFileDialog(url)
+                }
+            case .fileDialogFiles(let urls):
+                let openIdx = ([desk.focus.keyIndex].compactMap { $0 } + desk.zOrder.reversed())
+                    .first(where: { desk.members[$0].isFileDialogOpen() })
+                let idx = openIdx ?? desk.focus.keyIndex ?? selectedIndex
+                if desk.members.indices.contains(idx) {
+                    try desk.members[idx].resolveFileDialogFiles(urls)
+                }
             case .dragFiles(let urls):
                 desk.fileInput(phase: .entered(urls.map { DroppedFile(url: $0) }, at: Vec2(pt.0, pt.1)), at: pt)
             case .dropFiles(let urls):
@@ -1733,11 +1930,37 @@ public final class VirtualDesk {
             desk.catchUp(desktop: desktop, t: t)
         }
 
+        func makeDesktopTreeData(at t: Double) throws -> Data {
+            let windowsTree: [[String: Any]] = members.indices.map { i in
+                let st = desk.stateSnapshot(for: i)
+                return [
+                    "key": desk.members[i].key,
+                    "frame": st.frame,
+                    "visible": st.visible,
+                    "focused": st.focused,
+                ]
+            }
+            var treeObj = selected.treeJSON(at: t)
+            treeObj["windows"] = windowsTree
+            applyTreeHook(&treeObj)
+            return try JSONSerialization.data(withJSONObject: treeObj, options: [.sortedKeys, .prettyPrinted])
+        }
+
+        func writeDesktopTree(_ data: Data, to path: String) throws {
+            let treeURL = URL(fileURLWithPath: path)
+            let dir = treeURL.deletingLastPathComponent()
+            if !dir.path.isEmpty {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try data.write(to: treeURL, options: .runeOutput)
+        }
+
         var windowFrames: [HeadlessWindowFrame] = []
-        let stepCount = endTime > 0 ? max(1, Int(ceil(endTime * fps - 1e-9))) : 0
+        var capturedSnapTreeData: Data? = nil
+        var writtenTreeAtPaths: [String] = []
         for k in 0...stepCount {
             let rawT = Double(k) / fps
-            let t = (k == stepCount) ? endTime : min(endTime, rawT)
+            let t = (k == snapFrame) ? snapTime : min(endTime, rawT)
             if k == 0 {
                 // Record initial t = 0 state before firing any t = 0 script steps.
                 if sortedSteps.contains(where: { $0.t <= 1e-9 }) {
@@ -1759,6 +1982,24 @@ public final class VirtualDesk {
             for i in members.indices {
                 windowFrames.append(desk.snapshot(for: i, t: t))
             }
+            let atSnap = (k == snapFrame)
+            let extraIndices = treeFrames.filter { $0.frame == k }.map(\.index)
+            if atSnap || !extraIndices.isEmpty {
+                let data = try makeDesktopTreeData(at: t)
+                if atSnap {
+                    capturedSnapTreeData = data
+                    if let base = args.treePath {
+                        try writeDesktopTree(data, to: base)
+                    }
+                }
+                if let base = args.treePath {
+                    for idx in extraIndices {
+                        let extraPath = treeAtPath(base, index: idx)
+                        try writeDesktopTree(data, to: extraPath)
+                        writtenTreeAtPaths.append(extraPath)
+                    }
+                }
+            }
         }
 
         let finalComposite = try desk.renderCompositeFrame(
@@ -1777,22 +2018,14 @@ public final class VirtualDesk {
             try finalComposite.writePNG(to: snapURL)
         }
 
-        let windowsTree: [[String: Any]] = members.indices.map { i in
-            let st = desk.stateSnapshot(for: i)
-            return [
-                "key": desk.members[i].key,
-                "frame": st.frame,
-                "visible": st.visible,
-                "focused": st.focused,
-            ]
-        }
-        var treeObj = selected.treeJSON(at: endTime)
-        treeObj["windows"] = windowsTree
-        let treeData = try JSONSerialization.data(withJSONObject: treeObj, options: [.sortedKeys, .prettyPrinted])
-        if let treePath = args.treePath {
-            let treeURL = URL(fileURLWithPath: treePath)
-            try FileManager.default.createDirectory(at: treeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try treeData.write(to: treeURL, options: .runeOutput)
+        let treeData: Data
+        if let capturedSnapTreeData {
+            treeData = capturedSnapTreeData
+        } else {
+            treeData = try makeDesktopTreeData(at: endTime)
+            if let treePath = args.treePath {
+                try writeDesktopTree(treeData, to: treePath)
+            }
         }
 
         let run = HeadlessRun(
@@ -1814,7 +2047,8 @@ public final class VirtualDesk {
             treeJSON: treeData,
             frameCount: stepCount + 1,
             marks: markTimes,
-            windowKeys: members.map(\.key)
+            windowKeys: members.map(\.key),
+            treeAtPaths: writtenTreeAtPaths
         )
     }
 }

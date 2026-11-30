@@ -4,6 +4,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #elseif os(Windows)
 import CRuneWin32
 #endif
@@ -84,9 +86,17 @@ public final class CommitMeter {
     private var frames: UInt32 = 0
     private var counts: [String: UInt32] = [:]
     private var instantStreak: UInt32 = 0
+    public private(set) var viewCommits: UInt64 = 0
     private var hoverRows: [String: [String]] = [:]
 
     public init() {}
+
+    /// Records that a committing measure pass actually ran the app's view (as opposed to a
+    /// pure relayout or view-skipping virtual-row remount, `commits.rs::view_commit`).
+    @inline(__always)
+    public func viewCommit() {
+        viewCommits &+= 1
+    }
 
     public func poll() {
         sources.append(Source(site: "poll", cause: .poll, subject: nil, fileLine: nil))
@@ -172,11 +182,32 @@ public final class CommitMeter {
         case .read:
             let atPart = s.fileLine.map { " at \($0)" } ?? ""
             let stripped = LayoutReadConstants.stripWindowPrefix(subject)
+            let isAnchor = !stripped.scrolled && subject.hasPrefix(LayoutReadConstants.anchorPrefix)
+            let anchorKey = isAnchor ? String(subject.dropFirst(LayoutReadConstants.anchorPrefix.count)) : nil
+            func splitScoped(_ raw: String) -> (scope: String?, key: String) {
+                if let sep = raw.firstIndex(of: "\u{0}") {
+                    return (String(raw[..<sep]), String(raw[raw.index(after: sep)...]))
+                }
+                return (nil, raw)
+            }
             if stripped.scrolled {
-                who = "the view's `Cx::window_layout` read of \"\(stripped.key)\"\(atPart) moved and"
+                let (scope, target) = splitScoped(stripped.key)
+                if let scope {
+                    who = "the view's `Cx::window_layout_in` read of \"\(target)\" in \"\(scope)\"\(atPart) moved and"
+                } else {
+                    who = "the view's `Cx::window_layout` read of \"\(target)\"\(atPart) moved and"
+                }
                 fix = "read `Cx::layout_size` or `Cx::layout` (unscrolled) unless the view needs where the element is in the window, and then only through `window_layout_with` and what it computes"
+            } else if let anchorKey {
+                who = "the view's `Cx::anchor_placement` read of \"\(anchorKey)\"\(atPart) moved and"
+                fix = "read only what the view needs (`Cx::layout_size`, `Cx::layout_with`), or follow it with `El::on_layout_tx` and a live value"
             } else {
-                who = "the view's layout read of \"\(subject)\"\(atPart) moved and"
+                let (scope, target) = splitScoped(subject)
+                if let scope {
+                    who = "the view's scoped layout read of \"\(target)\" in \"\(scope)\"\(atPart) moved and"
+                } else {
+                    who = "the view's layout read of \"\(target)\"\(atPart) moved and"
+                }
                 fix = "read only what the view needs (`Cx::layout_size`, `Cx::layout_with`), or follow it with `El::on_layout_tx` and a live value"
             }
         case .handler(let name):
@@ -412,13 +443,40 @@ public enum PerfRunQ {
     public static let stallMs: Double = 8.0
     public static let stallCPURatio: Double = 4.0
 
+    private static let probeLock = NSLock()
+    nonisolated(unsafe) private static var probeCallCount: Int = 0
+    nonisolated(unsafe) private static var loadCache: (atNs: UInt64, busy: Bool)? = nil
+
+    public static func takeProbeCalls() -> Int {
+        probeLock.lock()
+        let count = probeCallCount
+        probeCallCount = 0
+        probeLock.unlock()
+        return count
+    }
+
     /// Returns true if the 1-minute system load average meets or exceeds logical core count.
+    /// Consulted only on the cold slow-callback path (`runq.rs::overloaded`, commit `223cf604c`).
     public static func overloaded() -> Bool {
-        #if os(macOS) || os(Linux)
+        probeLock.lock()
+        probeCallCount += 1
+        let nowNs = RuneExecutionContext.uptimeNanoseconds
+        if let cached = loadCache, nowNs >= cached.atNs, (nowNs - cached.atNs) < 3_000_000_000 {
+            let busy = cached.busy
+            probeLock.unlock()
+            return busy
+        }
+        probeLock.unlock()
+
+        #if (os(macOS) && canImport(Darwin)) || (os(Linux) && canImport(Glibc) && !os(Android))
         var load: Double = 0
         let got = getloadavg(&load, 1)
         let cores = max(1, ProcessInfo.processInfo.processorCount)
-        return got == 1 && load >= Double(cores)
+        let busy = got == 1 && load >= Double(cores)
+        probeLock.lock()
+        loadCache = (nowNs, busy)
+        probeLock.unlock()
+        return busy
         #else
         return false
         #endif
@@ -465,6 +523,26 @@ public enum PerfLaunch {
             totalMs, setupMs, initMs, viewMs, runeMs, slowest
         )
     }
+
+    /// How long this process has been running according to the OS (`perf_warn::launch::process_age`).
+    public static func processAge() -> TimeInterval? {
+        #if os(macOS)
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        let rc = mib.withUnsafeMutableBufferPointer { buf in
+            sysctl(buf.baseAddress, u_int(buf.count), &info, &size, nil, 0)
+        }
+        guard rc == 0 else { return nil }
+        let startTv = info.kp_proc.p_starttime
+        var nowTv = timeval()
+        guard gettimeofday(&nowTv, nil) == 0 else { return nil }
+        let elapsed = Double(nowTv.tv_sec - startTv.tv_sec) + Double(nowTv.tv_usec - startTv.tv_usec) / 1_000_000.0
+        return max(0.0, elapsed)
+        #else
+        return nil
+        #endif
+    }
 }
 
 // MARK: - PerfWarn Top-Level & Per-Window Watch (tooling/perf_warn.rs)
@@ -480,9 +558,61 @@ public enum PerfWarn {
         fileprivate var enabledOverride: Bool?
     }
 
+    /// Deterministic fake clock sample for `Stall` tests (`perf_warn.rs::FakeStallClock`, commit `46fe77da1`).
+    public struct FakeStallSample: Sendable, Equatable {
+        public var wallMs: Double
+        public var cpuMs: Double?
+        public var waitMs: Double?
+
+        public init(wallMs: Double = 0.0, cpuMs: Double? = 0.0, waitMs: Double? = 0.0) {
+            self.wallMs = wallMs
+            self.cpuMs = cpuMs
+            self.waitMs = waitMs
+        }
+    }
+
+    public final class FakeStallClockBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sample: FakeStallSample
+
+        public init(initial: FakeStallSample = FakeStallSample()) {
+            self.sample = initial
+        }
+
+        public func current() -> FakeStallSample {
+            lock.withLock { sample }
+        }
+
+        public func advance(wallMs: Double, cpuMs: Double, waitMs: Double? = 0.0) {
+            lock.withLock {
+                sample.wallMs += wallMs
+                sample.cpuMs = sample.cpuMs.map { $0 + cpuMs }
+                if let a = sample.waitMs, let b = waitMs {
+                    sample.waitMs = a + b
+                } else {
+                    sample.waitMs = nil
+                }
+            }
+        }
+
+        public func advanceWithoutCpu(wallMs: Double) {
+            lock.withLock {
+                sample.wallMs += wallMs
+                sample.cpuMs = nil
+            }
+        }
+    }
+
+    @TaskLocal public static var fakeStallClock: FakeStallClockBox? = nil
+
     private static let processLog = WarningLog()
     @TaskLocal internal static var testLog: WarningLog?
     private static var log: WarningLog { testLog ?? processLog }
+
+    /// Evaluates whether a `RUNE_PERF_WARN` env string enables warnings (`perf_warn.rs::enabled_for`).
+    public static func enabledFor(_ envValue: String?) -> Bool {
+        envValue != "0"
+    }
 
     internal static var testEnabledOverride: Bool? {
         get {
@@ -505,7 +635,7 @@ public enum PerfWarn {
     private static let configuredWarnings: Bool = {
         let setting = ProcessInfo.processInfo.environment["RUNE_PERF_WARN"]
         #if DEBUG
-        return setting != "0"
+        return enabledFor(setting)
         #else
         return setting == "1"
         #endif
@@ -530,39 +660,86 @@ public enum PerfWarn {
         #endif
     }
 
-    /// Times one app callback on the main thread and emits a single warning per site if blocked
-    /// on wall time rather than computing (`perf_warn::Stall`).
-    public struct Stall {
-        private let wallStartNs: UInt64?
-        private let cpuStartMs: Double?
-        private let waitStartMs: Double?
+    /// Captures a raw per-thread CPU mark in nanoseconds (`frame::profile::thread_cpu_mark`).
+    public static func currentThreadCpuMark() -> ThreadCpuMark? {
+        guard let ms = threadCpuMs(), ms.isFinite, ms >= 0 else { return nil }
+        return ThreadCpuMark(nanoseconds: UInt64((ms * 1_000_000.0).rounded()))
+    }
 
-        private init(wallStartNs: UInt64?, cpuStartMs: Double?, waitStartMs: Double?) {
-            self.wallStartNs = wallStartNs
-            self.cpuStartMs = cpuStartMs
-            self.waitStartMs = waitStartMs
+    /// Returns elapsed thread CPU nanoseconds since `mark`, or `nil` when unavailable.
+    public static func threadCpuSince(_ mark: ThreadCpuMark) -> Double? {
+        guard let now = currentThreadCpuMark() else { return nil }
+        return now.nanoseconds >= mark.nanoseconds ? Double(now.nanoseconds - mark.nanoseconds) : 0.0
+    }
+
+    /// Times one app callback on the main thread and emits a single warning per site if blocked
+    /// on wall time rather than computing (`perf_warn::Stall`, commits `ef558f4da`, `223cf604c`, `46fe77da1`).
+    public struct Stall {
+        private enum Stamp {
+            case real(wallStartNs: UInt64, cpuMark: ThreadCpuMark)
+            case fake(FakeStallSample)
+        }
+
+        private let stamp: Stamp?
+
+        private init(stamp: Stamp?) {
+            self.stamp = stamp
         }
 
         public static func start() -> Stall {
-            guard PerfWarn.isEnabled, let cpu = PerfWarn.threadCpuMs() else {
-                return Stall(wallStartNs: nil, cpuStartMs: nil, waitStartMs: nil)
+            guard PerfWarn.isEnabled else {
+                return Stall(stamp: nil)
             }
-            return Stall(
-                wallStartNs: RuneExecutionContext.uptimeNanoseconds,
-                cpuStartMs: cpu,
-                waitStartMs: PerfRunQ.waitMs()
-            )
+            if let clock = PerfWarn.fakeStallClock {
+                return Stall(stamp: .fake(clock.current()))
+            }
+            guard let mark = PerfWarn.currentThreadCpuMark() else {
+                return Stall(stamp: nil)
+            }
+            return Stall(stamp: .real(wallStartNs: RuneExecutionContext.uptimeNanoseconds, cpuMark: mark))
         }
 
         public func end(overloaded: Bool? = nil, _ what: () -> (site: String, name: String)) {
-            guard let wallStartNs, let cpuStartMs else { return }
-            let nowNs = RuneExecutionContext.uptimeNanoseconds
-            let wallMs = Double(nowNs >= wallStartNs ? nowNs - wallStartNs : 0) / 1_000_000.0
-            guard wallMs > PerfRunQ.stallMs else { return }
-            let cpuMs = max(0.0, (PerfWarn.threadCpuMs() ?? cpuStartMs) - cpuStartMs)
-            let waitedMs = waitStartMs.flatMap { start in PerfRunQ.waitMs().map { max(0.0, $0 - start) } }
-            let isLoaded = overloaded ?? (waitedMs == nil && PerfRunQ.overloaded())
-            guard let blocked = PerfRunQ.blockedMs(wallMs: wallMs, cpuMs: cpuMs, waitMs: waitedMs, loaded: isLoaded) else {
+            guard let stamp else { return }
+            switch stamp {
+            case let .real(wallStartNs, cpuMark):
+                let nowNs = RuneExecutionContext.uptimeNanoseconds
+                let wallMs = Double(nowNs >= wallStartNs ? nowNs - wallStartNs : 0) / 1_000_000.0
+                guard wallMs > PerfRunQ.stallMs else { return }
+                let cpuMs = PerfWarn.threadCpuSince(cpuMark).map { $0 / 1_000_000.0 }
+                Self.endSlowMeasured(
+                    wallMs: wallMs,
+                    cpuMs: cpuMs,
+                    waitedMs: nil,
+                    loaded: overloaded ?? PerfRunQ.overloaded(),
+                    what: what
+                )
+            case let .fake(before):
+                guard let after = PerfWarn.fakeStallClock?.current() else { return }
+                let wallMs = after.wallMs - before.wallMs
+                guard wallMs > PerfRunQ.stallMs else { return }
+                let cpuMs: Double? = if let a = before.cpuMs, let b = after.cpuMs { max(0.0, b - a) } else { nil }
+                let waitedMs: Double? = if let a = before.waitMs, let b = after.waitMs { max(0.0, b - a) } else { nil }
+                Self.endSlowMeasured(
+                    wallMs: wallMs,
+                    cpuMs: cpuMs,
+                    waitedMs: waitedMs,
+                    loaded: overloaded ?? false,
+                    what: what
+                )
+            }
+        }
+
+        private static func endSlowMeasured(
+            wallMs: Double,
+            cpuMs: Double?,
+            waitedMs: Double?,
+            loaded: Bool,
+            what: () -> (site: String, name: String)
+        ) {
+            // Without a thread CPU reading, computing cannot be distinguished from blocking: stay quiet.
+            guard let cpuMs else { return }
+            guard let blocked = PerfRunQ.blockedMs(wallMs: wallMs, cpuMs: cpuMs, waitMs: waitedMs, loaded: loaded) else {
                 return
             }
             let (site, name) = what()
@@ -624,10 +801,40 @@ public enum PerfWarn {
         }
     }
 
+    /// Warns once when a `virtual_rows` list sets `.revealSelected(true)` without `.virtualSelectedRow(...)`.
+    public static func revealSelectedOnVirtualRows(path: String, site: String? = nil) {
+        let sitePart = site.map { " (.virtual_rows at \($0))" } ?? ""
+        warnOnce(site: "reveal_selected_virtual_rows \(path)") {
+            "virtual_rows list \"\(path)\"\(sitePart) has `.reveal_selected(true)`, which only inspects eager child rows of `El::virtualize` and does nothing here: name the selected row with `.virtual_selected_row(..)`, or call `Tx::scroll_into_view` or `Tx::scroll_into_view_in` from the handler that moves selection"
+        }
+    }
+
+    /// Warns once when a `virtual_rows_append_only` list changes an existing row's key without bumping version.
+    public static func virtualRowsAppendBroken(path: String, site: String? = nil, index: Int, expected: String, actual: String) {
+        let sitePart = site.map { " (.virtual_rows_append_only at \($0))" } ?? ""
+        warnOnce(site: "append-only \(path)") {
+            "append-only virtual list \"\(path)\"\(sitePart) changed row \(index) from \"\(expected)\" to \"\(actual)\": bump `.virtual_rows_version(..)` on non-append changes, or remove `.virtual_rows_append_only()`"
+        }
+    }
+
     public static func memoKeyReplaced(id: String, existing: String, site: String) {
         guard existing != id else { return }
         warnOnce(site: "memo key \(site)") {
             "`memo(\"\(id)\", ..)` at \(site) replaced its root's key \"\(existing)\" with \"\(id)\": look it up by \"\(id)\", or key the memo with the id you want"
+        }
+    }
+
+    /// Warns once per site when a memo or region cache identity `id` is reused in the same view build.
+    public static func memoIdReused(id: String, site: String) {
+        warnOnce(site: "memo id \(site)") {
+            "memo id \"\(id)\" at \(site) was already used in this build, so this call built uncached: give each memo in the same scope a distinct id"
+        }
+    }
+
+    /// Warns once when a turn hits its follow-up poll round cap (`MAX_POLL_ROUNDS`) with work still queued.
+    public static func pollRoundCap(rounds: Int) {
+        warnOnce(site: "poll_round_cap") {
+            "turn hit MAX_POLL_ROUNDS (\(rounds)) with queued work still waiting; deferring continuation to the next wake"
         }
     }
 

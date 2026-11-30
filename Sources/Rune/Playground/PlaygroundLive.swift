@@ -151,6 +151,10 @@ public final class PlaygroundLive<State> {
 
     internal var pending: [PlaygroundRequest] = []
     internal var pressedKeys: [KeyEvent] = []
+    /// Clock at which a resting window timer already polled the open story for the upcoming frame (`#1537`).
+    internal var restingPolledAt: Double? = nil
+    /// Choreographed `Play.press` keys emitted during a resting timer wake, waiting to route on the next frame.
+    internal var pendingRestingKeys: [KeyEvent] = []
     internal var pressing: Bool = false
     public internal(set) var played: Int = 0
     internal var now: Double = 0.0

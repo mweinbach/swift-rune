@@ -89,6 +89,10 @@ public struct HelpLook: Sendable, Equatable {
     public var shadowLayers: [Shadow]
     public var key: KeyCap
     public var rowGap: Float
+    /// Default preferred tooltip side when an element sets no `El.helpSide` (`HelpLook::side`, #1911).
+    public var defaultSide: Side?
+    /// Pointer arrow triangle size in logical points (`HelpLook::arrow`, #1911).
+    public var arrowSize: Float
 
     public static let maxShadows = 4
 
@@ -138,8 +142,24 @@ public struct HelpLook: Sendable, Equatable {
                 lead: 6.0,
                 upper: false
             ),
-            rowGap: 4.0
+            rowGap: 4.0,
+            defaultSide: nil,
+            arrowSize: 0.0
         )
+    }
+
+    /// Sets the default preferred side when an element does not call `El.helpSide` (`HelpLook::side`).
+    public func side(_ side: Side?) -> HelpLook {
+        var copy = self
+        copy.defaultSide = side
+        return copy
+    }
+
+    /// Sets the tooltip pointer triangle size in logical points (`HelpLook::arrow`).
+    public func arrow(_ size: Float) -> HelpLook {
+        var copy = self
+        copy.arrowSize = size.isFinite ? max(0.0, size) : 0.0
+        return copy
     }
 
     public func rowGap(_ gap: Float) -> HelpLook {
@@ -315,6 +335,7 @@ internal enum HelpOver: Equatable, Sendable {
 
 internal enum HelpStepEvent: Equatable, Sendable {
     case frame(over: HelpOver, now: Double)
+    case pointerMoved(now: Double)
     case dismiss
 }
 
@@ -408,6 +429,13 @@ internal func stepHelpTip(
     switch event {
     case .dismiss:
         return suppress(&tip)
+    case .pointerMoved(let now):
+        // Upstream #2846/#2912: reset tooltip wait timer when pointer moves inside `El.help`.
+        if case .waiting(let target, _) = tip {
+            tip = .waiting(target: target, since: now)
+            return [.wakeAt(now + openDelay)]
+        }
+        return []
     case .frame(let over, let now):
         let effects: [HelpEffect]
         switch over {

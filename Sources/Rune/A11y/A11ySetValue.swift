@@ -12,35 +12,51 @@ public enum AccessibilityActionValue: Sendable, Equatable {
 }
 
 public extension AccessibilityTreeBuilder {
-    /// The role an editable text field reads as (`a11y/roles.rs:27-31`): a secure field is a
-    /// password input, a searchbox stays a searchbox, a field that is not single-line is a
-    /// multi-line text input, else a text input.
+    /// The role an editable text field reads as (`a11y/roles.rs`, commit faf055366): a secure field
+    /// is always a password input (even on combobox/spinbutton), a searchbox stays a searchbox,
+    /// combobox and spinbutton keep their roles, a field that is not single-line is a multi-line
+    /// text input, else a text input.
     static func textFieldRole(secure: Bool, multiline: Bool, authoredRole: ElementRole = .textInput) -> ElementRole {
         if secure { return .passwordInput }
         if authoredRole == .searchbox { return .searchbox }
+        if authoredRole == .combobox { return .combobox }
+        if authoredRole == .spinbutton { return .spinbutton }
         return multiline ? .multilineTextInput : .textInput
     }
 
-    /// Whether an element offers `SetValue` (`a11y/node.rs:225-240`): an enabled field with edit
-    /// access does, and so does an enabled control with `onStep` whose range states a positive step.
-    static func offersSetValue(enabled: Bool, editable: Bool, steps: Bool, range: A11yRange?) -> Bool {
+    /// Whether an element offers `SetValue` (`a11y/node.rs`, commits 5b4bf76d9, 7be8b01be, 09c3da724):
+    /// an enabled non-read-only field with edit access does, an enabled `onSetValue` control with
+    /// usable bounds (or no range) does, and an enabled `onStep` control with a usable positive step does.
+    static func offersSetValue(
+        enabled: Bool,
+        editable: Bool,
+        readOnly: Bool = false,
+        steps: Bool,
+        setsValue: Bool = false,
+        range: A11yRange?
+    ) -> Bool {
         guard enabled else { return false }
-        if editable { return true }
-        guard steps, let step = range?.step else { return false }
-        return step > 0
+        if editable && !readOnly { return true }
+        if setsValue && (range.map { $0.usableBounds() != nil } ?? true) { return true }
+        if steps, let range, range.usableStep() != nil { return true }
+        return false
     }
 
-    /// A number asked of a stepped range as that many steps from its value (`a11y/actions.rs:73-82`):
-    /// the target clamps into the range, the distance rounds to whole steps and saturates to `i32`,
-    /// and no movement is `nil`. As Rust's `as i32` does, a NaN distance is no movement.
+    /// Clamps a direct numeric `SetValue` target into `range.usableBounds()` (`a11y/actions.rs`,
+    /// commits 5b4bf76d9 & 7be8b01be). Non-finite targets or unusable bounds return `nil`.
+    static func setNumericValue(target: Double, range: A11yRange?) -> Double? {
+        guard target.isFinite else { return nil }
+        guard let range else { return target }
+        guard let bounds = range.usableBounds() else { return nil }
+        return min(max(target, bounds.min), bounds.max)
+    }
+
+    /// A number asked of a stepped range as that many steps from its value (`a11y/actions.rs`,
+    /// commit 7be8b01be): ignores non-finite targets and unusable ranges (NaN/infinite bounds,
+    /// `min > max`, non-finite value, or non-positive/non-finite step) instead of panicking in clamp.
     static func setValueSteps(target: Double, range: A11yRange?) -> Int? {
-        guard let range, let step = range.step, step > 0 else { return nil }
-        // `r.min.min(r.max)` / `r.max.max(r.min)`: Rust's `f64::min`/`max` ignore a NaN operand.
-        let lo = Double.minimum(range.min, range.max)
-        let hi = Double.maximum(range.max, range.min)
-        guard !lo.isNaN, !hi.isNaN else { return nil }
-        // `f64::clamp` keeps a NaN target NaN.
-        let clamped = target.isNaN ? target : (target < lo ? lo : (target > hi ? hi : target))
+        guard target.isFinite, let range, let step = range.usableStep() else { return nil }
+        let clamped = min(max(target, range.min), range.max)
         let raw = ((clamped - range.value) / step).rounded()
         guard !raw.isNaN else { return nil }
         let delta: Int
@@ -60,8 +76,145 @@ public extension AccessibilityTreeBuilder {
     }
 }
 
+/// Cold reference storage for rare Wave 1B accessibility attributes on `ElementA11yInput`.
+/// Boxing these keeps `ElementA11yInput` / `ElementInfo` stack frames small during paint.
+private final class ElementA11yWave1BExtra: @unchecked Sendable, Equatable {
+    var setsValue = false
+    var scrollAxes: ScrollAxes = []
+    var rawRole: String?
+    var explicitGroup = false
+    var roleDescription: String?
+    var ariaDisabled = false
+    var multiselectable = false
+    var required = false
+    var hasPopup: HasPopup?
+    var orientation: Orientation?
+    var autoComplete: AutoComplete?
+    var current: Current?
+    var controls: String?
+    var owns: String?
+    var listStart: UInt64?
+    var rowCount: Int?
+    var columnCount: Int?
+    var rowIndex: Int?
+    var columnIndex: Int?
+    var inputMode: InputMode?
+    var autofill: Autofill?
+    var liveRegion: LiveRegionPoliteness?
+    var liveRegionOff = false
+    var readOnly = false
+    var helpWhenTruncated = false
+    var customActions: [AccessibilityCustomAction] = []
+    var hasSecondaryPress = false
+    var hasActionDelegate = false
+
+    var isDefault: Bool {
+        !setsValue && scrollAxes.isEmpty && rawRole == nil && !explicitGroup && roleDescription == nil &&
+        !ariaDisabled && !multiselectable && !required && hasPopup == nil && orientation == nil &&
+        autoComplete == nil && current == nil && controls == nil && owns == nil && listStart == nil &&
+        rowCount == nil && columnCount == nil && rowIndex == nil && columnIndex == nil &&
+        inputMode == nil && autofill == nil && liveRegion == nil && !liveRegionOff && !readOnly &&
+        !helpWhenTruncated && customActions.isEmpty && !hasSecondaryPress && !hasActionDelegate
+    }
+
+    static func == (lhs: ElementA11yWave1BExtra, rhs: ElementA11yWave1BExtra) -> Bool {
+        lhs === rhs || (
+            lhs.setsValue == rhs.setsValue &&
+            lhs.scrollAxes == rhs.scrollAxes &&
+            lhs.rawRole == rhs.rawRole &&
+            lhs.explicitGroup == rhs.explicitGroup &&
+            lhs.roleDescription == rhs.roleDescription &&
+            lhs.ariaDisabled == rhs.ariaDisabled &&
+            lhs.multiselectable == rhs.multiselectable &&
+            lhs.required == rhs.required &&
+            lhs.hasPopup == rhs.hasPopup &&
+            lhs.orientation == rhs.orientation &&
+            lhs.autoComplete == rhs.autoComplete &&
+            lhs.current == rhs.current &&
+            lhs.controls == rhs.controls &&
+            lhs.owns == rhs.owns &&
+            lhs.listStart == rhs.listStart &&
+            lhs.rowCount == rhs.rowCount &&
+            lhs.columnCount == rhs.columnCount &&
+            lhs.rowIndex == rhs.rowIndex &&
+            lhs.columnIndex == rhs.columnIndex &&
+            lhs.inputMode == rhs.inputMode &&
+            lhs.autofill == rhs.autofill &&
+            lhs.liveRegion == rhs.liveRegion &&
+            lhs.liveRegionOff == rhs.liveRegionOff &&
+            lhs.readOnly == rhs.readOnly &&
+            lhs.helpWhenTruncated == rhs.helpWhenTruncated &&
+            lhs.customActions == rhs.customActions &&
+            lhs.hasSecondaryPress == rhs.hasSecondaryPress &&
+            lhs.hasActionDelegate == rhs.hasActionDelegate
+        )
+    }
+
+    @inline(never)
+    static func capture<State>(_ el: El<State>) -> ElementA11yWave1BExtra? {
+        let cold = el._cold
+        let setsValue = el.hasAuthoredHandlers && el.handlers.onSetValue != nil
+        let scrollAxes = el.layout.scrollAxes
+        let effLive = el.effectiveA11yLiveRegion
+        let readOnly = el.a11yReadOnly || (el.hasEditLens && !el.hasEditAccess)
+        let customActions = el.resolvedCustomA11yActions.map(\.action)
+        let hasSecondaryPress = (el.hasAuthoredHandlers && el.handlers.onSecondaryClick != nil) || cold?.imageMenu != nil
+        let hasActionDelegate = el.a11yActionDelegate != nil
+        let rawRole = el.a11yRawRole
+        let explicitGroup = el.a11yExplicitGroup
+        let roleDescription = el.a11yRoleDescription
+        let ariaDisabled = el.isAriaDisabled
+        let multiselectable = cold?.a11yMultiselectable ?? false
+        let required = cold?.a11yRequired ?? false
+        let hasPopup = cold?.a11yHasPopup
+        let orientation = cold?.a11yOrientation
+        let autoComplete = cold?.a11yAutoComplete
+        let current = cold?.a11yCurrent
+        let controls = cold?.a11yControls
+        let owns = cold?.a11yOwns
+        let listStart = cold?.a11yListStart
+        let rowCount = cold?.a11yRowCount
+        let columnCount = cold?.a11yColumnCount
+        let rowIndex = cold?.a11yRowIndex.map { max(1, $0) - 1 }
+        let columnIndex = cold?.a11yColumnIndex.map { max(1, $0) - 1 }
+        let inputMode = cold?.inputMode
+        let autofill = cold?.autofill
+        let helpWhenTruncated = el.isHelpWhenTruncated
+        let box = ElementA11yWave1BExtra()
+        box.setsValue = setsValue
+        box.scrollAxes = scrollAxes
+        box.rawRole = rawRole
+        box.explicitGroup = explicitGroup
+        box.roleDescription = roleDescription
+        box.ariaDisabled = ariaDisabled
+        box.multiselectable = multiselectable
+        box.required = required
+        box.hasPopup = hasPopup
+        box.orientation = orientation
+        box.autoComplete = autoComplete
+        box.current = current
+        box.controls = controls
+        box.owns = owns
+        box.listStart = listStart
+        box.rowCount = rowCount
+        box.columnCount = columnCount
+        box.rowIndex = rowIndex
+        box.columnIndex = columnIndex
+        box.inputMode = inputMode
+        box.autofill = autofill
+        box.liveRegion = effLive?.politeness
+        box.liveRegionOff = effLive == .off
+        box.readOnly = readOnly
+        box.helpWhenTruncated = helpWhenTruncated
+        box.customActions = customActions
+        box.hasSecondaryPress = hasSecondaryPress
+        box.hasActionDelegate = hasActionDelegate
+        return box.isDefault ? nil : box
+    }
+}
+
 /// What the element-list tree (`AccessibilityTreeBuilder.project(elements:)`) needs of an element
-/// to read its role and actions as the live tree does (`a11y/node.rs:31,222-240`).
+/// to read its role and actions as the live tree does (`a11y/node.rs`).
 public struct ElementA11yInput: Sendable, Equatable {
     /// It has an editor (`input.is_some()`).
     public var isInput: Bool
@@ -89,6 +242,36 @@ public struct ElementA11yInput: Sendable, Equatable {
     internal var explicitInert = false
     internal var isModal = false
     public var range: A11yRange?
+    private var _extra: ElementA11yWave1BExtra?
+
+    internal var setsValue: Bool { _extra?.setsValue ?? false }
+    internal var scrollAxes: ScrollAxes { _extra?.scrollAxes ?? [] }
+    internal var rawRole: String? { _extra?.rawRole }
+    internal var explicitGroup: Bool { _extra?.explicitGroup ?? false }
+    internal var roleDescription: String? { _extra?.roleDescription }
+    internal var ariaDisabled: Bool { _extra?.ariaDisabled ?? false }
+    internal var multiselectable: Bool { _extra?.multiselectable ?? false }
+    internal var required: Bool { _extra?.required ?? false }
+    internal var hasPopup: HasPopup? { _extra?.hasPopup }
+    internal var orientation: Orientation? { _extra?.orientation }
+    internal var autoComplete: AutoComplete? { _extra?.autoComplete }
+    internal var current: Current? { _extra?.current }
+    internal var controls: String? { _extra?.controls }
+    internal var owns: String? { _extra?.owns }
+    internal var listStart: UInt64? { _extra?.listStart }
+    internal var rowCount: Int? { _extra?.rowCount }
+    internal var columnCount: Int? { _extra?.columnCount }
+    internal var rowIndex: Int? { _extra?.rowIndex }
+    internal var columnIndex: Int? { _extra?.columnIndex }
+    internal var inputMode: InputMode? { _extra?.inputMode }
+    internal var autofill: Autofill? { _extra?.autofill }
+    internal var liveRegion: LiveRegionPoliteness? { _extra?.liveRegion }
+    internal var liveRegionOff: Bool { _extra?.liveRegionOff ?? false }
+    internal var readOnly: Bool { _extra?.readOnly ?? false }
+    internal var helpWhenTruncated: Bool { _extra?.helpWhenTruncated ?? false }
+    internal var customActions: [AccessibilityCustomAction] { _extra?.customActions ?? [] }
+    internal var hasSecondaryPress: Bool { _extra?.hasSecondaryPress ?? false }
+    internal var hasActionDelegate: Bool { _extra?.hasActionDelegate ?? false }
 
     public init(isInput: Bool, editable: Bool, multiline: Bool, pressable: Bool, steps: Bool, range: A11yRange?) {
         self.isInput = isInput
@@ -100,6 +283,7 @@ public struct ElementA11yInput: Sendable, Equatable {
         self.range = range
     }
 
+    @inline(never)
     internal init<State>(_ el: El<State>, edit: TextEdit? = nil, modalMember: Bool? = nil) {
         self.init(
             isInput: el.handlers.editLens != nil,
@@ -107,7 +291,7 @@ public struct ElementA11yInput: Sendable, Equatable {
             multiline: edit?.multiline ?? el.isMultilineField,
             pressable: el.handlers.hasPress,
             steps: el.handlers.onStep != nil,
-            range: el.a11yRange
+            range: el.effectiveA11yRange
         )
         let primaryHandler = el.a11yHasPrimaryHandler
         hasTerminalGrid = el.terminalGridPayload != nil
@@ -125,6 +309,7 @@ public struct ElementA11yInput: Sendable, Equatable {
         rolePressable = primaryHandler && !el.a11yOwnsKeys
         hasImage = el.pixelsPayload != nil || el.imagePayload != nil || el.surfacePayload != nil
         isModal = el.isModal
+        _extra = ElementA11yWave1BExtra.capture(el)
     }
 }
 
@@ -179,12 +364,13 @@ public extension Runtime {
     }
 
     /// Applies a reader's selection expressed in UTF-8 bytes of the field's value.
+    /// Read-only fields keep selection/navigation (commit 09c3da724); secure and disabled fields reject it.
     @discardableResult
     func accessibilitySelectText(_ id: String, range: Range<Int>, at now: Double = 0) -> Bool {
         guard let i = a11yTargetIndex(id), a11yAllowed(i) else { return false }
         let el = flatNodes[i].el
-        guard el.hasEditAccess, !el.isSecure, let lens = el.handlers.editLens,
-              !lens.get(state).isSecure else { return false }
+        guard !el.isA11yEffectivelyDisabled, el.hasEditAccess, !el.isSecure,
+              let lens = el.handlers.editLens, !lens.get(state).isSecure else { return false }
         return a11yEdit(index: i, at: now) { edit in
             let anchor = edit.clampScalarBoundary(range.lowerBound)
             let focus = edit.clampScalarBoundary(range.upperBound)
@@ -196,9 +382,22 @@ public extension Runtime {
         }
     }
 
-    /// Runs `SetValue` (`a11y/actions.rs:67-82`, `:147-151`): a field with edit access focuses (as
-    /// a reader focuses it first) and its whole text is replaced through its editor so its change
-    /// handlers run as for typing; a stepped control moves by the steps the number asks for.
+    /// Whether node `idx` is read-only via `El.readOnly(true)` on itself or an ancestor (`runtime/input/keys.rs::is_node_read_only`).
+    internal func isNodeReadOnly(_ idx: Int) -> Bool {
+        var walk: Int? = idx
+        while let cur = walk, cur >= 0, cur < flatNodes.count {
+            if flatNodes[cur].el.a11yReadOnly { return true }
+            walk = flatNodes[cur].parentIndex
+        }
+        return false
+    }
+
+    /// Runs `SetValue` (`a11y/actions.rs`, commits 5b4bf76d9, 7be8b01be, 09c3da724, 23493b069):
+    /// - Disabled (`disabled(true)` or `ariaDisabled(true)`) controls reject `SetValue`.
+    /// - An editable non-read-only field takes `.text(...)` and replaces its text through its editor.
+    /// - A control with `El.onSetValue` takes `.number(...)` directly, clamped to usable bounds.
+    /// - A control with `El.onStep` takes `.number(...)` as whole steps from its current value,
+    ///   updating the mounted range value in place so repeated pre-commit `SetValue` requests do not stack.
     @discardableResult
     internal func performAccessibilitySetValue(
         _ id: String,
@@ -207,18 +406,37 @@ public extension Runtime {
     ) -> Bool {
         guard let idx = a11yTargetIndex(id), a11yAllowed(idx) else { return false }
         let node = flatNodes[idx]
-        if node.el.hasEditAccess {
-            guard case .text(let text)? = value else { return false }
+        guard !node.el.isA11yEffectivelyDisabled else { return false }
+        let readOnly = isNodeReadOnly(idx)
+
+        if node.el.hasEditAccess, !readOnly, case .text(let text)? = value {
             return a11yEdit(index: idx, at: now) { edit in
                 // `e.set_selection(0, e.text.len()); e.paste(&value)`.
                 edit.selectAll()
                 edit.paste(text)
             }
         }
-        if let onStep = node.el.handlers.onStep {
+        if node.el.hasAuthoredHandlers, let onSetValue = node.el.handlers.onSetValue {
             guard case .number(let target)? = value,
-                  let delta = AccessibilityTreeBuilder.setValueSteps(target: target, range: node.el.a11yRange) else {
+                  let clamped = AccessibilityTreeBuilder.setNumericValue(target: target, range: node.el.effectiveA11yRange) else {
                 return false
+            }
+            var tx = makeTx(at: now)
+            onSetValue(&state, clamped, &tx)
+            applyTx(tx, at: now)
+            dirtyCommit(at: now)
+            return true
+        }
+        if node.el.hasAuthoredHandlers, let onStep = node.el.handlers.onStep {
+            guard case .number(let target)? = value else { return false }
+            let range = node.el.effectiveA11yRange
+            guard let delta = AccessibilityTreeBuilder.setValueSteps(target: target, range: range) else {
+                return false
+            }
+            if var updatedRange = range, let step = updatedRange.usableStep() {
+                let stepped = min(max(updatedRange.value + Double(delta) * step, updatedRange.min), updatedRange.max)
+                updatedRange.value = stepped
+                flatNodes[idx].el.a11yRange = updatedRange
             }
             var tx = makeTx(at: now)
             onStep(&state, delta, &tx)
@@ -226,7 +444,91 @@ public extension Runtime {
             dirtyCommit(at: now)
             return true
         }
+        if node.el.hasEditAccess && node.el.a11yReadOnly {
+            return false
+        }
         return false
+    }
+
+    /// Invokes a custom accessibility action registered via `El.a11yAction` / `El.onA11yAction`
+    /// by its deterministic 32-bit FNV-1a `actionID` (commit ca29ccaaa). Custom actions never delegate.
+    @discardableResult
+    func accessibilityCustomAction(_ id: String, actionID: Int32, at now: Double = 0) -> Bool {
+        guard let idx = a11yTargetIndex(id), a11yAllowed(idx) else { return false }
+        let node = flatNodes[idx]
+        guard !node.el.isA11yEffectivelyDisabled else { return false }
+        guard let match = node.el.resolvedCustomA11yActions.first(where: { $0.action.id == actionID }) else {
+            return false
+        }
+        var tx = makeTx(at: now)
+        match.handler(&state, &tx)
+        applyTx(tx, at: now)
+        dirtyCommit(at: now, why: CommitWhy.input)
+        return true
+    }
+
+    /// Invokes a custom accessibility action registered via `El.a11yAction` / `El.onA11yAction`
+    /// by its authored string `name` (commit ca29ccaaa).
+    @discardableResult
+    func accessibilityCustomAction(_ id: String, name: String, at now: Double = 0) -> Bool {
+        guard let idx = a11yTargetIndex(id), a11yAllowed(idx) else { return false }
+        let node = flatNodes[idx]
+        guard !node.el.isA11yEffectivelyDisabled else { return false }
+        guard let match = node.el.resolvedCustomA11yActions.first(where: { $0.action.name == name }) else {
+            return false
+        }
+        var tx = makeTx(at: now)
+        match.handler(&state, &tx)
+        applyTx(tx, at: now)
+        dirtyCommit(at: now, why: CommitWhy.input)
+        return true
+    }
+
+    /// Nearest live, enabled, allowed strict ancestor of `idx` with `El.onA11yAction` delegate (commit 793c9eb0f).
+    internal func a11yActionAncestor(of idx: Int) -> Int? {
+        var walk = flatNodes[idx].parentIndex
+        while let anc = walk, flatNodes.indices.contains(anc) {
+            guard a11yAllowed(anc) else { return nil }
+            let el = flatNodes[anc].el
+            if !el.isA11yEffectivelyDisabled && el.a11yActionDelegate != nil {
+                return anc
+            }
+            walk = flatNodes[anc].parentIndex
+        }
+        return nil
+    }
+
+    /// Dispatches an unhandled action on `idx` to enclosing enabled `El.onA11yAction` ancestor delegates,
+    /// bubbling innermost-first until one returns `true` (commit 793c9eb0f).
+    internal func dispatchDelegatedA11yAction(for idx: Int, action: AccessibilityAction, at now: Double) -> Bool {
+        guard a11yAllowed(idx) else { return false }
+        let targetNode = flatNodes[idx]
+        guard !targetNode.el.isA11yEffectivelyDisabled else { return false }
+        var delegates: [ErasedA11yActionDelegate<State>] = []
+        var walk = targetNode.parentIndex
+        while let anc = walk, flatNodes.indices.contains(anc) {
+            guard a11yAllowed(anc) else { break }
+            let el = flatNodes[anc].el
+            if !el.isA11yEffectivelyDisabled, let delegate = el.a11yActionDelegate {
+                delegates.append(delegate)
+            }
+            walk = flatNodes[anc].parentIndex
+        }
+        guard !delegates.isEmpty else { return false }
+        let targetKey = targetNode.key ?? targetNode.path
+        var tx = makeTx(at: now)
+        var handled = false
+        for delegate in delegates {
+            if delegate.handle(&state, targetKey, action, &tx) {
+                handled = true
+                break
+            }
+        }
+        if handled {
+            applyTx(tx, at: now)
+            dirtyCommit(at: now, why: CommitWhy.input)
+        }
+        return handled
     }
 
     /// Native adapters send the full path. An author key remains available to direct callers.
@@ -259,54 +561,103 @@ public extension Runtime {
     }
 
     /// What a pointer or keyboard user can do to node `node`, as the tree advertises it
-    /// (`a11y/node.rs:222-240`, all under `actionable`: enabled and allowed).
-    internal func a11yNodeActions(_ node: FlatNode) -> [AccessibilityAction] {
+    /// (`a11y/node.rs`, commits 5b4bf76d9, 7be8b01be, 793c9eb0f, 23493b069, 09c3da724).
+    internal func a11yNodeActions(
+        _ node: FlatNode,
+        resolvedRole: ElementRole? = nil,
+        allowed: Bool = true,
+        delegatedA11y: Bool = false,
+        readOnly: Bool? = nil
+    ) -> [AccessibilityAction] {
         let el = node.el
-        let enabled = !el.a11yDisabled && !node.effectiveInert
-        guard enabled else { return [] }
-        let steps = el.hasAuthoredHandlers && el.handlers.onStep != nil
+        guard allowed && !node.effectiveInert else { return [] }
         var actions: [AccessibilityAction] = []
-        // `on_press.is_some() || input.is_some()`; Swift also reads its press roles as pressable.
-        let pressable = a11yPressable(el)
-        if pressable || el.hasEditLens ||
-           [.button, .checkbox, .switchControl, .radio, .tab, .menuItem, .menuItemCheckbox, .menuItemRadio].contains(el.role) {
-            actions.append(.press)
+        // `El.ariaDisabled` keeps `.focus` while gating activation actions behind `enabled`.
+        let focusAllowed = !el.a11yDisabled
+        if focusAllowed && (el.focusable || (el.hasEditAccess && !el.isA11yEffectivelyDisabled)) {
+            if el.focusable { actions.append(.focus) }
         }
-        if el.focusable {
-            actions.append(.focus)
+        let enabled = !el.isA11yEffectivelyDisabled
+        guard enabled else { return actions }
+
+        let role = resolvedRole ?? el.role
+        let steps = el.hasAuthoredHandlers && el.handlers.onStep != nil
+        let setsValue = el.hasAuthoredHandlers && el.handlers.onSetValue != nil
+        let isReadOnly = (readOnly ?? el.a11yReadOnly) || (el.hasEditLens && !el.hasEditAccess)
+        let pressable = a11yPressable(el)
+        let hasDelegatedClick = delegatedA11y && AccessibilityRoleRules.compositeItem(role)
+        if pressable || el.hasEditLens || hasDelegatedClick ||
+           [.button, .checkbox, .switchControl, .radio, .tab, .menuItem, .menuItemCheckbox, .menuItemRadio].contains(el.role) {
+            AccessibilityTreeBuilder.appendAction(.press, to: &actions)
         }
         if let disclosure = AccessibilityAction.disclosure(expanded: el.a11yExpanded, pressable: pressable) {
-            actions.append(disclosure)
+            AccessibilityTreeBuilder.appendAction(disclosure, to: &actions)
         }
         if el.role == .slider || steps {
-            actions.append(.increment)
-            actions.append(.decrement)
+            AccessibilityTreeBuilder.appendAction(.increment, to: &actions)
+            AccessibilityTreeBuilder.appendAction(.decrement, to: &actions)
         }
         if AccessibilityTreeBuilder.offersSetValue(
             enabled: enabled,
             editable: el.hasEditAccess,
+            readOnly: isReadOnly,
             steps: steps,
-            range: el.a11yRange
+            setsValue: setsValue,
+            range: el.effectiveA11yRange
         ) {
             AccessibilityTreeBuilder.appendAction(.setValue, to: &actions)
         }
         return actions
     }
 
-    /// Whether `a11y_action` takes `action` on node `node` (`a11y/actions.rs:32-81`): it reads the
-    /// handlers the element has, not whether it is disabled (`El::disabled` only drops focusability).
+    /// Additional canonical dump action names beyond `AccessibilityAction` cases (`a11y/dump.rs::ACTIONS`).
+    internal func a11yNodeExtraActions(_ node: FlatNode, allowed: Bool = true, isSecure: Bool = false, readOnly: Bool? = nil) -> [String] {
+        let el = node.el
+        let enabled = allowed && !el.isA11yEffectivelyDisabled && !node.effectiveInert
+        guard enabled else { return [] }
+        var extra: [String] = []
+        if (el.hasAuthoredHandlers && el.handlers.onSecondaryClick != nil) || el._cold?.imageMenu != nil {
+            extra.append("context-menu")
+        }
+        if !el.resolvedCustomA11yActions.isEmpty {
+            extra.append("custom-action")
+        }
+        let isReadOnly = (readOnly ?? el.a11yReadOnly) || (el.hasEditLens && !el.hasEditAccess)
+        if el.hasEditAccess {
+            if !isReadOnly { extra.append("replace-selected-text") }
+            if !isSecure { extra.append("set-text-selection") }
+        }
+        if !el.layout.scrollAxes.isEmpty {
+            if el.layout.scrollAxes.contains(.vertical) {
+                extra.append("scroll-up")
+                extra.append("scroll-down")
+            }
+            if el.layout.scrollAxes.contains(.horizontal) {
+                extra.append("scroll-left")
+                extra.append("scroll-right")
+            }
+            extra.append("set-scroll-offset")
+        }
+        return extra
+    }
+
+    /// Whether `a11y_action` takes `action` on node `node` (`a11y/actions.rs`, commit 23493b069):
+    /// disabled controls (`disabled(true)` or `ariaDisabled(true)`) reject activation actions while
+    /// `ariaDisabled(true)` still permits `.focus`.
     internal func a11yTakes(_ action: AccessibilityAction, on node: FlatNode) -> Bool {
         let el = node.el
+        let enabled = !el.isA11yEffectivelyDisabled
         switch action {
         // `(Click, None) if pressable` / `(Click, None) if input` (focus).
-        case .press: return a11yPressable(el) || el.handlers.editLens != nil
+        case .press: return enabled && (a11yPressable(el) || el.handlers.editLens != nil)
         case .expand, .collapse:
-            return action == AccessibilityAction.disclosure(expanded: el.a11yExpanded, pressable: a11yPressable(el))
-        // `(Focus, None) if focusable`: `can_focus` — takes focus, or a field with edit access.
-        case .focus: return el.focusable || el.hasEditAccess
+            return enabled && action == AccessibilityAction.disclosure(expanded: el.a11yExpanded, pressable: a11yPressable(el))
+        // `(Focus, None) if focusable`: `ariaDisabled` stays focusable when `focusable` is true.
+        case .focus: return !el.a11yDisabled && (el.focusable || (enabled && el.hasEditAccess))
         // `(Increment | Decrement, None) if steps`.
-        case .increment, .decrement: return el.handlers.onStep != nil
-        case .setValue: return el.hasEditAccess || el.handlers.onStep != nil
+        case .increment, .decrement: return enabled && el.handlers.onStep != nil
+        case .setValue:
+            return enabled && ((el.hasEditAccess && !el.a11yReadOnly) || el.handlers.onSetValue != nil || el.handlers.onStep != nil)
         case .scrollIntoView: return true
         }
     }

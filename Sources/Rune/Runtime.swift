@@ -593,9 +593,23 @@ public final class Runtime<State> {
         imagePacker.beginPaint()
         shownPixelIDs.removeAll(keepingCapacity: true)
         nextImageWake = nil
+        var activeBounds: [String: MotionRect] = [:]
+        for node in flatNodes {
+            if let bk = node.el.anchor?.boundaryKey, activeBounds[bk] == nil,
+               let bNode = flatNodes.first(where: { $0.key == bk }) {
+                activeBounds[bk] = presentedRectByPath[bNode.path] ?? bNode.zoomedTargetRect
+            }
+        }
+        sync2921.anchorBoundaryPushFlags.append(!activeBounds.isEmpty)
+        if !activeBounds.isEmpty {
+            AnchorLayoutHelper.pushActiveBoundaryRects(activeBounds)
+        }
     }
 
     internal func finishPixelPaint() {
+        if sync2921.anchorBoundaryPushFlags.popLast() == true {
+            AnchorLayoutHelper.popActiveBoundaryRects()
+        }
         imagePlayback.retain(shownPixelIDs)
         imagePacker.finishPixelPaint()
     }
@@ -1048,6 +1062,7 @@ public final class Runtime<State> {
     private var timeScaledNodeIds: Set<NodeId> = []
     private var sceneRideTrailingIds: Set<NodeId> = []
     internal var selectionState = RuntimeSelectionState()
+    internal var sync2921 = Sync2921RuntimeState<State>()
     internal var nativeInspection: NativeFrameInspection?
     internal var lastPoseNodes: [PoseNodeSnapshot] = []
     internal var lastMotionElements: [MotionElement] = []
@@ -1707,7 +1722,10 @@ public final class Runtime<State> {
     public func elements() -> [ElementInfo] {
         if nativeInspection?.hasInheritedFlags == true { materializeNativeInspection(motionElements: false) }
         if nativeInspection?.a11yMaterialized == false {
-            for i in lastElements.indices { completeNativeAccessibilityRecord(&lastElements[i]) }
+            for i in lastElements.indices {
+                completeNativeAccessibilityRecord(&lastElements[i])
+                completeWave1AElementInfo(&lastElements[i])
+            }
             nativeInspection?.a11yMaterialized = true
         }
         return lastElements
@@ -1717,7 +1735,10 @@ public final class Runtime<State> {
         if nativeInspection?.hasInheritedFlags == true { materializeNativeInspection(motionElements: false) }
         guard var info = firstReportedElement(where: { !$0.exiting && selectsElementSelector(key, path: $0.path, key: $0.key) })
             ?? firstReportedElement(where: { selectsElementSelector(key, path: $0.path, key: $0.key) }) else { return nil }
-        if nativeInspection?.a11yMaterialized == false { completeNativeAccessibilityRecord(&info) }
+        if nativeInspection?.a11yMaterialized == false {
+            completeNativeAccessibilityRecord(&info)
+            completeWave1AElementInfo(&info)
+        }
         return info
     }
 
@@ -1766,33 +1787,7 @@ public final class Runtime<State> {
     }
 
     private func elementAtWithin(_ within: String?, x: Float, y: Float, pick: Pick) -> Picked? {
-        let scopePath: String?
-        if let within {
-            guard let found = firstReportedElement(where: { selectsElementSelector(within, path: $0.path, key: $0.key) }) else {
-                return nil
-            }
-            scopePath = found.path
-        } else {
-            scopePath = nil
-        }
-
-        let pt = Vec2(x, y)
-        let paths = pickCandidates.paths(at: pt, viewport: viewport, order: paintOrderPaths, geometry: hitGeometryByPath)
-        for path in paths.reversed() {
-            if let scopePath, !(path == scopePath || path.hasPrefix(scopePath + "/")) {
-                continue
-            }
-            guard let geom = hitGeometryByPath[path],
-                  !geom.isExiting,
-                  (pick.includeTransparent || geom.opacity > 0.001),
-                  geom.contains(pt) else {
-                continue
-            }
-            let key = nodeByPath[path].flatMap { flatNodes[$0].key }
-                ?? firstReportedElement(where: { $0.path == path })?.key
-            return Picked(path: path, key: key)
-        }
-        return nil
+        elementsAtWithin(within, x: x, y: y, pick: pick).first
     }
 
     /// Whether window point `(x, y)` lies inside the drawn, clipped, and turned box of the element matching `key`.
@@ -3181,6 +3176,8 @@ public final class Runtime<State> {
         cx.envState.systemReducedMotion = cxSettings.hostReducedMotion
         cx.envState.safeAreaInsets = cxSettings.safeAreaInsets
         cx.envState.primaryPointer = cxSettings.primaryPointer
+        cx.envState.pointerLocked = cxSettings.pointerLocked
+        cx.envState.anchorPlacements = cxSettings.lastCommittedAnchorPlacements
         cx.envState.zoom = 1.0
         cx.envState.caret = focusedCaret
         cx.envState.selectionRects = computeSelectionBoxes(in: memoNodes)
@@ -3281,6 +3278,7 @@ public final class Runtime<State> {
         allowRebuildRegionRowReuse: Bool = true,
         preparingFor window: Runtime<State>? = nil
     ) -> MeasurePassResult? {
+        _ = applyOfferedLayoutSeedIfNeeded()
         let collector = LayoutReadCollector(rects: layoutSeen.rects)
         guard let viewPass = runViewPass(
             at: now,
@@ -3596,7 +3594,40 @@ public final class Runtime<State> {
         let authored = expandedContextOverride == nil
             ? KeyDiagnostics.repair(authoredRoot, at: nil) { authoredRenames.append($0) }
             : (tree: authoredRoot, warnings: [])
-        let rootEl = authored.tree
+        // Upstream `El.bindPath` (`PathBind<State>`): resolve element path during flattening and merge handlers/children.
+        // Read-only scan first so memoized child arrays (`memoLayoutChildren`) never undergo CoW copies.
+        func hasPathBind(_ el: El<State>) -> Bool {
+            if el.hasAuthoredHandlers && el.handlers.onPathBind != nil { return true }
+            for child in el.children where hasPathBind(child) { return true }
+            return false
+        }
+        let rootEl: El<State>
+        if hasPathBind(authored.tree) {
+            var boundRoot = authored.tree
+            func applyBindPaths(_ el: inout El<State>, path: String) {
+                if el.hasAuthoredHandlers, let onBind = el.handlers.onPathBind {
+                    var bind = PathBind<State>()
+                    onBind(path, &bind)
+                    bind.mergeInto(&el.handlers)
+                    if !bind.children.isEmpty {
+                        el.children.append(contentsOf: bind.children)
+                    }
+                    el.handlers.onPathBind = nil
+                }
+                var seenKeys: [String: Int] = [:]
+                for idx in el.children.indices {
+                    let (seg, _) = layoutPathSegment(keyId: el.children[idx].keyId, siblingIndex: idx, siblingKeysSeen: &seenKeys)
+                    if hasPathBind(el.children[idx]) {
+                        applyBindPaths(&el.children[idx], path: "\(path)/\(seg)")
+                    }
+                }
+            }
+            let rootBindPath = boundRoot.keyId.map { "/@\($0)" } ?? "/0"
+            applyBindPaths(&boundRoot, path: rootBindPath)
+            rootEl = boundRoot
+        } else {
+            rootEl = authored.tree
+        }
         let rootBg: Color? = rootEl.background.a >= 0.999 ? rootEl.background : nil
 
         let isReorderPermitted = !commitCut && !commitKind.snaps && !commitKind.lands && !reducedMotion
@@ -4096,6 +4127,9 @@ public final class Runtime<State> {
                     let triggerZoomed = (aSticky == .zero)
                         ? anchorFlat.zoomedTargetRect
                         : anchorFlat.zoomedTargetRect.offsetBy(Vec2(aSticky.x * aParentScale, aSticky.y * aParentScale))
+                    let boundaryRect: MotionRect? = a.boundaryKey.flatMap { bk in
+                        newFlat.first(where: { $0.key == bk })?.zoomedTargetRect
+                    }
                     let placement = AnchorLayoutHelper.zoomedPlacement(
                         anchor: a,
                         triggerZoomed: triggerZoomed,
@@ -4103,8 +4137,13 @@ public final class Runtime<State> {
                         localSize: Vec2(localRect.width, localRect.height),
                         overlayOwnScale: el.scale,
                         hasScaleTrack: anchoredOverlayHasScaleTrack(el, nodeId: nid),
-                        viewport: viewport
+                        viewport: viewport,
+                        boundaryRect: boundaryRect
                     )
+                    if let overlayKey = el.keyId {
+                        cxSettings.lastCommittedAnchorPlacements[overlayKey] = (side: placement.side, align: placement.align)
+                    }
+                    cxSettings.lastCommittedAnchorPlacements[a.key] = (side: placement.side, align: placement.align)
                     worldX = placement.unscaledOrigin.x
                     worldY = placement.unscaledOrigin.y
                     anchorScaleFactor = placement.zoom
@@ -4485,8 +4524,11 @@ public final class Runtime<State> {
                 mountedScales.updateValue(specScaleAnim, forKey: myIndex)
                 specScaleAnim = authoredScaleAnim
             }
+            if let frameAnim = el._cold?.frameMotionAnim, !selfInstantLayoutOrStyle {
+                layoutAnimSpec = LayoutAnim(x: frameAnim, y: frameAnim)
+            }
             let specTransition: Transition?
-            if ancestorInstant {
+            if ancestorInstant && el._cold?.enterInInstant != true {
                 specTransition = nil
             } else if let t = el.transition {
                 specTransition = t
@@ -4499,7 +4541,7 @@ public final class Runtime<State> {
             } else {
                 specTransition = nil
             }
-            let specSnapMount: Bool = commitCut || commitKind.snaps || (ancestorInstant && childInstant) || (reducedMotion && specTransition == nil)
+            let specSnapMount: Bool = commitCut || commitKind.snaps || (ancestorInstant && childInstant && el._cold?.enterInInstant != true) || (reducedMotion && specTransition == nil)
             let specEnterDelay: Float = (el.enterDelay > 0 && viewCommitCount > 1 && !cut && !commitKind.snaps && !commitKind.lands && !ancestorInstant && isFreshMount) ? el.enterDelay : 0
             ancestorInstants.append(ancestorInstant)
 
@@ -5562,6 +5604,7 @@ public final class Runtime<State> {
                prev.id != nid {
                 let matchedSpring: Spring = {
                     if let commitMotion { return commitMotion.spring }
+                    if let mAnim = node.el._cold?.matchedMotionAnim, case .spring(let sp) = mAnim.curve { return sp }
                     if let f = node.el.flightSpring { return f }
                     if case .spring(let sp) = node.el.layoutAnim?.x.curve { return sp }
                     return node.el.styleSpring ?? MotionTokens.REFLOW
@@ -6086,7 +6129,37 @@ public final class Runtime<State> {
                 retainingUnchanged: true
             )
         }
-        syncMotionLoops(specs: pass.loopSpecs, at: now, cut: activeSettleLoops)
+        // Wave 0/1B motion hooks: `transitionMotion`, `rideBottom` (`rideVertical`), `loopTimes`, `takeHandovers()`.
+        var loopTimesMap: [NodeId: UInt32] = [:]
+        var liveOnMountPaths: Set<String> = []
+        for node in pass.nodes {
+            if let tm = node.el._cold?.transitionMotionAnims {
+                scene.setTransitionMotion(node.nodeId, enter: tm.enter, exit: tm.exit)
+            }
+            if node.el._cold?.rideBottomMinTop != nil {
+                scene.setRideVertical(node.nodeId, 1.0)
+            }
+            if let times = node.el._cold?.loopTimesCount {
+                loopTimesMap[node.nodeId] = times
+            }
+            if node.el.handlers.onMount != nil {
+                liveOnMountPaths.insert(node.path)
+            }
+        }
+        drainSceneMatchedHandovers()
+        recordMeasuredVirtualItemHeights()
+        syncMotionLoops(specs: pass.loopSpecs, times: loopTimesMap, at: now, cut: activeSettleLoops)
+        // Fire `El.onMount` once pre-draw for newly mounted nodes (`3a07ce774`).
+        sync2921.mountedOnMountPaths.formIntersection(liveOnMountPaths)
+        for node in pass.nodes where node.el.handlers.onMount != nil && !sync2921.mountedOnMountPaths.contains(node.path) {
+            sync2921.mountedOnMountPaths.insert(node.path)
+            if let onMount = node.el.handlers.onMount {
+                var tx = makeTx(at: now)
+                onMount(&state, &tx)
+                applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+            }
+        }
+        _ = syncPointerLock(at: now)
         setGroupRestAfterCommit(
             nodes: pass.nodes,
             preState: preGroupSnapshot,
@@ -6490,6 +6563,9 @@ public final class Runtime<State> {
                 let triggerZoomed = (aSticky == .zero)
                     ? anchorFlat.zoomedTargetRect
                     : anchorFlat.zoomedTargetRect.offsetBy(Vec2(aSticky.x * aParentScale, aSticky.y * aParentScale))
+                let boundaryRect: MotionRect? = a.boundaryKey.flatMap { bk in
+                    flatNodes.first(where: { $0.key == bk })?.zoomedTargetRect
+                }
                 let placement = AnchorLayoutHelper.zoomedPlacement(
                     anchor: a,
                     triggerZoomed: triggerZoomed,
@@ -6497,8 +6573,13 @@ public final class Runtime<State> {
                     localSize: flatNodes[i].localSize,
                     overlayOwnScale: flatNodes[i].el.scale,
                     hasScaleTrack: anchoredOverlayHasScaleTrack(flatNodes[i].el, nodeId: flatNodes[i].nodeId),
-                    viewport: viewport
+                    viewport: viewport,
+                    boundaryRect: boundaryRect
                 )
+                if let overlayKey = flatNodes[i].key {
+                    cxSettings.lastCommittedAnchorPlacements[overlayKey] = (side: placement.side, align: placement.align)
+                }
+                cxSettings.lastCommittedAnchorPlacements[a.key] = (side: placement.side, align: placement.align)
                 worldX = placement.unscaledOrigin.x
                 worldY = placement.unscaledOrigin.y
             }
@@ -7666,6 +7747,31 @@ public final class Runtime<State> {
         pxScale: Float
     ) -> (rect: SIMD4<Float>, radii: SIMD4<Float>, color: Color, widthPx: Float)? {
         guard !el.noFocusRing else { return nil }
+        func resolvedRadii(off: Float) -> SIMD4<Float> {
+            if let customR = el._cold?.focusRingRadius {
+                let r = max(0, customR * pxScale + off)
+                return SIMD4<Float>(repeating: r)
+            }
+            return SIMD4<Float>(
+                devRadii.x >= 0 ? devRadii.x + off : devRadii.x - off,
+                devRadii.y >= 0 ? devRadii.y + off : devRadii.y - off,
+                devRadii.z >= 0 ? devRadii.z + off : devRadii.z - off,
+                devRadii.w >= 0 ? devRadii.w + off : devRadii.w - off
+            )
+        }
+        // `El.focusRingFor(key, width, offset, color)` draws a ring on this visual wrapper when `key` is focused.
+        if !isExiting, !effectiveInert,
+           let ringFor = el._cold?.focusRingFor,
+           focusVisible,
+           let fp = focusedPath,
+           let fIdx = nodeByPath[fp],
+           flatNodes.indices.contains(fIdx),
+           selectsElementSelector(ringFor.key, path: flatNodes[fIdx].path, key: flatNodes[fIdx].key) {
+            let off = ringFor.offset * pxScale
+            let ringW = ringFor.width * pxScale
+            let ringRect = SIMD4<Float>(devRect.x - off, devRect.y - off, devRect.z + off * 2.0, devRect.w + off * 2.0)
+            return (ringRect, resolvedRadii(off: off), ringFor.color, ringW)
+        }
         if !forceFocusRings && el.focusWithinRing == nil {
             guard focusVisible || (isFocused && el.role == .textInput),
                   isFocused || (focusedPath != nil && el.focusRingColor != nil) else { return nil }
@@ -7705,13 +7811,7 @@ public final class Runtime<State> {
             let off = rawOff * pxScale
             let ringW = rawW * pxScale
             let ringRect = SIMD4<Float>(devRect.x - off, devRect.y - off, devRect.z + off * 2.0, devRect.w + off * 2.0)
-            let ringRadii = SIMD4<Float>(
-                devRadii.x >= 0 ? devRadii.x + off : devRadii.x - off,
-                devRadii.y >= 0 ? devRadii.y + off : devRadii.y - off,
-                devRadii.z >= 0 ? devRadii.z + off : devRadii.z - off,
-                devRadii.w >= 0 ? devRadii.w + off : devRadii.w - off
-            )
-            return (ringRect, ringRadii, ringCol, ringW)
+            return (ringRect, resolvedRadii(off: off), ringCol, ringW)
         }
         guard !isExiting, !effectiveInert, !el.noFocusRing,
               let within = el.focusWithinRing,
@@ -7723,13 +7823,7 @@ public final class Runtime<State> {
         let off = within.offset * pxScale
         let ringW = within.width * pxScale
         let ringRect = SIMD4<Float>(devRect.x - off, devRect.y - off, devRect.z + off * 2.0, devRect.w + off * 2.0)
-        let ringRadii = SIMD4<Float>(
-            devRadii.x >= 0 ? devRadii.x + off : devRadii.x - off,
-            devRadii.y >= 0 ? devRadii.y + off : devRadii.y - off,
-            devRadii.z >= 0 ? devRadii.z + off : devRadii.z - off,
-            devRadii.w >= 0 ? devRadii.w + off : devRadii.w - off
-        )
-        return (ringRect, ringRadii, within.color, ringW)
+        return (ringRect, resolvedRadii(off: off), within.color, ringW)
     }
 
     private func emitFocusRingIfNeeded(
@@ -8548,6 +8642,9 @@ public final class Runtime<State> {
                 let aShift = preStickyById[aNode.nodeId]?.shift ?? stuckShiftsByPath[aNode.path] ?? .zero
                 if aShift != .zero, let aPres = preStickyRectById[aNode.nodeId] ?? presentedRectById[aNode.nodeId] {
                     let aParentScale = aNode.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].inheritedScale : nil } ?? 1.0
+                    let boundaryRect: MotionRect? = a.boundaryKey.flatMap { bk in
+                        flatNodes.first(where: { $0.key == bk }).flatMap { presentedRectById[$0.nodeId] ?? $0.zoomedTargetRect }
+                    }
                     let placement = AnchorLayoutHelper.zoomedPlacement(
                         anchor: a,
                         triggerZoomed: aPres,
@@ -8555,7 +8652,8 @@ public final class Runtime<State> {
                         localSize: Vec2(rect.width, rect.height),
                         overlayOwnScale: el.scale,
                         hasScaleTrack: anchoredOverlayHasScaleTrack(el, nodeId: p.id),
-                        viewport: viewport
+                        viewport: viewport,
+                        boundaryRect: boundaryRect
                     )
                     rect = MotionRect.fromXYWH(placement.unscaledOrigin.x, placement.unscaledOrigin.y, rect.width, rect.height)
                 }
@@ -8567,10 +8665,23 @@ public final class Runtime<State> {
                     rect.height
                 )
             }
+            if el._cold?.isHairline == true && pxScale > 0 {
+                let hairlinePt = 1.0 / pxScale
+                if rect.height <= 1.01 && rect.height > 0 {
+                    rect = MotionRect.fromXYWH(rect.x, rect.y, rect.width, hairlinePt)
+                } else if rect.width <= 1.01 && rect.width > 0 {
+                    rect = MotionRect.fromXYWH(rect.x, rect.y, hairlinePt, rect.height)
+                }
+            }
+            let pressVisNow = isNodePressedVisually(path: snap.path, effectiveInert: snap.effectiveInert || p.isExiting)
+            if pressVisNow, let pOff = el._cold?.pressOffset {
+                rect = MotionRect.fromXYWH(rect.x + pOff.x, rect.y + pOff.y, rect.width, rect.height)
+            }
             stuckShiftsByPath[snap.path] = stickyShift
             presentedRectById[p.id] = rect
             presentedScaleById[p.id] = scaleVec
-            let effRotate = own?.rotation ?? p.rotate
+            let liveRot = el._cold?.liveRotationBinding?.peekF32() ?? 0
+            let effRotate = (own?.rotation ?? p.rotate) + liveRot
 
             let ownHasTurn = abs(effRotate) > 1e-6
             let nodeTurn: Turn?
@@ -8772,8 +8883,30 @@ public final class Runtime<State> {
                 }
                 return isHovered ? 1.0 : 0.0
             }()
-            if !flatFocusWithin, !(isPressed && el.pressBg != nil), let hBg = el.hoverBg, hoverFrac > 0.0005 {
+            if !flatFocusWithin, !(isPressed && (el.pressBg != nil || el._cold?.pressFill != nil)), let hBg = el.hoverBg, hoverFrac > 0.0005 {
                 fillColor = blendColorOver(bottom: fillColor, top: hBg.scaleAlpha(hoverFrac), srgb: srgbBlend)
+            }
+            if isPressed, let pFill = el._cold?.pressFill {
+                fillColor = pFill
+            } else if !flatFocusWithin, let hFill = el._cold?.hoverFill, hoverFrac > 0.0005 {
+                fillColor = hoverFrac >= 0.999 ? hFill : Color(
+                    r: fillColor.r + (hFill.r - fillColor.r) * hoverFrac,
+                    g: fillColor.g + (hFill.g - fillColor.g) * hoverFrac,
+                    b: fillColor.b + (hFill.b - fillColor.b) * hoverFrac,
+                    a: fillColor.a + (hFill.a - fillColor.a) * hoverFrac
+                )
+            }
+            if isPressed, let pBorder = el._cold?.pressBorder {
+                borderColor = pBorder
+            } else if isFocused, let fBorder = el._cold?.focusBorderColor {
+                borderColor = fBorder
+            } else if !flatFocusWithin, let hBorder = el._cold?.hoverBorder, hoverFrac > 0.0005 {
+                borderColor = hoverFrac >= 0.999 ? hBorder : Color(
+                    r: borderColor.r + (hBorder.r - borderColor.r) * hoverFrac,
+                    g: borderColor.g + (hBorder.g - borderColor.g) * hoverFrac,
+                    b: borderColor.b + (hBorder.b - borderColor.b) * hoverFrac,
+                    a: borderColor.a + (hBorder.a - borderColor.a) * hoverFrac
+                )
             }
             let carriedScrolled = carriedScroll(for: snap, scale: { newScaleByPath[$0] }, cache: &carriedScrollCache) { newTurnByPath[$0] }
             let scrolled: Vec2 = {
@@ -8894,6 +9027,8 @@ public final class Runtime<State> {
             let elementTextValue: String? = nodeIsSecure ? nil : rawTextValue
             var elementDrawnText: String? = nil
             var elementElision: TextElision? = nil
+            var elementTextSize: [Float]? = nil
+            var elementTextCut = false
             let paintedLabelValue: String? = {
                 guard let raw = el.plainText else { return nil }
                 if nodeIsSecure && !el.isRevealed && !raw.isEmpty && !(p.isExiting && el.role == .textInput) {
@@ -8902,7 +9037,11 @@ public final class Runtime<State> {
                 return raw
             }()
 
-            let totalShapePieces = el.shapes.reduce(0) { $0 + $1.pieceCount }
+            let dynamicShapes: [Shape] = el._cold?.shapeBuilder.map { builder in
+                [builder(Vec2(rect.width, rect.height), pxScale)]
+            } ?? []
+            let effectiveShapes: [Shape] = dynamicShapes.isEmpty ? el.shapes : (el.shapes + dynamicShapes)
+            let totalShapePieces = effectiveShapes.reduce(0) { $0 + $1.pieceCount }
             let layerOp = el.elLayerOpacity
             let paintAlphaTotal = (alpha * layerOp).clamped(to: 0...1)
             let hasChildren = !(childrenByParent[p.id]?.isEmpty ?? true)
@@ -9534,7 +9673,7 @@ public final class Runtime<State> {
                     : SIMD2<Float>(devRect.x + (devRect.z - wExact) * 0.5, devRect.y + (devRect.w - hExact) * 0.5)
                 let drawFrac = p.draw.clamped(to: 0...1)
                 let baseTrim = (el.runtimeExtra(RenderExtrasKey.shapeTrim) as? Vec2) ?? liveTrim
-                for shape in el.shapes {
+                for shape in effectiveShapes {
                     let effectiveShape: Shape
                     if let t = baseTrim {
                         effectiveShape = shape.trimmed(start: t.x, end: t.x + (t.y - t.x) * drawFrac)
@@ -9636,6 +9775,68 @@ public final class Runtime<State> {
                             }
                         }
                     }
+                }
+
+                // 7a. Pre-positioned glyph entries (`El.positionedText`)
+                // Kept out of `emitNodeEnter`'s frame (`@inline(never)`) so debug stack stays under 512 KB.
+                @inline(never) func emitPositionedTextSection() {
+                    if let posText = el._cold?.positionedTextPayload, !posText.entries.isEmpty {
+                        let posOriginX: Float
+                        let posOriginY: Float
+                        let posScaleX: Float
+                        let posScaleY: Float
+                        if let vb = posText.viewBox, vb.x > 0, vb.y > 0 {
+                            posOriginX = devRect.x
+                            posOriginY = devRect.y
+                            posScaleX = devRect.z / vb.x
+                            posScaleY = devRect.w / vb.y
+                        } else {
+                            posOriginX = shapeAt.x
+                            posOriginY = shapeAt.y
+                            posScaleX = scaleVec.x * pxScale
+                            posScaleY = scaleVec.y * pxScale
+                        }
+                        let defaultPosColor = liveTextColor ?? el.textColor ?? defaultViewFg
+                        var maxW: Float = 0
+                        var maxH: Float = 0
+                        for entry in posText.entries where !entry.text.isEmpty {
+                            let entryColor = applyPressColor(effPressColor, to: entry.color ?? defaultPosColor, frac: effPressFrac)
+                            let shaped = textSystem.shape(
+                                text: entry.text,
+                                style: entry.style,
+                                maxWidth: nil,
+                                pixelScale: pxScale,
+                                emitGlyphs: true
+                            )
+                            maxW = max(maxW, entry.x + shaped.size.x)
+                            maxH = max(maxH, entry.y + shaped.size.y)
+                            let baseX = posOriginX + entry.x * posScaleX
+                            let baseY = posOriginY + entry.y * posScaleY
+                            let gc = entryColor.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                            for g in shaped.glyphs {
+                                let gx = baseX + g.rect.x * posScaleX
+                                let gy = baseY + g.rect.y * posScaleY
+                                let gw = g.rect.z * posScaleX
+                                let gh = g.rect.w * posScaleY
+                                let primIdx = primitives.count
+                                primitives.append(.glyph(
+                                    rect: SIMD4<Float>(gx, gy, gw, gh),
+                                    uv: g.uv,
+                                    color: gc,
+                                    gamma: 1.0,
+                                    clip: devClip,
+                                    turn: useLayer ? 0 : effRotate
+                                ))
+                                recordGlyphPage(primIdx, g.atlasPage)
+                            }
+                        }
+                        if !nodeIsSecure && elementTextSize == nil {
+                            elementTextSize = [maxW, maxH]
+                        }
+                    }
+                }
+                if el._cold?.positionedTextPayload != nil {
+                    emitPositionedTextSection()
                 }
 
                 // 7b. TerminalGrid (`terminalGridPayload`)
@@ -10262,6 +10463,7 @@ public final class Runtime<State> {
                     if !nodeIsSecure {
                         elementDrawnText = shaped.drawnText
                         elementElision = elided
+                        elementTextSize = [shaped.size.x, shaped.size.y]
                     }
                     let innerH = max(0, (snappedEdgesPx[3] - snappedEdgesPx[1]) / pxScale - (el.layout.padding.top + el.layout.padding.bottom) * scaleVec.y)
                     let exactInnerWPx = max(0, (rExact[2] - rExact[0]) - (el.layout.padding.left + el.layout.padding.right) * scaleVec.x * pxScale)
@@ -10281,12 +10483,14 @@ public final class Runtime<State> {
                             baseClipPx: devClip
                         )
                         : nil
+                    let isTextCutNow = shaped.wasTruncated || shaped.elided != nil
+                        || (resolvedText.truncateFade && resolvedText.advanceRun == nil
+                            && shaped.size.x * pxScale > layoutInnerW * pxScale + 0.5)
+                    elementTextCut = isTextCutNow
                     if el.isHelpWhenTruncated {
                         // Node::text_cut uses the painted elision or the fade layout's full width.
                         // Wrapping a whole label onto more lines does not remove any of its text.
-                        textTruncated = shaped.wasTruncated || shaped.elided != nil
-                            || (resolvedText.truncateFade && resolvedText.advanceRun == nil
-                                && shaped.size.x * pxScale > layoutInnerW * pxScale + 0.5)
+                        textTruncated = isTextCutNow
                     }
                     let selPaintInk = emitSelectableHighlightIfNeeded(
                         snap: snap, el: el, isExiting: p.isExiting, activeSelectionRanges: activeSelectionRanges,
@@ -10801,7 +11005,18 @@ public final class Runtime<State> {
                 drawnText: elementDrawnText,
                 elision: elementElision
             ))
-            infos[infos.count - 1].a11yInput = ElementA11yInput(el, edit: editValue, modalMember: activeModalPath == nil ? nil : modalMemberPaths.contains(snap.path))
+            applyWave1AInfoOnEmit(
+                &infos[infos.count - 1],
+                snap: snap,
+                corners: p.corners,
+                borderColor: borderColor,
+                editValue: editValue,
+                hasTextValue: elementTextValue != nil,
+                nodeIsSecure: nodeIsSecure,
+                elementTextSize: elementTextSize,
+                elementTextCut: elementTextCut,
+                modalMember: activeModalPath == nil ? nil : modalMemberPaths.contains(snap.path)
+            )
             if shouldEmit && !nodeExiting && !snap.effectiveInert {
                 if el.isImeCursor && !hasFocusedTextInput && nextImeCursorArea == nil {
                     nextImeCursorArea = rect.xywh
@@ -11775,7 +11990,7 @@ public final class Runtime<State> {
     internal func primaryPressHitPredicate(_ node: FlatNode) -> Bool {
         let h = node.el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onBackgroundPress != nil || h.onDoubleClick != nil ||
-            h.onPointerDown != nil || h.onDrag != nil || h.dragOut != nil ||
+            h.onPointerDown != nil || h.onDrag != nil || h.dragOut != nil || h.pointerLockHandler != nil ||
             node.el.attachedDragOutItem != nil || h.editLens != nil ||
             nodeTakesFocus(node.el) || node.el.pressBg != nil || node.el.pressColor != nil || node.el.pressScaleFactor != nil ||
             node.el.isModal || node.el.pressFocusesBelow || (node.el.role == .button && node.el.explicitHit)
@@ -11823,6 +12038,10 @@ public final class Runtime<State> {
             slice2State.currentInputTime = prevTime
         }
         if slice2State.autoscroll.move(to: pos, at: now) { wakeAt(now) }
+        if advanceActiveEdgeDrag(to: pos, touchId: nil, at: now) {
+            pointerPosition = pos
+            return
+        }
         let moved = pos != pointerPosition
         // A drag reads the field's layout where it goes (`reads_text_layout`).
         if moved && primaryPointerHeld && !textRows.isEmpty { fillTextNear() }
@@ -11830,6 +12049,7 @@ public final class Runtime<State> {
             hoverPaused = false
             releaseHoverHold()
             resetKitHoverHoldOnPointerMove()
+            stepHelpState(event: .pointerMoved(now: now), at: now)
             if var pair = inputMachines.currentDoubleClickPair {
                 if !PressRun.withinSlop(pair.downPoint, pos) {
                     pair.moved = true
@@ -11967,6 +12187,7 @@ public final class Runtime<State> {
             moveDispatched: moveDispatched,
             moveAllLiveOnly: moveAllLiveOnly
         )
+        updateLinkHover(at: pos, at: now)
     }
 
     private func hasHoverVisualInChain(_ path: String?) -> Bool {
@@ -12164,6 +12385,38 @@ public final class Runtime<State> {
         inputMachines.focusMachine.lastPressedWasPointer = true
         // Every press dismisses the tooltip, a press on its own trigger too (`press_help` is gone, #1013).
         dismissHelp(at: now)
+        sync2921.activePressPointForTx = PointerEvent(
+            x: pos.x,
+            y: pos.y,
+            windowX: pos.x,
+            windowY: pos.y,
+            w: viewport.x,
+            h: viewport.y,
+            pressing: true
+        )
+
+        // Passive `El.onAnyPress` observers run on every press without consuming or stealing focus.
+        for obsNode in flatNodes where !obsNode.effectiveInert {
+            if let onAny = obsNode.el.handlers.onAnyPress {
+                let r = presentedRectByPath[obsNode.path] ?? obsNode.targetRect
+                let ev = PointerEvent(
+                    x: pos.x - r.x,
+                    y: pos.y - r.y,
+                    windowX: pos.x,
+                    windowY: pos.y,
+                    w: r.width,
+                    h: r.height,
+                    pressing: true
+                )
+                var tx = makeTx(at: now, button: button, mods: mods == .none ? nil : mods)
+                onAny(&state, button, ev, &tx)
+                applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+            }
+        }
+
+        if button == .primary, beginEdgeDragIfMatched(at: pos, touchId: nil, mods: mods, at: now) {
+            return
+        }
 
         if button != .primary {
             inputMachines.pressClicks.clear()
@@ -12175,7 +12428,14 @@ public final class Runtime<State> {
         if let mPath = activeModalPath, let mIdx = nodeByPath[mPath] {
             let hitInsideModalMember: Bool = modalMemberPaths.contains { memberPath in
                 if let geom = hitGeometryByPath[memberPath] {
-                    return geom.contains(pos)
+                    if geom.contains(pos) { return true }
+                    // Entrance fade from opacity 0 (`141d1ea6b`): do not treat a click inside
+                    // the modal's target rect as an outside dismissal while fading in.
+                    if let r = presentedRectByPath[memberPath] ?? nodeByPath[memberPath].map({ flatNodes[$0].targetRect }),
+                       halfOpenContains(r, pos) {
+                        return true
+                    }
+                    return false
                 }
                 if let r = presentedRectByPath[memberPath] ?? nodeByPath[memberPath].map({ flatNodes[$0].targetRect }) {
                     return halfOpenContains(r, pos)
@@ -12183,12 +12443,18 @@ public final class Runtime<State> {
                 return false
             }
             if !hitInsideModalMember {
-                if flatNodes[mIdx].el.modalClickOutside, let dismiss = flatNodes[mIdx].el.handlers.modalDismiss {
+                let modalEl = flatNodes[mIdx].el
+                let repostSecondary = (button == .secondary && modalEl._cold?.modalSecondaryRepost == true)
+                if modalEl.modalClickOutside || repostSecondary, let dismiss = modalEl.handlers.modalDismiss {
                     var tx = makeTx(at: now)
                     dismiss(&state, &tx)
                     applyTx(tx, at: now)
                 }
-                return
+                if repostSecondary {
+                    flushPendingCommitIfNeeded(at: now)
+                } else {
+                    return
+                }
             }
         }
 
@@ -12249,6 +12515,10 @@ public final class Runtime<State> {
                 if let (hitNode, _, _) = hitTestDetailed(at: pos, predicate: { _ in true }) {
                     logEvent("secondary press \(hitNode.path)")
                 }
+                if openImageMenuIfApplicable(at: pos, at: now) {
+                    recordSecondaryTitlebarDown(at: pos, captured: true)
+                    return
+                }
                 handleSelectableSecondaryClick(at: pos, at: now)
                 recordSecondaryTitlebarDown(at: pos, captured: captured)
             }
@@ -12268,6 +12538,13 @@ public final class Runtime<State> {
             #if os(Linux)
             if mouse && primaryPasteDown(at: pos, now: now) { return }
             #endif
+        }
+
+        if button == .primary,
+           let resizeHit = hitTestDetailed(at: pos, predicate: { $0.el._cold?.windowResizeEdge != nil }),
+           let edge = resizeHit.node.el._cold?.windowResizeEdge {
+            sync2921.pendingResizeAction = edge
+            return
         }
 
         playgroundPointerDown(at: pos, at: now)
@@ -12409,13 +12686,13 @@ public final class Runtime<State> {
                 }
             } else {
                 let focusableTarget: FlatNode? = {
-                    if isTextBox || (!preservesFocus && nodeTakesFocus(node.el)) { return node }
+                    if isTextBox || (!preservesFocus && nodeTakesFocus(node.el) && node.el._cold?.keyboardFocusOnly != true) { return node }
                     guard !preservesSel && !preservesFocus && !onLink && !inEditSubtree else { return nil }
                     var pIdx = node.parentIndex
                     while let i = pIdx, i < flatNodes.count {
                         let cand = flatNodes[i]
                         if cand.effectiveInert { return nil }
-                        if nodeTakesFocus(cand.el) { return cand }
+                        if nodeTakesFocus(cand.el) && cand.el._cold?.keyboardFocusOnly != true { return cand }
                         if cand.el.isModal { return nil }
                         pIdx = cand.parentIndex
                     }
@@ -12472,12 +12749,28 @@ public final class Runtime<State> {
         var downRanHandler = false
         var downAllLiveOnly = true
 
+        if optedButton, button == .primary {
+            tryCapturePointerLock(at: pos, targetPath: node.path, touch: !mouse, at: now)
+        }
+
         if optedButton, let onDown = node.el.handlers.onPointerDown {
             var tx = makeTx(at: now, button: button, mods: mods == .none ? nil : mods)
             onDown(&state, press, &tx)
             downRanHandler = true
             downAllLiveOnly = downAllLiveOnly && tx.liveOnlyRequested
             applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+        }
+
+        // TextInput pill primary press (`El.onPillPress`) runs before caret placement.
+        if optedButton, button == .primary,
+           let onPillPress = node.el.handlers.onPillPress,
+           let pillId = inputPillAt(node.index, x: pos.x, y: pos.y) {
+            var tx = makeTx(at: now, button: button, mods: mods == .none ? nil : mods)
+            let handled = onPillPress(&state, pillId, press, &tx)
+            applyTx(tx, at: now, markDirtyIfNotLiveOnly: handled && !tx.liveOnlyRequested)
+            if handled {
+                return
+            }
         }
 
         // TextInput caret placement / double-click word selection / drag selection
@@ -12616,7 +12909,15 @@ public final class Runtime<State> {
         let inputMark = noteInput(at: now)
         // The release queued a press (`Action::Press`), an input action whatever it changes.
         var releaseQueuedPress = false
-        defer { endInputDispatch(inputMark, queuedAction: releaseQueuedPress) }
+        defer {
+            sync2921.activePressPointForTx = nil
+            endInputDispatch(inputMark, queuedAction: releaseQueuedPress)
+        }
+        if button == .primary, endActiveEdgeDrag(at: pos, touchId: nil, cancelled: false, at: now) {
+            pointerPosition = pos
+            primaryPointerHeld = false
+            return
+        }
         let pointerMovedAtUp = (pos != pointerPosition)
         let prevMods = slice2State.currentMods
         let prevTime = slice2State.currentInputTime
@@ -13123,10 +13424,46 @@ public final class Runtime<State> {
             inputMachines.focusMachine.suppressedRepeatKey = nil
         }
         let physKey = inputMachines.activePhysicalKey
+        let prevKeyDir = sync2921.activeKeyDirection
+        if let fPath = focusedPath, let fIdx = nodeByPath[fPath], flatNodes.indices.contains(fIdx) {
+            sync2921.activeKeyDirection = flatNodes[fIdx].flow == .rtl ? .rtl : .ltr
+        } else {
+            sync2921.activeKeyDirection = .ltr
+        }
+        defer { sync2921.activeKeyDirection = prevKeyDir }
         dismissHelp(at: now)
-        // 1. Escape cancels an in-progress drag (`DragPhase.up`, `isCancelled = true`)
+        // 1. Escape releases pointer lock or cancels an in-progress drag (`DragPhase.up`, `isCancelled = true`)
+        if ev.key == .escape, releasePointerLock(at: now) {
+            return true
+        }
         if ev.key == .escape, cancelActiveDrag(at: nil, time: now) {
             return true
+        }
+        // Outermost-first `El.onKeyPreview` along focused ancestor chain (or root) runs before element handlers.
+        do {
+            var previewChain: [Int] = []
+            if let fPath = focusedPath, let fIdx = nodeByPath[fPath] {
+                var cur: Int? = fIdx
+                while let i = cur, flatNodes.indices.contains(i) {
+                    previewChain.append(i)
+                    if flatNodes[i].el.isModal { break }
+                    cur = flatNodes[i].parentIndex
+                }
+                previewChain.reverse()
+            } else if !flatNodes.isEmpty {
+                previewChain = [0]
+            }
+            for idx in previewChain where !flatNodes[idx].effectiveInert {
+                if let preview = flatNodes[idx].el.handlers.onKeyPreview {
+                    var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
+                    let taken = preview(&state, ev, &tx)
+                    let consumed = Tx.took(taken, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: consumed && !tx.liveOnlyRequested, liveOnlyLabel: "onKeyPreview")
+                    if consumed {
+                        return true
+                    }
+                }
+            }
         }
         if !isRepeat {
             pressedKeyFocusPath = focusedPath
@@ -13205,7 +13542,11 @@ public final class Runtime<State> {
                    handleMenuOrGroupNavigation(ev, focusedIndex: fIdx, isRepeat: isRepeat, at: now) {
                     return true
                 }
+                let readOnlyField = isReadOnlyField(fNode.el)
                 if ev.mods.primaryCommand, (ev.key == .command("v") || ev.key == .text("v") || ev.key == .text("V")) {
+                    if readOnlyField {
+                        return true
+                    }
                     if pasteClipboardNow(at: now) {
                         return true
                     }
@@ -13222,9 +13563,13 @@ public final class Runtime<State> {
                      ev.key == .command("x") || ev.key == .text("x") || ev.key == .text("X")) {
                     return true
                 }
-                let isCopyOrCut = ev.mods.primaryCommand &&
-                    (ev.key == .command("c") || ev.key == .text("c") || ev.key == .text("C") ||
-                     ev.key == .command("x") || ev.key == .text("x") || ev.key == .text("X"))
+                let isCutKey = ev.mods.primaryCommand &&
+                    (ev.key == .command("x") || ev.key == .text("x") || ev.key == .text("X"))
+                let isCopyOrCut = (ev.mods.primaryCommand &&
+                    (ev.key == .command("c") || ev.key == .text("c") || ev.key == .text("C"))) || isCutKey
+                if readOnlyField && isCutKey {
+                    return true
+                }
                 let preCopyHTML: String? = (isCopyOrCut && edit.isRichEnabled && !edit.isSecure && edit.hasSelection)
                     ? {
                         let html = edit.toHTML(range: edit.selectedUTF8Range)
@@ -13272,6 +13617,13 @@ public final class Runtime<State> {
                 let prevEdit = edit
                 let outcome = edit.handleKey(ev, layout: editLayout, textSystem: textSystem, pixelScale: pixelScale)
                 edit.isRevealed = stateRevealed
+                let selectionMoved = edit.cursor != prevEdit.cursor || edit.anchor != prevEdit.anchor
+                func fireInputSelectionIfNeeded() {
+                    guard selectionMoved, let onSel = fNode.el.handlers.onInputSelection else { return }
+                    var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
+                    onSel(&state, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                }
                 switch outcome {
                 case .ignored:
                     if edit.didRequestBlur && activeModalPath == nil {
@@ -13293,11 +13645,16 @@ public final class Runtime<State> {
                     editLens.set(&state, edit)
                     pendingCaretFollow = true
                     selectionState.pendingFollowCaret = true
+                    fireInputSelectionIfNeeded()
                     dirtyCommit(at: now, why: CommitWhy.input)
                     return true
                 case .modified:
+                    if readOnlyField {
+                        return true
+                    }
                     selectionState.pendingFollowCaret = true
                     deliverInputEdit(el: fNode.el, previousEdit: prevEdit, newEdit: edit, editLens: editLens, at: now)
+                    fireInputSelectionIfNeeded()
                     return true
                 case .submit:
                     if isRepeat { return true }
@@ -13314,8 +13671,14 @@ public final class Runtime<State> {
                     // Without `onTextSubmit`, let Return fall through to `.defaultButton()` if one exists.
                 case .copy(let copied):
                     selectionState.pendingFollowCaret = true
-                    recordCopy(ClipboardContent(copied, html: preCopyHTML))
-                    if edit.text != prevEdit.text {
+                    var customCopy: ClipboardContent? = nil
+                    if let onCopy = fNode.el.handlers.onInputCopy {
+                        var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
+                        customCopy = onCopy(&state, isCutKey, &tx)
+                        applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                    }
+                    recordCopy(customCopy ?? ClipboardContent(copied, html: preCopyHTML))
+                    if edit.text != prevEdit.text && !readOnlyField {
                         deliverInputEdit(el: fNode.el, previousEdit: prevEdit, newEdit: edit, editLens: editLens, at: now)
                     } else {
                         editLens.set(&state, edit)
@@ -13327,6 +13690,7 @@ public final class Runtime<State> {
                         }
                         dirtyCommit(at: now, why: CommitWhy.input)
                     }
+                    fireInputSelectionIfNeeded()
                     return true
                 }
             }
@@ -13383,13 +13747,22 @@ public final class Runtime<State> {
             let takesReturn = fNode.el.role == .listItem || fNode.el.role == .option ||
                 fNode.el.role == .treeItem || fNode.el.role == .menuItem ||
                 fNode.el.role == .link || fNode.el.role == .row ||
-                fNode.el.role == .gridCell || fNode.el.focusHighlightColor != nil
+                fNode.el.role == .gridCell || fNode.el.focusHighlightColor != nil ||
+                fNode.el._cold?.pressOnReturn == true
             if fNode.el.handlers.editLens == nil && ev.mods == .none &&
                (pressesOnSpace || (ev.key == .enter && (takesReturn || defaultButtonNode() == nil))) {
                 if isRepeat { return true }
                 if invokeKeyboardPress(fNode, at: now) { return true }
             }
         } else if handleUnfocusedMenuNavigation(ev, isRepeat: isRepeat, at: now) {
+            return true
+        }
+
+        if handleCaretBrowseKey(ev, at: now) {
+            return true
+        }
+
+        if tryDirectionalFocus(event: ev, at: now) {
             return true
         }
 
@@ -13851,7 +14224,94 @@ public final class Runtime<State> {
         currentTime = now
         fileDropState.handle(phase)
         flightRecorder.record(kind: "fileDrop", at: now)
-        let accepted = routeFileDropPhase(phase, at: now)
+        var dropFeedbackAccepted = false
+        switch phase {
+        case .entered(let files, at: let pt):
+            let urls = files.map(\.url)
+            sync2921.activeDragPaths = urls
+            sync2921.activeDragMods = slice2State.currentMods
+            sync2921.activeDragOperations = .copy
+            if let hit = hitTestDetailed(at: pt, predicate: { $0.el.handlers.drop != nil }),
+               let spec = hit.node.el.handlers.drop {
+                let pEv = PointerEvent(
+                    x: hit.localPoint.x,
+                    y: hit.localPoint.y,
+                    windowX: pt.x,
+                    windowY: pt.y,
+                    w: hit.rect.width,
+                    h: hit.rect.height,
+                    pressing: false
+                )
+                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations)
+                if let fbFn = spec.dropFeedback {
+                    let fb = fbFn(state, info)
+                    dropFeedbackAccepted = fb.operation != nil
+                    sync2921.activeDropOperation = fb.operation
+                } else if let accFn = spec.acceptsDrag {
+                    dropFeedbackAccepted = accFn(state, info)
+                    sync2921.activeDropOperation = dropFeedbackAccepted ? info.defaultOperation : nil
+                }
+                if let onMoveWithin = spec.onDropMoveWithin {
+                    var tx = makeTx(at: now)
+                    onMoveWithin(&state, pEv, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                }
+            }
+        case .hovered(at: let pt):
+            let urls = sync2921.activeDragPaths
+            sync2921.activeDragMods = slice2State.currentMods
+            if let hit = hitTestDetailed(at: pt, predicate: { $0.el.handlers.drop != nil }),
+               let spec = hit.node.el.handlers.drop {
+                let pEv = PointerEvent(
+                    x: hit.localPoint.x,
+                    y: hit.localPoint.y,
+                    windowX: pt.x,
+                    windowY: pt.y,
+                    w: hit.rect.width,
+                    h: hit.rect.height,
+                    pressing: false
+                )
+                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations)
+                if let fbFn = spec.dropFeedback {
+                    let fb = fbFn(state, info)
+                    dropFeedbackAccepted = fb.operation != nil
+                    sync2921.activeDropOperation = fb.operation
+                } else if let accFn = spec.acceptsDrag {
+                    dropFeedbackAccepted = accFn(state, info)
+                    sync2921.activeDropOperation = dropFeedbackAccepted ? info.defaultOperation : nil
+                }
+                if let onMoveWithin = spec.onDropMoveWithin {
+                    var tx = makeTx(at: now)
+                    onMoveWithin(&state, pEv, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+                }
+            }
+        case .dropped(let files, at: _):
+            sync2921.activeDragPaths = files.map(\.url)
+            defer {
+                sync2921.activeDragPaths = []
+                sync2921.activeDragMods = .none
+                sync2921.activeDragOperations = []
+                sync2921.activeDropOperation = nil
+            }
+            let accepted = routeFileDropPhase(phase, at: now)
+            if let handler = onFileDrop {
+                var tx = makeTx(at: now)
+                handler(&state, phase, &tx)
+                applyTx(tx, at: now)
+                if !tx.liveOnlyRequested {
+                    dirtyCommit(at: now, why: CommitWhy.input)
+                }
+                return true
+            }
+            return accepted
+        case .exited:
+            sync2921.activeDragPaths = []
+            sync2921.activeDragMods = .none
+            sync2921.activeDragOperations = []
+            sync2921.activeDropOperation = nil
+        }
+        let accepted = routeFileDropPhase(phase, at: now) || dropFeedbackAccepted
         if let handler = onFileDrop {
             var tx = makeTx(at: now)
             handler(&state, phase, &tx)
@@ -13904,17 +14364,7 @@ public final class Runtime<State> {
     // MARK: - Private Helpers
 
     internal func runPickReads(_ tx: inout Tx) {
-        while !tx.pickReads.isEmpty {
-            let batch = tx.pickReads
-            tx.pickReads.removeAll(keepingCapacity: true)
-            for read in batch {
-                let picked = elementAtWithin(read.within, x: read.x, y: read.y, pick: read.pick)
-                var stateBox: Any = state
-                if read.invoke(&stateBox, picked, &tx), let updated = stateBox as? State {
-                    state = updated
-                }
-            }
-        }
+        runSync2921TxReads(&tx)
     }
 
     internal func applyTx(
@@ -14238,12 +14688,19 @@ public final class Runtime<State> {
             a11yAnnouncement.say(ann.text, politeness: ann.politeness)
         }
         processTxSlice2Actions(&mutableTx, at: now)
+        drainSync2921Tx(mutableTx, at: now)
         // A latched focus ask schedules a commit (`latch_requests`: `focus_to` sets `dirty`), so a
         // `Tx.focusWhenShown` from a poll or handler that changed nothing still resolves.
         let latchedFocusWhenShown = tx.requestedFocusKey != nil && tx.focusAskedWhenShown
         let hasCommitRequests = nonOffsetCommitRequests || (!canFastApplyOffsets && !tx.scrollOffsetRequests.isEmpty) || blurDroppedFocus || latchedFocusWhenShown
         if tx.liveOnlyRequested {
-            liveLane.set()
+            // Upstream `91474e38f`: if no live bindings are subscribed, clear pending live wake
+            // instead of spinning indefinitely on an unsubscribed live-only tx.
+            if !liveSubscriptions.isEmpty {
+                liveLane.set()
+            } else {
+                _ = liveLane.take()
+            }
             if recordLiveOnlySkip(handler: liveOnlyLabel, at: now) {
                 dirtyCommit(at: now, external: external, clearLiveCheck: false, why: why)
             }
@@ -14506,6 +14963,7 @@ public final class Runtime<State> {
         textSystem.rest()
         imagePacker.rest()
         rewindRecorder?.rest()
+        runSync2921RestTrim()
         guard let onRest else { return }
         let deadline = nextWakeDeadline
         if updateIf(at: now, onRest) || nextWakeDeadline != deadline { waker.wake() }
@@ -15620,7 +16078,21 @@ public final class Runtime<State> {
 
     private func stepHelpState(event: HelpStepEvent, at now: Double) {
         let delays = currentHelpDelays()
-        for effect in stepHelpTip(&helpState.tipState, event: event, openDelay: delays.open, skipDelay: delays.skip) {
+        let customOpenDelay: Double? = {
+            let targetPath: String?
+            switch event {
+            case .frame(let over, _):
+                switch over {
+                case .help(let t), .focused(let t), .forced(let t): targetPath = t.path
+                default: targetPath = nil
+                }
+            default:
+                targetPath = helpState.tipState.target?.path
+            }
+            guard let p = targetPath, let idx = nodeByPath[p], flatNodes.indices.contains(idx) else { return nil }
+            return flatNodes[idx].el._cold?.helpDelaySeconds
+        }()
+        for effect in stepHelpTip(&helpState.tipState, event: event, openDelay: customOpenDelay ?? delays.open, skipDelay: delays.skip) {
             switch effect {
             case .wakeAt:
                 break

@@ -392,34 +392,95 @@ extension Runtime {
         return best
     }
 
-    /// Commits open composition and delivers `.focusLost` when focus leaves `prevNode`. `why`: the
-    /// focus move's cause, `INPUT` when a press or key moved it, else the handler's or commit's.
+    /// Commits open composition and delivers `.focusLost`, `El.onFocusLost`, `El.onFocusChange`,
+    /// and `El.onFocusWithinChange` when focus transitions from `prevNode` to `newPath`.
     internal func handleKitFocusTransition(prevNode: FlatNode?, newPath: String?, at now: Double, why: UInt16 = CommitWhy.input) {
-        guard let prevNode, prevNode.path != newPath else { return }
+        let prevPath = prevNode?.path
+        guard prevPath != newPath else { return }
         if !kitHooks.isDispatchingFocusLost {
             kitHooks.isDispatchingFocusLost = true
             defer { kitHooks.isDispatchingFocusLost = false }
 
-            if let editLens = prevNode.el.handlers.editLens {
-                var edit = editLens.get(state)
-                if edit.preedit != nil, edit.finishPreedit() {
-                    editLens.set(&state, edit)
-                    if let onChange = prevNode.el.handlers.onTextChange {
-                        var tx = makeTx(at: now)
-                        onChange(&state, edit.text, &tx)
+            if let prevNode {
+                if let editLens = prevNode.el.handlers.editLens {
+                    var edit = editLens.get(state)
+                    if edit.preedit != nil, edit.finishPreedit() {
+                        editLens.set(&state, edit)
+                        if let onChange = prevNode.el.handlers.onTextChange {
+                            var tx = makeTx(at: now)
+                            onChange(&state, edit.text, &tx)
+                            applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: why)
+                        }
+                        dirtyCommit(at: now, why: why)
+                    }
+                }
+                if let onPhys = prevNode.el.handlers.onPhysicalInput {
+                    var tx = makeTx(at: now)
+                    let handled = onPhys(&state, .focusLost, &tx)
+                    Tx.took(handled, &tx)
+                    if handled || !tx.liveOnlyRequested {
                         applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: why)
                     }
-                    dirtyCommit(at: now, why: why)
                 }
-            }
-            if let onPhys = prevNode.el.handlers.onPhysicalInput {
-                var tx = makeTx(at: now)
-                let handled = onPhys(&state, .focusLost, &tx)
-                Tx.took(handled, &tx)
-                if handled || !tx.liveOnlyRequested {
+                // Upstream #2295/#2303: `El.onFocusLost` (deduplicated after window blur).
+                if sync2921.lastWindowBlurredFocusPath != prevNode.path,
+                   let onFocusLost = prevNode.el.handlers.onFocusLost {
+                    var tx = makeTx(at: now)
+                    onFocusLost(&state, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: why)
+                }
+                // Upstream #1985: `El.onFocusChange(false)`.
+                if let onFocusChange = prevNode.el.handlers.onFocusChange {
+                    var tx = makeTx(at: now)
+                    onFocusChange(&state, false, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: why)
                 }
             }
+
+            // Upstream #1985: `El.onFocusChange(true)` for newly focused element.
+            if let newPath, let newIdx = nodeByPath[newPath] {
+                sync2921.lastWindowBlurredFocusPath = nil
+                let newNode = flatNodes[newIdx]
+                if let onFocusChange = newNode.el.handlers.onFocusChange {
+                    var tx = makeTx(at: now)
+                    onFocusChange(&state, true, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: why)
+                }
+                // Upstream #2027: opt-in `El.revealCaretOnFocus(true)` schedules caret reveal on focus.
+                if newNode.el._cold?.revealCaretOnFocus == true && newNode.el.handlers.editLens != nil {
+                    pendingCaretFollow = true
+                }
+            }
+
+            // Upstream #1985: `El.onFocusWithinChange` across entering/leaving ancestor chains.
+            func ancestorChain(for path: String?) -> [String] {
+                guard let path, let idx = nodeByPath[path] else { return [] }
+                var out: [String] = []
+                var cur: Int? = idx
+                while let i = cur, flatNodes.indices.contains(i) {
+                    out.append(flatNodes[i].path)
+                    cur = flatNodes[i].parentIndex
+                }
+                return out
+            }
+            let oldAncestors = Set(ancestorChain(for: prevPath))
+            let newAncestorsList = ancestorChain(for: newPath)
+            let newAncestors = Set(newAncestorsList)
+            for leftPath in oldAncestors where !newAncestors.contains(leftPath) {
+                if let idx = nodeByPath[leftPath], let fn = flatNodes[idx].el.handlers.onFocusWithinChange {
+                    var tx = makeTx(at: now)
+                    fn(&state, false, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: why)
+                }
+            }
+            for enteredPath in newAncestorsList where !oldAncestors.contains(enteredPath) {
+                if let idx = nodeByPath[enteredPath], let fn = flatNodes[idx].el.handlers.onFocusWithinChange {
+                    var tx = makeTx(at: now)
+                    fn(&state, true, &tx)
+                    applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, why: why)
+                }
+            }
+            sync2921.lastFocusWithinPaths = newAncestors
         }
     }
 

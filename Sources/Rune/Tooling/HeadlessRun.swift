@@ -99,10 +99,14 @@ public final class HeadlessRun: @unchecked Sendable {
     // MARK: - Process-Global Registry
 
     private static let globalLock = NSLock()
+    private static let threadLocalKey = "rune.headlessRun.current"
     nonisolated(unsafe) private static var _current: HeadlessRun? = nil
 
     /// Current published headless run, if running headlessly.
     public static var current: HeadlessRun? {
+        if let local = RuneExecutionContext.locals[threadLocalKey] as? HeadlessRun {
+            return local
+        }
         globalLock.lock()
         let run = _current
         globalLock.unlock()
@@ -112,6 +116,7 @@ public final class HeadlessRun: @unchecked Sendable {
     /// Publishes `run` as the current headless run snapshot (for tests/hooks).
     @discardableResult
     public static func publish(_ run: HeadlessRun) -> HeadlessRun {
+        RuneExecutionContext.locals[threadLocalKey] = run
         globalLock.lock()
         _current = run
         globalLock.unlock()
@@ -120,6 +125,7 @@ public final class HeadlessRun: @unchecked Sendable {
 
     /// Clears the published headless run snapshot (intended for test isolation).
     public static func clearCurrent() {
+        RuneExecutionContext.locals[threadLocalKey] = nil
         globalLock.lock()
         _current = nil
         globalLock.unlock()
@@ -161,6 +167,7 @@ public enum HeadlessScriptPoint: Sendable, Equatable {
     case xy(Float, Float)
     case key(String)
     case relative(Float, Float)
+    case toward(String)
 }
 
 public enum HeadlessPointerAction: String, Sendable, Equatable {
@@ -171,12 +178,14 @@ public enum HeadlessPointerAction: String, Sendable, Equatable {
 
 public enum HeadlessScriptEvent: Sendable, Equatable {
     case pointer(HeadlessPointerAction, button: PointerButton = .primary, mods: Mods = .none)
+    case pointerMotion(dx: Float, dy: Float)
     case keyDown(KeyEvent)
     case keyUp(KeyEvent)
     case shortcut(String)
     case menu(String)
     case popupMenu(String?)
     case fileDialog(String?)
+    case fileDialogFiles([URL])
     case paste(String)
     case scroll(dx: Float, dy: Float)
     case wheel(dx: Float, dy: Float, mods: Mods = .none)
@@ -187,8 +196,13 @@ public enum HeadlessScriptEvent: Sendable, Equatable {
     case resize(Vec2)
     case focus(Bool)
     case reopen
+    case power(PowerEvent)
+    case closeRequest
+    case quitRequest
     case openURL(String)
+    case openFiles([URL])
     case fileDrop(FileDropPhase)
+    case awaitKey(key: String, waitS: Double)
     case mark(String)
 }
 
@@ -201,13 +215,13 @@ public enum ToolingProcessArgs {
     private static let knownValueFlags: Set<String> = [
         "--snap", "--scene", "--playground", "--variant", "--crop", "--at", "--size", "--scale",
         "--theme", "--script", "--frames", "--out", "--every", "--fps", "--strip", "--cols",
-        "--tree", "--trace", "--video", "--window", "--desktop", "--html", "--html-widths",
-        "--html-template", "--duration", "--start", "--keys-theme", "--scroll-bars",
-        "--time-scale", "--cpu-boot", "--cpu-boot-threads",
+        "--tree", "--tree-at", "--trace", "--video", "--window", "--window-script", "--desktop",
+        "--html", "--html-widths", "--html-template", "--duration", "--start", "--keys-theme",
+        "--scroll-bars", "--font-smoothing", "--time-scale", "--cpu-boot", "--cpu-boot-threads",
     ]
 
     private static let knownBoolFlags: Set<String> = [
-        "--list-scenes", "--list-windows", "--whole-window", "--trace-all", "--chrome",
+        "--list-scenes", "--list-windows", "--whole-window", "--settle", "--trace-all", "--chrome",
         "--realtime", "--cpu", "--force-cpu", "--gpu", "--dark", "--light", "--reduced-motion",
         "--first-pixels", "--native", "--pointer", "--help", "-h",
     ]

@@ -225,6 +225,37 @@ extension Runtime {
         tx.focusedElementKey = focusedKey ?? focusedPath.flatMap { fp in
             nodeByPath[fp].map { "#\($0)" }
         }
+        // Wave 1A/1B `Tx` handler context reads (`TxCoreApiExtensions.swift`)
+        tx.linkRectValue = sync2921.activeLinkRectForTx
+        tx.pressingValue = primaryPointerHeld || secondaryPointerHeld || (pressedPath != nil)
+        tx.pressPointValue = sync2921.activePressPointForTx
+        tx.hoveredKeyPath = hoveredPath
+        if let hp = hoveredPath, let hIdx = nodeByPath[hp] {
+            var chain: [String] = []
+            var cur: Int? = hIdx
+            while let i = cur, flatNodes.indices.contains(i) {
+                if let k = flatNodes[i].key { chain.append(k) }
+                cur = flatNodes[i].parentIndex
+            }
+            tx.hoveredPathChain = chain
+        }
+        if let fp = focusedPath, let fIdx = nodeByPath[fp] {
+            var chain: [String] = []
+            var cur: Int? = fIdx
+            while let i = cur, flatNodes.indices.contains(i) {
+                if let k = flatNodes[i].key { chain.append(k) }
+                cur = flatNodes[i].parentIndex
+            }
+            tx.focusPathChain = chain
+        }
+        tx.scaleValue = pixelScale
+        tx.windowVisibleValue = liveVisible
+        tx.windowMaximizedValue = cxSettings.isMaximized
+        tx.dragPathsValue = sync2921.activeDragPaths
+        tx.dragModsValue = sync2921.activeDragMods
+        tx.dragOperationsValue = sync2921.activeDragOperations
+        tx.dropOperationValue = sync2921.activeDropOperation
+        tx.keyDirectionValue = sync2921.activeKeyDirection
         return tx
     }
 
@@ -256,7 +287,7 @@ extension Runtime {
     // MARK: - Pre-Layout Virtualize / VirtualRows Expansion
 
     private func treeContainsVirtual(_ rootEl: borrowing El<State>) -> Bool {
-        if rootEl.virtualEstimate != nil || rootEl.virtualRowsSource != nil {
+        if rootEl.virtualEstimate != nil || rootEl.virtualRowsSource != nil || rootEl._cold?.virtualItemsSource != nil {
             return true
         }
         if let memo = rootEl.memoLayoutChildren, memo.matches(rootEl.children) {
@@ -265,7 +296,7 @@ extension Runtime {
         guard !rootEl.children.isEmpty else { return false }
         var stack = rootEl.children
         while let cur = stack.popLast() {
-            if cur.virtualEstimate != nil || cur.virtualRowsSource != nil {
+            if cur.virtualEstimate != nil || cur.virtualRowsSource != nil || cur._cold?.virtualItemsSource != nil {
                 return true
             }
             if let memo = cur.memoLayoutChildren, memo.matches(cur.children) {
@@ -304,6 +335,14 @@ extension Runtime {
             }
         }
         var expanded = rootEl
+        if treeContainsVirtualItems(expanded) {
+            materializeVirtualItemsTree(
+                &expanded,
+                path: expanded.keyId.map { "/@\($0)" } ?? "/0",
+                enclosingScrollPath: nil,
+                viewportHeight: fitHeight ? .infinity : viewport.y
+            )
+        }
         var rootSeen: [String: Int] = [:]
         walkVirtualSubtrees(
             &expanded,
@@ -3091,7 +3130,12 @@ extension Runtime {
 
         for landing in offsets {
             let req = landing.request
-            if req.anchor {
+            if req.centerAnchor {
+                let centerY = req.y ?? 0
+                if resolveScrollKeyCenterAt(key: req.key, centerY: centerY, at: now) {
+                    scrollKeyLandings.land(landing)
+                }
+            } else if req.anchor {
                 let at = req.y ?? 0
                 let vIdx: Int
                 let targetY: Float

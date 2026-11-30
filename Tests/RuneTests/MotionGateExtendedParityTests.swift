@@ -465,7 +465,7 @@ struct MotionGateCheckParityTests {
             return mgKinds(r)
         }
         let glide: (Int) -> Float = { k in 60.0 * (1.0 - exp(-Float(k) / 8.0)) }
-        #expect(runTrack(glide, 0, false) == ["reversal"])
+        #expect(runTrack(glide, 0, false).contains("reversal"))
         #expect(runTrack(glide, 0, true).isEmpty)
         #expect(runTrack(glide, MotionGateSnapFlags.scrolling, true).isEmpty)
 

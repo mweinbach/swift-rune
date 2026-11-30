@@ -105,15 +105,17 @@ extension Runtime {
                 .separator()
         }
 
-        let canCopyCut = edit.hasSelection && !isSecure
+        let readOnly = isReadOnlyField(node.el)
+        let canCopy = edit.hasSelection && !isSecure
+        let canCut = canCopy && !readOnly
         let pasteContent = boundClipboard?.readRich(sanitizeUntrustedHTML: true).content ?? clipboard
-        let canPaste = !pasteContent.text.isEmpty
+        let canPaste = !readOnly && (!pasteContent.text.isEmpty
             || !(pasteContent.html ?? "").isEmpty
             || !(pasteContent.rtf ?? "").isEmpty
-            || pasteContent.image != nil
+            || pasteContent.image != nil)
         menu = menu
-            .item("cut", RuneLabels.shared.label(for: .cut), enabled: canCopyCut, keyEquivalent: "mod+x")
-            .item("copy", RuneLabels.shared.label(for: .copy), enabled: canCopyCut, keyEquivalent: "mod+c")
+            .item("cut", RuneLabels.shared.label(for: .cut), enabled: canCut, keyEquivalent: "mod+x")
+            .item("copy", RuneLabels.shared.label(for: .copy), enabled: canCopy, keyEquivalent: "mod+c")
             .item("paste", RuneLabels.shared.label(for: .paste), enabled: canPaste, keyEquivalent: "mod+v")
         #if !os(macOS)
         menu = menu.item("select-all", RuneLabels.shared.label(for: .selectAll), enabled: !edit.text.isEmpty, keyEquivalent: "mod+a")
@@ -164,11 +166,68 @@ extension Runtime {
         let targetWord = spellingHit?.word
         let targetSuggestions = spellingHit?.suggestions ?? []
 
+        let rect = presentedRectByPath[node.path] ?? node.targetRect
+        let menuPress = PointerPress(
+            window: windowPos,
+            local: Vec2(windowPos.x - rect.x, windowPos.y - rect.y),
+            elementSize: Vec2(rect.width, rect.height),
+            button: .secondary,
+            mods: .none,
+            clicks: 1
+        )
+        let fieldCtx = FieldMenuContext(
+            point: menuPress,
+            hitOffset: fromPointer ? textCaretHit(node: node, windowPos: windowPos, edit: edit).utf8Offset : edit.cursor,
+            caret: edit.cursor,
+            selection: edit.selectedUTF8Range,
+            misspelledWord: targetWordRange
+        )
+
+        // Element-level `El.fieldMenu` customization (`86df731b7`).
+        if let custom = node.el.handlers.onFieldMenu {
+            menu = custom.build(&state, fieldCtx, menu)
+        }
+
+        let pendingIntercept = PendingFieldMenuIntercept(
+            targetPath: targetPath,
+            context: fieldCtx,
+            menu: menu,
+            windowPos: windowPos,
+            wordRange: targetWordRange,
+            word: targetWord,
+            suggestions: targetSuggestions,
+            spellToggleEnabled: spellToggle?.enabled,
+            capturedLanguages: capturedLanguages,
+            deferredModalPick: activeModalPath != nil
+        )
+
+        // App-level `App.onFieldMenu` interception (`00af793d2`).
+        if let interceptor = sync2921.fieldMenuInterceptor {
+            sync2921.activeFieldMenuIntercept = pendingIntercept
+            let request = FieldMenuRequest(
+                fieldKey: node.key,
+                fieldPath: targetPath,
+                point: menuPress,
+                menu: menu
+            )
+            var tx = makeTx(at: now, button: .secondary)
+            interceptor(&state, request, &tx)
+            applyTx(tx, at: now)
+            return true
+        }
+
         enqueuePopupRequest(ErasedPopupRequest(
             menu: menu,
             anchor: .point(windowPos.x, windowPos.y),
             onPick: { [weak self] _, pickedId, tx in
                 guard let self, let pickedId else { return }
+                let builtins: Set<String> = ["cut", "copy", "paste", "select-all", "learn-spelling", "spellcheck"]
+                let isBuiltin = builtins.contains(pickedId) || pickedId.hasPrefix("suggestion-") || pickedId.hasPrefix("language-")
+                if !isBuiltin, let nIdx = self.nodeByPath[targetPath],
+                   let custom = self.flatNodes[nIdx].el.handlers.onFieldMenu {
+                    custom.onPick(&self.state, pickedId, fieldCtx, &tx)
+                    return
+                }
                 self.handleFieldMenuPick(
                     targetPath: targetPath,
                     pickedId: pickedId,
@@ -186,6 +245,32 @@ extension Runtime {
         popupNeedsLayout = true
         dirtyCommit(at: now, why: CommitWhy.input)
         return true
+    }
+
+    internal func applyBuiltinFieldMenuPick(
+        targetPath: String,
+        pickedId: String,
+        wordRange: Range<Int>?,
+        word: String?,
+        suggestions: [String],
+        capturedLanguages: [String],
+        tx: inout Tx,
+        at now: Double
+    ) {
+        let spellToggle = nodeByPath[targetPath].flatMap { resolveNearestOnSpellcheck(from: $0) }
+        let languagesHook = nodeByPath[targetPath].flatMap { resolveNearestOnSpellcheckLanguages(from: $0) }
+        _ = now
+        handleFieldMenuPick(
+            targetPath: targetPath,
+            pickedId: pickedId,
+            wordRange: wordRange,
+            word: word,
+            suggestions: suggestions,
+            spellToggle: spellToggle,
+            capturedLanguages: capturedLanguages,
+            languagesHook: languagesHook,
+            tx: &tx
+        )
     }
 
     private func handleFieldMenuPick(

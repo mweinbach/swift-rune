@@ -86,9 +86,10 @@ internal final class RuneAXTextField: RuneNSAccessibilityElement {
 
     init(node: AccessibilityNode, parent: AnyObject?, snapshot: Snapshot,
          onAction: (@Sendable (String, AccessibilityAction) -> Void)?,
-         onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)?) {
+         onSetValue: (@Sendable (String, AccessibilityActionValue) -> Void)?,
+         onCustomAction: (@Sendable (String, Int32) -> Void)? = nil) {
         state = snapshot
-        super.init(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue)
+        super.init(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue, onCustomAction: onCustomAction)
     }
 
     @MainActor

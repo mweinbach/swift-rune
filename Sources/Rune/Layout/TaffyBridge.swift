@@ -350,7 +350,11 @@ enum TaffyBridge {
     static func fitRoomStyle(raw: RuneTaffy.TaffyStyle, parentRow: Bool) -> RuneTaffy.TaffyStyle {
         var s = raw
         let mainMax = parentRow ? raw.maxSize.width : raw.maxSize.height
-        s.size = raw.maxSize
+        // Upstream dec2e9f08: stretch cross side to parent rather than cross max_w/max_h
+        // when cross max exceeds parent's cross size.
+        s.size = parentRow
+            ? RuneTaffy.Size(width: mainMax, height: .auto)
+            : RuneTaffy.Size(width: .auto, height: mainMax)
         s.minSize = RuneTaffy.Size(
             width: raw.minSize.width.isAuto ? .length(0) : raw.minSize.width,
             height: raw.minSize.height.isAuto ? .length(0) : raw.minSize.height

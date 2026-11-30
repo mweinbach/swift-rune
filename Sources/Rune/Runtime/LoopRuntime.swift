@@ -12,10 +12,12 @@ struct LoopSampleResult {
 /// Tracks active `LoopSpec` / `Cycle` / `MotionSequence` presentation tracks for mounted nodes.
 struct LoopRuntime {
     internal var entries: [NodeId: LoopSpec] = [:]
+    internal var timesEntries: [NodeId: UInt32] = [:]
     var tracks: [NodeId: LoopTrack] = [:]
 
     mutating func sync(
         specs: [(id: NodeId, spec: LoopSpec)],
+        times: [NodeId: UInt32] = [:],
         startFor: (NodeId) -> Double,
         sceneContains: (NodeId) -> Bool,
         reducedMotion: Bool,
@@ -23,12 +25,14 @@ struct LoopRuntime {
     ) {
         _ = reducedMotion
         entries = entries.filter { sceneContains($0.key) }
+        timesEntries = timesEntries.filter { sceneContains($0.key) }
         tracks = tracks.filter { sceneContains($0.key) }
         var seen = Set<NodeId>(minimumCapacity: specs.count)
         for (id, spec) in specs {
             seen.insert(id)
             let nodeStart = startFor(id)
-            if let existingSpec = entries[id], var existingTrack = tracks[id] {
+            let limit = times[id]
+            if let existingSpec = entries[id], var existingTrack = tracks[id], timesEntries[id] == limit {
                 if existingSpec != spec {
                     existingTrack.retime(spec: spec, at: nodeStart)
                     entries[id] = spec
@@ -40,11 +44,21 @@ struct LoopRuntime {
                 tracks[id] = existingTrack
                 continue
             }
-            var track = LoopTrack(spec: spec, now: nodeStart)
+            var track: LoopTrack
+            if let limit {
+                track = LoopTrack.withTimes(spec, times: limit, now: nodeStart)
+            } else {
+                track = LoopTrack(spec: spec, now: nodeStart)
+            }
             if cut {
                 track.finish()
             }
             entries[id] = spec
+            if let limit {
+                timesEntries[id] = limit
+            } else {
+                timesEntries.removeValue(forKey: id)
+            }
             tracks[id] = track
         }
         for id in Array(tracks.keys) where !seen.contains(id) {
@@ -57,6 +71,7 @@ struct LoopRuntime {
             } else {
                 tracks.removeValue(forKey: id)
                 entries.removeValue(forKey: id)
+                timesEntries.removeValue(forKey: id)
             }
         }
     }

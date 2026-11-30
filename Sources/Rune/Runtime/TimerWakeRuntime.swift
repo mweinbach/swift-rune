@@ -161,7 +161,9 @@ extension Runtime {
         currentTime = clock
         schedulePendingWakes(from: clock)
         drainDueWakeDeadlines(through: clock)
-        let changed = runPoll(at: clock)
+        let pollChanged = runPoll(at: clock)
+        let playgroundChanged = pollPlaygroundRestingWake(at: clock)
+        let changed = pollChanged || playgroundChanged
         // The tree this change builds hasn't committed: input before the next frame commits it
         // apart (`self.pending.polled_change |= changed`).
         polledChange = polledChange || changed

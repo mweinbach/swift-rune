@@ -51,15 +51,23 @@ public struct TextSelection: Equatable, Hashable, Sendable {
     public var texts: [SelectedText]
     public var text: String
     public var backward: Bool
+    /// True when virtual-row collection hit its row or byte cap (`TextSelection::truncated`, #1888).
+    public var isTruncated: Bool
 
-    public init(texts: [SelectedText], text: String, backward: Bool = false) {
+    public init(texts: [SelectedText], text: String, backward: Bool = false, truncated: Bool = false) {
         self.texts = texts
         self.text = text
         self.backward = backward
+        self.isTruncated = truncated
     }
 
     public var isEmpty: Bool {
         text.isEmpty || texts.isEmpty
+    }
+
+    /// Reports whether virtual-row selection collection hit its row or byte cap (`TextSelection::truncated`).
+    public func truncated() -> Bool {
+        isTruncated
     }
 }
 
