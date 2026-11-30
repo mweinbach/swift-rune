@@ -969,6 +969,17 @@ public struct KnobHandle: Sendable {
 }
 
 /// Top-level `RuneKnobs` namespace for keyboard shortcuts and panel builders.
+///
+/// ```swift
+/// struct AppState { var knobs = Knobs() }
+/// let rim = Knob("Rim width", min: 0.0, max: 3.0, default: 1.0)
+/// let groups = [KnobGroup("Panel", region: "panel", knobs: [rim])]
+/// let panel: El<AppState> = el().border(s.knobs.get(rim), Color.white)
+/// let root: El<AppState> = el()
+///     .child(panel)
+///     .child(RuneKnobs.layer(knobs: s.knobs, groups: groups, style: .dark(), keyPath: \.knobs))
+/// // in onKey: if RuneKnobs.key(&s.knobs, event: ev) { return true }
+/// ```
 public enum RuneKnobs {
     /// `⌘⇧K` toggles the panel and `Esc` closes it (`rune_knobs::key`).
     @discardableResult

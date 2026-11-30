@@ -175,12 +175,29 @@ public extension RuneKnobs {
     ) -> El<State> {
         guard knobs.open else { return container }
         var out = container
-        let origin = windowLayout(containerKey).map { ($0[0], $0[1]) } ?? (Float(0), Float(0))
-        let rects: [(String, [Float])] = groups.compactMap { g in
-            guard !g.region.isEmpty, let r = windowLayout(g.region) else { return nil }
-            return (g.name, r)
+        let origin = windowLayoutWith(containerKey) { Vec2($0[0], $0[1]) } ?? .zero
+        // Where the regions are in the window follows every scroll, so read only the ones in use:
+        // all of them while picking (the pointer is tested against each), else the outlined one.
+        let picking = knobs.picking
+        let rects: [(String, [Float])]
+        if picking {
+            rects = groups.compactMap { g in
+                guard !g.region.isEmpty, let r = windowLayout(g.region) else { return nil }
+                return (g.name, r)
+            }
+        } else if let hovered = knobs.hoverGroup {
+            var found: [(String, [Float])] = []
+            for g in groups where g.name == hovered && !g.region.isEmpty {
+                if let r = windowLayout(g.region) {
+                    found = [(g.name, r)]
+                    break
+                }
+            }
+            rects = found
+        } else {
+            rects = []
         }
-        if knobs.picking {
+        if picking {
             out = out.child(
                 el()
                     .key("knobs-pick")
@@ -188,16 +205,21 @@ public extension RuneKnobs {
                     .wFull()
                     .hFull()
                     .onPointerMove { state, press, tx in
-                        tx.instant()
                         let hit = regionAt(rects, x: press.window.x, y: press.window.y)
                         if state[keyPath: keyPath].hoverGroup != hit {
+                            tx.instant()
                             state[keyPath: keyPath].hoverGroup = hit
+                        } else {
+                            // Still over the outlined region: nothing the view shows moves.
+                            tx.liveOnly()
                         }
                     }
                     .onHover { state, inside, tx in
                         if !inside {
                             tx.instant()
                             state[keyPath: keyPath].hoverGroup = nil
+                        } else {
+                            tx.liveOnly()
                         }
                     }
                     .onClick { state, tx in
@@ -212,13 +234,13 @@ public extension RuneKnobs {
            let (name, r) = rects.first(where: { $0.0 == outlined }) {
             var outline: El<State> = el()
                 .key("knobs-outline")
-                .absolute(x: r[0] - origin.0, y: r[1] - origin.1)
+                .absolute(x: r[0] - origin.x, y: r[1] - origin.y)
                 .w(r[2])
                 .h(r[3])
                 .rounded(6)
                 .border(1, style.outline)
                 .inert(true)
-            if knobs.picking {
+            if picking {
                 outline = outline.child(
                     row()
                         .key("knobs-tag")
@@ -236,13 +258,40 @@ public extension RuneKnobs {
         return out
     }
 
+    /// The groups whose part of the window shows now: their region is laid out and overlaps the
+    /// page beside the panel. Each region is read only for whether it overlaps, so a scroll that
+    /// moves the regions builds the panel again only when one comes into view or leaves it.
+    static func seen(knobs: Knobs, groups: [KnobGroup]) -> Set<Int> {
+        guard knobs.open else { return [] }
+        guard let page = windowLayout("knobs-page"), page.count >= 4 else { return [] }
+        let pageLeft = page[0]
+        let pageTop = page[1]
+        let pageRight = page[0] + page[2]
+        let pageBottom = page[1] + page[3]
+        var result: Set<Int> = []
+        for g in groups.indices {
+            let region = groups[g].region
+            guard !region.isEmpty else { continue }
+            let overlaps = windowLayoutWith(region) { r in
+                r.count >= 4
+                    && r[2] > 0.0 && r[3] > 0.0
+                    && r[0] < pageRight && r[0] + r[2] > pageLeft
+                    && r[1] < pageBottom && r[1] + r[3] > pageTop
+            }
+            if overlaps == true {
+                result.insert(g)
+            }
+        }
+        return result
+    }
+
     /// Right-hand side panel wrapping `page` (`rune_knobs::side`).
     static func side<State>(
         page: El<State>,
         knobs: Knobs,
         groups: [KnobGroup],
         style: KnobStyle = .dark(),
-        seen: Set<Int> = [],
+        seen: Set<Int>? = nil,
         keyPath: WritableKeyPath<State, Knobs>,
         filterEditKeyPath: WritableKeyPath<State, TextEdit>? = nil
     ) -> El<State> {
@@ -274,43 +323,52 @@ public extension RuneKnobs {
             .w(knobs.open ? w : 0)
             .hFull()
             .clip(true)
+            .clipSoft(0.0)
             .motion(slide)
 
         if knobs.open {
+            let resolvedSeen = seen ?? RuneKnobs.seen(knobs: knobs, groups: groups)
+            let out = Transition.identity.springs(
+                SpringPair(enter: slide, exit: Spring(duration: slide.duration * 1.4, bounce: 0.0))
+            )
             let sidePanel = sidePanelContent(
                 knobs: knobs,
                 groups: groups,
                 style: style,
-                seen: seen,
+                seen: resolvedSeen,
                 keyPath: keyPath,
                 filterEditKeyPath: filterEditKeyPath
             )
+            .transition(out)
             let edge: El<State> = el()
                 .key("knobs-edge")
                 .absolute(x: 0, y: 0)
                 .w(6)
                 .hFull()
                 .cursor(.resizeColumn)
-                .onDragStart { state, tx in
-                    tx.instant()
-                    state[keyPath: keyPath].resizeStartWidth = state[keyPath: keyPath].sideW()
-                }
                 .onDrag { state, drag, tx in
                     tx.instant()
-                    let base = state[keyPath: keyPath].resizeStartWidth > 0
-                        ? state[keyPath: keyPath].resizeStartWidth
-                        : state[keyPath: keyPath].sideW()
-                    let resized = (base - drag.delta.x)
-                        .clamped(to: RuneKnobsDefaults.sideMin...RuneKnobsDefaults.sideMax)
-                        .rounded()
-                    state[keyPath: keyPath].width = resized
-                }
-                .onDragEnd { state, cancelled, tx in
-                    tx.instant()
-                    if cancelled {
-                        state[keyPath: keyPath].width = state[keyPath: keyPath].resizeStartWidth
+                    switch drag.phase {
+                    case .down:
+                        // The gesture keeps the width it started from; the view reads nothing new.
+                        state[keyPath: keyPath].resizeStartWidth = state[keyPath: keyPath].sideW()
+                        tx.liveOnly()
+                    case .move:
+                        let base = state[keyPath: keyPath].resizeStartWidth > 0
+                            ? state[keyPath: keyPath].resizeStartWidth
+                            : state[keyPath: keyPath].sideW()
+                        let resized = (base - drag.delta.x)
+                            .clamped(to: RuneKnobsDefaults.sideMin...RuneKnobsDefaults.sideMax)
+                            .rounded()
+                        state[keyPath: keyPath].width = resized
+                    case .up:
+                        if drag.isCancelled {
+                            state[keyPath: keyPath].width = state[keyPath: keyPath].resizeStartWidth
+                        } else {
+                            tx.liveOnly()
+                        }
+                        state[keyPath: keyPath].resizeStartWidth = 0
                     }
-                    state[keyPath: keyPath].resizeStartWidth = 0
                 }
                 .onDoubleClick { state, tx in
                     tx.instant()
@@ -409,8 +467,8 @@ public extension RuneKnobs {
 
         var panel: El<State> = col()
             .key("knobs-side-panel")
+            .absolute(x: 0, y: 0)
             .w(w)
-            .shrink(0)
             .hFull()
             .minH(0)
             .bg(style.bg)
@@ -460,6 +518,8 @@ public extension RuneKnobs {
                 if state[keyPath: keyPath].kbd && state[keyPath: keyPath].drag == nil {
                     state[keyPath: keyPath].kbd = false
                     tx.instant()
+                } else {
+                    tx.liveOnly()
                 }
             }
 
@@ -1109,8 +1169,14 @@ public extension RuneKnobs {
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
         let val = knobs.get(knob)
-        let span = max(1e-5, knob.max - knob.min)
-        let frac = min(max((val - knob.min) / span, 0), 1)
+        let rawSpan = knob.max - knob.min
+        let frac: Float
+        if rawSpan > 0 && rawSpan.isFinite && val.isFinite && knob.min.isFinite {
+            let rawFrac = (val - knob.min) / max(1e-5, rawSpan)
+            frac = rawFrac.isFinite ? min(max(rawFrac, 0), 1) : 0
+        } else {
+            frac = 0
+        }
         let isDragging = knobs.drag == knob.name
         let isHot = knobs.hot == knob.name
         let changed = abs(val - knob.default) > 1e-4

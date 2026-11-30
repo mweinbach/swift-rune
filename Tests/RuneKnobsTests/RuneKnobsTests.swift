@@ -1098,9 +1098,9 @@ struct RuneKnobsTests {
         _ = rt1.keyDown(KeyEvent(key: .arrowLeft, mods: Mods(shift: true)), at: 1.5); tick1()
         #expect(rt1.state.knobs.edit.selectedUTF8Range == 2..<3)
         // Unhandled modifier chord while filtering must not clear `filtering` (tree.rs:205-212)
-        _ = rt1.keyDown(KeyEvent(key: .text("q"), mods: Self.primaryMods()), at: 1.55); tick1()
+        _ = rt1.keyDown(KeyEvent(key: .command("q"), mods: Self.primaryMods()), at: 1.55); tick1()
         #expect(rt1.state.knobs.filtering)
-        _ = rt1.keyDown(KeyEvent(key: .text("a"), mods: Self.primaryMods()), at: 1.6); tick1()
+        _ = rt1.keyDown(KeyEvent(key: .command("a"), mods: Self.primaryMods()), at: 1.6); tick1()
         #expect(rt1.state.knobs.edit.selectedUTF8Range == 0..<5)
         _ = rt1.keyDown(KeyEvent(key: .text("left")), at: 1.7); tick1()
         #expect(rt1.state.knobs.query == "left")
@@ -1187,5 +1187,349 @@ struct RuneKnobsTests {
         rt5.markNeedsCommit(); tick5()
         _ = rt5.keyDown(KeyEvent(key: .text("s")), at: 1.5); tick5()
         #expect(rt5.state.knobs.query == "pads")
+    }
+
+    // MARK: - Wave 2 Upstream Parity Tests (eff95e80..596e51e7)
+
+    // Upstream: crates/rune-knobs/src/tests.rs::clamp_handles_inverted_bounds_nan_bounds_and_nan_values (#1632)
+    @Test func clampHandlesInvertedBoundsNaNBoundsAndNaNValues() {
+        let a = Knob("A", min: 0.0, max: 10.0, default: 5.0)
+        let b = Knob("B", min: -1.0, max: 1.0, default: 0.0).step(0.5)
+
+        // Valid continuous and stepped knobs preserve existing clamping and snapping.
+        var k = Knobs()
+        k.set(a, -5.0)
+        #expect(k.get(a) == 0.0)
+        k.set(a, 42.0)
+        #expect(k.get(a) == 10.0)
+        k.set(b, 0.3)
+        #expect(k.get(b) == 0.5)
+
+        // Inverted bounds (min > max) treat the range as empty at min, with or without step.
+        let inv = Knob("Inv", min: 10.0, max: 2.0, default: 5.0)
+        let invStep = Knob("InvStep", min: 10.0, max: 2.0, default: 5.0).step(1.0)
+        let invGroup = KnobGroup("InvG", region: "g", knobs: [inv, invStep])
+        #expect(k.get(inv) == 10.0)
+        #expect(k.get(invStep) == 10.0)
+        k.set(inv, 4.0)
+        k.set(invStep, 4.0)
+        #expect(k.get(inv) == 10.0 && k.get(invStep) == 10.0)
+        k.step(inv, up: true, big: false)
+        k.random(invGroup)
+        #expect(k.get(inv) == 10.0 && k.get(invStep) == 10.0)
+
+        // NaN values on valid ranges clamp to min without panicking or leaking NaN.
+        k.set(a, .nan)
+        #expect(k.get(a) == 0.0)
+        k.set(b, .nan)
+        #expect(k.get(b) == -1.0)
+        let nanDefault = Knob("NanDefault", min: 2.0, max: 8.0, default: .nan)
+        #expect(k.get(nanDefault) == 2.0)
+
+        // NaN in either or both bounds never panics.
+        let nanMax = Knob("NanMax", min: 3.0, max: .nan, default: 5.0).step(0.5)
+        let nanMin = Knob("NanMin", min: .nan, max: 7.0, default: 5.0).step(0.5)
+        let bothNaN = Knob("BothNan", min: .nan, max: .nan, default: 4.0)
+        let allNaN = Knob("AllNan", min: .nan, max: .nan, default: .nan)
+        #expect(k.get(nanMax) == 3.0)
+        #expect(k.get(nanMin) == 7.0)
+        #expect(k.get(bothNaN) == 4.0)
+        #expect(k.get(allNaN) == 0.0)
+        for knob in [nanMax, nanMin, bothNaN, allNaN] {
+            k.set(knob, 5.0)
+            k.set(knob, .nan)
+            #expect(k.get(knob).isFinite, "\(knob.name) must stay finite")
+        }
+
+        // Non-finite step or infinite bounds with a step do not panic or turn finite values into NaN.
+        let infStep = Knob("InfStep", min: 0.0, max: 10.0, default: 5.0).step(.infinity)
+        let nanStep = Knob("NanStep", min: 0.0, max: 10.0, default: 5.0).step(.nan)
+        let infBounds = Knob("InfBounds", min: -.infinity, max: .infinity, default: 5.0).step(1.0)
+        k.set(infStep, 6.0)
+        k.set(nanStep, 6.0)
+        k.set(infBounds, 6.0)
+        #expect(k.get(infStep) == 6.0 && k.get(nanStep) == 6.0 && k.get(infBounds) == 6.0)
+    }
+
+    // Upstream: crates/rune-knobs/src/side_tests.rs::closing_panel_keeps_its_full_width_while_side_box_slides_shut (#1831)
+    @Test @MainActor func closingPanelKeepsFullWidthWhileSideBoxSlidesShut() {
+        let l = Knob("Left size", min: 0.0, max: 10.0, default: 5.0).label("Left column size")
+        let c = Knob.choice("Style", labels: ["One", "Two", "Three"], default: 0)
+        let r = Knob("Right pad", min: 0.0, max: 40.0, default: 20.0)
+        let groups = [
+            KnobGroup("Left", region: "left", knobs: [l, c]),
+            KnobGroup("Right", region: "right", knobs: [r]),
+        ]
+
+        var initial = TestAppState()
+        initial.knobs.show()
+        var now = 0.0
+        let rt = Runtime<TestAppState>(
+            state: initial,
+            viewport: Vec2(1000, 700),
+            pixelScale: 1.0
+        ) { s, _ in
+            let page: El<TestAppState> = row().key("cols").wFull().hFull()
+                .child(col().key("left").w(300).hFull())
+                .child(col().key("right").grow(1).hFull())
+            return RuneKnobs.side(page: page, knobs: s.knobs, groups: groups, style: .dark(), keyPath: \TestAppState.knobs)
+        }
+
+        func settle() {
+            for _ in 0..<40 {
+                now += 1.0 / 60.0
+                _ = rt.frame(at: now)
+            }
+        }
+
+        settle()
+        let openW = rt.presented("knobs-side-panel")?.rect[2] ?? -1
+        #expect(abs(openW - RuneKnobsDefaults.sideW) < 0.5)
+
+        rt.state.knobs.close()
+        rt.markNeedsCommit()
+        var sawSliding = false
+        for f in 0..<20 {
+            now += 1.0 / 60.0
+            _ = rt.frame(at: now)
+            let sideBox = rt.presented("knobs-side")
+            #expect(sideBox != nil)
+            if let sideBox, let panel = rt.presented("knobs-side-panel") {
+                // knobs-side-panel is absolute-positioned inside knobs-side: it keeps its full width
+                // while knobs-side clips and slides shut.
+                #expect(abs(panel.rect[2] - RuneKnobsDefaults.sideW) < 0.5, "f=\(f): knobs-side-panel width changed to \(panel.rect[2])")
+                if sideBox.rect[2] < RuneKnobsDefaults.sideW - 10.0 && sideBox.rect[2] > 10.0 {
+                    sawSliding = true
+                }
+            }
+        }
+        #expect(sawSliding, "knobs-side should slide shut smoothly")
+        settle()
+        #expect(rt.presented("knobs-side-panel") == nil, "knobs-side-panel unmounts after close")
+    }
+
+    // Upstream: crates/rune-knobs/src/side_tests.rs::scrolling_the_page_under_the_panel_builds_only_when_a_region_comes_or_goes (r478)
+    @Test @MainActor func scrollingPageUnderPanelBuildsOnlyWhenRegionComesOrGoes() {
+        let l = Knob("Left size", min: 0.0, max: 10.0, default: 5.0)
+        let r = Knob("Right pad", min: 0.0, max: 40.0, default: 20.0)
+        let groups = [
+            KnobGroup("Left", region: "left", knobs: [l]),
+            KnobGroup("Right", region: "right", knobs: [r]),
+        ]
+
+        final class SeenLog: @unchecked Sendable {
+            var entries: [Set<Int>] = []
+        }
+        let seenLog = SeenLog()
+
+        var initial = TestAppState()
+        initial.knobs.show()
+        var now = 0.0
+        let rt = Runtime<TestAppState>(
+            state: initial,
+            viewport: Vec2(1000, 700),
+            pixelScale: 1.0
+        ) { s, _ in
+            let content: El<TestAppState> = col().key("content").wFull().h(3000)
+                .child(el().key("left").w(300).h(200))
+                .child(el().key("right").w(300).h(200))
+            let page: El<TestAppState> = col().key("page-scroll").wFull().hFull()
+                .scroll(ScrollSpec(stickBottom: false))
+                .child(content)
+            let out = RuneKnobs.side(page: page, knobs: s.knobs, groups: groups, style: .dark(), keyPath: \TestAppState.knobs)
+            seenLog.entries.append(RuneKnobs.seen(knobs: s.knobs, groups: groups))
+            return out
+        }
+        rt.checkLiveOnly(false)
+
+        func settle() {
+            for _ in 0..<40 {
+                now += 1.0 / 60.0
+                _ = rt.frame(at: now)
+            }
+        }
+        func scrollBy(_ dy: Float) {
+            for _ in 0..<10 {
+                now += 1.0 / 60.0
+                rt.wheelXY(200, 300, dx: 0, dy: dy / 10.0, at: now)
+                _ = rt.frame(at: now)
+            }
+            settle()
+        }
+        func centerOf(_ key: String) -> Vec2 {
+            let r = rt.element(byKey: key)!.rect
+            return Vec2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+        }
+
+        settle()
+        #expect(seenLog.entries.last == Set([0, 1]))
+        let commits = rt.stats.commits
+        let at = centerOf("left")
+        scrollBy(-60.0)
+        #expect(centerOf("left").y < at.y - 30.0, "the page scrolled")
+        #expect(rt.stats.commits == commits, "both regions still show: nothing to build")
+        scrollBy(-300.0)
+        #expect(seenLog.entries.last == Set([1]), "the left region scrolled out")
+        scrollBy(360.0)
+        #expect(seenLog.entries.last == Set([0, 1]), "and back in")
+    }
+
+    // Upstream: crates/rune-knobs/src/side_tests.rs::an_outlined_region_follows_the_scroll (r478)
+    @Test @MainActor func outlinedRegionFollowsScroll() {
+        let l = Knob("Left size", min: 0.0, max: 10.0, default: 5.0)
+        let r = Knob("Right pad", min: 0.0, max: 40.0, default: 20.0)
+        let groups = [
+            KnobGroup("Left", region: "left", knobs: [l]),
+            KnobGroup("Right", region: "right", knobs: [r]),
+        ]
+
+        var initial = TestAppState()
+        initial.knobs.show()
+        initial.knobs.hoverGroup = "Right"
+        var now = 0.0
+        let rt = Runtime<TestAppState>(
+            state: initial,
+            viewport: Vec2(1000, 700),
+            pixelScale: 1.0
+        ) { s, _ in
+            let content: El<TestAppState> = col().key("content").wFull().h(3000)
+                .child(el().key("left").w(300).h(200))
+                .child(el().key("right").w(300).h(200))
+            let page: El<TestAppState> = col().key("page-scroll").wFull().hFull()
+                .scroll(ScrollSpec(stickBottom: false))
+                .child(content)
+            return RuneKnobs.side(page: page, knobs: s.knobs, groups: groups, style: .dark(), keyPath: \TestAppState.knobs)
+        }
+
+        func settle() {
+            for _ in 0..<40 {
+                now += 1.0 / 60.0
+                _ = rt.frame(at: now)
+            }
+        }
+        func scrollBy(_ dy: Float) {
+            for _ in 0..<10 {
+                now += 1.0 / 60.0
+                rt.wheelXY(200, 300, dx: 0, dy: dy / 10.0, at: now)
+                _ = rt.frame(at: now)
+            }
+            settle()
+        }
+        func linedUp() -> Vec2 {
+            let outline = rt.element(byKey: "knobs-outline")!.rect
+            let region = rt.element(byKey: "right")!.rect
+            let oc = Vec2(outline[0] + outline[2] * 0.5, outline[1] + outline[3] * 0.5)
+            let rc = Vec2(region[0] + region[2] * 0.5, region[1] + region[3] * 0.5)
+            #expect(abs(oc.x - rc.x) < 0.5 && abs(oc.y - rc.y) < 0.5, "outline=\(oc) region=\(rc)")
+            return rc
+        }
+
+        settle()
+        let at = linedUp()
+        scrollBy(-90.0)
+        #expect(linedUp().y < at.y - 45.0, "the page scrolled")
+    }
+
+    // Upstream: crates/rune-knobs/src/view_tests.rs::moving_inside_one_region_while_picking_builds_nothing (r478)
+    @Test @MainActor func movingInsideOneRegionWhilePickingBuildsNothing() {
+        let l = Knob("Left size", min: 0.0, max: 10.0, default: 5.0)
+        let i = Knob("Inner gap", min: 0.0, max: 1.0, default: 0.5)
+        let r = Knob("Right pad", min: 0.0, max: 40.0, default: 20.0)
+        let groups = [
+            KnobGroup("Left", region: "left", knobs: [l]),
+            KnobGroup("Inner", region: "inner", knobs: [i]),
+            KnobGroup("Right", region: "right", knobs: [r]),
+        ]
+
+        var initial = TestAppState()
+        initial.knobs.show()
+        initial.knobs.pickRegion()
+        var now = 0.0
+        let rt = Runtime<TestAppState>(
+            state: initial,
+            viewport: Vec2(1000, 700),
+            pixelScale: 1.0
+        ) { s, _ in
+            el().key("root")
+                .wFull()
+                .hFull()
+                .child(
+                    row()
+                        .key("cols")
+                        .wFull()
+                        .hFull()
+                        .child(col().key("left").w(400).hFull().child(el().key("inner").w(200).h(200).mt(100).ml(100)))
+                        .child(col().key("right").grow(1).hFull())
+                )
+                .child(RuneKnobs.layer(knobs: s.knobs, groups: groups, style: .dark(), keyPath: \TestAppState.knobs))
+        }
+        rt.checkLiveOnly(false)
+
+        func settle() {
+            for _ in 0..<4 {
+                now += 1.0 / 60.0
+                _ = rt.frame(at: now)
+            }
+        }
+
+        settle()
+        rt.pointerMove(to: Vec2(150, 150), at: now + 0.01)
+        settle()
+        #expect(rt.state.knobs.hoverGroup == "Inner")
+        let commits = rt.stats.commits
+        for step in 1...10 {
+            now += 1.0 / 60.0
+            rt.pointerMove(to: Vec2(150.0 + Float(step) * 3.0, 150.0 + Float(step)), at: now)
+            _ = rt.frame(at: now)
+        }
+        #expect(rt.stats.commits == commits, "the outline stays put")
+        rt.pointerMove(to: Vec2(50, 600), at: now + 0.01)
+        settle()
+        #expect(rt.state.knobs.hoverGroup == "Left", "a new region still outlines")
+        #expect(rt.stats.commits > commits)
+        let outline = rt.element(byKey: "knobs-outline")!.rect
+        let region = rt.element(byKey: "left")!.rect
+        let oc = Vec2(outline[0] + outline[2] * 0.5, outline[1] + outline[3] * 0.5)
+        let rc = Vec2(region[0] + region[2] * 0.5, region[1] + region[3] * 0.5)
+        #expect(abs(oc.x - rc.x) < 0.5 && abs(oc.y - rc.y) < 0.5)
+    }
+
+    // Upstream: crates/rune-knobs/src/side.rs (r478) edge drag Phase::Down & normal Phase::Up are live_only
+    @Test @MainActor func edgeDragStartAndNormalEndAreLiveOnly() {
+        let groups = [KnobGroup("Left", region: "left", knobs: [Knob("Left size", min: 0.0, max: 10.0, default: 5.0)])]
+        var initial = TestAppState()
+        initial.knobs.show()
+        var now = 0.0
+        let rt = Runtime<TestAppState>(
+            state: initial,
+            viewport: Vec2(1000, 700),
+            pixelScale: 1.0
+        ) { s, _ in
+            RuneKnobs.side(page: col().key("left").wFull().hFull(), knobs: s.knobs, groups: groups, style: .dark(), keyPath: \TestAppState.knobs)
+        }
+        rt.checkLiveOnly(false)
+        for _ in 0..<40 { now += 1.0 / 60.0; _ = rt.frame(at: now) }
+
+        let edge = rt.element(byKey: "knobs-edge")!.rect
+        let pt = Vec2(edge[0] + edge[2] * 0.5, edge[1] + edge[3] * 0.5)
+        rt.pointerMove(to: pt, at: now + 0.01)
+        for _ in 0..<4 { now += 1.0 / 60.0; _ = rt.frame(at: now) }
+
+        let beforeDown = rt.stats.commits
+        rt.pointerDown(at: pt, at: now + 0.01)
+        now += 1.0 / 60.0
+        _ = rt.frame(at: now)
+        #expect(rt.stats.commits == beforeDown, "drag start only records initial width and is liveOnly")
+
+        rt.pointerMove(to: Vec2(pt.x - 40, pt.y), at: now + 0.01)
+        now += 1.0 / 60.0
+        _ = rt.frame(at: now)
+        #expect(abs(rt.state.knobs.sideW() - (RuneKnobsDefaults.sideW + 40)) < 2.0)
+
+        let beforeUp = rt.stats.commits
+        rt.pointerUp(at: Vec2(pt.x - 40, pt.y), at: now + 0.01)
+        now += 1.0 / 60.0
+        _ = rt.frame(at: now)
+        #expect(rt.stats.commits == beforeUp, "normal drag end does not change width and is liveOnly")
     }
 }

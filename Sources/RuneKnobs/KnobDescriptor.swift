@@ -82,7 +82,10 @@ public struct Knob: Sendable, Hashable, Codable {
     public var name: String
     /// Display label in the panel (falls back to `name` when empty).
     public var label: String
+    /// Lower bound. When `min >= max` or `max` is NaN, the range collapses to `min` (falling
+    /// back to `max`, `default`, or `0.0` if `min` is NaN). A NaN value clamps to `min`.
     public var min: Float
+    /// Upper bound; see `min` when bounds are inverted or NaN.
     public var max: Float
     public var `default`: Float
     public var step: Float
@@ -253,11 +256,26 @@ public struct Knob: Sendable, Hashable, Codable {
     }
 
     /// Clamps and snaps `v` to `[min, max]` and `step`.
+    /// When `min >= max` or either bound is NaN, the range collapses to `min` (falling back to
+    /// `max`, `default`, or `0.0` if `min` is NaN). A NaN value clamps to `min`.
     public func clamp(_ v: Float) -> Float {
-        let clamped = Swift.min(Swift.max(v, min), max)
-        if step > 0.0 {
+        if !(min < max) {
+            if !min.isNaN {
+                return min
+            } else if !max.isNaN {
+                return max
+            } else if !`default`.isNaN {
+                return `default`
+            } else {
+                return 0.0
+            }
+        }
+        let clamped = v.isNaN ? min : Swift.min(Swift.max(v, min), max)
+        if step > 0.0 && step.isFinite {
             let snapped = min + ((clamped - min) / step).rounded() * step
-            return Swift.min(snapped, max)
+            if snapped.isFinite {
+                return Swift.min(snapped, max)
+            }
         }
         return clamped
     }
