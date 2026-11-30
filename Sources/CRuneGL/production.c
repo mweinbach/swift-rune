@@ -8,7 +8,7 @@ struct RuneGLProduction {
     const RuneGLAPI *gl;
     GLuint program, vao;
     GLint viewport, origin, srgb_blend, in_layer, fade_stops;
-    GLint spring_first, spring_time, atlas_fill;
+    GLint spring_first, spring_time, atlas_fill, subpixel_geom;
 };
 
 enum { frame_stride = 128, frame_slots = 8 };
@@ -45,6 +45,8 @@ RuneGLProduction *rune_production_create(const RuneGLAPI *gl, int es, int varian
     gl->Uniform1i(glyph, 0);
     gl->Uniform1i(image, 1);
     p->atlas_fill = gl->GetUniformLocation(p->program, "uAtlasFill");
+    p->subpixel_geom = gl->GetUniformLocation(p->program, "uSubpixelGeom");
+    if (p->subpixel_geom < 0) p->subpixel_geom = gl->GetUniformLocation(p->program, "uSubpixelGeom[0]");
     if (variant == RUNE_GL_OUTLINE || variant == RUNE_GL_OUTLINE_LCD || mask_fill) {
         GLint outlines = gl->GetUniformLocation(p->program, "uOutlines");
         if (outlines < 0 || p->atlas_fill < 0) {
@@ -86,7 +88,7 @@ void rune_production_destroy(RuneGLProduction *p) {
 void rune_production_batch(RuneGLProduction *p, GLuint buffer, int width, int height,
                            int origin_x, int origin_y, size_t first, size_t count,
                            int srgb_blend, int in_layer, int atlas_fill, const float fade_stops[2],
-                           const RuneGLFrameSprings *springs) {
+                           const float subpixel_geom[16], const RuneGLFrameSprings *springs) {
     if (!count) return;
     const RuneGLAPI *gl = p->gl;
     gl->UseProgram(p->program);
@@ -106,6 +108,10 @@ void rune_production_batch(RuneGLProduction *p, GLuint buffer, int width, int he
     gl->Uniform1i(p->in_layer, in_layer);
     if (p->fade_stops >= 0) gl->Uniform2f(p->fade_stops, fade_stops ? fade_stops[0] : 0.0f, fade_stops ? fade_stops[1] : 0.0f);
     if (p->atlas_fill >= 0) gl->Uniform1i(p->atlas_fill, atlas_fill);
+    if (p->subpixel_geom >= 0) {
+        static const float zero_geom[16] = {0};
+        gl->Uniform4fv(p->subpixel_geom, 4, subpixel_geom ? subpixel_geom : zero_geom);
+    }
     if (p->spring_first >= 0) {
         int active = springs->tracks && springs->ids;
         gl->Uniform1i(p->spring_first, active ? (GLint)first : -1);

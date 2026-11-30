@@ -604,7 +604,7 @@ void main() {
         float cov;
 #ifdef RUNE_OUTLINES
         if (vRadii.w > 0.0) {
-            cov = outline_glyph(vRadii, vBorder, vUV, glyphPoint, lcdCoverage);
+            cov = outline_glyph(vRect, vRadii, vBorder, vParams, vUV, glyphPoint, lcdCoverage);
         } else if (vRadii.x >= 0.5 && vUV.z == 0.0 && !rotated) {
             int lcdMode = int(floor(vRadii.x + 0.5));
             bool vertical = (lcdMode == 3 || lcdMode == 4);

@@ -1034,6 +1034,108 @@ public enum CpuBootRaster {
             return (8.0 * (cm2 + cp2) + 77.0 * (cm1 + cp1) + 86.0 * c0) / 256.0
         }
 
+        @inline(__always)
+        private static func outline2DChannel(
+            store: OutlineStore,
+            record: UInt32,
+            hint: UInt32,
+            local: SIMD2<Float>,
+            scale: Float,
+            radius r: Float,
+            halfWidth hw: Float,
+            channel ch: SIMD4<Float>,
+            strength: Float,
+            parityFlip: Bool,
+            firMode: UInt32
+        ) -> Float {
+            let pxStep = 2.0 * hw
+            let ox = parityFlip ? -(ch.x * strength) : (ch.x * strength)
+            let oy = ch.y * strength
+            let sampleLocal = local + SIMD2<Float>(ox * pxStep, -oy * pxStep)
+            let rx = max(ch.z, 0.05) * pxStep
+            let ry = max(ch.w, 0.05) * pxStep
+            if firMode == 1 {
+                let inner = outlineCoverageAnisotropic(store: store, record: record, hint: hint, local: sampleLocal,
+                                                       scale: scale, radius: r, halfY: ry * 0.65, halfX: rx * 0.65)
+                let outer = outlineCoverageAnisotropic(store: store, record: record, hint: hint, local: sampleLocal,
+                                                       scale: scale, radius: r, halfY: ry * 1.35, halfX: rx * 1.35)
+                return 0.55 * inner + 0.45 * outer
+            }
+            if firMode == 2 {
+                let inner = outlineCoverageAnisotropic(store: store, record: record, hint: hint, local: sampleLocal,
+                                                       scale: scale, radius: r, halfY: ry * 0.70, halfX: rx * 0.70)
+                let outer = outlineCoverageAnisotropic(store: store, record: record, hint: hint, local: sampleLocal,
+                                                       scale: scale, radius: r, halfY: ry * 1.30, halfX: rx * 1.30)
+                return 0.65 * inner + 0.35 * outer
+            }
+            return outlineCoverageAnisotropic(store: store, record: record, hint: hint, local: sampleLocal,
+                                              scale: scale, radius: r, halfY: ry, halfX: rx)
+        }
+
+        private static func outlineTileCoverage(
+            store: OutlineStore,
+            record: UInt32,
+            pixel p: SIMD2<Float>,
+            geom: RenderSubpixelGeometry
+        ) -> Float {
+            let count = min(store.texel(record)[0], 64)
+            var dest: UInt32 = 0
+            let strength = min(max(geom.params.x, 0.0), 1.0)
+            for idx in 0..<count {
+                if dest >= 255 { break }
+                let base = record &+ 1 &+ 3 &* idx
+                let bounds = store.texel(base)
+                let lo = SIMD2<Float>(Float(bounds[0]), Float(bounds[1]))
+                let hi = lo + SIMD2<Float>(Float(bounds[2]), Float(bounds[3]))
+                if p.x < lo.x || p.y < lo.y || p.x >= hi.x || p.y >= hi.y { continue }
+                let placementBits = store.texel(base &+ 1)
+                let px = Float(bitPattern: placementBits[0])
+                let py = Float(bitPattern: placementBits[1])
+                let scale = Float(bitPattern: placementBits[2])
+                let radius = Float(bitPattern: placementBits[3])
+                let glyph = store.texel(base &+ 2)
+                let gmode = glyph[2]
+                let cov: Float
+                if gmode == 10 || gmode == 11 || gmode == 12 {
+                    let tileCol = Int(floorf(p.x))
+                    var chIdx = tileCol % 3
+                    if chIdx < 0 { chIdx += 3 }
+                    let logicalX = Float((tileCol - chIdx) / 3) + 0.5
+                    let local2d = SIMD2<Float>(logicalX - px / 3.0, py - p.y)
+                    let ch = chIdx == 0 ? geom.red : (chIdx == 1 ? geom.green : geom.blue)
+                    cov = outline2DChannel(store: store, record: glyph[0], hint: glyph[1], local: local2d,
+                                           scale: scale, radius: radius, halfWidth: 0.5,
+                                           channel: ch, strength: strength, parityFlip: false, firMode: gmode - 10)
+                } else {
+                    let horiz3 = gmode == 3 || gmode == 5 || gmode == 6
+                    let vert3 = gmode == 7 || gmode == 8 || gmode == 9
+                    let across: Float = horiz3 ? 3.0 : 1.0
+                    let down: Float = vert3 ? 3.0 : 1.0
+                    let local = SIMD2<Float>((p.x - px) / across, (py - p.y) / down)
+                    if gmode == 5 || gmode == 6 || gmode == 8 || gmode == 9 {
+                        let vertical = gmode == 8 || gmode == 9
+                        let filter: UInt32 = (gmode == 5 || gmode == 8) ? 1 : 2
+                        let subStep: Float = 1.0 / 3.0
+                        let sub: Float = 0.5 / 3.0
+                        let axis = vertical ? SIMD2<Float>(0, -subStep) : SIMD2<Float>(subStep, 0)
+                        let hy = vertical ? sub : 0.5
+                        let hx = vertical ? 0.5 : sub
+                        let cm2 = outlineCoverageAnisotropic(store: store, record: glyph[0], hint: glyph[1], local: local - 2.0 * axis, scale: scale, radius: radius, halfY: hy, halfX: hx)
+                        let cm1 = outlineCoverageAnisotropic(store: store, record: glyph[0], hint: glyph[1], local: local - axis, scale: scale, radius: radius, halfY: hy, halfX: hx)
+                        let c0  = outlineCoverageAnisotropic(store: store, record: glyph[0], hint: glyph[1], local: local, scale: scale, radius: radius, halfY: hy, halfX: hx)
+                        let cp1 = outlineCoverageAnisotropic(store: store, record: glyph[0], hint: glyph[1], local: local + axis, scale: scale, radius: radius, halfY: hy, halfX: hx)
+                        let cp2 = outlineCoverageAnisotropic(store: store, record: glyph[0], hint: glyph[1], local: local + 2.0 * axis, scale: scale, radius: radius, halfY: hy, halfX: hx)
+                        cov = outlineFir5(cm2, cm1, c0, cp1, cp2, firMode: filter)
+                    } else {
+                        cov = outlineCoverageAnisotropic(store: store, record: glyph[0], hint: glyph[1], local: local, scale: scale, radius: radius, halfY: 0.5, halfX: 0.5)
+                    }
+                }
+                let a = UInt32((min(max(cov, 0.0), 1.0) * 255.0).rounded(.toNearestOrEven))
+                dest = a + (dest * (255 - a) + 127) / 255
+            }
+            return Float(dest) / 255.0
+        }
+
         /// Direct Windfoil glyphs keep their outlines while a text run changes scale.
         mutating func drawOutline(_ i: RenderInstance, _ r: (UInt32, UInt32, UInt32, UInt32), _ clip: CpuBootShade.Clip) {
             guard let store = scene.outlines,
@@ -1049,6 +1151,12 @@ public enum CpuBootRaster {
             let subpixelLayout = UInt32(max(0.0, floorf(i.uv.x + 0.5)))
             let firMode = UInt32(max(0.0, floorf(i.uv.y + 0.5)))
             let exponent = i.params.w
+            let geom = scene.subpixelGeometry
+            let strength = min(max(geom.params.x, 0.0), 1.0)
+            let is2DDirect = mode == 2 && subpixelLayout == 5
+            let is2DPacked = mode == 10 || mode == 11 || mode == 12
+            let dstOriginX: Float = i.params.w < 0.0 ? (i.rect.x + 1.0) : i.rect.x
+            let penLogicalX: Float = (i.radii.x - dstOriginX) / 3.0
             @inline(__always)
             func coverage(_ local: SIMD2<Float>, hy: Float = halfWidth, hx: Float = halfWidth) -> Float {
                 Self.outlineCoverageAnisotropic(store: store, record: record, hint: hint, local: local,
@@ -1080,7 +1188,37 @@ public enum CpuBootRaster {
                         let px = Float(x) + 0.5
                         let local = SIMD2((px - i.radii.x) / across / zoom, (i.radii.y - py) / down / zoom)
                         let alpha = px >= segment.whole.0 && px <= segment.whole.1 ? 1 : clip.alpha(SIMD2(px, py))
-                        if rgb {
+                        if is2DDirect {
+                            let parityFlip = geom.params.y > 0.5 && (((Int(x) + Int(y)) & 1) != 0)
+                            let cr = Self.outline2DChannel(store: store, record: record, hint: hint, local: local,
+                                                           scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth,
+                                                           channel: geom.red, strength: strength, parityFlip: parityFlip, firMode: firMode)
+                            let cg = Self.outline2DChannel(store: store, record: record, hint: hint, local: local,
+                                                           scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth,
+                                                           channel: geom.green, strength: strength, parityFlip: parityFlip, firMode: firMode)
+                            let cb = Self.outline2DChannel(store: store, record: record, hint: hint, local: local,
+                                                           scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth,
+                                                           channel: geom.blue, strength: strength, parityFlip: parityFlip, firMode: firMode)
+                            if rgb {
+                                let c = SIMD3<Float>(cr, cg, cb)
+                                guard c.x > 0 || c.y > 0 || c.z > 0 else { continue }
+                                stats.glyphPx += 1
+                                let weights: SIMD3<Float> = exponent == 1.0
+                                    ? c
+                                    : SIMD3(c.x > 0 ? powf(c.x, exponent) : 0,
+                                            c.y > 0 ? powf(c.y, exponent) : 0,
+                                            c.z > 0 ? powf(c.z, exponent) : 0)
+                                let meanA = (weights.x + weights.y + weights.z) * (1.0 / 3.0)
+                                let fill = i.fill * alpha
+                                surface.blendLCD(x, y, fill * SIMD4(weights, meanA), weights * fill.w)
+                            } else {
+                                let value = (cr + cg + cb) * (1.0 / 3.0)
+                                guard value > 0 else { continue }
+                                stats.glyphPx += 1
+                                let cov = exponent == 1.0 ? value : powf(value, exponent)
+                                put(x, y, i.fill * cov * alpha)
+                            }
+                        } else if rgb {
                             let vertical = subpixelLayout == 3 || subpixelLayout == 4
                             let bgr = subpixelLayout == 2 || subpixelLayout == 4
                             let subStep = (2.0 * halfWidth) / 3.0
@@ -1122,7 +1260,20 @@ public enum CpuBootRaster {
                             surface.blendLCD(x, y, fill * SIMD4(weights, meanA), weights * fill.w)
                         } else {
                             let value: Float
-                            if mode == 5 || mode == 6 {
+                            if mode == 4 {
+                                value = Self.outlineTileCoverage(store: store, record: record,
+                                                                 pixel: SIMD2(px - i.radii.x, py - i.radii.y), geom: geom)
+                            } else if is2DPacked {
+                                let tileCol = Int(floorf(px - dstOriginX))
+                                var chIdx = tileCol % 3
+                                if chIdx < 0 { chIdx += 3 }
+                                let logicalX = Float((tileCol - chIdx) / 3) + 0.5
+                                let local2d = SIMD2<Float>((logicalX - penLogicalX) / zoom, (i.radii.y - py) / zoom)
+                                let ch = chIdx == 0 ? geom.red : (chIdx == 1 ? geom.green : geom.blue)
+                                value = Self.outline2DChannel(store: store, record: record, hint: hint, local: local2d,
+                                                              scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth,
+                                                              channel: ch, strength: strength, parityFlip: false, firMode: mode - 10)
+                            } else if mode == 5 || mode == 6 {
                                 value = firSample(local, vertical: false, filter: mode == 5 ? 1 : 2)
                             } else if mode == 8 || mode == 9 {
                                 value = firSample(local, vertical: true, filter: mode == 8 ? 1 : 2)
@@ -1131,7 +1282,12 @@ public enum CpuBootRaster {
                             }
                             guard value > 0 else { continue }
                             stats.glyphPx += 1
-                            let cov = exponent == 1.0 ? value : powf(value, exponent)
+                            let cov: Float
+                            if exponent < 0.0 {
+                                cov = (min(max(value, 0.0), 1.0) * 255.0).rounded(.toNearestOrEven) / 255.0
+                            } else {
+                                cov = exponent == 1.0 ? value : powf(value, exponent)
+                            }
                             put(x, y, i.fill * cov * alpha)
                         }
                     }

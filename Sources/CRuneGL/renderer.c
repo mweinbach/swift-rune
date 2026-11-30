@@ -34,6 +34,7 @@ struct RuneGL {
     GLuint glyph_fill_target, glyph_fill_buffer;
     RuneGLFrameSprings springs;
     float fade_stops[2];
+    float subpixel_geom[16];
     RuneGLEffectHook effect_hook;
     void *effect_user;
     GLuint program, vao, instance_buffer;
@@ -419,6 +420,16 @@ void rune_gl_frame_fade_stops(RuneGL *r, float lo, float hi) {
     if (r->layers) rune_layers_fade_stops(r->layers, lo, hi);
 }
 
+void rune_gl_frame_subpixel_geom(RuneGL *r, const float geom[16]) {
+    if (!r) return;
+    static const float zero_geom[16] = {0};
+    const float *src = geom ? geom : zero_geom;
+    if (memcmp(r->subpixel_geom, src, sizeof(r->subpixel_geom)) != 0) {
+        memcpy(r->subpixel_geom, src, sizeof(r->subpixel_geom));
+        r->damage.valid = 0;
+    }
+}
+
 void rune_gl_destroy(RuneGL *r) {
     if (!r) return;
     rune_damage_release(&r->damage);
@@ -755,7 +766,7 @@ int rune_gl_fill_outline_masks_for_profile(RuneGL *r, size_t page, int width, in
     gl->BindBuffer(GL_ARRAY_BUFFER, r->glyph_fill_buffer);
     gl->BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * 128), instances, GL_STREAM_DRAW);
     rune_production_batch(program, r->glyph_fill_buffer, width, height, 0, 0,
-                          0, count, 0, 0, 1, r->fade_stops, &r->springs);
+                          0, count, 0, 0, 1, r->fade_stops, r->subpixel_geom, &r->springs);
     gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)destination);
     r->damage.valid = 0;
     return check_gl(gl, "Filling Rune GPU glyph masks", error, size);
@@ -805,6 +816,9 @@ static int batch_has_lcd_glyph(const void *instances, size_t first, size_t count
         if (p[17] == 2.0f && p[7] == 0.0f && p[4] >= 0.5f && p[22] == 0.0f && p[16] == 0.0f) {
             return 1;
         }
+        if (p[17] == 2.0f && p[7] > 0.0f && p[15] >= 1.5f && p[15] < 2.5f && p[20] >= 4.5f && p[20] < 5.5f) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -842,7 +856,7 @@ static void draw_bound_batch(RuneGL *r, const void *instances, GLuint glyph_text
             }
         }
         rune_production_batch(program, r->instance_buffer, width, height, x, y, start, count,
-                              srgb_blend, in_layer, 0, r->fade_stops, &r->springs);
+                              srgb_blend, in_layer, 0, r->fade_stops, r->subpixel_geom, &r->springs);
         return;
     }
     gl->UseProgram(r->program);

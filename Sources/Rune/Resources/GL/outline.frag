@@ -6,6 +6,7 @@
 precision highp usampler2D;
 #endif
 uniform usampler2D uOutlines;
+uniform vec4 uSubpixelGeom[4];
 const float OUTLINE_HINT_REACH = 1.5;
 
 uvec4 outline_texel(uint i) {
@@ -283,6 +284,40 @@ float outline_rgb(uint rec, uint hint, vec2 local, float scale, float r, float h
 
 #endif
 
+float outline_2d_channel(uint rec, uint hint, vec2 local, float scale, float r, float hw,
+                         vec4 ch, float strength, bool parityFlip, uint firMode) {
+    float pxStep = 2.0 * hw;
+    float ox = ch.x * strength;
+    if (parityFlip) { ox = -ox; }
+    float oy = ch.y * strength;
+    vec2 sampleLocal = local + vec2(ox * pxStep, -oy * pxStep);
+    float rx = max(ch.z, 0.05) * pxStep;
+    float ry = max(ch.w, 0.05) * pxStep;
+    // outline_coverage takes (halfY, halfX) = (ry, rx).
+    if (firMode == 1u) {
+        return 0.55 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 0.65, rx * 0.65)
+             + 0.45 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 1.35, rx * 1.35);
+    }
+    if (firMode == 2u) {
+        return 0.65 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 0.70, rx * 0.70)
+             + 0.35 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 1.30, rx * 1.30);
+    }
+    return outline_coverage(rec, hint, sampleLocal, scale, r, ry, rx);
+}
+
+float outline_2d_rgb(uint rec, uint hint, vec2 local, float scale, float r, float hw,
+                     vec2 screen, uint firMode, inout vec4 lcd_cov) {
+    float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
+    bool parityFlip = uSubpixelGeom[3].y > 0.5 && (((int(floor(screen.x)) + int(floor(screen.y))) & 1) != 0);
+    float cr = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[0], strength, parityFlip, firMode);
+    float cg = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[1], strength, parityFlip, firMode);
+    float cb = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[2], strength, parityFlip, firMode);
+#ifdef RUNE_OUTLINE_LCD
+    lcd_cov = vec4(cr, cg, cb, 1.0);
+#endif
+    return (cr + cg + cb) * (1.0 / 3.0);
+}
+
 // Resting native tiles can contain several glyphs. Composite their already rounded
 // coverage bytes in shaping order, including overlapping accents and italic ink.
 float outline_tile(uint record, vec2 pixel) {
@@ -295,20 +330,31 @@ float outline_tile(uint record, vec2 pixel) {
         vec4 transform = uintBitsToFloat(outline_texel(offset + 1u));
         uvec4 glyph = outline_texel(offset + 2u);
         uint gmode = glyph.z;
-        bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
-        bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
-        float across = horiz3 ? 3.0 : 1.0;
-        float down = vert3 ? 3.0 : 1.0;
-        vec2 local = vec2((pixel.x - transform.x) / across, (transform.y - pixel.y) / down);
         float coverage;
-        if (gmode == 1u) {
-            coverage = outline_slug(glyph.x, glyph.y, local, transform.z, transform.w, 0.5);
-        } else if (gmode == 5u || gmode == 6u) {
-            coverage = outline_fir_sample(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, false, gmode == 5u ? 1u : 2u);
-        } else if (gmode == 8u || gmode == 9u) {
-            coverage = outline_fir_sample(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, true, gmode == 8u ? 1u : 2u);
+        if (gmode == 10u || gmode == 11u || gmode == 12u) {
+            int tileCol = int(floor(pixel.x));
+            int chIdx = tileCol % 3;
+            if (chIdx < 0) { chIdx += 3; }
+            float logicalX = float((tileCol - chIdx) / 3) + 0.5;
+            vec2 local2d = vec2(logicalX - transform.x / 3.0, transform.y - pixel.y);
+            vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
+            float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
+            coverage = outline_2d_channel(glyph.x, glyph.y, local2d, transform.z, transform.w, 0.5, ch, strength, false, gmode - 10u);
         } else {
-            coverage = outline_coverage(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, 0.5);
+            bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
+            bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
+            float across = horiz3 ? 3.0 : 1.0;
+            float down = vert3 ? 3.0 : 1.0;
+            vec2 local = vec2((pixel.x - transform.x) / across, (transform.y - pixel.y) / down);
+            if (gmode == 1u) {
+                coverage = outline_slug(glyph.x, glyph.y, local, transform.z, transform.w, 0.5);
+            } else if (gmode == 5u || gmode == 6u) {
+                coverage = outline_fir_sample(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, false, gmode == 5u ? 1u : 2u);
+            } else if (gmode == 8u || gmode == 9u) {
+                coverage = outline_fir_sample(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, true, gmode == 8u ? 1u : 2u);
+            } else {
+                coverage = outline_coverage(glyph.x, glyph.y, local, transform.z, transform.w, 0.5, 0.5);
+            }
         }
         uint source = uint(roundEven(clamp(coverage, 0.0, 1.0) * 255.0));
         destination = source + (destination * (255u - source) + 127u) / 255u;
@@ -317,26 +363,41 @@ float outline_tile(uint record, vec2 pixel) {
     return float(destination) / 255.0;
 }
 
-float outline_glyph(vec4 radii, vec4 border, vec4 uv, vec2 screen, inout vec4 lcd_cov) {
+float outline_glyph(vec4 rect, vec4 radii, vec4 border, vec4 params, vec4 uv, vec2 screen, inout vec4 lcd_cov) {
     float z = radii.w;
     uint rec = uint(border.x);
     uint hint = uint(border.y);
     float hw = 0.5 / z;
     uint mode = uint(border.w + 0.5);
     if (mode == 4u) { return outline_tile(rec, screen - radii.xy); }
+    if (mode == 10u || mode == 11u || mode == 12u) {
+        float dstOriginX = (params.w < 0.0) ? (rect.x + 1.0) : rect.x;
+        int tileCol = int(floor(screen.x - dstOriginX));
+        int chIdx = tileCol % 3;
+        if (chIdx < 0) { chIdx += 3; }
+        float logicalX = float((tileCol - chIdx) / 3) + 0.5;
+        float penLogicalX = (radii.x - dstOriginX) / 3.0;
+        vec2 local2d = vec2(logicalX - penLogicalX, radii.y - screen.y) / z;
+        vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
+        float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
+        return outline_2d_channel(rec, hint, local2d, radii.z, border.z, hw, ch, strength, false, mode - 10u);
+    }
     bool horiz3 = (mode == 3u || mode == 5u || mode == 6u);
     bool vert3 = (mode == 7u || mode == 8u || mode == 9u);
     float across = horiz3 ? 3.0 : 1.0;
     float down = vert3 ? 3.0 : 1.0;
     vec2 local = vec2((screen.x - radii.x) / across, (radii.y - screen.y) / down) / z;
     if (mode == 1u) { return outline_slug(rec, hint, local, radii.z, border.z, hw); }
-#ifdef RUNE_OUTLINE_LCD
     if (mode == 2u) {
         uint subpixelLayout = uint(max(floor(uv.x + 0.5), 0.0));
         uint firMode = uint(max(floor(uv.y + 0.5), 0.0));
+        if (subpixelLayout == 5u) {
+            return outline_2d_rgb(rec, hint, local, radii.z, border.z, hw, screen, firMode, lcd_cov);
+        }
+#ifdef RUNE_OUTLINE_LCD
         return outline_rgb(rec, hint, local, radii.z, border.z, hw, subpixelLayout, firMode, lcd_cov);
-    }
 #endif
+    }
     if (mode == 5u || mode == 6u) {
         return outline_fir_sample(rec, hint, local, radii.z, border.z, hw, false, mode == 5u ? 1u : 2u);
     }

@@ -243,6 +243,40 @@ public struct RenderGlobals: Sendable, Equatable {
     }
 }
 
+/// Packed 64-byte 2D subpixel geometry uniform block (`4 × SIMD4<Float>`) shared across
+/// Metal, OpenGL/GLES, and CPU Boot for non-stripe subpixel arrangements.
+///
+/// Each channel vector packs `(offsetX, offsetY, filterRadiusX, filterRadiusY)` in logical
+/// pixel units (`offsetX > 0` = screen right / outline `+X`, `offsetY > 0` = screen down /
+/// outline `-Y`). `params` packs `(strength, checkerboardParityFlip ? 1.0 : 0.0, 0.0, 0.0)`.
+public struct RenderSubpixelGeometry: Sendable, Equatable, Hashable {
+    public var red: SIMD4<Float>
+    public var green: SIMD4<Float>
+    public var blue: SIMD4<Float>
+    public var params: SIMD4<Float>
+
+    public static let none = RenderSubpixelGeometry()
+
+    @inlinable
+    public init(
+        red: SIMD4<Float> = .zero,
+        green: SIMD4<Float> = .zero,
+        blue: SIMD4<Float> = .zero,
+        params: SIMD4<Float> = .zero
+    ) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.params = params
+    }
+
+    /// True when a non-zero 2D subpixel geometry is configured.
+    @inlinable
+    public var isActive: Bool {
+        self != .none
+    }
+}
+
 // MARK: - 128-byte Upstream Instance ABI (`render::Instance`)
 
 /// One instance in device pixels, matching upstream `render::Instance` (128 bytes, 8 x 16-byte vectors).
@@ -1282,9 +1316,18 @@ public struct RenderFrame: Sendable {
                 && inst.params.x == 0
         }
     }
-    /// True when the frame requests LCD subpixel compositing via either `outlines.requestsLCD` or bitmap LCD masks.
+    /// True when any direct outline glyph instance requests 2D subpixel geometry compositing (`radii.w > 0`, `border.w == 2`, `uv.x == 5`).
+    internal var hasDirect2DSubpixelOutlines: Bool {
+        instances.contains { inst in
+            inst.params.y == KIND_GLYPH
+                && inst.radii.w > 0
+                && abs(inst.border.w - 2.0) < 0.5
+                && abs(inst.uv.x - 5.0) < 0.5
+        }
+    }
+    /// True when the frame requests LCD subpixel compositing via `outlines.requestsLCD`, direct 2D subpixel outlines (`uv.x == 5`), or bitmap LCD masks.
     internal var requestsLCD: Bool {
-        outlines?.requestsLCD == true || hasBitmapLCDGlyphs
+        outlines?.requestsLCD == true || hasDirect2DSubpixelOutlines || hasBitmapLCDGlyphs
     }
     public var instances: [RenderInstance] {
         didSet {
@@ -1300,6 +1343,8 @@ public struct RenderFrame: Sendable {
     /// Packed explicit scroll-fade stops (`Runtime.fadeStops`, `Globals.flags.zw`, `#1329`).
     public var fadeStops: SIMD2<Float>
     public var residentTracker: ResidentLayerTracker?
+    /// Packed 2D subpixel geometry uniforms for non-stripe displays (PenTile, QD-OLED, S-Stripe, WOLED, custom).
+    public var subpixelGeometry: RenderSubpixelGeometry
 
     public init(
         width: Int,
@@ -1318,7 +1363,8 @@ public struct RenderFrame: Sendable {
         surfaces: [SurfaceDraw] = [],
         materials: [MaterialDraw] = [],
         fadeStops: SIMD2<Float> = .zero,
-        residentTracker: ResidentLayerTracker? = nil
+        residentTracker: ResidentLayerTracker? = nil,
+        subpixelGeometry: RenderSubpixelGeometry = .none
     ) {
         self.width = max(1, width)
         self.height = max(1, height)
@@ -1337,5 +1383,6 @@ public struct RenderFrame: Sendable {
         self.materials = materials
         self.fadeStops = fadeStops
         self.residentTracker = residentTracker
+        self.subpixelGeometry = subpixelGeometry
     }
 }

@@ -10,6 +10,7 @@ internal final class MetalOutlineAtlasFill {
         var sourceID: UUID?
         var baseGeneration: UInt64 = 0
         var epoch: UInt64 = 0
+        var subpixelGeometry: RenderSubpixelGeometry = .none
         var resident = 0
         var encoded: FillCommand?
     }
@@ -43,10 +44,12 @@ internal final class MetalOutlineAtlasFill {
 
     func encode(_ plan: OutlineMaskPlan, page index: Int = 0, into target: MTLTexture, curves: MTLTexture, standIn: MTLTexture,
                 pipeline: MTLRenderPipelineState, command: MTLCommandBuffer,
-                baseChange: (from: UInt64, to: UInt64, region: MTLRegion)? = nil) throws {
+                baseChange: (from: UInt64, to: UInt64, region: MTLRegion)? = nil,
+                subpixelGeometry: RenderSubpixelGeometry = .none) throws {
         let page = pages[index] ?? Page()
         let ordered = page.encoded?.precedes(command) == true
-        let resident = ordered && page.texture === target && page.sourceID == plan.curves.storeID && page.epoch == plan.epoch
+        let resident = ordered && page.texture === target && page.sourceID == plan.curves.storeID
+            && page.epoch == plan.epoch && page.subpixelGeometry == subpixelGeometry
         let prefix = min(page.resident, plan.fills.count)
         let jobs: [RenderInstance]
         if resident, page.baseGeneration == plan.baseGeneration {
@@ -94,6 +97,8 @@ internal final class MetalOutlineAtlasFill {
         }
         encoder.setVertexBytes(&globals, length: MemoryLayout<RenderGlobals>.stride, index: 1)
         encoder.setFragmentBytes(&globals, length: MemoryLayout<RenderGlobals>.stride, index: 1)
+        var geom = subpixelGeometry
+        encoder.setFragmentBytes(&geom, length: MemoryLayout<RenderSubpixelGeometry>.stride, index: 2)
         encoder.setFragmentTexture(standIn, index: 0)
         encoder.setFragmentTexture(standIn, index: 1)
         encoder.setFragmentTexture(curves, index: 2)
@@ -103,6 +108,7 @@ internal final class MetalOutlineAtlasFill {
         page.sourceID = plan.curves.storeID
         page.baseGeneration = plan.baseGeneration
         page.epoch = plan.epoch
+        page.subpixelGeometry = subpixelGeometry
         page.resident = plan.fills.count
         page.encoded = FillCommand(command)
         pages[index] = page

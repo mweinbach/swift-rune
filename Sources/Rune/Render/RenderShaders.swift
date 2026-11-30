@@ -751,6 +751,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
 
     #ifdef RUNE_WINDFOIL
     static inline float4 rune_fragment(RenderOut i, constant RenderGlobals &g,
+        constant SubpixelGeomUniforms &subpixelGeom,
         texture2d<float> atlas, texture2d<float> images, texture2d<uint> outlines, thread float4 &lcd_cov) {
     #else
     fragment float4 fs(
@@ -981,7 +982,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             float cov;
             #ifdef RUNE_WINDFOIL
             if (i.radii.w > 0.0) {
-                cov = outline_glyph(i.radii, i.border, screen, outlines, lcd_cov, i.uv);
+                cov = outline_glyph(i.rect, i.radii, i.border, i.params, screen, subpixelGeom, outlines, lcd_cov, i.uv);
             } else if (i.radii.x >= 0.5 && i.uv.z == 0.0 && !rotated) {
                 uint layout = uint(floor(i.radii.x + 0.5));
                 cov = lcd_mask(i.rect, i.uv, screen, atlas, lcd_cov, layout);
@@ -1035,10 +1036,11 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     fragment float4 fs_windfoil(
     #endif
         RenderOut i [[stage_in]], constant RenderGlobals &g [[buffer(1)]],
+        constant SubpixelGeomUniforms &subpixelGeom [[buffer(2)]],
         texture2d<float> atlas [[texture(0)]], texture2d<float> images [[texture(1)]],
         texture2d<uint> outlines [[texture(2)]]) {
         float4 lcd_cov = float4(0.0);
-        float4 c = rune_fragment(i, g, atlas, images, outlines, lcd_cov);
+        float4 c = rune_fragment(i, g, subpixelGeom, atlas, images, outlines, lcd_cov);
         #ifdef RUNE_DUAL_SOURCE
         if (lcd_cov.w == 0.0) { return RuneDualColor{c, float4(c.a)}; }
         float e = i.params.w;
@@ -1315,6 +1317,13 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     constant float OUTLINE_HINT_REACH = 1.5;
     constant bool OUTLINE_SUBPIXEL [[function_constant(0)]];
 
+    struct SubpixelGeomUniforms {
+        float4 red;
+        float4 green;
+        float4 blue;
+        float4 params;
+    };
+
     static inline uint4 outline_texel(uint i, texture2d<uint> outlines) {
         return outlines.read(uint2(i & 1023u, i >> 10u));
     }
@@ -1589,9 +1598,45 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         return (c.x + c.y + c.z) / 3.0;
     }
 
+    static inline float outline_2d_channel(uint rec, uint hint, float2 local, float scale, float r, float hw,
+                                           float4 ch, float strength, bool parityFlip, uint firMode,
+                                           texture2d<uint> outlines) {
+        float pxStep = 2.0 * hw;
+        float ox = ch.x * strength;
+        if (parityFlip) { ox = -ox; }
+        float oy = ch.y * strength;
+        float2 sampleLocal = local + float2(ox * pxStep, -oy * pxStep);
+        float rx = max(ch.z, 0.05) * pxStep;
+        float ry = max(ch.w, 0.05) * pxStep;
+        // outline_coverage takes (halfY, halfX) = (ry, rx).
+        if (firMode == 1u) {
+            return 0.55 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 0.65, rx * 0.65, outlines)
+                 + 0.45 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 1.35, rx * 1.35, outlines);
+        }
+        if (firMode == 2u) {
+            return 0.65 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 0.70, rx * 0.70, outlines)
+                 + 0.35 * outline_coverage(rec, hint, sampleLocal, scale, r, ry * 1.30, rx * 1.30, outlines);
+        }
+        return outline_coverage(rec, hint, sampleLocal, scale, r, ry, rx, outlines);
+    }
+
+    static inline float outline_2d_rgb(uint rec, uint hint, float2 local, float scale, float r, float hw,
+                                       float2 screen, uint firMode, SubpixelGeomUniforms geom,
+                                       texture2d<uint> outlines, thread float4 &lcd_cov) {
+        float strength = clamp(geom.params.x, 0.0, 1.0);
+        bool parityFlip = geom.params.y > 0.5 && (((int(floor(screen.x)) + int(floor(screen.y))) & 1) != 0);
+        float cr = outline_2d_channel(rec, hint, local, scale, r, hw, geom.red, strength, parityFlip, firMode, outlines);
+        float cg = outline_2d_channel(rec, hint, local, scale, r, hw, geom.green, strength, parityFlip, firMode, outlines);
+        float cb = outline_2d_channel(rec, hint, local, scale, r, hw, geom.blue, strength, parityFlip, firMode, outlines);
+        if (OUTLINE_SUBPIXEL) {
+            lcd_cov = float4(cr, cg, cb, 1.0);
+        }
+        return (cr + cg + cb) * (1.0 / 3.0);
+    }
+
     // A native shaping cluster can contain multiple overlapping glyphs. Its resting R8 tile
     // uses the same per-glyph byte rounding and source-over as the native mask compositor.
-    static inline float outline_tile(uint rec, float2 p, texture2d<uint> outlines) {
+    static inline float outline_tile(uint rec, float2 p, SubpixelGeomUniforms geom, texture2d<uint> outlines) {
         uint count = min(outline_texel(rec, outlines).x, 64u);
         uint dest = 0u;
         for (uint i = 0u; i < count && dest < 255u; ++i) {
@@ -1602,20 +1647,32 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             float4 placement = as_type<float4>(outline_texel(base + 1u, outlines));
             uint4 glyph = outline_texel(base + 2u, outlines);
             uint gmode = glyph.z;
-            bool horiz3 = gmode == 3u || gmode == 5u || gmode == 6u;
-            bool vert3 = gmode == 7u || gmode == 8u || gmode == 9u;
-            float across = select(1.0, 3.0, horiz3);
-            float down = select(1.0, 3.0, vert3);
-            float2 local = float2((p.x - placement.x) / across, (placement.y - p.y) / down);
             float coverage;
-            if (gmode == 1u) {
-                coverage = outline_slug(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, outlines);
-            } else if (gmode == 5u || gmode == 6u) {
-                coverage = outline_fir_sample(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, false, gmode == 5u ? 1u : 2u, outlines);
-            } else if (gmode == 8u || gmode == 9u) {
-                coverage = outline_fir_sample(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, true, gmode == 8u ? 1u : 2u, outlines);
+            if (gmode == 10u || gmode == 11u || gmode == 12u) {
+                int tileCol = int(floor(p.x));
+                int chIdx = tileCol % 3;
+                if (chIdx < 0) { chIdx += 3; }
+                float logicalX = float((tileCol - chIdx) / 3) + 0.5;
+                float2 local2d = float2(logicalX - placement.x / 3.0, placement.y - p.y);
+                float4 ch = (chIdx == 0) ? geom.red : ((chIdx == 1) ? geom.green : geom.blue);
+                float strength = clamp(geom.params.x, 0.0, 1.0);
+                coverage = outline_2d_channel(glyph.x, glyph.y, local2d, placement.z, placement.w, 0.5,
+                                              ch, strength, false, gmode - 10u, outlines);
             } else {
-                coverage = outline_coverage(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, 0.5, outlines);
+                bool horiz3 = gmode == 3u || gmode == 5u || gmode == 6u;
+                bool vert3 = gmode == 7u || gmode == 8u || gmode == 9u;
+                float across = select(1.0, 3.0, horiz3);
+                float down = select(1.0, 3.0, vert3);
+                float2 local = float2((p.x - placement.x) / across, (placement.y - p.y) / down);
+                if (gmode == 1u) {
+                    coverage = outline_slug(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, outlines);
+                } else if (gmode == 5u || gmode == 6u) {
+                    coverage = outline_fir_sample(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, false, gmode == 5u ? 1u : 2u, outlines);
+                } else if (gmode == 8u || gmode == 9u) {
+                    coverage = outline_fir_sample(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, true, gmode == 8u ? 1u : 2u, outlines);
+                } else {
+                    coverage = outline_coverage(glyph.x, glyph.y, local, placement.z, placement.w, 0.5, 0.5, outlines);
+                }
             }
             uint a = uint(rint(saturate(coverage) * 255.0));
             dest = a + (dest * (255u - a) + 127u) / 255u;
@@ -1623,24 +1680,42 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         return float(dest) / 255.0;
     }
 
-    static inline float outline_glyph(float4 radii, float4 border, float2 screen, texture2d<uint> outlines,
+    static inline float outline_glyph(float4 rect, float4 radii, float4 border, float4 params, float2 screen,
+                                      SubpixelGeomUniforms geom, texture2d<uint> outlines,
                                       thread float4 &lcd_cov, float4 uv = float4(0.0)) {
         float z = radii.w;
         uint rec = uint(border.x);
         uint hint = uint(border.y);
         float hw = 0.5 / z;
         uint mode = uint(border.w + 0.5);
-        if (mode == 4u) { return outline_tile(rec, screen - radii.xy, outlines); }
+        if (mode == 4u) { return outline_tile(rec, screen - radii.xy, geom, outlines); }
+        if (mode == 10u || mode == 11u || mode == 12u) {
+            float dstOriginX = (params.w < 0.0) ? (rect.x + 1.0) : rect.x;
+            int tileCol = int(floor(screen.x - dstOriginX));
+            int chIdx = tileCol % 3;
+            if (chIdx < 0) { chIdx += 3; }
+            float logicalX = float((tileCol - chIdx) / 3) + 0.5;
+            float penLogicalX = (radii.x - dstOriginX) / 3.0;
+            float2 local2d = float2(logicalX - penLogicalX, radii.y - screen.y) / z;
+            float4 ch = (chIdx == 0) ? geom.red : ((chIdx == 1) ? geom.green : geom.blue);
+            float strength = clamp(geom.params.x, 0.0, 1.0);
+            return outline_2d_channel(rec, hint, local2d, radii.z, border.z, hw, ch, strength, false, mode - 10u, outlines);
+        }
         bool horiz3 = mode == 3u || mode == 5u || mode == 6u;
         bool vert3 = mode == 7u || mode == 8u || mode == 9u;
         float across = select(1.0, 3.0, horiz3);
         float down = select(1.0, 3.0, vert3);
         float2 local = float2((screen.x - radii.x) / across, (radii.y - screen.y) / down) / z;
         if (mode == 1u) { return outline_slug(rec, hint, local, radii.z, border.z, hw, outlines); }
-        if (mode == 2u && OUTLINE_SUBPIXEL) {
+        if (mode == 2u) {
             uint subpixelLayout = uint(max(floor(uv.x + 0.5), 0.0));
             uint firMode = uint(max(floor(uv.y + 0.5), 0.0));
-            return outline_rgb(rec, hint, local, radii.z, border.z, hw, subpixelLayout, firMode, outlines, lcd_cov);
+            if (subpixelLayout == 5u) {
+                return outline_2d_rgb(rec, hint, local, radii.z, border.z, hw, screen, firMode, geom, outlines, lcd_cov);
+            }
+            if (OUTLINE_SUBPIXEL) {
+                return outline_rgb(rec, hint, local, radii.z, border.z, hw, subpixelLayout, firMode, outlines, lcd_cov);
+            }
         }
         if (mode == 5u || mode == 6u) {
             return outline_fir_sample(rec, hint, local, radii.z, border.z, hw, false, mode == 5u ? 1u : 2u, outlines);
@@ -1649,6 +1724,12 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             return outline_fir_sample(rec, hint, local, radii.z, border.z, hw, true, mode == 8u ? 1u : 2u, outlines);
         }
         return outline_coverage(rec, hint, local, radii.z, border.z, hw, hw, outlines);
+    }
+
+    static inline float outline_glyph(float4 radii, float4 border, float2 screen, texture2d<uint> outlines,
+                                      thread float4 &lcd_cov, float4 uv = float4(0.0)) {
+        SubpixelGeomUniforms zeroGeom = { float4(0.0), float4(0.0), float4(0.0), float4(0.0) };
+        return outline_glyph(float4(0.0), radii, border, float4(0.0), screen, zeroGeom, outlines, lcd_cov, uv);
     }
 
     static inline float lcd_mask(float4 rect, float4 uv, float2 screen, texture2d<float> atlas,

@@ -481,7 +481,8 @@ internal final class RenderFrameEngine {
                     if let plan {
                         try maskFill.encode(plan, page: page, into: glyphPages[page], curves: records,
                                             standIn: standIn, pipeline: fillPipeline, command: commandBuffer,
-                                            baseChange: uploader.glyphPageChange(index: page))
+                                            baseChange: uploader.glyphPageChange(index: page),
+                                            subpixelGeometry: frame.subpixelGeometry)
                     }
                 }
                 curves = try frame.outlines.map { direct in
@@ -623,7 +624,7 @@ internal final class RenderFrameEngine {
                 enc.setScissorRect(sc)
             }
             if let activeCurves = curves ?? dummyCurves {
-                let lcd = (frame.outlines?.requestsLCD == true || frameHasBitmapLCD)
+                let lcd = frame.requestsLCD
                     && !scope.isLayer && !scope.additive && frame.clearColor.w >= 1.0
                 let dual = lcd ? outlineText.pipeline(vertex: uberVert, format: scope.format, additive: false, dualSource: true) : nil
                 if !springsActive,
@@ -631,6 +632,8 @@ internal final class RenderFrameEngine {
                                                            additive: scope.additive, dualSource: false) {
                     enc.setRenderPipelineState(pipe)
                     enc.setFragmentTexture(activeCurves, index: 2)
+                    var geom = frame.subpixelGeometry
+                    enc.setFragmentBytes(&geom, length: MemoryLayout<RenderSubpixelGeometry>.stride, index: 2)
                     outlineText.recordDraw(dualSource: dual != nil)
                 } else if curves != nil {
                     enc.endEncoding()

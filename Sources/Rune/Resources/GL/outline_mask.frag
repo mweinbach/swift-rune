@@ -21,6 +21,7 @@ float mask_coverage(vec2 pixel) {
         float scale = vRadii.z, radius = vBorder.z;
         uint gmode = mode;
         vec2 local;
+        int chIdx = 0;
         if (tile) {
             uint offset = record + 1u + 3u * i;
             vec4 rect = vec4(outline_texel(offset));
@@ -30,21 +31,44 @@ float mask_coverage(vec2 pixel) {
             shape = glyph.x;
             hint = glyph.y;
             gmode = glyph.z;
-            bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
-            bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
-            local = vec2((p.x - transform.x) / (horiz3 ? 3.0 : 1.0),
-                         (transform.y - p.y) / (vert3 ? 3.0 : 1.0));
+            if (gmode == 10u || gmode == 11u || gmode == 12u) {
+                int tileCol = int(floor(p.x));
+                chIdx = tileCol % 3;
+                if (chIdx < 0) { chIdx += 3; }
+                float logicalX = float((tileCol - chIdx) / 3) + 0.5;
+                local = vec2(logicalX - transform.x / 3.0, transform.y - p.y);
+            } else {
+                bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
+                bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
+                local = vec2((p.x - transform.x) / (horiz3 ? 3.0 : 1.0),
+                             (transform.y - p.y) / (vert3 ? 3.0 : 1.0));
+            }
             scale = transform.z;
             radius = transform.w;
         } else {
-            bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
-            bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
-            local = vec2(p.x / (horiz3 ? 3.0 : 1.0), -p.y / (vert3 ? 3.0 : 1.0));
+            if (gmode == 10u || gmode == 11u || gmode == 12u) {
+                float dstOriginX = vRect.x + 1.0;
+                int tileCol = int(floor(pixel.x - dstOriginX));
+                chIdx = tileCol % 3;
+                if (chIdx < 0) { chIdx += 3; }
+                float logicalX = float((tileCol - chIdx) / 3) + 0.5;
+                float penLogicalX = (vRadii.x - dstOriginX) / 3.0;
+                local = vec2(logicalX - penLogicalX, vRadii.y - pixel.y);
+            } else {
+                bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
+                bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
+                local = vec2(p.x / (horiz3 ? 3.0 : 1.0), -p.y / (vert3 ? 3.0 : 1.0));
+            }
         }
+        bool is2d = (gmode == 10u || gmode == 11u || gmode == 12u);
         bool slug = gmode == 1u;
         float coverage;
 #ifdef RUNE_UNIT_WINFOIL
-        if (gmode == 5u || gmode == 6u) {
+        if (is2d) {
+            vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
+            float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
+            coverage = outline_2d_channel(shape, 0u, local, 1.0, 0.0, 0.5, ch, strength, false, gmode - 10u);
+        } else if (gmode == 5u || gmode == 6u) {
             coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, false, gmode == 5u ? 1u : 2u);
         } else if (gmode == 8u || gmode == 9u) {
             coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, true, gmode == 8u ? 1u : 2u);
@@ -52,7 +76,11 @@ float mask_coverage(vec2 pixel) {
             coverage = outline_coverage(shape, 0u, local, 1.0, 0.0, 0.5, 0.5);
         }
 #else
-        if (gmode == 5u || gmode == 6u) {
+        if (is2d) {
+            vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
+            float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
+            coverage = outline_2d_channel(shape, hint, local, scale, radius, 0.5, ch, strength, false, gmode - 10u);
+        } else if (gmode == 5u || gmode == 6u) {
             coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, false, gmode == 5u ? 1u : 2u);
         } else if (gmode == 8u || gmode == 9u) {
             coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, true, gmode == 8u ? 1u : 2u);

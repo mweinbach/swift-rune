@@ -49,22 +49,25 @@ internal final class PortableGLRenderer {
         let generation: UInt64
         let baseGeneration: UInt64
         let epoch: UInt64
+        let subpixelGeometry: RenderSubpixelGeometry
         let width: Int
         let height: Int
         let count: Int
 
-        init(_ plan: OutlineMaskPlan) {
+        init(_ plan: OutlineMaskPlan, subpixelGeometry: RenderSubpixelGeometry) {
             id = plan.curves.storeID
             generation = plan.curves.generation
             baseGeneration = plan.baseGeneration
             epoch = plan.epoch
+            self.subpixelGeometry = subpixelGeometry
             width = plan.base.width
             height = plan.base.height
             count = plan.fills.count
         }
 
-        func prefix(of plan: OutlineMaskPlan) -> Int? {
+        func prefix(of plan: OutlineMaskPlan, subpixelGeometry: RenderSubpixelGeometry) -> Int? {
             guard id == plan.curves.storeID, generation == plan.curves.generation, epoch == plan.epoch,
+                  self.subpixelGeometry == subpixelGeometry,
                   width == plan.base.width, height == plan.base.height,
                   count <= plan.fills.count else { return nil }
             return count
@@ -330,6 +333,11 @@ internal final class PortableGLRenderer {
             clear = SIMD4(clear.x / clear.w, clear.y / clear.w, clear.z / clear.w, clear.w)
         }
         defer { layerCache.synchronize(handle) }
+        // Apply 2D subpixel geometry BEFORE prepareGlyphs so GPU R8 atlas mask fills
+        // (modes 10/11/12) and direct outlines both read the current frame's geometry.
+        withUnsafeBytes(of: frame.subpixelGeometry) { bytes in
+            rune_gl_frame_subpixel_geom(handle, bytes.bindMemory(to: Float.self).baseAddress)
+        }
         // Direct vector text does not sample pending glyph masks. Leave the resident
         // R8 textures and their revision receipts available to the next resting frame.
         let canDeferGlyphs = frame.outlines != nil || frame.maskFills != nil || !frame.glyphPageFills.isEmpty
@@ -375,7 +383,7 @@ internal final class PortableGLRenderer {
                        frame.rawGlyphPagePatches.indices.contains(page) {
                         patch = frame.rawGlyphPagePatches[page]
                     }
-                    try fillMasks(plan, page: page, patch: patch, on: handle)
+                    try fillMasks(plan, page: page, patch: patch, subpixelGeometry: frame.subpixelGeometry, on: handle)
                     // Page zero is normally uploaded by submit(). This exact base has
                     // already been uploaded and filled by the pass above.
                     if page == 0 { previousGlyphs = plan.base }
@@ -409,9 +417,10 @@ internal final class PortableGLRenderer {
         return maskPrograms[unitWindfoil] == true || (!unitWindfoil && prepareOutlineText(lcd: false).outlines)
     }
 
-    private func fillMasks(_ plan: OutlineMaskPlan, page: Int, patch: GlyphAtlasPatch?, on handle: OpaquePointer) throws {
+    private func fillMasks(_ plan: OutlineMaskPlan, page: Int, patch: GlyphAtlasPatch?,
+                           subpixelGeometry: RenderSubpixelGeometry, on handle: OpaquePointer) throws {
         let resident = filledPages[page]
-        var prefix = resident?.prefix(of: plan)
+        var prefix = resident?.prefix(of: plan, subpixelGeometry: subpixelGeometry)
         let sameBase = resident?.baseGeneration == plan.baseGeneration
         if sameBase, prefix == plan.fills.count { return }
         var jobs: [RenderInstance] = []
@@ -452,7 +461,7 @@ internal final class PortableGLRenderer {
             guard ok != 0 else { throw RenderError(Self.message(error)) }
             gpuMaskFillCount += jobs.count
         }
-        filledPages[page] = FilledPage(plan)
+        filledPages[page] = FilledPage(plan, subpixelGeometry: subpixelGeometry)
     }
 
     /// Retain the immutable snapshots that own the comparison pointers. A copied frame shares

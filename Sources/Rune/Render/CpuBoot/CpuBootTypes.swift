@@ -175,19 +175,33 @@ public struct CpuBootScene: Sendable {
     internal struct OutlineVersion: Equatable, Sendable {
         let id: UUID
         let generation: UInt64
-        init(_ snapshot: RenderOutlineAtlas) {
+        let subpixelGeometry: RenderSubpixelGeometry
+        init(id: UUID, generation: UInt64, subpixelGeometry: RenderSubpixelGeometry = .none) {
+            self.id = id
+            self.generation = generation
+            self.subpixelGeometry = subpixelGeometry
+        }
+        init(_ snapshot: RenderOutlineAtlas, subpixelGeometry: RenderSubpixelGeometry = .none) {
             id = snapshot.storeID
             generation = snapshot.generation
+            self.subpixelGeometry = subpixelGeometry
         }
     }
     private var frameOutlineVersion: OutlineVersion?
     internal var outlineVersion: OutlineVersion? {
-        frameOutlineVersion ?? outlines?.snapshot().map(OutlineVersion.init)
+        frameOutlineVersion ?? outlines?.snapshot().map { OutlineVersion($0, subpixelGeometry: subpixelGeometry) }
     }
     public var atlasResets: Int
     internal var glyphGeneration: UInt64?
     public var half: HalfRounding
     public var fadeStops: SIMD2<Float>
+    public var subpixelGeometry: RenderSubpixelGeometry {
+        didSet {
+            if let current = frameOutlineVersion {
+                frameOutlineVersion = OutlineVersion(id: current.id, generation: current.generation, subpixelGeometry: subpixelGeometry)
+            }
+        }
+    }
 
     public init(
         instances: [RenderInstance],
@@ -205,7 +219,8 @@ public struct CpuBootScene: Sendable {
         outlines: OutlineStore? = nil,
         atlasResets: Int = 0,
         half: HalfRounding = .towardZero,
-        fadeStops: SIMD2<Float> = .zero
+        fadeStops: SIMD2<Float> = .zero,
+        subpixelGeometry: RenderSubpixelGeometry = .none
     ) {
         self.instances = instances
         self.glyphPages = glyphPages
@@ -223,6 +238,7 @@ public struct CpuBootScene: Sendable {
         self.atlasResets = atlasResets
         self.half = half
         self.fadeStops = fadeStops
+        self.subpixelGeometry = subpixelGeometry
     }
 
     /// Sub-scene sharing atlases and stops for prerendering a 90°-turned layer (`Scene::part`, `#2213`).
@@ -271,9 +287,12 @@ public struct CpuBootScene: Sendable {
             outlines: outlines ?? frame.outlines?.makeStore(),
             atlasResets: atlasResets,
             half: half,
-            fadeStops: frame.fadeStops
+            fadeStops: frame.fadeStops,
+            subpixelGeometry: frame.subpixelGeometry
         )
-        if outlines == nil { frameOutlineVersion = frame.outlines.map(OutlineVersion.init) }
+        if outlines == nil {
+            frameOutlineVersion = frame.outlines.map { OutlineVersion($0, subpixelGeometry: frame.subpixelGeometry) }
+        }
         self.glyphGeneration = frame.glyphGeneration
         glyphSizes = glyphPages.map { SIMD2($0.width, $0.height) }
         glyphRevisions = frame.glyphPageRevisions
