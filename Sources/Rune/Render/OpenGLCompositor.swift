@@ -50,14 +50,14 @@ private final class OpenGLEffectDispatch {
         #if canImport(Metal)
         let site = EffectSite(index: effectIndex, instance: item, mark: mark, data: item.uv,
                               scale: item.params.w, pixelFormat: .invalid, origin: origin, pixelSize: size,
-                              inLayer: !layers.isEmpty, opacity: layer.opacity, turn: layer.turn,
-                              srgbBlend: frame.srgbBlend, backdrop: nil)
+                              inLayer: !layers.isEmpty, opacity: layer.opacity * item.fill.w, turn: layer.turn,
+                              srgbBlend: frame.srgbBlend, backdrop: nil, fadeStops: frame.fadeStops)
         let pass = CompositorEffectPass(site: site, openGL: target, metalEncoder: nil)
         #else
         let site = EffectSite(index: effectIndex, instance: item, mark: mark, data: item.uv,
                               scale: item.params.w, origin: origin, pixelSize: size,
-                              inLayer: !layers.isEmpty, opacity: layer.opacity, turn: layer.turn,
-                              srgbBlend: frame.srgbBlend)
+                              inLayer: !layers.isEmpty, opacity: layer.opacity * item.fill.w, turn: layer.turn,
+                              srgbBlend: frame.srgbBlend, fadeStops: frame.fadeStops)
         let pass = CompositorEffectPass(site: site, openGL: target)
         #endif
         effectIndex &+= 1

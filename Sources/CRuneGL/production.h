@@ -16,7 +16,8 @@ RuneGLProduction *rune_production_create(const RuneGLAPI *gl, int es, int varian
 void rune_production_destroy(RuneGLProduction *production);
 void rune_production_batch(RuneGLProduction *production, GLuint buffer, int width,
                            int height, int origin_x, int origin_y, size_t first, size_t count,
-                           int srgb_blend, int in_layer, int atlas_fill, const RuneGLFrameSprings *springs);
+                           int srgb_blend, int in_layer, int atlas_fill, const float fade_stops[2],
+                           const RuneGLFrameSprings *springs);
 int rune_production_marker(const void *instance, float converted[36]);
 
 #endif

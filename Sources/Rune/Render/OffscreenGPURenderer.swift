@@ -4,6 +4,46 @@ import RuneRef
 import Metal
 #endif
 
+/// Default offscreen target format (`rgba8Unorm`), matching Rune's default sRGB-encoded blending
+/// (`crates/rune/src/render/offscreen.rs`, `#2129`).
+public let OFFSCREEN_FORMAT: GpuTextureFormat = .rgba8Unorm
+
+/// Linear-light offscreen target format (`rgba8UnormSrgb`), where the GPU encodes linear
+/// premultiplied fragments to sRGB on write (`crates/rune/src/render/offscreen.rs`, `#2129`).
+public let OFFSCREEN_FORMAT_LINEAR: GpuTextureFormat = .rgba8UnormSrgb
+
+/// Wide-color / extended-range linear sRGB target format (`rgba16Float`, `#2684`).
+public let OFFSCREEN_FORMAT_WIDE_COLOR: GpuTextureFormat = .rgba16Float
+
+/// Sub-rect viewport geometry clamped safely to `(targetWidth, targetHeight)` (`render/mod.rs`).
+public struct ClampedSubrectViewport: Sendable, Equatable {
+    public var x: Float
+    public var y: Float
+    public var width: Float
+    public var height: Float
+
+    public static func clamp(
+        originX: Float,
+        originY: Float,
+        width: Float,
+        height: Float,
+        targetWidth: Int,
+        targetHeight: Int
+    ) -> ClampedSubrectViewport? {
+        let tw = Float(max(0, targetWidth))
+        let th = Float(max(0, targetHeight))
+        guard tw > 0, th > 0, width > 0, height > 0 else { return nil }
+        let x0 = min(max(originX, 0), tw)
+        let y0 = min(max(originY, 0), th)
+        let x1 = min(max(originX + width, x0), tw)
+        let y1 = min(max(originY + height, y0), th)
+        let w = x1 - x0
+        let h = y1 - y0
+        guard w > 0, h > 0 else { return nil }
+        return ClampedSubrectViewport(x: x0, y: y0, width: w, height: h)
+    }
+}
+
 enum OffscreenRenderError: Error, CustomStringConvertible {
     case unavailable(String)
     case capture(String)
@@ -129,6 +169,13 @@ public final class OffscreenGPURenderer {
         #else
         throw OffscreenRenderError.unavailable("This platform has no offscreen GPU renderer")
         #endif
+    }
+
+    /// Evaluates `runtime` at `time`, uploads atlases/fade-stops/instances, and renders directly
+    /// to an offscreen `Frame` (`Renderer::render_runtime_to_offscreen`, `#1910`).
+    public func renderRuntimeToOffscreen<State>(_ runtime: Runtime<State>, at time: Double = 0.0) throws -> Frame {
+        let built = try frame(runtime, at: time)
+        return try renderOffscreen(built)
     }
 
     /// Draws into a reusable target and waits for completion without reading pixels.

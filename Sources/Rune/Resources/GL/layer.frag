@@ -22,6 +22,7 @@ uniform vec4 uFrameClip;
 uniform vec4 uClipWidths;
 uniform vec4 uClipOffsets;
 uniform vec4 uClipCorners;
+uniform vec2 uFadeStops;
 uniform vec4 uHole;
 // Device-pixel rectangles in the scene's top-left coordinate space. Zero
 // dimensions select the full texture for simple full-viewport WebGL callers.
@@ -53,14 +54,53 @@ float edgeRamp(float d, float width) {
     return width < 0.0 ? x : x * x * (3.0 - 2.0 * x);
 }
 
+float edgeRampStops(float d, float width, vec4 ts, vec4 ys) {
+    if (width == 0.0) return clamp(d + 0.5, 0.0, 1.0);
+    float w = abs(width);
+    if (d >= w) return 1.0;
+    if (d <= 0.0) return 0.0;
+    float x = d / w;
+    float px = 0.0, py = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        float nx = ts[k], ny = ys[k];
+        if (x <= nx) {
+            float span = nx - px;
+            return span > 1e-6 ? mix(py, ny, (x - px) / span) : ny;
+        }
+        px = nx;
+        py = ny;
+    }
+    return 1.0;
+}
+
 float frameCoverage(vec2 p) {
     vec4 distances = vec4(p - uFrameClip.xy, uFrameClip.zw - p);
+    bool anyStops = any(greaterThanEqual(uClipOffsets, vec4(2.0)));
+    vec4 ts = vec4(1.0);
+    vec4 ys = vec4(1.0);
+    if (anyStops) {
+        uint lo = uint(uFadeStops.x + 0.5);
+        uint hi = uint(uFadeStops.y + 0.5);
+        ts = vec4(float(lo & 0xFFu), float((lo >> 16u) & 0xFFu), float((hi >> 8u) & 0xFFu), 200.0) * (1.0 / 200.0);
+        ys = vec4(float((lo >> 8u) & 0xFFu), float(hi & 0xFFu), float((hi >> 16u) & 0xFFu), 200.0) * (1.0 / 200.0);
+    }
     float alpha = 1.0;
     for (int i = 0; i < 4; i++) {
-        float d = distances[i], width = uClipWidths[i], offset = uClipOffsets[i];
-        float a = edgeRamp(d, width);
-        if (offset >= 1.0) a = edgeRamp(d, 0.0);
-        else if (offset > 0.0) a = min(edgeRamp(d, 0.0), edgeRamp(d + offset * abs(width), width));
+        float d = distances[i], width = uClipWidths[i], rawOff = uClipOffsets[i];
+        bool isStops = rawOff >= 2.0;
+        float offset = isStops ? (rawOff - 2.0) : rawOff;
+        float a;
+        if (offset >= 1.0) {
+            a = edgeRamp(d, 0.0);
+        } else if (offset > 0.0) {
+            float shifted = d + offset * abs(width);
+            float r = isStops ? edgeRampStops(shifted, width, ts, ys) : edgeRamp(shifted, width);
+            a = min(edgeRamp(d, 0.0), r);
+        } else if (isStops) {
+            a = edgeRampStops(d, width, ts, ys);
+        } else {
+            a = edgeRamp(d, width);
+        }
         alpha *= a;
     }
     if (any(notEqual(uClipCorners, vec4(0.0)))) {

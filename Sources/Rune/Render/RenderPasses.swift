@@ -295,8 +295,28 @@ public struct LayerBlurKernel: Sendable, Equatable {
 
 public enum BackdropBlurSchedule {
     public static let mips: Int = 7
+    public static let slotBytes: UInt64 = 256
+    public static let slotsPerRecord: Int = mips + 1
     public static let step: Int = 1 << (mips - 1) // 64
     public static let sigmas: [Float] = [1.58, 4.53, 9.62, 19.51, 39.15, 78.36, 156.2]
+
+    /// Computes the next uniform-slot capacity for `count` blur records without exceeding
+    /// `maxBufferSize` or the `UInt32` dynamic-offset range (`backdrop_blur::target_capacity`, `#1800`).
+    public static func targetCapacity(current: Int, count: Int, maxBufferSize: UInt64) -> Int {
+        if count <= current { return current }
+        let stride = UInt64(slotsPerRecord) * slotBytes
+        let maxCap = Int(min(maxBufferSize, UInt64(UInt32.max)) / stride)
+        var nextPow2 = 1
+        while nextPow2 < count && nextPow2 <= (Int.max >> 1) {
+            nextPow2 <<= 1
+        }
+        let wanted = nextPow2 >= count ? nextPow2 : Int.max
+        return max(min(max(wanted, MAX_BACKDROP_BLURS), maxCap), current)
+    }
+
+    public static func targetCapacity(needed: Int) -> Int {
+        targetCapacity(current: 0, count: needed, maxBufferSize: UInt64(UInt32.max))
+    }
 
     /// Packed 64-byte uniform buffer matching `BlurLevel` in `backdrop_blur.wgsl` / `backdrop_composite.wgsl`.
     public struct Uniforms: Sendable, Equatable {
@@ -1833,6 +1853,7 @@ public final class BackdropBlurPass {
                targetFormat: targetFormat, instanceIndex: instanceIndex, instance: instance,
                instanceBuffer: instanceBuffer, viewport: viewport, originOffset: originOffset) {
             $0.setVertexBuffer(globalsBuffer, offset: 0, index: 1)
+            $0.setFragmentBuffer(globalsBuffer, offset: 0, index: 1)
         }
     }
 

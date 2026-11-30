@@ -25,6 +25,7 @@ int rune_layers_configure_blur(RuneGLLayers *layers, const char *vertex, const c
                                char *error, size_t capacity);
 int rune_layers_frame(RuneGLLayers *layers, int width, int height, int srgb_blend, int production,
                       char *error, size_t capacity);
+void rune_layers_fade_stops(RuneGLLayers *layers, float lo, float hi);
 void rune_layers_clear_root(RuneGLLayers *layers, const float *clear, GLuint atlas);
 int rune_layers_marker(RuneGLLayers *layers, int kind, const float *primitive,
                        char *error, size_t capacity);

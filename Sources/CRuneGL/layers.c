@@ -48,8 +48,9 @@ struct RuneGLLayers {
     const RuneGLAPI *gl;
     GLuint program, root_program, vao;
     GLint mode, root_mode, radius, horizontal, bounds, rect, clip, radii, fade, pose, srgb_blend, display_srgb;
-    GLint frame_style, frame_clip, clip_widths, clip_offsets, clip_corners, hole;
+    GLint frame_style, frame_clip, clip_widths, clip_offsets, clip_corners, hole, fade_stops;
     GLint target_rect, source_rect, clear_color;
+    float fade_stops_value[2];
     int backdrop_count;
     int es, width, height, depth, gamma, checked_layer_format, scratch_used;
     GLint max_texture_size;
@@ -180,6 +181,7 @@ RuneGLLayers *rune_layers_create(const RuneGLAPI *gl, int es, const char *vertex
     layers->clip_offsets = gl->GetUniformLocation(layers->program, "uClipOffsets");
     layers->clip_corners = gl->GetUniformLocation(layers->program, "uClipCorners");
     layers->hole = gl->GetUniformLocation(layers->program, "uHole");
+    layers->fade_stops = gl->GetUniformLocation(layers->program, "uFadeStops");
     layers->target_rect = gl->GetUniformLocation(layers->program, "uTargetRect");
     layers->source_rect = gl->GetUniformLocation(layers->program, "uSourceRect");
     layers->clear_color = gl->GetUniformLocation(layers->program, "uClearColor");
@@ -233,6 +235,12 @@ int rune_layers_configure_blur(RuneGLLayers *layers, const char *vertex, const c
     rune_gl_blur_destroy(layers->production_blur);
     layers->production_blur = blur;
     return 1;
+}
+
+void rune_layers_fade_stops(RuneGLLayers *layers, float lo, float hi) {
+    if (!layers) return;
+    layers->fade_stops_value[0] = lo;
+    layers->fade_stops_value[1] = hi;
 }
 
 int rune_layers_additive(const RuneGLLayers *layers) {
@@ -513,6 +521,9 @@ static void bind_effect(RuneGLLayers *layers, const float *p, const FrameStyle *
         gl->Uniform4fv(layers->clip_corners, 1, style->corners);
         gl->Uniform4fv(layers->hole, 1, style->hole);
         gl->Uniform4fv(layers->pose, 1, style->pose);
+        if (layers->fade_stops >= 0) {
+            gl->Uniform2f(layers->fade_stops, layers->fade_stops_value[0], layers->fade_stops_value[1]);
+        }
     } else {
         gl->Uniform4f(layers->pose, p[32], p[33], p[34], p[16]);
     }
@@ -547,7 +558,9 @@ static FrameStyle unpack_style(int kind, const void *instance128) {
     style.pose[3] = lanes[11];
     for (int i = 0; i < 4; i++) {
         style.widths[i] = half_float(packed[i / 2] >> ((i % 2) * 16));
-        style.offsets[i] = (float)((packed[2] >> (8 * i)) & 255) / 255.0f;
+        uint32_t raw = (packed[2] >> (8 * i)) & 255u;
+        float off = (float)(raw & 0x7fu) / 127.0f;
+        style.offsets[i] = (raw & 0x80u) ? (off + 2.0f) : off;
     }
     if ((packed[3] & 0x60000000u) == 0x60000000u) {
         float step = packed[3] & 0x10000000u ? 2.0f : 0.5f;
@@ -888,7 +901,7 @@ int rune_layers_frame_marker(RuneGLLayers *layers, int kind, const float *primit
     if (kind == 12) {
         FrameStyle style = unpack_style(kind, instance128);
         float opacity = style.enabled ? style.pose[3] : (primitive[11] == 0 && primitive[19] == 0 ? 1 : primitive[11]);
-        if (primitive[16] <= 0 || opacity <= 0 || layers->backdrop_count >= 4) return 1;
+        if (primitive[16] <= 0 || opacity <= 0 || (!style.enabled && layers->backdrop_count >= 4)) return 1;
         if (style.enabled && !layers->production_blur) return 1;
         layers->backdrop_count++;
         Target *current = &layers->levels[layers->depth].target;

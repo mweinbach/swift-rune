@@ -18,6 +18,123 @@ public let KIND_RADIAL: Float = 11
 public let KIND_EFFECT: Float = 12
 public let KIND_BACKDROP_BLUR: Float = 13
 
+/// Primitive kind stored in `RenderInstance.params.y` (`render::Kind`).
+public enum RenderPrimitiveKind: UInt8, Sendable, Equatable, Hashable, CaseIterable {
+    case rect = 0
+    case shadow = 1
+    case glyph = 2
+    case inset = 3
+    case gradient = 4
+    case segment = 5
+    case triangle = 6
+    case image = 7
+    case layer = 8
+    case layerEnd = 9
+    case dashed = 10
+    case radial = 11
+    case effect = 12
+    case backdropBlur = 13
+
+    @inlinable
+    public var floatValue: Float { Float(rawValue) }
+
+    /// Exact conversion from `RenderInstance.params.y` matching upstream `Kind::from_f32`.
+    @inlinable
+    public static func fromFloat(_ v: Float) -> RenderPrimitiveKind? {
+        guard v.isFinite else { return nil }
+        let rounded = v.rounded(.towardZero)
+        guard rounded == v, rounded >= 0, rounded <= 13 else { return nil }
+        return RenderPrimitiveKind(rawValue: UInt8(rounded))
+    }
+
+    /// Which fields of a `RenderInstance` carry premultiplied colour/opacity (`Kind::opacity_fields`, `#2148`).
+    @inlinable
+    public var opacityFields: InstanceOpacityFields {
+        switch self {
+        case .rect:
+            return InstanceOpacityFields(fill: true, border: true, uv: false, paramsW: true)
+        case .gradient:
+            return InstanceOpacityFields(fill: true, border: true, uv: true, paramsW: true)
+        case .dashed, .radial:
+            return InstanceOpacityFields(fill: true, border: true, uv: false, paramsW: false)
+        case .shadow, .glyph, .inset, .segment, .triangle, .image, .layer, .backdropBlur:
+            return InstanceOpacityFields(fill: true, border: false, uv: false, paramsW: false)
+        case .layerEnd, .effect:
+            return InstanceOpacityFields(fill: false, border: false, uv: false, paramsW: false)
+        }
+    }
+}
+
+/// Colour/opacity fields scaled when folding layer opacity or GPU springs (`render::OpacityFields`, `#2148`).
+public struct InstanceOpacityFields: Sendable, Equatable, Hashable {
+    public var fill: Bool
+    public var border: Bool
+    public var uv: Bool
+    public var paramsW: Bool
+
+    @inlinable
+    public init(fill: Bool, border: Bool, uv: Bool, paramsW: Bool) {
+        self.fill = fill
+        self.border = border
+        self.uv = uv
+        self.paramsW = paramsW
+    }
+}
+
+/// Device-pixel point pairs stored in a `RenderInstance` besides `rect.xy` and closed `clip` edges (`render/instance/place.rs`).
+public struct InstancePoints: Sendable, Equatable, Hashable {
+    public var radiiXY: Bool
+    public var radiiZW: Bool
+    public var borderXY: Bool
+    public var borderZW: Bool
+    public var uvXY: Bool
+
+    public static let none = InstancePoints()
+
+    @inlinable
+    public init(
+        radiiXY: Bool = false,
+        radiiZW: Bool = false,
+        borderXY: Bool = false,
+        borderZW: Bool = false,
+        uvXY: Bool = false
+    ) {
+        self.radiiXY = radiiXY
+        self.radiiZW = radiiZW
+        self.borderXY = borderXY
+        self.borderZW = borderZW
+        self.uvXY = uvXY
+    }
+
+    /// Bitmask of 32-bit word indices in `RenderInstance` holding device-pixel y-coordinates besides `rect.y` and `clip`.
+    @inlinable
+    public func yWordsMask() -> UInt32 {
+        var mask: UInt32 = 0
+        if radiiXY { mask |= 1 << (4 + 1) }
+        if radiiZW { mask |= 1 << (4 + 3) }
+        if borderXY { mask |= 1 << (12 + 1) }
+        if borderZW { mask |= 1 << (12 + 3) }
+        if uvXY { mask |= 1 << (20 + 1) }
+        return mask
+    }
+}
+
+/// Image sampling / tint bitmask stored in `RenderInstance.params.z` for `KIND_IMAGE` (`shader_consts`).
+public let IMAGE_FLAG_PREMULTIPLIED: UInt32 = 1
+public let IMAGE_FLAG_TINT: UInt32 = 2
+public let IMAGE_FLAG_NEAREST: UInt32 = 4
+
+/// Image wrap modes stored in `RenderInstance.params.w` for `KIND_IMAGE` (`shader_consts`, `#2091`).
+public let IMAGE_WRAP_EXTEND: UInt32 = 2
+public let IMAGE_WRAP_REPEAT: UInt32 = 3
+public let IMAGE_WRAP_MIRROR: UInt32 = 4
+
+/// Bias added to a fade width to tag an edge as using `ScrollFade.stops` (`render::STOP_FADE_BIAS`, `#1329`).
+public let STOP_FADE_BIAS: Float = 131_072.0
+
+/// Exact interior shadow plateau of the 4-tap Gaussian shadow integral (`shader_consts::SHADOW_INSIDE`).
+public let SHADOW_INSIDE: Float = 0.99863125
+
 public let CONTINUOUS_K: Float = 1.52866483
 public let NO_CLIP = SIMD4<Float>(-1e6, -1e6, 1e6, 1e6)
 public let MAX_BACKDROP_BLURS: Int = BackdropPyramid.maxRecords
@@ -221,6 +338,131 @@ public struct RenderInstance: Sendable, Equatable {
             clip: .zero,
             fade: .zero
         )
+    }
+
+    /// Decoded `RenderPrimitiveKind` for `params.y`.
+    @inlinable
+    public var primitiveKind: RenderPrimitiveKind? {
+        RenderPrimitiveKind.fromFloat(params.y)
+    }
+
+    /// The `El.effect` tag carried by a `KIND_EFFECT` record, or `nil` for any other primitive kind (`Instance::effect_mark`, `#2560`).
+    @inlinable
+    public func effectMarkValue() -> UInt32? {
+        guard primitiveKind == .effect else { return nil }
+        return effectMark(self)
+    }
+
+    /// Scales only the colour and opacity fields of this instance by `opacity`, leaving non-colour payloads untouched
+    /// (`Instance::scale_opacity`, `#2148`). Mirrors `springs.wgsl`.
+    public mutating func scaleOpacity(_ opacity: Float) {
+        if opacity == 1.0 { return }
+        guard let kind = primitiveKind else { return }
+        let f = kind.opacityFields
+        if f.fill { fill *= opacity }
+        if f.border { border *= opacity }
+        if f.uv { uv *= opacity }
+        if f.paramsW { params.w *= opacity }
+    }
+
+    /// Which fields of this instance hold device-pixel points (`render/instance/place.rs`).
+    public func points() -> InstancePoints {
+        guard let kind = primitiveKind else { return .none }
+        switch kind {
+        case .segment:
+            return InstancePoints(radiiXY: true, radiiZW: true)
+        case .triangle:
+            return InstancePoints(radiiXY: true, radiiZW: true, uvXY: true)
+        case .glyph:
+            return InstancePoints(radiiXY: radii.w > 0.0)
+        case .image:
+            return InstancePoints(borderXY: params.w > 1.5)
+        case .layer:
+            return InstancePoints(radiiXY: params.w != 1.0 && radii.w > 0.0, borderZW: border.y != 0.0)
+        case .rect, .shadow, .inset, .gradient, .dashed, .radial, .layerEnd, .effect, .backdropBlur:
+            return .none
+        }
+    }
+
+    /// Moves every geometry point this instance places by `(dx, dy)` device pixels, leaving `clip` untouched (`Instance::translate_geometry`).
+    public mutating func translateGeometry(dx: Float, dy: Float) {
+        let p = points()
+        if dx != 0 { rect.x += dx }
+        if dy != 0 { rect.y += dy }
+        if p.radiiXY {
+            if dx != 0 { radii.x += dx }
+            if dy != 0 { radii.y += dy }
+        }
+        if p.radiiZW {
+            if dx != 0 { radii.z += dx }
+            if dy != 0 { radii.w += dy }
+        }
+        if p.borderXY {
+            if dx != 0 { border.x += dx }
+            if dy != 0 { border.y += dy }
+        }
+        if p.borderZW {
+            if dx != 0 { border.z += dx }
+            if dy != 0 { border.w += dy }
+        }
+        if p.uvXY {
+            if dx != 0 { uv.x += dx }
+            if dy != 0 { uv.y += dy }
+        }
+    }
+
+    /// Moves every point this instance places by `(dx, dy)` device pixels, including closed `clip` edges (`Instance::translate`).
+    public mutating func translate(dx: Float, dy: Float) {
+        translateGeometry(dx: dx, dy: dy)
+        let openEdge: Float = 1e6
+        if abs(clip.x) < openEdge && dx != 0 { clip.x += dx }
+        if abs(clip.y) < openEdge && dy != 0 { clip.y += dy }
+        if abs(clip.z) < openEdge && dx != 0 { clip.z += dx }
+        if abs(clip.w) < openEdge && dy != 0 { clip.w += dy }
+    }
+
+    /// Hashes this instance relative to `origin` so translated instances produce identical hashes (`Instance::hash_relative`).
+    public func hashRelative(origin: SIMD2<Float>, into hasher: inout Hasher) {
+        @inline(__always) func q(_ v: Float) -> Int64 { Int64((v * 64.0).rounded()) }
+        let p = points()
+        hasher.combine(q(rect.x - origin.x))
+        hasher.combine(q(rect.y - origin.y))
+        hasher.combine(q(rect.z))
+        hasher.combine(q(rect.w))
+        func combineField(_ v: SIMD4<Float>, xy: Bool, zw: Bool) {
+            if xy {
+                hasher.combine(q(v.x - origin.x))
+                hasher.combine(q(v.y - origin.y))
+            } else {
+                hasher.combine(v.x.bitPattern)
+                hasher.combine(v.y.bitPattern)
+            }
+            if zw {
+                hasher.combine(q(v.z - origin.x))
+                hasher.combine(q(v.w - origin.y))
+            } else {
+                hasher.combine(v.z.bitPattern)
+                hasher.combine(v.w.bitPattern)
+            }
+        }
+        combineField(radii, xy: p.radiiXY, zw: p.radiiZW)
+        combineField(fill, xy: false, zw: false)
+        combineField(border, xy: p.borderXY, zw: p.borderZW)
+        combineField(params, xy: false, zw: false)
+        combineField(uv, xy: p.uvXY, zw: false)
+        let openEdge: Float = 1e6
+        let clipVals = [clip.x, clip.y, clip.z, clip.w]
+        for (k, edge) in clipVals.enumerated() {
+            if abs(edge) < openEdge {
+                hasher.combine(q(edge - (k & 1 == 0 ? origin.x : origin.y)))
+            } else {
+                hasher.combine(edge.bitPattern)
+            }
+        }
+        hasher.combine(fade.x)
+        hasher.combine(fade.y)
+        hasher.combine(fade.z)
+        hasher.combine(fade.w)
     }
 
     // MARK: - Canonical Quad, Layer & Damage Bounds (`render/instance.rs`, `#1224`)
@@ -566,30 +808,129 @@ public func f16BitsToF32(_ bits: UInt16) -> Float {
     return Float(bitPattern: sign | fExp | (frac << 13))
 }
 
-/// Packs per-edge soft/linear clip fade widths and inward origin offsets (`render::pack_fade`).
+/// Bit-exact pure-u32 IEEE-754 binary16 decoder matching `unpack_f16` in `clip.wgsl` (`#1564`, `#1778`).
+@inline(__always)
+public func unpackF16(_ h: UInt32) -> Float {
+    let sign = (h & 0x8000) << 16
+    let exp = (h >> 10) & 0x1F
+    let mant = h & 0x03FF
+    let sub = sign | (Float(mant) * (1.0 / 16_777_216.0)).bitPattern
+    let norm = sign | ((exp &+ 112) << 23) | (mant << 13)
+    let infNan = sign | 0x7F80_0000 | (mant << 13) | (mant != 0 ? 0x0040_0000 : 0)
+    let bits: UInt32 = (exp == 0) ? sub : ((exp == 31) ? infNan : norm)
+    return Float(bitPattern: bits)
+}
+
+/// Bit-exact pure-u32 pair binary16 decoder matching `unpack_f16x2` in `clip.wgsl` (`#1564`).
+@inline(__always)
+public func unpackF16x2(_ packed: UInt32) -> SIMD2<Float> {
+    SIMD2<Float>(unpackF16(packed & 0xFFFF), unpackF16(packed >> 16))
+}
+
+/// Packs up to 3 interior `ScrollFadeStop` points into 2 exact 24-bit integer floats (`1/200` quantization)
+/// for `RenderGlobals.flags.zw` (`ScrollFade::stops`, `#1329`).
+public func packFadeStops(_ stops: [ScrollFadeStop]) -> SIMD2<Float> {
+    var pts = stops
+        .filter { $0.t.isFinite && $0.alpha.isFinite }
+        .prefix(3)
+        .map { (min(max($0.t, 0.0), 1.0), min(max($0.alpha, 0.0), 1.0)) }
+        .sorted { lhs, rhs in
+            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
+            return lhs.1 < rhs.1
+        }
+    var maxA: Float = 0.0
+    for idx in pts.indices {
+        maxA = max(maxA, pts[idx].1)
+        pts[idx].1 = maxA
+    }
+    var arr: [(Float, Float)] = [(1.0, 1.0), (1.0, 1.0), (1.0, 1.0)]
+    for (idx, pt) in pts.enumerated() {
+        arr[idx] = pt
+    }
+    @inline(__always) func q(_ v: Float) -> UInt32 {
+        UInt32((min(max(v, 0.0), 1.0) * 200.0).rounded())
+    }
+    let lo = q(arr[0].0) | (q(arr[0].1) << 8) | (q(arr[1].0) << 16)
+    let hi = q(arr[1].1) | (q(arr[2].0) << 8) | (q(arr[2].1) << 16)
+    return SIMD2<Float>(Float(lo), Float(hi))
+}
+
+/// Unpacks `RenderGlobals.flags.zw` into the 4-element piecewise-linear stop arrays `(ts, ys)` (`clip.wgsl`).
+@inline(__always)
+public func unpackFadeStops(_ stops: SIMD2<Float>) -> (ts: SIMD4<Float>, ys: SIMD4<Float>) {
+    let lo = UInt32(max(0.0, stops.x) + 0.5)
+    let hi = UInt32(max(0.0, stops.y) + 0.5)
+    let inv: Float = 1.0 / 200.0
+    let ts = SIMD4<Float>(
+        Float(lo & 0xFF),
+        Float((lo >> 16) & 0xFF),
+        Float((hi >> 8) & 0xFF),
+        200.0
+    ) * inv
+    let ys = SIMD4<Float>(
+        Float((lo >> 8) & 0xFF),
+        Float(hi & 0xFF),
+        Float((hi >> 16) & 0xFF),
+        200.0
+    ) * inv
+    return (ts, ys)
+}
+
+/// Evaluates `ScrollFade::stops` piecewise-linear ramp matching `clip.wgsl::ramp_stops` (`#1329`).
+@inline(__always)
+public func rampFadeStops(_ d: Float, fade: Float, ts: SIMD4<Float>, ys: SIMD4<Float>) -> Float {
+    if fade == 0.0 {
+        return min(max(d + 0.5, 0.0), 1.0)
+    }
+    let w = abs(fade)
+    if d >= w { return 1.0 }
+    if d <= 0.0 { return 0.0 }
+    let x = d / w
+    var px: Float = 0.0
+    var py: Float = 0.0
+    for k in 0..<4 {
+        let nx = ts[k]
+        let ny = ys[k]
+        if x <= nx {
+            let span = nx - px
+            if span > 1e-6 {
+                let t = (x - px) / span
+                return py + (ny - py) * t
+            }
+            return ny
+        }
+        px = nx
+        py = ny
+    }
+    return 1.0
+}
+
+/// Packs per-edge soft/linear/stops clip fade widths and inward origin offsets (`render::pack_fade`, `#1329`).
+/// Width > `STOP_FADE_BIAS` tags an edge as using explicit stops (bit 7 of its offset byte); offsets quantize to 7 bits (`0..127`).
 public func packFade(
     width: SIMD4<Float>,
     origin: SIMD4<Float>,
     clip: SIMD4<Float>
 ) -> SIMD4<UInt32> {
-    let h0 = UInt32(f32ToF16Bits(min(max(width.x, -65504.0), 65504.0)))
-    let h1 = UInt32(f32ToF16Bits(min(max(width.y, -65504.0), 65504.0)))
-    let h2 = UInt32(f32ToF16Bits(min(max(width.z, -65504.0), 65504.0)))
-    let h3 = UInt32(f32ToF16Bits(min(max(width.w, -65504.0), 65504.0)))
     let widths = [width.x, width.y, width.z, width.w]
     let origins = [origin.x, origin.y, origin.z, origin.w]
     let clips = [clip.x, clip.y, clip.z, clip.w]
+    var halves: [UInt32] = [0, 0, 0, 0]
     var offsets: UInt32 = 0
     for edge in 0..<4 {
+        let isStops = widths[edge] > STOP_FADE_BIAS
+        let rawW = isStops ? (widths[edge] - STOP_FADE_BIAS) : widths[edge]
+        halves[edge] = UInt32(f32ToF16Bits(min(max(rawW, -65504.0), 65504.0)))
         let distance = edge < 2 ? (clips[edge] - origins[edge]) : (origins[edge] - clips[edge])
-        let w = abs(widths[edge])
+        let w = abs(rawW)
         let offset: Float = w > 0 ? min(max(distance / w, 0.0), 1.0) : 0.0
-        offsets |= UInt32(offset * 255.0 + 0.5) << (edge * 8)
+        let byte = min(UInt32(offset * 127.0 + 0.5), 127) | (isStops ? 0x80 : 0)
+        offsets |= byte << (edge * 8)
     }
-    return SIMD4<UInt32>(h0 | (h1 << 16), h2 | (h3 << 16), offsets, 0)
+    return SIMD4<UInt32>(halves[0] | (halves[1] << 16), halves[2] | (halves[3] << 16), offsets, 0)
 }
 
-/// Decodes widths and normalized origin offsets from packed `fade` (`render::unpack_fade`).
+/// Decodes widths and normalized 7-bit origin offsets from packed `fade` (`render::unpack_fade`, `#1329`).
 public func unpackFade(_ fade: SIMD4<UInt32>) -> (width: SIMD4<Float>, offset: SIMD4<Float>) {
     let w = SIMD4<Float>(
         f16BitsToF32(UInt16(fade.x & 0xFFFF)),
@@ -598,10 +939,10 @@ public func unpackFade(_ fade: SIMD4<UInt32>) -> (width: SIMD4<Float>, offset: S
         f16BitsToF32(UInt16((fade.y >> 16) & 0xFFFF))
     )
     let o = SIMD4<Float>(
-        Float(fade.z & 0xFF) / 255.0,
-        Float((fade.z >> 8) & 0xFF) / 255.0,
-        Float((fade.z >> 16) & 0xFF) / 255.0,
-        Float((fade.z >> 24) & 0xFF) / 255.0
+        Float(fade.z & 0x7F) / 127.0,
+        Float((fade.z >> 8) & 0x7F) / 127.0,
+        Float((fade.z >> 16) & 0x7F) / 127.0,
+        Float((fade.z >> 24) & 0x7F) / 127.0
     )
     return (w, o)
 }
@@ -692,7 +1033,9 @@ public func foldEndLayer(
         unmasked = true
     }
     let transferClip = scope.fade.w == 0 && unmasked
-    let fadedEffect = primitives == 1 && instances[start + 1].params.y == KIND_EFFECT && scope.fill.w != 1.0
+    let fadedEffect = primitives == 1
+        && (instances[start + 1].params.y == KIND_EFFECT || instances[start + 1].params.y == KIND_BACKDROP_BLUR)
+        && scope.fill.w != 1.0
     if !fadedEffect
         && primitives + videos <= 1
         && (primitives + videos == 0 || (scope.border.y == 0 && scope.radii == .zero))
@@ -708,16 +1051,7 @@ public func foldEndLayer(
                 inst.clip = scope.clip
                 inst.fade = scope.fade
             }
-            inst.fill *= opacity
-            if inst.params.y != KIND_GLYPH && inst.params.y != KIND_IMAGE {
-                inst.border *= opacity
-            }
-            if inst.params.y == KIND_GRADIENT {
-                inst.uv *= opacity
-            }
-            if inst.params.y == KIND_RECT || inst.params.y == KIND_GRADIENT {
-                inst.params.w *= opacity
-            }
+            inst.scaleOpacity(opacity)
             instances[start + 1] = inst
         }
         if videos == 1 {
@@ -761,6 +1095,8 @@ public struct EffectSite {
     public let opacity: Float
     public let turn: Float
     public let srgbBlend: Bool
+    /// Packed explicit scroll-fade stops (`Globals::flags.zw`), matching `EffectSite::fade_stops`.
+    public let fadeStops: SIMD2<Float>
     #if canImport(Metal)
     public let pixelFormat: MTLPixelFormat
     public let backdrop: MTLTexture?
@@ -778,7 +1114,8 @@ public struct EffectSite {
         opacity: Float = 1.0,
         turn: Float = 0.0,
         srgbBlend: Bool,
-        backdrop: MTLTexture?
+        backdrop: MTLTexture?,
+        fadeStops: SIMD2<Float> = .zero
     ) {
         self.index = index
         self.instance = instance
@@ -793,6 +1130,7 @@ public struct EffectSite {
         self.turn = turn
         self.srgbBlend = srgbBlend
         self.backdrop = backdrop
+        self.fadeStops = fadeStops
     }
     #else
     public init(
@@ -806,7 +1144,8 @@ public struct EffectSite {
         inLayer: Bool,
         opacity: Float = 1.0,
         turn: Float = 0.0,
-        srgbBlend: Bool
+        srgbBlend: Bool,
+        fadeStops: SIMD2<Float> = .zero
     ) {
         self.index = index
         self.instance = instance
@@ -819,6 +1158,7 @@ public struct EffectSite {
         self.opacity = opacity
         self.turn = turn
         self.srgbBlend = srgbBlend
+        self.fadeStops = fadeStops
     }
     #endif
 }
@@ -943,6 +1283,8 @@ public struct RenderFrame: Sendable {
     /// Material geometry for the host. Frames without native materials still report these draws
     /// and include their fallback fills in `instances`.
     public var materials: [MaterialDraw]
+    /// Packed explicit scroll-fade stops (`Runtime.fadeStops`, `Globals.flags.zw`, `#1329`).
+    public var fadeStops: SIMD2<Float>
     public var residentTracker: ResidentLayerTracker?
 
     public init(
@@ -961,6 +1303,7 @@ public struct RenderFrame: Sendable {
         marks: [UInt32] = [],
         surfaces: [SurfaceDraw] = [],
         materials: [MaterialDraw] = [],
+        fadeStops: SIMD2<Float> = .zero,
         residentTracker: ResidentLayerTracker? = nil
     ) {
         self.width = max(1, width)
@@ -978,6 +1321,7 @@ public struct RenderFrame: Sendable {
         self.marks = marks
         self.surfaces = surfaces
         self.materials = materials
+        self.fadeStops = fadeStops
         self.residentTracker = residentTracker
     }
 }

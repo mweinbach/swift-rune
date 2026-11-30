@@ -410,6 +410,8 @@ public enum CpuBootScroll {
         return l.show == o.show
             && l.additive == o.additive
             && l.hole == o.hole
+            && l.turn == nil
+            && o.turn == nil
             && l.bounds == SIMD4<Int32>(o.bounds.x, o.bounds.y + dy, o.bounds.z, o.bounds.w + dy)
     }
 
@@ -441,7 +443,7 @@ public enum CpuBootScroll {
             } else {
                 let halfX = i.rect.z * 0.5
                 let halfY = i.rect.w * 0.5
-                let corner = min(abs(i.radii.x), min(halfX, halfY))
+                let corner = min(reach, min(halfX, halfY))
                 alike = middle(corner + 6.0 * max(i.params.z, 0.01) + 1.0)
             }
         } else {

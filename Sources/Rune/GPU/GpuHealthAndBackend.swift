@@ -126,11 +126,43 @@ public enum GpuPickError: Error, Sendable, Equatable, CustomStringConvertible {
     }
 }
 
+/// Wayland/Linux compositor GPU identity (`pick::CompositorDevice`, `#1840`).
+public struct GpuCompositorDevice: Sendable, Equatable, Hashable {
+    /// PCI bus ID (`0000:01:00.0`), if the compositor is on a PCI GPU.
+    public var pci: String?
+    /// Kernel DRM driver name (e.g. `amdgpu`, `i915`, `pvr`, `nvidia`), if known.
+    public var driver: String?
+
+    public init(pci: String? = nil, driver: String? = nil) {
+        self.pci = pci
+        self.driver = driver
+    }
+}
+
 /// Cross-platform GPU adapter selection & diagnostic logging policy matching `crates/rune-gpu/src/pick.rs` (`#1286`).
 public enum GpuAdapterPicker {
     /// Whether `RUNE_GPU_LOG` asks to log every adapter pick in this process.
     public static func isGpuLogEnabled(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         env["RUNE_GPU_LOG"].map { $0 != "0" } ?? false
+    }
+
+    /// Returns `.pinned` when an explicit `WGPU_ADAPTER_NAME` was requested, else `.automatic`.
+    public static func policyForAdapterName(_ adapterName: String?) -> GpuFallbackPolicy {
+        if let name = adapterName, !name.isEmpty {
+            return .pinned
+        }
+        return .automatic
+    }
+
+    /// Resolves fallback policy from the process environment (`WGPU_ADAPTER_NAME`).
+    public static func envPolicy(env: [String: String] = ProcessInfo.processInfo.environment) -> GpuFallbackPolicy {
+        env["WGPU_ADAPTER_NAME"] != nil ? .pinned : .automatic
+    }
+
+    /// Whether non-conformant Vulkan adapters (e.g. PowerVR/Mesa WIP drivers) are allowed as a
+    /// fallback (`#1524`).
+    public static func allowsNonConformantVulkanFallback(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        env["RUNE_ALLOW_NON_CONFORMANT_VULKAN"] != "0"
     }
 
     /// Formats one adapter pick line matching `pick::log`.
@@ -305,6 +337,18 @@ public final class GpuPickLogger: @unchecked Sendable {
 
 /// GPU backend selection for a Rune window.
 public enum GpuBackendPolicy {
+    /// The oldest macOS and iOS versions Rune's native Metal backend runs on (`#1590`).
+    /// Its MSL 3.0 shaders and precompiled libraries target macOS 13 and iOS 16.
+    public static let macosFloor: UInt32 = 13
+    public static let iosFloor: UInt32 = 16
+
+    private final class UnavailableLatch: @unchecked Sendable {
+        let lock = NSLock()
+        var reason: String?
+    }
+
+    private static let unavailableLatch = UnavailableLatch()
+
     #if canImport(Metal)
     public static let defaultBackend: GpuBackend = .metal
     #elseif os(Linux) || os(Windows) || os(Android) || os(WASI)
@@ -312,6 +356,102 @@ public enum GpuBackendPolicy {
     #else
     public static let defaultBackend: GpuBackend = .software
     #endif
+
+    /// Latches that Rune's native Metal backend could not initialize on this host (for example,
+    /// a driver without `MTLSharedEvent`, `#2730`) so subsequent GPUs fall back cleanly.
+    @discardableResult
+    public static func markMetalUnavailable(_ reason: String) -> Bool {
+        let latched: Bool = unavailableLatch.lock.withLock {
+            guard unavailableLatch.reason == nil else { return false }
+            unavailableLatch.reason = reason
+            return true
+        }
+        if latched {
+            FileHandle.standardError.write(Data("rune: Rune's Metal backend could not initialize (\(reason)); drawing with wgpu\n".utf8))
+        }
+        return latched
+    }
+
+    /// Why Rune's native Metal backend was latched unavailable on this host, if it was.
+    public static func unavailableReason() -> String? {
+        unavailableLatch.lock.withLock { unavailableLatch.reason }
+    }
+
+    /// Gates `backend` against the OS floor (`macosFloor`/`iosFloor`) and the `unavailable` latch
+    /// (`crates/rune-gpu/src/backend.rs`, `#1590`, `#2730`).
+    public static func gate(
+        backend: GpuBackend,
+        osMajor: UInt32?,
+        unavailable: Bool,
+        isIOS: Bool = {
+            #if os(iOS)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> GpuBackend {
+        if backend == .metal && unavailable {
+            return .webGpu
+        }
+        let floor = isIOS ? iosFloor : macosFloor
+        if let major = osMajor, backend == .metal, major < floor {
+            return .webGpu
+        }
+        return backend
+    }
+
+    /// Current host OS major version on Apple platforms, or `nil` elsewhere.
+    public static func hostOSMajorVersion() -> UInt32? {
+        #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+        return UInt32(max(0, ProcessInfo.processInfo.operatingSystemVersion.majorVersion))
+        #else
+        return nil
+        #endif
+    }
+
+    /// Pure diagnostic reason string matching `backend::reason_for` (`#2730`).
+    public static func reasonFor(
+        native: Bool,
+        env: String? = nil,
+        chosen: GpuBackend? = nil,
+        defaultBackend: GpuBackend = Self.defaultBackend,
+        osMajor: UInt32? = Self.hostOSMajorVersion(),
+        unavailable: String? = Self.unavailableReason(),
+        missingFeatures: String? = nil,
+        isIOS: Bool = {
+            #if os(iOS)
+            return true
+            #else
+            return false
+            #endif
+        }()
+    ) -> String {
+        let requested: GpuBackend
+        switch env {
+        case "metal": requested = .metal
+        case "wgpu": requested = .webGpu
+        default: requested = chosen ?? defaultBackend
+        }
+        if native {
+            if env == "metal" { return "RUNE_GPU_BACKEND=metal" }
+            if chosen == .metal { return "App::gpu_backend chose it" }
+            return "the default"
+        }
+        if env == "wgpu" { return "RUNE_GPU_BACKEND=wgpu" }
+        if chosen == .webGpu { return "App::gpu_backend chose it" }
+        if requested == .webGpu { return "the default here" }
+        if gate(backend: .metal, osMajor: osMajor, unavailable: false, isIOS: isIOS) == .webGpu {
+            return "Rune's Metal backend needs macOS \(macosFloor) or iOS \(iosFloor)"
+        }
+        if let unavailable {
+            return "Rune's Metal backend unavailable: \(unavailable)"
+        }
+        if let missingFeatures, !missingFeatures.isEmpty {
+            return "a compositor wants \(missingFeatures), which Rune's Metal backend lacks"
+        }
+        return ""
+    }
 
     /// Uses the environment override, then the app's choice, then the host default.
     public static func resolve(env: String?, chosen: GpuBackend?) -> GpuBackend {

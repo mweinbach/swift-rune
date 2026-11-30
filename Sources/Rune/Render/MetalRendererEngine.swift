@@ -533,7 +533,7 @@ internal final class RenderFrameEngine {
         let globals = RenderGlobals(
             viewport: viewport,
             pad: springsActive ? splitSpringTime(springTimeSeconds) : .zero,
-            flags: SIMD4<Float>(frame.srgbBlend ? 1 : 0, byteSource ? 1 : 0, 0, 0)
+            flags: SIMD4<Float>(frame.srgbBlend ? 1 : 0, byteSource ? 1 : 0, frame.fadeStops.x, frame.fadeStops.y)
         )
         if let sr = surfaceRenderer {
             sr.srgbBlend = frame.srgbBlend
@@ -1074,10 +1074,11 @@ internal final class RenderFrameEngine {
                     origin: cur.origin,
                     pixelSize: (cur.texture.width, cur.texture.height),
                     inLayer: cur.isLayer,
-                    opacity: layerOpacity,
+                    opacity: layerOpacity * inst.fill.w,
                     turn: layerTurn,
                     srgbBlend: frame.srgbBlend,
-                    backdrop: backdropSnap
+                    backdrop: backdropSnap,
+                    fadeStops: frame.fadeStops
                 )
 
                 if let bh = backdropHook, wantsBackdrop {
@@ -1104,26 +1105,25 @@ internal final class RenderFrameEngine {
             if kind == KIND_BACKDROP_BLUR {
                 flushPendingUpTo(i)
                 batchStart = i + 1
-                if backdropBlurCount < MAX_BACKDROP_BLURS {
-                    backdropBlurCount += 1
-                    let cur = stack[stack.count - 1]
-                    var layerGlobals = globals
-                    layerGlobals.projection = cur.projection
-                    backdropUsed = true
-                    backdropBlur.encode(
-                        device: device,
-                        commandBuffer: commandBuffer,
-                        source: cur.texture,
-                        target: cur.texture,
-                        targetFormat: cur.format,
-                        instanceIndex: i,
-                        instance: inst,
-                        instanceBuffer: instanceBuffer,
-                        viewport: SIMD2<Float>(Float(cur.texture.width), Float(cur.texture.height)),
-                        originOffset: cur.origin
-                    ) { encoder in
-                        encoder.setVertexBytes(&layerGlobals, length: MemoryLayout<RenderGlobals>.stride, index: 1)
-                    }
+                backdropBlurCount += 1
+                let cur = stack[stack.count - 1]
+                var layerGlobals = globals
+                layerGlobals.projection = cur.projection
+                backdropUsed = true
+                backdropBlur.encode(
+                    device: device,
+                    commandBuffer: commandBuffer,
+                    source: cur.texture,
+                    target: cur.texture,
+                    targetFormat: cur.format,
+                    instanceIndex: i,
+                    instance: inst,
+                    instanceBuffer: instanceBuffer,
+                    viewport: SIMD2<Float>(Float(cur.texture.width), Float(cur.texture.height)),
+                    originOffset: cur.origin
+                ) { encoder in
+                    encoder.setVertexBytes(&layerGlobals, length: MemoryLayout<RenderGlobals>.stride, index: 1)
+                    encoder.setFragmentBytes(&layerGlobals, length: MemoryLayout<RenderGlobals>.stride, index: 1)
                 }
                 i += 1
                 continue

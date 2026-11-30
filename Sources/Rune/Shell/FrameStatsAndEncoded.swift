@@ -18,6 +18,8 @@ public enum FrameOutcome: String, Sendable, Equatable, Codable {
 /// Telemetry reported after encoding or presenting a frame (`rune::FrameEncoded`).
 public struct FrameEncoded: Sendable, Equatable, Codable {
     public var at: Double
+    /// When the live window's CPU present call returned (`FrameEncoded::present_returned`, `#2531`).
+    public var presentReturned: Double?
     public var outcome: FrameOutcome
     public var window: String?
     public var seq: UInt64
@@ -27,6 +29,8 @@ public struct FrameEncoded: Sendable, Equatable, Codable {
     public var frameMs: Double
     public var updateMs: Double
     public var encodeMs: Double
+    /// Whether one-shot urgent admission bypassed macOS display-link `Wait` (`FrameEncoded::urgent_admitted`, `#2567`).
+    public var urgentAdmitted: Bool
     public var committed: Bool
     public var primitives: Int
     public var glyphs: Int
@@ -52,9 +56,12 @@ public struct FrameEncoded: Sendable, Equatable, Codable {
         seq: UInt64 = 0,
         presentsAt: Double? = nil,
         started: Double? = nil,
-        refreshHz: Double? = nil
+        refreshHz: Double? = nil,
+        presentReturned: Double? = nil,
+        urgentAdmitted: Bool = false
     ) {
         self.at = at
+        self.presentReturned = presentReturned
         self.outcome = outcome
         self.window = window
         self.seq = seq
@@ -64,6 +71,7 @@ public struct FrameEncoded: Sendable, Equatable, Codable {
         self.frameMs = frameMs
         self.updateMs = updateMs
         self.encodeMs = encodeMs
+        self.urgentAdmitted = urgentAdmitted
         self.committed = committed
         self.primitives = primitives
         self.glyphs = glyphs
@@ -83,6 +91,8 @@ public final class FrameReports<State> {
     /// high-refresh loops aren't self-invalidated at 120Hz). Set to `0` for immediate delivery.
     public var drawnInterval: Double
     public var windowKey: String?
+    /// Tracks per-window `seq` even when `onFrameEncoded` is nil (for `onFramePresented` / `onFrameStage`).
+    public var trackSequence: Bool
     public private(set) var droppedCount: Int = 0
     public private(set) var reportCount: UInt64 = 0
     public private(set) var refreshHz: Double?
@@ -95,13 +105,28 @@ public final class FrameReports<State> {
         onFrameDrawn: ((inout State, FrameEncoded, inout Tx) -> Void)? = nil,
         onInspectDrawn: ((Runtime<State>) -> Void)? = nil,
         drawnInterval: Double = 0.1,
-        windowKey: String? = nil
+        windowKey: String? = nil,
+        trackSequence: Bool = false
     ) {
         self.onFrameEncoded = onFrameEncoded
         self.onFrameDrawn = onFrameDrawn
         self.onInspectDrawn = onInspectDrawn
         self.drawnInterval = max(0.0, drawnInterval)
         self.windowKey = windowKey
+        self.trackSequence = trackSequence
+    }
+
+    /// Creates frame reporting, also numbering frames when `trackSeq` is true (`FrameReports::with_presented_seq`).
+    public static func withPresentedSeq(
+        onFrameEncoded: ((FrameEncoded) -> Void)?,
+        trackSeq: Bool,
+        windowKey: String? = nil
+    ) -> FrameReports<State> {
+        FrameReports(
+            onFrameEncoded: onFrameEncoded,
+            windowKey: windowKey,
+            trackSequence: trackSeq
+        )
     }
 
     /// Attaches an unthrottled runtime inspection hook (`FrameReports::inspecting`).
@@ -113,6 +138,11 @@ public final class FrameReports<State> {
     /// Whether anyone reads the reports, so a host asks only for what they need (`FrameReports::wanted`).
     public var wanted: Bool { onFrameEncoded != nil }
 
+    /// The sequence number the next reported frame will carry when sequence tracking is active (`FrameReports::next_seq`).
+    public var nextSeq: UInt64? {
+        (onFrameEncoded != nil || trackSequence) ? reportCount : nil
+    }
+
     /// Captures a timestamp only when an `onFrameEncoded` hook is present (`FrameReports::stamp`).
     public func stamp() -> Double? {
         onFrameEncoded != nil ? RuneExecutionContext.hostUptime : nil
@@ -120,58 +150,96 @@ public final class FrameReports<State> {
 
     /// Sets the display refresh carried on subsequent reports until changed (`FrameReports::set_refresh`).
     public func setRefresh(_ hz: Double?) {
-        guard onFrameEncoded != nil else { return }
+        guard onFrameEncoded != nil || trackSequence else { return }
         refreshHz = hz.flatMap { ($0.isFinite && $0 > 0.0) ? $0 : nil }
     }
 
     /// Records a `.drawn` frame encoded at `at` (from `stamp()`), starting at `started` (`FrameReports::drawn`).
-    public func drawn(at: Double?, presentsAt: Double? = nil, started: Double, updateMs: Double) {
-        guard let at, onFrameEncoded != nil else { return }
-        let clampedUpdate = max(0.0, updateMs)
-        let encodeMs = max(0.0, max(0.0, at - started) * 1000.0 - clampedUpdate)
-        record(
-            FrameEncoded(
-                outcome: .drawn,
-                frameMs: clampedUpdate + encodeMs,
-                updateMs: clampedUpdate,
-                encodeMs: encodeMs,
-                at: at,
-                window: windowKey,
-                seq: reportCount,
-                presentsAt: presentsAt,
-                started: started,
-                refreshHz: refreshHz
-            )
+    @discardableResult
+    public func drawn(at: Double?, presentsAt: Double? = nil, started: Double, updateMs: Double) -> UInt64? {
+        drawnWithPresent(
+            at: at,
+            presentReturned: nil,
+            presentsAt: presentsAt,
+            started: started,
+            updateMs: updateMs,
+            urgentAdmitted: false
         )
+    }
+
+    /// Records a `.drawn` frame with live CPU present-return time and urgent admission flag (`FrameReports::drawn_with_present`).
+    @discardableResult
+    public func drawnWithPresent(
+        at: Double?,
+        presentReturned: Double?,
+        presentsAt: Double? = nil,
+        started: Double,
+        updateMs: Double,
+        urgentAdmitted: Bool = false
+    ) -> UInt64? {
+        guard onFrameEncoded != nil || trackSequence else { return nil }
+        let seq = reportCount
+        if onFrameEncoded != nil {
+            guard let at else { return nil }
+            let clampedUpdate = max(0.0, updateMs)
+            let encodeMs = max(0.0, max(0.0, at - started) * 1000.0 - clampedUpdate)
+            record(
+                FrameEncoded(
+                    outcome: .drawn,
+                    frameMs: clampedUpdate + encodeMs,
+                    updateMs: clampedUpdate,
+                    encodeMs: encodeMs,
+                    at: at,
+                    window: windowKey,
+                    seq: seq,
+                    presentsAt: presentsAt,
+                    started: started,
+                    refreshHz: refreshHz,
+                    presentReturned: presentReturned,
+                    urgentAdmitted: urgentAdmitted
+                )
+            )
+        } else {
+            reportCount &+= 1
+        }
+        return seq
     }
 
     /// Records an `.unchanged` frame (`FrameReports::unchanged`).
     public func unchanged(presentsAt: Double? = nil) {
-        guard onFrameEncoded != nil else { return }
-        record(
-            FrameEncoded(
-                outcome: .unchanged,
-                at: RuneExecutionContext.hostUptime,
-                window: windowKey,
-                seq: reportCount,
-                presentsAt: presentsAt,
-                refreshHz: refreshHz
+        guard onFrameEncoded != nil || trackSequence else { return }
+        if onFrameEncoded != nil {
+            record(
+                FrameEncoded(
+                    outcome: .unchanged,
+                    at: RuneExecutionContext.hostUptime,
+                    window: windowKey,
+                    seq: reportCount,
+                    presentsAt: presentsAt,
+                    refreshHz: refreshHz
+                )
             )
-        )
+        } else {
+            reportCount &+= 1
+        }
     }
 
     /// Records a `.skipped` frame (`FrameReports::skipped`).
     public func skipped() {
-        guard onFrameEncoded != nil else { return }
-        record(
-            FrameEncoded(
-                outcome: .skipped,
-                at: RuneExecutionContext.hostUptime,
-                window: windowKey,
-                seq: reportCount,
-                refreshHz: refreshHz
+        guard onFrameEncoded != nil || trackSequence else { return }
+        if onFrameEncoded != nil {
+            record(
+                FrameEncoded(
+                    outcome: .skipped,
+                    at: RuneExecutionContext.hostUptime,
+                    window: windowKey,
+                    seq: reportCount,
+                    refreshHz: refreshHz
+                )
             )
-        )
+        } else {
+            reportCount &+= 1
+        }
     }
 
     /// Invokes `App::on_frame_drawn` unthrottled runtime inspector after a `Drawn` frame (`FrameReports::inspect`).
@@ -734,6 +802,15 @@ public func measureFramePhase<T>(_ phase: FramePhase, _ body: () throws -> T) re
 /// Automatic runtime phases skip clocks and bookkeeping until a profiling consumer requests them.
 @inline(__always)
 func measureRuntimePhase<T>(_ phase: FramePhase, _ body: () throws -> T) rethrows -> T {
+    let stageActive = FrameStageEmitter.isActive
+    if stageActive {
+        FrameStageEmitter.emitPhase(phase, .begin)
+    }
+    defer {
+        if stageActive {
+            FrameStageEmitter.emitPhase(phase, .end)
+        }
+    }
     switch FrameProfiling.automaticMode {
     case .off:
         return try body()
@@ -745,6 +822,499 @@ func measureRuntimePhase<T>(_ phase: FramePhase, _ body: () throws -> T) rethrow
             FramePhaseStorage.reportWall(phase, Double(RuneExecutionContext.uptimeNanoseconds &- start) / 1_000_000)
         }
         return try body()
+    }
+}
+
+// MARK: - Frame Presentation Correlation (`frame/presented.rs`, #2073 / #2578)
+
+/// Maximum in-flight drawable-to-frame correlations kept per window (`presented::MAX_PENDING`).
+public let FRAME_PRESENT_MAX_PENDING: Int = 64
+
+/// Source of drawable presentation completions (`frame::presented::PresentSource`).
+public protocol PresentSource: AnyObject, Sendable {
+    /// Drains completed `(drawableSeq, presentedAt)` pairs into `out` and updates watch state.
+    func pollAndWatch(out: inout [(UInt64, Double?)], watch: Bool)
+    /// Updates whether future completions should wake the UI thread.
+    func setWatch(_ watch: Bool)
+}
+
+/// A window's `App.onFramePresented` hook and bounded drawable-to-frame FIFO queue (`frame::presented::FramePresentReports`).
+public final class FramePresentReports {
+    private enum WatchState {
+        case idle
+        case watching
+    }
+
+    private enum EntryStatus: Equatable {
+        case waiting
+        case ready(Double?)
+    }
+
+    private struct PendingEntry {
+        var drawableSeq: UInt64
+        var frameSeq: UInt64
+        var status: EntryStatus
+    }
+
+    private var hook: ((FramePresented) -> Void)?
+    public let windowKey: String?
+    private var source: (any PresentSource)?
+    private var pending: [PendingEntry] = []
+    private var scratch: [(UInt64, Double?)] = []
+    private var ready: [FramePresented] = []
+    private var watch: WatchState = .idle
+
+    public init(onFramePresented: ((FramePresented) -> Void)? = nil, windowKey: String? = nil) {
+        self.hook = onFramePresented
+        self.windowKey = windowKey
+    }
+
+    /// Whether a presentation callback is registered.
+    public var wanted: Bool { hook != nil }
+
+    /// Whether any submitted frames are still waiting for presentation feedback.
+    public var hasPending: Bool { hook != nil && !pending.isEmpty }
+
+    /// Current number of pending drawable correlations.
+    public var pendingCount: Int { hook != nil ? pending.count : 0 }
+
+    /// Whether the attached `PresentSource` watch is currently armed.
+    public var isWatching: Bool { hook != nil && watch == .watching }
+
+    /// Connects the platform completion source (e.g. Metal `MTLDrawable.addPresentedHandler`).
+    public func setSource(_ source: any PresentSource) {
+        guard hook != nil else { return }
+        self.source = source
+    }
+
+    /// Records a `Drawn` frame's `(drawableSeq, frameSeq)` for an attached `PresentSource` and drains ready completions.
+    public func pushAndDrain(drawableSeq: UInt64, frameSeq: UInt64) {
+        guard hook != nil, source != nil else { return }
+        if pending.count >= FRAME_PRESENT_MAX_PENDING {
+            pending.removeFirst()
+        }
+        pending.append(PendingEntry(drawableSeq: drawableSeq, frameSeq: frameSeq, status: .waiting))
+        drain()
+    }
+
+    /// Records a `Drawn` frame's `(drawableSeq, frameSeq)` for a UI-thread tracker (Windows DXGI / Wayland).
+    public func pushPending(drawableSeq: UInt64, frameSeq: UInt64) {
+        guard hook != nil else { return }
+        if pending.count >= FRAME_PRESENT_MAX_PENDING {
+            pending.removeFirst()
+        }
+        pending.append(PendingEntry(drawableSeq: drawableSeq, frameSeq: frameSeq, status: .waiting))
+    }
+
+    /// Returns every currently waiting `drawableSeq` in submission order.
+    public func waitingDrawables() -> [UInt64] {
+        guard hook != nil else { return [] }
+        return pending.compactMap { entry in
+            entry.status == .waiting ? entry.drawableSeq : nil
+        }
+    }
+
+    /// Applies completions from a UI-thread presentation tracker and delivers contiguous ready frames in submission order.
+    public func applyCompletions<S: Sequence>(_ completions: S) where S.Element == (UInt64, Double?) {
+        guard hook != nil, !pending.isEmpty else { return }
+        for (drawableSeq, presentedAt) in completions {
+            if let idx = pending.firstIndex(where: { $0.drawableSeq == drawableSeq && $0.status == .waiting }) {
+                pending[idx].status = .ready(presentedAt)
+            }
+        }
+        deliverReady()
+    }
+
+    /// Drops unlanded entries without faking callbacks (e.g. DXGI unsupported or occluded window).
+    public func dropPending() {
+        guard hook != nil else { return }
+        pending.removeAll(keepingCapacity: true)
+    }
+
+    /// Drains ready completions from the attached `PresentSource` in submission order and clears the watch when idle.
+    public func drain() {
+        guard hook != nil, !pending.isEmpty, let source else { return }
+        if watch == .idle {
+            watch = .watching
+        }
+        scratch.removeAll(keepingCapacity: true)
+        source.pollAndWatch(out: &scratch, watch: true)
+        for (drawableSeq, presentedAt) in scratch {
+            if let idx = pending.firstIndex(where: { $0.drawableSeq == drawableSeq && $0.status == .waiting }) {
+                pending[idx].status = .ready(presentedAt)
+            }
+        }
+        scratch.removeAll(keepingCapacity: true)
+        deliverReady(clearWatchOnEmpty: source)
+    }
+
+    /// Delivers already-landed completions, drops orphaned in-flight entries, and disarms the watch.
+    public func reset() {
+        drain()
+        guard hook != nil else { return }
+        if !pending.isEmpty {
+            pending.removeAll(keepingCapacity: true)
+            if watch == .watching {
+                watch = .idle
+                source?.setWatch(false)
+            }
+        }
+    }
+
+    private func deliverReady(clearWatchOnEmpty sourceToClear: (any PresentSource)? = nil) {
+        guard let hook else { return }
+        ready.removeAll(keepingCapacity: true)
+        while let first = pending.first, case .ready(let presentedAt) = first.status {
+            pending.removeFirst()
+            ready.append(FramePresented(seq: first.frameSeq, window: windowKey, presentedAt: presentedAt))
+        }
+        if pending.isEmpty, let sourceToClear, watch == .watching {
+            watch = .idle
+            sourceToClear.setWatch(false)
+        }
+        let batch = ready
+        ready.removeAll(keepingCapacity: true)
+        for frame in batch {
+            if let at = frame.presentedAt {
+                let delta = at - RuneExecutionContext.hostUptime
+                LaunchMarks.onDisplay { Date(timeIntervalSinceNow: delta) }
+            }
+            hook(frame)
+        }
+    }
+}
+
+// MARK: - Frame Stage & Window Input Observability (`frame/stage.rs`, #2567)
+
+/// Per-window observability hooks configured on `App` / `WindowSpec` (`frame::stage::WindowObservability`).
+public struct WindowObservability {
+    public var onFrameStage: ((FrameStageEvent) -> Void)?
+    public var onWindowKey: ((WindowKeyEvent) -> Void)?
+    public var onWindowFocus: ((WindowFocusEvent) -> Void)?
+
+    public init(
+        onFrameStage: ((FrameStageEvent) -> Void)? = nil,
+        onWindowKey: ((WindowKeyEvent) -> Void)? = nil,
+        onWindowFocus: ((WindowFocusEvent) -> Void)? = nil
+    ) {
+        self.onFrameStage = onFrameStage
+        self.onWindowKey = onWindowKey
+        self.onWindowFocus = onWindowFocus
+    }
+
+    public mutating func take() -> WindowObservability {
+        let out = self
+        self.onFrameStage = nil
+        self.onWindowKey = nil
+        self.onWindowFocus = nil
+        return out
+    }
+}
+
+private final class StageHookSlot {
+    var hook: ((FrameStageEvent) -> Void)?
+    let window: String?
+
+    init(hook: @escaping (FrameStageEvent) -> Void, window: String?) {
+        self.hook = hook
+        self.window = window
+    }
+}
+
+private final class ActiveStageSink {
+    var hook: (FrameStageEvent) -> Void
+    let window: String?
+    let seq: UInt64?
+
+    init(hook: @escaping (FrameStageEvent) -> Void, window: String?, seq: UInt64?) {
+        self.hook = hook
+        self.window = window
+        self.seq = seq
+    }
+}
+
+private enum StageThreadLocal {
+    private static let sinkKey = "rune.frameStage.sink"
+
+    #if os(WASI)
+    nonisolated(unsafe) private static var activeFlag = false
+    nonisolated(unsafe) private static var activeSink: ActiveStageSink?
+    #else
+    private final class Box: NSObject {
+        var active: Bool = false
+        var sink: ActiveStageSink?
+    }
+
+    private static var box: Box? {
+        RuneExecutionContext.locals[sinkKey] as? Box
+    }
+
+    private static func ensureBox() -> Box {
+        let locals = RuneExecutionContext.locals
+        if let existing = locals[sinkKey] as? Box { return existing }
+        let created = Box()
+        locals[sinkKey] = created
+        return created
+    }
+    #endif
+
+    @inline(__always)
+    static var isActive: Bool {
+        #if os(WASI)
+        return activeFlag
+        #else
+        return box?.active ?? false
+        #endif
+    }
+
+    static func replaceSink(_ next: ActiveStageSink?) -> ActiveStageSink? {
+        #if os(WASI)
+        let prev = activeSink
+        activeSink = next
+        activeFlag = (next != nil)
+        return prev
+        #else
+        let b = ensureBox()
+        let prev = b.sink
+        b.sink = next
+        b.active = (next != nil)
+        return prev
+        #endif
+    }
+
+    static func takeSink() -> ActiveStageSink? {
+        #if os(WASI)
+        let prev = activeSink
+        activeSink = nil
+        activeFlag = false
+        return prev
+        #else
+        guard let b = box else { return nil }
+        let prev = b.sink
+        b.sink = nil
+        b.active = false
+        return prev
+        #endif
+    }
+
+    static func restoreSink(_ sink: ActiveStageSink) {
+        #if os(WASI)
+        activeSink = sink
+        activeFlag = true
+        #else
+        let b = ensureBox()
+        b.sink = sink
+        b.active = true
+        #endif
+    }
+}
+
+/// RAII guard restoring the thread-local stage hook and returning the window's hook (`frame::stage::StageScopeGuard`).
+public final class StageScopeGuard {
+    private var slot: StageHookSlot?
+    private var previous: ActiveStageSink?
+
+    fileprivate init(slot: StageHookSlot?, previous: ActiveStageSink?) {
+        self.slot = slot
+        self.previous = previous
+    }
+
+    /// Ends the active stage scope early. Idempotent.
+    public func end() {
+        guard let slot else { return }
+        self.slot = nil
+        let prev = self.previous
+        self.previous = nil
+        let current = StageThreadLocal.replaceSink(prev)
+        if let current {
+            slot.hook = current.hook
+        }
+    }
+
+    deinit {
+        end()
+    }
+}
+
+/// RAII stage boundary guard (`frame::stage::StageGuard`). Emits `.begin` on creation and `.end` on `end()` or `deinit`.
+public final class StageGuard {
+    private var stage: FrameStage?
+
+    fileprivate init(stage: FrameStage?) {
+        self.stage = stage
+    }
+
+    /// Explicitly closes this stage early. Idempotent.
+    public func end() {
+        guard let s = stage else { return }
+        stage = nil
+        FrameStageEmitter.emitSlow(s, .end, at: nil)
+    }
+
+    deinit {
+        end()
+    }
+}
+
+/// Zero-cost thread-local dispatcher for `App.onFrameStage` (`frame::stage`).
+public enum FrameStageEmitter {
+    /// Whether an `onFrameStage` hook is active on the current thread.
+    @inline(__always)
+    public static var isActive: Bool {
+        StageThreadLocal.isActive
+    }
+
+    /// Emits one stage boundary to the active thread-local hook, if any.
+    @inline(__always)
+    public static func emit(_ stage: FrameStage, _ boundary: StageBoundary, at: Double? = nil) {
+        guard StageThreadLocal.isActive else { return }
+        emitSlow(stage, boundary, at: at)
+    }
+
+    /// Maps an internal `FramePhase` to `FrameStage` and emits `boundary`.
+    @inline(__always)
+    public static func emitPhase(_ phase: FramePhase, _ boundary: StageBoundary) {
+        guard StageThreadLocal.isActive else { return }
+        let stage: FrameStage
+        switch phase {
+        case .view: stage = .view
+        case .commit: stage = .commit
+        case .layout: stage = .layout
+        case .text: stage = .text
+        case .paint: stage = .paint
+        case .apply: stage = .apply
+        }
+        emitSlow(stage, boundary, at: nil)
+    }
+
+    /// Enters `stage`, emitting `.begin` now and `.end` when the returned `StageGuard` ends or deinitializes.
+    public static func enter(_ stage: FrameStage) -> StageGuard {
+        guard StageThreadLocal.isActive else { return StageGuard(stage: nil) }
+        emitSlow(stage, .begin, at: nil)
+        return StageGuard(stage: stage)
+    }
+
+    /// Runs `body` wrapped in `FrameStage` `.begin`/`.end` events when active.
+    @inline(__always)
+    public static func withStage<T>(_ stage: FrameStage, _ body: () throws -> T) rethrows -> T {
+        guard StageThreadLocal.isActive else { return try body() }
+        emitSlow(stage, .begin, at: nil)
+        defer { emitSlow(stage, .end, at: nil) }
+        return try body()
+    }
+
+    fileprivate static func emitSlow(_ stage: FrameStage, _ boundary: StageBoundary, at: Double?) {
+        guard let sink = StageThreadLocal.takeSink() else { return }
+        defer { StageThreadLocal.restoreSink(sink) }
+        let event = FrameStageEvent(
+            at: at ?? RuneExecutionContext.hostUptime,
+            stage: stage,
+            boundary: boundary,
+            window: sink.window,
+            seq: sink.seq
+        )
+        sink.hook(event)
+    }
+}
+
+/// Live per-window observability hooks owned by a window host (`frame::stage::HostObservability`).
+public final class HostObservability {
+    private let stages: StageHookSlot?
+    private var onKey: ((WindowKeyEvent) -> Void)?
+    private var onFocus: ((WindowFocusEvent) -> Void)?
+    public let windowKey: String?
+
+    public init(_ obs: WindowObservability = WindowObservability(), windowKey: String? = nil) {
+        self.windowKey = windowKey
+        self.stages = obs.onFrameStage.map { StageHookSlot(hook: $0, window: windowKey) }
+        self.onKey = obs.onWindowKey
+        self.onFocus = obs.onWindowFocus
+    }
+
+    /// Whether an `onFrameStage` hook is registered (so `FrameReports` must track `seq`).
+    public var wantsStages: Bool { stages != nil }
+
+    /// Activates this window's `onFrameStage` hook on the current thread for the returned guard's lifetime.
+    public func scopeStages(seq: UInt64?) -> StageScopeGuard {
+        guard let slot = stages, let hook = slot.hook else {
+            return StageScopeGuard(slot: nil, previous: nil)
+        }
+        slot.hook = nil
+        let prev = StageThreadLocal.replaceSink(ActiveStageSink(hook: hook, window: slot.window, seq: seq))
+        return StageScopeGuard(slot: slot, previous: prev)
+    }
+
+    /// Runs `body` with this window's `onFrameStage` hook active and tagged with `seq`.
+    public func withScopedStages<T>(seq: UInt64?, _ body: () throws -> T) rethrows -> T {
+        let guardScope = scopeStages(seq: seq)
+        defer { guardScope.end() }
+        return try body()
+    }
+
+    /// Reports a native key event received before routing (`HostObservability::report_key`). No-op when unset.
+    public func reportKey(
+        pressed: Bool,
+        isRepeat: Bool = false,
+        hasFocus: Bool = true,
+        inputTime: Double? = nil,
+        at: Double? = nil
+    ) {
+        guard let onKey else { return }
+        onKey(WindowKeyEvent(
+            at: at ?? RuneExecutionContext.hostUptime,
+            inputTime: inputTime,
+            window: windowKey,
+            pressed: pressed,
+            isRepeat: isRepeat,
+            hasFocus: hasFocus
+        ))
+    }
+
+    /// Reports a native window focus change (`HostObservability::report_focus`). No-op when unset.
+    public func reportFocus(_ focused: Bool, at: Double? = nil) {
+        guard let onFocus else { return }
+        onFocus(WindowFocusEvent(
+            at: at ?? RuneExecutionContext.hostUptime,
+            window: windowKey,
+            focused: focused
+        ))
+    }
+}
+
+// MARK: - ThreadCpuMark Host Clock Extensions (`frame/host_clock.rs`, #1647 / #1651)
+
+extension ThreadCpuMark {
+    /// Reads the calling thread's monotonic CPU clock in nanoseconds (`host_clock::thread_cpu`).
+    public static func now() -> ThreadCpuMark {
+        #if canImport(Darwin)
+        return ThreadCpuMark(nanoseconds: clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID))
+        #elseif os(Linux) || os(Android)
+        var ts = timespec()
+        guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 else { return ThreadCpuMark(nanoseconds: 0) }
+        let secNs = UInt64(max(0, ts.tv_sec)) &* 1_000_000_000
+        let nsec = UInt64(max(0, ts.tv_nsec))
+        return ThreadCpuMark(nanoseconds: secNs &+ nsec)
+        #elseif os(Windows)
+        let ms = max(0.0, rune_win_thread_cpu_ms())
+        return ThreadCpuMark(nanoseconds: UInt64((ms * 1_000_000.0).rounded()))
+        #else
+        return ThreadCpuMark(nanoseconds: 0)
+        #endif
+    }
+
+    /// Monotonic host wall-clock timestamp in nanoseconds (`host_clock::now_ns`).
+    public static func hostNowNanoseconds() -> UInt64 {
+        RuneExecutionContext.uptimeNanoseconds
+    }
+
+    /// Saturating nanoseconds elapsed between `earlier` and `self`.
+    public func elapsedNanoseconds(since earlier: ThreadCpuMark) -> UInt64 {
+        nanoseconds >= earlier.nanoseconds ? nanoseconds - earlier.nanoseconds : 0
+    }
+
+    /// Saturating milliseconds elapsed between `earlier` and `self`.
+    public func elapsedMilliseconds(since earlier: ThreadCpuMark) -> Double {
+        Double(elapsedNanoseconds(since: earlier)) / 1_000_000.0
     }
 }
 

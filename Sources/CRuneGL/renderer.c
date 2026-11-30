@@ -33,6 +33,7 @@ struct RuneGL {
     int outline_rows, use_outlines, use_lcd, opaque_root;
     GLuint glyph_fill_target, glyph_fill_buffer;
     RuneGLFrameSprings springs;
+    float fade_stops[2];
     RuneGLEffectHook effect_hook;
     void *effect_user;
     GLuint program, vao, instance_buffer;
@@ -407,6 +408,17 @@ void rune_gl_frame_springs(RuneGL *r, uint32_t tracks, uint32_t ids, float secon
     if (r) r->springs = (RuneGLFrameSprings){ tracks, ids, seconds, fraction };
 }
 
+void rune_gl_frame_fade_stops(RuneGL *r, float lo, float hi) {
+    if (!r) return;
+    if (memcmp(&r->fade_stops[0], &lo, sizeof(float)) != 0 ||
+        memcmp(&r->fade_stops[1], &hi, sizeof(float)) != 0) {
+        r->fade_stops[0] = lo;
+        r->fade_stops[1] = hi;
+        r->damage.valid = 0;
+    }
+    if (r->layers) rune_layers_fade_stops(r->layers, lo, hi);
+}
+
 void rune_gl_destroy(RuneGL *r) {
     if (!r) return;
     rune_damage_release(&r->damage);
@@ -742,7 +754,7 @@ int rune_gl_fill_outline_masks_for_profile(RuneGL *r, size_t page, int width, in
     gl->BindBuffer(GL_ARRAY_BUFFER, r->glyph_fill_buffer);
     gl->BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * 128), instances, GL_STREAM_DRAW);
     rune_production_batch(program, r->glyph_fill_buffer, width, height, 0, 0,
-                          0, count, 0, 0, 1, &r->springs);
+                          0, count, 0, 0, 1, r->fade_stops, &r->springs);
     gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)destination);
     r->damage.valid = 0;
     return check_gl(gl, "Filling Rune GPU glyph masks", error, size);
@@ -796,7 +808,7 @@ static void draw_bound_batch(RuneGL *r, const void *instances, GLuint glyph_text
             gl->ActiveTexture(GL_TEXTURE1);
         }
         rune_production_batch(program, r->instance_buffer, width, height, x, y, start, count,
-                              srgb_blend, in_layer, 0, &r->springs);
+                              srgb_blend, in_layer, 0, r->fade_stops, &r->springs);
         return;
     }
     gl->UseProgram(r->program);

@@ -55,36 +55,66 @@ public enum CpuBootShade {
         return x * x * (3.0 - 2.0 * x)
     }
 
-    /// Per-instance clip state (`cpu_boot::shade::Clip`).
+    /// Per-instance clip state (`cpu_boot::shade::Clip`, `clip_alpha_stops`, `#1329`).
     public struct Clip: Sendable, Equatable {
         public let rect: SIMD4<Float>
         public let fadeWidth: SIMD4<Float>
         public let fadeOffset: SIMD4<Float>
+        public let isStopsMask: UInt8
+        public let ts: SIMD4<Float>
+        public let ys: SIMD4<Float>
         public let radii: SIMD4<Float>?
 
-        public init(rect: SIMD4<Float>, fadeWidth: SIMD4<Float>, fadeOffset: SIMD4<Float>, radii: SIMD4<Float>?) {
+        public init(
+            rect: SIMD4<Float>,
+            fadeWidth: SIMD4<Float>,
+            fadeOffset: SIMD4<Float>,
+            radii: SIMD4<Float>?,
+            isStopsMask: UInt8 = 0,
+            ts: SIMD4<Float> = SIMD4<Float>(0, 0, 0, 1),
+            ys: SIMD4<Float> = SIMD4<Float>(0, 0, 0, 1)
+        ) {
             self.rect = rect
             self.fadeWidth = fadeWidth
             self.fadeOffset = fadeOffset
+            self.isStopsMask = isStopsMask
+            self.ts = ts
+            self.ys = ys
             self.radii = radii
         }
 
         public static func of(_ inst: RenderInstance) -> Clip {
+            ofStops(inst, .zero)
+        }
+
+        public static func ofStops(_ inst: RenderInstance, _ stops: SIMD2<Float>) -> Clip {
             let decoded = unpackFade(inst.fade)
+            var mask: UInt8 = 0
+            for e in 0..<4 {
+                if ((inst.fade.z >> UInt32(e * 8)) & 0x80) != 0 {
+                    mask |= UInt8(1 << e)
+                }
+            }
+            let (ts, ys): (SIMD4<Float>, SIMD4<Float>) = mask != 0
+                ? unpackFadeStops(stops)
+                : (SIMD4<Float>(0, 0, 0, 1), SIMD4<Float>(0, 0, 0, 1))
             let rawRadii = unpackClipRadii(inst.fade.w)
             let hasRadii = inst.fade.w != 0 && (rawRadii.x != 0 || rawRadii.y != 0 || rawRadii.z != 0 || rawRadii.w != 0)
             return Clip(
                 rect: inst.clip,
                 fadeWidth: decoded.width,
                 fadeOffset: decoded.offset,
-                radii: hasRadii ? rawRadii : nil
+                radii: hasRadii ? rawRadii : nil,
+                isStopsMask: mask,
+                ts: ts,
+                ys: ys
             )
         }
 
         /// Margin inside `rect` beyond which `alpha(p)` is guaranteed `1.0`.
         public func inset() -> SIMD4<Float> {
             var result = SIMD4<Float>(repeating: 0.5)
-            for edge in 0..<4 where fadeOffset[edge] < 1 {
+            for edge in 0..<4 where fadeOffset[edge] < 1 && fadeWidth[edge] != 0 {
                 result[edge] = max(0.5, abs(fadeWidth[edge]))
             }
             return result
@@ -95,10 +125,15 @@ public enum CpuBootShade {
             var a: Float = 1.0
             for edge in 0..<4 {
                 let d = hard[edge], f = fadeWidth[edge], offset = fadeOffset[edge]
+                let useStops = (isStopsMask & UInt8(1 << edge)) != 0
                 if offset >= 1 {
                     a *= ramp(d, fade: 0)
                 } else if offset > 0 {
-                    a *= min(ramp(d, fade: 0), ramp(d + offset * abs(f), fade: f))
+                    let shifted = d + offset * abs(f)
+                    let r = useStops ? rampFadeStops(shifted, fade: f, ts: ts, ys: ys) : ramp(shifted, fade: f)
+                    a *= min(ramp(d, fade: 0), r)
+                } else if useStops {
+                    a *= rampFadeStops(d, fade: f, ts: ts, ys: ys)
                 } else {
                     a *= ramp(d, fade: f)
                 }
@@ -119,46 +154,71 @@ public enum CpuBootShade {
 
     @inline(__always)
     private static func erfApprox(_ x: Float) -> Float {
-        let s: Float = x >= 0 ? 1.0 : -1.0
+        let s: Float = x > 0 ? 1.0 : (x < 0 ? -1.0 : 0.0)
         let a = abs(x)
+        if a >= 5.5 { return s }
         var r = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a
         r = r * r
         return s - s / (r * r)
     }
 
     @inline(__always)
-    private static func shadowX(x: Float, y: Float, sigma: Float, corner: Float, half: SIMD2<Float>) -> Float {
-        let delta = min(half.y - corner - abs(y), 0.0)
-        let curved = half.x - corner + sqrtf(max(0.0, corner * corner - delta * delta))
+    private static func shadowRadii(_ i: RenderInstance, half: SIMD2<Float>) -> SIMD4<Float> {
+        let m = max(0.0, min(half.x, half.y))
+        let raw = i.uv.z > 0.0 ? SIMD4<Float>(repeating: i.radii.x) : i.radii
+        return SIMD4<Float>(
+            min(abs(raw.x), m),
+            min(abs(raw.y), m),
+            min(abs(raw.z), m),
+            min(abs(raw.w), m)
+        )
+    }
+
+    @inline(__always)
+    private static func shadowX(x: Float, y: Float, sigma: Float, radii: SIMD4<Float>, half: SIMD2<Float>) -> Float {
+        let cl = y > 0.0 ? radii.w : radii.x
+        let cr = y > 0.0 ? radii.z : radii.y
+        let dl = min(half.y - cl - abs(y), 0.0)
+        let dr = min(half.y - cr - abs(y), 0.0)
+        let left = half.x - cl + sqrtf(max(0.0, cl * cl - dl * dl))
+        let right = half.x - cr + sqrtf(max(0.0, cr * cr - dr * dr))
         let k = sqrtf(0.5) / sigma
-        let a = 0.5 + 0.5 * erfApprox((x - curved) * k)
-        let b = 0.5 + 0.5 * erfApprox((x + curved) * k)
+        let a = 0.5 + 0.5 * erfApprox((x - right) * k)
+        let b = 0.5 + 0.5 * erfApprox((x + left) * k)
         return b - a
     }
 
     @inline(__always)
-    public static func shadow(_ p: SIMD2<Float>, half: SIMD2<Float>, sigma: Float, corner: Float) -> Float {
+    public static func shadow(_ p: SIMD2<Float>, half: SIMD2<Float>, sigma: Float, radii: SIMD4<Float>) -> Float {
+        let corner = max(max(radii.x, radii.y), max(radii.z, radii.w))
         if abs(p.x) <= half.x - 6.0 * sigma && abs(p.y) <= half.y - corner - 6.0 * sigma {
             return shadowInside
         }
         let lo = p.y - half.y
         let hi = p.y + half.y
+        guard lo <= hi, lo.isFinite, hi.isFinite else { return 0.0 }
         let start = min(max(-3.0 * sigma, lo), hi)
         let end = min(max(3.0 * sigma, lo), hi)
         let step = (end - start) / 4.0
         var y = start + step * 0.5
         var v: Float = 0.0
         for _ in 0..<4 {
-            v += shadowX(x: p.x, y: p.y - y, sigma: sigma, corner: corner, half: half) * gaussian(y, sigma: sigma) * step
+            v += shadowX(x: p.x, y: p.y - y, sigma: sigma, radii: radii, half: half) * gaussian(y, sigma: sigma) * step
             y += step
         }
         return v
     }
 
+    /// Backwards-compatible uniform-corner overload.
+    @inline(__always)
+    public static func shadow(_ p: SIMD2<Float>, half: SIMD2<Float>, sigma: Float, corner: Float) -> Float {
+        shadow(p, half: half, sigma: sigma, radii: SIMD4<Float>(repeating: corner))
+    }
+
     public struct ShadowRow: Sendable {
         public let y: UInt32
         public let py: Float
-        public let samples: [(curved: Float, g: Float)]
+        public let samples: [(left: Float, right: Float, g: Float)]
         public let step: Float
         public let half: SIMD2<Float>
         public let sigma: Float
@@ -170,7 +230,8 @@ public enum CpuBootShade {
         public func key() -> UInt64 {
             var h: UInt64 = 0xcbf2_9ce4_8422_2325
             for s in samples {
-                h = (h ^ UInt64(s.curved.bitPattern)) &* 0x100000001b3
+                h = (h ^ UInt64(s.left.bitPattern)) &* 0x100000001b3
+                h = (h ^ UInt64(s.right.bitPattern)) &* 0x100000001b3
                 h = (h ^ UInt64(s.g.bitPattern)) &* 0x100000001b3
             }
             h = (h ^ UInt64(step.bitPattern)) &* 0x100000001b3
@@ -190,10 +251,12 @@ public enum CpuBootShade {
         }
 
         public func sum(_ dx: Float) -> Float {
+            if step == 0.0 { return 0.0 }
+            if abs(dx) <= mid.0 { return mid.1 }
             var v: Float = 0.0
-            for (curved, g) in samples {
-                let b = 0.5 + 0.5 * erfApprox((dx + curved) * k)
-                let a = 0.5 + 0.5 * erfApprox((dx - curved) * k)
+            for (left, right, g) in samples {
+                let b = 0.5 + 0.5 * erfApprox((dx + left) * k)
+                let a = 0.5 + 0.5 * erfApprox((dx - right) * k)
                 v += (b - a) * g * step
             }
             return v
@@ -204,27 +267,37 @@ public enum CpuBootShade {
         let half = SIMD2<Float>(i.rect.z * 0.5, i.rect.w * 0.5)
         let centerY = i.rect.y + half.y
         let sigma = max(i.params.z, 0.01)
-        let corner = min(abs(i.radii.x), min(half.x, half.y))
+        let radii = shadowRadii(i, half: half)
+        let corner = max(max(radii.x, radii.y), max(radii.z, radii.w))
         let relY = py - centerY
         let lo = relY - half.y
         let hi = relY + half.y
+        let k = sqrtf(0.5) / sigma
+        guard lo <= hi, lo.isFinite, hi.isFinite else {
+            return ShadowRow(y: y, py: py, samples: [], step: 0, half: half, sigma: sigma, corner: corner, k: k, mid: (0, 0), centerY: centerY)
+        }
         let start = min(max(-3.0 * sigma, lo), hi)
         let end = min(max(3.0 * sigma, lo), hi)
         let step = (end - start) / 4.0
-        var samples: [(Float, Float)] = []
+        var samples: [(Float, Float, Float)] = []
         samples.reserveCapacity(4)
+        var minExtent: Float = .infinity
         for m in 0..<4 {
             let yOff = start + step * (0.5 + Float(m))
-            let delta = min(half.y - corner - abs(relY - yOff), 0.0)
-            let curved = half.x - corner + sqrtf(max(0.0, corner * corner - delta * delta))
+            let sy = relY - yOff
+            let cl = sy > 0.0 ? radii.w : radii.x
+            let cr = sy > 0.0 ? radii.z : radii.y
+            let dl = min(half.y - cl - abs(sy), 0.0)
+            let dr = min(half.y - cr - abs(sy), 0.0)
+            let left = half.x - cl + sqrtf(max(0.0, cl * cl - dl * dl))
+            let right = half.x - cr + sqrtf(max(0.0, cr * cr - dr * dr))
+            minExtent = min(minExtent, min(left, right))
             let g = gaussian(yOff, sigma: sigma)
-            samples.append((curved, g))
+            samples.append((left, right, g))
         }
-        let k = sqrtf(0.5) / sigma
-        let minCurved = samples.map(\.0).min() ?? 0.0
-        let reach = minCurved - 5.5 / k
+        let reach = minExtent - 5.5 / k
         var v: Float = 0.0
-        for (_, g) in samples {
+        for (_, _, g) in samples {
             v += g * step
         }
         let mid = (reach - abs(reach) * 1e-6 - 1e-3, v)
@@ -486,8 +559,8 @@ public enum CpuBootShade {
             )
         case 1: // KIND_SHADOW
             let sigma = max(i.params.z, 0.01)
-            let corner = min(abs(i.radii.x), min(half.x, half.y))
-            var cov = shadow(q, half: half, sigma: sigma, corner: corner)
+            let radii = shadowRadii(i, half: half)
+            var cov = shadow(q, half: half, sigma: sigma, radii: radii)
             if i.uv.z > 0.0 {
                 let hole = SIMD2<Float>(i.uv.z * 0.5, i.uv.w * 0.5)
                 let at = SIMD2<Float>(p.x - (i.rect.x + i.uv.x + hole.x), p.y - (i.rect.y + i.uv.y + hole.y))
@@ -508,8 +581,14 @@ public enum CpuBootShade {
                 )
                 lit = boxCov(qs, half: ih, radii: ir)
             } else {
-                let c = min(max(abs(i.radii.x) - spread, 0.0), min(ih.x, ih.y))
-                lit = shadow(qs, half: ih, sigma: i.params.z, corner: c)
+                let m = min(ih.x, ih.y)
+                let ir = SIMD4<Float>(
+                    min(max(abs(i.radii.x) - spread, 0.0), m),
+                    min(max(abs(i.radii.y) - spread, 0.0), m),
+                    min(max(abs(i.radii.z) - spread, 0.0), m),
+                    min(max(abs(i.radii.w) - spread, 0.0), m)
+                )
+                lit = shadow(qs, half: ih, sigma: i.params.z, radii: ir)
             }
             return i.fill * (boxCov(q, half: half, radii: i.radii) * (1.0 - clamp01(lit)))
         case 4: // KIND_GRADIENT
@@ -632,31 +711,124 @@ public enum CpuBootShade {
         )
     }
 
+    /// Wraps integer texel index `k` into `[0, n)` (`n >= 1`), mirroring `shader.wgsl::wrap_texel`.
+    @inline(__always)
+    public static func wrapTexel(_ k: Int, count n: Int, mode: UInt32) -> Int {
+        guard n > 0 else { return 0 }
+        if mode == 3 { // IMAGE_WRAP_REPEAT
+            var m = k % n
+            if m < 0 { m += n }
+            return m
+        }
+        if mode == 4 { // IMAGE_WRAP_MIRROR
+            let p = 2 * n
+            var m = k % p
+            if m < 0 { m += p }
+            return m >= n ? (p - 1 - m) : m
+        }
+        return min(max(k, 0), n - 1)
+    }
+
     public static func image(_ i: RenderInstance, page: CpuBootImage, p: SIMD2<Float>) -> SIMD4<Float> {
-        guard page.width > 0, page.height > 0, i.rect.z > 0, i.rect.w > 0 else { return .zero }
+        guard page.width > 0, page.height > 0,
+              i.rect.z > 0, i.rect.w > 0,
+              i.rect.z.isFinite, i.rect.w.isFinite,
+              i.uv.x.isFinite, i.uv.y.isFinite, i.uv.z.isFinite, i.uv.w.isFinite
+        else { return .zero }
+
         let half = SIMD2<Float>(i.rect.z * 0.5, i.rect.w * 0.5)
         let d = sdRounded(SIMD2<Float>(p.x - i.rect.x - half.x, p.y - i.rect.y - half.y), half: half, radii: i.radii)
-        let hasBounds = i.border.z > i.border.x && i.border.w > i.border.y
-        func taps(start: Float, span: Float, lowerBound: Float, upperBound: Float, count: Int, at coordinate: Float)
-            -> (first: Int, last: Int, weight: Float) {
-            let end = start + span
-            let lower = min(Float(count), max(0, hasBounds ? lowerBound : min(start, end)))
-            let upper = min(Float(count), max(0, hasBounds ? upperBound : max(start, end)))
-            let lo = min(Float(count - 1), floorf(lower + lower * Float.ulpOfOne))
-            let hi = min(Float(count - 1), max(lo, ceilf(upper - upper * Float.ulpOfOne) - 1))
-            let pixel = min(hi, max(lo, start + coordinate * span - 0.5))
-            let base = floorf(pixel)
-            return (Int(base), min(Int(base) + 1, Int(hi)), pixel - base)
+        let flags: UInt32 = i.params.z.isFinite ? UInt32(max(0.0, i.params.z) + 0.5) : 0
+        let pm = (flags & IMAGE_FLAG_PREMULTIPLIED) != 0
+        let tinted = (flags & IMAGE_FLAG_TINT) != 0
+        let nearest = (flags & IMAGE_FLAG_NEAREST) != 0
+        let wrap: UInt32 = i.params.w.isFinite ? UInt32(max(0.0, i.params.w) + 0.5) : 0
+
+        let c: SIMD4<Float>
+        if wrap <= 1 {
+            // Preserve Swift's `hasBounds` sub-texel crop compatibility when `wrap <= 1` and `i.border` carries atlas bounds.
+            let hasBounds = i.border.z > i.border.x && i.border.w > i.border.y
+            let uCoord = (p.x - i.rect.x) / i.rect.z
+            let vCoord = (p.y - i.rect.y) / i.rect.w
+            guard uCoord.isFinite, vCoord.isFinite else { return .zero }
+            func clampRange(start: Float, span: Float, lowerBound: Float, upperBound: Float, count: Int) -> (lo: Int, hi: Int) {
+                let end = start + span
+                let lower = min(Float(count), max(0, hasBounds ? lowerBound : min(start, end)))
+                let upper = min(Float(count), max(0, hasBounds ? upperBound : max(start, end)))
+                let lo = min(count - 1, Int(floorf(lower + lower * Float.ulpOfOne)))
+                let hi = min(count - 1, max(lo, Int(ceilf(upper - upper * Float.ulpOfOne)) - 1))
+                return (lo, hi)
+            }
+            let rx = clampRange(start: i.uv.x, span: i.uv.z, lowerBound: i.border.x, upperBound: i.border.z, count: page.width)
+            let ry = clampRange(start: i.uv.y, span: i.uv.w, lowerBound: i.border.y, upperBound: i.border.w, count: page.height)
+            if nearest {
+                let tx = min(rx.hi, max(rx.lo, Int(floorf(i.uv.x + uCoord * i.uv.z))))
+                let ty = min(ry.hi, max(ry.lo, Int(floorf(i.uv.y + vCoord * i.uv.w))))
+                c = imageTexel(page, x: tx, y: ty, premultiplied: pm)
+            } else {
+                let pxF = min(Float(rx.hi), max(Float(rx.lo), i.uv.x + uCoord * i.uv.z - 0.5))
+                let pyF = min(Float(ry.hi), max(Float(ry.lo), i.uv.y + vCoord * i.uv.w - 0.5))
+                let bx = floorf(pxF)
+                let by = floorf(pyF)
+                let fx = pxF - bx
+                let fy = pyF - by
+                let tx0 = Int(bx), tx1 = min(tx0 + 1, rx.hi)
+                let ty0 = Int(by), ty1 = min(ty0 + 1, ry.hi)
+                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm),
+                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm), fx)
+                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm),
+                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm), fx)
+                c = mix4(top, bottom, fy)
+            }
+        } else if i.border.z > 0.0 && i.border.w > 0.0
+                    && i.border.x.isFinite && i.border.y.isFinite
+                    && i.border.z.isFinite && i.border.w.isFinite {
+            let loX = Int(i.uv.x)
+            let loY = Int(i.uv.y)
+            let hiX = loX + max(Int(i.uv.z) - 1, 0)
+            let hiY = loY + max(Int(i.uv.w) - 1, 0)
+            let dimX = max(hiX - loX + 1, 1)
+            let dimY = max(hiY - loY + 1, 1)
+            var uvX = (p.x - i.border.x) * i.uv.z / i.border.z
+            var uvY = (p.y - i.border.y) * i.uv.w / i.border.w
+            guard uvX.isFinite, uvY.isFinite else { return .zero }
+            if wrap == 2 { // IMAGE_WRAP_EXTEND
+                uvX = min(max(uvX, -1.0), Float(dimX) + 1.0)
+                uvY = min(max(uvY, -1.0), Float(dimY) + 1.0)
+            } else {
+                let scale: Float = wrap == 4 ? 2.0 : 1.0
+                let periodX = Float(dimX) * scale
+                let periodY = Float(dimY) * scale
+                if abs(uvX) > 1_048_576.0 { uvX -= periodX * floorf(uvX / periodX) }
+                if abs(uvY) > 1_048_576.0 { uvY -= periodY * floorf(uvY / periodY) }
+            }
+            if nearest {
+                let tx = loX + wrapTexel(Int(floorf(uvX)), count: dimX, mode: wrap)
+                let ty = loY + wrapTexel(Int(floorf(uvY)), count: dimY, mode: wrap)
+                c = imageTexel(page, x: tx, y: ty, premultiplied: pm)
+            } else {
+                let localX = uvX - 0.5
+                let localY = uvY - 0.5
+                let baseX = floorf(localX)
+                let baseY = floorf(localY)
+                let fx = localX - baseX
+                let fy = localY - baseY
+                let bx = Int(baseX)
+                let by = Int(baseY)
+                let tx0 = loX + wrapTexel(bx, count: dimX, mode: wrap)
+                let ty0 = loY + wrapTexel(by, count: dimY, mode: wrap)
+                let tx1 = loX + wrapTexel(bx &+ 1, count: dimX, mode: wrap)
+                let ty1 = loY + wrapTexel(by &+ 1, count: dimY, mode: wrap)
+                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm),
+                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm), fx)
+                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm),
+                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm), fx)
+                c = mix4(top, bottom, fy)
+            }
+        } else {
+            c = .zero
         }
-        let x = taps(start: i.uv.x, span: i.uv.z, lowerBound: i.border.x, upperBound: i.border.z,
-                     count: page.width, at: (p.x - i.rect.x) / i.rect.z)
-        let y = taps(start: i.uv.y, span: i.uv.w, lowerBound: i.border.y, upperBound: i.border.w,
-                     count: page.height, at: (p.y - i.rect.y) / i.rect.w)
-        let pm = i.params.z > 0.5
-        let top = mix4(imageTexel(page, x: x.first, y: y.first, premultiplied: pm),
-                       imageTexel(page, x: x.last, y: y.first, premultiplied: pm), x.weight)
-        let bottom = mix4(imageTexel(page, x: x.first, y: y.last, premultiplied: pm),
-                          imageTexel(page, x: x.last, y: y.last, premultiplied: pm), x.weight)
-        return mix4(top, bottom, y.weight) * (i.fill.w * clamp01(0.5 - d))
+        let cov = clamp01(0.5 - d)
+        return tinted ? (i.fill * (c.w * cov)) : (c * (i.fill.w * cov))
     }
 }

@@ -73,6 +73,10 @@ public final class CompositorFrame<State> {
     private var drawUIImpl: (() -> Void)?
     internal var drawUIWithEffects: ((@escaping CompositorEffectHook) throws -> Void)?
     public internal(set) var openGL: OpenGLCompositorTarget?
+    /// Current frame's painted `RenderFrame`, when supplied by the host for pre-pass inspection.
+    public internal(set) var renderFrame: RenderFrame?
+    /// Host callback restoring Rune's device-lost / uncaptured-error callbacks (`Frame::restore_device_callbacks`, #2560).
+    public internal(set) var restoreDeviceCallbacksHandler: (() -> Void)?
 
     #if canImport(Metal)
     public let device: MTLDevice?
@@ -169,10 +173,62 @@ public final class CompositorFrame<State> {
         }
     }
 
+    /// Re-installs Rune's device-lost and uncaptured-error callbacks on the active device (`Frame::restore_device_callbacks`, #2560).
+    public func restoreDeviceCallbacks() {
+        restoreDeviceCallbacksHandler?()
+    }
+
+    /// Packed explicit scroll-fade stops for this frame (`Frame::fade_stops`, #1329).
+    public func fadeStops() -> SIMD2<Float> {
+        renderFrame?.fadeStops ?? .zero
+    }
+
+    /// Returns every `El.effect` slot in this frame's laid-out instances, in painter order (`Frame::effect_slots`, #2571).
+    public func effectSlots() -> [EffectSlot] {
+        guard let renderFrame else { return [] }
+        return runtime.effectSlots(in: renderFrame)
+    }
+
+    /// Returns the first `El.effect` slot in this frame tagged `mark`, in painter order (`Frame::effect_slot`, #2571).
+    public func effectSlot(mark: UInt32) -> EffectSlot? {
+        effectSlots().first { $0.mark == mark }
+    }
+
     internal func endFrame() {
         openGL = nil
+        renderFrame = nil
+        restoreDeviceCallbacksHandler = nil
         drawUIImpl = nil
         drawUIWithEffects = nil
+    }
+}
+
+extension Runtime {
+    /// Returns every `El.effect` slot in `frame`, in painter order (`Runtime::effect_slots`, #2571).
+    public func effectSlots(in frame: RenderFrame) -> [EffectSlot] {
+        var out: [EffectSlot] = []
+        for (idx, inst) in frame.instances.enumerated() where inst.params.y == KIND_EFFECT {
+            let mark = idx < frame.marks.count && frame.marks[idx] != 0
+                ? frame.marks[idx]
+                : (inst.effectMarkValue() ?? 0)
+            guard mark != 0 else { continue }
+            out.append(EffectSlot(
+                index: UInt32(idx),
+                mark: mark,
+                data: inst.uv,
+                rect: inst.rect,
+                scale: inst.params.w,
+                opacity: inst.fill.w,
+                bleed: inst.params.z,
+                backdrop: inst.params.x != 0.0
+            ))
+        }
+        return out
+    }
+
+    /// Returns the first `El.effect` slot tagged `mark` in `frame`, in painter order (`Runtime::effect_slot`, #2571).
+    public func effectSlot(mark: UInt32, in frame: RenderFrame) -> EffectSlot? {
+        effectSlots(in: frame).first { $0.mark == mark }
     }
 }
 
@@ -207,6 +263,8 @@ public protocol Compositor<State>: AnyObject {
 
     var features: CompositorFeatures { get }
     func render(frame: CompositorFrame<State>)
+    /// Drops GPU resources owned by the compositor before device recreation (`Compositor::release_gpu`, #2110).
+    func releaseGpu()
     var isAnimating: Bool { get }
     var drawsOwnContent: Bool { get }
     func summary() -> String?
@@ -214,6 +272,7 @@ public protocol Compositor<State>: AnyObject {
 
 public extension Compositor {
     var features: CompositorFeatures { [] }
+    func releaseGpu() {}
     var isAnimating: Bool { false }
     var drawsOwnContent: Bool { true }
     func summary() -> String? { nil }
@@ -223,6 +282,7 @@ public extension Compositor {
 public final class AnyCompositor<State> {
     private let featuresImpl: () -> CompositorFeatures
     private let renderImpl: (CompositorFrame<State>) -> Void
+    private let releaseGpuImpl: () -> Void
     private let animatingImpl: () -> Bool
     private let drawsOwnImpl: () -> Bool
     private let summaryImpl: () -> String?
@@ -230,6 +290,7 @@ public final class AnyCompositor<State> {
     public init<C: Compositor>(_ compositor: C) where C.State == State {
         self.featuresImpl = { compositor.features }
         self.renderImpl = { compositor.render(frame: $0) }
+        self.releaseGpuImpl = { compositor.releaseGpu() }
         self.animatingImpl = { compositor.isAnimating }
         self.drawsOwnImpl = { compositor.drawsOwnContent }
         self.summaryImpl = { compositor.summary() }
@@ -238,12 +299,14 @@ public final class AnyCompositor<State> {
     private init(
         features: @escaping () -> CompositorFeatures,
         render: @escaping (CompositorFrame<State>) -> Void,
+        releaseGpu: @escaping () -> Void,
         isAnimating: @escaping () -> Bool,
         drawsOwnContent: @escaping () -> Bool,
         summary: @escaping () -> String?
     ) {
         self.featuresImpl = features
         self.renderImpl = render
+        self.releaseGpuImpl = releaseGpu
         self.animatingImpl = isAnimating
         self.drawsOwnImpl = drawsOwnContent
         self.summaryImpl = summary
@@ -266,6 +329,7 @@ public final class AnyCompositor<State> {
                     frame.drawUI()
                 }
             },
+            releaseGpu: { legacy.releaseGpu() },
             isAnimating: { legacy.isAnimating },
             drawsOwnContent: { legacy.drawsOwnContent },
             summary: { legacy.summary() }
@@ -274,6 +338,7 @@ public final class AnyCompositor<State> {
 
     public var features: CompositorFeatures { featuresImpl() }
     public func render(frame: CompositorFrame<State>) { renderImpl(frame) }
+    public func releaseGpu() { releaseGpuImpl() }
     public var isAnimating: Bool { animatingImpl() }
     public var drawsOwnContent: Bool { drawsOwnImpl() }
     public func summary() -> String? { summaryImpl() }

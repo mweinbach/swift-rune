@@ -335,6 +335,7 @@ internal final class PortableGLRenderer {
         try Self.preparePages(pages, channels: 4, revisions: frame.imagePageRevisions, patches: frame.imagePagePatches,
                               on: handle, cache: &imagePages)
         let first = frame.imagePages.first ?? frame.images
+        rune_gl_frame_fade_stops(handle, frame.fadeStops.x, frame.fadeStops.y)
         try submit(width: frame.width, height: frame.height, clear: clear, srgbBlend: frame.srgbBlend,
                    glyphs: glyph.texels.isEmpty ? Self.emptyGlyphPage : glyph, images: first.texels.isEmpty ? Self.emptyImagePage : first,
                    instances: frame.instances,

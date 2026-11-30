@@ -9,6 +9,7 @@ uniform int uAtlasFill;
 #endif
 uniform int uSRGBBlend;
 uniform int uInLayer;
+uniform vec2 uFadeStops;
 uniform sampler2D uGlyphAtlas;
 uniform sampler2D uImageAtlas;
 in vec2 vPoint;
@@ -65,6 +66,32 @@ float clip_ramp(float d, float fade) {
     return x * x * (3.0 - 2.0 * x);
 }
 
+float ramp_stops(float d, float fade, vec4 ts, vec4 ys) {
+    if (fade == 0.0) {
+        return clamp(d + 0.5, 0.0, 1.0);
+    }
+    float w = abs(fade);
+    if (d >= w) { return 1.0; }
+    if (d <= 0.0) { return 0.0; }
+    float x = d / w;
+    float px = 0.0;
+    float py = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        float nx = ts[k];
+        float ny = ys[k];
+        if (x <= nx) {
+            float span = nx - px;
+            if (span > 1e-6) {
+                return mix(py, ny, (x - px) / span);
+            }
+            return ny;
+        }
+        px = nx;
+        py = ny;
+    }
+    return 1.0;
+}
+
 vec4 unpack_clip_radii(uint w) {
     if (w == 0u) { return vec4(0.0); }
     if ((w & 0x60000000u) != 0x60000000u) {
@@ -80,31 +107,82 @@ vec4 unpack_clip_radii(uint w) {
     ) * (step * sgn);
 }
 
-
-// Half widths are encoded exactly by RenderInstance.packFade. This also works
-// on desktop GLSL 3.30, where unpackHalf2x16 is not a core instruction.
-float fadeWidth(uint h) {
-    uint e = (h >> 10u) & 31u;
-    float m = float(h & 1023u);
-    float value = e == 0u ? m * (1.0 / 16777216.0) : exp2(float(e) - 15.0) * (1.0 + m / 1024.0);
-    return (h & 32768u) == 0u ? value : -value;
+// Pure-u32 IEEE-754 binary16 decoder matching clip.wgsl (works on GLSL 3.30 and GLSL ES 3.00).
+float unpack_f16(uint h) {
+    uint s = (h & 0x8000u) << 16u;
+    uint e = (h >> 10u) & 0x1Fu;
+    uint m = h & 0x03FFu;
+    uint sub = s | floatBitsToUint(float(m) * (1.0 / 16777216.0));
+    uint norm = s | ((e + 112u) << 23u) | (m << 13u);
+    uint inf_nan = s | 0x7F800000u | (m << 13u) | (m != 0u ? 0x00400000u : 0u);
+    uint bits = (e == 0u) ? sub : ((e == 31u) ? inf_nan : norm);
+    return uintBitsToFloat(bits);
 }
 
-float clip_alpha(vec2 p, vec4 bounds, uvec4 packedFade) {
-    vec4 widths = vec4(fadeWidth(packedFade.x), fadeWidth(packedFade.x >> 16u),
-                       fadeWidth(packedFade.y), fadeWidth(packedFade.y >> 16u));
+vec2 unpack_f16x2(uint packed) {
+    return vec2(unpack_f16(packed & 0xFFFFu), unpack_f16(packed >> 16u));
+}
+
+float clip_alpha_stops(vec2 p, vec4 bounds, uvec4 packedFade, vec2 stops) {
+    vec4 widths = vec4(0.0);
+    if ((packedFade.x | packedFade.y) != 0u) {
+        widths = vec4(unpack_f16x2(packedFade.x), unpack_f16x2(packedFade.y));
+    }
     vec4 distances = vec4(p - bounds.xy, bounds.zw - p);
     float alpha = 1.0;
-    for (int edge = 0; edge < 4; ++edge) {
-        float offset = float((packedFade.z >> uint(8 * edge)) & 255u) / 255.0;
-        float value = clip_ramp(distances[edge], widths[edge]);
-        if (offset >= 1.0) {
-            value = clip_ramp(distances[edge], 0.0);
-        } else if (offset > 0.0) {
-            value = min(clip_ramp(distances[edge], 0.0),
-                        clip_ramp(distances[edge] + offset * abs(widths[edge]), widths[edge]));
+    if (packedFade.z == 0u) {
+        alpha = clip_ramp(distances.x, widths.x)
+              * clip_ramp(distances.y, widths.y)
+              * clip_ramp(distances.z, widths.z)
+              * clip_ramp(distances.w, widths.w);
+    } else if ((packedFade.z & 0x80808080u) == 0u) {
+        for (int edge = 0; edge < 4; ++edge) {
+            uint off_u = (packedFade.z >> uint(8 * edge)) & 0x7Fu;
+            float value;
+            if (off_u >= 127u) {
+                value = clip_ramp(distances[edge], 0.0);
+            } else if (off_u > 0u) {
+                float offset = float(off_u) * (1.0 / 127.0);
+                value = min(clip_ramp(distances[edge], 0.0),
+                            clip_ramp(distances[edge] + offset * abs(widths[edge]), widths[edge]));
+            } else {
+                value = clip_ramp(distances[edge], widths[edge]);
+            }
+            alpha *= value;
         }
-        alpha *= value;
+    } else {
+        uint lo = uint(stops.x + 0.5);
+        uint hi = uint(stops.y + 0.5);
+        vec4 ts = vec4(
+            float(lo & 0xFFu),
+            float((lo >> 16u) & 0xFFu),
+            float((hi >> 8u) & 0xFFu),
+            200.0
+        ) * (1.0 / 200.0);
+        vec4 ys = vec4(
+            float((lo >> 8u) & 0xFFu),
+            float(hi & 0xFFu),
+            float((hi >> 16u) & 0xFFu),
+            200.0
+        ) * (1.0 / 200.0);
+        for (int edge = 0; edge < 4; ++edge) {
+            uint raw_off = (packedFade.z >> uint(8 * edge)) & 0xFFu;
+            bool is_stops = (raw_off & 0x80u) != 0u;
+            uint off_u = raw_off & 0x7Fu;
+            float value;
+            if (off_u >= 127u) {
+                value = clip_ramp(distances[edge], 0.0);
+            } else if (off_u > 0u) {
+                float shifted = distances[edge] + (float(off_u) * (1.0 / 127.0)) * abs(widths[edge]);
+                float r = is_stops ? ramp_stops(shifted, widths[edge], ts, ys) : clip_ramp(shifted, widths[edge]);
+                value = min(clip_ramp(distances[edge], 0.0), r);
+            } else if (is_stops) {
+                value = ramp_stops(distances[edge], widths[edge], ts, ys);
+            } else {
+                value = clip_ramp(distances[edge], widths[edge]);
+            }
+            alpha *= value;
+        }
     }
     if (packedFade.w != 0u) {
         vec2 halfSize = (bounds.zw - bounds.xy) * 0.5;
@@ -112,6 +190,10 @@ float clip_alpha(vec2 p, vec4 bounds, uvec4 packedFade) {
                                        unpack_clip_radii(packedFade.w)), 0.0, 1.0);
     }
     return alpha;
+}
+
+float clip_alpha(vec2 p, vec4 bounds, uvec4 packedFade) {
+    return clip_alpha_stops(p, bounds, packedFade, vec2(0.0));
 }
 
 float gaussian(float x, float sigma) {
@@ -126,16 +208,18 @@ vec2 erf2(vec2 x) {
     return s - s / (r * r);
 }
 
-float shadow_x(float x, float y, float sigma, float corner, vec2 halfSize) {
-    float delta = min(halfSize.y - corner - abs(y), 0.0);
-    float curved = halfSize.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
-    vec2 integral = 0.5 + 0.5 * erf2((x + vec2(-curved, curved)) * (sqrt(0.5) / sigma));
+float shadow_x(float x, float y, float sigma, vec4 radii, vec2 halfSize) {
+    vec2 corner = (y > 0.0 ? radii.wz : radii.xy);
+    vec2 delta = min(vec2(halfSize.y) - corner - vec2(abs(y)), vec2(0.0));
+    vec2 curved = vec2(halfSize.x) - corner + sqrt(max(vec2(0.0), corner * corner - delta * delta));
+    vec2 integral = 0.5 + 0.5 * erf2((x + vec2(-curved.y, curved.x)) * (sqrt(0.5) / sigma));
     return integral.y - integral.x;
 }
 
 const float SHADOW_INSIDE = 0.99863125;
 
-float shadow_fn(vec2 p, vec2 halfSize, float sigma, float corner) {
+float shadow_fn(vec2 p, vec2 halfSize, float sigma, vec4 radii) {
+    float corner = max(max(radii.x, radii.y), max(radii.z, radii.w));
     if (abs(p.x) <= halfSize.x - 6.0 * sigma && abs(p.y) <= halfSize.y - corner - 6.0 * sigma) {
         return SHADOW_INSIDE;
     }
@@ -147,7 +231,7 @@ float shadow_fn(vec2 p, vec2 halfSize, float sigma, float corner) {
     float y = start + step * 0.5;
     float v = 0.0;
     for (int k = 0; k < 4; k = k + 1) {
-        v = v + shadow_x(p.x, p.y - y, sigma, corner, halfSize) * gaussian(y, sigma) * step;
+        v = v + shadow_x(p.x, p.y - y, sigma, radii, halfSize) * gaussian(y, sigma) * step;
         y = y + step;
     }
     return v;
@@ -244,6 +328,22 @@ vec4 image_texel(ivec2 t, bool premultiplied) {
     }
     if (premultiplied) { return c; }
     return vec4(c.rgb * c.a, c.a);
+}
+
+int wrap_texel(int k, int n, uint mode) {
+    if (mode == 3u) {
+        int m = k % n;
+        if (m < 0) { m = m + n; }
+        return m;
+    }
+    if (mode == 4u) {
+        int p = 2 * n;
+        int m = k % p;
+        if (m < 0) { m = m + p; }
+        if (m >= n) { return p - 1 - m; }
+        return m;
+    }
+    return clamp(k, 0, n - 1);
 }
 
 vec2 ring_arc(vec2 p, vec2 size, vec4 radii, float bw) {
@@ -354,8 +454,8 @@ void main() {
         }
     } else if (kind < 1.5) {
         float sigma = max(vParams.z, 0.01);
-        float corner = min(abs(vRadii.x), min(halfSize.x, halfSize.y));
-        col = vFill * shadow_fn(screen - center, halfSize, sigma, corner);
+        vec4 radii = min(abs(vUV.z > 0.0 ? vRadii.xxxx : vRadii), vec4(min(halfSize.x, halfSize.y)));
+        col = vFill * shadow_fn(screen - center, halfSize, sigma, radii);
         if (vUV.z > 0.0) {
             vec2 hole = vUV.zw * 0.5;
             col = col * clamp(0.5 + sd_rounded(screen - (vRect.xy + vUV.xy + hole), hole, vec4(vRadii.w)), 0.0, 1.0);
@@ -391,26 +491,81 @@ void main() {
             vec2 arc = ring_arc(screen - vRect.xy, vRect.zw, vRadii, bw);
             col = mix(vFill, vBorder, t) * (ring * dash_cov(arc.x, arc.y, vUV.xyz));
         } else {
-            vec2 size = vec2(textureSize(uImageAtlas, 0));
-            vec2 end = vUV.xy + vUV.zw;
-            // The UV window may be a fractional crop within a larger packed image.
-            bool hasBounds = all(greaterThan(vBorder.zw, vBorder.xy));
-            vec2 lower = clamp(hasBounds ? vBorder.xy : min(vUV.xy, end), vec2(0), size);
-            vec2 upper = clamp(hasBounds ? vBorder.zw : max(vUV.xy, end), vec2(0), size);
-            vec2 lo = min(floor(lower + lower * 1.1920929e-7), size - 1.0);
-            vec2 hi = clamp(ceil(upper - upper * 1.1920929e-7) - 1.0, lo, size - 1.0);
-            vec2 coords = (screen - vRect.xy) / vRect.zw;
-            vec2 pixel = clamp(vUV.xy + coords * vUV.zw - 0.5, lo, hi);
-            ivec2 t0 = ivec2(floor(pixel));
-            ivec2 t1 = min(t0 + ivec2(1), ivec2(hi));
-            vec2 f = fract(pixel);
-            bool premultiplied = vParams.z > 0.5;
-            vec4 c = mix(
-                mix(image_texel(t0, premultiplied), image_texel(ivec2(t1.x, t0.y), premultiplied), f.x),
-                mix(image_texel(ivec2(t0.x, t1.y), premultiplied), image_texel(t1, premultiplied), f.x),
-                f.y
-            );
-            col = c * (vFill.a * clamp(0.5 - d, 0.0, 1.0));
+            uint flags = uint(max(vParams.z, 0.0) + 0.5);
+            bool premultiplied = (flags & 1u) != 0u;
+            bool tinted = (flags & 2u) != 0u;
+            bool nearest = (flags & 4u) != 0u;
+            uint wrap = uint(max(vParams.w, 0.0) + 0.5);
+            ivec2 atlasDims = textureSize(uImageAtlas, 0);
+            ivec2 atlasMax = max(atlasDims - ivec2(1), ivec2(0));
+            vec4 c;
+            if (wrap <= 1u) {
+                vec2 size = vec2(atlasDims);
+                vec2 end = vUV.xy + vUV.zw;
+                bool hasBounds = all(greaterThan(vBorder.zw, vBorder.xy));
+                vec2 lower = clamp(hasBounds ? vBorder.xy : min(vUV.xy, end), vec2(0.0), size);
+                vec2 upper = clamp(hasBounds ? vBorder.zw : max(vUV.xy, end), vec2(0.0), size);
+                vec2 lo_f = min(floor(lower + lower * 1.1920929e-7), size - 1.0);
+                vec2 hi_f = clamp(ceil(upper - upper * 1.1920929e-7) - 1.0, lo_f, size - 1.0);
+                vec2 coords = (screen - vRect.xy) / vRect.zw;
+                if (nearest) {
+                    ivec2 t = clamp(ivec2(floor(vUV.xy + coords * vUV.zw)), ivec2(lo_f), ivec2(hi_f));
+                    c = image_texel(t, premultiplied);
+                } else {
+                    vec2 pixel = clamp(vUV.xy + coords * vUV.zw - 0.5, lo_f, hi_f);
+                    ivec2 t0 = ivec2(floor(pixel));
+                    ivec2 t1 = min(t0 + ivec2(1), ivec2(hi_f));
+                    vec2 f = fract(pixel);
+                    c = mix(
+                        mix(image_texel(t0, premultiplied), image_texel(ivec2(t1.x, t0.y), premultiplied), f.x),
+                        mix(image_texel(ivec2(t0.x, t1.y), premultiplied), image_texel(t1, premultiplied), f.x),
+                        f.y
+                    );
+                }
+            } else if (vBorder.z > 0.0 && vBorder.w > 0.0) {
+                ivec2 lo = clamp(ivec2(vUV.xy), ivec2(0), atlasMax);
+                ivec2 hi = clamp(max(lo + ivec2(vUV.zw) - ivec2(1), lo), lo, atlasMax);
+                ivec2 dim = hi - lo + ivec2(1);
+                vec2 uv_pos = (screen - vBorder.xy) * vUV.zw / vBorder.zw;
+                if (wrap == 2u) {
+                    uv_pos = clamp(uv_pos, vec2(-1.0), vec2(dim) + vec2(1.0));
+                } else {
+                    vec2 period = vec2(dim) * (wrap == 4u ? 2.0 : 1.0);
+                    if (abs(uv_pos.x) > 1048576.0) {
+                        uv_pos.x = uv_pos.x - period.x * floor(uv_pos.x / period.x);
+                    }
+                    if (abs(uv_pos.y) > 1048576.0) {
+                        uv_pos.y = uv_pos.y - period.y * floor(uv_pos.y / period.y);
+                    }
+                }
+                if (nearest) {
+                    ivec2 b = ivec2(floor(uv_pos));
+                    ivec2 t = lo + ivec2(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
+                    c = image_texel(t, premultiplied);
+                } else {
+                    vec2 local = uv_pos - vec2(0.5);
+                    vec2 base = floor(local);
+                    vec2 f = local - base;
+                    ivec2 b = ivec2(base);
+                    int tx0 = lo.x + wrap_texel(b.x, dim.x, wrap);
+                    int ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
+                    int tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
+                    int ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
+                    c = mix(
+                        mix(image_texel(ivec2(tx0, ty0), premultiplied), image_texel(ivec2(tx1, ty0), premultiplied), f.x),
+                        mix(image_texel(ivec2(tx0, ty1), premultiplied), image_texel(ivec2(tx1, ty1), premultiplied), f.x),
+                        f.y
+                    );
+                }
+            } else {
+                c = vec4(0.0);
+            }
+            float cov = clamp(0.5 - d, 0.0, 1.0);
+            if (tinted) {
+                col = vFill * (c.a * cov);
+            } else {
+                col = c * (vFill.a * cov);
+            }
         }
     } else if (kind > 4.5 && kind < 5.5) {
         col = vFill * segment_fn(screen, vRadii.xy, vRadii.zw, vParams.x, vParams.z > 0.5);
@@ -425,7 +580,8 @@ void main() {
             if (vParams.z < 0.3) {
                 lit = box_cov(q, ih, sign(vRadii) * max(abs(vRadii) - vec4(spread), vec4(0.0)));
             } else {
-                lit = shadow_fn(q, ih, vParams.z, max(min(abs(vRadii.x) - spread, min(ih.x, ih.y)), 0.0));
+                vec4 radii = max(min(abs(vRadii) - vec4(spread), vec4(min(ih.x, ih.y))), vec4(0.0));
+                lit = shadow_fn(q, ih, vParams.z, radii);
             }
             col = vFill * box_cov(screen - center, halfSize, vRadii) * (1.0 - clamp(lit, 0.0, 1.0));
         } else {
@@ -481,7 +637,7 @@ void main() {
             col = vFill * pow(cov, vParams.w);
         }
     }
-    vec4 source = col * clip_alpha(screen, vClip, vFade);
+    vec4 source = col * clip_alpha_stops(screen, vClip, vFade, uFadeStops);
     bool flatFill = kind == 0.0 && vParams.x == 0.0 && vFill.a > 0.0 && vFill.a < 1.0;
     bool grayMask = kind == 2.0 && vRadii.w == 0.0 && vRadii.x == 0.0
         && vParams.x == 0.0 && vUV.z == 0.0 && vParams.w >= 0.0;

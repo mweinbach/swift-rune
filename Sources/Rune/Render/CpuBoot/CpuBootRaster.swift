@@ -227,6 +227,12 @@ public enum CpuBootRaster {
         return min(max(((sqrtf(dx * dx + dy * dy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0)) + 0.5, 0.0), 1.0)
     }
 
+    /// Upright premultiplied BGRA8 buffer prerendered for a 90°-turned layer (`cpu_boot/raster/turn.rs`, `#2213`).
+    struct TurnedBuffer: Sendable {
+        let target: SIMD4<Int32>
+        let pixels: [UInt8]
+    }
+
     private struct TilePainter {
         let scene: CpuBootScene
         let bins: CpuBootBin.Bins
@@ -241,6 +247,7 @@ public enum CpuBootRaster {
         var breaks: [UInt32] = []
         var segs: [Segment] = []
         let blurred: [CpuBootBackdrop.Blurred?]
+        let turned: [TurnedBuffer?]
 
         func tileRect(tx: UInt32, ty: UInt32) -> (UInt32, UInt32, UInt32, UInt32) {
             let w = UInt32(scene.size.0)
@@ -269,7 +276,7 @@ public enum CpuBootRaster {
                 let rx1 = min(UInt32(max(0, b.z)), tile.2)
                 let ry1 = min(UInt32(max(0, b.w)), tile.3)
                 if rx1 > rx0 && ry1 > ry0 {
-                    occ.append(Occluder(n: n, within: within, solid: solid, clip: CpuBootShade.Clip.of(i), r: (rx0, ry0, rx1, ry1)))
+                    occ.append(Occluder(n: n, within: within, solid: solid, clip: CpuBootShade.Clip.ofStops(i, scene.fadeStops), r: (rx0, ry0, rx1, ry1)))
                 }
             }
         }
@@ -400,10 +407,14 @@ public enum CpuBootRaster {
                 return
             }
             if i.params.y == KIND_LAYER_END {
-                closeLayer(r)
+                if let plan = bins.scope[n], bins.layers[Int(plan)].turn != nil {
+                    drawTurned(plan: Int(plan), r: r)
+                } else {
+                    closeLayer(r)
+                }
                 return
             }
-            let clip = CpuBootShade.Clip.of(i)
+            let clip = CpuBootShade.Clip.ofStops(i, scene.fadeStops)
             let kind = UInt32(i.params.y)
             switch kind {
             case 2:
@@ -450,7 +461,7 @@ public enum CpuBootRaster {
             let topLayer = layers[depth]
             let l = bins.layers[topLayer.plan]
             let begin = scene.instances[Int(l.begin)]
-            let clip = CpuBootShade.Clip.of(begin)
+            let clip = CpuBootShade.Clip.ofStops(begin, scene.fadeStops)
             let opacity = begin.fill.w
             computeSegments(r, solid: nil, clip: clip)
             var k = 0
@@ -572,6 +583,57 @@ public enum CpuBootRaster {
                     for x in rightStart..<vb {
                         shadePixel(i, kind: kind, clip: clip, whole: whole, x: x, y: y)
                     }
+                }
+            }
+        }
+
+        /// Composites a prerendered 90°-turned layer over `r` (`raster/turn.rs::turned`, `#2213`).
+        mutating func drawTurned(plan: Int, r: (UInt32, UInt32, UInt32, UInt32)) {
+            guard plan < turned.count, let t = turned[plan] else { return }
+            let l = bins.layers[plan]
+            guard let turn = l.turn else { return }
+            let begin = scene.instances[Int(l.begin)]
+            let clip = CpuBootShade.Clip.ofStops(begin, scene.fadeStops)
+            let opacity = begin.fill.w
+            let c = turn.cs.x
+            let s = turn.cs.y
+            let pivot = turn.pivot
+            let w = Int(t.target.z - t.target.x)
+            let h = Int(t.target.w - t.target.y)
+            guard w > 0, h > 0 else { return }
+
+            @inline(__always)
+            func texel(_ x: Int, _ y: Int) -> SIMD4<Float> {
+                if x < 0 || y < 0 || x >= w || y >= h { return .zero }
+                let at = (y * w + x) * 4
+                return SIMD4<Float>(
+                    Float(t.pixels[at + 2]) / 255.0,
+                    Float(t.pixels[at + 1]) / 255.0,
+                    Float(t.pixels[at + 0]) / 255.0,
+                    Float(t.pixels[at + 3]) / 255.0
+                )
+            }
+
+            for y in r.1..<r.3 {
+                for x in r.0..<r.2 {
+                    let p = SIMD2<Float>(Float(x) + 0.5, Float(y) + 0.5)
+                    let qx = p.x - pivot.x
+                    let qy = p.y - pivot.y
+                    let lx = pivot.x + c * qx + s * qy - Float(t.target.x) - 0.5
+                    let ly = pivot.y + c * qy - s * qx - Float(t.target.y) - 0.5
+                    let bxF = floorf(lx)
+                    let byF = floorf(ly)
+                    let fx = lx - bxF
+                    let fy = ly - byF
+                    let bx = Int(bxF)
+                    let by = Int(byF)
+                    let top = CpuBootShade.mix4(texel(bx, by), texel(bx + 1, by), fx)
+                    let bot = CpuBootShade.mix4(texel(bx, by + 1), texel(bx + 1, by + 1), fx)
+                    let color = CpuBootShade.mix4(top, bot, fy)
+                    if color == .zero { continue }
+                    let a = opacity * clip.alpha(p) * holeAlpha(p, l.hole)
+                    let out = color * a
+                    if out != .zero { put(x, y, out) }
                 }
             }
         }
@@ -898,6 +960,51 @@ public enum CpuBootRaster {
             CpuBootBlend.quantize(clearScaled.w)
         )
 
+        /// Prerenders upright buffers for all 90°-turned layers visible in `tiles` (`raster/turn.rs::prerender`, `#2213`).
+        var turnedBuffers: [TurnedBuffer?] = []
+        for (p, l) in bins.layers.enumerated() {
+            guard let turn = l.turn, l.show == .render else { continue }
+            // Nested turned layers prerender inside their enclosing turned layer's sub-scene.
+            if bins.layers.contains(where: { $0.turn != nil && $0.begin < l.begin && l.end < $0.end }) { continue }
+            let b = bins.bounds[Int(l.end)]
+            let shown = tiles.contains { t in
+                let tx = t % bins.cols
+                let ty = t / bins.cols
+                return Int32(tx * CpuBootBin.tileW) < b.z
+                    && Int32((tx + 1) * CpuBootBin.tileW) > b.x
+                    && Int32(ty * CpuBootBin.tileH) < b.w
+                    && Int32((ty + 1) * CpuBootBin.tileH) > b.y
+            }
+            guard shown else { continue }
+            let t = turn.target
+            let w = Int(t.z - t.x)
+            let h = Int(t.w - t.y)
+            guard w > 0, h > 0 else { continue }
+            let dx = -Float(t.x)
+            let dy = -Float(t.y)
+            var moved: [RenderInstance] = []
+            let startIdx = Int(l.begin) + 1
+            let endIdx = Int(l.end)
+            if startIdx < endIdx && endIdx <= scene.instances.count {
+                moved.reserveCapacity(endIdx - startIdx)
+                for idx in startIdx..<endIdx {
+                    var copy = scene.instances[idx]
+                    copy.translate(dx: dx, dy: dy)
+                    moved.append(copy)
+                }
+            }
+            let part = scene.part(instances: moved, size: (w, h))
+            let partBins = CpuBootBin.Bins.build(for: part)
+            var partTarget = CpuBootTarget(width: w, height: h)
+            let allTiles = (0..<partBins.tileCount).map(UInt32.init)
+            _ = run(scene: part, bins: partBins, target: &partTarget, tiles: allTiles, exec: exec, wide: wide)
+            if turnedBuffers.isEmpty {
+                turnedBuffers = Array(repeating: nil, count: bins.layers.count)
+            }
+            turnedBuffers[p] = TurnedBuffer(target: t, pixels: partTarget.pixels)
+        }
+        let doneTurned = turnedBuffers
+
         var blurred: [CpuBootBackdrop.Blurred?] = []
         blurred.reserveCapacity(bins.blurs.count)
         var cuts: [UInt32] = bins.blurs.map { $0.0 }
@@ -922,7 +1029,7 @@ public enum CpuBootRaster {
                 let surface = Surface(base: rawPtr, len: targetLen, stride: targetStride)
                 let chunk = tiles.count > 512 ? 16 : 1
                 exec.run {
-                    var painter = TilePainter(scene: scene, bins: bins, surface: surface, blurred: doneBlurred)
+                    var painter = TilePainter(scene: scene, bins: bins, surface: surface, blurred: doneBlurred, turned: doneTurned)
                     while true {
                         acc.lock.lock()
                         let at = acc.nextIndex

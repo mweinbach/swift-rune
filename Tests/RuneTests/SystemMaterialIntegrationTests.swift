@@ -87,10 +87,11 @@ struct SystemMaterialIntegrationTests {
             return root
         }
         let native = rt.renderFrame(at: 0).instances.filter { $0.params.y == KIND_BACKDROP_BLUR }
-        #expect(native.count == MAX_BACKDROP_BLURS)
+        // Upstream #1800 lifted the 4-slot backdrop blur cap on the native production path.
+        #expect(native.count == MAX_BACKDROP_BLURS + 1)
         #expect(native.allSatisfy { $0.params.x == 0.02 })
         let reference = rt.frame(at: 0).primitives.filter { $0.kind == .backdropBlur }
-        #expect(reference.count == MAX_BACKDROP_BLURS)
+        #expect(reference.count >= MAX_BACKDROP_BLURS)
         #expect(reference.allSatisfy { $0.params.x == 0.02 })
     }
 

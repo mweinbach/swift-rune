@@ -15,6 +15,58 @@ public enum CpuBootBin {
         case render
     }
 
+    /// A layer turned a multiple of 90° (`RenderInstance.turned`, `#2213`).
+    public struct LayerTurn: Sendable, Equatable {
+        /// The turn's cosine and sine, exactly `0` or `±1`.
+        public var cs: SIMD2<Float>
+        public var pivot: SIMD2<Float>
+        /// Upright contents' pixel bounds `[x0, y0, x1, y1)`, which may reach outside the window.
+        public var target: SIMD4<Int32>
+    }
+
+    /// How far from a multiple of 90° a turn may be and still count as a quarter turn.
+    public static let quarterEps: Float = 1e-4
+
+    /// Returns `(cos, sin)` and `pivot` when `inst` is a 90° quarter-turn layer (not cached, not additive).
+    public static func quarterTurn(_ inst: RenderInstance) -> (cs: SIMD2<Float>, pivot: SIMD2<Float>)? {
+        let angle = inst.border.y
+        if angle == 0.0 || !angle.isFinite || inst.params.w == 1.0 || inst.params.x == 1.0 {
+            return nil
+        }
+        let k = angle / (Float.pi * 0.5)
+        let kr = k.rounded()
+        if abs(k - kr) > quarterEps { return nil }
+        let m = ((Int(kr) % 4) + 4) % 4
+        let cs: SIMD2<Float>
+        switch m {
+        case 0: cs = SIMD2<Float>(1, 0)
+        case 1: cs = SIMD2<Float>(0, 1)
+        case 2: cs = SIMD2<Float>(-1, 0)
+        default: cs = SIMD2<Float>(0, -1)
+        }
+        return (cs, SIMD2<Float>(inst.border.z, inst.border.w))
+    }
+
+    /// Rotates axis-aligned `[x0, y0, x1, y1]` clockwise by `cs = (cos, sin)` around `pivot`.
+    public static func turnRect(_ r: SIMD4<Float>, cs: SIMD2<Float>, pivot: SIMD2<Float>) -> SIMD4<Float> {
+        var minX = Float.infinity
+        var minY = Float.infinity
+        var maxX = -Float.infinity
+        var maxY = -Float.infinity
+        let corners: [(Float, Float)] = [(r.x, r.y), (r.z, r.y), (r.x, r.w), (r.z, r.w)]
+        for (x, y) in corners {
+            let dx = x - pivot.x
+            let dy = y - pivot.y
+            let qx = pivot.x + cs.x * dx - cs.y * dy
+            let qy = pivot.y + cs.y * dx + cs.x * dy
+            minX = min(minX, qx)
+            minY = min(minY, qy)
+            maxX = max(maxX, qx)
+            maxY = max(maxY, qy)
+        }
+        return SIMD4<Float>(minX, minY, maxX, maxY)
+    }
+
     public struct PlannedLayer: Sendable, Equatable {
         public var begin: UInt32
         public var end: UInt32
@@ -22,6 +74,7 @@ public enum CpuBootBin {
         public var bounds: SIMD4<Int32>
         public var additive: Bool
         public var hole: SIMD4<Float>
+        public var turn: LayerTurn? = nil
     }
 
     public struct Solid: Sendable, Equatable {
@@ -185,6 +238,16 @@ public enum CpuBootBin {
                             }
                             stack.append((scissor, within[n]))
                         case .render:
+                            if l.turn != nil {
+                                // Turned layers prerender their upright subtree into a standalone buffer;
+                                // skip binning their children in the parent tiles and emit only the `end` composite.
+                                let endIdx = min(Int(l.end), bounds.count - 1)
+                                for m in n..<endIdx { bounds[m] = .zero }
+                                bounds[endIdx] = inside.map { cut(l.bounds, $0) } ?? l.bounds
+                                within[endIdx] = within[n]
+                                n = endIdx + 1
+                                continue
+                            }
                             bounds[n] = inside.map { cut(l.bounds, $0) } ?? l.bounds
                             stack.append((bounds[n], p))
                         }
@@ -201,10 +264,7 @@ public enum CpuBootBin {
 
             var blurs: [(UInt32, CpuBootBackdrop.Record)] = []
             var quiet = [Bool](repeating: false, count: tiles)
-            var blurSeen = 0
             for (idx, inst) in scene.instances.enumerated() where inst.params.y == KIND_BACKDROP_BLUR {
-                guard blurSeen < MAX_BACKDROP_BLURS else { break }
-                blurSeen += 1
                 bounds[idx] = CpuBootBackdrop.bounds(inst, viewport: (w, h))
                 if let rec = CpuBootBackdrop.plan(inst, viewport: (w, h)) {
                     for t in regionTiles(rec.region, cols: cols, rows: rows) {
@@ -219,7 +279,7 @@ public enum CpuBootBin {
                 let b = bounds[idx]
                 if b.z <= b.x || b.w <= b.y || within[idx] != topLayer { continue }
                 guard let solid = opaqueBox(inst) else { continue }
-                let clip = CpuBootShade.Clip.of(inst)
+                let clip = CpuBootShade.Clip.ofStops(inst, scene.fadeStops)
                 let tx0 = (UInt32(b.x) + tileW - 1) / tileW
                 let ty0 = (UInt32(b.y) + tileH - 1) / tileH
                 let tx1 = min(UInt32(b.z) / tileW, cols)
@@ -318,6 +378,7 @@ public enum CpuBootBin {
                 var clip: SIMD4<Float>
                 var limit: SIMD4<Float>
                 var cache: Bool
+                var turn: (cs: SIMD2<Float>, pivot: SIMD2<Float>)?
             }
             var plans: [PlannedLayer] = []
             var scope: [UInt32: UInt32] = [:]
@@ -338,7 +399,8 @@ public enum CpuBootBin {
                     let additive = i.params.x == 1.0
                     let additiveParent = parent.map { plans[$0].additive } ?? false
                     let hole = cache ? SIMD4<Float>.zero : i.radii
-                    let flat = !cache && opacity == 1.0 && !additive && !additiveParent && i.fade.w == 0
+                    let qt = quarterTurn(i)
+                    let flat = qt == nil && !cache && opacity == 1.0 && !additive && !additiveParent && i.fade.w == 0
                         && isScissorClip(i.clip, fade: i.fade) && hole.w == 0.0
                     let show: LayerShow = hidden ? .hidden : (flat ? .flat : .render)
                     scope[UInt32(idx)] = UInt32(plans.count)
@@ -347,13 +409,53 @@ public enum CpuBootBin {
                         edges: SIMD4<Float>(i.rect.x, i.rect.y, i.rect.x + i.rect.z, i.rect.y + i.rect.w),
                         clip: i.clip,
                         limit: limit,
-                        cache: cache
+                        cache: cache,
+                        turn: qt
                     ))
-                    plans.append(PlannedLayer(begin: UInt32(idx), end: 0, show: show, bounds: .zero, additive: additive, hole: hole))
+                    plans.append(PlannedLayer(begin: UInt32(idx), end: 0, show: show, bounds: .zero, additive: additive, hole: hole, turn: nil))
                 } else if i.params.y == KIND_LAYER_END {
                     guard let o = open.popLast() else { continue }
                     scope[UInt32(idx)] = UInt32(o.at)
                     let e = o.edges
+                    plans[o.at].end = UInt32(idx)
+                    if let qt = o.turn {
+                        let winClip = SIMD4<Float>(
+                            max(0.0, max(o.clip.x, o.limit.x)),
+                            max(0.0, max(o.clip.y, o.limit.y)),
+                            min(Float(viewport.0), min(o.clip.z, o.limit.z)),
+                            min(Float(viewport.1), min(o.clip.w, o.limit.w))
+                        )
+                        let turnedBack = turnRect(winClip, cs: SIMD2<Float>(qt.cs.x, -qt.cs.y), pivot: qt.pivot)
+                        let upright = SIMD4<Float>(
+                            floorf(max(e.x, turnedBack.x)),
+                            floorf(max(e.y, turnedBack.y)),
+                            ceilf(min(e.z, turnedBack.z)),
+                            ceilf(min(e.w, turnedBack.w))
+                        )
+                        if upright.z <= upright.x || upright.w <= upright.y {
+                            plans[o.at].show = .hidden
+                        } else {
+                            let target = SIMD4<Int32>(Int32(upright.x), Int32(upright.y), Int32(upright.z), Int32(upright.w))
+                            let screenEdges = turnRect(upright, cs: qt.cs, pivot: qt.pivot)
+                            let shown = SIMD4<Float>(
+                                max(0.0, floorf(max(screenEdges.x, winClip.x))),
+                                max(0.0, floorf(max(screenEdges.y, winClip.y))),
+                                min(Float(viewport.0), ceilf(min(screenEdges.z, winClip.z))),
+                                min(Float(viewport.1), ceilf(min(screenEdges.w, winClip.w)))
+                            )
+                            if shown.z <= shown.x || shown.w <= shown.y {
+                                plans[o.at].show = .hidden
+                            } else {
+                                plans[o.at].bounds = SIMD4<Int32>(Int32(shown.x), Int32(shown.y), Int32(shown.z), Int32(shown.w))
+                                plans[o.at].turn = LayerTurn(cs: qt.cs, pivot: qt.pivot, target: target)
+                                if !open.isEmpty && !open[open.count - 1].cache {
+                                    let pe = open[open.count - 1].edges
+                                    open[open.count - 1].edges = SIMD4<Float>(min(pe.x, screenEdges.x), min(pe.y, screenEdges.y), max(pe.z, screenEdges.z), max(pe.w, screenEdges.w))
+                                }
+                            }
+                        }
+                        continue
+                    }
                     let vis = SIMD4<Float>(
                         floorf(max(0.0, max(e.x, max(o.clip.x, o.limit.x)))),
                         floorf(max(0.0, max(e.y, max(o.clip.y, o.limit.y)))),
@@ -363,7 +465,6 @@ public enum CpuBootBin {
                     let edges = o.cache
                         ? SIMD4<Float>(floorf(e.x), floorf(e.y), ceilf(e.z), ceilf(e.w))
                         : vis
-                    plans[o.at].end = UInt32(idx)
                     let shown = SIMD4<Float>(max(0.0, edges.x), max(0.0, edges.y), min(Float(viewport.0), edges.z), min(Float(viewport.1), edges.w))
                     plans[o.at].bounds = SIMD4<Int32>(Int32(shown.x), Int32(shown.y), Int32(shown.z), Int32(shown.w))
                     if edges.z <= edges.x || edges.w <= edges.y || (o.cache && (vis.z <= vis.x || vis.w <= vis.y)) {
@@ -480,7 +581,7 @@ public enum CpuBootDamage {
         var solid = false
         var flatColor: UInt64 = 0
         if inst.params.y == KIND_RECT, let s = CpuBootBin.interior(inst) {
-            let clip = CpuBootShade.Clip.of(inst)
+            let clip = CpuBootShade.Clip.ofStops(inst, scene.fadeStops)
             let (top, bot) = s.bands()
             let inset = clip.inset()
             let clipBands = clip.radii.map { CpuBootBin.Solid(edges: clip.rect, radii: $0, inset: 0.5).bands() }
@@ -511,6 +612,7 @@ public enum CpuBootDamage {
         let ry1 = Int32(min((ty + 1) * CpuBootBin.tileH, UInt32(scene.size.1)))
         var h = mixHash(mixHash(0, scene.clear.x.bitPattern), scene.clear.y.bitPattern)
         h = mixHash(mixHash(h, scene.clear.z.bitPattern), scene.clear.w.bitPattern)
+        h = mixHash(mixHash(h, scene.fadeStops.x.bitPattern), scene.fadeStops.y.bitPattern)
         // Binning already discarded every draw behind a fully covering opaque box.
         if bins.covered[tile] { h = 0 }
         h = mixHash(h, bins.quiet[tile] ? 1 : 0)

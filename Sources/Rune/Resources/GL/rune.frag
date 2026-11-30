@@ -109,10 +109,10 @@ float erfApprox(float x) {
     return sign(x) * (1.0 - factor * exp(-x * x));
 }
 
-float gaussianShadow(vec2 p, vec2 halfSize, float radius, float blur) {
-    if (blur <= 0.5) return coverage(boxDistance(p, halfSize, vec4(radius)));
+float gaussianShadow(vec2 p, vec2 halfSize, vec4 corners, float blur) {
+    if (blur <= 0.5) return coverage(boxDistance(p, halfSize, corners));
     float sigma = max(blur * 0.5, 0.25);
-    float r = min(max(0.0, radius), min(halfSize.x, halfSize.y));
+    vec4 r4 = min(max(vec4(0.0), abs(corners)), vec4(min(halfSize.x, halfSize.y)));
     float low = max(-halfSize.y, p.y - 3.0 * sigma);
     float high = min(halfSize.y, p.y + 3.0 * sigma);
     if (low >= high) return 0.0;
@@ -121,9 +121,10 @@ float gaussianShadow(vec2 p, vec2 halfSize, float radius, float blur) {
     float sum = 0.0;
     for (int i = 0; i < 4; ++i) {
         float y = low + (float(i) + 0.5) * strideY;
-        float dyCorner = max(0.0, abs(y) - (halfSize.y - r));
-        float halfWidth = halfSize.x - r + sqrt(max(0.0, r * r - dyCorner * dyCorner));
-        float integralX = 0.5 * (erfApprox((p.x + halfWidth) * inv) - erfApprox((p.x - halfWidth) * inv));
+        vec2 c2 = (y > 0.0 ? r4.wz : r4.xy);
+        vec2 dyCorner = max(vec2(0.0), vec2(abs(y)) - (vec2(halfSize.y) - c2));
+        vec2 halfWidth = vec2(halfSize.x) - c2 + sqrt(max(vec2(0.0), c2 * c2 - dyCorner * dyCorner));
+        float integralX = 0.5 * (erfApprox((p.x + halfWidth.x) * inv) - erfApprox((p.x - halfWidth.y) * inv));
         float dy = (y - p.y) / sigma;
         sum += integralX * (0.3989422804 / sigma) * exp(-0.5 * dy * dy) * strideY;
     }
@@ -135,8 +136,8 @@ float dropShadow(vec2 pixel) {
     vec2 halfSize = caster.zw * 0.5;
     vec2 casterPoint = pixel - caster.xy - halfSize;
     vec2 p = casterPoint - uv.xy;
-    float r = max(0.0, abs(cornerRadius(p, radii)) + params.z);
-    float shadow = gaussianShadow(p, max(halfSize + params.z, 0.0), r, params.x);
+    vec4 r4 = max(vec4(0.0), abs(radii) + vec4(params.z));
+    float shadow = gaussianShadow(p, max(halfSize + params.z, 0.0), r4, params.x);
     if (params.w > 0.5) shadow *= 1.0 - coverage(boxDistance(casterPoint, halfSize, radii));
     return shadow;
 }
@@ -263,8 +264,8 @@ vec4 shade(vec2 pixel) {
     float outerCoverage = coverage(boxDistance(p, halfSize, radii));
     if (outerCoverage <= 0.0) return vec4(0.0);
     if (kind == 3) {
-        float r = max(0.0, abs(cornerRadius(p - uv.xy, radii)) - params.z);
-        float lit = gaussianShadow(p - uv.xy, max(halfSize - params.z, 0.0), r, params.x);
+        vec4 r4 = max(vec4(0.0), abs(radii) - vec4(params.z));
+        float lit = gaussianShadow(p - uv.xy, max(halfSize - params.z, 0.0), r4, params.x);
         return premultiplied(fillColor, outerCoverage * saturate(1.0 - lit));
     }
     if (kind == 4) return linearGradient(p, halfSize, outerCoverage);

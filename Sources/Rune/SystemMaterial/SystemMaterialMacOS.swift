@@ -8,6 +8,89 @@ import simd
 
 public let MAX_NATIVE_MATERIALS: Int = 4
 
+/// Hard upper bound on per-window native material views (`system_material::MAX_NATIVE_MATERIALS_CAP`, #1918).
+public let MAX_NATIVE_MATERIALS_CAP: Int = 64
+
+/// Minimum effective element opacity required to remain in a Wayland compositor blur region (`WAYLAND_BLUR_MIN_OPACITY`).
+public let WAYLAND_BLUR_MIN_OPACITY: Float = 0.10
+
+/// Per-frame physical-pixel geometry and ancestor clip for one `El.systemMaterial` participating in Wayland blur.
+public struct WaylandMaterialBlur: Sendable, Equatable {
+    public var rect: SIMD4<Float>
+    public var radius: Float
+    public var clip: SIMD4<Float>
+    public var opacity: Float
+
+    public init(rect: SIMD4<Float>, radius: Float, clip: SIMD4<Float>, opacity: Float) {
+        self.rect = rect
+        self.radius = radius
+        self.clip = clip
+        self.opacity = opacity
+    }
+}
+
+/// Clamps a configured per-window native material cap to `[0, MAX_NATIVE_MATERIALS_CAP]` (`clamp_max_native_materials`).
+public func clampMaxNativeMaterials(_ max: Int) -> Int {
+    min(Swift.max(0, max), MAX_NATIVE_MATERIALS_CAP)
+}
+
+/// AppKit `NSVisualEffectView` `(material, blendingMode, state)` for non-Glass materials (`visual_effect_config`, #1918).
+public struct VisualEffectConfig: Sendable, Equatable, Hashable {
+    public let materialRaw: Int
+    public let blendingModeRaw: Int
+    public let stateRaw: Int
+
+    public init(materialRaw: Int, blendingModeRaw: Int, stateRaw: Int) {
+        self.materialRaw = materialRaw
+        self.blendingModeRaw = blendingModeRaw
+        self.stateRaw = stateRaw
+    }
+
+    /// - `sidebar`: `NSVisualEffectMaterialSidebar` (7), `BehindWindow` (0), `FollowsWindowActiveState` (0).
+    /// - `popover` (and any non-Glass fallback): `NSVisualEffectMaterialPopover` (6), `BehindWindow` (0), `Active` (1).
+    public static func forMaterial(_ material: SystemMaterial) -> VisualEffectConfig {
+        switch material {
+        case .sidebar:
+            return VisualEffectConfig(materialRaw: 7, blendingModeRaw: 0, stateRaw: 0)
+        default:
+            return VisualEffectConfig(materialRaw: 6, blendingModeRaw: 0, stateRaw: 1)
+        }
+    }
+}
+
+/// One-time stderr notice when visible `El.systemMaterial` elements exceed the per-window cap (`fallback_notice`).
+public func systemMaterialFallbackNotice(fallen: Int, total: Int, limit: Int) -> String {
+    let first = limit + 1
+    if fallen == 1 {
+        return "rune: native system material \(first) of \(total) exceeded limit \(limit) and fell back to its fill (raise with App::max_native_materials)"
+    }
+    return "rune: \(fallen) of \(total) native system materials (\(first)..=\(total)) exceeded limit \(limit) and fell back to their fill (raise with App::max_native_materials)"
+}
+
+extension MaterialParams {
+    /// Maximum backdrop saturation multiplier supported by `MaterialParams.saturation` (`MAX_MATERIAL_SATURATION`).
+    public static let maxSaturation: Float = 4.0
+
+    /// Clamps a material parameter to `0...maxValue`; returns `nil` when non-finite.
+    public static func clampParam(_ value: Float, max maxValue: Float) -> Float? {
+        guard value.isFinite else { return nil }
+        if value <= 0.0 { return 0.0 }
+        if value > maxValue { return maxValue }
+        return value
+    }
+
+    /// Returns a copy with all fields validated and clamped according to upstream `MaterialParams` rules
+    /// (`tintOpacity` / `luminosityOpacity` in `0...1`, `saturation` in `0...4`, non-finite -> `nil`).
+    public func normalized() -> MaterialParams {
+        MaterialParams(
+            tint: tint,
+            tintOpacity: tintOpacity.flatMap { Self.clampParam($0, max: 1.0) },
+            luminosityOpacity: luminosityOpacity.flatMap { Self.clampParam($0, max: 1.0) },
+            saturation: saturation.flatMap { Self.clampParam($0, max: Self.maxSaturation) }
+        )
+    }
+}
+
 /// Controls whether `El.systemMaterial` uses native macOS material views or shader fallback fills.
 public enum MaterialMode: String, Sendable, Equatable, Codable {
     case auto
@@ -38,6 +121,16 @@ public enum MaterialMode: String, Sendable, Equatable, Codable {
         default:
             return .auto
         }
+    }
+
+    /// Resolves which native material backs `material` given whether `NSGlassEffectView` is available
+    /// (`Mode::resolve_with`, #1918): `glass` falls back to `popover` before macOS 26 and in legacy mode,
+    /// while `popover` and `sidebar` stay as requested.
+    public func resolveWith(_ material: SystemMaterial, hasGlass: Bool) -> SystemMaterial {
+        if material == .glass && (self == .legacy || !hasGlass) {
+            return .popover
+        }
+        return material
     }
 }
 
@@ -152,21 +245,31 @@ public enum MaterialMath {
         return SIMD4<Float>(base.x, base.y, base.z, base.w * a)
     }
 
-    /// Deterministically assigns visible `MaterialDraw` entries up to `MAX_NATIVE_MATERIALS` (`4`) and routes
-    /// overflow / fallback-mode / zero-area draws to `fallbackDraws`.
+    /// Deterministically assigns visible `MaterialDraw` entries up to `maxSlots` (clamped to `MAX_NATIVE_MATERIALS_CAP`)
+    /// and routes overflow / fallback-mode / zero-area draws to `fallbackDraws`.
     public static func assignSlots(
         _ draws: [MaterialDraw],
         mode: MaterialMode = .auto,
         liveResize: Bool = false,
-        previousIds: [UInt64] = []
+        previousIds: [UInt64] = [],
+        maxSlots: Int = MAX_NATIVE_MATERIALS
     ) -> MaterialAssignment {
-        assignSlots(draws, mode: mode, liveResize: liveResize, owners: previousIds.map(Optional.some), materials: [])
+        assignSlots(
+            draws,
+            mode: mode,
+            liveResize: liveResize,
+            owners: previousIds.map(Optional.some),
+            materials: [],
+            maxSlots: maxSlots
+        )
     }
 
     fileprivate static func assignSlots(
         _ draws: [MaterialDraw], mode: MaterialMode, liveResize: Bool,
-        owners: [UInt64?], materials: [SystemMaterial?]
+        owners: [UInt64?], materials: [SystemMaterial?],
+        maxSlots: Int = MAX_NATIVE_MATERIALS
     ) -> MaterialAssignment {
+        let cap = clampMaxNativeMaterials(maxSlots)
         let hasActive = owners.contains { $0 != nil }
         guard !draws.isEmpty else {
             return MaterialAssignment(
@@ -175,7 +278,7 @@ public enum MaterialMath {
                 presentFlag: hasActive ? .immediate : .skipped
             )
         }
-        if mode == .fallback {
+        if mode == .fallback || cap == 0 {
             return MaterialAssignment(
                 nativeSlots: [],
                 fallbackDraws: draws,
@@ -189,9 +292,9 @@ public enum MaterialMath {
         var remaining: [MaterialDraw] = []
 
         let visible = draws.filter { $0.rect.width > 0 && $0.rect.height > 0 && $0.opacity > 0.001 }
-        for draw in visible.prefix(MAX_NATIVE_MATERIALS) {
-            if let prevSlot = owners.indices.prefix(MAX_NATIVE_MATERIALS).first(where: { i in
-                owners[i] == draw.id && (materials.isEmpty || materials[i] == draw.material) && !usedSlots.contains(i)
+        for draw in visible.prefix(cap) {
+            if let prevSlot = owners.indices.prefix(cap).first(where: { i in
+                owners[i] == draw.id && (materials.isEmpty || i < materials.count && materials[i] == draw.material) && !usedSlots.contains(i)
             }) {
                 usedSlots.insert(prevSlot)
                 let r = clampRadius(draw.radius, width: Float(draw.rect.width), height: Float(draw.rect.height))
@@ -201,11 +304,11 @@ public enum MaterialMath {
             }
         }
 
-        let fallback = Array(visible.dropFirst(MAX_NATIVE_MATERIALS))
+        let fallback = Array(visible.dropFirst(cap))
         for draw in remaining {
-            let available = (0..<MAX_NATIVE_MATERIALS).filter { !usedSlots.contains($0) }
-            if let freeSlot = available.first(where: { !materials.isEmpty && materials[$0] == draw.material })
-                ?? available.first(where: { !materials.isEmpty && materials[$0] == nil })
+            let available = (0..<cap).filter { !usedSlots.contains($0) }
+            if let freeSlot = available.first(where: { $0 < materials.count && materials[$0] == draw.material })
+                ?? available.first(where: { $0 < materials.count && materials[$0] == nil })
                 ?? available.first {
                 usedSlots.insert(freeSlot)
                 let r = clampRadius(draw.radius, width: Float(draw.rect.width), height: Float(draw.rect.height))
@@ -329,6 +432,18 @@ public final class RuneMaterialHost: NSView {
     private weak var observedWindow: NSWindow?
     private weak var attachedMetalLayer: CAMetalLayer?
     public let syncWatcher = MaterialPresentWatcher()
+    /// Per-window native material cap (clamped to `MAX_NATIVE_MATERIALS_CAP`, #1918).
+    public var maxNativeMaterials: Int = MAX_NATIVE_MATERIALS {
+        didSet {
+            let clamped = clampMaxNativeMaterials(maxNativeMaterials)
+            if maxNativeMaterials != clamped {
+                maxNativeMaterials = clamped
+            }
+            if slots.count < clamped {
+                slots.append(contentsOf: Array(repeating: nil, count: clamped - slots.count))
+            }
+        }
+    }
 
     public override var isFlipped: Bool { true }
 
@@ -336,6 +451,13 @@ public final class RuneMaterialHost: NSView {
         // Material backdrops never intercept pointer/scroll events.
         nil
     }
+
+    // Hidden from AppKit accessibility so backdrop effect views neither appear in VoiceOver
+    // nor capture accessibility hit tests (`system_material/macos.rs`, #2633).
+    public override func isAccessibilityElement() -> Bool { false }
+    public override func accessibilityChildren() -> [Any]? { [] }
+    public override func accessibilityChildrenInNavigationOrder() -> [any NSAccessibilityElementProtocol]? { [] }
+    public override func accessibilityHitTest(_ point: NSPoint) -> Any? { nil }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -447,16 +569,22 @@ public final class RuneMaterialHost: NSView {
         scale: CGFloat = 1.0,
         mode: MaterialMode = MaterialMode.fromEnv()
     ) -> MaterialAssignment {
+        let cap = clampMaxNativeMaterials(maxNativeMaterials)
+        if slots.count < cap {
+            slots.append(contentsOf: Array(repeating: nil, count: cap - slots.count))
+        }
         let pointDraws = draws.map {
             var draw = $0.points(scale: Float(scale))
-            if draw.material == .glass && (mode == .legacy || !Self.hasGlassClass) { draw.material = .popover }
+            draw.material = mode.resolveWith(draw.material, hasGlass: Self.hasGlassClass)
             return draw
         }
         let assignment = MaterialMath.assignSlots(
             pointDraws,
             mode: mode,
             liveResize: isLiveResizing,
-            owners: slots.map { $0?.draw?.id }, materials: slots.map { $0?.material }
+            owners: slots.map { $0?.draw?.id },
+            materials: slots.map { $0?.material },
+            maxSlots: cap
         )
         let unsynced = (mode == .unsynced)
         _ = syncWatcher.setMaterials(!assignment.nativeSlots.isEmpty, unsynced: unsynced)
@@ -536,7 +664,10 @@ public final class RuneMaterialHost: NSView {
         let effect = NSVisualEffectView(frame: .zero)
         effect.wantsLayer = true
         effect.material = Self.nsMaterial(for: material)
-        effect.state = .active
+        effect.blendingMode = .behindWindow
+        // Sidebar vibrancy follows window active state (matching Finder/Mail, #1918); others stay active.
+        effect.state = (material == .sidebar) ? .followsWindowActiveState : .active
+        effect.layer?.masksToBounds = true
         return effect
     }
 

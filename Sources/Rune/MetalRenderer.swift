@@ -606,6 +606,7 @@ public final class MetalRenderer {
                                                  instance: instance, originOffset: .zero) { encoder in
                     encoder.setVertexBytes(&instance, length: MemoryLayout<RenderInstance>.stride, index: 0)
                     encoder.setVertexBytes(&globals, length: MemoryLayout<RenderGlobals>.stride, index: 1)
+                    encoder.setFragmentBytes(&globals, length: MemoryLayout<RenderGlobals>.stride, index: 1)
                 }
 
             default:
@@ -709,12 +710,12 @@ public final class MetalRenderer {
         return s * y;
     }
 
-    static inline float gaussian_shadow(float2 p, float2 halfSize, float radius, float blur) {
+    static inline float gaussian_shadow(float2 p, float2 halfSize, float4 radii, float blur) {
         if (blur <= 0.5) {
-            return box_cov(sd_box(p, halfSize, float4(radius)));
+            return box_cov(sd_box(p, halfSize, radii));
         }
         float sigma = max(blur * 0.5, 0.25);
-        float r = min(max(0.0, radius), min(halfSize.x, halfSize.y));
+        float4 r4 = min(max(float4(0.0), abs(radii)), float4(min(halfSize.x, halfSize.y)));
         float invSqrt2Sigma = 1.0 / (1.41421356 * sigma);
         float low = max(-halfSize.y, p.y - 3.0 * sigma);
         float high = min(halfSize.y, p.y + 3.0 * sigma);
@@ -723,9 +724,10 @@ public final class MetalRenderer {
         float integral = 0.0;
         for (int i = 0; i < 4; ++i) {
             float y = low + (float(i) + 0.5) * step;
-            float cy = max(0.0, abs(y) - (halfSize.y - r));
-            float xHalf = (halfSize.x - r) + sqrt(max(0.0, r * r - cy * cy));
-            float xInt = 0.5 * (erf_approx((p.x + xHalf) * invSqrt2Sigma) - erf_approx((p.x - xHalf) * invSqrt2Sigma));
+            float2 c2 = select(r4.xy, r4.wz, y > 0.0);
+            float2 cy = max(float2(0.0), float2(abs(y)) - (float2(halfSize.y) - c2));
+            float2 xHalf = (float2(halfSize.x) - c2) + sqrt(max(float2(0.0), c2 * c2 - cy * cy));
+            float xInt = 0.5 * (erf_approx((p.x + xHalf.x) * invSqrt2Sigma) - erf_approx((p.x - xHalf.y) * invSqrt2Sigma));
             float dy = (y - p.y) / sigma;
             float weight = 0.3989422804 * exp(-0.5 * dy * dy) / sigma;
             integral += xInt * weight * step;
@@ -844,8 +846,8 @@ public final class MetalRenderer {
             float spread = prim.params.z;
             float2 sCenter = boxRect.xy + boxRect.zw * 0.5 + prim.uv.xy;
             float2 sHalf = max(float2(0.0), boxRect.zw * 0.5 + spread);
-            float r = abs(pick_radius(frag - sCenter, prim.radii)) + spread;
-            float cov = gaussian_shadow(frag - sCenter, sHalf, max(0.0, r), prim.params.x);
+            float4 r4 = max(float4(0.0), abs(prim.radii) + float4(spread));
+            float cov = gaussian_shadow(frag - sCenter, sHalf, r4, prim.params.x);
             if (prim.params.w > 0.5) {
                 float2 cCenter = boxRect.xy + boxRect.zw * 0.5;
                 cov *= (1.0 - box_cov(sd_box(frag - cCenter, boxRect.zw * 0.5, prim.radii)));
@@ -877,8 +879,8 @@ public final class MetalRenderer {
             if (outerCov <= 0.0) return float4(0.0);
             float spread = prim.params.z;
             float2 iHalf = max(float2(0.0), halfSize - spread);
-            float r = max(0.0, abs(pick_radius(localP - prim.uv.xy, prim.radii)) - spread);
-            float lit = gaussian_shadow(localP - prim.uv.xy, iHalf, r, prim.params.x);
+            float4 r4 = max(float4(0.0), abs(prim.radii) - float4(spread));
+            float lit = gaussian_shadow(localP - prim.uv.xy, iHalf, r4, prim.params.x);
             float a = prim.fill.w * outerCov * saturate(1.0 - lit);
             outPremul = float4(prim.fill.rgb * a, a);
         } else if (kind == 4) {

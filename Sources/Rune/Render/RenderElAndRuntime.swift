@@ -549,6 +549,42 @@ private func intersectClipRects(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<F
     SIMD4<Float>(max(a.x, b.x), max(a.y, b.y), min(a.z, b.z), min(a.w, b.w))
 }
 
+@inline(__always)
+private func fadeMagnitude(_ width: Float) -> Float {
+    width > STOP_FADE_BIAS ? abs(width - STOP_FADE_BIAS) : abs(width)
+}
+
+/// Scales a hairline box (`El.hairline`) by half on its thin axis around its midpoint, matching
+/// Chromium's `height: 1px; transform: scaleY(0.5)` (`runtime/paint/pixel_snap.rs::hairline`).
+public func snapHairlineRect(_ edges: SIMD4<Float>, exact: SIMD4<Float>) -> (edges: SIMD4<Float>, alpha: Float) {
+    let ew = max(0.0, exact.z - exact.x)
+    let eh = max(0.0, exact.w - exact.y)
+    let isY = eh <= ew
+    let extent = isY ? eh : ew
+    let h = max(floor(extent + 0.5), 1.0)
+    var r = edges
+    let lo = isY ? r.y : r.x
+    if 0.5 * h < 1.0 {
+        if isY {
+            r.y = lo
+            r.w = lo + 1.0
+        } else {
+            r.x = lo
+            r.z = lo + 1.0
+        }
+        return (r, 0.5 * h)
+    }
+    let pad = 0.25 * extent
+    if isY {
+        r.y = lo + pad
+        r.w = lo + 0.5 * h + pad
+    } else {
+        r.x = lo + pad
+        r.z = lo + 0.5 * h + pad
+    }
+    return (r, 1.0)
+}
+
 private func inheritFade(
     width: inout SIMD4<Float>,
     origin: inout SIMD4<Float>,
@@ -557,8 +593,8 @@ private func inheritFade(
 ) {
     for edge in 0..<4 {
         let inset = edge < 2 ? (rect[edge] - origin[edge]) : (origin[edge] - rect[edge])
-        let o = abs(own[edge])
-        let w = abs(width[edge])
+        let o = fadeMagnitude(own[edge])
+        let w = fadeMagnitude(width[edge])
         if o > 0 && (o >= w || inset >= w) {
             width[edge] = own[edge]
             origin[edge] = rect[edge]
@@ -572,7 +608,12 @@ private func inFade(
     width: SIMD4<Float>,
     origin: SIMD4<Float>
 ) -> Bool {
-    let w = SIMD4<Float>(abs(width.x), abs(width.y), abs(width.z), abs(width.w))
+    let w = SIMD4<Float>(
+        fadeMagnitude(width.x),
+        fadeMagnitude(width.y),
+        fadeMagnitude(width.z),
+        fadeMagnitude(width.w)
+    )
     return (w.x > 0 && r.x < origin.x + w.x && r.z > clip.x)
         || (w.y > 0 && r.y < origin.y + w.y && r.w > clip.y)
         || (w.z > 0 && r.z > origin.z - w.z && r.x < clip.z)
@@ -1096,6 +1137,8 @@ extension Runtime {
         let rootClip = RenderClipState(rectPt: initialClipPt, clipPx: NO_CLIP, fade: .zero)
         let materialMode = MaterialMode.launchMode
         let useNativeMaterials = nativeMaterials && materialMode != .fallback
+        let reducedTransparency = cxSettings.systemReducedTransparency
+        var frameFadeStops: SIMD2<Float> = .zero
         var savedNodeStates: [NodeId: SavedRaisedNodeState] = [:]
         var collectedRaisedNodes: [(slot: Int, offset: Int, parentScope: RenderHitScope?)] = []
         var raisedRanges: [(offset: Int, indices: Range<Int>)] = []
@@ -2146,7 +2189,14 @@ extension Runtime {
                 snap.parent = snap.rigid == inheritedSnap.rigid && PixelSnap.frames(el, effectiveFill: effBg, effectiveBorder: presentedBorder)
                     ? snapParent : nil
             }
-            let rectPx = SIMD4<Float>(paintedEdges.x, paintedEdges.y, max(0, paintedEdges.z - paintedEdges.x), max(0, paintedEdges.w - paintedEdges.y))
+            var finalPaintedEdges = paintedEdges
+            var hairlineAlpha: Float = 1.0
+            if el._cold?.isHairline == true {
+                let hl = snapHairlineRect(finalPaintedEdges, exact: exactEdgesPx)
+                finalPaintedEdges = hl.edges
+                hairlineAlpha = hl.alpha
+            }
+            let rectPx = SIMD4<Float>(finalPaintedEdges.x, finalPaintedEdges.y, max(0, finalPaintedEdges.z - finalPaintedEdges.x), max(0, finalPaintedEdges.w - finalPaintedEdges.y))
             // A plain container can overflow back into view through one of its children.
             // Publish its geometry and propagate its snapped coordinates even when its own
             // box is outside the draw clip. Composited scopes use the full layer setup.
@@ -2235,9 +2285,10 @@ extension Runtime {
                 ownFadePx = .zero
             }
 
-            let hasCutout = clipSpec?.cutoutCircle != nil
+            let cutoutCirclesList = el._cold?.cutoutCircles ?? []
+            let hasCutout = clipSpec?.cutoutCircle != nil || !cutoutCirclesList.isEmpty
             let hasChildren = hasRaised ? topology.children(at: slot).contains { !renderNode($0).el.isRaised } : !isLeaf
-            let hasOverlappingShape = el.shapes.count > 1 || (el.shapes.first?.ops.count ?? 0) > 1
+            let hasOverlappingShape = el.shapes.count > 1 || (el.shapes.first?.ops.count ?? 0) > 1 || el._cold?.shapeBuilder != nil
             let opacityNeedsLayer = effOpacity > 0.001 && ownOpacity > 0.001 && ownOpacity < 1.0 && (hasChildren || hasOverlappingShape || (el.iconPayload != nil && effBg.a > 0.001))
             let cacheRequested = (el.runtimeExtra(RenderExtrasKey.cacheEnabled) as? Bool) ?? false
             var cacheEligible = cacheRequested
@@ -2355,8 +2406,9 @@ extension Runtime {
             }
 
             // 1. Backdrop blur (`KIND_BACKDROP_BLUR = 13`): emitted ahead of element's layer & shadows (`slots.rs` + `build.rs:654`).
+            // Follows `reducedTransparency` (`#2576`) and lifts the legacy 4-slot cap (`#1800`).
             var blurHole: Float? = nil
-            if el.backdropBlur > 0, backdropBlurCount < MAX_BACKDROP_BLURS,
+            if el.backdropBlur > 0, !reducedTransparency,
                visibleClipPt.width > 0, visibleClipPt.height > 0,
                effOpacity * el.elLayerOpacity * el.elPaintAlpha > 0.001 {
                 backdropBlurCount += 1
@@ -2469,7 +2521,7 @@ extension Runtime {
                 if !hasGrad && effBg.a > 0.001 { c += 1 }
                 if el.borderWidth > 0 && (effBorder.a > 0.001 || borderGradSpec != nil) { c += 1 }
                 if hasGrad || el.surfacePayload != nil { c += 1 }
-                if !el.shapes.isEmpty { c += 1 }
+                if !el.shapes.isEmpty || el._cold?.shapeBuilder != nil { c += 1 }
                 if el.imagePayload != nil || el.pixelsPayload != nil { c += 1 }
                 if !el.shadows.isEmpty { c += 1 }
                 if (el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.iconPayload != nil { c += 1 }
@@ -2539,9 +2591,21 @@ extension Runtime {
                     withoutScrollOrigin[slot] = nextChildClip.fadeOrigin[slot]
                 }
                 if let ramp = node.ownScrollFade {
-                    let widths = ramp.widths * SIMD4<Float>(sc.x, sc.y, sc.x, sc.y) * scale
+                    var widths = ramp.widths * SIMD4<Float>(sc.x, sc.y, sc.x, sc.y) * scale
                     let offset = ramp.packedOffsets ?? .zero
                     let origin = boundsClipPx + SIMD4<Float>(-abs(widths.x), -abs(widths.y), abs(widths.z), abs(widths.w)) * offset
+                    let startStops = el.scrollFadeStyle.stops
+                    let endStops = el.scrollFadeStyle.end?.stops ?? startStops
+                    if let s = startStops, !s.isEmpty {
+                        if frameFadeStops == .zero { frameFadeStops = packFadeStops(s) }
+                        if abs(widths.x) > 0 { widths.x = STOP_FADE_BIAS + abs(widths.x) }
+                        if abs(widths.y) > 0 { widths.y = STOP_FADE_BIAS + abs(widths.y) }
+                    }
+                    if let s = endStops, !s.isEmpty {
+                        if frameFadeStops == .zero { frameFadeStops = packFadeStops(s) }
+                        if abs(widths.z) > 0 { widths.z = STOP_FADE_BIAS + abs(widths.z) }
+                        if abs(widths.w) > 0 { widths.w = STOP_FADE_BIAS + abs(widths.w) }
+                    }
                     inheritFade(width: &nextChildClip.fadeWidth, origin: &nextChildClip.fadeOrigin, rect: origin, own: widths)
                     inheritFade(width: &mergedFadeWidth, origin: &mergedFadeOrigin, rect: origin, own: widths)
                 }
@@ -2560,7 +2624,7 @@ extension Runtime {
             let activeFade = needsLayer ? SIMD4<UInt32>.zero : scopeRoundFade
             let activeGlyphBaseFade = (needsLayer || glyphsClear) ? (needsLayer ? SIMD4<UInt32>.zero : scopeBaseFade) : scopeRoundFade
             let rawLocalOpacity = needsLayer ? 1.0 : paintEffOpacity
-            let localOpacity = (rawLocalOpacity * el.elPaintAlpha).clamped(to: 0...1)
+            let localOpacity = (rawLocalOpacity * el.elPaintAlpha * hairlineAlpha).clamped(to: 0...1)
 
             let turnPivot = SIMD2(rectPx.x + rectPx.z * el.origin.x, rectPx.y + rectPx.w * el.origin.y)
             if hasRaised && !isLeaf {
@@ -2596,16 +2660,39 @@ extension Runtime {
                 if let (_, roundR) = activeRounded {
                     layerFade = SIMD4<UInt32>(layerFade.x, layerFade.y, layerFade.z, packClipRadii(clip: rectClip, radii: roundR))
                 }
-                var scopeInst = RenderInstance.beginLayer(
-                    bounds: rectPx,
-                    clip: rectClip,
-                    spec: LayerSpec(opacity: paintEffOpacity, blend: isDissolveScope ? .plusLighter : .sourceOver, blur: effBlur * scale, clipRadius: 0)
-                )
-                scopeInst.fade = layerFade
+                var allHoles: [(cx: Float, cy: Float, inner: Float, outer: Float)] = []
                 if let hole = clipSpec?.cutoutCircle {
                     let f = max(1.0, hole.feather * scale)
                     let r = max(0, hole.radius * scale)
-                    scopeInst.radii = SIMD4<Float>((effRect.x + hole.cx) * scale, (effRect.y + hole.cy) * scale, r, r + f)
+                    allHoles.append(((effRect.x + hole.cx) * scale, (effRect.y + hole.cy) * scale, r, r + f))
+                }
+                for hole in cutoutCirclesList {
+                    let innerPx = max(0, hole.inner * scale)
+                    let outerPx = max(innerPx + 1.0, hole.outer * scale)
+                    allHoles.append(((effRect.x + hole.center.x) * scale, (effRect.y + hole.center.y) * scale, innerPx, outerPx))
+                }
+                // Extra cutout circles nest outside `scopeInst` so each circular hole cuts the composited subtree.
+                if allHoles.count > 1 {
+                    for extraHole in allHoles.dropFirst() {
+                        outerLayerStarts.append(instances.count)
+                        var holeInst = RenderInstance.beginLayer(
+                            bounds: rectPx,
+                            clip: rectClip,
+                            spec: LayerSpec(opacity: 1.0, blend: .sourceOver, blur: 0, clipRadius: 0)
+                        )
+                        holeInst.radii = SIMD4<Float>(extraHole.cx, extraHole.cy, extraHole.inner, extraHole.outer)
+                        instances.append(holeInst)
+                        marks.append(0)
+                    }
+                }
+                var scopeInst = RenderInstance.beginLayer(
+                    bounds: rectPx,
+                    clip: allHoles.count > 1 ? NO_CLIP : rectClip,
+                    spec: LayerSpec(opacity: paintEffOpacity, blend: isDissolveScope ? .plusLighter : .sourceOver, blur: effBlur * scale, clipRadius: 0)
+                )
+                scopeInst.fade = layerFade
+                if let firstHole = allHoles.first {
+                    scopeInst.radii = SIMD4<Float>(firstHole.cx, firstHole.cy, firstHole.inner, firstHole.outer)
                 }
                 if abs(el.rotate) > 1e-4 {
                     scopeInst = scopeInst.turned(
@@ -2645,7 +2732,8 @@ extension Runtime {
                         ),
                         radius: rPx,
                         continuous: isContinuous,
-                        opacity: materialOpacity
+                        opacity: materialOpacity,
+                        params: el._cold?.systemMaterialParams ?? .default
                     )
                     materials.append(matDraw)
                     if useNativeMaterials {
@@ -3035,17 +3123,18 @@ extension Runtime {
                     0
                 )
                 let effScale = scale * sc.x
+                let appliesOpacity = el._cold?.effectAppliesOpacity ?? false
                 let slotInst = RenderInstance(
                     rect: rectPx,
                     radii: radiiPx,
-                    fill: SIMD4<Float>(0, 0, 0, 1),
+                    fill: SIMD4<Float>(0, 0, 0, appliesOpacity ? localOpacity : 1.0),
                     border: packedMark,
                     params: SIMD4<Float>(eff.wantsBackdrop ? 1.0 : 0.0, KIND_EFFECT, eff.bleed * effScale, effScale),
                     uv: eff.data,
                     clip: activeClip,
                     fade: activeFade
                 )
-                if localOpacity >= 1.0 {
+                if appliesOpacity || localOpacity >= 1.0 {
                     instances.append(slotInst)
                     marks.append(mark32)
                 } else {
@@ -3067,7 +3156,16 @@ extension Runtime {
                 }
             }
 
-            // 8. Image (`RGBA8Atlas` / `Pixels` + optional `SurfaceFit`)
+            // 8. Image (`RGBA8Atlas` / `Pixels` + optional `SurfaceFit`, `pixelsTint`, `imageFilter`, `pixelsWrap`)
+            let imageFilterMode = el._cold?.imageFilter ?? .linear
+            let pixelsTintColor = el._cold?.pixelsTint
+            let pixelsWrapSpec = el._cold?.pixelsWrap
+            let imageFlagsBase: UInt32 = (imageFilterMode == .nearest ? IMAGE_FLAG_NEAREST : 0)
+                | (pixelsTintColor != nil ? IMAGE_FLAG_TINT : 0)
+            let imageFillColor: SIMD4<Float> = pixelsTintColor.map {
+                premulSIMD4($0, opacity: localOpacity, srgb: srgbBlend)
+            } ?? SIMD4<Float>(localOpacity, localOpacity, localOpacity, localOpacity)
+
             if let img = el.imagePayload, img.width > 0 && img.height > 0 {
                 let region = imagePacker.insert(img)
                 let imageEdges = region.edges
@@ -3075,9 +3173,9 @@ extension Runtime {
                 instances.append(RenderInstance(
                     rect: rectPx,
                     radii: radiiPx,
-                    fill: SIMD4<Float>(localOpacity, localOpacity, localOpacity, localOpacity),
+                    fill: imageFillColor,
                     border: .zero,
-                    params: SIMD4<Float>(Float(region.page), KIND_IMAGE, 0, 1.0),
+                    params: SIMD4<Float>(Float(region.page), KIND_IMAGE, Float(imageFlagsBase), 1.0),
                     uv: imageEdges,
                     clip: activeClip,
                     fade: activeFade
@@ -3089,28 +3187,52 @@ extension Runtime {
                 if let (region, sz) = placedPixels(px, at: now, visible: visible, box: rectPx,
                                                        fit: el.pixelsFitMode, place: el.surfacePlace) {
                     let imageEdges = region.edges
-                    let fitted = Runtime.fittedPixelsGeometry(
-                        box: rectPx,
-                        uv: imageEdges,
-                        imageWidth: Float(sz.width),
-                        imageHeight: Float(sz.height),
-                        fit: el.pixelsFitMode,
-                        place: el.surfacePlace,
-                        pixelScale: scale
-                    )
-                    let drawRect = fitted.rect
-                    let drawUV = fitted.uv
-                    let maxR = min(drawRect.z, drawRect.w) * 0.5
-                    let drawRadii: SIMD4<Float> = el.pixelsFitMode != nil
-                        ? SIMD4<Float>(min(radiiPx.x, maxR), min(radiiPx.y, maxR), min(radiiPx.z, maxR), min(radiiPx.w, maxR))
-                        : radiiPx
+                    let drawRect: SIMD4<Float>
+                    let drawUV: SIMD4<Float>
+                    let drawBorder: SIMD4<Float>
+                    let drawWrap: Float
+                    let drawRadii: SIMD4<Float>
+                    if let wrap = pixelsWrapSpec, wrap.rect.count >= 4 {
+                        drawRect = rectPx
+                        drawUV = imageEdges
+                        drawBorder = SIMD4<Float>(
+                            rectPx.x + wrap.rect[0] * sc.x * scale,
+                            rectPx.y + wrap.rect[1] * sc.y * scale,
+                            wrap.rect[2] * sc.x * scale,
+                            wrap.rect[3] * sc.y * scale
+                        )
+                        switch wrap.mode {
+                        case .extend: drawWrap = Float(IMAGE_WRAP_EXTEND)
+                        case .repeat: drawWrap = Float(IMAGE_WRAP_REPEAT)
+                        case .mirror: drawWrap = Float(IMAGE_WRAP_MIRROR)
+                        }
+                        drawRadii = radiiPx
+                    } else {
+                        let fitted = Runtime.fittedPixelsGeometry(
+                            box: rectPx,
+                            uv: imageEdges,
+                            imageWidth: Float(sz.width),
+                            imageHeight: Float(sz.height),
+                            fit: el.pixelsFitMode,
+                            place: el.surfacePlace,
+                            pixelScale: scale
+                        )
+                        drawRect = fitted.rect
+                        drawUV = fitted.uv
+                        drawBorder = drawUV == imageEdges ? .zero : imageEdges
+                        drawWrap = 1.0
+                        let maxR = min(drawRect.z, drawRect.w) * 0.5
+                        drawRadii = el.pixelsFitMode != nil
+                            ? SIMD4<Float>(min(radiiPx.x, maxR), min(radiiPx.y, maxR), min(radiiPx.z, maxR), min(radiiPx.w, maxR))
+                            : radiiPx
+                    }
                     let idx = instances.count
                     instances.append(RenderInstance(
                         rect: drawRect,
                         radii: drawRadii,
-                        fill: SIMD4<Float>(localOpacity, localOpacity, localOpacity, localOpacity),
-                        border: drawUV == imageEdges ? .zero : imageEdges,
-                        params: SIMD4<Float>(Float(region.page), KIND_IMAGE, 0, 1.0),
+                        fill: imageFillColor,
+                        border: drawBorder,
+                        params: SIMD4<Float>(Float(region.page), KIND_IMAGE, Float(imageFlagsBase), drawWrap),
                         uv: drawUV,
                         clip: activeClip,
                         fade: activeFade
@@ -3305,9 +3427,12 @@ extension Runtime {
                 }
             }
 
-            if !el.shapes.isEmpty {
+            if !el.shapes.isEmpty || el._cold?.shapeBuilder != nil {
                 let drawFrac = (presented?.draw ?? 1.0).clamped(to: 0...1)
                 for shape in el.shapes { paintShape(shape, drawFrac: drawFrac) }
+                if let builder = el._cold?.shapeBuilder {
+                    paintShape(builder(Vec2(effRect.width, effRect.height), scale), drawFrac: drawFrac)
+                }
             }
 
             // 10. Icon (`SVGIcon`)
@@ -4629,6 +4754,7 @@ extension Runtime {
             marks: marks,
             surfaces: newSurfaces,
             materials: materials,
+            fadeStops: frameFadeStops,
             residentTracker: residentCacheTracker
         )
         if usedOutlines || usedLCD {
@@ -4656,5 +4782,69 @@ extension Runtime {
         }
         if !freshRaster { labelDraws = nextLabelDraws }
         return output
+    }
+
+    /// Inspects all `KIND_EFFECT` slots in a built `RenderFrame` ahead of the GPU render pass
+    /// (`Renderer::effect_sites`, `#2571`), folding enclosing layer opacity and `effectAppliesOpacity`.
+    public func effectSites(in frame: RenderFrame) -> [EffectSite] {
+        var sites: [EffectSite] = []
+        var layerOpacityStack: [Float] = []
+        var layerOpacity: Float = 1.0
+        for (idx, inst) in frame.instances.enumerated() {
+            if inst.params.y == KIND_LAYER {
+                layerOpacityStack.append(layerOpacity)
+                layerOpacity *= inst.fill.w
+            } else if inst.params.y == KIND_LAYER_END {
+                layerOpacity = layerOpacityStack.popLast() ?? 1.0
+            } else if inst.params.y == KIND_EFFECT {
+                let mark = idx < frame.marks.count && frame.marks[idx] != 0
+                    ? frame.marks[idx]
+                    : (inst.effectMarkValue() ?? 0)
+                #if canImport(Metal)
+                sites.append(EffectSite(
+                    index: UInt32(idx),
+                    instance: inst,
+                    mark: mark,
+                    data: inst.uv,
+                    scale: inst.params.w,
+                    pixelFormat: .bgra8Unorm,
+                    origin: .zero,
+                    pixelSize: (frame.width, frame.height),
+                    inLayer: !layerOpacityStack.isEmpty,
+                    opacity: layerOpacity * inst.fill.w,
+                    turn: 0.0,
+                    srgbBlend: frame.srgbBlend,
+                    backdrop: nil,
+                    fadeStops: frame.fadeStops
+                ))
+                #else
+                sites.append(EffectSite(
+                    index: UInt32(idx),
+                    instance: inst,
+                    mark: mark,
+                    data: inst.uv,
+                    scale: inst.params.w,
+                    origin: .zero,
+                    pixelSize: (frame.width, frame.height),
+                    inLayer: !layerOpacityStack.isEmpty,
+                    opacity: layerOpacity * inst.fill.w,
+                    turn: 0.0,
+                    srgbBlend: frame.srgbBlend,
+                    fadeStops: frame.fadeStops
+                ))
+                #endif
+            }
+        }
+        return sites
+    }
+
+    /// Returns the native system material regions collected for a built `RenderFrame` (`Runtime::system_materials`, `#2273`).
+    public func systemMaterials(in frame: RenderFrame) -> MaterialFrame {
+        MaterialFrame(draws: frame.materials, scale: max(pixelScale, 0.5))
+    }
+
+    /// Returns the packed piecewise-linear `ScrollFade::stops` uniform for `frame` (`#1329`).
+    public func fadeStops(in frame: RenderFrame) -> SIMD2<Float> {
+        frame.fadeStops
     }
 }

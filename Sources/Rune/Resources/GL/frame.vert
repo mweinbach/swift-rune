@@ -31,6 +31,7 @@ void main() {
     vRadii = aRadii;
     vFill = aFill;
     vBorder = aBorder;
+    vParams = aParams;
     vUV = aUV;
     float kind = aParams.y;
 #ifdef RUNE_FRAME_SPRINGS
@@ -39,11 +40,29 @@ void main() {
         vec2 offset = vec2(sampleSpringTrack(node * 9), sampleSpringTrack(node * 9 + 3));
         float alpha = clamp(sampleSpringTrack(node * 9 + 6), 0.0, 1.0);
         vRect.xy += offset;
-        vFill *= alpha;
-        if (kind != 7.0) vBorder *= alpha;
-        if (kind == 4.0) vUV *= alpha;
-        if (kind == 5.0 || kind == 6.0) vRadii += offset.xyxy;
-        if (kind == 6.0) vUV.xy += offset;
+        if (!(kind > 8.5 && kind < 9.5) && !(kind > 11.5 && kind < 12.5)) {
+            vFill *= alpha;
+        }
+        if (kind < 0.5) {
+            vBorder *= alpha;
+            vParams.w *= alpha;
+        } else if (kind > 3.5 && kind < 4.5) {
+            vBorder *= alpha;
+            vUV *= alpha;
+            vParams.w *= alpha;
+        } else if (kind > 9.5 && kind < 11.5) {
+            vBorder *= alpha;
+        }
+        if (kind > 1.5 && kind < 2.5 && vRadii.w > 0.0) {
+            vRadii.xy += offset;
+        }
+        if (kind > 4.5 && kind < 6.5) {
+            vRadii += offset.xyxy;
+            if (kind > 5.5) vUV.xy += offset;
+        }
+        if (kind > 6.5 && kind < 7.5 && vParams.w > 1.5) {
+            vBorder.xy += offset;
+        }
     }
 #endif
     float grow = 1.0 + aParams.z * 2.0;
@@ -71,7 +90,6 @@ void main() {
     // Sampling uses GL row zero for the first atlas row, as glTex(Sub)Image2D does.
     if (uAtlasFill != 0) gl_Position.y = -gl_Position.y;
 #endif
-    vParams = aParams;
     vClip = aClip;
     vFade = aFade;
 }

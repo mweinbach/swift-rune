@@ -187,6 +187,7 @@ public struct CpuBootScene: Sendable {
     public var atlasResets: Int
     internal var glyphGeneration: UInt64?
     public var half: HalfRounding
+    public var fadeStops: SIMD2<Float>
 
     public init(
         instances: [RenderInstance],
@@ -203,7 +204,8 @@ public struct CpuBootScene: Sendable {
         smoothing: FontSmoothing? = nil,
         outlines: OutlineStore? = nil,
         atlasResets: Int = 0,
-        half: HalfRounding = .towardZero
+        half: HalfRounding = .towardZero,
+        fadeStops: SIMD2<Float> = .zero
     ) {
         self.instances = instances
         self.glyphPages = glyphPages
@@ -220,6 +222,17 @@ public struct CpuBootScene: Sendable {
         self.outlines = outlines
         self.atlasResets = atlasResets
         self.half = half
+        self.fadeStops = fadeStops
+    }
+
+    /// Sub-scene sharing atlases and stops for prerendering a 90°-turned layer (`Scene::part`, `#2213`).
+    public func part(instances: [RenderInstance], size: (Int, Int)) -> CpuBootScene {
+        var copy = self
+        copy.instances = instances
+        copy.size = size
+        copy.clear = .zero
+        copy.lcd = false
+        return copy
     }
 
     /// Adapts a `RenderFrame` for CPU fallback rasterization.
@@ -257,7 +270,8 @@ public struct CpuBootScene: Sendable {
             smoothing: smoothing,
             outlines: outlines ?? frame.outlines?.makeStore(),
             atlasResets: atlasResets,
-            half: half
+            half: half,
+            fadeStops: frame.fadeStops
         )
         if outlines == nil { frameOutlineVersion = frame.outlines.map(OutlineVersion.init) }
         self.glyphGeneration = frame.glyphGeneration
@@ -284,7 +298,7 @@ public struct CpuBootScene: Sendable {
             if k == KIND_LAYER && inst.params.z != 0.0 {
                 return .filteredLayer
             }
-            if k == KIND_LAYER && inst.border.y != 0.0 {
+            if k == KIND_LAYER && inst.border.y != 0.0 && CpuBootBin.quarterTurn(inst) == nil {
                 return .rotatedLayer
             }
             if k == KIND_LAYER {

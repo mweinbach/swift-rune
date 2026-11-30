@@ -7,7 +7,7 @@
 struct RuneGLProduction {
     const RuneGLAPI *gl;
     GLuint program, vao;
-    GLint viewport, origin, srgb_blend, in_layer;
+    GLint viewport, origin, srgb_blend, in_layer, fade_stops;
     GLint spring_first, spring_time, atlas_fill;
 };
 
@@ -31,6 +31,7 @@ RuneGLProduction *rune_production_create(const RuneGLAPI *gl, int es, int varian
     p->origin = gl->GetUniformLocation(p->program, "uOrigin");
     p->srgb_blend = gl->GetUniformLocation(p->program, "uSRGBBlend");
     p->in_layer = gl->GetUniformLocation(p->program, "uInLayer");
+    p->fade_stops = gl->GetUniformLocation(p->program, "uFadeStops");
     GLint glyph = gl->GetUniformLocation(p->program, "uGlyphAtlas");
     GLint image = gl->GetUniformLocation(p->program, "uImageAtlas");
     const int mask_fill = variant == RUNE_GL_MASK_FILL;
@@ -84,7 +85,8 @@ void rune_production_destroy(RuneGLProduction *p) {
 
 void rune_production_batch(RuneGLProduction *p, GLuint buffer, int width, int height,
                            int origin_x, int origin_y, size_t first, size_t count,
-                           int srgb_blend, int in_layer, int atlas_fill, const RuneGLFrameSprings *springs) {
+                           int srgb_blend, int in_layer, int atlas_fill, const float fade_stops[2],
+                           const RuneGLFrameSprings *springs) {
     if (!count) return;
     const RuneGLAPI *gl = p->gl;
     gl->UseProgram(p->program);
@@ -102,6 +104,7 @@ void rune_production_batch(RuneGLProduction *p, GLuint buffer, int width, int he
     gl->Uniform2f(p->origin, (float)origin_x, (float)origin_y);
     gl->Uniform1i(p->srgb_blend, srgb_blend);
     gl->Uniform1i(p->in_layer, in_layer);
+    if (p->fade_stops >= 0) gl->Uniform2f(p->fade_stops, fade_stops ? fade_stops[0] : 0.0f, fade_stops ? fade_stops[1] : 0.0f);
     if (p->atlas_fill >= 0) gl->Uniform1i(p->atlas_fill, atlas_fill);
     if (p->spring_first >= 0) {
         int active = springs->tracks && springs->ids;

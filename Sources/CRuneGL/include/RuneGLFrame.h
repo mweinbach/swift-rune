@@ -55,6 +55,9 @@ int rune_gl_last_frame_damage(const RuneGL *renderer);
 void rune_gl_frame_springs(RuneGL *renderer, uint32_t tracks, uint32_t ids,
                            float seconds, float fraction);
 
+/* Set packed piecewise-linear ScrollFade::stops uniforms (f32 bit-casts of two u32s). */
+void rune_gl_frame_fade_stops(RuneGL *renderer, float lo, float hi);
+
 /* Select R8 glyph (channels=1) or RGBA image (channels=4) slots. Page zero uses the
  * regular render arguments. Missing glyphs use the base glyph texture, missing images
  * sample transparent. Each call requires a current, idle device. */
