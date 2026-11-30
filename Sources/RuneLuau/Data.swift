@@ -14,6 +14,9 @@ public enum LuauData: Sendable, Equatable {
     case map([String: LuauData])
 
     private static let maxDepth = 64
+    /// Most values one `LuauData` conversion visits across all nested tables; a cyclic or shared-DAG
+    /// table stops as `nil` once this budget is spent instead of expanding exponentially (`data::MAX_VALUES`).
+    internal static let maxValues = 65_536
     private static let maxSafeInteger: Double = 9_007_199_254_740_991.0
 
     public var asDouble: Double? {
@@ -105,6 +108,13 @@ public enum LuauData: Sendable, Equatable {
     }
 
     public static func fromLuau(_ value: LuauValue, depth: Int = 0) -> LuauData {
+        var budget = maxValues
+        return fromLuau(value, depth: depth, budget: &budget)
+    }
+
+    internal static func fromLuau(_ value: LuauValue, depth: Int = 0, budget: inout Int) -> LuauData {
+        guard budget > 0 else { return .nil }
+        budget -= 1
         switch value {
         case .bool(let b): return .bool(b)
         case .number(let n):
@@ -117,11 +127,17 @@ public enum LuauData: Sendable, Equatable {
         case .table(let t) where depth < maxDepth:
             let len = t.rawLength
             if len > 0 {
-                let items = (1...len).map { fromLuau(t.rawGet($0), depth: depth + 1) }
+                var items: [LuauData] = []
+                items.reserveCapacity(min(len, budget))
+                for i in 1...len {
+                    if budget == 0 { break }
+                    items.append(fromLuau(t.rawGet(i), depth: depth + 1, budget: &budget))
+                }
                 return .list(items)
             }
             var map: [String: LuauData] = [:]
             for hk in t.hashOrder {
+                if budget == 0 { break }
                 guard let v = t.hash[hk], !v.isNil else { continue }
                 let keyStr: String? = switch hk {
                 case .string(let s): s
@@ -129,7 +145,9 @@ public enum LuauData: Sendable, Equatable {
                 default: nil
                 }
                 if let keyStr {
-                    map[keyStr] = fromLuau(v, depth: depth + 1)
+                    map[keyStr] = fromLuau(v, depth: depth + 1, budget: &budget)
+                } else {
+                    budget -= 1
                 }
             }
             return .map(map)

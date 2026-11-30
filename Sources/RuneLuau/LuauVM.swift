@@ -227,7 +227,13 @@ public final class LuauVM: @unchecked Sendable {
 
     private func runLoop(thread: LuauThread, stopAtFrameDepth: Int) throws -> LuauExecutionResult {
         while thread.frames.count > stopAtFrameDepth {
-            try watchdog.tick()
+            try watchdog.tick(location: {
+                let frame = thread.frames[thread.frames.count - 1]
+                let proto = frame.closure.proto
+                let src = proto.sourceName.hasPrefix("=") ? String(proto.sourceName.dropFirst()) : proto.sourceName
+                let line = frame.pc < proto.code.count ? proto.code[frame.pc].line : (proto.code.last?.line ?? 0)
+                return "\(src):\(line)"
+            })
 
             let frame = thread.frames[thread.frames.count - 1]
             let proto = frame.closure.proto

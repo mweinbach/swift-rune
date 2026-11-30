@@ -23,6 +23,11 @@ internal final class LuauTaskScheduler: @unchecked Sendable {
     private struct TimerEntry {
         let at: Double
         let seq: UInt64
+
+        @inline(__always)
+        static func precedes(_ a: TimerEntry, _ b: TimerEntry) -> Bool {
+            a.at < b.at || (a.at == b.at && a.seq < b.seq)
+        }
     }
 
     var clock: Double
@@ -54,16 +59,70 @@ internal final class LuauTaskScheduler: @unchecked Sendable {
         return clock + secs
     }
 
-    func park(thread: LuauThread, at: Double, args: [LuauValue]?) {
+    private func heapPush(_ entry: TimerEntry) {
+        timers.append(entry)
+        var i = timers.count - 1
+        while i > 0 {
+            let parent = (i - 1) >> 1
+            if TimerEntry.precedes(timers[i], timers[parent]) {
+                timers.swapAt(i, parent)
+                i = parent
+            } else {
+                break
+            }
+        }
+    }
+
+    private func siftDown(from start: Int) {
+        let count = timers.count
+        var i = start
+        while true {
+            let left = (i << 1) + 1
+            if left >= count { break }
+            let right = left + 1
+            var smallest = left
+            if right < count && TimerEntry.precedes(timers[right], timers[left]) {
+                smallest = right
+            }
+            if TimerEntry.precedes(timers[smallest], timers[i]) {
+                timers.swapAt(i, smallest)
+                i = smallest
+            } else {
+                break
+            }
+        }
+    }
+
+    private func heapPop() -> TimerEntry? {
+        guard !timers.isEmpty else { return nil }
+        let top = timers[0]
+        let last = timers.removeLast()
+        if !timers.isEmpty {
+            timers[0] = last
+            siftDown(from: 0)
+        }
+        return top
+    }
+
+    private func heapifyTimers() {
+        guard timers.count > 1 else { return }
+        for i in stride(from: (timers.count >> 1) - 1, through: 0, by: -1) {
+            siftDown(from: i)
+        }
+    }
+
+    func park(thread: LuauThread, at: Double, since: Double? = nil, args: [LuauValue]?) {
         nextSeq += 1
         let seq = nextSeq
-        let since = now
-        byThread[ObjectIdentifier(thread)] = seq
-        parked[seq] = ParkedTask(thread: thread, since: since, args: args)
-        let entry = TimerEntry(at: at, seq: seq)
-        // Maintain ascending (at, seq) order matching BinaryHeap<Reverse<Due>>.
-        let idx = timers.firstIndex { $0.at > at || ($0.at == at && $0.seq > seq) } ?? timers.count
-        timers.insert(entry, at: idx)
+        let parkedSince = since ?? now
+        let tid = ObjectIdentifier(thread)
+        // A thread waits on one deadline: a new one replaces the old, so cancel stops it.
+        if let old = byThread.updateValue(seq, forKey: tid) {
+            parked.removeValue(forKey: old)
+        }
+        parked[seq] = ParkedTask(thread: thread, since: parkedSince, args: args)
+        heapPush(TimerEntry(at: at, seq: seq))
+        maybeCompactTimers()
         changed = true
     }
 
@@ -71,20 +130,46 @@ internal final class LuauTaskScheduler: @unchecked Sendable {
         let tid = ObjectIdentifier(thread)
         if let seq = byThread.removeValue(forKey: tid) {
             parked.removeValue(forKey: seq)
+            maybeCompactTimers()
         }
-        defers.removeAll { $0.0 === thread }
-        jobs = jobs.filter { $0.value !== thread }
+        if !defers.isEmpty {
+            defers.removeAll { $0.0 === thread }
+        }
+        if !jobs.isEmpty {
+            var removeKeys: [UInt64] = []
+            for (k, v) in jobs where v === thread {
+                removeKeys.append(k)
+            }
+            for k in removeKeys {
+                jobs.removeValue(forKey: k)
+            }
+        }
+    }
+
+    /// Rebuilds `timers` without cancelled/replaced entries once stale entries outnumber live
+    /// ones, keeping heap size O(live) even when stale timers sit behind an earlier live deadline.
+    private func maybeCompactTimers() {
+        let live = parked.count
+        let limit = live.multipliedReportingOverflow(by: 2).partialValue.addingReportingOverflow(64).partialValue
+        if timers.count > limit {
+            timers.removeAll { parked[$0.seq] == nil }
+            heapifyTimers()
+            let capLimit = timers.count.multipliedReportingOverflow(by: 4).partialValue.addingReportingOverflow(128).partialValue
+            if timers.capacity > capLimit {
+                timers = Array(timers)
+                timers.reserveCapacity(timers.count * 2 + 64)
+            }
+        }
     }
 
     func nextDeadline() -> Double? {
-        var best: Double? = nil
-        timers.removeAll { parked[$0.seq] == nil }
-        for t in timers {
-            if best == nil || t.at < best! {
-                best = t.at
+        while let first = timers.first {
+            if parked[first.seq] != nil {
+                return first.at
             }
+            _ = heapPop()
         }
-        return best
+        return nil
     }
 
     var hasDefers: Bool { !defers.isEmpty }
@@ -98,6 +183,9 @@ internal final class LuauTaskScheduler: @unchecked Sendable {
     func waitFor(_ deadline: Double?) -> Double? {
         deadline.map { max(0.0, $0 - now) }
     }
+
+    internal var timerHeapCount: Int { timers.count }
+    internal var parkedCount: Int { parked.count }
 
     // MARK: - Installation & Execution
 
@@ -141,9 +229,12 @@ internal final class LuauTaskScheduler: @unchecked Sendable {
             guard args.count >= 2 else {
                 throw LuauRuntimeError(value: .string("task.delay needs seconds and a function"))
             }
-            let secs = max(0.0, args[0].coercedNumber ?? 0.0)
+            let rawSecs = args[0].coercedNumber ?? 0.0
+            let secs = (rawSecs.isNaN || rawSecs < 0.0) ? 0.0 : rawSecs
             let th = try threadOf(args[1], in: vm, name: "task.delay")
-            sched.park(thread: th, at: sched.now + secs, args: Array(args.dropFirst(2)))
+            let now = sched.now
+            let extra: [LuauValue] = args.count > 2 ? Array(args.dropFirst(2)) : []
+            sched.park(thread: th, at: now + secs, since: now, args: extra)
             return .values([.thread(th)])
         }))
 
@@ -210,7 +301,8 @@ internal final class LuauTaskScheduler: @unchecked Sendable {
             return
         }
         // `task.wait(seconds)` or a bare `coroutine.yield()` in a task resumes next frame.
-        let wait = (tokenKind == .wait) ? max(0.0, arg ?? 0.0) : 0.0
+        let rawWait = (tokenKind == .wait) ? (arg ?? 0.0) : 0.0
+        let wait = (rawWait.isNaN || rawWait < 0.0) ? 0.0 : rawWait
         park(thread: thread, at: now + wait, args: nil)
     }
 
@@ -224,21 +316,16 @@ internal final class LuauTaskScheduler: @unchecked Sendable {
             }
         }
 
-        // `timers` is sorted by ascending (at, seq).
+        // `timers` is a min-heap ordered by ascending (at, seq).
         var due: [ParkedTask] = []
-        var remaining: [TimerEntry] = []
-        remaining.reserveCapacity(timers.count)
-        for entry in timers {
-            if entry.at <= now {
-                if let p = parked.removeValue(forKey: entry.seq) {
-                    byThread.removeValue(forKey: ObjectIdentifier(p.thread))
-                    due.append(p)
-                }
-            } else {
-                remaining.append(entry)
+        while let top = timers.first, top.at <= now {
+            _ = heapPop()
+            if let p = parked.removeValue(forKey: top.seq) {
+                byThread.removeValue(forKey: ObjectIdentifier(p.thread))
+                due.append(p)
             }
         }
-        timers = remaining
+        maybeCompactTimers()
 
         var resumed = doneJobs.count + due.count
         for (th, data) in doneJobs {

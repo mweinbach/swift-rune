@@ -306,10 +306,9 @@ public final class LuauTable: @unchecked Sendable {
                 hashOrder.removeAll { $0 == hk }
             }
         } else {
-            if hash[hk] == nil {
+            if hash.updateValue(value, forKey: hk) == nil {
                 hashOrder.append(hk)
             }
-            hash[hk] = value
             switch key {
             case .table, .closure, .nativeFunction, .thread, .userdata:
                 keyObjects[hk] = key

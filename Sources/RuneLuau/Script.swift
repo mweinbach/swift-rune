@@ -130,6 +130,8 @@ public struct ScriptOptions: @unchecked Sendable {
     public func node(_ n: HostNode) -> ScriptOptions {
         var copy = self; copy.nodes.append(n); return copy
     }
+    /// The most of its thread's CPU time one entry into the VM may use before the watchdog stops it
+    /// (250 ms); waiting for a CPU or on a host call isn't charged, and 20 budgets of wall time bound it.
     public func timeLimit(_ limit: Duration) -> ScriptOptions {
         var copy = self; copy.timeLimit = limit; return copy
     }
@@ -174,11 +176,15 @@ public final class Script: @unchecked Sendable {
     private var failedError: ScriptError?
     public private(set) var version: UInt64 = 1
     private var salt: UInt64 = 1
+    private var dark: Bool = true
+    private var reducedMotionFlag: Bool = false
+    private var forceReducedMotion: Bool = false
     private var clock: Double = 0.0
     private var nextDeadline: Double = .infinity
     private var _metrics = ScriptMetrics()
     private var logLines: [LogLine] = []
     private let shared = SharedScriptState()
+    private var scrollState = LuauScrollState()
     private var prewarmedBase: (vm: LuauVM, vmID: UInt64, sched: LuauTaskScheduler, signals: SignalRegistry, fireFn: LuauValue)?
     private var warnedMessages: Set<String> = []
     private var rowKeyCaches: [String: (ver: UInt64, map: [Int: String])] = [:]
@@ -207,6 +213,83 @@ public final class Script: @unchecked Sendable {
         shared.setWaker(waker)
     }
 
+    /// Forces reduced motion for this script regardless of the window's `Cx.isReducedMotion()`.
+    ///
+    /// While `on` is `true`, surfaces, `view.reducedMotion`, host nodes (`NodeArgs.reducedMotion`),
+    /// and transition props (`enter`, `exit` other than `none`, and `layout`) render as if reduced
+    /// motion were on, whatever the window reports. Setting it back to `false` follows the window
+    /// again. When the effective reduced-motion state changes, every memo rebuilds on the next render.
+    public func setReducedMotion(_ on: Bool) {
+        let prev = effectiveReducedMotion
+        let old = forceReducedMotion
+        forceReducedMotion = on
+        if old != on && effectiveReducedMotion != prev {
+            salt &+= 1
+        }
+    }
+
+    /// Whether the host has forced reduced motion for this script via `setReducedMotion(_:)`.
+    public func reducedMotion() -> Bool {
+        forceReducedMotion
+    }
+
+    internal var effectiveReducedMotion: Bool {
+        reducedMotionFlag || forceReducedMotion
+    }
+
+    internal var schedulerStats: (timerHeap: Int, parked: Int)? {
+        guard let sched else { return nil }
+        return (sched.timerHeapCount, sched.parkedCount)
+    }
+
+    internal func bumpSalt() {
+        salt &+= 1
+    }
+
+    /// Enqueues a scroll report for `path` when `(offset, max)` differs from the last delivered
+    /// snapshot, coalescing multiple moves per viewport before the next `poll`.
+    internal func queueScroll(
+        path: String,
+        fn: LuauValue,
+        vmID: UInt64,
+        key: String?,
+        at pos: ScrollPos
+    ) {
+        guard vm != nil, self.vmID == vmID else { return }
+        if scrollState.queue(path: path, fn: fn, vmID: vmID, key: key, pos: pos) {
+            shared.wake()
+        }
+    }
+
+    private func deliverScroll(pending: [(String, LuauPendingScroll)], tx: inout Tx) -> Bool {
+        var delivered = false
+        for (path, item) in pending {
+            guard item.vmID == self.vmID else { continue }
+            scrollState.recordLast(path: path, snap: item.snap)
+            let ev = LuauTable()
+            ev.rawSet("kind", value: .string("scroll"))
+            if let key = item.key {
+                ev.rawSet("key", value: .string(key))
+            }
+            ev.rawSet("x", value: .number(Double(item.pos.offset.x)))
+            ev.rawSet("y", value: .number(Double(item.pos.offset.y)))
+            ev.rawSet("maxX", value: .number(Double(item.pos.max.x)))
+            ev.rawSet("maxY", value: .number(Double(item.pos.max.y)))
+            let fy: Double
+            if item.pos.max.y > 0.0 && item.pos.offset.y.isFinite {
+                fy = min(max(Double(item.pos.offset.y / item.pos.max.y), 0.0), 1.0)
+            } else {
+                fy = 0.0
+            }
+            ev.rawSet("fy", value: .number(fy))
+            enter(tx: &tx) {
+                try callHandlerIfCurrent(vmID: item.vmID, fn: item.fn, arg: .table(ev))
+            }
+            delivered = true
+        }
+        return delivered
+    }
+
     public var error: ScriptError? { failedError }
     public var log: [LogLine] { logLines }
     public var metrics: ScriptMetrics { _metrics }
@@ -223,11 +306,10 @@ public final class Script: @unchecked Sendable {
         vm?.collectGarbage()
     }
 
-    /// Runs due tasks, timers, host async completions, and folder-watch reloads.
+    /// Runs due tasks, timers, host async completions, coalesced scroll events, and folder-watch reloads.
     @discardableResult
     public func poll(now: Double, tx: inout Tx) -> Bool {
         clock = now
-        sched?.setClock(now)
         var reloaded = false
         if let watcher {
             let (saving, ready) = watcher.takeReady()
@@ -254,18 +336,34 @@ public final class Script: @unchecked Sendable {
         }
 
         let arrived = shared.takeDirty()
-        if !arrived && now < nextDeadline {
+        let pendingScroll = scrollState.takePending()
+        let taskDue = arrived || now >= nextDeadline
+        if !taskDue && pendingScroll.isEmpty {
+            sched?.setClock(now)
             return reloaded
         }
         guard let vm, let sched else { return reloaded }
-        let resumed = runTimed {
-            sched.poll(vm: vm, now: now)
+        let scrolled: Bool
+        if pendingScroll.isEmpty {
+            scrolled = false
+        } else {
+            sched.setClock(now)
+            scrolled = deliverScroll(pending: pendingScroll, tx: &tx)
         }
-        settle(tx: &tx, hasTx: true, bumpVersion: true)
-        if resumed == 0 {
-            version &-= 1
+        let resumed: Int
+        if taskDue {
+            let ran = runTimed {
+                sched.poll(vm: vm, now: now)
+            }
+            settle(tx: &tx, hasTx: true, bumpVersion: true)
+            if ran == 0 {
+                version &-= 1
+            }
+            resumed = ran
+        } else {
+            resumed = 0
         }
-        return reloaded || resumed > 0
+        return reloaded || scrolled || resumed > 0
     }
 
     /// Renders the `render` surface of the script, memoized on `version`.
@@ -276,10 +374,14 @@ public final class Script: @unchecked Sendable {
     /// Renders a named surface `name(view)` from the script's exported table.
     public func surface<State>(_ cx: Cx<State>, name: String) -> El<State> {
         let dark = cx.systemDark
+        self.dark = dark
+        self.reducedMotionFlag = cx.isReducedMotion()
+        let reduced = effectiveReducedMotion
+        let envSalt = LuauUIBridge.mixSalt(salt, dark: dark, reducedMotion: reduced)
         let id = "\(prefix)\(name)"
         if MemoScope.activeCacheObject != nil {
-            return Rune.memo(id, deps: mix(version, salt)) {
-                renderUncached(name: name, dark: dark, State.self).key(id)
+            return Rune.memo(id, deps: mix(version, envSalt)) {
+                renderUncachedInternal(name: name, dark: dark, reducedMotion: reduced, State.self).key(id)
             }
         }
         let tracked = trackedScrollKeysBySurface[name] ?? []
@@ -293,12 +395,13 @@ public final class Script: @unchecked Sendable {
             scrollHasher.combine(off.y.bitPattern)
         }
         let scrollDep = UInt64(bitPattern: Int64(scrollHasher.finalize()))
-        let deps = mix(mix(version, salt), scrollDep)
+        let deps = mix(mix(version, envSalt), scrollDep)
         let viewport = cx.viewport
         return Rune.memo(id, deps: deps) {
-            renderUncached(
+            renderUncachedInternal(
                 name: name,
                 dark: dark,
+                reducedMotion: reduced,
                 viewport: viewport,
                 scrollLookup: { cx.scrollOffset(of: $0) },
                 State.self
@@ -310,6 +413,25 @@ public final class Script: @unchecked Sendable {
     public func renderUncached<State>(
         name: String,
         dark: Bool,
+        viewport: Vec2 = .zero,
+        scrollLookup: ((String) -> Vec2)? = nil,
+        _ type: State.Type = State.self
+    ) -> El<State> {
+        self.dark = dark
+        return renderUncachedInternal(
+            name: name,
+            dark: dark,
+            reducedMotion: effectiveReducedMotion,
+            viewport: viewport,
+            scrollLookup: scrollLookup,
+            type
+        )
+    }
+
+    private func renderUncachedInternal<State>(
+        name: String,
+        dark: Bool,
+        reducedMotion: Bool,
         viewport: Vec2 = .zero,
         scrollLookup: ((String) -> Vec2)? = nil,
         _ type: State.Type = State.self
@@ -340,6 +462,7 @@ public final class Script: @unchecked Sendable {
             salt: salt,
             version: version,
             dark: dark,
+            reducedMotion: reducedMotion,
             viewport: viewport,
             scrollLookup: scrollLookup,
             palette: options.palette,
@@ -382,6 +505,95 @@ public final class Script: @unchecked Sendable {
         }
     }
 
+    /// Renders `fn(view, args...)` once, outside any memo, throwing `ScriptError` instead of
+    /// returning an error card (`Script::try_render_fn`).
+    public func tryRenderFn<State>(
+        dark: Bool,
+        fn: LuauValue,
+        args: [LuauValue] = [],
+        viewport: Vec2 = .zero,
+        scrollLookup: ((String) -> Vec2)? = nil,
+        _ type: State.Type = State.self
+    ) throws -> El<State> {
+        self.dark = dark
+        return try tryRenderWith(
+            dark: dark,
+            fn: fn,
+            args: args,
+            viewport: viewport,
+            scrollLookup: scrollLookup,
+            surfaceID: nil,
+            type
+        )
+    }
+
+    private func tryRenderWith<State>(
+        dark: Bool,
+        fn: LuauValue,
+        args: [LuauValue],
+        viewport: Vec2,
+        scrollLookup: ((String) -> Vec2)?,
+        surfaceID: String?,
+        _ type: State.Type
+    ) throws -> El<State> {
+        if let failedError {
+            throw failedError
+        }
+        guard let vm else {
+            throw ScriptError(kind: .missing, message: "the script isn't running")
+        }
+        let reducedMotion = effectiveReducedMotion
+        let env = UIRenderEnv(
+            script: self,
+            vmID: vmID,
+            salt: salt,
+            version: version,
+            dark: dark,
+            reducedMotion: reducedMotion,
+            viewport: viewport,
+            scrollLookup: scrollLookup,
+            palette: options.palette,
+            shadows: options.shadows,
+            baseTextStyle: options.baseTextStyle,
+            weights: options.weights,
+            prefix: prefix
+        )
+        do {
+            let el: El<State> = try LuauUIBridge.withSession(vm: vm, stateType: State.self, env: env) { viewTable in
+                try runTimed {
+                    let res = try vm.call(value: fn, args: [.table(viewTable)] + args).first ?? .nil
+                    return try LuauUIBridge.unwrapEl(res, State.self)
+                }
+            }
+            if let surfaceID {
+                trackedScrollKeysBySurface[surfaceID] = env.trackedScrollKeys
+            }
+            _metrics.renders += 1
+            if env.memoFailed {
+                salt &+= 1
+            }
+            noteSchedule()
+            return el
+        } catch let err as LuauRuntimeError {
+            let se = err.toScriptError()
+            appendLog(.error, se.message)
+            salt &+= 1
+            noteSchedule()
+            throw se
+        } catch let err as ScriptError {
+            appendLog(.error, err.message)
+            salt &+= 1
+            noteSchedule()
+            throw err
+        } catch {
+            let se = ScriptError(kind: .runtime, message: error.localizedDescription)
+            appendLog(.error, se.message)
+            salt &+= 1
+            noteSchedule()
+            throw se
+        }
+    }
+
     /// Renders a Luau callback function `(view, ...args) -> El` as a memoized surface.
     public func renderFn<State>(
         _ id: String,
@@ -394,19 +606,26 @@ public final class Script: @unchecked Sendable {
         scrollLookup: ((String) -> Vec2)? = nil
     ) -> El<State> {
         _ = state
+        self.dark = dark
         let surfaceID = "\(prefix)\(id)"
-        let tracked = trackedScrollKeysBySurface[surfaceID] ?? []
-        var scrollHasher = Hasher()
-        scrollHasher.combine(viewport.x.bitPattern)
-        scrollHasher.combine(viewport.y.bitPattern)
-        for k in tracked {
-            let off = scrollLookup?(k) ?? .zero
-            scrollHasher.combine(k)
-            scrollHasher.combine(off.x.bitPattern)
-            scrollHasher.combine(off.y.bitPattern)
+        let envSalt = LuauUIBridge.mixSalt(salt, dark: dark, reducedMotion: effectiveReducedMotion)
+        let deps: UInt64
+        if MemoScope.activeCacheObject != nil {
+            deps = mix(fnVersion, envSalt)
+        } else {
+            let tracked = trackedScrollKeysBySurface[surfaceID] ?? []
+            var scrollHasher = Hasher()
+            scrollHasher.combine(viewport.x.bitPattern)
+            scrollHasher.combine(viewport.y.bitPattern)
+            for k in tracked {
+                let off = scrollLookup?(k) ?? .zero
+                scrollHasher.combine(k)
+                scrollHasher.combine(off.x.bitPattern)
+                scrollHasher.combine(off.y.bitPattern)
+            }
+            let scrollDep = UInt64(bitPattern: Int64(scrollHasher.finalize()))
+            deps = mix(mix(fnVersion, envSalt), scrollDep)
         }
-        let scrollDep = UInt64(bitPattern: Int64(scrollHasher.finalize()))
-        let deps = mix(mix(mix(version, salt), fnVersion), scrollDep)
         let card: (String) -> El<State> = { [weak self] msg in
             let palette = self?.options.palette ?? defaultPalette()
             return LuauCard.errorCard(message: msg, palette: palette, dark: dark) { [weak self] st, tx in
@@ -417,55 +636,20 @@ public final class Script: @unchecked Sendable {
             }
         }
         return Rune.memo(surfaceID, deps: deps) {
-            if let failedError {
-                return card(failedError.message)
-            }
-            guard let vm else {
-                return card("the script isn't running")
-            }
-            let env = UIRenderEnv(
-                script: self,
-                vmID: vmID,
-                salt: salt,
-                version: version,
-                dark: dark,
-                viewport: viewport,
-                scrollLookup: scrollLookup,
-                palette: options.palette,
-                shadows: options.shadows,
-                baseTextStyle: options.baseTextStyle,
-                weights: options.weights,
-                prefix: prefix
-            )
             do {
-                let el: El<State> = try LuauUIBridge.withSession(vm: vm, stateType: State.self, env: env) { viewTable in
-                    try runTimed {
-                        let res = try vm.call(value: fn, args: [.table(viewTable)] + args).first ?? .nil
-                        return try LuauUIBridge.unwrapEl(res, State.self)
-                    }
-                }
-                trackedScrollKeysBySurface[surfaceID] = env.trackedScrollKeys
-                _metrics.renders += 1
-                if env.memoFailed {
-                    salt &+= 1
-                }
-                noteSchedule()
+                let el: El<State> = try tryRenderWith(
+                    dark: dark,
+                    fn: fn,
+                    args: args,
+                    viewport: viewport,
+                    scrollLookup: scrollLookup,
+                    surfaceID: surfaceID,
+                    State.self
+                )
                 return el.key(surfaceID)
-            } catch let err as LuauRuntimeError {
-                let se = err.toScriptError()
-                appendLog(.error, se.message)
-                salt &+= 1
-                noteSchedule()
-                return card(se.message)
             } catch let err as ScriptError {
-                appendLog(.error, err.message)
-                salt &+= 1
-                noteSchedule()
                 return card(err.message)
             } catch {
-                appendLog(.error, error.localizedDescription)
-                salt &+= 1
-                noteSchedule()
                 return card(error.localizedDescription)
             }
         }
@@ -479,7 +663,8 @@ public final class Script: @unchecked Sendable {
         fn: LuauValue,
         args: [LuauValue] = []
     ) -> El<State> {
-        renderFn(
+        self.reducedMotionFlag = cx.isReducedMotion()
+        return renderFn(
             id,
             version: fnVersion,
             dark: cx.systemDark,
@@ -875,6 +1060,7 @@ public final class Script: @unchecked Sendable {
         self.fireFn = base.fireFn
         self.failedError = nil
         self.warnedMessages.removeAll()
+        self.scrollState.clear()
         self.salt &+= 1
         var dummyTx = Tx()
         settle(tx: &dummyTx, hasTx: false, bumpVersion: true)
@@ -984,7 +1170,8 @@ public final class Script: @unchecked Sendable {
         if hasTx {
             if defers {
                 tx.wakeAfter(0.0)
-            } else if let wait {
+            } else if let wait, wait.isFinite, wait >= 0.0, wait <= 1e15 {
+                // A wait too large for a wake duration (`math.huge`, `1e30`) never comes due, so it asks for no wake.
                 tx.wakeAfter(wait)
             }
         } else if defers || (wait != nil && changed) {

@@ -56,8 +56,16 @@ struct RuneLuauParityTests {
                             onVisibleRows = function(ev)
                                 table.insert(visibleRanges, { kind = ev.kind, first = ev.first, last = ev.last })
                             end,
-                            onPress = function() end,
                         }),
+                    })
+                end,
+                badOnPressList = function(view)
+                    return ui.virtualList({
+                        key = "bad-press",
+                        count = 1,
+                        estimatedRowHeight = 20,
+                        renderRow = function(i) return ui.text("r") end,
+                        onPress = function() end,
                     })
                 end,
                 inlineList = function(view)
@@ -121,7 +129,12 @@ struct RuneLuauParityTests {
         let secondFirst = lastRange?.get("first").asInt64 ?? 0
         #expect(secondFirst > 100)
         #expect(script.metrics.rows > initialRowsMetric)
-        #expect(script.log.contains { $0.level == .warn && $0.message == "ui.virtualList takes no onPress" })
+        _ = script.surface(cx0, name: "badOnPressList")
+        #if DEBUG
+        #expect(script.log.contains { $0.level == .error && $0.message.contains("ui.virtualList: unknown prop `onPress`") })
+        #else
+        #expect(script.log.contains { $0.level == .warn && $0.message.contains("ui.virtualList: unknown prop `onPress`") })
+        #endif
 
         // Inline virtualList (`scrollY = false`) must NOT mark .scrollY()
         let inlineEl = script.surface(cx0, name: "inlineList")
@@ -376,7 +389,7 @@ struct RuneLuauParityTests {
     func preRequireAndHostNodesUnreadProps() throws {
         let hostNode = HostNode(name: "badge") { args in
             let text = args.content ?? args.string("text") ?? ""
-            return (Rune.text("[\(text)]") as El<LuauTestState>)
+            return args.onPress(Rune.text("[\(text)]") as El<LuauTestState>, "onPress")
         }
         let failingNode = HostNode(name: "broken") { _ -> El<LuauTestState> in
             throw ScriptError(kind: .runtime, message: "bad config")
@@ -560,9 +573,12 @@ struct RuneLuauParityTests {
                     end))
                 end,
                 propsCheck = function()
-                    return ui.row({ shrink = false, unknownPropOne = 1, unknownPropOne2 = 1, role = "link" }, {
+                    return ui.row({ shrink = false, role = "link" }, {
                         ui.text("hello", { wrap = false, tabular = true, selectable = true, dir = "ltr" }),
                     })
+                end,
+                unknownPropCheck = function()
+                    return ui.row({ unknownPropOne = 1, unknownPropOne2 = 1 }, {})
                 end,
                 badRole = function()
                     return ui.box({ role = "spaceship" })
@@ -599,7 +615,12 @@ struct RuneLuauParityTests {
         let helloEl = findElement(propsEl) { $0.plainText == "hello" }
         #expect(helloEl?.textStyle.wrap == .noWrap)
         #expect(helloEl?.textStyle.features == "'tnum' 1")
-        #expect(script.log.contains { $0.level == .warn && $0.message == "unknown prop unknownPropOne" })
+        _ = script.surface(cx, name: "unknownPropCheck")
+        #if DEBUG
+        #expect(script.log.contains { $0.level == .error && $0.message.contains("unknown prop `unknownPropOne`") })
+        #else
+        #expect(script.log.contains { $0.level == .warn && $0.message.contains("unknown prop `unknownPropOne`") })
+        #endif
 
         let roleErr = collectTexts(script.surface(cx, name: "badRole")).joined(separator: " ")
         #expect(roleErr.contains("unknown role spaceship"))
@@ -673,11 +694,19 @@ struct RuneLuauParityTests {
 
     @Test("propNames, view:Memo key/version validation & rekey, syntax path prefix, and math/bit32/utf8 additions")
     func propNamesViewMemoAndStdlibAdditions() throws {
-        #expect(propNames().count == 77)
+        #expect(propNames().count == 97)
         #expect(propNames().contains("menuTrigger"))
         #expect(propNames().contains("fadeOut"))
         #expect(propNames().contains("onVisibleRows"))
         #expect(propNames().contains("onMiddlePress"))
+        #expect(propNames().contains("onScroll"))
+        #expect(propNames().contains("helpOpen"))
+        #expect(propNames().contains("cursor"))
+        #expect(propNames().contains("maxLines"))
+        #expect(propNames().contains("enter"))
+        #expect(propNames().contains("exit"))
+        #expect(propNames().contains("layout"))
+        #expect(propNames().contains("dragAxis"))
 
         // onMiddlePress dispatches middle-press event with mods without firing onPress
         let midScript = Script(

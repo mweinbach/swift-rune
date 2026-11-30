@@ -6,7 +6,7 @@ public enum ErrorKind: String, Sendable, Equatable, Hashable {
     case syntax
     /// The script raised an error, or called something with the wrong arguments.
     case runtime
-    /// One entry into the VM ran past the watchdog limit (250 ms by default).
+    /// One entry into the VM used up the watchdog's budget (250 ms of the thread's CPU time by default).
     case timeout
     /// The VM reached its memory limit.
     case memory
