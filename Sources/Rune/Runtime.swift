@@ -5564,8 +5564,10 @@ public final class Runtime<State> {
             )
             if focusedPath == prevFocusedPath { syncFocusedEditLineMode() }
             syncFollows()
-            if let prevPath = prevFocusedPath, prevPath != focusedPath {
-                let prevNode = previousPaths[prevPath].map { previousNodes[$0] }.flatMap { $0.path == prevPath ? $0 : nil }
+            if prevFocusedPath != focusedPath {
+                let prevNode = prevFocusedPath.flatMap { prevPath in
+                    previousPaths[prevPath].map { previousNodes[$0] }.flatMap { $0.path == prevPath ? $0 : nil }
+                }
                 // Focus moved by the commit, not by input: `DIRTY`.
                 handleKitFocusTransition(prevNode: prevNode, newPath: focusedPath, at: now, why: CommitWhy.dirty)
             }
@@ -12173,7 +12175,8 @@ public final class Runtime<State> {
                         clicks: drag.clicks,
                         mods: mods,
                         phase: .move,
-                        screen: screenPixels(at: pos)
+                        screen: screenPixels(at: pos),
+                        direction: node.flow == .rtl ? .rtl : .ltr
                     )
                     var tx = makeTx(at: now, button: drag.button)
                     onDrag(&state, d, &tx)
@@ -12886,7 +12889,8 @@ public final class Runtime<State> {
                     clicks: clickCount,
                     mods: mods,
                     phase: .down,
-                    screen: screenPixels(at: pos)
+                    screen: screenPixels(at: pos),
+                    direction: node.flow == .rtl ? .rtl : .ltr
                 ),
                 &tx
             )
@@ -13025,7 +13029,8 @@ public final class Runtime<State> {
                             clicks: drag.clicks,
                             mods: mods,
                             phase: .move,
-                            screen: screenPixels(at: pos)
+                            screen: screenPixels(at: pos),
+                            direction: node.flow == .rtl ? .rtl : .ltr
                         )
                         var tx = makeTx(at: now, button: drag.button)
                         onDrag(&state, moveDrag, &tx)
@@ -13044,7 +13049,8 @@ public final class Runtime<State> {
                             clicks: drag.clicks,
                             mods: mods,
                             phase: .up,
-                            screen: screenPixels(at: pos)
+                            screen: screenPixels(at: pos),
+                            direction: node.flow == .rtl ? .rtl : .ltr
                         )
                         var tx = makeTx(at: now, button: drag.button)
                         onDrag(&state, upDrag, &tx)
@@ -14565,8 +14571,8 @@ public final class Runtime<State> {
             pendingFocusWhenShown = nil
             hoveredHighlightActive = false
             let matchedNode = flatNodes.first(where: { matchesAuthoredKey($0.key, fk) })
-            if let prevFp = focusedPath, matchedNode?.path != prevFp {
-                let prevNode = nodeByPath[prevFp].map { flatNodes[$0] }
+            if matchedNode?.path != focusedPath {
+                let prevNode = focusedPath.flatMap { nodeByPath[$0] }.map { flatNodes[$0] }
                 handleKitFocusTransition(prevNode: prevNode, newPath: matchedNode?.path, at: now, why: why == 0 ? CommitWhy.dirty : why)
             }
             pendingTxBlurRequested = false

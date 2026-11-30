@@ -375,7 +375,8 @@ extension Runtime {
                 size: drag.elementSize,
                 clicks: drag.clicks,
                 mods: drag.mods,
-                screen: screenPixels(at: pointerPosition)
+                screen: screenPixels(at: pointerPosition),
+                direction: flatNodes[idx].flow == .rtl ? .rtl : .ltr
             )
             let prevRepeat = slice2State.dragRepeatFiringNow
             let prevMods = slice2State.currentMods

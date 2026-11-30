@@ -238,7 +238,8 @@ extension Runtime {
                     mods: .none,
                     phase: .up,
                     isCancelled: true,
-                    screen: screenPixels(at: pt)
+                    screen: screenPixels(at: pt),
+                    direction: node.flow == .rtl ? .rtl : .ltr
                 )
                 var tx = makeTx(at: now, button: drag.button)
                 onDrag(&state, d, &tx)
