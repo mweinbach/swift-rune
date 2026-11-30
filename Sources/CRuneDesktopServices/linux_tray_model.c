@@ -71,8 +71,9 @@ GVariant *rune_tray_menu_properties(const RuneLinuxTraySpec *spec, gint id) {
     } else if (id > 0 && (guint)id <= spec->items->len) {
         RuneTrayEntry *item = g_ptr_array_index(spec->items, id-1);
         if (item->id) {
+            g_variant_builder_add(&props, "{sv}", "type", g_variant_new_string("standard"));
             g_variant_builder_add(&props, "{sv}", "label", g_variant_new_string(item->label));
-            if (!item->enabled) g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(FALSE));
+            g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(item->enabled ? TRUE : FALSE));
         } else {
             g_variant_builder_add(&props, "{sv}", "type", g_variant_new_string("separator"));
         }

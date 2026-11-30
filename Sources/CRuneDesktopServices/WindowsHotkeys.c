@@ -38,6 +38,7 @@ static UINT virtual_key(const char *name, HKL layout) {
             if (match) return MapVirtualKeyExW(first_scan[i] + (UINT)(match - rows[i]), MAPVK_VSC_TO_VK_EX, layout);
         }
     }
+    if (strcmp(name, "printscreen") == 0) return VK_SNAPSHOT;
     if (name[0] == 'f' && name[1] >= '1' && name[1] <= '9') {
         char *end;
         long number = strtol(name + 1, &end, 10);

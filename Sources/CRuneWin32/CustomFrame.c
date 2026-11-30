@@ -138,7 +138,11 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l, 
         free(frame);
         return DefSubclassProc(hwnd, message, w, l);
     }
-    if (!framed(hwnd)) return DefSubclassProc(hwnd, message, w, l);
+    if (!framed(hwnd)) {
+        if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_NCACTIVATE) return DefSubclassProc(hwnd, message, w, (LPARAM)-1);
+        return DefSubclassProc(hwnd, message, w, l);
+    }
     switch (message) {
     case WM_NCCALCSIZE: {
         if (!w) break;

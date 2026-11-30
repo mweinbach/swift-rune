@@ -54,7 +54,7 @@ static xcb_keycode_t physical_code(const char *name) {
         {"minus", KEY_MINUS}, {"equal", KEY_EQUAL}, {"comma", KEY_COMMA}, {"period", KEY_DOT},
         {"slash", KEY_SLASH}, {"semicolon", KEY_SEMICOLON}, {"quote", KEY_APOSTROPHE},
         {"bracketleft", KEY_LEFTBRACE}, {"bracketright", KEY_RIGHTBRACE}, {"backslash", KEY_BACKSLASH},
-        {"backquote", KEY_GRAVE},
+        {"backquote", KEY_GRAVE}, {"printscreen", KEY_SYSRQ},
     };
     if (!name || !name[0]) return 0;
     if (name[1] == '\0') {

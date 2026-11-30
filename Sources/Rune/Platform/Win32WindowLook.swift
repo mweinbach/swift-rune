@@ -22,6 +22,13 @@ enum Win32WindowLook: Equatable {
         if case let .covered(again, _) = self { return again }
         return nil
     }
+
+    /// Covered re-look wake deadline, guarded by whether the window is still covered
+    /// (`window/win32/look.rs::Look::deadline`) so hiding or uncovering drops stale wakes.
+    func deadline(covered: Bool) -> Double? {
+        guard covered else { return nil }
+        return deadline
+    }
 }
 
 /// Window changes received while covered still reach the compositor after a quiet period.
