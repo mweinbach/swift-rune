@@ -8853,7 +8853,7 @@ public final class Runtime<State> {
                 let ox: Float = el.isMatchedCrop ? 0.0 : (rect.width - snap.targetRect.width * k) * 0.5
                 let oy = (rect.height - snap.targetRect.height * k) * 0.5
                 childFlightCover = FlightCoverTransform(
-                    targetOrigin: Vec2(snap.targetRect.x, snap.targetRect.y),
+                    targetOrigin: Vec2(scaledRawRect.x, scaledRawRect.y),
                     presentedOrigin: Vec2(rect.x + ox, rect.y + oy),
                     scale: k
                 )
