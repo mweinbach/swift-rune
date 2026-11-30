@@ -815,6 +815,7 @@ public final class Runtime<State> {
             && !profile.oledMode && Double(scale) < 2.0 && profile.effectiveSubpixel.isStripe
         let subpixelDenied = !profile.effectiveSubpixel.isSubpixel && (
             (explicitSub == .some(.none))
+            || (explicitSub == .some(.custom))
             || profile.oledMode
             || Double(scale) >= 2.0
             || !opaqueTarget

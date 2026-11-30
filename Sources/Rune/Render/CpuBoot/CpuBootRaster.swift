@@ -1046,11 +1046,12 @@ public enum CpuBootRaster {
             channel ch: SIMD4<Float>,
             strength: Float,
             parityFlip: Bool,
+            parityFlipY: Bool = false,
             firMode: UInt32
         ) -> Float {
             let pxStep = 2.0 * hw
-            let ox = parityFlip ? -(ch.x * strength) : (ch.x * strength)
-            let oy = ch.y * strength
+            let ox = (parityFlip && !parityFlipY) ? -(ch.x * strength) : (ch.x * strength)
+            let oy = (parityFlip && parityFlipY) ? -(ch.y * strength) : (ch.y * strength)
             let sampleLocal = local + SIMD2<Float>(ox * pxStep, -oy * pxStep)
             let rx = max(ch.z, 0.05) * pxStep
             let ry = max(ch.w, 0.05) * pxStep
@@ -1190,15 +1191,19 @@ public enum CpuBootRaster {
                         let alpha = px >= segment.whole.0 && px <= segment.whole.1 ? 1 : clip.alpha(SIMD2(px, py))
                         if is2DDirect {
                             let parityFlip = geom.params.y > 0.5 && (((Int(x) + Int(y)) & 1) != 0)
+                            let parityFlipY = geom.params.z > 0.5
                             let cr = Self.outline2DChannel(store: store, record: record, hint: hint, local: local,
                                                            scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth,
-                                                           channel: geom.red, strength: strength, parityFlip: parityFlip, firMode: firMode)
+                                                           channel: geom.red, strength: strength, parityFlip: parityFlip,
+                                                           parityFlipY: parityFlipY, firMode: firMode)
                             let cg = Self.outline2DChannel(store: store, record: record, hint: hint, local: local,
                                                            scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth,
-                                                           channel: geom.green, strength: strength, parityFlip: parityFlip, firMode: firMode)
+                                                           channel: geom.green, strength: strength, parityFlip: parityFlip,
+                                                           parityFlipY: parityFlipY, firMode: firMode)
                             let cb = Self.outline2DChannel(store: store, record: record, hint: hint, local: local,
                                                            scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth,
-                                                           channel: geom.blue, strength: strength, parityFlip: parityFlip, firMode: firMode)
+                                                           channel: geom.blue, strength: strength, parityFlip: parityFlip,
+                                                           parityFlipY: parityFlipY, firMode: firMode)
                             if rgb {
                                 let c = SIMD3<Float>(cr, cg, cb)
                                 guard c.x > 0 || c.y > 0 || c.z > 0 else { continue }

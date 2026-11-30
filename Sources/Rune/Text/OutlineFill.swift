@@ -317,16 +317,21 @@ public enum OutlineCover {
         coverage mode: UInt32,
         subpixel2D: OutlineSubpixel2D,
         channel: Int,
-        checkerboardParityFlip: Bool = false
+        checkerboardParityFlip: Bool = false,
+        parityFlipVertical: Bool = false
     ) -> Float {
         let ch = subpixel2D.channel(channel)
         let s = subpixel2D.clampedStrength
         let pxStep = 2.0 * hw
         var ox = ch.x * s
+        var oy = ch.y * s
         if checkerboardParityFlip {
-            ox = -ox
+            if parityFlipVertical {
+                oy = -oy
+            } else {
+                ox = -ox
+            }
         }
-        let oy = ch.y * s
         let sampleLocal = SIMD2<Float>(local.x + ox * pxStep, local.y - oy * pxStep)
         let rx = max(ch.z, 0.05) * pxStep
         let ry = max(ch.w, 0.05) * pxStep
@@ -359,23 +364,27 @@ public enum OutlineCover {
         halfWidth hw: Float = 0.5,
         coverage mode: UInt32,
         subpixel2D: OutlineSubpixel2D,
-        checkerboardParityFlip: Bool = false
+        checkerboardParityFlip: Bool = false,
+        parityFlipVertical: Bool = false
     ) -> SIMD3<Float> {
         SIMD3<Float>(
             subpixel2DCoverage(
                 store: store, record: record, hint: hint, local: local, scale: scale, radius: r,
                 halfWidth: hw, coverage: mode, subpixel2D: subpixel2D, channel: 0,
-                checkerboardParityFlip: checkerboardParityFlip
+                checkerboardParityFlip: checkerboardParityFlip,
+                parityFlipVertical: parityFlipVertical
             ),
             subpixel2DCoverage(
                 store: store, record: record, hint: hint, local: local, scale: scale, radius: r,
                 halfWidth: hw, coverage: mode, subpixel2D: subpixel2D, channel: 1,
-                checkerboardParityFlip: checkerboardParityFlip
+                checkerboardParityFlip: checkerboardParityFlip,
+                parityFlipVertical: parityFlipVertical
             ),
             subpixel2DCoverage(
                 store: store, record: record, hint: hint, local: local, scale: scale, radius: r,
                 halfWidth: hw, coverage: mode, subpixel2D: subpixel2D, channel: 2,
-                checkerboardParityFlip: checkerboardParityFlip
+                checkerboardParityFlip: checkerboardParityFlip,
+                parityFlipVertical: parityFlipVertical
             )
         )
     }

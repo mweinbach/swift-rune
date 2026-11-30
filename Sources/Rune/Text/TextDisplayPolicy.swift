@@ -83,31 +83,62 @@ public struct SubpixelGeometryDescriptor: Sendable, Equatable, Hashable, Codable
     public var blue: SubpixelChannelGeometry
     /// True for PenTile RGGB diamond lattices where R/B alternate across `(px + py) & 1`.
     public var checkerboardParityFlip: Bool
+    /// When `checkerboardParityFlip == true`, flips `offsetY` instead of `offsetX` on odd
+    /// `(px + py) & 1` pixels (e.g. after 90°/270° clockwise rotation of a horizontal PenTile lattice).
+    public var parityFlipVertical: Bool
     /// Subpixel offset strength in `[0, 1]` (`0` collapses all channels to pixel center).
     public var subpixelStrength: Float
+
+    private enum CodingKeys: String, CodingKey {
+        case red, green, blue, checkerboardParityFlip, parityFlipVertical, subpixelStrength
+    }
 
     public init(
         red: SubpixelChannelGeometry,
         green: SubpixelChannelGeometry,
         blue: SubpixelChannelGeometry,
         checkerboardParityFlip: Bool = false,
+        parityFlipVertical: Bool = false,
         subpixelStrength: Float = 1.0
     ) {
         self.red = red
         self.green = green
         self.blue = blue
         self.checkerboardParityFlip = checkerboardParityFlip
+        self.parityFlipVertical = checkerboardParityFlip ? parityFlipVertical : false
         let clamped = subpixelStrength.isFinite ? min(1.0, max(0.0, subpixelStrength)) : 1.0
         self.subpixelStrength = clamped == 0 ? 0 : clamped
     }
 
-    /// Rotates all three channel geometries clockwise by `degrees` (`0°`, `90°`, `180°`, `270°`).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let red = try c.decode(SubpixelChannelGeometry.self, forKey: .red)
+        let green = try c.decode(SubpixelChannelGeometry.self, forKey: .green)
+        let blue = try c.decode(SubpixelChannelGeometry.self, forKey: .blue)
+        let parity = try c.decodeIfPresent(Bool.self, forKey: .checkerboardParityFlip) ?? false
+        let parityVert = try c.decodeIfPresent(Bool.self, forKey: .parityFlipVertical) ?? false
+        let strength = try c.decodeIfPresent(Float.self, forKey: .subpixelStrength) ?? 1.0
+        self.init(
+            red: red,
+            green: green,
+            blue: blue,
+            checkerboardParityFlip: parity,
+            parityFlipVertical: parityVert,
+            subpixelStrength: strength
+        )
+    }
+
+    /// Rotates all three channel geometries clockwise by `degrees` (`0°`, `90°`, `180°`, `270°`),
+    /// toggling `parityFlipVertical` on `90°`/`270°` rotations when `checkerboardParityFlip == true`.
     public func rotated(by degrees: UInt16) -> SubpixelGeometryDescriptor {
-        SubpixelGeometryDescriptor(
+        let norm = degrees % 360
+        let swapsAxis = norm == 90 || norm == 270
+        return SubpixelGeometryDescriptor(
             red: red.rotated(by: degrees),
             green: green.rotated(by: degrees),
             blue: blue.rotated(by: degrees),
             checkerboardParityFlip: checkerboardParityFlip,
+            parityFlipVertical: checkerboardParityFlip ? (swapsAxis ? !parityFlipVertical : parityFlipVertical) : false,
             subpixelStrength: subpixelStrength
         )
     }
@@ -116,12 +147,17 @@ public struct SubpixelGeometryDescriptor: Sendable, Equatable, Hashable, Codable
     /// - `g0`: `(red.offsetX, red.offsetY, red.filterRadiusX, red.filterRadiusY)`
     /// - `g1`: `(green.offsetX, green.offsetY, green.filterRadiusX, green.filterRadiusY)`
     /// - `g2`: `(blue.offsetX, blue.offsetY, blue.filterRadiusX, blue.filterRadiusY)`
-    /// - `g3`: `(subpixelStrength, checkerboardParityFlip ? 1.0 : 0.0, 0.0, 0.0)`
+    /// - `g3`: `(subpixelStrength, checkerboardParityFlip ? 1.0 : 0.0, (checkerboardParityFlip && parityFlipVertical) ? 1.0 : 0.0, 0.0)`
     public var packedUniforms: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
         let g0 = red.packed
         let g1 = green.packed
         let g2 = blue.packed
-        let g3 = SIMD4<Float>(subpixelStrength, checkerboardParityFlip ? 1.0 : 0.0, 0.0, 0.0)
+        let g3 = SIMD4<Float>(
+            subpixelStrength,
+            checkerboardParityFlip ? 1.0 : 0.0,
+            (checkerboardParityFlip && parityFlipVertical) ? 1.0 : 0.0,
+            0.0
+        )
         return (g0, g1, g2, g3)
     }
 
@@ -159,6 +195,7 @@ public struct SubpixelGeometryDescriptor: Sendable, Equatable, Hashable, Codable
         mixChannel(blue)
         mixQuantized(subpixelStrength)
         mixByte(checkerboardParityFlip ? 1 : 0)
+        mixByte((checkerboardParityFlip && parityFlipVertical) ? 1 : 0)
         return hash == 0 ? 1 : hash
     }
 

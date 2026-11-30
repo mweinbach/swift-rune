@@ -458,6 +458,7 @@ private func hashCachedLayerContent(
     size: SIMD2<Float>,
     blurPx: Float,
     srgbBlend: Bool,
+    subpixelGeometryHash: UInt32 = 0,
     glyphAtlas: GlyphAtlas,
     imageVersion: (ImageAtlasRegion) -> UInt64,
     userKey: UInt64?
@@ -469,6 +470,9 @@ private func hashCachedLayerContent(
     fnvMixFloat(&h, size.y)
     fnvMixFloat(&h, blurPx)
     fnvMix(&h, srgbBlend ? 1 : 0)
+    if subpixelGeometryHash != 0 {
+        fnvMix(&h, UInt64(subpixelGeometryHash))
+    }
     if let uk = userKey {
         fnvMix(&h, 1)
         fnvMix(&h, uk)
@@ -2401,6 +2405,9 @@ extension Runtime {
                 fnvMix(&nodePaintHash, hovered ? 1 : 0)
                 fnvMix(&nodePaintHash, pressed ? 1 : 0)
                 fnvMix(&nodePaintHash, focused ? 1 : 0)
+                if displayCtx.geometryHash != 0 {
+                    fnvMix(&nodePaintHash, UInt64(displayCtx.geometryHash))
+                }
             }
             var elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)? = nil
             if cacheEligible, var entry = elSliceRenderState.nodeCaches[nid], entry.commitGen != commitGen {
@@ -4471,6 +4478,7 @@ extension Runtime {
                             size: SIMD2<Float>(rectPx.z, rectPx.w),
                             blurPx: effBlur * scale,
                             srgbBlend: srgbBlend,
+                            subpixelGeometryHash: displayCtx.geometryHash,
                             glyphAtlas: textSystem.glyphAtlas,
                             imageVersion: imagePacker.version(at:),
                             userKey: el.runtimeExtra(RenderExtrasKey.cacheKey) as? UInt64

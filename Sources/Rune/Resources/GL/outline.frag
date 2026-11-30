@@ -285,11 +285,13 @@ float outline_rgb(uint rec, uint hint, vec2 local, float scale, float r, float h
 #endif
 
 float outline_2d_channel(uint rec, uint hint, vec2 local, float scale, float r, float hw,
-                         vec4 ch, float strength, bool parityFlip, uint firMode) {
+                         vec4 ch, float strength, bool parityFlip, bool parityFlipY, uint firMode) {
     float pxStep = 2.0 * hw;
     float ox = ch.x * strength;
-    if (parityFlip) { ox = -ox; }
     float oy = ch.y * strength;
+    if (parityFlip) {
+        if (parityFlipY) { oy = -oy; } else { ox = -ox; }
+    }
     vec2 sampleLocal = local + vec2(ox * pxStep, -oy * pxStep);
     float rx = max(ch.z, 0.05) * pxStep;
     float ry = max(ch.w, 0.05) * pxStep;
@@ -309,9 +311,10 @@ float outline_2d_rgb(uint rec, uint hint, vec2 local, float scale, float r, floa
                      vec2 screen, uint firMode, inout vec4 lcd_cov) {
     float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
     bool parityFlip = uSubpixelGeom[3].y > 0.5 && (((int(floor(screen.x)) + int(floor(screen.y))) & 1) != 0);
-    float cr = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[0], strength, parityFlip, firMode);
-    float cg = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[1], strength, parityFlip, firMode);
-    float cb = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[2], strength, parityFlip, firMode);
+    bool parityFlipY = uSubpixelGeom[3].z > 0.5;
+    float cr = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[0], strength, parityFlip, parityFlipY, firMode);
+    float cg = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[1], strength, parityFlip, parityFlipY, firMode);
+    float cb = outline_2d_channel(rec, hint, local, scale, r, hw, uSubpixelGeom[2], strength, parityFlip, parityFlipY, firMode);
 #ifdef RUNE_OUTLINE_LCD
     lcd_cov = vec4(cr, cg, cb, 1.0);
 #endif
@@ -339,7 +342,7 @@ float outline_tile(uint record, vec2 pixel) {
             vec2 local2d = vec2(logicalX - transform.x / 3.0, transform.y - pixel.y);
             vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
             float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
-            coverage = outline_2d_channel(glyph.x, glyph.y, local2d, transform.z, transform.w, 0.5, ch, strength, false, gmode - 10u);
+            coverage = outline_2d_channel(glyph.x, glyph.y, local2d, transform.z, transform.w, 0.5, ch, strength, false, false, gmode - 10u);
         } else {
             bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
             bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
@@ -380,7 +383,7 @@ float outline_glyph(vec4 rect, vec4 radii, vec4 border, vec4 params, vec4 uv, ve
         vec2 local2d = vec2(logicalX - penLogicalX, radii.y - screen.y) / z;
         vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
         float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
-        return outline_2d_channel(rec, hint, local2d, radii.z, border.z, hw, ch, strength, false, mode - 10u);
+        return outline_2d_channel(rec, hint, local2d, radii.z, border.z, hw, ch, strength, false, false, mode - 10u);
     }
     bool horiz3 = (mode == 3u || mode == 5u || mode == 6u);
     bool vert3 = (mode == 7u || mode == 8u || mode == 9u);

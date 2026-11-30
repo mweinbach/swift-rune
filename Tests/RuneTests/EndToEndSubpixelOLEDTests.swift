@@ -807,6 +807,15 @@ struct EndToEndSubpixelOLEDTests {
         #expect(cachedCustomParity.red == SIMD4<Float>(0.0, 0.15, 0.68, 0.64))
         #expect(cachedCustomParity.blue == SIMD4<Float>(0.0, 0.15, 0.68, 0.64))
 
+        // At 90° CW (`parityFlipVertical == true`), cached atlas zeroes offsetY while keeping static offsetX!
+        let pentile90Cached = pentile.rotated(by: 90).toOutlineSubpixel2D(forCachedAtlas: true)
+        #expect(pentile90Cached.red == SIMD4<Float>(0.0, 0.0, 0.65, 0.70))
+        #expect(pentile90Cached.blue == SIMD4<Float>(0.0, 0.0, 0.65, 0.70))
+        let customParity90Cached = customParityY.rotated(by: 90).toOutlineSubpixel2D(forCachedAtlas: true)
+        #expect(customParity90Cached.red == SIMD4<Float>(-0.15, 0.0, 0.64, 0.68))
+        #expect(customParity90Cached.green == SIMD4<Float>(0.10, 0.0, 0.50, 0.50))
+        #expect(customParity90Cached.blue == SIMD4<Float>(-0.15, 0.0, 0.64, 0.68))
+
         let qdCached = SubpixelGeometryDescriptor.qdOledTriangular.toOutlineSubpixel2D(forCachedAtlas: true)
         #expect(qdCached == SubpixelGeometryDescriptor.qdOledTriangular.toOutlineSubpixel2D(forCachedAtlas: false))
         #expect(qdCached.red == SubpixelGeometryDescriptor.qdOledTriangular.red.packed)
@@ -1486,6 +1495,130 @@ struct EndToEndSubpixelOLEDTests {
             #expect(chromaticStats(gpu).maxDiff == 0, "Retina 2x \(panel) Metal must be pure grayscale")
             #expect(chromaticStats(cpu).maxDiff == 0, "Retina 2x \(panel) CPU must be pure grayscale")
         }
+    }
+
+    @Test("9. Verifier regression tests: 90°/270° PenTile parity, cached layer invalidation on 2D geometry changes, and --subpixel-layout custom without descriptor")
+    @MainActor func verifierRegressionsRotatedPentileCachedLayerAndEmptyCustom() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let renderer = try MetalRenderer(device: device)
+        guard renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd else { return }
+
+        // Regression #1: End-to-end 90° and 270° rotated PenTile flips R<->B vertically across (px + py) & 1 on horizontal bars!
+        let pentileRt = Runtime<Int>(state: 0, viewport: Vec2(96, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("H=").font(TextStyle(size: 26).smoothing(.windfoilChromium)).color(.white)
+            )
+        }
+        pentileRt.clearColor = .black
+        pentileRt.srgbBlend = true
+        pentileRt.setTextDisplayPolicy(.pentile.lcdFilter(.box3))
+
+        for (deg, expectEvenBlue): (UInt16, Bool) in [(90, true), (270, false)] {
+            pentileRt.setDisplayRenderingInfo(DisplayRenderingInfo(scale: 1.0, panelTechnology: .pentileOled, rotationDegrees: deg))
+            let frame = renderer.frame(pentileRt, at: Double(deg) * 0.001)
+            #expect(frame.subpixelGeometry == SubpixelGeometryDescriptor.pentileDiamond.rotated(by: deg).toRenderSubpixelGeometry())
+            #expect(frame.subpixelGeometry.params.y == 1.0 && frame.subpixelGeometry.params.z == 1.0)
+            let glyphs = frame.instances.filter { $0.params.y == KIND_GLYPH }
+            #expect(!glyphs.isEmpty && glyphs.allSatisfy { $0.radii.w > 0 && $0.border.w == 2 && $0.uv.x == 5.0 })
+            let (gpu, _) = try renderAllBackends(frame, metal: renderer, label: "PenTile \(deg)°")
+
+            var evenBminusR = 0
+            var oddRminusB = 0
+            var evenCount = 0
+            var oddCount = 0
+            for y in 1..<(frame.height - 1) {
+                for x in 1..<(frame.width - 1) {
+                    let p = pixelAt(gpu, width: frame.width, x: x, y: y)
+                    let luma = (p.r + p.g + p.b) / 3
+                    guard luma > 15 && luma < 240 else { continue }
+                    let dx = pixelLuma(gpu, width: frame.width, x: x + 1, y: y) - pixelLuma(gpu, width: frame.width, x: x - 1, y: y)
+                    let dy = pixelLuma(gpu, width: frame.width, x: x, y: y + 1) - pixelLuma(gpu, width: frame.width, x: x, y: y - 1)
+                    if dy >= 60 && abs(dx) <= 15 {
+                        if ((x + y) & 1) == 0 {
+                            evenBminusR += (p.b - p.r)
+                            evenCount += 1
+                        } else {
+                            oddRminusB += (p.r - p.b)
+                            oddCount += 1
+                        }
+                    }
+                }
+            }
+            #expect(evenCount >= 4 && oddCount >= 4, "PenTile \(deg)° should hit top horizontal edges on both parities")
+            if expectEvenBlue {
+                #expect(evenBminusR > 40 && oddRminusB > 40, "PenTile 90° top edge should alternate B>R (even=\(evenBminusR)) / R>B (odd=\(oddRminusB))")
+            } else {
+                #expect(evenBminusR < -40 && oddRminusB < -40, "PenTile 270° top edge should invert to R>B (even=\(evenBminusR)) / B>R (odd=\(oddRminusB))")
+            }
+        }
+
+        // Regression #2: Cached layer (`El.cache()`) containing direct `uv.x == 5` 2D outlines invalidates its
+        //                content signature when rotating or mutating custom geometry filter radii!
+        let cachedRt = Runtime<Int>(state: 0, viewport: Vec2(96, 48), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                el().cache().child(
+                    text("Hg").font(TextStyle(size: 22).smoothing(.windfoilChromium)).color(.white)
+                )
+            )
+        }
+        cachedRt.clearColor = .black
+        cachedRt.srgbBlend = true
+        let customParityA = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: -0.25, offsetY: 0.0, filterRadiusX: 0.55, filterRadiusY: 0.55),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.0, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.25, offsetY: 0.0, filterRadiusX: 0.55, filterRadiusY: 0.55),
+            checkerboardParityFlip: true,
+            subpixelStrength: 0.75
+        )
+        let customParityB = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: -0.25, offsetY: 0.0, filterRadiusX: 0.85, filterRadiusY: 0.85),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.0, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.25, offsetY: 0.0, filterRadiusX: 0.85, filterRadiusY: 0.85),
+            checkerboardParityFlip: true,
+            subpixelStrength: 0.75
+        )
+        func cachedLayerSignature(in frame: RenderFrame) throws -> UInt64 {
+            let layer = try #require(frame.instances.first { $0.params.y == KIND_LAYER && $0.params.w >= 0.5 })
+            return unpackFloat4ToU64(layer.uv)
+        }
+        cachedRt.setTextDisplayPolicy(.customSubpixel(customParityA))
+        let fCacheA = renderer.frame(cachedRt, at: 0)
+        #expect(fCacheA.instances.contains { $0.params.y == KIND_GLYPH && $0.radii.w > 0 && $0.border.w == 2 && $0.uv.x == 5.0 })
+        let sigA = try cachedLayerSignature(in: fCacheA)
+
+        // Mutate filterRadiusX/Y only (RenderInstance & glyphFixups stay identical!) -> signature MUST change!
+        cachedRt.setTextDisplayPolicy(.customSubpixel(customParityB))
+        let fCacheB = renderer.frame(cachedRt, at: 0.05)
+        let sigB = try cachedLayerSignature(in: fCacheB)
+        #expect(sigB != sigA, "Mutating 2D subpixelGeometry must invalidate cached layer signature")
+
+        // Rotate 0° -> 90° -> signature MUST change!
+        cachedRt.setDisplayRenderingInfo(DisplayRenderingInfo(scale: 1.0, rotationDegrees: 90))
+        let fCacheB90 = renderer.frame(cachedRt, at: 0.10)
+        let sigB90 = try cachedLayerSignature(in: fCacheB90)
+        #expect(sigB90 != sigB && sigB90 != sigA, "Rotating 2D subpixelGeometry must invalidate cached layer signature")
+
+        // Regression #3: Explicit `--subpixel-layout custom` without `customSubpixelGeometry` downgrades cleanly
+        //                to grayscale even under `.windfoilRgb` on 1x non-OLED targets.
+        let cliCustomPolicy = try ToolingArgs.parseChecked(["--subpixel-layout", "custom"])
+            .applyingTextDisplayOverrides(to: .default)
+        let emptyCustomRt = Runtime<Int>(state: 0, viewport: Vec2(80, 40), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("Hg").font(TextStyle(size: 20).smoothing(.windfoilRgb)).color(.black)
+            )
+        }
+        emptyCustomRt.clearColor = .white
+        emptyCustomRt.srgbBlend = true
+        emptyCustomRt.setTextDisplayPolicy(cliCustomPolicy)
+        emptyCustomRt.syncTextDisplayContext()
+        #expect(emptyCustomRt.textSystem.displayContext.effectiveSubpixel(for: .windfoilRgb, dualSourceSupported: true) == .none)
+        let emptyCustomFrame = renderer.frame(emptyCustomRt, at: 0)
+        #expect(!emptyCustomFrame.requestsLCD)
+        #expect(emptyCustomFrame.subpixelGeometry == .none)
+        #expect(emptyCustomFrame.instances.filter { $0.params.y == KIND_GLYPH }.allSatisfy { $0.radii.x == 0 && $0.border.w != 2 })
+        let (emptyCustomGpu, emptyCustomCpu) = try renderAllBackends(emptyCustomFrame, metal: renderer, label: "Empty --subpixel-layout custom")
+        #expect(chromaticStats(emptyCustomGpu).maxDiff == 0)
+        #expect(chromaticStats(emptyCustomCpu).maxDiff == 0)
     }
     #endif
 }

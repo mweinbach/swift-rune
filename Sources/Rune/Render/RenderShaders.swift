@@ -1599,12 +1599,14 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
     }
 
     static inline float outline_2d_channel(uint rec, uint hint, float2 local, float scale, float r, float hw,
-                                           float4 ch, float strength, bool parityFlip, uint firMode,
+                                           float4 ch, float strength, bool parityFlip, bool parityFlipY, uint firMode,
                                            texture2d<uint> outlines) {
         float pxStep = 2.0 * hw;
         float ox = ch.x * strength;
-        if (parityFlip) { ox = -ox; }
         float oy = ch.y * strength;
+        if (parityFlip) {
+            if (parityFlipY) { oy = -oy; } else { ox = -ox; }
+        }
         float2 sampleLocal = local + float2(ox * pxStep, -oy * pxStep);
         float rx = max(ch.z, 0.05) * pxStep;
         float ry = max(ch.w, 0.05) * pxStep;
@@ -1625,9 +1627,10 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                                        texture2d<uint> outlines, thread float4 &lcd_cov) {
         float strength = clamp(geom.params.x, 0.0, 1.0);
         bool parityFlip = geom.params.y > 0.5 && (((int(floor(screen.x)) + int(floor(screen.y))) & 1) != 0);
-        float cr = outline_2d_channel(rec, hint, local, scale, r, hw, geom.red, strength, parityFlip, firMode, outlines);
-        float cg = outline_2d_channel(rec, hint, local, scale, r, hw, geom.green, strength, parityFlip, firMode, outlines);
-        float cb = outline_2d_channel(rec, hint, local, scale, r, hw, geom.blue, strength, parityFlip, firMode, outlines);
+        bool parityFlipY = geom.params.z > 0.5;
+        float cr = outline_2d_channel(rec, hint, local, scale, r, hw, geom.red, strength, parityFlip, parityFlipY, firMode, outlines);
+        float cg = outline_2d_channel(rec, hint, local, scale, r, hw, geom.green, strength, parityFlip, parityFlipY, firMode, outlines);
+        float cb = outline_2d_channel(rec, hint, local, scale, r, hw, geom.blue, strength, parityFlip, parityFlipY, firMode, outlines);
         if (OUTLINE_SUBPIXEL) {
             lcd_cov = float4(cr, cg, cb, 1.0);
         }
@@ -1657,7 +1660,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                 float4 ch = (chIdx == 0) ? geom.red : ((chIdx == 1) ? geom.green : geom.blue);
                 float strength = clamp(geom.params.x, 0.0, 1.0);
                 coverage = outline_2d_channel(glyph.x, glyph.y, local2d, placement.z, placement.w, 0.5,
-                                              ch, strength, false, gmode - 10u, outlines);
+                                              ch, strength, false, false, gmode - 10u, outlines);
             } else {
                 bool horiz3 = gmode == 3u || gmode == 5u || gmode == 6u;
                 bool vert3 = gmode == 7u || gmode == 8u || gmode == 9u;
@@ -1699,7 +1702,7 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             float2 local2d = float2(logicalX - penLogicalX, radii.y - screen.y) / z;
             float4 ch = (chIdx == 0) ? geom.red : ((chIdx == 1) ? geom.green : geom.blue);
             float strength = clamp(geom.params.x, 0.0, 1.0);
-            return outline_2d_channel(rec, hint, local2d, radii.z, border.z, hw, ch, strength, false, mode - 10u, outlines);
+            return outline_2d_channel(rec, hint, local2d, radii.z, border.z, hw, ch, strength, false, false, mode - 10u, outlines);
         }
         bool horiz3 = mode == 3u || mode == 5u || mode == 6u;
         bool vert3 = mode == 7u || mode == 8u || mode == 9u;

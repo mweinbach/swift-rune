@@ -719,11 +719,37 @@ struct TextDisplayPolicyTests {
         let sRgb270 = sRgb.rotated(by: 270)
         #expect(sRgb270.blue == SubpixelChannelGeometry(offsetX: 0.0, offsetY: -0.25, filterRadiusX: 0.52, filterRadiusY: 0.55))
 
-        // PenTile 90° rotation swaps R/B (0.70, 0.65) -> (0.65, 0.70) while keeping parity flag.
+        // PenTile 90°/270° rotation swaps R/B (0.70, 0.65) -> (0.65, 0.70) and toggles parityFlipVertical!
+        #expect(pentile.parityFlipVertical == false)
         let pentile90 = pentile.rotated(by: 90)
         #expect(pentile90.red == SubpixelChannelGeometry(offsetX: 0.0, offsetY: -0.25, filterRadiusX: 0.65, filterRadiusY: 0.70))
         #expect(pentile90.blue == SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.25, filterRadiusX: 0.65, filterRadiusY: 0.70))
         #expect(pentile90.checkerboardParityFlip == true)
+        #expect(pentile90.parityFlipVertical == true)
+        #expect(pentile90.packedUniforms.3 == SIMD4<Float>(0.75, 1.0, 1.0, 0.0))
+
+        let pentile180 = pentile.rotated(by: 180)
+        #expect(pentile180.parityFlipVertical == false)
+        #expect(pentile180.packedUniforms.3 == SIMD4<Float>(0.75, 1.0, 0.0, 0.0))
+        #expect(pentile90.rotated(by: 90) == pentile180)
+
+        let pentile270 = pentile.rotated(by: 270)
+        #expect(pentile270.red == SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.25, filterRadiusX: 0.65, filterRadiusY: 0.70))
+        #expect(pentile270.blue == SubpixelChannelGeometry(offsetX: 0.0, offsetY: -0.25, filterRadiusX: 0.65, filterRadiusY: 0.70))
+        #expect(pentile270.parityFlipVertical == true)
+        #expect(pentile270.packedUniforms.3 == SIMD4<Float>(0.75, 1.0, 1.0, 0.0))
+        #expect(pentile270.rotated(by: 90) == pentile)
+
+        // Non-parity presets always keep parityFlipVertical == false across rotations.
+        #expect(qd90.parityFlipVertical == false && qd270.parityFlipVertical == false)
+        #expect(sRgb90.parityFlipVertical == false && sRgb270.parityFlipVertical == false)
+
+        // Flipping parityFlipVertical changes stableHash32 even with identical channel descriptors.
+        let horizParitySame = SubpixelGeometryDescriptor(
+            red: pentile90.red, green: pentile90.green, blue: pentile90.blue,
+            checkerboardParityFlip: true, parityFlipVertical: false, subpixelStrength: pentile90.subpixelStrength
+        )
+        #expect(horizParitySame.stableHash32 != pentile90.stableHash32)
 
         // All 11 named presets have unique, deterministic, non-zero stableHash32 values.
         let presetLayouts: [DisplaySubpixelLayout] = [

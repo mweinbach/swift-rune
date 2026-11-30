@@ -248,7 +248,7 @@ public struct RenderGlobals: Sendable, Equatable {
 ///
 /// Each channel vector packs `(offsetX, offsetY, filterRadiusX, filterRadiusY)` in logical
 /// pixel units (`offsetX > 0` = screen right / outline `+X`, `offsetY > 0` = screen down /
-/// outline `-Y`). `params` packs `(strength, checkerboardParityFlip ? 1.0 : 0.0, 0.0, 0.0)`.
+/// outline `-Y`). `params` packs `(strength, checkerboardParityFlip ? 1.0 : 0.0, parityFlipVertical ? 1.0 : 0.0, 0.0)`.
 public struct RenderSubpixelGeometry: Sendable, Equatable, Hashable {
     public var red: SIMD4<Float>
     public var green: SIMD4<Float>

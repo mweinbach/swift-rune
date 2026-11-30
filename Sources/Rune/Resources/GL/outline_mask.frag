@@ -67,7 +67,7 @@ float mask_coverage(vec2 pixel) {
         if (is2d) {
             vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
             float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
-            coverage = outline_2d_channel(shape, 0u, local, 1.0, 0.0, 0.5, ch, strength, false, gmode - 10u);
+            coverage = outline_2d_channel(shape, 0u, local, 1.0, 0.0, 0.5, ch, strength, false, false, gmode - 10u);
         } else if (gmode == 5u || gmode == 6u) {
             coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, false, gmode == 5u ? 1u : 2u);
         } else if (gmode == 8u || gmode == 9u) {
@@ -79,7 +79,7 @@ float mask_coverage(vec2 pixel) {
         if (is2d) {
             vec4 ch = (chIdx == 0) ? uSubpixelGeom[0] : ((chIdx == 1) ? uSubpixelGeom[1] : uSubpixelGeom[2]);
             float strength = clamp(uSubpixelGeom[3].x, 0.0, 1.0);
-            coverage = outline_2d_channel(shape, hint, local, scale, radius, 0.5, ch, strength, false, gmode - 10u);
+            coverage = outline_2d_channel(shape, hint, local, scale, radius, 0.5, ch, strength, false, false, gmode - 10u);
         } else if (gmode == 5u || gmode == 6u) {
             coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, false, gmode == 5u ? 1u : 2u);
         } else if (gmode == 8u || gmode == 9u) {

@@ -383,14 +383,23 @@ extension SubpixelGeometryDescriptor {
 
     /// Converts this 2D subpixel geometry descriptor into the CPU outline rasterizer payload.
     ///
-    /// When `forCachedAtlas && checkerboardParityFlip`, horizontal `red.offsetX` / `blue.offsetX`
-    /// are zeroed while preserving `offsetY` and the sharp-Green / wider-low-pass-R/B Metamer
-    /// filter radii so a position-independent atlas mask never bakes the wrong checkerboard parity.
+    /// When `forCachedAtlas && checkerboardParityFlip`, offsets along the parity-alternating axis
+    /// (`offsetY` when `parityFlipVertical`, `offsetX` otherwise) are zeroed while preserving the
+    /// static orthogonal offset and the sharp-Green / wider-low-pass-R/B Metamer filter radii so a
+    /// position-independent atlas mask never bakes the wrong checkerboard parity.
     public func toOutlineSubpixel2D(forCachedAtlas: Bool) -> OutlineSubpixel2D {
         if forCachedAtlas && checkerboardParityFlip {
+            if parityFlipVertical {
+                return OutlineSubpixel2D(
+                    red: SIMD4<Float>(red.offsetX, 0, red.filterRadiusX, red.filterRadiusY),
+                    green: SIMD4<Float>(green.offsetX, 0, green.filterRadiusX, green.filterRadiusY),
+                    blue: SIMD4<Float>(blue.offsetX, 0, blue.filterRadiusX, blue.filterRadiusY),
+                    strength: subpixelStrength
+                )
+            }
             return OutlineSubpixel2D(
                 red: SIMD4<Float>(0, red.offsetY, red.filterRadiusX, red.filterRadiusY),
-                green: green.packed,
+                green: SIMD4<Float>(0, green.offsetY, green.filterRadiusX, green.filterRadiusY),
                 blue: SIMD4<Float>(0, blue.offsetY, blue.filterRadiusX, blue.filterRadiusY),
                 strength: subpixelStrength
             )

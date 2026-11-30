@@ -786,4 +786,121 @@ struct Subpixel2DGeometryCompositorTests {
         }
         #endif
     }
+
+    // MARK: - 8. Rotated 90°/270° PenTile Vertical Checkerboard Parity & Custom Static Offset Preservation
+
+    @Test("Rotated 90°/270° PenTile flips R/B vertically across (px + py) & 1 and customParityY preserves static orthogonal offset across Metal, GL, CPU Boot, and OutlineCover")
+    func rotatedPentileVerticalParityAndCustomStaticOffset() throws {
+        let store = OutlineStore()
+        let glyph = try Self.rectOutline(in: store, id: 60, x0: 4.5, y0: 4.5, x1: 13.5, y1: 13.5)
+
+        let pentile90Desc = SubpixelGeometryDescriptor.pentileDiamond.rotated(by: 90)
+        let pentile270Desc = SubpixelGeometryDescriptor.pentileDiamond.rotated(by: 270)
+        let geom90 = pentile90Desc.toRenderSubpixelGeometry()
+        let geom270 = pentile270Desc.toRenderSubpixelGeometry()
+        #expect(geom90.params.y == 1.0 && geom90.params.z == 1.0)
+        #expect(geom270.params.y == 1.0 && geom270.params.z == 1.0)
+
+        for height in [22, 21] {
+            let frame90 = Self.makeDirect2DFrame(
+                store: store, glyph: glyph, width: 22, height: height, pen: SIMD2(2, 20),
+                fir: 0, geometry: geom90
+            )
+            let frame270 = Self.makeDirect2DFrame(
+                store: store, glyph: glyph, width: 22, height: height, pen: SIMD2(2, 20),
+                fir: 0, geometry: geom270
+            )
+            let cpu90 = try Self.paintCPU(frame90)
+            let cpu270 = try Self.paintCPU(frame270)
+
+            // Top horizontal edge at y = 6, cols x = 10 (even: (10+6)&1 == 0) and x = 11 (odd: (11+6)&1 == 1).
+            // At 90° CW: Red=(0, -0.25 [top/outside]), Blue=(0, +0.25 [bottom/inside]), parityFlipVertical=true.
+            //   - Even pixel (10, 6): B > R.
+            //   - Odd  pixel (11, 6): oy negates -> R > B, exact R<->B swap!
+            // At 270° CW: Red=(0, +0.25), Blue=(0, -0.25) -> exact inverse of 90°!
+            let even90 = Self.pixel(cpu90, width: 22, x: 10, y: 6)
+            let odd90 = Self.pixel(cpu90, width: 22, x: 11, y: 6)
+            #expect(even90.b > even90.r + 30, "90° h=\(height) even=\(even90)")
+            #expect(odd90.r > odd90.b + 30, "90° h=\(height) odd=\(odd90)")
+            #expect(even90.r == odd90.b && even90.b == odd90.r && even90.g == odd90.g)
+
+            let even270 = Self.pixel(cpu270, width: 22, x: 10, y: 6)
+            let odd270 = Self.pixel(cpu270, width: 22, x: 11, y: 6)
+            #expect(even270.r > even270.b + 30, "270° h=\(height) even=\(even270)")
+            #expect(odd270.b > odd270.r + 30, "270° h=\(height) odd=\(odd270)")
+            #expect(even270.r == even90.b && even270.b == even90.r)
+
+            // Verify OutlineCover.subpixel2DCoverageRGB matches CPU Boot at odd/even pixels with parityFlipVertical=true.
+            let sub2D90 = pentile90Desc.toOutlineSubpixel2D(forCachedAtlas: false)
+            let covEven = OutlineCover.subpixel2DCoverageRGB(
+                store: store, record: glyph.record, local: SIMD2(8.5, 13.5), scale: 1,
+                coverage: 10, subpixel2D: sub2D90, checkerboardParityFlip: false, parityFlipVertical: true
+            )
+            let covOdd = OutlineCover.subpixel2DCoverageRGB(
+                store: store, record: glyph.record, local: SIMD2(9.5, 13.5), scale: 1,
+                coverage: 10, subpixel2D: sub2D90, checkerboardParityFlip: true, parityFlipVertical: true
+            )
+            #expect(covEven.z > covEven.x + 0.15 && covOdd.x > covOdd.z + 0.15)
+            #expect(abs(covEven.x - covOdd.z) < 1e-4 && abs(covEven.z - covOdd.x) < 1e-4)
+
+            #if canImport(Metal)
+            if let device = MTLCreateSystemDefaultDevice() {
+                let renderer = try MetalRenderer(device: device)
+                if renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd {
+                    #expect(Self.maxChannelDiff(try renderer.renderOffscreen(frame90).rgba, cpu90) <= 1, "Metal PenTile 90° h=\(height)")
+                    #expect(Self.maxChannelDiff(try renderer.renderOffscreen(frame270).rgba, cpu270) <= 1, "Metal PenTile 270° h=\(height)")
+                }
+            }
+            #endif
+
+            #if (os(macOS) || os(Linux) || os(Windows)) && canImport(CRuneOffscreenGL)
+            try withTestGLTarget { gl, capture in
+                let support = gl.prepareOutlineText(lcd: true)
+                if support.outlines && support.lcd {
+                    let gl90 = try capture(frame90.width, frame90.height) { try gl.draw(frame90) }
+                    let gl270 = try capture(frame270.width, frame270.height) { try gl.draw(frame270) }
+                    #expect(Self.maxChannelDiff(gl90.rgba, cpu90) <= 2, "GL PenTile 90° h=\(height)")
+                    #expect(Self.maxChannelDiff(gl270.rgba, cpu270) <= 2, "GL PenTile 270° h=\(height)")
+                }
+            }
+            #endif
+        }
+
+        // Custom geometry with parity on X AND static offsetY=+0.20 at 0°:
+        // At 0° (parityFlipVertical == false), top horizontal edge has R & B shifted down (+0.20 inside) > G on BOTH even AND odd pixels!
+        // At 90° (parityFlipVertical == true), static offset moves to X=-0.20 (left), while parity flips Y on horizontal edges!
+        let customParityY = SubpixelGeometryDescriptor(
+            red: SubpixelChannelGeometry(offsetX: -0.25, offsetY: 0.20, filterRadiusX: 0.60, filterRadiusY: 0.60),
+            green: SubpixelChannelGeometry(offsetX: 0.0, offsetY: 0.0, filterRadiusX: 0.50, filterRadiusY: 0.50),
+            blue: SubpixelChannelGeometry(offsetX: 0.25, offsetY: 0.20, filterRadiusX: 0.60, filterRadiusY: 0.60),
+            checkerboardParityFlip: true,
+            subpixelStrength: 0.85
+        )
+        let frameCustom0 = Self.makeDirect2DFrame(
+            store: store, glyph: glyph, width: 22, height: 22, pen: SIMD2(2, 20),
+            fir: 0, geometry: customParityY.toRenderSubpixelGeometry()
+        )
+        let cpuCustom0 = try Self.paintCPU(frameCustom0)
+        let topEven0 = Self.pixel(cpuCustom0, width: 22, x: 10, y: 6)
+        let topOdd0 = Self.pixel(cpuCustom0, width: 22, x: 11, y: 6)
+        // Static offsetY=+0.20 is preserved unflipped on BOTH even and odd columns at 0°!
+        #expect(topEven0.r > topEven0.g + 25 && topEven0.b > topEven0.g + 25)
+        #expect(topOdd0.r > topOdd0.g + 25 && topOdd0.b > topOdd0.g + 25)
+        #expect(topEven0 == topOdd0)
+
+        let frameCustom90 = Self.makeDirect2DFrame(
+            store: store, glyph: glyph, width: 22, height: 22, pen: SIMD2(2, 20),
+            fir: 0, geometry: customParityY.rotated(by: 90).toRenderSubpixelGeometry()
+        )
+        let cpuCustom90 = try Self.paintCPU(frameCustom90)
+        // Left vertical edge at x = 6, rows y = 10 & 11: rotated static offsetX = -0.20 (outside) keeps G > R, B on BOTH rows!
+        let leftEven90 = Self.pixel(cpuCustom90, width: 22, x: 6, y: 10)
+        let leftOdd90 = Self.pixel(cpuCustom90, width: 22, x: 6, y: 11)
+        #expect(leftEven90.g > leftEven90.r + 25 && leftEven90.g > leftEven90.b + 25)
+        #expect(leftOdd90.g > leftOdd90.r + 25 && leftOdd90.g > leftOdd90.b + 25)
+        // Top horizontal edge at y = 6, cols x = 10 & 11: rotated parity-flipping Y alternates B > R (even) <-> R > B (odd)!
+        let topEven90 = Self.pixel(cpuCustom90, width: 22, x: 10, y: 6)
+        let topOdd90 = Self.pixel(cpuCustom90, width: 22, x: 11, y: 6)
+        #expect(topEven90.b > topEven90.r + 25 && topOdd90.r > topOdd90.b + 25)
+    }
 }
