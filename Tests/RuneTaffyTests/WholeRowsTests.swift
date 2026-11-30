@@ -53,13 +53,18 @@ struct WholeRowsTests {
         var column = TaffyStyle(size: Size(width: .length(100.5), height: .length(100.25)),
                                 flexDirection: .column, wholeRows: true, alignItems: .flexStart)
         let percent = tree.newLeaf(TaffyStyle(size: Size(width: .auto, height: .percent(0.125))))
+        // Per upstream #1868 (`aspect.rs:328`), definite-cross `aspect_ratio` transfer synthesizes
+        // a length main size and rounds it on a `whole_rows` column (17.5 / 2 = 8.75 -> 9).
         let aspect = tree.newLeaf(TaffyStyle(size: Size(width: .length(17.5), height: .auto), aspectRatio: 2))
+        // Stretched auto-size `aspect_ratio` bypasses `flexChildAspectOverride` and stays fractional (100.5 / 2 = 50.25).
+        let stretchedAspect = tree.newLeaf(TaffyStyle(aspectRatio: 2, alignSelf: .stretch))
         let fixed = tree.newLeaf(TaffyStyle(size: Size(width: .auto, height: .length(10.5))))
-        let root = try tree.newWithChildren(column, children: [percent, aspect, fixed])
+        let root = try tree.newWithChildren(column, children: [percent, aspect, stretchedAspect, fixed])
         try tree.computeLayout(root, availableSpace: .maxContent)
-        let rowHeights = try [percent, aspect, fixed].map { try tree.unroundedLayout($0).size.height }
-        #expect(rowHeights == [12.53125, 8.75, 11])
+        let rowHeights = try [percent, aspect, stretchedAspect, fixed].map { try tree.unroundedLayout($0).size.height }
+        #expect(rowHeights == [12.53125, 9, 50.25, 11])
 
+        try tree.setChildren(root, children: [percent, aspect, fixed])
         column.size.height = .length(48.75)
         try tree.setStyle(root, column)
         try tree.setStyle(percent, TaffyStyle(flexGrow: 1, flexBasis: .length(7.3)))

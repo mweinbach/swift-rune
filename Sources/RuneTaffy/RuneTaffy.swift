@@ -32,6 +32,11 @@ public func maxContent() -> Dimension {
 }
 
 @inlinable
+public func fitContent() -> Dimension {
+    .fitContent
+}
+
+@inlinable
 public func fitContent(_ value: LengthPercentage) -> Dimension {
     switch value {
     case .length(let px): return .fitContentPx(px)

@@ -69,6 +69,7 @@ private struct FlexContainerContext {
     var known: Size<Float?>
     var availInner: Size<AvailableSpace>
     var nodeInnerSize: Size<Float?>
+    var percentResolutionSize: Size<Float?>
     var mainGap: Float
     var crossGap: Float
     var earlyReturn: LayoutOutput?
@@ -239,14 +240,59 @@ private func flexComputeContainerContext(
         bottom: padding.bottom + border.bottom + scrollbarSize.height
     )
 
-    let minSize = style.resolveMinSize(parent: parentSize, adjustment: adj)
-    let maxSize = style.resolveMaxSize(parent: parentSize, adjustment: adj)
-
+    let minSize: Size<Float?>
+    let maxSize: Size<Float?>
     let styleSize: Size<Float?>
-    if input.sizingMode == .inherentSize {
-        styleSize = style.resolveSize(parent: parentSize, adjustment: adj)
+    let effectiveRatio: Float?
+    if style.aspectRatio != nil {
+        let aspectOv = containerAspectOverride(
+            style: style,
+            parentSize: parentSize,
+            knownDimensions: input.knownDimensions,
+            sizingMode: input.sizingMode
+        )
+        let effSize = aspectOv?.size ?? style.size
+        effectiveRatio = aspectOv != nil ? aspectOv!.aspectRatio : style.aspectRatio
+        let rawMin = Size(
+            width: style.minSize.width.maybeResolve(parentSize.width),
+            height: style.minSize.height.maybeResolve(parentSize.height)
+        )
+        let rawMax = Size(
+            width: style.maxSize.width.maybeResolve(parentSize.width),
+            height: style.maxSize.height.maybeResolve(parentSize.height)
+        )
+        let minRatioed = applyAspectRatio(rawMin, effectiveRatio)
+        let maxRatioed = applyAspectRatio(rawMax, effectiveRatio)
+        minSize = Size(
+            width: minRatioed.width.map { $0 + adj.width },
+            height: minRatioed.height.map { $0 + adj.height }
+        )
+        maxSize = Size(
+            width: maxRatioed.width.map { $0 + adj.width },
+            height: maxRatioed.height.map { $0 + adj.height }
+        )
+        if input.sizingMode == .inherentSize {
+            let rawSz = Size(
+                width: effSize.width.maybeResolve(parentSize.width),
+                height: effSize.height.maybeResolve(parentSize.height)
+            )
+            let szRatioed = applyAspectRatio(rawSz, effectiveRatio)
+            styleSize = Size(
+                width: szRatioed.width.map { $0 + adj.width },
+                height: szRatioed.height.map { $0 + adj.height }
+            )
+        } else {
+            styleSize = .none
+        }
     } else {
-        styleSize = .none
+        effectiveRatio = nil
+        minSize = style.resolveMinSize(parent: parentSize, adjustment: adj)
+        maxSize = style.resolveMaxSize(parent: parentSize, adjustment: adj)
+        if input.sizingMode == .inherentSize {
+            styleSize = style.resolveSize(parent: parentSize, adjustment: adj)
+        } else {
+            styleSize = .none
+        }
     }
 
     let clampedStyleW = styleSize.width.map { maybeClamp($0, min: minSize.width, max: maxSize.width) }
@@ -256,7 +302,21 @@ private func flexComputeContainerContext(
         width: input.knownDimensions.width ?? clampedStyleW,
         height: input.knownDimensions.height ?? clampedStyleH
     )
-    known = applyAspectRatio(known, style.aspectRatio)
+    if let ratio = effectiveRatio, ratio > 0, ratio.isFinite {
+        if style.boxSizing == .contentBox {
+            let boxKnown = Size<Float?>(
+                width: known.width.map { Swift.max(0, $0 - adj.width) },
+                height: known.height.map { Swift.max(0, $0 - adj.height) }
+            )
+            let ratioed = applyAspectRatio(boxKnown, ratio)
+            known = Size(
+                width: known.width ?? ratioed.width.map { $0 + adj.width },
+                height: known.height ?? ratioed.height.map { $0 + adj.height }
+            )
+        } else {
+            known = applyAspectRatio(known, ratio)
+        }
+    }
 
     let dir = style.flexDirection
     let isRow = dir.isRow
@@ -291,6 +351,13 @@ private func flexComputeContainerContext(
         width: known.width.map { Swift.max(0, $0 - innerPB.width) },
         height: known.height.map { Swift.max(0, $0 - innerPB.height) }
     )
+    let knownDefW = input.knownDimensionsAreDefinite.width || input.knownDimensions.width == nil
+    let knownDefH = input.knownDimensionsAreDefinite.height || input.knownDimensions.height == nil
+    let knownMainIsDefinite = isRow ? knownDefW : knownDefH
+    var percentResolutionSize = nodeInnerSize
+    if !knownMainIsDefinite {
+        percentResolutionSize.setMain(nil, direction: dir)
+    }
     let mainGap = (isRow ? style.gap.width : style.gap.height).resolveOrZero(nodeInnerSize.main(direction: dir))
     let crossGap = (isRow ? style.gap.height : style.gap.width).resolveOrZero(nodeInnerSize.cross(direction: dir))
 
@@ -311,6 +378,7 @@ private func flexComputeContainerContext(
         known: known,
         availInner: availInner,
         nodeInnerSize: nodeInnerSize,
+        percentResolutionSize: percentResolutionSize,
         mainGap: mainGap,
         crossGap: crossGap,
         earlyReturn: earlyReturn
@@ -341,30 +409,57 @@ private func flexCollectItems(
         }
 
         var flexBasis = cStyle.flexBasis
+        let percentSize = ctx.percentResolutionSize
+        let aspectOv: FlexAspectOverride? = cStyle.aspectRatio != nil
+            ? flexChildAspectOverride(
+                dir: ctx.dir,
+                nodeInnerSize: nodeInnerSize,
+                percentResolutionSize: percentSize,
+                childStyle: cStyle,
+                flexBasis: flexBasis,
+                roundHeight: ctx.wholeRows
+            )
+            : nil
         if ctx.wholeRows {
             cStyle.roundAbsoluteRowHeights()
             if case .length(let value) = flexBasis { flexBasis = .length((value + 0.5).rounded(.down)) }
         }
+        let effectiveRatio: Float?
+        if let ov = aspectOv {
+            flexBasis = ov.flexBasis
+            effectiveRatio = ov.aspectRatio
+        } else {
+            effectiveRatio = cStyle.aspectRatio
+        }
+
         let cPad = cStyle.resolvedPadding(parentWidth: nodeInnerSize.width)
         let cBorder = cStyle.resolvedBorder(parentWidth: nodeInnerSize.width)
         let cPb = cPad.sumAxes + cBorder.sumAxes
         let cAdj = cStyle.contentBoxAdjustment(paddingBorderSum: cPb)
 
-        var cSize = cStyle.resolveSize(parent: nodeInnerSize, adjustment: cAdj)
-        let cMin = cStyle.resolveMinSize(parent: nodeInnerSize, adjustment: cAdj)
-        let cMax = cStyle.resolveMaxSize(parent: nodeInnerSize, adjustment: cAdj)
+        var cSize: Size<Float?>
+        let cMin: Size<Float?>
+        let cMax = cStyle.resolveMaxSize(parent: percentSize, adjustment: cAdj)
+        if let ov = aspectOv {
+            cSize = Size(
+                width: ov.size.width.maybeResolve(percentSize.width).map { $0 + cAdj.width },
+                height: ov.size.height.maybeResolve(percentSize.height).map { $0 + cAdj.height }
+            )
+            cMin = Size(
+                width: ov.minSize.width.maybeResolve(percentSize.width).map { $0 + cAdj.width },
+                height: ov.minSize.height.maybeResolve(percentSize.height).map { $0 + cAdj.height }
+            )
+        } else {
+            cSize = cStyle.resolveSize(parent: percentSize, adjustment: cAdj)
+            cMin = cStyle.resolveMinSize(parent: percentSize, adjustment: cAdj)
+        }
         if let specified = cSize.cross(direction: ctx.dir) {
-            // Measure the child at the used cross size. Its preferred main size transfers
-            // from the authored content-box size, before flex applies min/max constraints.
-            let minCross = applyAspectRatio(cMin, cStyle.aspectRatio).cross(direction: ctx.dir)
-            let maxCross = applyAspectRatio(cMax, cStyle.aspectRatio).cross(direction: ctx.dir)
+            // Measure the child at the used cross size. Aspect-ratio transfer from a definite
+            // cross size has already been pre-clamped in `flexChildAspectOverride`.
+            let minCross = applyAspectRatio(cMin, effectiveRatio).cross(direction: ctx.dir)
+            let maxCross = applyAspectRatio(cMax, effectiveRatio).cross(direction: ctx.dir)
             let cross = maybeClamp(specified, min: minCross, max: maxCross)
             cSize.setCross(cross, direction: ctx.dir)
-            if cSize.main(direction: ctx.dir) == nil, let ratio = cStyle.aspectRatio, ratio > 0, ratio.isFinite {
-                let content = specified - cAdj.cross(direction: ctx.dir)
-                let main = (ctx.isRow ? content * ratio : content / ratio) + cAdj.main(direction: ctx.dir)
-                cSize.setMain(main, direction: ctx.dir)
-            }
         }
         let cMargin = cStyle.resolvedMargin(parentWidth: nodeInnerSize.width)
         let cMarginIsAuto = Rect(
@@ -380,7 +475,7 @@ private func flexCollectItems(
             flexGrow: cStyle.flexGrow,
             flexShrink: cStyle.flexShrink,
             flexBasisDim: flexBasis,
-            aspectRatio: cStyle.aspectRatio,
+            aspectRatio: effectiveRatio,
             boxSizing: cStyle.boxSizing,
             overflowMain: ctx.isRow ? cStyle.overflow.x : cStyle.overflow.y,
             isScrollContainer: cStyle.overflow.x.isScrollContainer || cStyle.overflow.y.isScrollContainer,
@@ -424,7 +519,7 @@ private func flexDetermineSingleItemBaseSize(
 
     let cPb = item.padding.sumAxes + item.border.sumAxes
     let cAdj = item.boxSizing == .contentBox ? cPb : .zero
-    let childMainParent = nodeInnerSize.main(direction: dir)
+    let childMainParent = ctx.percentResolutionSize.main(direction: dir)
     let resolvedBasis = item.flexBasisDim.maybeResolve(childMainParent).map { $0 + cAdj.main(direction: dir) }
 
     let basis: Float
@@ -438,7 +533,8 @@ private func flexDetermineSingleItemBaseSize(
               let start = item.margin.crossStart(direction: dir), let end = item.margin.crossEnd(direction: dir) {
         let cross = maybeClamp(Swift.max(0, parentCross - start - end),
                                min: item.minSize.cross(direction: dir), max: item.maxSize.cross(direction: dir))
-        basis = isRow ? cross * ratio : cross / ratio
+        let crossBox = Swift.max(0, cross - cAdj.cross(direction: dir))
+        basis = (isRow ? crossBox * ratio : crossBox / ratio) + cAdj.main(direction: dir)
     } else {
         var knownDims = Size<Float?>(width: nil, height: nil)
         knownDims.setCross(item.size.cross(direction: dir), direction: dir)
@@ -476,13 +572,25 @@ private func flexDetermineSingleItemBaseSize(
         return basis + (item.margin.mainStart(direction: dir) ?? 0) + (item.margin.mainEnd(direction: dir) ?? 0) <= available
     }
 
-    let transferredMax = applyAspectRatio(item.maxSize, item.aspectRatio).main(direction: dir)
+    let transferredMax: Float? = {
+        guard let ratio = item.aspectRatio, ratio > 0, ratio.isFinite else {
+            return item.maxSize.main(direction: dir)
+        }
+        if item.boxSizing == .contentBox {
+            let boxMax = Size<Float?>(
+                width: item.maxSize.width.map { Swift.max(0, $0 - cAdj.width) },
+                height: item.maxSize.height.map { Swift.max(0, $0 - cAdj.height) }
+            )
+            return applyAspectRatio(boxMax, ratio).main(direction: dir).map { $0 + cAdj.main(direction: dir) }
+        }
+        return applyAspectRatio(item.maxSize, ratio).main(direction: dir)
+    }()
     let resolvedMinMain: Float
     if let explicitMin = item.minSize.main(direction: dir) {
         resolvedMinMain = explicitMin
     } else if basisCoversAutomaticMinimum() {
         resolvedMinMain = 0
-    } else if item.overflowMain == .visible {
+    } else if !item.overflowMain.isScrollContainer {
         var knownDims = Size<Float?>(width: nil, height: nil)
         knownDims.setCross(item.size.cross(direction: dir), direction: dir)
         var childAvail = availInner
@@ -511,7 +619,19 @@ private func flexDetermineSingleItemBaseSize(
     let clampedBasis = Swift.max(basis, pbMain)
     let clampedMinMain = Swift.max(resolvedMinMain, pbMain)
     // Cross-axis min/max bounds transfer through the ratio for the hypothetical size only.
-    let transferredMin = applyAspectRatio(item.minSize, item.aspectRatio).main(direction: dir)
+    let transferredMin: Float? = {
+        guard let ratio = item.aspectRatio, ratio > 0, ratio.isFinite else {
+            return item.minSize.main(direction: dir)
+        }
+        if item.boxSizing == .contentBox {
+            let boxMin = Size<Float?>(
+                width: item.minSize.width.map { Swift.max(0, $0 - cAdj.width) },
+                height: item.minSize.height.map { Swift.max(0, $0 - cAdj.height) }
+            )
+            return applyAspectRatio(boxMin, ratio).main(direction: dir).map { $0 + cAdj.main(direction: dir) }
+        }
+        return applyAspectRatio(item.minSize, ratio).main(direction: dir)
+    }()
     let hypotheticalMain = maybeClamp(clampedBasis, min: Swift.max(transferredMin ?? 0, clampedMinMain), max: transferredMax)
 
     item.flexBasis = clampedBasis
@@ -553,6 +673,12 @@ private func flexCollectLinesAndMainSize(
     if !items.isEmpty {
         if ctx.flexWrap == .noWrap {
             lines.append(FlexLine(itemRange: 0..<items.count))
+        } else if containerMainAvail == .minContent {
+            // Under MinContent with wrapping enabled, each item breaks onto its own line
+            // (CSS Flexbox §9.3 / Taffy 0.15 collect_flex_lines).
+            for i in items.indices {
+                lines.append(FlexLine(itemRange: i..<(i + 1)))
+            }
         } else {
             var lineStart = 0
             var lineMainSum: Float = 0
@@ -651,6 +777,11 @@ private func flexCollectLinesAndMainSize(
                         let transferred: Float? = {
                             guard let ratio = item.aspectRatio, ratio > 0, ratio.isFinite,
                                   let crossVal = childKnown.cross(direction: dir) else { return nil }
+                            if item.boxSizing == .contentBox {
+                                let cPb = item.padding.sumAxes + item.border.sumAxes
+                                let crossBox = Swift.max(0, crossVal - cPb.cross(direction: dir))
+                                return (ctx.isRow ? (crossBox * ratio) : (crossBox / ratio)) + cPb.main(direction: dir)
+                            }
                             return ctx.isRow ? (crossVal * ratio) : (crossVal / ratio)
                         }()
                         let innerMain = maybeMax(measured, transferred) ?? measured
@@ -680,12 +811,8 @@ private func flexCollectLinesAndMainSize(
                 mainSize = Swift.max(mainSize, itemMainSum + gapSum)
             }
             resolvedInnerMain = maybeClamp(mainSize, min: containerMainMin, max: containerMainMax)
-        case .definite(let avail):
-            if input.sizingMode == .contentSize {
-                resolvedInnerMain = maybeClamp(maxLineMain, min: containerMainMin, max: containerMainMax)
-            } else {
-                resolvedInnerMain = maybeClamp(Swift.min(avail, maxLineMain), min: containerMainMin, max: containerMainMax)
-            }
+        case .definite:
+            resolvedInnerMain = maybeClamp(maxLineMain, min: containerMainMin, max: containerMainMax)
         }
     }
     return (lines, resolvedInnerMain)
@@ -847,7 +974,13 @@ private func flexDetermineSingleItemCrossSize(
     var targetCross = item.size.cross(direction: dir)
 
     if targetCross == nil, let ratio = item.aspectRatio, ratio > 0, ratio.isFinite {
-        targetCross = isRow ? (targetMain / ratio) : (targetMain * ratio)
+        if item.boxSizing == .contentBox {
+            let cPb = item.padding.sumAxes + item.border.sumAxes
+            let mainBox = Swift.max(0, targetMain - cPb.main(direction: dir))
+            targetCross = (isRow ? (mainBox / ratio) : (mainBox * ratio)) + cPb.cross(direction: dir)
+        } else {
+            targetCross = isRow ? (targetMain / ratio) : (targetMain * ratio)
+        }
     }
 
     if let tc = targetCross {

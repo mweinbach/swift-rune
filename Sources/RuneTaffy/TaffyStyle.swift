@@ -25,7 +25,7 @@ private extension Dimension {
         case .percent(let n): (n, 1)
         case .auto: (0, 2)
         case .maxContent: (0, 3)
-        case .minContent, .fitContentPx, .fitContentPercent: nil
+        case .minContent, .fitContent, .fitContentPx, .fitContentPercent: nil
         }
     }
 
@@ -182,6 +182,7 @@ private struct GridFields: Sendable, Hashable {
 /// Only allocated when a node uses a value outside the inline layout representation.
 private struct ExtendedStyle: Sendable, Hashable {
     var position: Position?
+    var flexWrap: FlexWrap?
     var boxSizing = BoxSizing.borderBox
     var scrollbarWidth: Float = 0
     var direction = Direction.ltr
@@ -385,9 +386,33 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         get { FlexDirection(rawValue: tags[.direction])! }
         set { tags[.direction] = newValue.rawValue }
     }
+    @inline(__always)
+    private static func encodeWrap(_ wrap: FlexWrap) -> UInt8? {
+        switch wrap {
+        case .noWrap: return 0
+        case .wrap: return 1
+        case .wrapReverse: return 2
+        }
+    }
+
     public var flexWrap: FlexWrap {
-        get { FlexWrap(rawValue: tags[.wrap])! }
-        set { tags[.wrap] = newValue.rawValue }
+        get {
+            switch tags[.wrap] {
+            case 0: return .noWrap
+            case 1: return .wrap
+            case 2: return .wrapReverse
+            default: return extra.isEmpty ? .wrap : (extra[0].flexWrap ?? .wrap)
+            }
+        }
+        set {
+            if let code = Self.encodeWrap(newValue) {
+                if tags[.wrap] == 0b11 { setExtended(\.flexWrap, nil) }
+                tags[.wrap] = code
+            } else {
+                setExtended(\.flexWrap, newValue)
+                tags[.wrap] = 0b11
+            }
+        }
     }
     /// Stack content- and length-sized children on whole points in a non-wrapping flex column.
     public var wholeRows: Bool {
@@ -395,7 +420,7 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         set { tags[.wholeRows] = newValue ? 1 : 0 }
     }
     public var isWholeRowsColumn: Bool {
-        wholeRows && display == .flex && flexDirection == .column && flexWrap == .noWrap
+        wholeRows && display == .flex && flexDirection == .column && tags[.wrap] == 0
     }
     public var flexGrow: Float {
         get { tags[.extendedGrow] == 0 ? grow.value : extra[0].flexGrow! }
@@ -849,6 +874,26 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
     public mutating func setEqualColumns(_ n: Int) {
         display = .grid
         gridTemplateColumns = Array(repeating: .fr(1.0), count: Swift.max(1, n))
+    }
+
+    @usableFromInline
+    internal mutating func setAutoColumns(_ count: RepetitionCount, minWidth: Float) {
+        display = .grid
+        if minWidth.isFinite && minWidth > 0 {
+            gridTemplateColumns = [.repeat(count, [.minmax(.length(minWidth), .fr(1.0))])]
+        } else {
+            gridTemplateColumns = [.fr(1.0)]
+        }
+    }
+
+    @inlinable
+    public mutating func setAutoFitColumns(_ minWidth: Float) {
+        setAutoColumns(.autoFit, minWidth: minWidth)
+    }
+
+    @inlinable
+    public mutating func setAutoFillColumns(_ minWidth: Float) {
+        setAutoColumns(.autoFill, minWidth: minWidth)
     }
 
     @inlinable

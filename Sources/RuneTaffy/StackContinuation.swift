@@ -211,6 +211,24 @@ internal func remainingStackBytes() -> Int? { nil }
 
 #endif
 
+/// Runs `body` on the current stack when at least `stackRedZoneBytes` remain, or continues on
+/// a fresh stack segment on macOS, Linux, and Windows.
+///
+/// Every other target (`wasm32`, `android`, `ios`, `tvos`, `watchos`, `visionos`, etc.) runs
+/// `body` directly rather than allocating a continuation segment, matching upstream
+/// `rune_taffy::maybe_grow`.
+@inline(__always)
+public func maybeGrow<R>(_ body: () -> R) -> R {
+    #if os(macOS) || os(Linux) || os(Windows)
+    if let rem = remainingStackBytes(), rem < stackRedZoneBytes,
+       let output = runOnFreshStackSegment(body)
+    {
+        return output
+    }
+    #endif
+    return body()
+}
+
 /// Runs `body` on the current stack when sufficient stack headroom and depth remain, or
 /// continues onto a fresh worker thread stack segment on Darwin, Linux, and Windows.
 ///

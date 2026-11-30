@@ -95,21 +95,59 @@ internal func computeGridLayout(
     )
     let innerPB = Size(width: contentBoxInset.horizontalSum, height: contentBoxInset.verticalSum)
 
-    let minSize = style.resolveMinSize(parent: parentSize, adjustment: adj)
-    let maxSize = style.resolveMaxSize(parent: parentSize, adjustment: adj)
-
+    let minSize: Size<Float?>
+    let maxSize: Size<Float?>
     let styleSize: Size<Float?>
-    if input.sizingMode == .inherentSize {
-        styleSize = style.resolveSize(parent: parentSize, adjustment: adj)
+    let effectiveRatio: Float?
+    if style.aspectRatio != nil {
+        let aspectOv = containerAspectOverride(
+            style: style,
+            parentSize: parentSize,
+            knownDimensions: input.knownDimensions,
+            sizingMode: input.sizingMode
+        )
+        let effSize = aspectOv?.size ?? style.size
+        effectiveRatio = aspectOv != nil ? aspectOv!.aspectRatio : style.aspectRatio
+        minSize = style.resolveMinSize(parent: parentSize, adjustment: adj)
+        maxSize = style.resolveMaxSize(parent: parentSize, adjustment: adj)
+        if input.sizingMode == .inherentSize {
+            styleSize = Size(
+                width: effSize.width.maybeResolve(parentSize.width).map { $0 + adj.width },
+                height: effSize.height.maybeResolve(parentSize.height).map { $0 + adj.height }
+            )
+        } else {
+            styleSize = .none
+        }
     } else {
-        styleSize = .none
+        effectiveRatio = nil
+        minSize = style.resolveMinSize(parent: parentSize, adjustment: adj)
+        maxSize = style.resolveMaxSize(parent: parentSize, adjustment: adj)
+        if input.sizingMode == .inherentSize {
+            styleSize = style.resolveSize(parent: parentSize, adjustment: adj)
+        } else {
+            styleSize = .none
+        }
     }
 
     var known = Size(
         width: input.knownDimensions.width ?? styleSize.width.map { maybeClamp($0, min: minSize.width, max: maxSize.width) },
         height: input.knownDimensions.height ?? styleSize.height.map { maybeClamp($0, min: minSize.height, max: maxSize.height) }
     )
-    known = applyAspectRatio(known, style.aspectRatio)
+    if let ratio = effectiveRatio, ratio > 0, ratio.isFinite {
+        if style.boxSizing == .contentBox {
+            let boxKnown = Size<Float?>(
+                width: known.width.map { Swift.max(0, $0 - adj.width) },
+                height: known.height.map { Swift.max(0, $0 - adj.height) }
+            )
+            let ratioed = applyAspectRatio(boxKnown, ratio)
+            known = Size(
+                width: known.width ?? ratioed.width.map { $0 + adj.width },
+                height: known.height ?? ratioed.height.map { $0 + adj.height }
+            )
+        } else {
+            known = applyAspectRatio(known, ratio)
+        }
+    }
 
     if input.runMode == .computeSize, let w = known.width, let h = known.height {
         let clamped = Size(
@@ -170,7 +208,7 @@ internal func computeGridLayout(
 
     for i in 0..<childCount {
         let child = tree.childId(node, at: i)
-        let cStyle = tree.style(child)
+        var cStyle = tree.style(child)
         if cStyle.display == .none {
             _ = computeHiddenLayout(tree: tree, node: child)
             continue
@@ -178,6 +216,12 @@ internal func computeGridLayout(
         if cStyle.isOutOfFlow {
             orderCounter += 1
             continue
+        }
+        if cStyle.aspectRatio != nil, let ov = gridChildAspectOverride(cStyle) {
+            cStyle.size = ov.size
+            cStyle.minSize = ov.minSize
+            cStyle.maxSize = ov.maxSize
+            cStyle.aspectRatio = ov.aspectRatio
         }
         items.append(GridItem(
             node: child,
@@ -450,21 +494,42 @@ internal func computeGridLayout(
             let justify = item.style.justifySelf ?? defaultJustifyItems
             let align = item.style.alignSelf ?? defaultAlignItems
 
-            var targetW = item.style.size.width.maybeResolve(areaW).map { $0 + cAdj.width }
-            var targetH = item.style.size.height.maybeResolve(areaH).map { $0 + cAdj.height }
+            let styleW = item.style.size.width.maybeResolve(areaW).map { $0 + cAdj.width }
+            let styleH = item.style.size.height.maybeResolve(areaH).map { $0 + cAdj.height }
+            var targetW = styleW
+            var targetH = styleH
+            let hasAspectRatio = item.style.aspectRatio.map { $0 > 0 && $0.isFinite } ?? false
 
-            if targetW == nil && (justify.keyword == .stretch || justify.keyword == .normal) && mL != nil && mR != nil && !item.style.itemIsReplaced {
+            if targetW == nil && !(hasAspectRatio && styleH != nil)
+                && (justify.keyword == .stretch || justify.keyword == .normal)
+                && mL != nil && mR != nil && !item.style.itemIsReplaced
+            {
                 targetW = Swift.max(0, areaW - (mL ?? 0) - (mR ?? 0))
             }
-            if targetH == nil && (align.keyword == .stretch || align.keyword == .normal) && mT != nil && mB != nil && !item.style.itemIsReplaced {
+            if targetH == nil && !(hasAspectRatio && styleW != nil)
+                && (align.keyword == .stretch || align.keyword == .normal)
+                && mT != nil && mB != nil && !item.style.itemIsReplaced
+            {
                 targetH = Swift.max(0, areaH - (mT ?? 0) - (mB ?? 0))
             }
 
             targetW = targetW.map { maybeClamp($0, min: minW, max: maxW) }
             targetH = targetH.map { maybeClamp($0, min: minH, max: maxH) }
-            let ratioed = applyAspectRatio(Size(width: targetW, height: targetH), item.style.aspectRatio)
-            targetW = ratioed.width
-            targetH = ratioed.height
+            if let ratio = item.style.aspectRatio, ratio > 0, ratio.isFinite {
+                if item.style.boxSizing == .contentBox {
+                    let boxKnown = Size<Float?>(
+                        width: targetW.map { Swift.max(0, $0 - cAdj.width) },
+                        height: targetH.map { Swift.max(0, $0 - cAdj.height) }
+                    )
+                    let ratioed = applyAspectRatio(boxKnown, ratio)
+                    targetW = targetW ?? ratioed.width.map { $0 + cAdj.width }
+                    targetH = targetH ?? ratioed.height.map { $0 + cAdj.height }
+                } else {
+                    let ratioed = applyAspectRatio(Size(width: targetW, height: targetH), ratio)
+                    targetW = ratioed.width
+                    targetH = ratioed.height
+                }
+            }
 
             let childOut = computeNodeLayout(
                 tree: tree,
@@ -759,14 +824,41 @@ private func sizeTracks(
         let cPb = item.padding.sumAxes + item.border.sumAxes
         let cAdj = item.style.contentBoxAdjustment(paddingBorderSum: cPb)
 
+        let widthRef: Float? = isColumn ? containerInnerSize : (otherTracks.isEmpty ? nil : otherSpanSize)
+        let heightRef: Float? = isColumn ? (otherTracks.isEmpty ? nil : otherSpanSize) : containerInnerSize
+        let minW = item.style.minSize.width.maybeResolve(widthRef).map { $0 + cAdj.width }
+        let maxW = item.style.maxSize.width.maybeResolve(widthRef).map { $0 + cAdj.width }
+        let minH = item.style.minSize.height.maybeResolve(heightRef).map { $0 + cAdj.height }
+        let maxH = item.style.maxSize.height.maybeResolve(heightRef).map { $0 + cAdj.height }
+
         if isColumn {
-            known.width = item.style.size.width.maybeResolve(containerInnerSize).map { $0 + cAdj.width }
+            known.width = item.style.size.width.maybeResolve(containerInnerSize).map {
+                maybeClamp($0 + cAdj.width, min: minW, max: maxW)
+            }
         } else {
-            known.height = item.style.size.height.maybeResolve(containerInnerSize).map { $0 + cAdj.height }
+            known.height = item.style.size.height.maybeResolve(containerInnerSize).map {
+                maybeClamp($0 + cAdj.height, min: minH, max: maxH)
+            }
             if !otherTracks.isEmpty {
                 let mH = (item.margin.left ?? 0) + (item.margin.right ?? 0)
-                known.width = item.style.size.width.maybeResolve(otherSpanSize).map { $0 + cAdj.width }
+                let rawW = item.style.size.width.maybeResolve(otherSpanSize).map { $0 + cAdj.width }
                     ?? Swift.max(0, otherSpanSize - mH)
+                known.width = maybeClamp(rawW, min: minW, max: maxW)
+            }
+        }
+        if let ratio = item.style.aspectRatio, ratio > 0, ratio.isFinite {
+            if item.style.boxSizing == .contentBox {
+                let boxKnown = Size<Float?>(
+                    width: known.width.map { Swift.max(0, $0 - cAdj.width) },
+                    height: known.height.map { Swift.max(0, $0 - cAdj.height) }
+                )
+                let ratioed = applyAspectRatio(boxKnown, ratio)
+                known.width = known.width ?? ratioed.width.map { maybeClamp($0 + cAdj.width, min: minW, max: maxW) }
+                known.height = known.height ?? ratioed.height.map { maybeClamp($0 + cAdj.height, min: minH, max: maxH) }
+            } else {
+                let ratioed = applyAspectRatio(known, ratio)
+                known.width = known.width ?? ratioed.width.map { maybeClamp($0, min: minW, max: maxW) }
+                known.height = known.height ?? ratioed.height.map { maybeClamp($0, min: minH, max: maxH) }
             }
         }
 
@@ -888,7 +980,8 @@ private func sizeTracks(
     }
 
     // 3. Maximize tracks: grow baseSize up to growthLimit if free space is available
-    let totalGap = gap * Float(Swift.max(0, tracks.count - 1))
+    let activeCount = tracks.filter { !$0.isCollapsed }.count
+    let totalGap = gap * Float(Swift.max(0, activeCount - 1))
     let availDef = containerInnerSize ?? availableSpace.definiteValue
     if let avail = availDef {
         let used = tracks.reduce(Float(0)) { $0 + $1.baseSize } + totalGap

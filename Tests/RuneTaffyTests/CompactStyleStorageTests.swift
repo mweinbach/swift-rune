@@ -92,7 +92,7 @@ struct CompactStyleStorageTests {
 
     @Test func intrinsicLengthsAndBoxPlacementSurvivePacking() {
         let values: [Dimension] = [.length(-13), .percent(0.125), .minContent, .maxContent,
-                                   .fitContentPx(123.25), .fitContentPercent(0.12345), .auto]
+                                   .fitContent, .fitContentPx(123.25), .fitContentPercent(0.12345), .auto]
         var style = CompactStyle(display: .block)
         for width in values {
             for height in values {
@@ -108,7 +108,7 @@ struct CompactStyleStorageTests {
         #expect(inline.display == .flex && wrapper.display == .flex)
         #expect(wrapper.position == .static && inline.position == .relative)
 
-        for coldKeyword in [Dimension.minContent, .fitContentPx(99), .fitContentPercent(0.4)] {
+        for coldKeyword in [Dimension.minContent, .fitContent, .fitContentPx(99), .fitContentPercent(0.4)] {
             var block = CompactStyle(display: .block, size: Size(width: coldKeyword, height: .auto))
             let wrapper = block.takeBoxPlacement()
             #expect(wrapper.size.width == coldKeyword)
@@ -117,6 +117,32 @@ struct CompactStyleStorageTests {
         var grid = CompactStyle(display: .grid, gridTemplateColumns: [.fr(1)])
         _ = grid.takeBoxPlacement()
         #expect(grid.display == .grid && grid.gridTemplateColumns == [.fr(1)])
+    }
+
+    @Test func compactStyleFlexWrapRoundTripsAndGatesWholeRowsColumn() {
+        func readWrap<S: FlexboxContainerLayoutStyle>(_ s: S) -> FlexWrap { s.flexWrap }
+        for wrap in [FlexWrap.noWrap, .wrap, .wrapReverse] {
+            let s = Style(
+                display: .flex,
+                flexDirection: .column,
+                flexWrap: wrap
+            )
+            var cs = s
+            #expect(cs.heapBytes() == 0)
+            #expect(cs.flexWrap == wrap)
+            #expect(readWrap(cs) == wrap)
+            #expect(cs == s)
+
+            cs.setWholeRows()
+            #expect(cs.isWholeRowsColumn == (wrap == .noWrap))
+        }
+
+        var cs = CompactStyle.runeBase(.row)
+        for wrap in [FlexWrap.wrap, .wrapReverse, .noWrap] {
+            cs.setFlexWrap(wrap)
+            #expect(cs.flexWrap == wrap)
+            #expect(cs.heapBytes() == 0)
+        }
     }
 
     @Test func alignmentSafetyRoundTripsInlineAndThroughLayoutTraits() {

@@ -372,6 +372,7 @@ public enum Dimension: Sendable, Equatable, Hashable {
     case auto
     case minContent
     case maxContent
+    case fitContent
     case fitContentPx(Float)
     case fitContentPercent(Float)
 
@@ -387,7 +388,7 @@ public enum Dimension: Sendable, Equatable, Hashable {
         switch self {
         case .length(let v): return v
         case .percent(let p): return context.map { $0 * p }
-        case .auto, .minContent, .maxContent, .fitContentPx, .fitContentPercent: return nil
+        case .auto, .minContent, .maxContent, .fitContent, .fitContentPx, .fitContentPercent: return nil
         }
     }
 

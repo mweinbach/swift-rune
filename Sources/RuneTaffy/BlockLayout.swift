@@ -42,10 +42,31 @@ internal func computeBlockLayout(
     let maxSize = style.resolveMaxSize(parent: parentSize, adjustment: adj)
 
     let styleSize: Size<Float?>
-    if input.sizingMode == .inherentSize {
-        styleSize = style.resolveSize(parent: parentSize, adjustment: adj)
+    let effectiveRatio: Float?
+    if style.aspectRatio != nil {
+        let aspectOv = containerAspectOverride(
+            style: style,
+            parentSize: parentSize,
+            knownDimensions: input.knownDimensions,
+            sizingMode: input.sizingMode
+        )
+        let effSize = aspectOv?.size ?? style.size
+        effectiveRatio = aspectOv != nil ? aspectOv!.aspectRatio : style.aspectRatio
+        if input.sizingMode == .inherentSize {
+            styleSize = Size(
+                width: effSize.width.maybeResolve(parentSize.width).map { $0 + adj.width },
+                height: effSize.height.maybeResolve(parentSize.height).map { $0 + adj.height }
+            )
+        } else {
+            styleSize = .none
+        }
     } else {
-        styleSize = .none
+        effectiveRatio = nil
+        if input.sizingMode == .inherentSize {
+            styleSize = style.resolveSize(parent: parentSize, adjustment: adj)
+        } else {
+            styleSize = .none
+        }
     }
 
     let clampedStyleW = styleSize.width.map { maybeClamp($0, min: minSize.width, max: maxSize.width) }
@@ -55,7 +76,21 @@ internal func computeBlockLayout(
         width: input.knownDimensions.width ?? clampedStyleW,
         height: input.knownDimensions.height ?? clampedStyleH
     )
-    known = applyAspectRatio(known, style.aspectRatio)
+    if let ratio = effectiveRatio, ratio > 0, ratio.isFinite {
+        if style.boxSizing == .contentBox {
+            let boxKnown = Size<Float?>(
+                width: known.width.map { Swift.max(0, $0 - adj.width) },
+                height: known.height.map { Swift.max(0, $0 - adj.height) }
+            )
+            let ratioed = applyAspectRatio(boxKnown, ratio)
+            known = Size(
+                width: known.width ?? ratioed.width.map { $0 + adj.width },
+                height: known.height ?? ratioed.height.map { $0 + adj.height }
+            )
+        } else {
+            known = applyAspectRatio(known, ratio)
+        }
+    }
 
     // If ComputeSize and requested dimension(s) are already known, return early (taffy 0.15 block.rs:435-446)
     if input.runMode == .computeSize {
@@ -242,9 +277,21 @@ internal func computeBlockLayout(
         targetW = targetW.map { maybeClamp($0, min: resolvedMinW, max: resolvedMaxW) }
         var targetH: Float? = styleH.map { maybeClamp($0, min: resolvedMinH, max: resolvedMaxH) }
 
-        let ratioed = applyAspectRatio(Size(width: targetW, height: targetH), item.style.aspectRatio)
-        targetW = ratioed.width
-        targetH = ratioed.height
+        if let ratio = item.style.aspectRatio, ratio > 0, ratio.isFinite {
+            if item.style.boxSizing == .contentBox {
+                let boxKnown = Size<Float?>(
+                    width: targetW.map { Swift.max(0, $0 - cAdj.width) },
+                    height: targetH.map { Swift.max(0, $0 - cAdj.height) }
+                )
+                let ratioed = applyAspectRatio(boxKnown, ratio)
+                targetW = targetW ?? ratioed.width.map { $0 + cAdj.width }
+                targetH = targetH ?? ratioed.height.map { $0 + cAdj.height }
+            } else {
+                let ratioed = applyAspectRatio(Size(width: targetW, height: targetH), ratio)
+                targetW = ratioed.width
+                targetH = ratioed.height
+            }
+        }
 
         let childOut = computeNodeLayout(
             tree: tree,

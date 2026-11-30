@@ -388,6 +388,8 @@ struct DeepContainerStackContinuationTests {
             }
             let before = stackGrowCount()
             try! tree.computeLayout(root, availableSpace: .maxContent)
+            let inlineVal = maybeGrow { 42 }
+            #expect(inlineVal == 42)
             grows = stackGrowCount() &- before
             #expect((try? tree.layout(leaf).size) == Size(width: 20, height: 10))
         }

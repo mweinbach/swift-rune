@@ -100,7 +100,16 @@ internal func computeRootLayout(
     let pbSum = padding.sumAxes + border.sumAxes
     let adj = rootStyle.contentBoxAdjustment(paddingBorderSum: pbSum)
 
-    let styleSize = rootStyle.size
+    let aspectOv: AspectOverride? = rootStyle.aspectRatio != nil
+        ? containerAspectOverride(
+            style: rootStyle,
+            parentSize: parentSize,
+            knownDimensions: .none,
+            sizingMode: .inherentSize
+        )
+        : nil
+    let styleSize = aspectOv?.size ?? rootStyle.size
+    let effectiveRatio: Float? = aspectOv != nil ? aspectOv!.aspectRatio : rootStyle.aspectRatio
     let minSize = rootStyle.minSize
     let maxSize = rootStyle.maxSize
 
@@ -117,9 +126,21 @@ internal func computeRootLayout(
     }
 
     // Apply aspect ratio on root if one dimension is known
-    let withRatio = applyAspectRatio(Size(width: knownW, height: knownH), rootStyle.aspectRatio)
-    knownW = withRatio.width
-    knownH = withRatio.height
+    if let ratio = effectiveRatio, ratio > 0, ratio.isFinite {
+        if rootStyle.boxSizing == .contentBox {
+            let boxKnown = Size<Float?>(
+                width: knownW.map { Swift.max(0, $0 - adj.width) },
+                height: knownH.map { Swift.max(0, $0 - adj.height) }
+            )
+            let withRatio = applyAspectRatio(boxKnown, ratio)
+            knownW = knownW ?? withRatio.width.map { $0 + adj.width }
+            knownH = knownH ?? withRatio.height.map { $0 + adj.height }
+        } else {
+            let withRatio = applyAspectRatio(Size(width: knownW, height: knownH), ratio)
+            knownW = withRatio.width
+            knownH = withRatio.height
+        }
+    }
 
     let input = LayoutInput(
         runMode: .performLayout,
@@ -165,6 +186,45 @@ internal func computeHiddenLayout(tree: any LayoutTree, node: NodeId) -> LayoutO
     return .hidden
 }
 
+/// Available border-box width to clamp an auto-width flex row against under CSS fit-content sizing.
+///
+/// Matches upstream `crates/rune-taffy/src/view.rs` (`fit_content_row_limit`, #1654):
+/// non-stretched auto-width flex rows under definite available width clamp to
+/// `min(max-content, max(min-content, avail))` so flexible children shrink and wrap.
+@inline(__always)
+internal func fitContentRowLimit(style: TaffyStyle, input: LayoutInput) -> Float? {
+    guard style.flexDirection.isRow, input.knownDimensions.width == nil else {
+        return nil
+    }
+    guard case .definite(let availW) = input.availableSpace.width else {
+        return nil
+    }
+    if input.sizingMode == .inherentSize {
+        switch style.size.width {
+        case .auto, .fitContent:
+            break
+        case .percent where input.parentSize.width == nil:
+            break
+        default:
+            return nil
+        }
+        let heightDefinite: Bool
+        if input.knownDimensions.height != nil {
+            heightDefinite = true
+        } else {
+            switch style.size.height {
+            case .length: heightDefinite = true
+            case .percent: heightDefinite = input.parentSize.height != nil
+            default: heightDefinite = false
+            }
+        }
+        if style.aspectRatio != nil && heightDefinite {
+            return nil
+        }
+    }
+    return availW
+}
+
 internal func computeNodeLayout(
     tree: any LayoutTree,
     node: NodeId,
@@ -181,6 +241,9 @@ internal func computeNodeLayout(
 
     let style = tree.style(node)
     let hasChildren = tree.childCount(node) > 0
+    let fitRowAvail: Float? = (style.display == .flex && hasChildren)
+        ? fitContentRowLimit(style: style, input: input)
+        : nil
 
     let output: LayoutOutput
     switch (style.display, hasChildren) {
@@ -201,7 +264,39 @@ internal func computeNodeLayout(
             case .flowRoot:
                 out = computeBlockLayout(tree: tree, node: node, input: input, blockContext: nil)
             case .flex:
-                out = computeFlexboxLayout(tree: tree, node: node, input: input)
+                var r = computeFlexboxLayout(tree: tree, node: node, input: input)
+                if let availW = fitRowAvail, r.size.width > availW {
+                    let minInputs = LayoutInput(
+                        runMode: .computeSize,
+                        sizingMode: input.sizingMode,
+                        axis: .horizontal,
+                        knownDimensions: input.knownDimensions,
+                        knownDimensionsAreDefinite: input.knownDimensionsAreDefinite,
+                        parentSize: input.parentSize,
+                        availableSpace: Size(width: .minContent, height: input.availableSpace.height),
+                        verticalMarginsAreCollapsible: input.verticalMarginsAreCollapsible
+                    )
+                    let minW = computeFlexboxLayout(tree: tree, node: node, input: minInputs).size.width
+                    let clampedW = Swift.min(r.size.width, Swift.max(availW, minW))
+                    if clampedW < r.size.width {
+                        if input.runMode == .computeSize && input.axis == .horizontal {
+                            r = LayoutOutput.fromOuterSize(Size(width: clampedW, height: 0))
+                        } else {
+                            let clampedInputs = LayoutInput(
+                                runMode: input.runMode,
+                                sizingMode: input.sizingMode,
+                                axis: input.axis,
+                                knownDimensions: Size(width: clampedW, height: input.knownDimensions.height),
+                                knownDimensionsAreDefinite: Size(width: true, height: input.knownDimensionsAreDefinite.height),
+                                parentSize: input.parentSize,
+                                availableSpace: input.availableSpace,
+                                verticalMarginsAreCollapsible: input.verticalMarginsAreCollapsible
+                            )
+                            r = computeFlexboxLayout(tree: tree, node: node, input: clampedInputs)
+                        }
+                    }
+                }
+                out = r
             case .grid:
                 out = computeGridLayout(tree: tree, node: node, input: input)
             case .none:
@@ -227,110 +322,9 @@ internal func computeLeafLayout(
     node: NodeId,
     input: LayoutInput
 ) -> LayoutOutput {
-    let style = tree.style(node)
-    let parentSize = input.parentSize
-    let padding = style.resolvedPadding(parentWidth: parentSize.width)
-    let border = style.resolvedBorder(parentWidth: parentSize.width)
-    let pbSum = padding.sumAxes + border.sumAxes
-    let adj = style.contentBoxAdjustment(paddingBorderSum: pbSum)
-
-    // Scrollbar reservation if scroll overflow
-    let scrollbarSize = Size<Float>(
-        width: style.overflow.y == .scroll ? style.scrollbarWidth : 0,
-        height: style.overflow.x == .scroll ? style.scrollbarWidth : 0
-    )
-
-    // A content-size query measures the leaf's contribution before the parent
-    // applies its size constraints. Parent-supplied dimensions still apply.
-    let inherent = input.sizingMode == .inherentSize
-    let resolvedMin = inherent ? style.resolveMinSize(parent: parentSize, adjustment: adj) : .none
-    let resolvedMax = inherent ? style.resolveMaxSize(parent: parentSize, adjustment: adj) : .none
-    let aspectRatio = inherent ? style.aspectRatio : nil
-
-    var known = input.knownDimensions
-    if inherent {
-        if known.width == nil {
-            known.width = style.size.width.maybeResolve(parentSize.width).map { $0 + adj.width }
-        }
-        if known.height == nil {
-            known.height = style.size.height.maybeResolve(parentSize.height).map { $0 + adj.height }
-        }
+    computeLeafLayoutCore(input: input, style: tree.style(node)) { measureInput in
+        tree.measureLeafNode(node, measureInput)
     }
-
-    // Clamp known dimensions
-    if let w = known.width {
-        known.width = maybeClamp(w, min: resolvedMin.width, max: resolvedMax.width)
-    }
-    if let h = known.height {
-        known.height = maybeClamp(h, min: resolvedMin.height, max: resolvedMax.height)
-    }
-
-    // Apply aspect ratio
-    known = applyAspectRatio(known, aspectRatio)
-
-    let margin = style.resolvedMarginOrZero(parentWidth: parentSize.width)
-    let topMargin = input.verticalMarginsAreCollapsible.start ? CollapsibleMarginSet.fromMargin(margin.top) : .zero
-    let bottomMargin = input.verticalMarginsAreCollapsible.end ? CollapsibleMarginSet.fromMargin(margin.bottom) : .zero
-
-    // The real layout pass still needs intrinsic content and the measured text baseline.
-    if input.runMode == .computeSize, let w = known.width, let h = known.height {
-        let clampedSize = Size(
-            width: maybeClamp(Swift.max(w, pbSum.width + scrollbarSize.width), min: resolvedMin.width, max: resolvedMax.width),
-            height: maybeClamp(Swift.max(h, pbSum.height + scrollbarSize.height), min: resolvedMin.height, max: resolvedMax.height)
-        )
-        return LayoutOutput(
-            size: clampedSize,
-            contentSize: clampedSize,
-            firstBaselines: Point(x: nil, y: nil),
-            topMargin: topMargin,
-            bottomMargin: bottomMargin,
-            marginsCanCollapseThrough: clampedSize.height == 0 && padding.top == 0 && padding.bottom == 0 && border.top == 0 && border.bottom == 0
-        )
-    }
-
-    // Subtract padding/border/scrollbar from available space for leaf measurement
-    let avail = Size(
-        width: input.availableSpace.width.maybeSet(known.width).maybeSub(pbSum.width + scrollbarSize.width).mapDefiniteValue { Swift.max(0, $0) },
-        height: input.availableSpace.height.maybeSet(known.height).maybeSub(pbSum.height + scrollbarSize.height).mapDefiniteValue { Swift.max(0, $0) }
-    )
-    let contentKnown = Size(
-        width: known.width.map { Swift.max(0, $0 - pbSum.width - scrollbarSize.width) },
-        height: known.height.map { Swift.max(0, $0 - pbSum.height - scrollbarSize.height) }
-    )
-
-    let measureInput = LayoutInput(
-        runMode: input.runMode,
-        sizingMode: input.sizingMode,
-        axis: input.axis,
-        knownDimensions: contentKnown,
-        knownDimensionsAreDefinite: input.knownDimensionsAreDefinite,
-        parentSize: parentSize,
-        availableSpace: avail,
-        verticalMarginsAreCollapsible: input.verticalMarginsAreCollapsible
-    )
-
-    let measured = tree.measureLeafNode(node, measureInput)
-    let measuredTotal = Size(
-        width: measured.size.width + pbSum.width + scrollbarSize.width,
-        height: measured.size.height + pbSum.height + scrollbarSize.height
-    )
-
-    let size = Size(
-        width: maybeClamp(Swift.max(known.width ?? measuredTotal.width, pbSum.width), min: resolvedMin.width, max: resolvedMax.width),
-        height: maybeClamp(Swift.max(known.height ?? measuredTotal.height, pbSum.height), min: resolvedMin.height, max: resolvedMax.height)
-    )
-    let canCollapseThrough = size.height == 0 && padding.top == 0 && padding.bottom == 0 && border.top == 0 && border.bottom == 0 && measured.size.height == 0
-
-    return LayoutOutput(
-        size: size,
-        contentSize: measuredTotal,
-        firstBaselines: measured.firstBaselines,
-        lastBaselines: measured.lastBaselines,
-        scrollOverflowOrigin: measured.scrollOverflowOrigin,
-        topMargin: topMargin,
-        bottomMargin: bottomMargin,
-        marginsCanCollapseThrough: canCollapseThrough
-    )
 }
 
 // MARK: - Size<Float> + Operator

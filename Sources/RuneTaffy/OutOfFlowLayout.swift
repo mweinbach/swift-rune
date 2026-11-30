@@ -67,9 +67,21 @@ internal func computeOutOfFlowLayout(
             knownH = maybeClamp(Swift.max(0, cbHeight - t - b - mSum), min: minH, max: maxH)
         }
 
-        let withRatio = applyAspectRatio(Size(width: knownW, height: knownH), childStyle.aspectRatio)
-        knownW = withRatio.width
-        knownH = withRatio.height
+        if let ratio = childStyle.aspectRatio, ratio > 0, ratio.isFinite {
+            if childStyle.boxSizing == .contentBox {
+                let boxKnown = Size<Float?>(
+                    width: knownW.map { Swift.max(0, $0 - adj.width) },
+                    height: knownH.map { Swift.max(0, $0 - adj.height) }
+                )
+                let withRatio = applyAspectRatio(boxKnown, ratio)
+                knownW = knownW ?? withRatio.width.map { $0 + adj.width }
+                knownH = knownH ?? withRatio.height.map { $0 + adj.height }
+            } else {
+                let withRatio = applyAspectRatio(Size(width: knownW, height: knownH), ratio)
+                knownW = withRatio.width
+                knownH = withRatio.height
+            }
+        }
 
         let measuredW: Float
         let measuredH: Float
