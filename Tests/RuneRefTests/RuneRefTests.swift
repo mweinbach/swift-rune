@@ -19,9 +19,39 @@ struct RuneRefTests {
     }
 
     #if canImport(Metal) || canImport(CRuneOffscreenGL)
+    private static func openOffscreenGPU() -> (renderer: OffscreenGPURenderer, refGpu: RefGpuRenderer)? {
+        final class Capture: @unchecked Sendable {
+            var renderer: OffscreenGPURenderer?
+        }
+        let capture = Capture()
+        guard let refGpu = RefGpuRenderer.testNew(logAdapter: false, tryCreate: {
+            do {
+                let r = try OffscreenGPURenderer()
+                capture.renderer = r
+                let info: RefAdapterInfo
+                if r.adapter.backend == .metal, case .success(let probed) = OracleGPU.probeSystemAdapter() {
+                    info = probed
+                } else {
+                    let backend: RefGpuBackend = switch r.adapter.backend {
+                    case .metal: .metal
+                    case .openGL, .openGLES: .gl
+                    case .webGL2: .webgpu
+                    }
+                    info = RefAdapterInfo(name: r.adapter.device, backend: backend)
+                }
+                return .success(RefGpuRenderer(adapterInfo: info, offscreenFormat: .linear))
+            } catch {
+                return .failure(RefGpuRendererError("no GPU adapter: \(error)"))
+            }
+        }), let renderer = capture.renderer else {
+            return nil
+        }
+        return (renderer, refGpu)
+    }
+
     @Test("A glyph at a half-pixel origin includes its top row and excludes its bottom edge")
     func halfPixelGlyphBounds() throws {
-        let renderer = try OffscreenGPURenderer()
+        guard let (renderer, _) = Self.openOffscreenGPU() else { return }
         let glyph = RenderInstance(rect: SIMD4<Float>(0, 1.5, 2, 2), fill: SIMD4<Float>(1, 1, 1, 1),
                                    params: SIMD4<Float>(0, KIND_GLYPH, 0, 1))
         let frame = RenderFrame(width: 2, height: 5, glyphs: R8Atlas(width: 2, height: 2, texels: [255, 255, 255, 255]),
@@ -32,12 +62,12 @@ struct RuneRefTests {
 
     @Test("Dashed rings agree on pixels inside the rounded perimeter")
     func dashedCornerPixels() throws {
-        let renderer = try OffscreenGPURenderer()
+        guard let (renderer, refGpu) = Self.openOffscreenGPU() else { return }
         for seed: UInt64 in [11, 13] {
             let scene = RefGenerator.dashed(seed: seed, count: 8)
             let pixels = try renderer.renderOffscreen(scene)
             let diff = RuneRef.compare(scene: scene, expected: try RuneRef.render(scene), actual: pixels,
-                                       channelTolerance: 2, maxFailingPixels: 0)
+                                       channelTolerance: Int(refGpu.sceneTolerance(scene)), maxFailingPixels: 0)
             #expect(diff.passed, "seed \(seed): \(diff)")
         }
     }
@@ -155,13 +185,7 @@ struct RuneRefTests {
     #if canImport(Metal)
     @Test("Metal GPU uber-shader matches RuneRef CPU renderer across primitive kinds")
     func metalMatchesCPUReference() throws {
-        let gpu: MetalRenderer
-        do {
-            gpu = try MetalRenderer()
-        } catch {
-            // Only skip if running on a headless VM with no Metal device at all
-            return
-        }
+        guard let (renderer, refGpu) = Self.openOffscreenGPU() else { return }
 
         let w = 160
         let h = 120
@@ -222,12 +246,12 @@ struct RuneRefTests {
         )
 
         let cpuFrame = try RuneRef.render(scene)
-        let gpuFrame = try gpu.renderOffscreen(scene)
+        let gpuFrame = try renderer.renderOffscreen(scene)
         let diff = RuneRef.compare(
             scene: scene,
             expected: cpuFrame,
             actual: gpuFrame,
-            channelTolerance: 2,
+            channelTolerance: Int(refGpu.sceneTolerance(scene)),
             maxFailingPixels: 0
         )
         #expect(diff.passed, "GPU vs CPU mismatch: \(diff)")
@@ -235,12 +259,7 @@ struct RuneRefTests {
 
     @Test("Metal GPU matches RuneRef CPU on isolated blurred/rotated layers, backdrop blur, squircles, inset shadows, and atlases")
     func metalMatchesCPUOnLayersBlurAndAtlases() throws {
-        let gpu: MetalRenderer
-        do {
-            gpu = try MetalRenderer()
-        } catch {
-            return
-        }
+        guard let (renderer, refGpu) = Self.openOffscreenGPU() else { return }
 
         let w = 140
         let h = 110
@@ -328,12 +347,12 @@ struct RuneRefTests {
         )
 
         let cpuFrame = try RuneRef.render(scene)
-        let gpuFrame = try gpu.renderOffscreen(scene)
+        let gpuFrame = try renderer.renderOffscreen(scene)
         let diff = RuneRef.compare(
             scene: scene,
             expected: cpuFrame,
             actual: gpuFrame,
-            channelTolerance: 2,
+            channelTolerance: Int(refGpu.sceneTolerance(scene)),
             maxFailingPixels: 0
         )
         #expect(diff.passed, "GPU vs CPU layer/blur/atlas mismatch: \(diff)")

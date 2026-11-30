@@ -35,7 +35,7 @@ enum RuneRefCLI {
           --gpu                        Render the generated frame through the platform GPU driver (Metal or GL)
           --cpu                        Render the generated frame through the CPU reference renderer (default)
           --blame <x,y>                Inspect pixel (x, y) and print topmost covering primitive
-          --tolerance <int>            Per-channel tolerance for 'check' / '--diff' (default: 2)
+          --tolerance <int>            Per-channel tolerance for 'check' / '--diff' (default: 2 single / adapter composite)
           --max-failing <int>          Allowed failing pixels (default: 0)
           --diff                       Run GPU vs CPU differential comparison
           --help, -h                   Show this help message
@@ -103,18 +103,25 @@ enum RuneRefCLI {
             scene.primitives[i].uv[1] += 960.0
         }
         let atlas = textSystem.glyphAtlas.atlas
-        var atlasBytes = atlas.texels
-        let copyH = min(Int(scene.atlas.height), 32)
-        let copyW = min(Int(scene.atlas.width), 32)
-        if atlas.width >= 992 && atlas.height >= 992 {
-            for y in 0..<copyH {
-                let dstStart = (y + 960) * atlas.width + 960
-                let srcStart = y * Int(scene.atlas.width)
-                for x in 0..<copyW {
-                    atlasBytes[dstStart + x] = scene.atlas.data[srcStart + x]
+        let atlasWidth = max(atlas.width, GlyphAtlas.atlasSize)
+        var atlasBytes: [UInt8]
+        if atlas.width == atlasWidth {
+            atlasBytes = atlas.texels
+        } else {
+            atlasBytes = [UInt8](repeating: 0, count: max(atlas.height, 1) * atlasWidth)
+            for y in 0..<atlas.height {
+                let srcStart = y * atlas.width
+                let dstStart = y * atlasWidth
+                for x in 0..<atlas.width {
+                    atlasBytes[dstStart + x] = atlas.texels[srcStart + x]
                 }
             }
         }
+        let atlasHeight = OracleGPU.mergeGeneratedAtlas(
+            scene.atlas,
+            into: &atlasBytes,
+            atlasWidth: atlasWidth
+        )
         let first = UInt32(scene.primitives.count + 1)
         for (n, q) in shaped.glyphs.enumerated() {
             let u0 = q.uv.x * Float(atlas.width)
@@ -135,7 +142,7 @@ enum RuneRefCLI {
                 clipRadii: nil
             ))
         }
-        scene.atlas = OracleAtlas(width: UInt32(atlas.width), height: UInt32(atlas.height), data: atlasBytes)
+        scene.atlas = OracleAtlas(width: UInt32(atlasWidth), height: atlasHeight, data: atlasBytes)
     }
 
     static func showcaseScene() -> RefScene {
@@ -278,7 +285,8 @@ enum RuneRefCLI {
         var outPath: String? = nil
         var useGPU: Bool = false
         var blame: (Int, Int)? = nil
-        var tolerance: Int = 2
+        var tolerance: Int = Int(OracleGPU.defaultTolerance)
+        var toleranceExplicit: Bool = false
         var maxFailing: Int = 0
         var diffFlag: Bool = false
     }
@@ -327,6 +335,7 @@ enum RuneRefCLI {
                 let raw = try nextVal()
                 guard let v = Int(raw), v >= 0 else { throw CLIError.invalidArgument("invalid --tolerance '\(raw)'") }
                 opts.tolerance = v
+                opts.toleranceExplicit = true
             case "--max-failing":
                 let raw = try nextVal()
                 guard let v = Int(raw), v >= 0 else { throw CLIError.invalidArgument("invalid --max-failing '\(raw)'") }
@@ -367,15 +376,63 @@ enum RuneRefCLI {
         }
     }
 
-    static func makeRenderFrame(from scene: OracleScene) -> RenderFrame {
+    private final class SendableOffscreenBox: @unchecked Sendable {
+        let renderer: OffscreenGPURenderer
+        private var glyphGen: UInt64 = 1
+
+        init(_ renderer: OffscreenGPURenderer) {
+            self.renderer = renderer
+        }
+
+        func renderOracle(_ scene: OracleScene) throws -> [UInt8] {
+            let gen = glyphGen
+            glyphGen &+= 1
+            return try renderer.renderOffscreen(makeRenderFrame(from: scene, glyphGeneration: gen)).rgba
+        }
+    }
+
+    static func adapterInfo(for offscreen: OffscreenGPURenderer) -> RefAdapterInfo {
+        if case .success(let probed) = OracleGPU.probeSystemAdapter(), offscreen.adapter.backend == .metal {
+            return probed
+        }
+        let backend: RefGpuBackend
+        switch offscreen.adapter.backend {
+        case .metal: backend = .metal
+        case .openGL, .openGLES: backend = .gl
+        case .webGL2: backend = .webgpu
+        }
+        return RefAdapterInfo(
+            name: offscreen.adapter.device,
+            vendor: 0,
+            device: 0,
+            deviceType: .other,
+            driver: offscreen.adapter.backend.rawValue,
+            driverInfo: offscreen.adapter.version ?? "",
+            backend: backend
+        )
+    }
+
+    static func makeRefGpuRenderer(offscreen: OffscreenGPURenderer) -> RefGpuRenderer {
+        let info = adapterInfo(for: offscreen)
+        let box = SendableOffscreenBox(offscreen)
+        return RefGpuRenderer(adapterInfo: info, offscreenFormat: .linear) { scene in
+            try box.renderOracle(scene)
+        }
+    }
+
+    static func makeRenderFrame(from scene: OracleScene, glyphGeneration: UInt64 = 1) -> RenderFrame {
         var instances: [RenderInstance] = []
         instances.reserveCapacity(scene.primitives.count)
         for p in scene.primitives {
             let kind = p.params.count > 1 ? p.params[1] : 0
             let rect = SIMD4<Float>(p.rect[0], p.rect[1], p.rect[2], p.rect[3])
-            let radii = SIMD4<Float>(p.radii[0], p.radii[1], p.radii[2], p.radii[3])
+            // `OracleScene` carries one grayscale R8 glyph atlas and no outline store; clear legacy
+            // non-zero `radii` and `params[2]` on glyphs to match upstream `gpu.rs`.
+            let radii: SIMD4<Float> = kind == 2.0 ? .zero : SIMD4<Float>(p.radii[0], p.radii[1], p.radii[2], p.radii[3])
             let fill = SIMD4<Float>(p.fill[0], p.fill[1], p.fill[2], p.fill[3])
-            let params = SIMD4<Float>(p.params[0], p.params[1], p.params[2], p.params[3])
+            let params: SIMD4<Float> = kind == 2.0
+                ? SIMD4<Float>(p.params[0], p.params[1], 0.0, p.params[3])
+                : SIMD4<Float>(p.params[0], p.params[1], p.params[2], p.params[3])
             let uv = SIMD4<Float>(p.uv[0], p.uv[1], p.uv[2], p.uv[3])
             let clip = SIMD4<Float>(p.clip[0], p.clip[1], p.clip[2], p.clip[3])
             let fadeWidth = SIMD4<Float>(p.fade[0], p.fade[1], p.fade[2], p.fade[3])
@@ -422,7 +479,7 @@ enum RuneRefCLI {
             srgbBlend: false,
             clearColor: clear,
             glyphs: atlas,
-            glyphGeneration: 1,
+            glyphGeneration: glyphGeneration,
             instances: instances
         )
     }
@@ -434,13 +491,22 @@ enum RuneRefCLI {
             var frame = OracleFrame(width: oracleScene.width, height: oracleScene.height, provenance: true)
             frame.render(oracleScene)
 
-            let gpuFrame = opts.useGPU || opts.diffFlag
-                ? try OffscreenGPURenderer(reportAdapter: true).renderOffscreen(makeRenderFrame(from: oracleScene))
-                : nil
-            if opts.useGPU, let gpuFrame {
-                print("blake3=\(Blake3.hashHex(gpuFrame.rgba))")
+            let gpu: RefGpuRenderer?
+            let gpuRgba: [UInt8]?
+            if opts.useGPU || opts.diffFlag {
+                let offscreen = try OffscreenGPURenderer(reportAdapter: true)
+                let refGpu = makeRefGpuRenderer(offscreen: offscreen)
+                gpu = refGpu
+                gpuRgba = try refGpu.render(oracleScene)
+            } else {
+                gpu = nil
+                gpuRgba = nil
+            }
+            if opts.useGPU, let gpuRgba {
+                print("blake3=\(Blake3.hashHex(gpuRgba))")
                 if let outPath = opts.outPath {
-                    try gpuFrame.writePNG(to: URL(fileURLWithPath: outPath))
+                    let pngFrame = Frame(width: Int(oracleScene.width), height: Int(oracleScene.height), rgba: gpuRgba)
+                    try pngFrame.writePNG(to: URL(fileURLWithPath: outPath))
                     print("wrote \(outPath)")
                 }
             } else {
@@ -467,12 +533,15 @@ enum RuneRefCLI {
                     print("clear")
                 }
             }
-            if opts.diffFlag, let gpuFrame {
+            if opts.diffFlag, let gpu, let gpuRgba {
+                let tolerance = opts.toleranceExplicit
+                    ? UInt8(clamping: opts.tolerance)
+                    : gpu.sceneTolerance(oracleScene)
                 let report = Oracle.compare(
                     scene: oracleScene,
                     cpu: frame,
-                    gpu: gpuFrame.rgba,
-                    tolerance: UInt8(clamping: opts.tolerance)
+                    gpu: gpuRgba,
+                    tolerance: tolerance
                 )
                 let enc = JSONEncoder()
                 enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -488,12 +557,15 @@ enum RuneRefCLI {
 
         let scene = try buildScene(name: opts.scene, seed: opts.seed, count: opts.count)
         try scene.validate()
-        let gpuFrame = opts.useGPU || opts.diffFlag
-            ? try OffscreenGPURenderer(reportAdapter: true).renderOffscreen(scene) : nil
+        let offscreen = opts.useGPU || opts.diffFlag ? try OffscreenGPURenderer(reportAdapter: true) : nil
+        let gpuFrame = try offscreen?.renderOffscreen(scene)
         let reference = !opts.useGPU || opts.diffFlag ? try RuneRef.render(scene) : nil
-        if opts.diffFlag, let gpuFrame, let reference {
+        if opts.diffFlag, let offscreen, let gpuFrame, let reference {
+            let tol = opts.toleranceExplicit
+                ? opts.tolerance
+                : Int(OracleGPU.sceneTolerance(for: scene, adapter: adapterInfo(for: offscreen)))
             let diff = RuneRef.compare(scene: scene, expected: reference, actual: gpuFrame,
-                                       channelTolerance: opts.tolerance, maxFailingPixels: opts.maxFailing)
+                                       channelTolerance: tol, maxFailingPixels: opts.maxFailing)
             print("diffPixels=\(diff.differingPixels) maxDelta=\(diff.maxChannelDelta)")
             if !diff.passed {
                 throw CLIError.checkFailed("GPU differs from reference for \(opts.scene)")
@@ -529,17 +601,21 @@ enum RuneRefCLI {
         }
 
         let renderer = try OffscreenGPURenderer(reportAdapter: true)
+        let info = adapterInfo(for: renderer)
         var failures = 0
         for name in names {
             let scene = try buildScene(name: name, seed: opts.seed, count: opts.count)
             try scene.validate()
             let expected = try RuneRef.render(scene)
             let actual = try renderer.renderOffscreen(scene)
+            let tol = opts.toleranceExplicit
+                ? opts.tolerance
+                : Int(OracleGPU.sceneTolerance(for: scene, adapter: info))
             let diff = RuneRef.compare(
                 scene: scene,
                 expected: expected,
                 actual: actual,
-                channelTolerance: opts.tolerance,
+                channelTolerance: tol,
                 maxFailingPixels: opts.maxFailing
             )
             let status = diff.passed ? "PASS" : "FAIL"

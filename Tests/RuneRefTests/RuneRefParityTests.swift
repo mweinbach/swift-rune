@@ -5,24 +5,7 @@ import Testing
 
 @Suite("RuneRef Parity Tests")
 struct RuneRefParityTests {
-    static let upstreamGoldens: [(UInt64, String)] = [
-        (0, "36f6aefc4d7c36910ee798986eb39062edc40385728f9aefe9c11b665daa1478"),
-        (1, "270fb4349cc80c4eaa97e9dd4346f91cbd6fad2e235d0983cd6fd466e54e0675"),
-        (2, "146ccdad62888e39c5ccbc07d8ce81c0d493505be05e11cf7ecf9daed79c562c"),
-        (3, "4c768398c7899a038e6ea5890112819b118e2df31175c9ca9fbaf95712782818"),
-        (4, "2f1dd0f326dbf98c5bd57d06adae49f2c819a3cdffc9e5f75651755ee1139aa4"),
-        (5, "dcdbd7d410d5aa542330a9ab2f6ab7ebc202ea653b268d34c2aab52de9d61cb8"),
-        (6, "9001ab24ecfe59e3f6716e06a95027a985579e0bacdfdda36400b49452cef6d1"),
-        (7, "a459d7aefe2ef5004891c59c8dd110e1a1d5b38aa862af7eedd2483dcbb5ab07"),
-        (8, "6cffd2911ab5b6c5dbba4add0da485a9a9fc7f950255f956577b8329fb6e9f96"),
-        (9, "6091f51afe00ffdca47ce48195d9987913b3295d65b375c5bf42372e561e3a82"),
-        (10, "385a43a7a3d8a30b37cc94e1e7461f3187fa28a5a9bdbafd0117e20d0ed2c643"),
-        (11, "a359ef5267bd87b3977f91fea6ac53a64edf5e4b7a7e2308dca03c191b609d7e"),
-        (12, "71c9655fb9dac08bcbc6b1eb149b445b73e48181d1227e1cdcd2697dd0bb7a91"),
-        (13, "d0c29bdf1e073d56b326fd70ec02cdaa3699de771d3f0f3874ba1d70d46938d0"),
-        (14, "b9e355a0653b0581759327bc5a8c4a40c80e8c5c6b17992c75578a958212a605"),
-        (15, "e42a98b4aba1b188c6579c9f2b2b5fa1a292b166ecf27c0a9f62cd40f9eec26e"),
-    ]
+    static var upstreamGoldens: [(seed: UInt64, hash: String)] { OracleGoldens.canonical }
 
     @Test("BLAKE3 vector sanity and upstream goldens.json 16 canonical seeds match bit-for-bit")
     func goldensMatchUpstreamBitForBit() throws {
@@ -35,6 +18,7 @@ struct RuneRefParityTests {
         #expect(Blake3.hashHex(longBytes).count == 64)
         #expect(Blake3.hashHex([]) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
 
+        #expect(Self.upstreamGoldens.count == 16)
         for (seed, expectedHash) in Self.upstreamGoldens {
             let scene = OracleGenerator.seeded(seed: seed, count: 8)
             try scene.validate()
@@ -222,12 +206,37 @@ struct RuneRefParityTests {
             origin: [2.0, 1.0, 106.0, 108.0],
             clip: [4.0, 2.0, 100.0, 100.0]
         )
+        let runeFade = Rune.packFade(
+            width: SIMD4<Float>(8.0, 4.0, 12.0, 16.0),
+            origin: SIMD4<Float>(2.0, 1.0, 106.0, 108.0),
+            clip: SIMD4<Float>(4.0, 2.0, 100.0, 100.0)
+        )
+        #expect(fade == [runeFade.x, runeFade.y, runeFade.z, runeFade.w])
         let unpackedFade = OraclePrimitive.unpackFade(fade)
         #expect(unpackedFade.width == [8.0, 4.0, 12.0, 16.0])
         #expect(abs(unpackedFade.offset[0] - 0.25) < 0.01)
         #expect(abs(unpackedFade.offset[1] - 0.25) < 0.01)
         #expect(abs(unpackedFade.offset[2] - 0.5) < 0.01)
         #expect(abs(unpackedFade.offset[3] - 0.5) < 0.01)
+        #expect(OraclePrimitive.unpackFadeStopMask(fade) == 0)
+
+        // 7-bit fade offsets + bit-7 stop tags (`STOP_FADE_BIAS`, #1329) match Rune.packFade bit-for-bit.
+        #expect(OraclePrimitive.stopFadeBias == STOP_FADE_BIAS)
+        let stopWidths: [Float] = [OraclePrimitive.stopFadeBias + 16.0, -8.0, OraclePrimitive.stopFadeBias + 24.0, 0.0]
+        let stopOrigin: [Float] = [0.0, 2.0, 112.0, 100.0]
+        let stopClip: [Float] = [4.0, 4.0, 100.0, 100.0]
+        let packedStops = OraclePrimitive.packFade(width: stopWidths, origin: stopOrigin, clip: stopClip)
+        let runePackedStops = Rune.packFade(
+            width: SIMD4<Float>(stopWidths[0], stopWidths[1], stopWidths[2], stopWidths[3]),
+            origin: SIMD4<Float>(stopOrigin[0], stopOrigin[1], stopOrigin[2], stopOrigin[3]),
+            clip: SIMD4<Float>(stopClip[0], stopClip[1], stopClip[2], stopClip[3])
+        )
+        #expect(packedStops == [runePackedStops.x, runePackedStops.y, runePackedStops.z, runePackedStops.w])
+        #expect(OraclePrimitive.unpackFadeStopMask(packedStops) == 0b0101)
+        let unpackedStops = OraclePrimitive.unpackFade(packedStops)
+        #expect(unpackedStops.width == [16.0, -8.0, 24.0, 0.0])
+        let runeUnpackedStops = Rune.unpackFade(runePackedStops)
+        #expect(unpackedStops.offset == [runeUnpackedStops.offset.x, runeUnpackedStops.offset.y, runeUnpackedStops.offset.z, runeUnpackedStops.offset.w])
 
         let radii = OraclePrimitive.packClipRadii(
             clip: [0.0, 0.0, 100.0, 100.0],
@@ -1085,5 +1094,51 @@ struct RuneRefParityTests {
         cpuDoubled.render(doubled)
         let cpuDiff = Oracle.compare(scene: doubled, cpu: cpuSingle, gpu: cpuDoubled.rgba, tolerance: 1)
         #expect(cpuDiff.outlierPixels == 0, "rune-ref turned PlusLighter clamped after interpolation: \(cpuDiff)")
+    }
+
+    @Test("reference.rs:602 nested_layer_holes_cut_every_circle_and_keep_outside_opaque")
+    func nestedLayerHolesCutEveryCircleAndKeepOutsideOpaque() throws {
+        var scene = OracleGenerator.scene(records: [])
+        scene.width = 64
+        scene.height = 32
+        scene.clear = [0.0, 0.0, 0.0, 0.0]
+
+        let outer = OraclePrimitive.layerHole(
+            node: 1,
+            source: "layer/hole-outer",
+            rect: [0.0, 0.0, 64.0, 32.0],
+            center: (16.0, 16.0),
+            innerRadius: 4.0,
+            outerRadius: 5.0
+        )
+        let inner = OraclePrimitive.layerHole(
+            node: 2,
+            source: "layer/hole-inner",
+            rect: [0.0, 0.0, 64.0, 32.0],
+            center: (48.0, 16.0),
+            innerRadius: 4.0,
+            outerRadius: 5.0
+        )
+        var fill = plainPrim(0.0)
+        fill.node = 3
+        fill.rect = [0.0, 0.0, 64.0, 32.0]
+        fill.fill = [1.0, 1.0, 1.0, 1.0]
+
+        scene.primitives = [
+            outer,
+            inner,
+            fill,
+            OraclePrimitive.layerEnd(node: 2),
+            OraclePrimitive.layerEnd(node: 1),
+        ]
+        let frame = try renderOracle(scene)
+        func px(_ x: Int, _ y: Int) -> [UInt8] {
+            let idx = (y * 64 + x) * 4
+            return Array(frame.rgba[idx..<(idx + 4)])
+        }
+        #expect(px(16, 16) == [0, 0, 0, 0], "first hole centre is clear")
+        #expect(px(48, 16) == [0, 0, 0, 0], "second hole centre is clear")
+        #expect(px(32, 16) == [255, 255, 255, 255], "midpoint between holes stays opaque")
+        #expect(px(4, 4) == [255, 255, 255, 255], "corner outside both holes stays opaque")
     }
 }

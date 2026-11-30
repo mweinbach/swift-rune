@@ -583,7 +583,7 @@ public struct RenderInstance: Sendable, Equatable {
             }
             let lo = SIMD2<Float>(rect.x - grow, rect.y - grow)
             let hi = SIMD2<Float>(rect.x + rect.z + grow, rect.y + rect.w + grow)
-            if kind <= KIND_SHADOW && uv.z < 0.0 {
+            if (kind == KIND_RECT || kind == KIND_SHADOW) && uv.z < 0.0 {
                 raw = Self.clampBand(rect: rect, uv: uv, lo: lo, hi: hi)
             } else {
                 raw = SIMD4<Float>(lo.x, lo.y, hi.x, hi.y)

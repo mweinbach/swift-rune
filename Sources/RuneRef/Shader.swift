@@ -150,19 +150,25 @@ public enum RefShader {
         return s * y
     }
 
-    /// Analytic 2D Gaussian rounded-rect shadow coverage (Evan Wallace method).
+    /// Analytic 2D Gaussian rounded-rect shadow coverage (Evan Wallace method) with per-corner radii `[tl, tr, br, bl]` (#1573).
     public static func gaussianShadowCoverage(
         p: SIMD2<Float>,
         halfSize: SIMD2<Float>,
-        radius: Float,
+        radii: SIMD4<Float>,
         blur: Float
     ) -> Float {
-        let sigma = max(blur * 0.5, 0.25)
         if blur <= 0.5 {
-            let sd = sdBox(p, halfSize: halfSize, radii: SIMD4<Float>(repeating: radius))
+            let sd = sdBox(p, halfSize: halfSize, radii: radii)
             return boxCoverage(sd)
         }
-        let r = min(max(0, radius), min(halfSize.x, halfSize.y))
+        let sigma = max(blur * 0.5, 0.25)
+        let maxR = min(halfSize.x, halfSize.y)
+        let r4 = SIMD4<Float>(
+            min(max(0.0, abs(radii.x)), maxR),
+            min(max(0.0, abs(radii.y)), maxR),
+            min(max(0.0, abs(radii.z)), maxR),
+            min(max(0.0, abs(radii.w)), maxR)
+        )
         let invSqrt2Sigma = 1.0 / (1.41421356 * sigma)
 
         // 4-point midpoint quadrature across [-3*sigma, +3*sigma] along Y
@@ -174,16 +180,30 @@ public enum RefShader {
         var integral: Float = 0.0
         for i in 0..<4 {
             let y = low + (Float(i) + 0.5) * step
-            let cy = max(0.0, abs(y) - (halfSize.y - r))
-            let xHalf = (halfSize.x - r) + sqrtf(max(0.0, r * r - cy * cy))
-            let x0 = (p.x - xHalf) * invSqrt2Sigma
-            let x1 = (p.x + xHalf) * invSqrt2Sigma
+            let cl = y > 0.0 ? r4.w : r4.x
+            let cr = y > 0.0 ? r4.z : r4.y
+            let cyl = max(0.0, abs(y) - (halfSize.y - cl))
+            let cyr = max(0.0, abs(y) - (halfSize.y - cr))
+            let xHalfL = (halfSize.x - cl) + sqrtf(max(0.0, cl * cl - cyl * cyl))
+            let xHalfR = (halfSize.x - cr) + sqrtf(max(0.0, cr * cr - cyr * cyr))
+            let x0 = (p.x - xHalfR) * invSqrt2Sigma
+            let x1 = (p.x + xHalfL) * invSqrt2Sigma
             let xInt = 0.5 * (erfApprox(x1) - erfApprox(x0))
             let dy = (y - p.y) / sigma
             let weight = 0.3989422804 * expf(-0.5 * dy * dy) / sigma
             integral += xInt * weight * step
         }
         return clamp01(integral)
+    }
+
+    /// Analytic 2D Gaussian rounded-rect shadow coverage (uniform corner radius overload).
+    public static func gaussianShadowCoverage(
+        p: SIMD2<Float>,
+        halfSize: SIMD2<Float>,
+        radius: Float,
+        blur: Float
+    ) -> Float {
+        gaussianShadowCoverage(p: p, halfSize: halfSize, radii: SIMD4<Float>(repeating: radius), blur: blur)
     }
 
     /// Analytic capsule or butt-capped line segment coverage with sub-pixel stroke weighting.
@@ -470,8 +490,13 @@ public enum RefShader {
             let spread = prim.params.z
             let shadowCenter = SIMD2<Float>(boxRect.x + boxRect.z * 0.5, boxRect.y + boxRect.w * 0.5) + offset
             let shadowHalf = SIMD2<Float>(max(0, boxRect.z * 0.5 + spread), max(0, boxRect.w * 0.5 + spread))
-            let r = abs(pickCornerRadius(fragCoord - shadowCenter, prim.radii)) + spread
-            var cov = gaussianShadowCoverage(p: fragCoord - shadowCenter, halfSize: shadowHalf, radius: max(0, r), blur: prim.params.x)
+            let r4 = SIMD4<Float>(
+                max(0, abs(prim.radii.x) + spread),
+                max(0, abs(prim.radii.y) + spread),
+                max(0, abs(prim.radii.z) + spread),
+                max(0, abs(prim.radii.w) + spread)
+            )
+            var cov = gaussianShadowCoverage(p: fragCoord - shadowCenter, halfSize: shadowHalf, radii: r4, blur: prim.params.x)
             if prim.params.w > 0.5 {
                 // Cut out caster interior
                 let casterCenter = SIMD2<Float>(boxRect.x + boxRect.z * 0.5, boxRect.y + boxRect.w * 0.5)
@@ -489,8 +514,13 @@ public enum RefShader {
             let spread = prim.params.z
             let offset = SIMD2<Float>(prim.uv.x, prim.uv.y)
             let innerHalf = SIMD2<Float>(max(0, halfSize.x - spread), max(0, halfSize.y - spread))
-            let r = max(0, abs(pickCornerRadius(localP - offset, prim.radii)) - spread)
-            let lit = gaussianShadowCoverage(p: localP - offset, halfSize: innerHalf, radius: r, blur: prim.params.x)
+            let r4 = SIMD4<Float>(
+                max(0, abs(prim.radii.x) - spread),
+                max(0, abs(prim.radii.y) - spread),
+                max(0, abs(prim.radii.z) - spread),
+                max(0, abs(prim.radii.w) - spread)
+            )
+            let lit = gaussianShadowCoverage(p: localP - offset, halfSize: innerHalf, radii: r4, blur: prim.params.x)
             let cov = outerCov * clamp01(1.0 - lit)
             let a = prim.fill.w * cov
             outPremul = SIMD4<Float>(prim.fill.x * a, prim.fill.y * a, prim.fill.z * a, a)

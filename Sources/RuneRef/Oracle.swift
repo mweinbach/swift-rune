@@ -279,22 +279,28 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
         return Float(bitPattern: sign | ((exp + (127 - 15)) << 23) | (frac << 13))
     }
 
-    /// Upstream `rune::render::pack_fade`.
+    /// Bias added to a fade width to tag an edge as using `ScrollFade.stops` (`STOP_FADE_BIAS`, `#1329`).
+    public static let stopFadeBias: Float = 131_072.0
+
+    /// Upstream `rune::render::pack_fade` (`#1329`: 7-bit origin offsets `0..127` + bit-7 explicit stops tag).
     public static func packFade(width: [Float], origin: [Float], clip: [Float]) -> [UInt32] {
         var halves: [UInt32] = [0, 0, 0, 0]
         var offsets: UInt32 = 0
         for edge in 0..<4 {
-            let clamped = min(max(width[edge], -65504.0), 65504.0)
+            let isStops = width[edge] > stopFadeBias
+            let rawW = isStops ? (width[edge] - stopFadeBias) : width[edge]
+            let clamped = min(max(rawW, -65504.0), 65504.0)
             halves[edge] = UInt32(float32To16Bits(clamped))
             let distance = edge < 2 ? (clip[edge] - origin[edge]) : (origin[edge] - clip[edge])
-            let w = abs(width[edge])
+            let w = abs(rawW)
             let offset = w > 0.0 ? min(max(distance / w, 0.0), 1.0) : 0.0
-            offsets |= UInt32(offset * 255.0 + 0.5) << UInt32(edge * 8)
+            let byte = min(UInt32(offset * 127.0 + 0.5), 127) | (isStops ? 0x80 : 0)
+            offsets |= byte << UInt32(edge * 8)
         }
         return [halves[0] | (halves[1] << 16), halves[2] | (halves[3] << 16), offsets, 0]
     }
 
-    /// Upstream `rune::render::unpack_fade`.
+    /// Upstream `rune::render::unpack_fade` (`#1329`: 7-bit origin offsets masked with `0x7F` / `127.0`).
     public static func unpackFade(_ fade: [UInt32]) -> (width: [Float], offset: [Float]) {
         var widths: [Float] = []
         var offsets: [Float] = []
@@ -303,9 +309,20 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
         for e in 0..<4 {
             let bits = UInt16(truncatingIfNeeded: fade[e / 2] >> UInt32((e % 2) * 16))
             widths.append(float16BitsTo32(bits))
-            offsets.append(Float((fade[2] >> UInt32(e * 8)) & 255) / 255.0)
+            offsets.append(Float((fade[2] >> UInt32(e * 8)) & 0x7F) / 127.0)
         }
         return (widths, offsets)
+    }
+
+    /// Returns a 4-bit edge mask whose bit `e` is set when edge `e` carries the bit-7 `ScrollFade.stops` tag (`#1329`).
+    public static func unpackFadeStopMask(_ fade: [UInt32]) -> UInt8 {
+        var mask: UInt8 = 0
+        for e in 0..<4 {
+            if ((fade[2] >> UInt32(e * 8)) & 0x80) != 0 {
+                mask |= UInt8(1 << e)
+            }
+        }
+        return mask
     }
 
     /// Upstream `rune::render::pack_clip_radii`.

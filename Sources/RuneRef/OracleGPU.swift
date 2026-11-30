@@ -279,9 +279,12 @@ public final class RefGpuRenderer: @unchecked Sendable {
     /// adapter exists and `RUNE_ALLOW_NO_GPU=1` is set; traps otherwise (matches `GpuRenderer::test_new`).
     #if !os(WASI)
     public static func testNew(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        logAdapter: Bool = true,
+        tryCreate: (() -> Result<RefGpuRenderer, RefGpuRendererError>)? = nil
     ) -> RefGpuRenderer? {
-        switch tryNew() {
+        let result = tryCreate?() ?? tryNew(logAdapter: logAdapter)
+        switch result {
         case .success(let renderer):
             return renderer
         case .failure(let error):

@@ -553,12 +553,14 @@ public enum OracleShader {
         ]
         var alpha: Float = 1.0
         for edge in 0..<4 {
-            let f = min(max(i.fade[edge], -65504.0), 65504.0)
+            let isStops = i.fade[edge] > OraclePrimitive.stopFadeBias
+            let rawW = isStops ? (i.fade[edge] - OraclePrimitive.stopFadeBias) : i.fade[edge]
+            let f = min(max(rawW, -65504.0), 65504.0)
             let width = OraclePrimitive.float16BitsTo32(OraclePrimitive.float32To16Bits(f))
             let distance = edge < 2 ? (i.clip[edge] - origin[edge]) : (origin[edge] - i.clip[edge])
-            let w = abs(i.fade[edge])
+            let w = abs(rawW)
             let rawOffset = w > 0.0 ? clamp(distance / w) : 0.0
-            let offset = floorf(rawOffset * 255.0 + 0.5) / 255.0
+            let offset = min(floorf(rawOffset * 127.0 + 0.5), 127.0) / 127.0
             let edgeCov: Float
             if offset >= 1.0 {
                 edgeCov = ramp(hard[edge], 0.0)

@@ -6,15 +6,88 @@ import Testing
 #if canImport(Metal)
 import Metal
 
-private actor GenerationCounter {
-    private var next: UInt64 = 100
-    func allocate() -> UInt64 {
-        next &+= 1
-        return next
+private final class SendableMetalBox: @unchecked Sendable {
+    private let lock = NSLock()
+    let metal: MetalRenderer
+    private var nextGen: UInt64 = 100
+
+    init(_ metal: MetalRenderer) {
+        self.metal = metal
+    }
+
+    func renderOracle(_ scene: OracleScene) throws -> [UInt8] {
+        try lock.withLock {
+            nextGen &+= 1
+            let rf = makeRenderFrame(from: scene, glyphGeneration: nextGen)
+            return try metal.renderOffscreen(rf).rgba
+        }
     }
 }
 
-private let sharedGen = GenerationCounter()
+/// Test harness routing Metal differential tests through `RefGpuRenderer.testNew` (`#1746`, `#2129`, `#2143`).
+private final class MetalTestGpu: @unchecked Sendable {
+    let metal: MetalRenderer
+    let refGpu: RefGpuRenderer
+
+    private init(metal: MetalRenderer, refGpu: RefGpuRenderer) {
+        self.metal = metal
+        self.refGpu = refGpu
+    }
+
+    static func open(logAdapter: Bool = false) -> MetalTestGpu? {
+        final class Capture: @unchecked Sendable {
+            var metal: MetalRenderer?
+        }
+        let capture = Capture()
+        guard let refGpu = RefGpuRenderer.testNew(logAdapter: logAdapter, tryCreate: {
+            do {
+                let metal = try MetalRenderer()
+                capture.metal = metal
+                let box = SendableMetalBox(metal)
+                let info: RefAdapterInfo
+                if case .success(let probed) = OracleGPU.probeSystemAdapter() {
+                    info = probed
+                } else {
+                    info = RefAdapterInfo(
+                        name: metal.device.name,
+                        vendor: metal.device.supportsFamily(.apple1) ? 0x106B : 0,
+                        device: UInt32(truncatingIfNeeded: metal.device.registryID),
+                        deviceType: metal.device.hasUnifiedMemory ? .integratedGpu : .discreteGpu,
+                        driver: "Metal",
+                        driverInfo: "",
+                        backend: .metal
+                    )
+                }
+                let renderer = RefGpuRenderer(adapterInfo: info, offscreenFormat: .linear) { scene in
+                    try box.renderOracle(scene)
+                }
+                return .success(renderer)
+            } catch {
+                return .failure(RefGpuRendererError("no GPU adapter: \(error)"))
+            }
+        }), let metal = capture.metal else {
+            return nil
+        }
+        return MetalTestGpu(metal: metal, refGpu: refGpu)
+    }
+
+    var adapterInfo: RefAdapterInfo { refGpu.adapterInfo }
+    func compositeTolerance() -> UInt8 { refGpu.compositeTolerance() }
+    func sceneTolerance(_ scene: OracleScene) -> UInt8 { refGpu.sceneTolerance(scene) }
+    func sceneTolerance(_ scene: RefScene) -> UInt8 { refGpu.sceneTolerance(scene) }
+
+    func render(_ scene: OracleScene) throws -> [UInt8] {
+        try refGpu.render(scene)
+    }
+
+    func renderOffscreen(_ frame: RenderFrame) throws -> Frame {
+        try metal.renderOffscreen(frame)
+    }
+
+    func renderOffscreen(_ scene: RefScene) throws -> Frame {
+        try metal.renderOffscreen(scene)
+    }
+}
 
 private func oraclePrimitive(from inst: RenderInstance, node: UInt32, source: String) -> OraclePrimitive {
     let (fadeW, off) = unpackFade(inst.fade)
@@ -132,31 +205,28 @@ private let glyphTexelBoundaryJSON = #"{"width":64,"height":64,"clear":[0.025,0.
 struct MetalDifferentialTests {
     @Test("OracleScene via RenderFrame matches OracleFrame on glyph-texel-boundary regression")
     func glyphTexelBoundaryRenderFrameDiff() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
         let scene = try JSONDecoder().decode(OracleScene.self, from: Data(glyphTexelBoundaryJSON.utf8))
         try scene.validate()
         var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
         cpu.render(scene)
-        let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-        let gpuFrame = try gpu.renderOffscreen(rf)
-        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+        let gpuRgba = try gpu.render(scene)
+        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: gpu.sceneTolerance(scene))
         #expect(report.outlierPixels == 0, "report=\(report)")
     }
 
     @Test("OracleGenerator.seeded/dashed/radial via RenderFrame match OracleFrame")
     func oracleGeneratorsRenderFrameDiff() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
+        let compositeTol = gpu.compositeTolerance()
 
         for seed: UInt64 in 0..<16 {
             let scene = OracleGenerator.seeded(seed: seed, count: 8)
             try scene.validate()
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: compositeTol)
             #expect(report.outlierPixels == 0, "seeded seed \(seed): \(report)")
         }
 
@@ -165,9 +235,8 @@ struct MetalDifferentialTests {
             try scene.validate()
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: compositeTol)
             #expect(report.outlierPixels == 0, "dashed seed \(seed): \(report)")
         }
 
@@ -176,17 +245,16 @@ struct MetalDifferentialTests {
             try scene.validate()
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: compositeTol)
             #expect(report.outlierPixels == 0, "radial seed \(seed): \(report)")
         }
     }
 
     @Test("Oracle turned layers, rotated glyphs, effect slots, and rounded clips via RenderFrame match OracleFrame")
     func oracleAdvancedFeaturesRenderFrameDiff() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
+        let compositeTol = gpu.compositeTolerance()
 
         // Turned layers (inner contents bounded within layer rect so Metal's cropped layer texture matches)
         for seed: UInt64 in 0..<8 {
@@ -227,9 +295,8 @@ struct MetalDifferentialTests {
             try scene.validate()
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: compositeTol)
             #expect(report.outlierPixels == 0, "turned layer seed \(seed): \(report)")
         }
 
@@ -251,9 +318,8 @@ struct MetalDifferentialTests {
             try scene.validate()
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: compositeTol)
             #expect(report.outlierPixels == 0, "rotated glyph seed \(seed): \(report)")
         }
 
@@ -275,9 +341,8 @@ struct MetalDifferentialTests {
             try scene.validate()
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: compositeTol)
             #expect(report.outlierPixels == 0, "effect slot seed \(seed): \(report)")
         }
 
@@ -334,22 +399,21 @@ struct MetalDifferentialTests {
             )
             var cpuRL = OracleFrame(width: 64, height: 64, provenance: true)
             cpuRL.render(roundLayerScene)
-            let gpuRL = try gpu.renderOffscreen(makeRenderFrame(from: roundLayerScene, glyphGeneration: await sharedGen.allocate()))
-            let reportRL = Oracle.compare(scene: roundLayerScene, cpu: cpuRL, gpu: gpuRL.rgba, tolerance: 2)
+            let gpuRL = try gpu.render(roundLayerScene)
+            let reportRL = Oracle.compare(scene: roundLayerScene, cpu: cpuRL, gpu: gpuRL, tolerance: OracleGPU.defaultTolerance)
             #expect(reportRL.outlierPixels == 0, "rounded clip layer[\(idx)]: \(reportRL)")
         }
     }
 
     @Test("RefGenerator dashed, radial, scene, and seeded (without linearGradient borderWidth) match MetalRenderer RefScene path")
     func refGeneratorMetalRefSceneCheck() throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         for seed: UInt64 in 0..<8 {
             let s = RefGenerator.dashed(seed: seed, count: 6)
             let cpu = try RuneRef.render(s)
             let actual = try gpu.renderOffscreen(s)
-            let diff = RuneRef.compare(scene: s, expected: cpu, actual: actual, channelTolerance: 2, maxFailingPixels: 0)
+            let diff = RuneRef.compare(scene: s, expected: cpu, actual: actual, channelTolerance: Int(gpu.sceneTolerance(s)), maxFailingPixels: 0)
             #expect(diff.passed, "RefGenerator.dashed(\(seed)): \(diff)")
         }
 
@@ -357,13 +421,10 @@ struct MetalDifferentialTests {
             let s = RefGenerator.radial(seed: seed, count: 6)
             let cpu = try RuneRef.render(s)
             let actual = try gpu.renderOffscreen(s)
-            let diff = RuneRef.compare(scene: s, expected: cpu, actual: actual, channelTolerance: 2, maxFailingPixels: 0)
+            let diff = RuneRef.compare(scene: s, expected: cpu, actual: actual, channelTolerance: Int(gpu.sceneTolerance(s)), maxFailingPixels: 0)
             #expect(diff.passed, "RefGenerator.radial(\(seed)): \(diff)")
         }
 
-        // NOTE: MetalRenderer.mslSource (`kind == 4`, linearGradient) omits `params.x > 0` border-ring masking
-        // present in `RefShader.evaluatePrimitive` (`Shader.swift:519-530`). Verify all other primitives across
-        // 8 seeded scenes pass when `borderWidth == 0` on linearGradient.
         for seed: UInt64 in 0..<8 {
             var s = RefGenerator.seeded(seed: seed, count: 6)
             for idx in s.primitives.indices where s.primitives[idx].kind == .linearGradient {
@@ -371,7 +432,7 @@ struct MetalDifferentialTests {
             }
             let cpu = try RuneRef.render(s)
             let actual = try gpu.renderOffscreen(s)
-            let diff = RuneRef.compare(scene: s, expected: cpu, actual: actual, channelTolerance: 2, maxFailingPixels: 0)
+            let diff = RuneRef.compare(scene: s, expected: cpu, actual: actual, channelTolerance: Int(gpu.sceneTolerance(s)), maxFailingPixels: 0)
             #expect(diff.passed, "RefGenerator.seeded(\(seed), no gradient border): \(diff)")
         }
 
@@ -384,14 +445,14 @@ struct MetalDifferentialTests {
         let genScene = RefGenerator.scene(from: [record0, record1])
         let cpuGen = try RuneRef.render(genScene)
         let actualGen = try gpu.renderOffscreen(genScene)
-        let diffGen = RuneRef.compare(scene: genScene, expected: cpuGen, actual: actualGen, channelTolerance: 2, maxFailingPixels: 0)
+        let diffGen = RuneRef.compare(scene: genScene, expected: cpuGen, actual: actualGen, channelTolerance: Int(gpu.sceneTolerance(genScene)), maxFailingPixels: 0)
         #expect(diffGen.passed, "RefGenerator.scene: \(diffGen)")
     }
 
     @Test("TextSystem shaped glyph run (addTextRun pattern) matches OracleFrame vs RenderFrame")
     func shapedTextRunDifferential() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
+        let compositeTol = gpu.compositeTolerance()
 
         let strings = ["Rune ffi", "Ág jW", "012345", "a\u{301} test"]
         for seed: UInt64 in 0..<UInt64(strings.count) {
@@ -409,18 +470,25 @@ struct MetalDifferentialTests {
                 scene.primitives[i].uv[1] += 960.0
             }
             let atlas = textSystem.glyphAtlas.atlas
-            var atlasBytes = atlas.texels
-            let copyH = min(Int(scene.atlas.height), 32)
-            let copyW = min(Int(scene.atlas.width), 32)
-            if atlas.width >= 992 && atlas.height >= 992 {
-                for y in 0..<copyH {
-                    let dstStart = (y + 960) * atlas.width + 960
-                    let srcStart = y * Int(scene.atlas.width)
-                    for x in 0..<copyW {
-                        atlasBytes[dstStart + x] = scene.atlas.data[srcStart + x]
+            let atlasWidth = max(atlas.width, GlyphAtlas.atlasSize)
+            var atlasBytes: [UInt8]
+            if atlas.width == atlasWidth {
+                atlasBytes = atlas.texels
+            } else {
+                atlasBytes = [UInt8](repeating: 0, count: max(atlas.height, 1) * atlasWidth)
+                for y in 0..<atlas.height {
+                    let srcStart = y * atlas.width
+                    let dstStart = y * atlasWidth
+                    for x in 0..<atlas.width {
+                        atlasBytes[dstStart + x] = atlas.texels[srcStart + x]
                     }
                 }
             }
+            let atlasHeight = OracleGPU.mergeGeneratedAtlas(
+                scene.atlas,
+                into: &atlasBytes,
+                atlasWidth: atlasWidth
+            )
             let first = UInt32(scene.primitives.count + 1)
             for (n, q) in shaped.glyphs.enumerated() {
                 let u0 = q.uv.x * Float(atlas.width)
@@ -438,14 +506,13 @@ struct MetalDifferentialTests {
                     fade: [0, 0, 0, 0]
                 ))
             }
-            scene.atlas = OracleAtlas(width: UInt32(atlas.width), height: UInt32(atlas.height), data: atlasBytes)
+            scene.atlas = OracleAtlas(width: UInt32(atlasWidth), height: atlasHeight, data: atlasBytes)
             try scene.validate()
 
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: compositeTol)
             #expect(report.outlierPixels == 0, "text-run seed \(seed): \(report)")
         }
     }
@@ -558,8 +625,7 @@ struct MetalDifferentialTests {
 
     @Test("differential.rs:74 cpu_gpu_proptest across 128 OracleGenerator.scene cases")
     func cpuGpuProptestRenderFrameDiff() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
         func nextByte() -> UInt8 {
@@ -578,17 +644,15 @@ struct MetalDifferentialTests {
             try scene.validate()
             var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
             cpu.render(scene)
-            let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-            let gpuFrame = try gpu.renderOffscreen(rf)
-            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+            let gpuRgba = try gpu.render(scene)
+            let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: gpu.sceneTolerance(scene))
             #expect(report.outlierPixels == 0, "cpu_gpu_proptest case \(c): \(report)")
         }
     }
 
     @Test("differential.rs:151 gpu_metamorphic translation, transparent, unclipped, and disjoint permutation")
     func gpuMetamorphicRenderFrameDiff() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         func close(_ a: ArraySlice<UInt8>, _ b: ArraySlice<UInt8>) -> Bool {
             a.count == b.count && zip(a, b).allSatisfy { abs(Int($0.0) - Int($0.1)) <= 2 }
@@ -596,13 +660,13 @@ struct MetalDifferentialTests {
 
         for seed: UInt64 in 0..<32 {
             let scene = OracleGenerator.seeded(seed: seed, count: 8)
-            let original = try gpu.renderOffscreen(makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())).rgba
+            let original = try gpu.render(scene)
 
             var shifted = scene
             shifted.width += 4
             shifted.height += 6
             OracleGenerator.translate(&shifted, x: 4.0, y: 6.0)
-            let actualShifted = try gpu.renderOffscreen(makeRenderFrame(from: shifted, glyphGeneration: await sharedGen.allocate())).rgba
+            let actualShifted = try gpu.render(shifted)
             for y in 0..<64 {
                 let rowA = original[(y * 256)..<((y + 1) * 256)]
                 let rowB = actualShifted[((y + 6) * 68 + 4) * 4 ..< ((y + 6) * 68 + 68) * 4]
@@ -618,7 +682,7 @@ struct MetalDifferentialTests {
                 }
                 transparent.primitives.append(p)
             }
-            let transparentRgba = try gpu.renderOffscreen(makeRenderFrame(from: transparent, glyphGeneration: await sharedGen.allocate())).rgba
+            let transparentRgba = try gpu.render(transparent)
             #expect(original == transparentRgba, "transparent injection mismatch seed \(seed)")
 
             var full = scene
@@ -626,11 +690,11 @@ struct MetalDifferentialTests {
                 full.primitives[i].clip = oracleNoClip
                 full.primitives[i].fade = [0, 0, 0, 0]
             }
-            let unclipped = try gpu.renderOffscreen(makeRenderFrame(from: full, glyphGeneration: await sharedGen.allocate())).rgba
+            let unclipped = try gpu.render(full)
             for i in full.primitives.indices {
                 full.primitives[i].clip = [0, 0, 64, 64]
             }
-            let viewportClipped = try gpu.renderOffscreen(makeRenderFrame(from: full, glyphGeneration: await sharedGen.allocate())).rgba
+            let viewportClipped = try gpu.render(full)
             #expect(close(unclipped[...], viewportClipped[...]), "viewport clip mismatch seed \(seed)")
 
             var disjoint = scene
@@ -645,17 +709,16 @@ struct MetalDifferentialTests {
                 p.fade = [0, 0, 0, 0]
                 disjoint.primitives.append(p)
             }
-            let first = try gpu.renderOffscreen(makeRenderFrame(from: disjoint, glyphGeneration: await sharedGen.allocate())).rgba
+            let first = try gpu.render(disjoint)
             disjoint.primitives = Array(disjoint.primitives.dropFirst(n) + disjoint.primitives.prefix(n))
-            let rotated = try gpu.renderOffscreen(makeRenderFrame(from: disjoint, glyphGeneration: await sharedGen.allocate())).rgba
+            let rotated = try gpu.render(disjoint)
             #expect(first == rotated, "disjoint permutation mismatch seed \(seed)")
         }
     }
 
     @Test("differential.rs:281 multi-stop radial gradient bands match OracleFrame")
     func cpuGpuMultiStopRadialRenderFrameDiff() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         var multi = OracleGenerator.scene(records: [])
         let base = OraclePrimitive(
@@ -681,9 +744,8 @@ struct MetalDifferentialTests {
 
         var cpu = OracleFrame(width: multi.width, height: multi.height, provenance: true)
         cpu.render(multi)
-        let rf = makeRenderFrame(from: multi, glyphGeneration: await sharedGen.allocate())
-        let gpuFrame = try gpu.renderOffscreen(rf)
-        let report = Oracle.compare(scene: multi, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+        let gpuRgba = try gpu.render(multi)
+        let report = Oracle.compare(scene: multi, cpu: cpu, gpu: gpuRgba, tolerance: gpu.sceneTolerance(multi))
         #expect(report.outlierPixels == 0, "multi-stop radial: \(report)")
     }
 
@@ -702,8 +764,8 @@ struct MetalDifferentialTests {
 
     @Test("differential.rs:316 cpu_gpu_cached_subtrees and scrolled multi-line text culling parity")
     func cpuGpuCachedSubtreesAndScrolledText() throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
+        let compositeTol = gpu.compositeTolerance()
 
         func makeRuntime(cached: Bool) -> Runtime<Bool> {
             let rt = Runtime(state: cached, viewport: Vec2(64, 64), pixelScale: 1.0, systemDark: true) { isCached, _ in
@@ -751,11 +813,11 @@ struct MetalDifferentialTests {
         let gpuUncached = try gpu.renderOffscreen(uncachedRF)
         let gpuCached = try gpu.renderOffscreen(cachedRF)
 
-        let diffUncached = Oracle.compare(scene: uncachedOracle, cpu: cpuUncached, gpu: gpuUncached.rgba, tolerance: 2)
+        let diffUncached = Oracle.compare(scene: uncachedOracle, cpu: cpuUncached, gpu: gpuUncached.rgba, tolerance: compositeTol)
         #expect(diffUncached.outlierPixels == 0, "uncached CPU vs GPU: \(diffUncached)")
-        let diffCached = Oracle.compare(scene: cachedOracle, cpu: cpuCached, gpu: gpuCached.rgba, tolerance: 2)
+        let diffCached = Oracle.compare(scene: cachedOracle, cpu: cpuCached, gpu: gpuCached.rgba, tolerance: compositeTol)
         #expect(diffCached.outlierPixels == 0, "cached CPU vs GPU: \(diffCached)")
-        let diffCachedVsUncached = Oracle.compare(scene: cachedOracle, cpu: cpuUncached, gpu: gpuCached.rgba, tolerance: 2)
+        let diffCachedVsUncached = Oracle.compare(scene: cachedOracle, cpu: cpuUncached, gpu: gpuCached.rgba, tolerance: compositeTol)
         #expect(diffCachedVsUncached.outlierPixels == 0, "cached GPU vs uncached CPU: \(diffCachedVsUncached)")
         #expect(gpuUncached.rgba.count == gpuCached.rgba.count)
         for (a, b) in zip(gpuUncached.rgba, gpuCached.rgba) {
@@ -786,14 +848,13 @@ struct MetalDifferentialTests {
         var cpuScrolled = OracleFrame(width: scrolledOracle.width, height: scrolledOracle.height, provenance: true)
         cpuScrolled.render(scrolledOracle)
         let gpuScrolled = try gpu.renderOffscreen(scrolledRF)
-        let diffScrolled = Oracle.compare(scene: scrolledOracle, cpu: cpuScrolled, gpu: gpuScrolled.rgba, tolerance: 2)
+        let diffScrolled = Oracle.compare(scene: scrolledOracle, cpu: cpuScrolled, gpu: gpuScrolled.rgba, tolerance: compositeTol)
         #expect(diffScrolled.outlierPixels == 0, "scrolled multi-line text CPU vs GPU: \(diffScrolled)")
     }
 
     @Test("differential.rs:509 cpu_gpu_plus_lighter_layers")
     func cpuGpuPlusLighterLayers() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
         var scene = OracleGenerator.scene(records: [])
         scene.width = 48
         scene.height = 48
@@ -877,16 +938,14 @@ struct MetalDifferentialTests {
         try scene.validate()
         var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
         cpu.render(scene)
-        let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-        let gpuFrame = try gpu.renderOffscreen(rf)
-        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+        let gpuRgba = try gpu.render(scene)
+        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: gpu.compositeTolerance())
         #expect(report.outlierPixels == 0, "plus-lighter: \(report)")
     }
 
     @Test("differential.rs:597 cpu_gpu_continuous_corners")
     func cpuGpuContinuousCorners() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
         var scene = OracleGenerator.scene(records: [])
         scene.width = 64
         scene.height = 64
@@ -926,16 +985,14 @@ struct MetalDifferentialTests {
         try scene.validate()
         var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
         cpu.render(scene)
-        let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-        let gpuFrame = try gpu.renderOffscreen(rf)
-        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+        let gpuRgba = try gpu.render(scene)
+        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: gpu.sceneTolerance(scene))
         #expect(report.outlierPixels == 0, "continuous-corners: \(report)")
     }
 
     @Test("differential.rs:646 cpu_gpu_linear_fade_offset")
     func cpuGpuLinearFadeOffset() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
         var scene = OracleGenerator.scene(records: [])
         scene.width = 64
         scene.height = 64
@@ -962,16 +1019,14 @@ struct MetalDifferentialTests {
         try scene.validate()
         var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
         cpu.render(scene)
-        let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-        let gpuFrame = try gpu.renderOffscreen(rf)
-        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+        let gpuRgba = try gpu.render(scene)
+        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: gpu.sceneTolerance(scene))
         #expect(report.outlierPixels == 0, "linear-fade-offset: \(report)")
     }
 
     @Test("differential.rs:679 cpu_gpu_rounded_clip_on_primitive")
     func cpuGpuRoundedClipOnPrimitive() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
         var scene = OracleGenerator.scene(records: [])
         scene.width = 64
         scene.height = 64
@@ -1009,16 +1064,14 @@ struct MetalDifferentialTests {
         try scene.validate()
         var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
         cpu.render(scene)
-        let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-        let gpuFrame = try gpu.renderOffscreen(rf)
-        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuFrame.rgba, tolerance: 2)
+        let gpuRgba = try gpu.render(scene)
+        let report = Oracle.compare(scene: scene, cpu: cpu, gpu: gpuRgba, tolerance: gpu.sceneTolerance(scene))
         #expect(report.outlierPixels == 0, "rounded-clip-primitive: \(report)")
     }
 
     @Test("differential.rs:722 cpu_gpu_turned_plus_lighter_saturates_before_interpolation")
     func cpuGpuTurnedPlusLighterSaturatesBeforeInterpolation() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         func makeScene(_ children: [RenderInstance]) -> OracleScene {
             var scene = OracleGenerator.scene(records: [])
@@ -1070,8 +1123,8 @@ struct MetalDifferentialTests {
         let cpuDiff = Oracle.compare(scene: doubled, cpu: cpuSingle, gpu: cpuDoubled.rgba, tolerance: 1)
         #expect(cpuDiff.outlierPixels == 0, "rune-ref turned PlusLighter clamped after interpolation: \(cpuDiff)")
 
-        let gpuSingle = try gpu.renderOffscreen(makeRenderFrame(from: single, glyphGeneration: await sharedGen.allocate())).rgba
-        let gpuDoubled = try gpu.renderOffscreen(makeRenderFrame(from: doubled, glyphGeneration: await sharedGen.allocate())).rgba
+        let gpuSingle = try gpu.render(single)
+        let gpuDoubled = try gpu.render(doubled)
         var gpuMax: UInt8 = 0
         var gpuWorst: (Int, Int, [UInt8], [UInt8])?
         for y in 0..<48 {
@@ -1088,7 +1141,7 @@ struct MetalDifferentialTests {
         }
         #expect(gpuMax <= 1, "GPU turned PlusLighter clamped after interpolation: max=\(gpuMax) worst=\(String(describing: gpuWorst))")
 
-        let report = Oracle.compare(scene: doubled, cpu: cpuDoubled, gpu: gpuDoubled, tolerance: 2)
+        let report = Oracle.compare(scene: doubled, cpu: cpuDoubled, gpu: gpuDoubled, tolerance: gpu.compositeTolerance())
         #expect(report.outlierPixels == 0, "turned-plus-lighter: \(report)")
     }
 
@@ -1102,13 +1155,13 @@ struct MetalDifferentialTests {
         return scene
     }
 
-    private static func checkParity(gpu: MetalRenderer, scene: OracleScene, tolerance: UInt8 = 2) async throws {
+    private static func checkParity(gpu: MetalTestGpu, scene: OracleScene, tolerance: UInt8? = nil) async throws {
         try scene.validate()
         var cpu = OracleFrame(width: scene.width, height: scene.height, provenance: true)
         cpu.render(scene)
-        let rf = makeRenderFrame(from: scene, glyphGeneration: await sharedGen.allocate())
-        let actual = try gpu.renderOffscreen(rf)
-        let diff = Oracle.compare(scene: scene, cpu: cpu, gpu: actual.rgba, tolerance: tolerance)
+        let actual = try gpu.render(scene)
+        let tol = tolerance ?? gpu.sceneTolerance(scene)
+        let diff = Oracle.compare(scene: scene, cpu: cpu, gpu: actual, tolerance: tol)
         #expect(diff.outlierPixels == 0, "CPU vs GPU mismatch: \(diff)")
     }
 
@@ -1127,8 +1180,7 @@ struct MetalDifferentialTests {
 
     @Test("parity.rs: cpu_gpu_banded_rects_and_shadows")
     func cpuGpuBandedRectsAndShadows() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         var ring = Self.zeroRenderInstance()
         ring.rect = SIMD4<Float>(8.0, 8.0, 48.0, 48.0)
@@ -1165,8 +1217,7 @@ struct MetalDifferentialTests {
 
     @Test("parity.rs: cpu_gpu_segments_and_triangles")
     func cpuGpuSegmentsAndTriangles() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         var seg1 = Self.zeroRenderInstance()
         seg1.rect = SIMD4<Float>(4.0, 4.0, 30.0, 24.0)
@@ -1213,8 +1264,7 @@ struct MetalDifferentialTests {
 
     @Test("parity.rs: cpu_gpu_negative_spread_inset_shadows")
     func cpuGpuNegativeSpreadInsetShadows() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         var s1 = Self.zeroRenderInstance()
         s1.rect = SIMD4<Float>(4.0, 4.0, 26.0, 26.0)
@@ -1241,8 +1291,7 @@ struct MetalDifferentialTests {
 
     @Test("parity.rs: cpu_gpu_mixed_clip_radii_quantization")
     func cpuGpuMixedClipRadiiQuantization() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         var fine = OracleGenerator.scene(records: [])
         fine.width = 64
@@ -1287,8 +1336,7 @@ struct MetalDifferentialTests {
 
     @Test("parity.rs: cpu_gpu_layer_expansion_offscreen_turns_and_scissor_inline")
     func cpuGpuLayerExpansionOffscreenTurnsAndScissorInline() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         // 1. Uncached opacity layer with small initial rect containing a child + outer drop shadow.
         var sh = Self.zeroRenderInstance()
@@ -1393,8 +1441,7 @@ struct MetalDifferentialTests {
 
     @Test("parity.rs: cpu_gpu_effect_slot_with_mark_and_legacy_glyph_radii")
     func cpuGpuEffectSlotWithMarkAndLegacyGlyphRadii() async throws {
-        let gpu: MetalRenderer
-        do { gpu = try MetalRenderer() } catch { return }
+        guard let gpu = MetalTestGpu.open() else { return }
 
         let mark: UInt32 = 0x1234_5678
         var slot = Self.zeroRenderInstance()
@@ -1431,6 +1478,35 @@ struct MetalDifferentialTests {
         #expect(inst.radii == .zero)
         #expect(inst.params.z == 0.0)
         try await Self.checkParity(gpu: gpu, scene: glyphScene)
+    }
+
+    @Test("parity.rs:361 cpu_gpu_nested_cutout_circles_match_reference (#2028)")
+    func cpuGpuNestedCutoutCirclesMatchReference() async throws {
+        guard let gpu = MetalTestGpu.open() else { return }
+        let rt = Runtime(state: (), viewport: Vec2(96, 48), pixelScale: 1.0, systemDark: true) { _, _ in
+            el()
+                .size(96, 48)
+                .bg(Color(r: 0.15, g: 0.3, b: 0.6, a: 1.0))
+                .child(
+                    el()
+                        .size(96, 48)
+                        .rounded(10)
+                        .clipRounded(10)
+                        .bg(.white)
+                        .cutoutCircles([
+                            (center: Vec2(0, 24), inner: 7, outer: 8),
+                            (center: Vec2(48, 24), inner: 6, outer: 7),
+                            (center: Vec2(96, 24), inner: 7, outer: 8),
+                        ])
+                )
+        }
+        rt.srgbBlend = false
+        let rf = rt.renderFrame(at: 0)
+        // Verify Runtime emitted 3 nested circular cutout layers.
+        let holeLayers = rf.instances.filter { $0.params.y == KIND_LAYER && $0.radii.w > 0.0 }
+        #expect(holeLayers.count == 3)
+        let scene = Self.parityScene(width: 96, height: 48, instances: rf.instances)
+        try await Self.checkParity(gpu: gpu, scene: scene, tolerance: OracleGPU.defaultTolerance)
     }
 
     private static func runCLI(binaryURL: URL, arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
