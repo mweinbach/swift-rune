@@ -160,11 +160,12 @@ Done. All 14 tests in `src/net` pass.
         return try JSONDecoder().decode([GoldenNode].self, from: data)
     }
 
-    private static func roleMatches(_ actual: ElementRole, expected: String) -> Bool {
+    private static func roleMatches(_ actual: ElementInfo, expected: String) -> Bool {
         switch expected {
-        case "image": return actual == .image      // Rust "image" <-> Swift ElementRole.image ("img")
-        case "cell": return actual == .gridCell    // Rust "cell" <-> Swift ElementRole.gridCell ("gridcell")
-        default: return actual.rawValue == expected
+        case "image": return actual.role == .image      // Rust "image" <-> Swift ElementRole.image ("img")
+        case "cell": return actual.role == .gridCell    // Rust "cell" <-> Swift ElementRole.gridCell ("gridcell")
+        case "list-marker": return actual.a11yInput?.rawRole == "list-marker" // Rust Role::ListMarker <-> Swift El.role("list-marker")
+        default: return actual.role.rawValue == expected
         }
     }
 
@@ -197,7 +198,7 @@ Done. All 14 tests in `src/net` pass.
         for (i, (a, e)) in zip(actual, expFiltered).enumerated() {
             let aPath = Self.rustPath(from: a.path)
             #expect(aPath == e.path, "\(name)[\(i)] path: \(aPath) != \(e.path)")
-            #expect(Self.roleMatches(a.role, expected: e.role), "\(name)[\(i)] (\(e.path)) role: \(a.role.rawValue) != \(e.role)")
+            #expect(Self.roleMatches(a, expected: e.role), "\(name)[\(i)] (\(e.path)) role: \(a.a11yInput?.rawRole ?? a.role.rawValue) != \(e.role)")
             #expect(a.key == e.key, "\(name)[\(i)] (\(e.path)) key")
             #expect(a.text == e.text, "\(name)[\(i)] (\(e.path)) text")
             #expect(a.fill.hex() == e.fill, "\(name)[\(i)] (\(e.path)) fill: \(a.fill.hex()) != \(e.fill)")
