@@ -113,7 +113,8 @@ struct RuneStagingTests {
         staging.submit()
         #expect(staging.stats.submits == 2)
 
-        // 9 MiB > keepChunkMax (1 MiB) so returned chunk is NOT retained; a small write allocates a fresh 128 KiB chunk.
+        // 9 MiB > keepChunkMax (4 MiB) so returned oversized chunk stays in the oversized pool and
+        // is never stolen by a small write; the small write allocates a fresh 128 KiB normal chunk.
         let chunksBeforeSmall = staging.stats.chunks
         staging.writeBuffer(dst, offset: 0, data: [7, 7, 7, 7])
         #expect(staging.stats.chunks == chunksBeforeSmall + 1)

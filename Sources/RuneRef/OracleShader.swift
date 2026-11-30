@@ -79,7 +79,7 @@ public enum OracleShader {
         return s - s / (r2 * r2)
     }
 
-    private static func shadow(_ p: (Float, Float), _ h: (Float, Float), _ sigma: Float, _ corner: Float) -> Float {
+    private static func shadow(_ p: (Float, Float), _ h: (Float, Float), _ sigma: Float, _ radii: [Float]) -> Float {
         let lo = p.1 - h.1
         let hi = p.1 + h.1
         let start = min(max(-3.0 * sigma, lo), hi)
@@ -88,11 +88,16 @@ public enum OracleShader {
         var y = start + step * 0.5
         var v: Float = 0.0
         for _ in 0..<4 {
-            let delta = min(h.1 - corner - abs(p.1 - y), 0.0)
-            let curved = h.0 - corner + sqrtf(max(corner * corner - delta * delta, 0.0))
+            let ry = p.1 - y
+            let cl = ry > 0.0 ? radii[3] : radii[0]
+            let cr = ry > 0.0 ? radii[2] : radii[1]
+            let dl = min(h.1 - cl - abs(ry), 0.0)
+            let dr = min(h.1 - cr - abs(ry), 0.0)
+            let leftReach = h.0 - cl + sqrtf(max(cl * cl - dl * dl, 0.0))
+            let rightReach = h.0 - cr + sqrtf(max(cr * cr - dr * dr, 0.0))
             let scale = sqrtf(0.5) / sigma
-            let left = 0.5 + 0.5 * erf((p.0 - curved) * scale)
-            let right = 0.5 + 0.5 * erf((p.0 + curved) * scale)
+            let left = 0.5 + 0.5 * erf((p.0 - rightReach) * scale)
+            let right = 0.5 + 0.5 * erf((p.0 + leftReach) * scale)
             let gaussian = expf(-(y * y) / (2.0 * sigma * sigma)) / (sqrtf(2.0 * Float.pi) * sigma)
             v += (right - left) * gaussian * step
             y += step
@@ -368,7 +373,9 @@ public enum OracleShader {
             }
 
         case 1:
-            var cov = shadow(q, h, max(i.params[2], 0.01), min(abs(i.radii[0]), min(h.0, h.1)))
+            let m = min(h.0, h.1)
+            let raw = i.uv[2] > 0.0 ? [i.radii[0], i.radii[0], i.radii[0], i.radii[0]] : i.radii
+            var cov = shadow(q, h, max(i.params[2], 0.01), raw.map { min(abs($0), m) })
             if i.uv[2] > 0.0 {
                 let hole = (i.uv[2] * 0.5, i.uv[3] * 0.5)
                 let at = (p.0 - (i.rect[0] + i.uv[0] + hole.0), p.1 - (i.rect[1] + i.uv[1] + hole.1))
@@ -410,7 +417,8 @@ public enum OracleShader {
                 let innerRadii = i.radii.map { insetRadius($0, spread) }
                 lit = boxCov(iq, ih, innerRadii)
             } else {
-                lit = shadow(iq, ih, i.params[2], max(min(abs(i.radii[0]) - spread, min(ih.0, ih.1)), 0.0))
+                let m = min(ih.0, ih.1)
+                lit = shadow(iq, ih, i.params[2], i.radii.map { max(min(abs($0) - spread, m), 0.0) })
             }
             let factor = cov * (1.0 - clamp(lit))
             col = (i.fill[0] * factor, i.fill[1] * factor, i.fill[2] * factor, i.fill[3] * factor)

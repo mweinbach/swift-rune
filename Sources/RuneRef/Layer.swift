@@ -2,11 +2,11 @@ import Foundation
 
 /// Bounded layer planning matching `rune::render::layers` and `Instance::layer_bounds`
 /// (upstream `crates/rune-ref/src/layer.rs`).
-enum OracleLayer {
+public enum OracleLayer: Sendable {
     /// Maximum offscreen dimension for a cached subtree (`layers::MAX_CACHE_DIM`).
     private static let maxCacheDim: Float = 4096.0
 
-    struct LayerCtx: Sendable {
+    public struct LayerCtx: Sendable {
         var viewport: (UInt32, UInt32)
         var limit: [Float]
         var free: Bool
@@ -129,9 +129,15 @@ enum OracleLayer {
     }
 
     /// Device-pixel bounds `[x0, y0, x1, y1]` a non-scope primitive contributes to an enclosing
-    /// uncached layer (`instance.rs` `layer_bounds_non_scope`).
-    private static func primitiveLayerBounds(_ p: OraclePrimitive) -> [Float] {
-        let kind = UInt32(p.params[1])
+    /// uncached layer (`render/instance/bounds.rs` `layer_bounds_non_scope`).
+    public static func primitiveLayerBounds(_ p: OraclePrimitive) -> [Float] {
+        let rawKind = p.params[1]
+        let kind: UInt8? = (rawKind.isFinite
+            && rawKind >= 0.0
+            && rawKind <= 13.0
+            && rawKind.truncatingRemainder(dividingBy: 1.0) == 0.0)
+            ? UInt8(rawKind)
+            : nil
         let b: [Float]
         if kind == 2 {
             if p.params[0] != 0.0 {
@@ -146,11 +152,19 @@ enum OracleLayer {
                 b = [p.rect[0], p.rect[1], p.rect[0] + p.rect[2], p.rect[1] + p.rect[3]]
             }
         } else {
-            let grow: Float = switch kind {
-            case 1: 1.0 + p.params[2] * 3.0
-            case 3, 5, 6: 1.0
-            case 12: 1.0 + p.params[2]
-            default: 1.0 + p.params[2] * 2.0
+            let grow: Float
+            switch kind {
+            case 0, 4, 10, 11:
+                grow = 1.0 + p.params[2] * 2.0
+            case 1:
+                grow = 1.0 + p.params[2] * 3.0
+            case 12:
+                grow = 1.0 + p.params[2]
+            default:
+                // Inset (3), Segment (5), Triangle (6), Image (7, whose `params[2]` is a flags
+                // bitmask), Layer (8), LayerEnd (9), BackdropBlur (13), and unknown kinds all
+                // grow by a flat 1 px.
+                grow = 1.0
             }
             let grown: [Float] = [
                 p.rect[0] - grow,
@@ -158,7 +172,7 @@ enum OracleLayer {
                 p.rect[0] + p.rect[2] + grow,
                 p.rect[1] + p.rect[3] + grow,
             ]
-            if kind <= 1 && p.uv[2] < 0.0 {
+            if (kind == 0 || kind == 1) && p.uv[2] < 0.0 {
                 b = clampBand(p.rect, p.uv, grown)
             } else {
                 b = grown

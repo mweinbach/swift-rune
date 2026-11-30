@@ -347,6 +347,52 @@ public struct OraclePrimitive: Codable, Sendable, Equatable {
             return q == 0 ? 0.0 : Float(q) * step * sign
         }
     }
+
+    /// Creates a kind-8 layer scope that punches a circular hole (`El::cutout_circles` / nested layer holes).
+    /// `radii` carries `[centerX, centerY, innerRadius, outerRadius]` in device pixels.
+    public static func layerHole(
+        node: UInt32 = 0,
+        source: String = "layer/hole",
+        rect: [Float],
+        center: (Float, Float),
+        innerRadius: Float,
+        outerRadius: Float,
+        clip: [Float] = oracleNoClip,
+        opacity: Float = 1.0
+    ) -> OraclePrimitive {
+        OraclePrimitive(
+            node: node,
+            source: source,
+            rect: rect,
+            radii: [center.0, center.1, innerRadius, outerRadius],
+            fill: [0.0, 0.0, 0.0, opacity],
+            border: [0.0, 0.0, 0.0, 0.0],
+            params: [0.0, 8.0, 0.0, 0.0],
+            uv: [0.0, 0.0, 0.0, 0.0],
+            clip: clip,
+            fade: [0.0, 0.0, 0.0, 0.0]
+        )
+    }
+
+    /// Creates a matching kind-9 layer close primitive for `OracleScene`.
+    public static func layerEnd(
+        node: UInt32 = 0,
+        source: String = "layer/end",
+        clip: [Float] = oracleNoClip
+    ) -> OraclePrimitive {
+        OraclePrimitive(
+            node: node,
+            source: source,
+            rect: [0.0, 0.0, 0.0, 0.0],
+            radii: [0.0, 0.0, 0.0, 0.0],
+            fill: [0.0, 0.0, 0.0, 0.0],
+            border: [0.0, 0.0, 0.0, 0.0],
+            params: [0.0, 9.0, 0.0, 0.0],
+            uv: [0.0, 0.0, 0.0, 0.0],
+            clip: clip,
+            fade: [0.0, 0.0, 0.0, 0.0]
+        )
+    }
 }
 
 /// Faithful port of `rune_ref::Atlas`.
