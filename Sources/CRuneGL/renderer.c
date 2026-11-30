@@ -29,7 +29,7 @@ struct RuneGL {
     RuneGLLayers *layers;
     RuneGLSurfaces *surfaces;
     RuneGLProduction *production, *outline_program, *lcd_program, *mask_program, *unit_mask_program, *common_program;
-    GLuint outline_texture;
+    GLuint outline_texture, dummy_outline_texture;
     int outline_rows, use_outlines, use_lcd, opaque_root;
     GLuint glyph_fill_target, glyph_fill_buffer;
     RuneGLFrameSprings springs;
@@ -385,7 +385,7 @@ int rune_gl_configure_outline(RuneGL *r, const char *vertex, const char *fragmen
 
 void rune_gl_select_outline(RuneGL *r, int active, int lcd) {
     if (!r || r->drawing) return;
-    int outlines = active && r->outline_program && r->outline_texture;
+    int outlines = active && r->outline_program && (r->outline_texture || lcd);
     int dual = outlines && lcd && r->lcd_program;
     if (r->use_outlines != outlines || r->use_lcd != dual) r->damage.valid = 0;
     r->use_outlines = outlines;
@@ -431,6 +431,7 @@ void rune_gl_destroy(RuneGL *r) {
     if (r->glyph_fill_target) r->gl.DeleteFramebuffers(1, &r->glyph_fill_target);
     if (r->glyph_fill_buffer) r->gl.DeleteBuffers(1, &r->glyph_fill_buffer);
     if (r->outline_texture) r->gl.DeleteTextures(1, &r->outline_texture);
+    if (r->dummy_outline_texture) r->gl.DeleteTextures(1, &r->dummy_outline_texture);
     if (r->surfaces) rune_surfaces_destroy(r->surfaces);
     if (r->layers) rune_layers_destroy(r->layers);
     if (r->program) r->gl.DeleteProgram(r->program);
@@ -780,6 +781,34 @@ static int common_frame_batch(const void *instances, size_t first, size_t count)
     return 1;
 }
 
+static GLuint ensure_dummy_outline_texture(RuneGL *r) {
+    if (r->dummy_outline_texture) return r->dummy_outline_texture;
+    const RuneGLAPI *gl = &r->gl;
+    gl->ActiveTexture(GL_TEXTURE0 + 4);
+    gl->BindSampler(4, 0);
+    gl->GenTextures(1, &r->dummy_outline_texture);
+    gl->BindTexture(GL_TEXTURE_2D, r->dummy_outline_texture);
+    prepare_unpack(gl, 0);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const uint32_t zero[4] = { 0, 0, 0, 0 };
+    gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, 1, 1, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, zero);
+    return r->dummy_outline_texture;
+}
+
+static int batch_has_lcd_glyph(const void *instances, size_t first, size_t count) {
+    const uint8_t *bytes = (const uint8_t *)instances + first * 128;
+    for (size_t i = 0; i < count; ++i, bytes += 128) {
+        const float *p = (const float *)bytes;
+        if (p[17] == 2.0f && p[7] == 0.0f && p[4] >= 0.5f && p[22] == 0.0f && p[16] == 0.0f) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void draw_bound_batch(RuneGL *r, const void *instances, GLuint glyph_texture, GLuint image_texture, int production, int width, int height, int srgb_blend,
                        int in_layer, size_t start, size_t count) {
     if (!count) return;
@@ -798,14 +827,19 @@ static void draw_bound_batch(RuneGL *r, const void *instances, GLuint glyph_text
         RuneGLProduction *program = r->production;
         if (r->common_program && !r->springs.tracks && common_frame_batch(instances, start, count)) {
             program = r->common_program;
-        } else if (r->use_outlines && !r->springs.tracks) {
-            int dual = r->use_lcd && r->opaque_root && !in_layer && !rune_layers_additive(r->layers);
-            program = dual ? r->lcd_program : r->outline_program;
+        } else if (!r->springs.tracks && (r->use_outlines || ((r->outline_program || r->lcd_program) && batch_has_lcd_glyph(instances, start, count)))) {
+            int batch_lcd = !r->use_outlines;
+            int want_lcd = (r->use_lcd || batch_lcd) && r->lcd_program != NULL;
+            int dual = want_lcd && r->opaque_root && !in_layer && !rune_layers_additive(r->layers);
+            program = dual ? r->lcd_program : (r->outline_program ? r->outline_program : r->production);
             if (dual) gl->BlendFunc(GL_ONE, GL_ONE_MINUS_SRC1_COLOR);
-            gl->ActiveTexture(GL_TEXTURE0 + 4);
-            gl->BindSampler(4, 0);
-            gl->BindTexture(GL_TEXTURE_2D, r->outline_texture);
-            gl->ActiveTexture(GL_TEXTURE1);
+            if (program == r->lcd_program || program == r->outline_program) {
+                GLuint outline_tex = r->outline_texture ? r->outline_texture : ensure_dummy_outline_texture(r);
+                gl->ActiveTexture(GL_TEXTURE0 + 4);
+                gl->BindSampler(4, 0);
+                gl->BindTexture(GL_TEXTURE_2D, outline_tex);
+                gl->ActiveTexture(GL_TEXTURE1);
+            }
         }
         rune_production_batch(program, r->instance_buffer, width, height, x, y, start, count,
                               srgb_blend, in_layer, 0, r->fade_stops, &r->springs);

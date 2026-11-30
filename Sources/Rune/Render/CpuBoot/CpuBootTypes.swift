@@ -263,7 +263,7 @@ public struct CpuBootScene: Sendable {
             images: iPages,
             size: (frame.width, frame.height),
             clear: frame.clearColor,
-            lcd: lcd ?? frame.outlines?.requestsLCD ?? false,
+            lcd: lcd ?? frame.requestsLCD,
             srgbBlend: frame.srgbBlend,
             nativeSurfaces: !frame.surfaces.isEmpty,
             compositor: compositor,
@@ -284,7 +284,6 @@ public struct CpuBootScene: Sendable {
 
     /// Returns why the scene must be drawn by the GPU, or `nil` when CPU boot can rasterize it accurately (`cpu_boot.rs`).
     public func needsGpu() -> NeedsGpu? {
-        if !srgbBlend { return .linearBlend }
         if nativeSurfaces { return .nativeSurfaces }
         if smoothing == .slug { return .slugText }
 

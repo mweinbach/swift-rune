@@ -604,14 +604,24 @@ void main() {
         float cov;
 #ifdef RUNE_OUTLINES
         if (vRadii.w > 0.0) {
-            cov = outline_glyph(vRadii, vBorder, glyphPoint, lcdCoverage);
-        } else if (vRadii.x == 1.0) {
+            cov = outline_glyph(vRadii, vBorder, vUV, glyphPoint, lcdCoverage);
+        } else if (vRadii.x >= 0.5 && vUV.z == 0.0 && !rotated) {
+            int lcdMode = int(floor(vRadii.x + 0.5));
+            bool vertical = (lcdMode == 3 || lcdMode == 4);
+            bool bgr = (lcdMode == 2 || lcdMode == 4);
             ivec2 offset = ivec2(floor(glyphPoint - vRect.xy));
-            ivec2 texel = ivec2(vUV.xy) + ivec2(3 * offset.x, offset.y);
-            vec3 channels = vec3(
-                texelFetch(uGlyphAtlas, clamp(texel, ivec2(0), maxCoord), 0).r,
-                texelFetch(uGlyphAtlas, clamp(texel + ivec2(1, 0), ivec2(0), maxCoord), 0).r,
-                texelFetch(uGlyphAtlas, clamp(texel + ivec2(2, 0), ivec2(0), maxCoord), 0).r);
+            ivec2 origin = ivec2(vUV.xy);
+            ivec2 logical = max(ivec2(ceil(vRect.zw)), ivec2(1));
+            ivec2 tileSpan = vertical ? ivec2(logical.x, logical.y * 3) : ivec2(logical.x * 3, logical.y);
+            ivec2 lo = clamp(origin, ivec2(0), maxCoord);
+            ivec2 hi = clamp(origin + tileSpan - ivec2(1), lo, maxCoord);
+            ivec2 texel = vertical ? (origin + ivec2(offset.x, offset.y * 3)) : (origin + ivec2(offset.x * 3, offset.y));
+            ivec2 texStep = vertical ? ivec2(0, 1) : ivec2(1, 0);
+            vec3 spatial = vec3(
+                texelFetch(uGlyphAtlas, clamp(texel, lo, hi), 0).r,
+                texelFetch(uGlyphAtlas, clamp(texel + texStep, lo, hi), 0).r,
+                texelFetch(uGlyphAtlas, clamp(texel + 2 * texStep, lo, hi), 0).r);
+            vec3 channels = bgr ? spatial.bgr : spatial;
             lcdCoverage = vec4(channels, 1.0);
             cov = (channels.x + channels.y + channels.z) / 3.0;
         } else
@@ -637,7 +647,8 @@ void main() {
             col = vFill * pow(cov, vParams.w);
         }
     }
-    vec4 source = col * clip_alpha_stops(screen, vClip, vFade, uFadeStops);
+    float clipAlpha = clip_alpha_stops(screen, vClip, vFade, uFadeStops);
+    vec4 source = col * clipAlpha;
     bool flatFill = kind == 0.0 && vParams.x == 0.0 && vFill.a > 0.0 && vFill.a < 1.0;
     bool grayMask = kind == 2.0 && vRadii.w == 0.0 && vRadii.x == 0.0
         && vParams.x == 0.0 && vUV.z == 0.0 && vParams.w >= 0.0;
@@ -649,17 +660,22 @@ void main() {
     // Preserve floating-point range inside isolated layers.
     outColor = uInLayer == 0 ? clamp(source, 0.0, 1.0) : source;
 #ifdef RUNE_OUTLINE_LCD
-    outBlend = vec4(outColor.a);
-    if (lcdCoverage.w != 0.0) {
-        float mean = pow((lcdCoverage.r + lcdCoverage.g + lcdCoverage.b) / 3.0, vParams.w);
-        if (mean < 1e-5) {
-            outColor = vec4(0.0);
-            outBlend = vec4(0.0);
-        } else {
-            vec3 factors = pow(lcdCoverage.rgb, vec3(vParams.w)) / mean;
-            outBlend.rgb = outColor.a * factors;
-            outColor.rgb *= factors;
-        }
+    if (lcdCoverage.w > 0.0) {
+        vec3 cov3 = max(lcdCoverage.rgb, vec3(0.0));
+        vec3 w = (vParams.w == 1.0)
+            ? cov3
+            : vec3(
+                cov3.r > 0.0 ? pow(cov3.r, vParams.w) : 0.0,
+                cov3.g > 0.0 ? pow(cov3.g, vParams.w) : 0.0,
+                cov3.b > 0.0 ? pow(cov3.b, vParams.w) : 0.0);
+        float meanA = (w.r + w.g + w.b) * (1.0 / 3.0);
+        vec4 fillClip = vFill * clipAlpha;
+        vec4 lcdColor = vec4(fillClip.rgb * w, fillClip.a * meanA);
+        vec4 lcdBlend = vec4(fillClip.a * w, fillClip.a * meanA);
+        outColor = uInLayer == 0 ? clamp(lcdColor, 0.0, 1.0) : lcdColor;
+        outBlend = uInLayer == 0 ? clamp(lcdBlend, 0.0, 1.0) : lcdBlend;
+    } else {
+        outBlend = vec4(outColor.a);
     }
 #endif
 }

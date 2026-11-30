@@ -42,7 +42,7 @@ struct CpuBootParityTests {
         #expect(s.needsGpu() == nil)
 
         s.srgbBlend = false
-        #expect(s.needsGpu() == .linearBlend)
+        #expect(s.needsGpu() == nil)
         s.srgbBlend = true
 
         s.nativeSurfaces = true

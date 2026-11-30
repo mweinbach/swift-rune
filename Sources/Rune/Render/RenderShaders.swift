@@ -981,9 +981,10 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
             float cov;
             #ifdef RUNE_WINDFOIL
             if (i.radii.w > 0.0) {
-                cov = outline_glyph(i.radii, i.border, screen, outlines, lcd_cov);
-            } else if (i.radii.x > 0.5 && i.uv.z == 0.0 && !rotated) {
-                cov = lcd_mask(i.rect, i.uv, screen, atlas, lcd_cov);
+                cov = outline_glyph(i.radii, i.border, screen, outlines, lcd_cov, i.uv);
+            } else if (i.radii.x >= 0.5 && i.uv.z == 0.0 && !rotated) {
+                uint layout = uint(floor(i.radii.x + 0.5));
+                cov = lcd_mask(i.rect, i.uv, screen, atlas, lcd_cov, layout);
             } else
             #endif
             if (i.uv.z > 0.0 || rotated) {
@@ -1007,7 +1008,13 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                 col = i.fill * pow(cov, i.params.w);
             }
         }
-        float4 source = col * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw);
+        float clip = clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw);
+        float4 source = col * clip;
+        #ifdef RUNE_WINDFOIL
+        if (lcd_cov.w > 0.0) {
+            lcd_cov.w = clip;
+        }
+        #endif
         bool flatFill = kind == 0.0 && i.params.x == 0.0 && i.fill.a > 0.0 && i.fill.a < 1.0;
         bool grayMask = kind == 2.0 && i.radii.w == 0.0 && i.radii.x == 0.0
             && i.params.x == 0.0 && i.uv.z == 0.0 && i.params.w >= 0.0;
@@ -1035,10 +1042,11 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         #ifdef RUNE_DUAL_SOURCE
         if (lcd_cov.w == 0.0) { return RuneDualColor{c, float4(c.a)}; }
         float e = i.params.w;
-        float mean = pow((lcd_cov.r + lcd_cov.g + lcd_cov.b) / 3.0, e);
-        if (mean < 1.0e-5) { return RuneDualColor{float4(0.0), float4(0.0)}; }
-        float3 k = pow(lcd_cov.rgb, float3(e)) / mean;
-        return RuneDualColor{float4(c.rgb * k, c.a), float4(c.a * k, c.a)};
+        float3 cov = max(lcd_cov.rgb, float3(0.0));
+        float3 w = (e == 1.0) ? cov : select(float3(0.0), pow(max(cov, float3(1.0e-30)), float3(e)), cov > float3(0.0));
+        float meanA = (w.r + w.g + w.b) * (1.0 / 3.0);
+        float4 fill = i.fill * lcd_cov.w;
+        return RuneDualColor{float4(fill.rgb * w, fill.a * meanA), float4(fill.a * w, fill.a * meanA)};
         #else
         return c;
         #endif
@@ -1524,13 +1532,59 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         return 0.5 * (min(abs(across), 1.0) + min(abs(winding + down), 1.0));
     }
 
-    static inline float outline_rgb(uint rec, uint hint, float2 local, float scale, float r, float hw, texture2d<uint> outlines, thread float4 &lcd_cov) {
-        float2 third = float2(2.0 * hw / 3.0, 0.0);
-        float3 c = float3(
-            outline_coverage(rec, hint, local - third, scale, r, hw, hw, outlines),
-            outline_coverage(rec, hint, local, scale, r, hw, hw, outlines),
-            outline_coverage(rec, hint, local + third, scale, r, hw, hw, outlines)
-        );
+    static inline float outline_fir5(float c_m2, float c_m1, float c_0, float c_p1, float c_p2, uint firMode) {
+        if (firMode == 2u) {
+            return ((c_m2 + c_p2) + 2.0 * (c_m1 + c_p1) + 3.0 * c_0) / 9.0;
+        }
+        return (8.0 * (c_m2 + c_p2) + 77.0 * (c_m1 + c_p1) + 86.0 * c_0) / 256.0;
+    }
+
+    static inline float outline_fir_sample(uint rec, uint hint, float2 local, float scale, float r, float hw,
+                                           bool vertical, uint firMode, texture2d<uint> outlines) {
+        float subStep = (2.0 * hw) / 3.0;
+        float sub = hw / 3.0;
+        float2 axis = vertical ? float2(0.0, -subStep) : float2(subStep, 0.0);
+        float hy = vertical ? sub : hw;
+        float hx = vertical ? hw : sub;
+        float c_m2 = outline_coverage(rec, hint, local - 2.0 * axis, scale, r, hy, hx, outlines);
+        float c_m1 = outline_coverage(rec, hint, local - axis, scale, r, hy, hx, outlines);
+        float c_0  = outline_coverage(rec, hint, local, scale, r, hy, hx, outlines);
+        float c_p1 = outline_coverage(rec, hint, local + axis, scale, r, hy, hx, outlines);
+        float c_p2 = outline_coverage(rec, hint, local + 2.0 * axis, scale, r, hy, hx, outlines);
+        return outline_fir5(c_m2, c_m1, c_0, c_p1, c_p2, firMode);
+    }
+
+    static inline float outline_rgb(uint rec, uint hint, float2 local, float scale, float r, float hw,
+                                    uint subpixelLayout, uint firMode, texture2d<uint> outlines, thread float4 &lcd_cov) {
+        bool vertical = subpixelLayout == 3u || subpixelLayout == 4u;
+        bool bgr = subpixelLayout == 2u || subpixelLayout == 4u;
+        float subStep = (2.0 * hw) / 3.0;
+        float2 axis = vertical ? float2(0.0, -subStep) : float2(subStep, 0.0);
+        float3 spatial;
+        if (firMode == 1u || firMode == 2u) {
+            float sub = hw / 3.0;
+            float hy = vertical ? sub : hw;
+            float hx = vertical ? hw : sub;
+            float s0 = outline_coverage(rec, hint, local - 3.0 * axis, scale, r, hy, hx, outlines);
+            float s1 = outline_coverage(rec, hint, local - 2.0 * axis, scale, r, hy, hx, outlines);
+            float s2 = outline_coverage(rec, hint, local - axis, scale, r, hy, hx, outlines);
+            float s3 = outline_coverage(rec, hint, local, scale, r, hy, hx, outlines);
+            float s4 = outline_coverage(rec, hint, local + axis, scale, r, hy, hx, outlines);
+            float s5 = outline_coverage(rec, hint, local + 2.0 * axis, scale, r, hy, hx, outlines);
+            float s6 = outline_coverage(rec, hint, local + 3.0 * axis, scale, r, hy, hx, outlines);
+            spatial = float3(
+                outline_fir5(s0, s1, s2, s3, s4, firMode),
+                outline_fir5(s1, s2, s3, s4, s5, firMode),
+                outline_fir5(s2, s3, s4, s5, s6, firMode)
+            );
+        } else {
+            spatial = float3(
+                outline_coverage(rec, hint, local - axis, scale, r, hw, hw, outlines),
+                outline_coverage(rec, hint, local, scale, r, hw, hw, outlines),
+                outline_coverage(rec, hint, local + axis, scale, r, hw, hw, outlines)
+            );
+        }
+        float3 c = bgr ? spatial.bgr : spatial;
         lcd_cov = float4(c, 1.0);
         return (c.x + c.y + c.z) / 3.0;
     }
@@ -1557,30 +1611,54 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         return float(dest) / 255.0;
     }
 
-    static inline float outline_glyph(float4 radii, float4 border, float2 screen, texture2d<uint> outlines, thread float4 &lcd_cov) {
+    static inline float outline_glyph(float4 radii, float4 border, float2 screen, texture2d<uint> outlines,
+                                      thread float4 &lcd_cov, float4 uv = float4(0.0)) {
         float z = radii.w;
         uint rec = uint(border.x);
         uint hint = uint(border.y);
         float hw = 0.5 / z;
         uint mode = uint(border.w + 0.5);
         if (mode == 4u) { return outline_tile(rec, screen - radii.xy, outlines); }
-        float across = select(1.0, 3.0, mode == 3u);
-        float2 local = float2((screen.x - radii.x) / across, radii.y - screen.y) / z;
+        bool horiz3 = mode == 3u || mode == 5u || mode == 6u;
+        bool vert3 = mode == 7u || mode == 8u || mode == 9u;
+        float across = select(1.0, 3.0, horiz3);
+        float down = select(1.0, 3.0, vert3);
+        float2 local = float2((screen.x - radii.x) / across, (radii.y - screen.y) / down) / z;
         if (mode == 1u) { return outline_slug(rec, hint, local, radii.z, border.z, hw, outlines); }
-        if (mode == 2u && OUTLINE_SUBPIXEL) { return outline_rgb(rec, hint, local, radii.z, border.z, hw, outlines, lcd_cov); }
+        if (mode == 2u && OUTLINE_SUBPIXEL) {
+            uint subpixelLayout = uint(max(floor(uv.x + 0.5), 0.0));
+            uint firMode = uint(max(floor(uv.y + 0.5), 0.0));
+            return outline_rgb(rec, hint, local, radii.z, border.z, hw, subpixelLayout, firMode, outlines, lcd_cov);
+        }
+        if (mode == 5u || mode == 6u) {
+            return outline_fir_sample(rec, hint, local, radii.z, border.z, hw, false, mode == 5u ? 1u : 2u, outlines);
+        }
+        if (mode == 8u || mode == 9u) {
+            return outline_fir_sample(rec, hint, local, radii.z, border.z, hw, true, mode == 8u ? 1u : 2u, outlines);
+        }
         return outline_coverage(rec, hint, local, radii.z, border.z, hw, hw, outlines);
     }
 
-    static inline float lcd_mask(float4 rect, float4 uv, float2 screen, texture2d<float> atlas, thread float4 &lcd_cov) {
+    static inline float lcd_mask(float4 rect, float4 uv, float2 screen, texture2d<float> atlas,
+                                 thread float4 &lcd_cov, uint layout = 1u) {
+        bool vertical = layout == 3u || layout == 4u;
+        bool bgr = layout == 2u || layout == 4u;
         float2 p = floor(screen - rect.xy);
-        int2 t = int2(uv.xy) + int2(int(p.x) * 3, int(p.y));
+        int2 origin = int2(uv.xy);
         int2 dims = int2(atlas.get_width(), atlas.get_height());
         int2 maxCoord = max(dims - int2(1), int2(0));
-        float3 c = float3(
-            atlas.read(uint2(clamp(t, int2(0), maxCoord))).r,
-            atlas.read(uint2(clamp(t + int2(1, 0), int2(0), maxCoord))).r,
-            atlas.read(uint2(clamp(t + int2(2, 0), int2(0), maxCoord))).r
+        int2 logical = max(int2(ceil(rect.zw)), int2(1));
+        int2 tileSpan = vertical ? int2(logical.x, logical.y * 3) : int2(logical.x * 3, logical.y);
+        int2 lo = clamp(origin, int2(0), maxCoord);
+        int2 hi = clamp(origin + tileSpan - int2(1), lo, maxCoord);
+        int2 t = vertical ? (origin + int2(int(p.x), int(p.y) * 3)) : (origin + int2(int(p.x) * 3, int(p.y)));
+        int2 texStep = vertical ? int2(0, 1) : int2(1, 0);
+        float3 spatial = float3(
+            atlas.read(uint2(clamp(t, lo, hi))).r,
+            atlas.read(uint2(clamp(t + texStep, lo, hi))).r,
+            atlas.read(uint2(clamp(t + 2 * texStep, lo, hi))).r
         );
+        float3 c = bgr ? spatial.bgr : spatial;
         lcd_cov = float4(c, 1.0);
         return (c.x + c.y + c.z) / 3.0;
     }

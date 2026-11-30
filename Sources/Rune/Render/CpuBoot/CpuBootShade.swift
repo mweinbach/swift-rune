@@ -685,7 +685,7 @@ public enum CpuBootShade {
         return x <= 0.0031308 ? x * 12.92 : 1.055 * powf(x, 1.0 / 2.4) - 0.055
     }
 
-    public static func imageTexel(_ page: CpuBootImage, x: Int, y: Int, premultiplied: Bool) -> SIMD4<Float> {
+    public static func imageTexel(_ page: CpuBootImage, x: Int, y: Int, premultiplied: Bool, srgbBlend: Bool = true) -> SIMD4<Float> {
         guard x >= 0, y >= 0, x < page.width, y < page.height else { return .zero }
         let at = (y * page.width + x) * 4
         guard at + 3 < page.data.count else { return .zero }
@@ -694,6 +694,14 @@ public enum CpuBootShade {
         let c2 = page.data[at + 2]
         let c3 = page.data[at + 3]
         let a = Float(c3) / 255.0
+        if !srgbBlend {
+            let dec = srgbTables.decoded
+            if premultiplied {
+                return SIMD4<Float>(dec[Int(c0)], dec[Int(c1)], dec[Int(c2)], a)
+            }
+            if a <= 0.0 { return .zero }
+            return SIMD4<Float>(dec[Int(c0)] * a, dec[Int(c1)] * a, dec[Int(c2)] * a, a)
+        }
         if a <= 0.0 { return .zero }
         let rt = srgbTables.roundTrip
         if !premultiplied {
@@ -748,7 +756,7 @@ public enum CpuBootShade {
         return Int(min(max(k64, 0), n64 - 1))
     }
 
-    public static func image(_ i: RenderInstance, page: CpuBootImage, p: SIMD2<Float>) -> SIMD4<Float> {
+    public static func image(_ i: RenderInstance, page: CpuBootImage, p: SIMD2<Float>, srgbBlend: Bool = true) -> SIMD4<Float> {
         guard page.width > 0, page.height > 0,
               i.rect.z > 0, i.rect.w > 0,
               i.rect.z.isFinite, i.rect.w.isFinite,
@@ -783,7 +791,7 @@ public enum CpuBootShade {
             if nearest {
                 let tx = min(rx.hi, max(rx.lo, saturatingInt32(floorf(i.uv.x + uCoord * i.uv.z))))
                 let ty = min(ry.hi, max(ry.lo, saturatingInt32(floorf(i.uv.y + vCoord * i.uv.w))))
-                c = imageTexel(page, x: tx, y: ty, premultiplied: pm)
+                c = imageTexel(page, x: tx, y: ty, premultiplied: pm, srgbBlend: srgbBlend)
             } else {
                 let pxF = min(Float(rx.hi), max(Float(rx.lo), i.uv.x + uCoord * i.uv.z - 0.5))
                 let pyF = min(Float(ry.hi), max(Float(ry.lo), i.uv.y + vCoord * i.uv.w - 0.5))
@@ -793,10 +801,10 @@ public enum CpuBootShade {
                 let fy = pyF - by
                 let tx0 = Int(bx), tx1 = min(tx0 + 1, rx.hi)
                 let ty0 = Int(by), ty1 = min(ty0 + 1, ry.hi)
-                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm),
-                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm), fx)
-                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm),
-                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm), fx)
+                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm, srgbBlend: srgbBlend),
+                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm, srgbBlend: srgbBlend), fx)
+                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm, srgbBlend: srgbBlend),
+                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm, srgbBlend: srgbBlend), fx)
                 c = mix4(top, bottom, fy)
             }
         } else if i.border.z > 0.0 && i.border.w > 0.0
@@ -832,7 +840,7 @@ public enum CpuBootShade {
             if nearest {
                 let tx = loX &+ wrapTexel(saturatingInt32(floorf(uvX)), count: dimX, mode: wrap)
                 let ty = loY &+ wrapTexel(saturatingInt32(floorf(uvY)), count: dimY, mode: wrap)
-                c = imageTexel(page, x: tx, y: ty, premultiplied: pm)
+                c = imageTexel(page, x: tx, y: ty, premultiplied: pm, srgbBlend: srgbBlend)
             } else {
                 let localX = uvX - 0.5
                 let localY = uvY - 0.5
@@ -848,10 +856,10 @@ public enum CpuBootShade {
                 let ty0 = loY &+ wrapTexel(by, count: dimY, mode: wrap)
                 let tx1 = loX &+ wrapTexel(bx1, count: dimX, mode: wrap)
                 let ty1 = loY &+ wrapTexel(by1, count: dimY, mode: wrap)
-                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm),
-                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm), fx)
-                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm),
-                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm), fx)
+                let top = mix4(imageTexel(page, x: tx0, y: ty0, premultiplied: pm, srgbBlend: srgbBlend),
+                               imageTexel(page, x: tx1, y: ty0, premultiplied: pm, srgbBlend: srgbBlend), fx)
+                let bottom = mix4(imageTexel(page, x: tx0, y: ty1, premultiplied: pm, srgbBlend: srgbBlend),
+                                  imageTexel(page, x: tx1, y: ty1, premultiplied: pm, srgbBlend: srgbBlend), fx)
                 c = mix4(top, bottom, fy)
             }
         } else {

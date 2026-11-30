@@ -16,6 +16,7 @@ internal final class MetalOutlineText {
     private var pipelines: [PipelineKey: MTLRenderPipelineState] = [:]
     private var refused: Set<PipelineKey> = []
     private var texture: MTLTexture?
+    private var dummyTexture: MTLTexture?
     private var storeID: UUID?
     private var generation: UInt64 = 0
     private var usedTexels = 0
@@ -115,6 +116,25 @@ internal final class MetalOutlineText {
         return current
     }
 
+    /// Lazily provides a 1x1 zero RGBA32Uint texture for bitmap-only LCD frames without uploading a curve atlas.
+    func dummyOutlineTexture() throws -> MTLTexture {
+        if let existing = dummyTexture { return existing }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Uint, width: 1, height: 1, mipmapped: false)
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            throw MetalRenderer.RendererError.textureAllocationFailed(resource: "Glyph outlines stand-in", width: 1, height: 1)
+        }
+        tex.label = "Rune glyph outlines stand-in"
+        var zero = SIMD4<UInt32>.zero
+        withUnsafeBytes(of: &zero) { bytes in
+            tex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                        withBytes: bytes.baseAddress!, bytesPerRow: MemoryLayout<SIMD4<UInt32>>.stride)
+        }
+        dummyTexture = tex
+        return tex
+    }
+
     func recordDraw(dualSource: Bool) {
         vectorDrawBatches &+= 1
         if dualSource { lcdDrawBatches &+= 1 }
@@ -122,6 +142,7 @@ internal final class MetalOutlineText {
 
     func giveBack() {
         texture = nil
+        dummyTexture = nil
         storeID = nil
         readers.removeAll()
         usedTexels = 0

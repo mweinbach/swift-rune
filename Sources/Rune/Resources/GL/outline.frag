@@ -225,14 +225,58 @@ float outline_slug(uint rec, uint hint, vec2 local, float scale, float r, float 
     return 0.5 * (min(abs(across), 1.0) + min(abs(winding + down), 1.0));
 }
 
+float outline_fir5(float c_m2, float c_m1, float c_0, float c_p1, float c_p2, uint firMode) {
+    if (firMode == 2u) {
+        return ((c_m2 + c_p2) + 2.0 * (c_m1 + c_p1) + 3.0 * c_0) / 9.0;
+    }
+    return (8.0 * (c_m2 + c_p2) + 77.0 * (c_m1 + c_p1) + 86.0 * c_0) / 256.0;
+}
+
+float outline_fir_sample(uint rec, uint hint, vec2 local, float scale, float r, float hw, bool vertical, uint firMode) {
+    float subStep = (2.0 * hw) / 3.0;
+    float sub = hw / 3.0;
+    vec2 axis = vertical ? vec2(0.0, -subStep) : vec2(subStep, 0.0);
+    float hy = vertical ? sub : hw;
+    float hx = vertical ? hw : sub;
+    float c_m2 = outline_coverage(rec, hint, local - 2.0 * axis, scale, r, hy, hx);
+    float c_m1 = outline_coverage(rec, hint, local - axis, scale, r, hy, hx);
+    float c_0  = outline_coverage(rec, hint, local, scale, r, hy, hx);
+    float c_p1 = outline_coverage(rec, hint, local + axis, scale, r, hy, hx);
+    float c_p2 = outline_coverage(rec, hint, local + 2.0 * axis, scale, r, hy, hx);
+    return outline_fir5(c_m2, c_m1, c_0, c_p1, c_p2, firMode);
+}
+
 #ifdef RUNE_OUTLINE_LCD
-float outline_rgb(uint rec, uint hint, vec2 local, float scale, float r, float hw, inout vec4 lcd_cov) {
-    vec2 third = vec2(2.0 * hw / 3.0, 0.0);
-    vec3 c = vec3(
-        outline_coverage(rec, hint, local - third, scale, r, hw, hw),
-        outline_coverage(rec, hint, local, scale, r, hw, hw),
-        outline_coverage(rec, hint, local + third, scale, r, hw, hw)
-    );
+float outline_rgb(uint rec, uint hint, vec2 local, float scale, float r, float hw, uint subpixelLayout, uint firMode, inout vec4 lcd_cov) {
+    bool vertical = (subpixelLayout == 3u || subpixelLayout == 4u);
+    bool bgr = (subpixelLayout == 2u || subpixelLayout == 4u);
+    float subStep = (2.0 * hw) / 3.0;
+    vec2 axis = vertical ? vec2(0.0, -subStep) : vec2(subStep, 0.0);
+    vec3 spatial;
+    if (firMode == 1u || firMode == 2u) {
+        float sub = hw / 3.0;
+        float hy = vertical ? sub : hw;
+        float hx = vertical ? hw : sub;
+        float s0 = outline_coverage(rec, hint, local - 3.0 * axis, scale, r, hy, hx);
+        float s1 = outline_coverage(rec, hint, local - 2.0 * axis, scale, r, hy, hx);
+        float s2 = outline_coverage(rec, hint, local - axis, scale, r, hy, hx);
+        float s3 = outline_coverage(rec, hint, local, scale, r, hy, hx);
+        float s4 = outline_coverage(rec, hint, local + axis, scale, r, hy, hx);
+        float s5 = outline_coverage(rec, hint, local + 2.0 * axis, scale, r, hy, hx);
+        float s6 = outline_coverage(rec, hint, local + 3.0 * axis, scale, r, hy, hx);
+        spatial = vec3(
+            outline_fir5(s0, s1, s2, s3, s4, firMode),
+            outline_fir5(s1, s2, s3, s4, s5, firMode),
+            outline_fir5(s2, s3, s4, s5, s6, firMode)
+        );
+    } else {
+        spatial = vec3(
+            outline_coverage(rec, hint, local - axis, scale, r, hw, hw),
+            outline_coverage(rec, hint, local, scale, r, hw, hw),
+            outline_coverage(rec, hint, local + axis, scale, r, hw, hw)
+        );
+    }
+    vec3 c = bgr ? spatial.bgr : spatial;
     lcd_cov = vec4(c, 1.0);
     return (c.x + c.y + c.z) / 3.0;
 }
@@ -261,18 +305,31 @@ float outline_tile(uint record, vec2 pixel) {
     return float(destination) / 255.0;
 }
 
-float outline_glyph(vec4 radii, vec4 border, vec2 screen, inout vec4 lcd_cov) {
+float outline_glyph(vec4 radii, vec4 border, vec4 uv, vec2 screen, inout vec4 lcd_cov) {
     float z = radii.w;
     uint rec = uint(border.x);
     uint hint = uint(border.y);
     float hw = 0.5 / z;
     uint mode = uint(border.w + 0.5);
     if (mode == 4u) { return outline_tile(rec, screen - radii.xy); }
-    float across = (mode == 3u ? 3.0 : 1.0);
-    vec2 local = vec2((screen.x - radii.x) / across, radii.y - screen.y) / z;
+    bool horiz3 = (mode == 3u || mode == 5u || mode == 6u);
+    bool vert3 = (mode == 7u || mode == 8u || mode == 9u);
+    float across = horiz3 ? 3.0 : 1.0;
+    float down = vert3 ? 3.0 : 1.0;
+    vec2 local = vec2((screen.x - radii.x) / across, (radii.y - screen.y) / down) / z;
     if (mode == 1u) { return outline_slug(rec, hint, local, radii.z, border.z, hw); }
 #ifdef RUNE_OUTLINE_LCD
-    if (mode == 2u) { return outline_rgb(rec, hint, local, radii.z, border.z, hw, lcd_cov); }
+    if (mode == 2u) {
+        uint subpixelLayout = uint(max(floor(uv.x + 0.5), 0.0));
+        uint firMode = uint(max(floor(uv.y + 0.5), 0.0));
+        return outline_rgb(rec, hint, local, radii.z, border.z, hw, subpixelLayout, firMode, lcd_cov);
+    }
 #endif
+    if (mode == 5u || mode == 6u) {
+        return outline_fir_sample(rec, hint, local, radii.z, border.z, hw, false, mode == 5u ? 1u : 2u);
+    }
+    if (mode == 8u || mode == 9u) {
+        return outline_fir_sample(rec, hint, local, radii.z, border.z, hw, true, mode == 8u ? 1u : 2u);
+    }
     return outline_coverage(rec, hint, local, radii.z, border.z, hw, hw);
 }

@@ -79,6 +79,7 @@ public enum CpuBootRaster {
         let base: UnsafeMutablePointer<UInt8>
         let len: Int
         let stride: Int
+        let linear: Bool
 
         @inline(__always)
         func at(_ x: UInt32, _ y: UInt32) -> Int {
@@ -99,28 +100,40 @@ public enum CpuBootRaster {
             let count = Int(x1 - x0)
             let offset = at(x0, y)
             precondition(offset + count * 4 <= len)
-            CpuBootBlend.overRow(base, offset: offset, count: count, src: CpuBootBlend.PreSrc(c))
+            if linear {
+                CpuBootBlend.overRowLinear(base, offset: offset, count: count, c: c)
+            } else {
+                CpuBootBlend.overRow(base, offset: offset, count: count, src: CpuBootBlend.PreSrc(c))
+            }
         }
 
         @inline(__always)
         func blend(_ x: UInt32, _ y: UInt32, _ c: SIMD4<Float>) {
             let offset = at(x, y)
             precondition(offset + 4 <= len)
-            CpuBootBlend.overRGBA(base, at: offset, c: c)
+            if linear {
+                CpuBootBlend.overRGBALinear(base, at: offset, c: c)
+            } else {
+                CpuBootBlend.overRGBA(base, at: offset, c: c)
+            }
         }
 
         @inline(__always)
         func blendLCD(_ x: UInt32, _ y: UInt32, _ c: SIMD4<Float>, _ k: SIMD3<Float>) {
             let offset = at(x, y)
             precondition(offset + 4 <= len)
-            CpuBootBlend.overLCD(base, at: offset, c: c, k: k)
+            if linear {
+                CpuBootBlend.overLCDLinear(base, at: offset, c: c, k: k)
+            } else {
+                CpuBootBlend.overLCD(base, at: offset, c: c, k: k)
+            }
         }
 
         @inline(__always)
         func writeOpaque(_ x: UInt32, _ y: UInt32, _ c: SIMD4<Float>) {
             let offset = at(x, y)
             precondition(offset + 4 <= len)
-            let q = CpuBootBlend.quantizeColor(c)
+            let q = linear ? CpuBootBlend.quantizeLinearColor(c) : CpuBootBlend.quantizeColor(c)
             base[offset] = q.0
             base[offset + 1] = q.1
             base[offset + 2] = q.2
@@ -361,7 +374,11 @@ public enum CpuBootRaster {
         @inline(__always)
         mutating func put(_ x: UInt32, _ y: UInt32, _ c: SIMD4<Float>) {
             if depth == 0 {
-                if max(max(c.x, c.y), max(c.z, c.w)) * 255.0 <= 0.5 { return }
+                if surface.linear {
+                    if c.x <= 0.0 && c.y <= 0.0 && c.z <= 0.0 && c.w <= 0.0 { return }
+                } else if max(max(c.x, c.y), max(c.z, c.w)) * 255.0 <= 0.5 {
+                    return
+                }
                 surface.blend(x, y, c)
                 return
             }
@@ -482,13 +499,23 @@ public enum CpuBootRaster {
                         let dstOffset = surface.at(a, y)
                         topLayer.px.withUnsafeBufferPointer { buf in
                             if let basePtr = buf.baseAddress {
-                                CpuBootBlend.compositeRowBy(
-                                    surface.base,
-                                    offset: dstOffset,
-                                    src: basePtr.advanced(by: at),
-                                    count: count,
-                                    opacity: opacity
-                                )
+                                if surface.linear {
+                                    CpuBootBlend.compositeRowByLinear(
+                                        surface.base,
+                                        offset: dstOffset,
+                                        src: basePtr.advanced(by: at),
+                                        count: count,
+                                        opacity: opacity
+                                    )
+                                } else {
+                                    CpuBootBlend.compositeRowBy(
+                                        surface.base,
+                                        offset: dstOffset,
+                                        src: basePtr.advanced(by: at),
+                                        count: count,
+                                        opacity: opacity
+                                    )
+                                }
                             }
                         }
                         continue
@@ -606,6 +633,14 @@ public enum CpuBootRaster {
             func texel(_ x: Int, _ y: Int) -> SIMD4<Float> {
                 if x < 0 || y < 0 || x >= w || y >= h { return .zero }
                 let at = (y * w + x) * 4
+                if surface.linear {
+                    return SIMD4<Float>(
+                        CpuBootBlend.srgbToLinear(t.pixels[at + 2]),
+                        CpuBootBlend.srgbToLinear(t.pixels[at + 1]),
+                        CpuBootBlend.srgbToLinear(t.pixels[at + 0]),
+                        Float(t.pixels[at + 3]) / 255.0
+                    )
+                }
                 return SIMD4<Float>(
                     Float(t.pixels[at + 2]) / 255.0,
                     Float(t.pixels[at + 1]) / 255.0,
@@ -738,8 +773,30 @@ public enum CpuBootRaster {
             let turn = i.params.x
             let rotated = turn != 0.0
             let filtered = i.uv.z > 0.0 || rotated
-            let lcd = i.radii.x > 0.5 && !filtered
-            let byChannel = lcd && scene.lcd && depth == 0
+            let lcdMode = (!filtered && i.radii.x >= 0.5) ? Int(floorf(i.radii.x + 0.5)) : 0
+            let lcd = lcdMode >= 1
+            let lcdVertical = lcdMode == 3 || lcdMode == 4
+            let lcdBGR = lcdMode == 2 || lcdMode == 4
+            let byChannel = lcd && scene.lcd && depth == 0 && scene.clear.w >= 1.0
+            let lcdOriginX = Int(i.uv.x)
+            let lcdOriginY = Int(i.uv.y)
+            let lcdLogicalW = max(1, Int(ceilf(i.rect.z)))
+            let lcdLogicalH = max(1, Int(ceilf(i.rect.w)))
+            let lcdTileW = lcdVertical ? lcdLogicalW : lcdLogicalW * 3
+            let lcdTileH = lcdVertical ? lcdLogicalH * 3 : lcdLogicalH
+            let lcdLoX = min(max(lcdOriginX, 0), pw - 1)
+            let lcdHiX = min(max(lcdOriginX + lcdTileW - 1, lcdLoX), pw - 1)
+            let lcdLoY = min(max(lcdOriginY, 0), ph - 1)
+            let lcdHiY = min(max(lcdOriginY + lcdTileH - 1, lcdLoY), ph - 1)
+            if lcd && (lcdOriginX >= pw || lcdOriginY >= ph || lcdOriginX + lcdTileW <= 0 || lcdOriginY + lcdTileH <= 0) {
+                return
+            }
+            @inline(__always)
+            func loadLCD(_ x: Int, _ y: Int) -> UInt8 {
+                let cx = min(max(x, lcdLoX), lcdHiX)
+                let cy = min(max(y, lcdLoY), lcdHiY)
+                return mask[cy * pw + cx]
+            }
             let sVal = sinf(turn)
             let cVal = cosf(turn)
             let centre = SIMD2<Float>(i.rect.x + i.rect.z * 0.5, i.rect.y + i.rect.w * 0.5)
@@ -784,28 +841,46 @@ public enum CpuBootRaster {
                             (px >= whole.0 && px <= whole.1) ? 1.0 : clip.alpha(SIMD2<Float>(px, py))
                         }
                         if lcd {
-                            let tx = Int(i.uv.x) + Int(floorf(px - i.rect.x)) * 3
-                            let c0 = load(tx, ty)
-                            let c1 = load(tx + 1, ty)
-                            let c2 = load(tx + 2, ty)
+                            let ox = Int(floorf(px - i.rect.x))
+                            let oy = Int(floorf(py - i.rect.y))
+                            let s0: UInt8
+                            let s1: UInt8
+                            let s2: UInt8
+                            if lcdVertical {
+                                let tx = lcdOriginX + ox
+                                let ty3 = lcdOriginY + oy * 3
+                                s0 = loadLCD(tx, ty3)
+                                s1 = loadLCD(tx, ty3 + 1)
+                                s2 = loadLCD(tx, ty3 + 2)
+                            } else {
+                                let tx = lcdOriginX + ox * 3
+                                let ty1 = lcdOriginY + oy
+                                s0 = loadLCD(tx, ty1)
+                                s1 = loadLCD(tx + 1, ty1)
+                                s2 = loadLCD(tx + 2, ty1)
+                            }
+                            let c0 = lcdBGR ? s2 : s0
+                            let c1 = s1
+                            let c2 = lcdBGR ? s0 : s2
                             if c0 == 0 && c1 == 0 && c2 == 0 { continue }
                             count += 1
                             let a = alpha()
-                            let mean = powf((Float(c0) + Float(c1) + Float(c2)) / 3.0 / 255.0, e)
                             if byChannel {
-                                if mean < 1.0e-5 { continue }
                                 let k0 = powTable[Int(c0)]
                                 let k1 = powTable[Int(c1)]
                                 let k2 = powTable[Int(c2)]
+                                let meanA = (k0 + k1 + k2) * (1.0 / 3.0)
                                 let f = i.fill * a
                                 surface.blendLCD(
                                     x,
                                     y,
-                                    SIMD4<Float>(f.x * k0, f.y * k1, f.z * k2, f.w * mean),
+                                    SIMD4<Float>(f.x * k0, f.y * k1, f.z * k2, f.w * meanA),
                                     SIMD3<Float>(f.w * k0, f.w * k1, f.w * k2)
                                 )
                             } else {
-                                put(x, y, i.fill * (mean * a))
+                                let avg = (Float(c0) + Float(c1) + Float(c2)) / (3.0 * 255.0)
+                                let cov = (e == 1.0) ? avg : powf(avg, e)
+                                put(x, y, i.fill * (cov * a))
                             }
                             continue
                         }
@@ -852,18 +927,146 @@ public enum CpuBootRaster {
             stats.glyphPx += count
         }
 
+        /// Closed-form anisotropic box coverage matching Metal/GL `outline_coverage(..., halfY, halfX)`.
+        @inline(__always)
+        private static func outlineCoverageAnisotropic(
+            store: OutlineStore,
+            record: UInt32,
+            hint: UInt32,
+            local: SIMD2<Float>,
+            scale: Float,
+            radius r: Float,
+            halfY hy: Float,
+            halfX hx: Float
+        ) -> Float {
+            if hy == hx {
+                return OutlineCover.coverage(store: store, record: record, hint: hint, local: local,
+                                             scale: scale, radius: r, halfWidth: hy)
+            }
+            @inline(__always) func f(_ bits: UInt32) -> Float { Float(bitPattern: bits) }
+            let head = store.texel(record)
+            let count = head[1]
+            guard count > 0 else { return 0 }
+            let y0 = f(head[2])
+            let invH = f(head[3])
+
+            let hintData: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)? = hint != 0
+                ? (
+                    SIMD4<Float>(f(store.texel(hint)[0]), f(store.texel(hint)[1]), f(store.texel(hint)[2]), f(store.texel(hint)[3])),
+                    SIMD4<Float>(f(store.texel(hint + 1)[0]), f(store.texel(hint + 1)[1]), f(store.texel(hint + 1)[2]), f(store.texel(hint + 1)[3])),
+                    SIMD4<Float>(f(store.texel(hint + 2)[0]), f(store.texel(hint + 2)[1]), f(store.texel(hint + 2)[2]), f(store.texel(hint + 2)[3]))
+                )
+                : nil
+            @inline(__always) func hintedY(_ y: Float) -> Float {
+                guard let (a, b, c) = hintData else { return y }
+                return OutlineCover.hintY(y, a, b, c)
+            }
+            let reach: Float = hintData != nil ? GlyphOutline.hintReach : 0
+
+            let (b0, b1): (UInt32, UInt32)
+            if count > 1 {
+                let last = Float(count - 1)
+                @inline(__always) func band(_ u: Float) -> UInt32 {
+                    UInt32(min(max(floor((u / scale - y0) * invH), 0), last))
+                }
+                b0 = band(local.y - hy - 2 * r - reach)
+                b1 = band(local.y + hy + reach)
+            } else {
+                b0 = 0
+                b1 = 0
+            }
+
+            var acc: Float = 0
+            for band in b0...max(b0, b1) {
+                let e0: Float = count > 1 ? (y0 + Float(band) / invH) * scale : -3.0e38
+                let e1: Float = count > 1 ? (y0 + Float(band + 1) / invH) * scale : 3.0e38
+                let entry = store.texel(head[0] &+ band)
+                let sorted = entry[1] > UInt32(OutlineBuilder.sortMin)
+                for k in 0..<entry[1] {
+                    let t0 = store.texel(entry[0] &+ 2 * k)
+                    let t1 = store.texel(entry[0] &+ 2 * k + 1)
+                    if f(t1[3]) * scale + r - local.x <= -hx {
+                        if sorted { break }
+                        continue
+                    }
+                    let code = t1[2]
+                    let oa = OutlineCover.moved(code & 15, radius: r)
+                    let ob = OutlineCover.moved((code >> 4) & 15, radius: r)
+                    let p0 = SIMD2<Float>(f(t0[0]) * scale + oa.x, hintedY(f(t0[1]) * scale + oa.y))
+                    var p1 = SIMD2<Float>(f(t0[2]) * scale + oa.x, hintedY(f(t0[3]) * scale + oa.y))
+                    let p2 = SIMD2<Float>(f(t1[0]) * scale + ob.x, hintedY(f(t1[1]) * scale + ob.y))
+                    var wlo = -hy
+                    var whi = hy
+                    let be0 = hintedY(e0 + oa.y)
+                    let be1 = hintedY(e1 + oa.y)
+                    if (code & OutlineBuilder.connectorBit) != 0 {
+                        p1 = (p0 + p2) * 0.5
+                    } else {
+                        wlo = max(wlo, be0 - local.y)
+                        whi = min(whi, be1 - local.y)
+                    }
+                    let q1 = p0 - local
+                    let q2 = p1 - local
+                    let q3 = p2 - local
+                    let lo = max(wlo, min(q1.y, q3.y))
+                    let hi = min(whi, max(q1.y, q3.y))
+                    if hi <= lo || max(q1.x, q3.x) <= -hx {
+                        continue
+                    }
+                    if min(q1.x, q3.x) >= hx {
+                        let cy3 = min(max(q3.y, wlo), whi)
+                        let cy1 = min(max(q1.y, wlo), whi)
+                        acc += 2.0 * hx * (cy3 - cy1)
+                        continue
+                    }
+                    let ty = OutlineCover.yLanes(q1: q1.y, q2: q2.y, q3: q3.y, lo: lo, hi: hi)
+                    acc += OutlineCover.integrateX(q1: (q1.x, q1.y), q2: (q2.x, q2.y), q3: (q3.x, q3.y), t: ty, hx: hx)
+                }
+            }
+            return min(1.0, abs(acc) / (4.0 * hx * hy))
+        }
+
+        @inline(__always)
+        private static func outlineFir5(_ cm2: Float, _ cm1: Float, _ c0: Float, _ cp1: Float, _ cp2: Float, firMode: UInt32) -> Float {
+            if firMode == 2 {
+                return ((cm2 + cp2) + 2.0 * (cm1 + cp1) + 3.0 * c0) / 9.0
+            }
+            return (8.0 * (cm2 + cp2) + 77.0 * (cm1 + cp1) + 86.0 * c0) / 256.0
+        }
+
         /// Direct Windfoil glyphs keep their outlines while a text run changes scale.
         mutating func drawOutline(_ i: RenderInstance, _ r: (UInt32, UInt32, UInt32, UInt32), _ clip: CpuBootShade.Clip) {
             guard let store = scene.outlines,
                   let record = UInt32(exactly: i.border.x), let hint = UInt32(exactly: i.border.y) else { return }
             let zoom = i.radii.w
             let halfWidth = 0.5 / zoom
-            let across: Float = i.border.w == 3 ? 3 : 1
-            let rgb = i.border.w == 2 && scene.lcd && depth == 0
+            let mode = UInt32(max(0.0, floorf(i.border.w + 0.5)))
+            let horiz3 = mode == 3 || mode == 5 || mode == 6
+            let vert3 = mode == 7 || mode == 8 || mode == 9
+            let across: Float = horiz3 ? 3.0 : 1.0
+            let down: Float = vert3 ? 3.0 : 1.0
+            let rgb = mode == 2 && scene.lcd && depth == 0 && scene.clear.w >= 1.0
+            let subpixelLayout = UInt32(max(0.0, floorf(i.uv.x + 0.5)))
+            let firMode = UInt32(max(0.0, floorf(i.uv.y + 0.5)))
             let exponent = i.params.w
-            func coverage(_ local: SIMD2<Float>) -> Float {
-                OutlineCover.coverage(store: store, record: record, hint: hint, local: local,
-                                      scale: i.radii.z, radius: i.border.z, halfWidth: halfWidth)
+            @inline(__always)
+            func coverage(_ local: SIMD2<Float>, hy: Float = halfWidth, hx: Float = halfWidth) -> Float {
+                Self.outlineCoverageAnisotropic(store: store, record: record, hint: hint, local: local,
+                                                scale: i.radii.z, radius: i.border.z, halfY: hy, halfX: hx)
+            }
+            @inline(__always)
+            func firSample(_ local: SIMD2<Float>, vertical: Bool, filter: UInt32) -> Float {
+                let subStep = (2.0 * halfWidth) / 3.0
+                let sub = halfWidth / 3.0
+                let axis = vertical ? SIMD2<Float>(0, -subStep) : SIMD2<Float>(subStep, 0)
+                let hy = vertical ? sub : halfWidth
+                let hx = vertical ? halfWidth : sub
+                let cm2 = coverage(local - 2.0 * axis, hy: hy, hx: hx)
+                let cm1 = coverage(local - axis, hy: hy, hx: hx)
+                let c0  = coverage(local, hy: hy, hx: hx)
+                let cp1 = coverage(local + axis, hy: hy, hx: hx)
+                let cp2 = coverage(local + 2.0 * axis, hy: hy, hx: hx)
+                return Self.outlineFir5(cm2, cm1, c0, cp1, cp2, firMode: filter)
             }
             computeSegments(r, solid: nil, clip: clip)
             var segmentIndex = 0
@@ -875,21 +1078,61 @@ public enum CpuBootRaster {
                     let (start, end) = segment.vis.runs[run]
                     for x in start..<end {
                         let px = Float(x) + 0.5
-                        let local = SIMD2((px - i.radii.x) / across / zoom, (i.radii.y - py) / zoom)
+                        let local = SIMD2((px - i.radii.x) / across / zoom, (i.radii.y - py) / down / zoom)
                         let alpha = px >= segment.whole.0 && px <= segment.whole.1 ? 1 : clip.alpha(SIMD2(px, py))
                         if rgb {
-                            let third = SIMD2(2 * halfWidth / 3, Float.zero)
-                            let red = coverage(local - third), green = coverage(local), blue = coverage(local + third)
-                            let mean = powf((red + green + blue) / 3, exponent)
-                            guard mean >= 1.0e-5 else { continue }
-                            let weights = SIMD3(powf(red, exponent), powf(green, exponent), powf(blue, exponent))
+                            let vertical = subpixelLayout == 3 || subpixelLayout == 4
+                            let bgr = subpixelLayout == 2 || subpixelLayout == 4
+                            let subStep = (2.0 * halfWidth) / 3.0
+                            let axis = vertical ? SIMD2<Float>(0, -subStep) : SIMD2<Float>(subStep, 0)
+                            let spatial: SIMD3<Float>
+                            if firMode == 1 || firMode == 2 {
+                                let sub = halfWidth / 3.0
+                                let hy = vertical ? sub : halfWidth
+                                let hx = vertical ? halfWidth : sub
+                                let s0 = coverage(local - 3.0 * axis, hy: hy, hx: hx)
+                                let s1 = coverage(local - 2.0 * axis, hy: hy, hx: hx)
+                                let s2 = coverage(local - axis, hy: hy, hx: hx)
+                                let s3 = coverage(local, hy: hy, hx: hx)
+                                let s4 = coverage(local + axis, hy: hy, hx: hx)
+                                let s5 = coverage(local + 2.0 * axis, hy: hy, hx: hx)
+                                let s6 = coverage(local + 3.0 * axis, hy: hy, hx: hx)
+                                spatial = SIMD3(
+                                    Self.outlineFir5(s0, s1, s2, s3, s4, firMode: firMode),
+                                    Self.outlineFir5(s1, s2, s3, s4, s5, firMode: firMode),
+                                    Self.outlineFir5(s2, s3, s4, s5, s6, firMode: firMode)
+                                )
+                            } else {
+                                spatial = SIMD3(
+                                    coverage(local - axis),
+                                    coverage(local),
+                                    coverage(local + axis)
+                                )
+                            }
+                            let c = bgr ? SIMD3(spatial.z, spatial.y, spatial.x) : spatial
+                            guard c.x > 0 || c.y > 0 || c.z > 0 else { continue }
+                            stats.glyphPx += 1
+                            let weights: SIMD3<Float> = exponent == 1.0
+                                ? c
+                                : SIMD3(c.x > 0 ? powf(c.x, exponent) : 0,
+                                        c.y > 0 ? powf(c.y, exponent) : 0,
+                                        c.z > 0 ? powf(c.z, exponent) : 0)
+                            let meanA = (weights.x + weights.y + weights.z) * (1.0 / 3.0)
                             let fill = i.fill * alpha
-                            surface.blendLCD(x, y, fill * SIMD4(weights, mean), weights * fill.w)
+                            surface.blendLCD(x, y, fill * SIMD4(weights, meanA), weights * fill.w)
                         } else {
-                            let value = coverage(local)
+                            let value: Float
+                            if mode == 5 || mode == 6 {
+                                value = firSample(local, vertical: false, filter: mode == 5 ? 1 : 2)
+                            } else if mode == 8 || mode == 9 {
+                                value = firSample(local, vertical: true, filter: mode == 8 ? 1 : 2)
+                            } else {
+                                value = coverage(local)
+                            }
                             guard value > 0 else { continue }
                             stats.glyphPx += 1
-                            put(x, y, i.fill * powf(value, exponent) * alpha)
+                            let cov = exponent == 1.0 ? value : powf(value, exponent)
+                            put(x, y, i.fill * cov * alpha)
                         }
                     }
                 }
@@ -924,7 +1167,7 @@ public enum CpuBootRaster {
                     let (va, vb) = seg.vis.runs[runIdx]
                     for x in va..<vb {
                         let p = SIMD2<Float>(Float(x) + 0.5, py)
-                        let c = CpuBootShade.image(i, page: page, p: p)
+                        let c = CpuBootShade.image(i, page: page, p: p, srgbBlend: scene.srgbBlend)
                         if c == .zero { continue }
                         let a = (p.x >= whole.0 && p.x <= whole.1) ? 1.0 : clip.alpha(p)
                         stats.shadedPx += 1
@@ -947,18 +1190,24 @@ public enum CpuBootRaster {
         report.threads = exec.threads
         if tiles.isEmpty { return report }
 
-        let clearScaled = SIMD4<Float>(
-            min(max(scene.clear.x, 0.0), 1.0) * 255.0,
-            min(max(scene.clear.y, 0.0), 1.0) * 255.0,
-            min(max(scene.clear.z, 0.0), 1.0) * 255.0,
-            min(max(scene.clear.w, 0.0), 1.0) * 255.0
-        )
-        let clearBGRA: (UInt8, UInt8, UInt8, UInt8) = (
-            CpuBootBlend.quantize(clearScaled.z),
-            CpuBootBlend.quantize(clearScaled.y),
-            CpuBootBlend.quantize(clearScaled.x),
-            CpuBootBlend.quantize(clearScaled.w)
-        )
+        let linearTarget = !scene.srgbBlend
+        let clearBGRA: (UInt8, UInt8, UInt8, UInt8)
+        if linearTarget {
+            clearBGRA = CpuBootBlend.quantizeLinearColor(scene.clear)
+        } else {
+            let clearScaled = SIMD4<Float>(
+                min(max(scene.clear.x, 0.0), 1.0) * 255.0,
+                min(max(scene.clear.y, 0.0), 1.0) * 255.0,
+                min(max(scene.clear.z, 0.0), 1.0) * 255.0,
+                min(max(scene.clear.w, 0.0), 1.0) * 255.0
+            )
+            clearBGRA = (
+                CpuBootBlend.quantize(clearScaled.z),
+                CpuBootBlend.quantize(clearScaled.y),
+                CpuBootBlend.quantize(clearScaled.x),
+                CpuBootBlend.quantize(clearScaled.w)
+            )
+        }
 
         /// Prerenders upright buffers for all 90°-turned layers visible in `tiles` (`raster/turn.rs::prerender`, `#2213`).
         var turnedBuffers: [TurnedBuffer?] = []
@@ -1026,7 +1275,7 @@ public enum CpuBootRaster {
             let acc = PhaseAccumulator()
             target.pixels.withUnsafeMutableBufferPointer { pxBuf in
                 let rawPtr = pxBuf.baseAddress!
-                let surface = Surface(base: rawPtr, len: targetLen, stride: targetStride)
+                let surface = Surface(base: rawPtr, len: targetLen, stride: targetStride, linear: linearTarget)
                 let chunk = tiles.count > 512 ? 16 : 1
                 exec.run {
                     var painter = TilePainter(scene: scene, bins: bins, surface: surface, blurred: doneBlurred, turned: doneTurned)
@@ -1102,6 +1351,14 @@ public enum CpuBootRaster {
                         exec: wide
                     ) { x, y in
                         let at = Int(y) * targetStride + Int(x) * 4
+                        if linearTarget {
+                            return SIMD4<Float>(
+                                CpuBootBlend.srgbToLinear(snapshot[at + 2]),
+                                CpuBootBlend.srgbToLinear(snapshot[at + 1]),
+                                CpuBootBlend.srgbToLinear(snapshot[at]),
+                                Float(snapshot[at + 3]) / 255.0
+                            )
+                        }
                         return SIMD4<Float>(
                             Float(snapshot[at + 2]) / 255.0,
                             Float(snapshot[at + 1]) / 255.0,

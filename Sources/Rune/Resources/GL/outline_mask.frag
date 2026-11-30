@@ -20,7 +20,9 @@ float mask_coverage(vec2 pixel) {
         uint shape = record, hint = uint(vBorder.y);
         float scale = vRadii.z, radius = vBorder.z;
         bool slug = mode == 1u;
-        vec2 local = vec2(p.x / (mode == 3u ? 3.0 : 1.0), -p.y);
+        bool horiz3 = (mode == 3u || mode == 5u || mode == 6u);
+        bool vert3 = (mode == 7u || mode == 8u || mode == 9u);
+        vec2 local = vec2(p.x / (horiz3 ? 3.0 : 1.0), -p.y / (vert3 ? 3.0 : 1.0));
         if (tile) {
             uint offset = record + 1u + 3u * i;
             vec4 rect = vec4(outline_texel(offset));
@@ -34,11 +36,24 @@ float mask_coverage(vec2 pixel) {
             scale = transform.z;
             radius = transform.w;
         }
+        float coverage;
 #ifdef RUNE_UNIT_WINFOIL
-        float coverage = outline_coverage(shape, 0u, local, 1.0, 0.0, 0.5, 0.5);
+        if (mode == 5u || mode == 6u) {
+            coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, false, mode == 5u ? 1u : 2u);
+        } else if (mode == 8u || mode == 9u) {
+            coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, true, mode == 8u ? 1u : 2u);
+        } else {
+            coverage = outline_coverage(shape, 0u, local, 1.0, 0.0, 0.5, 0.5);
+        }
 #else
-        float coverage = slug ? outline_slug(shape, hint, local, scale, radius, 0.5)
-                              : outline_coverage(shape, hint, local, scale, radius, 0.5, 0.5);
+        if (!tile && (mode == 5u || mode == 6u)) {
+            coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, false, mode == 5u ? 1u : 2u);
+        } else if (!tile && (mode == 8u || mode == 9u)) {
+            coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, true, mode == 8u ? 1u : 2u);
+        } else {
+            coverage = slug ? outline_slug(shape, hint, local, scale, radius, 0.5)
+                            : outline_coverage(shape, hint, local, scale, radius, 0.5, 0.5);
+        }
 #endif
         if (!tile) return coverage;
         uint source = uint(roundEven(clamp(coverage, 0.0, 1.0) * 255.0));

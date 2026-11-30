@@ -1272,6 +1272,20 @@ public struct RenderFrame: Sendable {
     internal var usesGlyphAtlasMasks: Bool {
         knownGlyphMaskUse ?? instances.contains { $0.params.y == KIND_GLYPH && $0.radii.w == 0 }
     }
+    /// True when any bitmap glyph instance requests LCD subpixel sampling (`radii.x` in `1...4`, `radii.w == 0`).
+    internal var hasBitmapLCDGlyphs: Bool {
+        instances.contains { inst in
+            inst.params.y == KIND_GLYPH
+                && inst.radii.w == 0
+                && inst.radii.x >= 0.5
+                && inst.uv.z == 0
+                && inst.params.x == 0
+        }
+    }
+    /// True when the frame requests LCD subpixel compositing via either `outlines.requestsLCD` or bitmap LCD masks.
+    internal var requestsLCD: Bool {
+        outlines?.requestsLCD == true || hasBitmapLCDGlyphs
+    }
     public var instances: [RenderInstance] {
         didSet {
             knownGlyphMaskUse = nil

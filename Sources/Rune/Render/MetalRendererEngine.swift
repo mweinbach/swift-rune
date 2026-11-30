@@ -466,6 +466,8 @@ internal final class RenderFrameEngine {
         let glyphPages: [MTLTexture]
         let imagePages: [MTLTexture]
         let curves: MTLTexture?
+        let frameHasBitmapLCD = frame.hasBitmapLCDGlyphs
+        let dummyCurves: MTLTexture?
         do {
             let plans = frame.glyphPageFills.isEmpty ? frame.maskFills.map { [$0] } ?? [] : frame.glyphPageFills
             let prepared = try self.glyphPages(for: frame)
@@ -490,6 +492,7 @@ internal final class RenderFrameEngine {
             } else {
                 curves = try frame.outlines.map { try outlineText.sync($0, readBy: commandBuffer) }
             }
+            dummyCurves = (curves == nil && frameHasBitmapLCD) ? try outlineText.dummyOutlineTexture() : nil
             imagePages = try uploader.requiredImagePages(
                 device: device, pages: frame.imagePages, fallback: frame.images, revision: frame.imageRevision,
                 patch: frame.imagePatch, pageRevisions: frame.imagePageRevisions, pagePatches: frame.imagePagePatches
@@ -619,19 +622,23 @@ internal final class RenderFrameEngine {
             if let sc = scissorStack.last ?? nil {
                 enc.setScissorRect(sc)
             }
-            if let curves {
-                let lcd = frame.outlines?.requestsLCD == true && !scope.isLayer && !scope.additive && frame.clearColor.w == 1
+            if let activeCurves = curves ?? dummyCurves {
+                let lcd = (frame.outlines?.requestsLCD == true || frameHasBitmapLCD)
+                    && !scope.isLayer && !scope.additive && frame.clearColor.w >= 1.0
                 let dual = lcd ? outlineText.pipeline(vertex: uberVert, format: scope.format, additive: false, dualSource: true) : nil
-                guard !springsActive,
-                      let pipe = dual ?? outlineText.pipeline(vertex: uberVert, format: scope.format,
-                                                             additive: scope.additive, dualSource: false) else {
+                if !springsActive,
+                   let pipe = dual ?? outlineText.pipeline(vertex: uberVert, format: scope.format,
+                                                           additive: scope.additive, dualSource: false) {
+                    enc.setRenderPipelineState(pipe)
+                    enc.setFragmentTexture(activeCurves, index: 2)
+                    outlineText.recordDraw(dualSource: dual != nil)
+                } else if curves != nil {
                     enc.endEncoding()
                     outlineError = MetalRenderer.RendererError.shaderCompileFailed("Windfoil is unavailable for this render target")
                     return
+                } else {
+                    enc.setRenderPipelineState(pipelineFor(format: scope.format, additive: scope.additive, springs: springsActive))
                 }
-                enc.setRenderPipelineState(pipe)
-                enc.setFragmentTexture(curves, index: 2)
-                outlineText.recordDraw(dualSource: dual != nil)
             } else {
                 enc.setRenderPipelineState(pipelineFor(format: scope.format, additive: scope.additive, springs: springsActive))
             }
