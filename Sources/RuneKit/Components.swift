@@ -26,6 +26,34 @@ public enum KeybindVariant: Sendable, Hashable {
     case ghost
 }
 
+/// Fluent builder for keyboard shortcut keycaps (`rune_kit::Keybind`).
+public struct Keybind: Sendable, Equatable {
+    public var keys: [String]
+    public var variantValue: KeybindVariant = .neutral
+    public var keepsCase: Bool = false
+
+    public init(_ keys: [String]) {
+        self.keys = keys
+    }
+
+    public func variant(_ v: KeybindVariant) -> Keybind {
+        var copy = self
+        copy.variantValue = v
+        return copy
+    }
+
+    /// Keeps each keycap's authored case instead of upper-casing single characters (`Keybind::keep_case`).
+    public func keepCase(_ on: Bool = true) -> Keybind {
+        var copy = self
+        copy.keepsCase = on
+        return copy
+    }
+
+    public func build<State>(_ k: Kit) -> El<State> {
+        k.keybind(keys, variant: variantValue, keepCase: keepsCase)
+    }
+}
+
 // MARK: - TabStrip (`rune_kit::shell::tab_strip`)
 
 public struct TabItem: Sendable, Equatable {
@@ -194,58 +222,71 @@ extension Kit {
     /// Keyboard shortcut keycap sequence (`Kit::keybind`).
     public func keybind<State>(
         _ keys: [String],
-        variant: KeybindVariant = .subtle
+        variant: KeybindVariant = .subtle,
+        keepCase: Bool = false
     ) -> El<State> {
+        let m = keybindMetrics()
         let bgCol: Color
+        let borderWidth: Float
         let borderCol: Color
         let inkCol: Color
         let capHeight: Float
         let capPx: Float
         let capRadius: Float
         let capGap: Float
-        let font = TextStyle(size: ty.smallMedium.size, weight: ty.smallMedium.weight, lineHeight: 11.0, letterSpacing: ty.smallMedium.letterSpacing, family: ty.smallMedium.family)
+        let font: TextStyle
 
         switch variant {
         case .subtle:
             bgCol = c.layer02
+            borderWidth = 1.0
             borderCol = c.borderMuted
             inkCol = c.textMuted
             capHeight = 18
             capPx = 5
             capRadius = radius.xs
             capGap = 3
+            font = TextStyle(size: ty.smallMedium.size, weight: ty.smallMedium.weight, lineHeight: 11.0, letterSpacing: ty.smallMedium.letterSpacing, family: ty.smallMedium.family)
         case .outline:
             bgCol = .transparent
+            borderWidth = 1.0
             borderCol = c.borderBase
             inkCol = c.textMuted
             capHeight = 18
             capPx = 5
             capRadius = radius.xs
             capGap = 3
+            font = TextStyle(size: ty.smallMedium.size, weight: ty.smallMedium.weight, lineHeight: 11.0, letterSpacing: ty.smallMedium.letterSpacing, family: ty.smallMedium.family)
         case .neutral:
             bgCol = c.layer03
-            borderCol = .transparent
+            borderWidth = (m.borderWidth > 0.0 && m.borderColor.a > 0.0) ? m.borderWidth : 0.0
+            borderCol = borderWidth > 0.0 ? m.borderColor : .transparent
             inkCol = c.textMuted
-            capHeight = 14
-            capPx = 4
-            capRadius = 2.0
+            capHeight = m.height
+            capPx = m.paddingX
+            capRadius = m.radius
             capGap = 2.0
+            font = m.label
         case .ghost:
             bgCol = .transparent
+            borderWidth = 0.0
             borderCol = .transparent
             inkCol = c.textFaint
-            capHeight = 14
-            capPx = 4
-            capRadius = 2.0
+            capHeight = m.height
+            capPx = m.paddingX
+            capRadius = m.radius
             capGap = 2.0
+            font = m.label
         }
 
         return row()
             .role(.group)
             .label(keys.joined(separator: " "))
+            .dir(.ltr)
             .gap(capGap)
             .itemsCenter()
             .children(keys.enumerated().map { idx, cap in
+                let label = keepCase ? cap : Kit.keycapLabel(cap)
                 var box: El<State> = row()
                     .key("key\(idx)")
                     .h(capHeight)
@@ -254,11 +295,11 @@ extension Kit {
                     .center()
                     .rounded(capRadius)
                     .bg(bgCol)
-                if borderCol.a > 0 {
-                    box = box.border(1.0, borderCol)
+                if borderWidth > 0.0 && borderCol.a > 0.0 {
+                    box = box.border(borderWidth, borderCol)
                 }
                 return box
-                    .child(text(Kit.keycapLabel(cap)).font(font).color(inkCol).noWrap())
+                    .child(text(label).font(font).color(inkCol).noWrap())
                     .a11yHidden()
             })
     }

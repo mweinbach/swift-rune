@@ -32,17 +32,37 @@ public enum RollingSlideEdge: Sendable, Equatable {
     }
 }
 
+/// How a glyph arrives in a `RollingText` build (`containers/rolling_text.rs::Enter`).
+public enum RollingSlotEnter: Sendable, Equatable {
+    /// Kept its identity (or the label is fresh): no entrance transition.
+    case kept
+    /// Newly added with no removed partner in its changed run: fades in place at the baseline.
+    case faded
+    /// Newly added, paired with a removed glyph in the same changed run: rolls in.
+    case rolled
+}
+
 /// A single rendered grapheme slot produced by `RollingTextStore` / `RollingTextDiff`.
 public struct RollingSlot: Sendable, Equatable {
     public let key: String
     public let glyph: String
     public let retained: Bool
+    public let enter: RollingSlotEnter
     public let enterDelay: Double
 
     public init(key: String, glyph: String, retained: Bool, enterDelay: Double) {
         self.key = key
         self.glyph = glyph
         self.retained = retained
+        self.enter = retained ? .kept : .rolled
+        self.enterDelay = enterDelay
+    }
+
+    public init(key: String, glyph: String, enter: RollingSlotEnter, enterDelay: Double) {
+        self.key = key
+        self.glyph = glyph
+        self.retained = (enter == .kept)
+        self.enter = enter
         self.enterDelay = enterDelay
     }
 }
@@ -73,7 +93,7 @@ public enum RollingTextDiff {
                 return RollingSlot(
                     key: freshKey(),
                     glyph: glyph,
-                    retained: false,
+                    enter: .rolled,
                     enterDelay: Double(step) * RollingTextLimits.staggerSeconds
                 )
             }
@@ -81,7 +101,7 @@ public enum RollingTextDiff {
 
         // Fast path for identical text
         if previous.count == newGlyphs.count && zip(previous, newGlyphs).allSatisfy({ $0.glyph == $1 }) {
-            return previous.map { RollingSlot(key: $0.key, glyph: $0.glyph, retained: true, enterDelay: 0) }
+            return previous.map { RollingSlot(key: $0.key, glyph: $0.glyph, enter: .kept, enterDelay: 0) }
         }
 
         let oldGlyphs = previous.map(\.glyph)
@@ -90,6 +110,7 @@ public enum RollingTextDiff {
             new: newGlyphs,
             trailing: trailing
         )
+        let replaced = replacedRuns(oldCount: oldGlyphs.count, matched: matchedOldIndex, trailing: trailing)
 
         var insertRank = 0
         var result: [RollingSlot] = []
@@ -100,7 +121,7 @@ public enum RollingTextDiff {
                 result.append(RollingSlot(
                     key: previous[oldIdx].key,
                     glyph: glyph,
-                    retained: true,
+                    enter: .kept,
                     enterDelay: 0
                 ))
             } else {
@@ -109,12 +130,41 @@ public enum RollingTextDiff {
                 result.append(RollingSlot(
                     key: freshKey(),
                     glyph: glyph,
-                    retained: false,
+                    enter: replaced[j] ? .rolled : .faded,
                     enterDelay: Double(step) * RollingTextLimits.staggerSeconds
                 ))
             }
         }
         return result
+    }
+
+    /// Marks which unmatched new glyphs in each changed run between matched anchors replace a
+    /// removed old glyph (`containers/rolling_text.rs::replaced_runs`).
+    static func replacedRuns(oldCount: Int, matched: [Int?], trailing: Bool) -> [Bool] {
+        var out = Array(repeating: false, count: matched.count)
+        var prevOld = 0
+        var prevNew = 0
+
+        func markGap(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int) {
+            let removed = max(0, oldEnd - oldStart)
+            let entered = max(0, newEnd - newStart)
+            let paired = min(removed, entered)
+            guard paired > 0 else { return }
+            let range = trailing ? (newEnd - paired)..<newEnd : newStart..<(newStart + paired)
+            for idx in range {
+                out[idx] = true
+            }
+        }
+
+        for (ni, m) in matched.enumerated() {
+            if let oi = m {
+                markGap(oldStart: prevOld, oldEnd: oi, newStart: prevNew, newEnd: ni)
+                prevOld = oi + 1
+                prevNew = ni + 1
+            }
+        }
+        markGap(oldStart: prevOld, oldEnd: oldCount, newStart: prevNew, newEnd: matched.count)
+        return out
     }
 
     private static func isAsciiDigit(_ cluster: String) -> Bool {
@@ -319,7 +369,7 @@ public final class RollingTextStore: @unchecked Sendable {
         )
         if previous.isEmpty {
             slots = slots.map {
-                RollingSlot(key: $0.key, glyph: $0.glyph, retained: true, enterDelay: 0)
+                RollingSlot(key: $0.key, glyph: $0.glyph, enter: .kept, enterDelay: 0)
             }
         }
 
@@ -385,7 +435,8 @@ public final class RollingTextStore: @unchecked Sendable {
 
 /// Fluent animated rolling text builder (`rune_kit::rolling_text::RollingText`).
 public struct RollingText<State> {
-    public static var defaultSpring: Spring { Spring(duration: 0.36, bounce: 0.12) }
+    /// Default roll and slide spring: quick, critically damped so digits never dip past baseline (`0.30, 0.0`).
+    public static var defaultSpring: Spring { Spring(duration: 0.30, bounce: 0.0) }
 
     public var key: String
     public var value: String
@@ -395,6 +446,7 @@ public struct RollingText<State> {
     public var trailing: Bool
     public var slideFrom: RollingSlideEdge
     public var spring: Spring
+    public var staggerSeconds: Float
     public var store: RollingTextStore
 
     public init(
@@ -406,6 +458,7 @@ public struct RollingText<State> {
         trailing: Bool = false,
         slideFrom: RollingSlideEdge = .bottom,
         spring: Spring? = nil,
+        stagger: Float = Float(RollingTextLimits.staggerSeconds),
         kit: Kit = Kit.neutral(dark: true),
         store: RollingTextStore = .shared
     ) {
@@ -417,6 +470,7 @@ public struct RollingText<State> {
         self.trailing = trailing
         self.slideFrom = slideFrom
         self.spring = spring ?? Self.defaultSpring
+        self.staggerSeconds = max(0.0, stagger)
         self.store = store
     }
 
@@ -444,6 +498,11 @@ public struct RollingText<State> {
         var copy = self; copy.spring = value; return copy
     }
 
+    /// Extra spring duration added per changed glyph left to right (default 30 ms, `RollingText::stagger`).
+    public func stagger(_ secs: Float) -> Self {
+        var copy = self; copy.staggerSeconds = max(0.0, secs); return copy
+    }
+
     public func store(_ value: RollingTextStore) -> Self {
         var copy = self; copy.store = value; return copy
     }
@@ -457,13 +516,15 @@ public struct RollingText<State> {
         )
         let effectiveFrom = falling ? slideFrom.opposite : slideFrom
         let resolvedStyle = font ?? TextStyle()
-        let edge = max(1.0, resolvedStyle.linePx() * 0.12)
+        let edge = max(3.0, resolvedStyle.linePx() * 0.25)
         let side = max(2.0, resolvedStyle.size * 0.3)
-        let push = Transition.push(from: effectiveFrom.transitionEdge)
-        let exit = push.springs(SpringPair(enter: spring, exit: spring))
+        let roll = Transition.roll(edge: effectiveFrom.transitionEdge)
+        let exit = roll.springs(SpringPair(enter: spring, exit: spring))
+        let dir: Direction = Direction.of(value) == .rtl ? .rtl : .ltr
 
         var container: El<State> = row()
             .key(key)
+            .dir(dir)
             .role(.text)
             .label(value)
             .h(resolvedStyle.linePx() + 2.0 * edge)
@@ -481,13 +542,26 @@ public struct RollingText<State> {
 
         let run = TextRun(value)
         var byteOffset = 0
+        var rank = 0
         for slot in slots {
-            let enterSpring = slot.retained
-                ? spring
-                : Spring(duration: spring.duration + Float(slot.enterDelay), bounce: spring.bounce)
-            let slotTransition = slot.retained
-                ? Transition.asymmetric(insertion: .identity, removal: push)
-                : push.springs(SpringPair(enter: enterSpring, exit: spring))
+            let enterSpring: Spring
+            if slot.enter == .kept {
+                enterSpring = spring
+            } else {
+                let extra = staggerSeconds * Float(min(rank, RollingTextLimits.staggerCap))
+                rank += 1
+                enterSpring = Spring(duration: spring.duration + extra, bounce: spring.bounce)
+            }
+            let slotTransition: Transition
+            switch slot.enter {
+            case .kept:
+                slotTransition = Transition.asymmetric(insertion: .identity, removal: roll)
+            case .faded:
+                slotTransition = Transition.asymmetric(insertion: .opacity, removal: roll)
+                    .springs(SpringPair(enter: enterSpring, exit: spring))
+            case .rolled:
+                slotTransition = roll.springs(SpringPair(enter: enterSpring, exit: spring))
+            }
 
             var glyphEl: El<State> = text(slot.glyph)
                 .key(slot.key)

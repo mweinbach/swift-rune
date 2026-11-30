@@ -150,9 +150,9 @@ struct KitContentParityTests {
 
     // MARK: - Glyphs (tests/glyphs.rs)
 
-    @Test("All 28 built-in glyphs rasterize with ink at 16pt, 20pt, and 32pt")
+    @Test("All 32 built-in glyphs rasterize with ink at 16pt, 20pt, and 32pt")
     func builtInGlyphsRasterizeWithInk() {
-        #expect(KitIcons.allBuiltIn.count == 28)
+        #expect(KitIcons.allBuiltIn.count == 32)
         let ts = TextSystem()
         let atlas = ts.glyphAtlas
         for icon in KitIcons.allBuiltIn {

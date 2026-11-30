@@ -67,7 +67,8 @@ struct ControlsAndFeedbackTests {
         let k = Kit.neutral(dark: false)
         let mixed = Checkbox<Int>(checked: false).indeterminate().build(k)
         let mark = try #require(mixed.children.first?.children.first?.iconPayload)
-        #expect(mark.0 == k.glyph.check && mark.1 == 10)
+        // Upstream #1437 (`controls/checkbox.rs`): indeterminate draws `k.glyph.dash` (not check).
+        #expect(mark.0 == k.glyph.dash && mark.1 == 10)
         let rt = Runtime<Int>(state: 0, viewport: Vec2(500, 400)) { index, _ in
             col().child(Checkbox<Int>(checked: false).indeterminate(true).label("Sync")
                 .description("Pending").build(k, key: "sync"))

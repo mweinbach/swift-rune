@@ -394,7 +394,8 @@ struct InputsAndContainersTests {
         #expect(boxInkCount(in: scene0, rect: boxed.rect) > 0)
         #expect(rt.element(byKey: "plain-input")?.label == "Type a command")
         #expect(rt.element(byKey: "invalid-input")?.textColor == kit.c.danger.fg)
-        #expect(abs((rt.element(byKey: "disabled")?.opacity ?? 1.0) - 0.5) < 0.01)
+        // Upstream #1740 (`Kit::disabled_dim`): disabled fields dim via `layerOpacity(0.5)`.
+        #expect(abs((rt.element(byKey: "disabled")?.layerOpacity ?? 1.0) - 0.5) < 0.01)
 
         let b = plain.rect
         let bCY = b[1] + b[3] * 0.5

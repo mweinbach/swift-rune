@@ -93,6 +93,27 @@ extension KitIcons {
         strokeWidth: 1.0
     )
 
+    /// An eyedropper (`rune_kit::glyphs::EYEDROPPER`).
+    public static let eyedropper = SVGIcon(
+        viewBox: 16,
+        paths: [
+            "M9.5 4.5L11.5 6.5M8.5 5.5L10.5 7.5L4.5 13.5H2.5V11.5L8.5 5.5Z",
+            "M9.5 4.5L11 3C11.8 2.2 13 2.2 13.6 2.9C14.3 3.5 14.3 4.7 13.5 5.5L12 7",
+        ],
+        strokeWidth: 1.0,
+        body: #"<path d="M9.5 4.5L11.5 6.5M8.5 5.5L10.5 7.5L4.5 13.5H2.5V11.5L8.5 5.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M9.5 4.5L11 3C11.8 2.2 13 2.2 13.6 2.9C14.3 3.5 14.3 4.7 13.5 5.5L12 7" stroke="currentColor" stroke-linejoin="round"/>"#
+    )
+
+    /// Four corners, for fitting a view to its pane (`rune_kit::glyphs::FIT`).
+    public static let fit = SVGIcon(
+        viewBox: 16,
+        paths: [
+            "M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10",
+        ],
+        strokeWidth: 1.0,
+        body: #"<path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#
+    )
+
     /// Window sidebar toggle icon (`rune_kit::shell::SIDEBAR`).
     public static let sidebar = SVGIcon(
         viewBox: 16,
@@ -113,11 +134,11 @@ extension KitIcons {
         strokeWidth: 1.0
     )
 
-    /// All 28 built-in glyphs matching `rune_kit::glyphs` (`tests/glyphs.rs`).
+    /// All 32 built-in glyphs matching `rune_kit::glyphs` (`tests/integration/glyphs.rs`).
     public static let allBuiltIn: [SVGIcon] = [
         check, checkSmall, chevronDown, chevronUp, caretRight, triangleDown, triangleRight,
         close, copy, search, circleX, lock, eye, eyeOff, dash, folder, folderOpen,
-        file, fileCode, fileText, fileImage, mic, keyboard, cursorText, arrowRight,
-        sparkle, star, starFilled,
+        file, fileCode, fileText, fileImage, mic, eyedropper, keyboard, cursorText, arrowRight,
+        sparkle, star, starFilled, minus, plus, fit,
     ]
 }

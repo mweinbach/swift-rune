@@ -142,11 +142,12 @@ public struct Divider: Sendable {
     }
 
     public func build<State>(_ k: Kit) -> El<State> {
+        let thickness = k.dividerThickness()
         switch orientation {
         case .horizontal:
-            return el().role(.separator).wFull().h(1).bg(k.c.borderBase)
+            return el().role(.separator).wFull().h(thickness).bg(k.c.borderBase)
         case .vertical:
-            return el().role(.separator).w(1).hFull().bg(k.c.borderBase)
+            return el().role(.separator).w(thickness).hFull().bg(k.c.borderBase)
         }
     }
 }
@@ -239,6 +240,7 @@ public struct Field<State> {
                     .minH(11)
                     .font(k.ty.small.lh(11))
                     .color(c.textMuted)
+                    .wrapText()
                     .a11yHidden()
             )
         }
@@ -253,6 +255,7 @@ public struct Field<State> {
                     .minH(11)
                     .font(k.ty.small.lh(11))
                     .color(c.textMuted)
+                    .wrapText()
                     .a11yHidden()
             )
         }
@@ -382,6 +385,10 @@ public struct Collapsible<State> {
     public var titleText: String
     public var isOpen: Bool
     public var isGhost: Bool = false
+    public var arrowAlwaysVisible: Bool = false
+    public var arrowAtEnd: Bool = false
+    public var arrowIconSize: Float = 14.0
+    public var trailingEls: [El<State>] = []
     public var children: [El<State>] = []
     public var visualState: ControlVisualState = .rest
     public var isDisabled: Bool {
@@ -401,6 +408,34 @@ public struct Collapsible<State> {
     public func ghost(_ on: Bool = true) -> Collapsible<State> {
         var copy = self
         copy.isGhost = on
+        return copy
+    }
+
+    /// Draws the arrow while closed and not hovered too (`Collapsible::arrow_always`).
+    public func arrowAlways(_ on: Bool = true) -> Collapsible<State> {
+        var copy = self
+        copy.arrowAlwaysVisible = on
+        return copy
+    }
+
+    /// Places the arrow at the end of the trigger row before any trailing content (`Collapsible::arrow_end`).
+    public func arrowEnd(_ on: Bool = true) -> Collapsible<State> {
+        var copy = self
+        copy.arrowAtEnd = on
+        return copy
+    }
+
+    /// Sets the arrow icon size in points (default `14.0`; box stays at least `24.0`; `Collapsible::arrow_size`).
+    public func arrowSize(_ size: Float) -> Collapsible<State> {
+        var copy = self
+        copy.arrowIconSize = max(0.0, size)
+        return copy
+    }
+
+    /// Adds trailing content beside the trigger in the header row without toggling on press (`Collapsible::trailing`).
+    public func trailing(_ el: El<State>) -> Collapsible<State> {
+        var copy = self
+        copy.trailingEls.append(el)
         return copy
     }
 
@@ -439,49 +474,64 @@ public struct Collapsible<State> {
     public func build(_ k: Kit) -> El<State> {
         let c = k.c
         let enabled = !isDisabled
-        let showArrow = isOpen || visualState == .hover
-        let arrowIcon: El<State> = icon(isOpen ? k.glyph.triangleDown : k.glyph.triangleRight, size: 14)
+        let showArrow = arrowAlwaysVisible || isOpen || visualState == .hover
+        let arrowBox = max(arrowIconSize, 24.0)
+        let arrowIcon: El<State> = icon(isOpen ? k.glyph.triangleDown : k.glyph.triangleRight, size: arrowIconSize)
             .color(c.iconWeaker)
         let arrow: El<State> = row()
             .key("arrow")
-            .size(24, 24)
+            .size(arrowBox, arrowBox)
             .center()
             .opacity(showArrow ? 1.0 : 0.0)
             .child(arrowIcon)
 
-        let labelRow: El<State> = row()
-            .gap(8)
+        let titleEl: El<State> = text(titleText)
+            .key("title")
+            .font(k.ty.textSmallMedium)
+            .color(c.stdText)
+        var labelRow: El<State> = row().gap(8).centerY().child(titleEl)
+        labelRow = arrowAtEnd
+            ? labelRow.wFull().child(spacer()).child(arrow)
+            : labelRow.child(arrow)
+
+        let headerHeight = k.disclosureHeaderHeight()
+        let hasTrailing = !trailingEls.isEmpty
+        var triggerBase: El<State> = row()
+            .key("trigger")
+            .role(.button)
+            .label(titleText)
+            .expanded(isOpen)
+            .focusable(enabled)
+            .disabled(!enabled)
+            .h(headerHeight)
+            .rounded(k.radiusSm())
             .centerY()
-            .child(text(titleText).key("title").font(k.ty.textSmallMedium).color(c.stdText))
-            .child(arrow)
-            .a11yHidden()
+            .child(labelRow.a11yHidden())
+        triggerBase = hasTrailing ? triggerBase.grow(1).minW(0) : triggerBase.wFull()
 
-        var trigger: El<State> = k.focusRing(
-            row()
-                .key("trigger")
-                .role(.button)
-                .label(titleText)
-                .expanded(isOpen)
-                .focusable(enabled)
-                .disabled(!enabled)
-                .wFull()
-                .h(32)
-                .rounded(4.0)
-                .centerY()
-                .child(labelRow),
-            2.0,
-            2.0
-        )
-
+        var trigger: El<State> = k.focusRing(triggerBase, 2.0, 2.0)
         if enabled, let onToggleHandler {
             trigger = trigger.onClick(onToggleHandler)
+        }
+
+        let header: El<State> = if hasTrailing {
+            row()
+                .key("header")
+                .wFull()
+                .h(headerHeight)
+                .gap(8)
+                .centerY()
+                .child(trigger)
+                .child(row().key("trailing").gap(8).centerY().children(trailingEls))
+        } else {
+            trigger
         }
 
         var root: El<State> = col()
             .role(.group)
             .wFull()
-            .rounded(k.radius.md)
-            .child(trigger)
+            .rounded(k.radiusMd())
+            .child(header)
         if isOpen {
             root = root.child(
                 col()
@@ -614,7 +664,7 @@ public struct Accordion<State> {
                 .focusable(enabled)
                 .focusRing(2.0, offset: -2.0, c.borderFocus)
                 .disabled(!enabled)
-                .h(32)
+                .h(k.disclosureHeaderHeight())
                 .px(12)
                 .py(8)
                 .centerY()
@@ -622,10 +672,11 @@ public struct Accordion<State> {
                 .corners(top, top, bottom, bottom)
                 .bg(sec.visualState == .hover ? c.hover : c.bgBase)
                 .border(1.0, c.borderBase)
+                .animate(k.motion.control)
                 .child(text(sec.titleText).key("title").font(k.ty.textSmall).color(c.textBase).a11yHidden())
 
             if sec.visualState == .rest {
-                trigger = trigger.hover(c.hover)
+                trigger = k.applyHoverMotion(trigger.hover(c.hover))
             }
             if enabled, let onToggle = sec.onToggleHandler {
                 trigger = trigger.onClick(onToggle)
@@ -662,7 +713,10 @@ public struct Accordion<State> {
 
 // MARK: - TextInput, TextArea & TextField (`rune_kit::text_input`)
 
-private func applyTextFieldShell<State>(
+/// Shared shell painting (`controls/text_input/mod.rs:22-47`): base fill, input elevation,
+/// hover overlay, `Kit.forced` high-contrast borders/outline, or `FieldMetrics` focus/invalid ring
+/// and disabled dimming.
+internal func applyFieldBoxShell<State>(
     _ k: Kit,
     _ element: El<State>,
     state: ControlVisualState,
@@ -670,28 +724,63 @@ private func applyTextFieldShell<State>(
     focused: Bool
 ) -> El<State> {
     let c = k.c
-    let disabled = state == .disabled
-    let hover = state == .hover && !invalid && !focused && !disabled
-    var out = element
-        .rounded(k.radius.md)
-        .bg(hover ? kitOver(c.hover, c.bgBase) : c.bgBase)
+    let m = k.fieldMetrics()
+    let hover = state == .hover && !invalid && !focused
+    var out = k.hoverSurface(
+        element.rounded(m.radius).animate(k.motion.control),
+        base: c.bgBase,
+        hover: c.hover,
+        forcedHover: hover,
+        liveHover: state == .rest && !invalid && !focused
+    )
 
-    if disabled {
-        return out
-            .shadows(k.shadowLayers(k.elevation.effectiveInput()))
-            .opacity(0.5)
+    if state == .disabled {
+        return k.disabledDim(out.shadows(k.shadowLayers(k.elevation.effectiveInput())), true)
+    }
+    if let highlight = k.forced {
+        out = invalid
+            ? out.dashedBorder(2.0, c.textBase, dash: 4.0, gap: 3.0)
+            : out.border(1.0, c.textBase)
+        if focused || state == .focus {
+            return out.outline(width: 2.0, offset: 2.0, color: highlight)
+        }
+        return out.focusWithinRing(highlight, width: 2.0, offset: 2.0)
     }
     if invalid {
-        return out.border(1.0, c.danger.fg)
+        return out.outline(width: m.focusWidth, offset: m.focusOffset, color: c.danger.fg)
     }
     if focused || state == .focus {
-        return out.border(1.0, c.borderFocus)
+        return out.outline(width: m.focusWidth, offset: m.focusOffset, color: c.borderFocus)
     }
-    out = out.shadows(k.shadowLayers(k.elevation.effectiveInput()))
-    if state == .rest {
-        out = out.hover(c.hover)
+    return out
+        .shadows(k.shadowLayers(k.elevation.effectiveInput()))
+        .focusWithinRing(c.borderFocus, width: m.focusWidth, offset: m.focusOffset)
+}
+
+/// Shared field chrome for `TextInput`, `TextArea`, and `NumberField` (`controls/text_input/mod.rs:52-64`):
+/// a plain field draws only a forced-colors focus outline plus disabled dimming, while a boxed
+/// field delegates to `applyFieldBoxShell`.
+internal func applyFieldShell<State>(
+    _ k: Kit,
+    _ element: El<State>,
+    plain: Bool,
+    state: ControlVisualState,
+    invalid: Bool,
+    focused: Bool
+) -> El<State> {
+    let disabled = state == .disabled
+    if plain {
+        var out = element
+        if let highlight = k.forced, !disabled {
+            if focused || state == .focus {
+                out = out.outline(width: 2.0, offset: 2.0, color: highlight)
+            } else {
+                out = out.focusWithinRing(highlight, width: 2.0, offset: 2.0)
+            }
+        }
+        return k.disabledDim(out, disabled)
     }
-    return out.focusWithinRing(c.borderFocus, width: 1.0, offset: -1.0)
+    return applyFieldBoxShell(k, element, state: state, invalid: invalid && !disabled, focused: focused && !disabled)
 }
 
 private func nearestCaretOffset(
@@ -746,7 +835,7 @@ private func resolvedInputKey<State>(
     return "input-\(UInt(bitPattern: editKeyPath.hashValue))"
 }
 
-private func kitRichStyle(_ k: Kit) -> RichStyle {
+internal func kitRichStyle(_ k: Kit) -> RichStyle {
     RichStyle(
         codeFg: nil,
         codeBg: k.c.layer03,
@@ -761,17 +850,58 @@ private struct InputRichModifiers {
     var direction: Direction?
     var authoredSpans: [RichSpan]?
     var richStyleOverride: RichStyle?
+    var lineFillsList: [LineFill] = []
     var pillIconLookup: ((String) -> SVGIcon?)?
+    var pillImageLookup: ((String) -> Pixels?)?
+    var pillInlineImageLookup: ((String) -> InlineImage?)?
     var pillStyleLookup: ((String) -> PillStyle)?
     var pillColorsPair: (Color, Color?)?
+    var pillCopyTextLookup: ((String) -> String?)?
+    var inputModeValue: InputMode?
+    var autofillHint: Autofill?
 
     func apply<State>(to field: El<State>, kit k: Kit) -> El<State> {
         var f = field.richStyle(richStyleOverride ?? kitRichStyle(k))
         if let direction { f = f.dir(direction) }
         if let authoredSpans { f = f.spans(authoredSpans) }
+        if !lineFillsList.isEmpty { f = f.lineFills(lineFillsList) }
         if let pillIconLookup { f = f.pillIcon(pillIconLookup) }
+        if let pillImageLookup { f = f.pillImage(pillImageLookup) }
+        if let pillInlineImageLookup { f = f.pillInlineImage(pillInlineImageLookup) }
         if let pillStyleLookup { f = f.pillStyle(pillStyleLookup) }
         if let (bg, fg) = pillColorsPair { f = f.pillColors(bg, fg) }
+        if let pillCopyTextLookup { f = f.pillCopyText(pillCopyTextLookup) }
+        if let inputModeValue { f = f.inputMode(inputModeValue) }
+        if let autofillHint { f = f.autofill(autofillHint) }
+        return f
+    }
+}
+
+private struct InputHookModifiers<State> {
+    var onSecondaryPressHandler: ((inout State, PointerPress, inout Tx) -> Void)?
+    var onInputPasteHandler: ((inout State, ClipboardContent, inout Tx) -> Bool)?
+    var onInputCopyHandler: ((inout State, Bool, inout Tx) -> ClipboardContent?)?
+    var onInputSelectionHandler: ((inout State, inout Tx) -> Void)?
+    var onPillPressHandler: ((inout State, String, PointerPress, inout Tx) -> Bool)?
+    var onPillSecondaryHandler: ((inout State, String, PointerPress, inout Tx) -> Bool)?
+    var fieldMenuConfig: (
+        build: (inout State, FieldMenuContext, PopupMenu) -> PopupMenu,
+        onPick: (inout State, String, FieldMenuContext, inout Tx) -> Void
+    )?
+    var onBlurHandler: ((inout State, inout Tx) -> Void)?
+    var onFocusChangeHandler: ((inout State, Bool, inout Tx) -> Void)?
+
+    func apply(to field: El<State>) -> El<State> {
+        var f = field
+        if let onSecondaryPressHandler { f = f.onSecondaryClick(onSecondaryPressHandler) }
+        if let onInputPasteHandler { f = f.onInputPaste(onInputPasteHandler) }
+        if let onInputCopyHandler { f = f.onInputCopy(onInputCopyHandler) }
+        if let onInputSelectionHandler { f = f.onInputSelection(onInputSelectionHandler) }
+        if let onPillPressHandler { f = f.onPillPress(onPillPressHandler) }
+        if let onPillSecondaryHandler { f = f.onPillSecondary(onPillSecondaryHandler) }
+        if let cfg = fieldMenuConfig { f = f.fieldMenu(cfg.build, onPick: cfg.onPick) }
+        if let onBlurHandler { f = f.onFocusLost(onBlurHandler) }
+        if let onFocusChangeHandler { f = f.onFocusChange(onFocusChangeHandler) }
         return f
     }
 }
@@ -794,18 +924,22 @@ public struct TextInput<State> {
     public var leadingIconSVG: SVGIcon?
     public var leadingIconSizeValue: Float = 16.0
     public var isInvalid: Bool = false
+    public var isReadOnly: Bool = false
+    public var autoCompleteMode: AutoComplete?
     public var activeDescendantKey: String?
     public var visualState: ControlVisualState = .rest
     public var isFocusedOverride: Bool?
     public var isSecure: Bool = false
     public var isRevealed: Bool = false
     public var isSpellcheck: Bool = false
+    public var revealsCaretOnFocus: Bool = false
     public var animatesEditLayout: Bool = false
     public var onChangeHandler: ((inout State, String, inout Tx) -> Void)?
     public var onSubmitHandler: ((inout State, String, inout Tx) -> Void)?
     public var onActionHandler: ((inout State, inout Tx) -> Void)?
     public var onKeyHandler: ((inout State, KeyEvent, inout Tx) -> Bool)?
     private var richModifiers = InputRichModifiers()
+    private var hookModifiers = InputHookModifiers<State>()
 
     public init(key: String? = nil, _ editKeyPath: WritableKeyPath<State, TextEdit>) {
         self.key = key
@@ -851,7 +985,7 @@ public struct TextInput<State> {
     }
 
     public func height(_ h: Float) -> TextInput<State> {
-        var copy = self; copy.heightOverride = h; return copy
+        var copy = self; copy.heightOverride = max(1.0, h); return copy
     }
 
     public func width(_ w: Float?) -> TextInput<State> {
@@ -863,11 +997,21 @@ public struct TextInput<State> {
     }
 
     public func leadingIconSize(_ size: Float) -> TextInput<State> {
-        var copy = self; copy.leadingIconSizeValue = size; return copy
+        var copy = self; copy.leadingIconSizeValue = max(1.0, size); return copy
     }
 
     public func invalid(_ on: Bool = true) -> TextInput<State> {
         var copy = self; copy.isInvalid = on; return copy
+    }
+
+    /// Make the field read-only (`TextInput::read_only`): keeps focus, navigation, selection, and Copy.
+    public func readOnly(_ on: Bool = true) -> TextInput<State> {
+        var copy = self; copy.isReadOnly = on; return copy
+    }
+
+    /// How typing in this field suggests or completes values (`TextInput::auto_complete`).
+    public func autoComplete(_ mode: AutoComplete) -> TextInput<State> {
+        var copy = self; copy.autoCompleteMode = mode; return copy
     }
 
     public func activeDescendant(_ key: String?) -> TextInput<State> {
@@ -900,6 +1044,11 @@ public struct TextInput<State> {
         var copy = self; copy.isSpellcheck = on; return copy
     }
 
+    /// Scroll enclosing scroll viewports to bring the caret into view on focus (`TextInput::reveal_caret_on_focus`).
+    public func revealCaretOnFocus(_ on: Bool = true) -> TextInput<State> {
+        var copy = self; copy.revealsCaretOnFocus = on; return copy
+    }
+
     public func animateEditLayout(_ on: Bool = true) -> TextInput<State> {
         var copy = self; copy.animatesEditLayout = on; return copy
     }
@@ -924,6 +1073,45 @@ public struct TextInput<State> {
         var copy = self; copy.onKeyHandler = f; return copy
     }
 
+    public func onSecondaryPress(_ f: @escaping (inout State, PointerPress, inout Tx) -> Void) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onSecondaryPressHandler = f; return copy
+    }
+
+    public func onInputPaste(_ f: @escaping (inout State, ClipboardContent, inout Tx) -> Bool) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onInputPasteHandler = f; return copy
+    }
+
+    public func onInputCopy(_ f: @escaping (inout State, Bool, inout Tx) -> ClipboardContent?) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onInputCopyHandler = f; return copy
+    }
+
+    public func onInputSelection(_ f: @escaping (inout State, inout Tx) -> Void) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onInputSelectionHandler = f; return copy
+    }
+
+    public func onPillPress(_ f: @escaping (inout State, String, PointerPress, inout Tx) -> Bool) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onPillPressHandler = f; return copy
+    }
+
+    public func onPillSecondary(_ f: @escaping (inout State, String, PointerPress, inout Tx) -> Bool) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onPillSecondaryHandler = f; return copy
+    }
+
+    public func fieldMenu(
+        _ build: @escaping (inout State, FieldMenuContext, PopupMenu) -> PopupMenu,
+        onPick: @escaping (inout State, String, FieldMenuContext, inout Tx) -> Void
+    ) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.fieldMenuConfig = (build, onPick); return copy
+    }
+
+    public func onBlur(_ f: @escaping (inout State, inout Tx) -> Void) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onBlurHandler = f; return copy
+    }
+
+    public func onFocusChange(_ f: @escaping (inout State, Bool, inout Tx) -> Void) -> TextInput<State> {
+        var copy = self; copy.hookModifiers.onFocusChangeHandler = f; return copy
+    }
+
     public func dir(_ dir: Direction) -> TextInput<State> {
         var copy = self; copy.richModifiers.direction = dir; return copy
     }
@@ -940,8 +1128,24 @@ public struct TextInput<State> {
         var copy = self; copy.richModifiers.richStyleOverride = style; return copy
     }
 
+    public func lineFill(_ fill: LineFill) -> TextInput<State> {
+        var copy = self; copy.richModifiers.lineFillsList.append(fill); return copy
+    }
+
+    public func lineFills(_ fills: [LineFill]) -> TextInput<State> {
+        var copy = self; copy.richModifiers.lineFillsList.append(contentsOf: fills); return copy
+    }
+
     public func pillIcon(_ icon: @escaping (String) -> SVGIcon?) -> TextInput<State> {
         var copy = self; copy.richModifiers.pillIconLookup = icon; return copy
+    }
+
+    public func pillImage(_ image: @escaping (String) -> Pixels?) -> TextInput<State> {
+        var copy = self; copy.richModifiers.pillImageLookup = image; return copy
+    }
+
+    public func pillInlineImage(_ image: @escaping (String) -> InlineImage?) -> TextInput<State> {
+        var copy = self; copy.richModifiers.pillInlineImageLookup = image; return copy
     }
 
     public func pillStyle(_ style: @escaping (String) -> PillStyle) -> TextInput<State> {
@@ -952,6 +1156,18 @@ public struct TextInput<State> {
         var copy = self; copy.richModifiers.pillColorsPair = (bg, fg); return copy
     }
 
+    public func pillCopyText(_ lookup: @escaping (String) -> String?) -> TextInput<State> {
+        var copy = self; copy.richModifiers.pillCopyTextLookup = lookup; return copy
+    }
+
+    public func inputMode(_ mode: InputMode) -> TextInput<State> {
+        var copy = self; copy.richModifiers.inputModeValue = mode; return copy
+    }
+
+    public func autofill(_ hint: Autofill) -> TextInput<State> {
+        var copy = self; copy.richModifiers.autofillHint = hint; return copy
+    }
+
     public func build(_ k: Kit, cx: Cx<State>? = nil) -> El<State> {
         let c = k.c
         let disabled = visualState == .disabled
@@ -959,7 +1175,8 @@ public struct TextInput<State> {
         let ink = red ? c.danger.fg : c.textBase
         let hint = red ? c.danger.fg : c.textFaint
         let style = styleOverride ?? k.ty.uiCompact
-        let base: Float = isLarge ? 32.0 : 28.0
+        let m = k.fieldMetrics()
+        let base: Float = isLarge ? m.largeHeight : m.height
         let linePx = style.resolvedLineHeight
         let height = heightOverride.map { max($0, linePx) } ?? max(base, linePx + 12.0)
 
@@ -977,19 +1194,21 @@ public struct TextInput<State> {
             .secure(isSecure)
             .revealed(isRevealed)
             .spellcheck(isSpellcheck)
+            .revealCaretOnFocus(revealsCaretOnFocus)
             .invalid(isInvalid)
+            .readOnly(isReadOnly)
             .focusRing(0, offset: 0, .transparent)
         field = richModifiers.apply(to: field, kit: k)
 
-        // `name_field`: the name is the label if it's not empty, else the placeholder if that isn't,
-        // and the description always goes on the editor (`description.unwrap_or_default()`), so
-        // an editor given none has an empty one rather than one from elsewhere.
         if let labelText, !labelText.isEmpty {
             field = field.label(labelText)
         } else if !placeholderText.isEmpty {
             field = field.label(placeholderText)
         }
         field = field.description(descriptionText ?? "")
+        if let autoCompleteMode {
+            field = field.autoComplete(autoCompleteMode)
+        }
         if let activeDescendantKey {
             field = field.activeDescendant(activeDescendantKey)
         }
@@ -997,12 +1216,12 @@ public struct TextInput<State> {
             field = field.animateLayout(k.motion.control).animateEditLayout()
         }
         if disabled {
-            // `Edits::apply` (`text_input.rs:102-110`): a disabled field gets none of its edit handlers.
             field = field.disabled(true).withoutEditAccess()
         } else {
             if let onChangeHandler { field = field.onChange(onChangeHandler) }
             if let onSubmitHandler { field = field.onSubmit(onSubmitHandler) }
             if let onKeyHandler { field = field.onKey(onKeyHandler) }
+            field = hookModifiers.apply(to: field)
         }
 
         var valueRow: El<State> = row()
@@ -1017,20 +1236,20 @@ public struct TextInput<State> {
             valueRow = valueRow.child(
                 el()
                     .key("leading")
-                    .pl(8.0)
+                    .pl(m.paddingX)
                     .center()
                     .child(icon(leadingIconSVG, size: leadingIconSizeValue).color(c.iconMuted))
                     .a11yHidden()
             )
         } else {
-            valueRow = valueRow.child(el().w(2.0))
+            valueRow = valueRow.child(el().w(max(0.0, m.paddingX - 6.0)))
         }
         valueRow = valueRow.child(field)
 
         var e: El<State> = row()
             .role(.textInput)
             .h(height)
-            .pr(8.0)
+            .pr(m.paddingX)
             .gap(8.0)
             .centerY()
             .child(valueRow)
@@ -1052,7 +1271,7 @@ public struct TextInput<State> {
             let (glyph, side, rad): (SVGIcon, Float, Float) = hasClearButton
                 ? (k.glyph.clear, 28.0, k.radius.md)
                 : (k.glyph.copy, 20.0, k.radius.sm)
-            let actionLabel = hasClearButton ? "Clear" : "Copy"
+            let actionLabel = RuneLabels.shared.label(for: hasClearButton ? .clear : .copy)
             var btn: El<State> = row()
                 .key(key.map { "\($0)-action" } ?? "action")
                 .role(.button)
@@ -1065,15 +1284,12 @@ public struct TextInput<State> {
                 .focusRing(2.0, offset: -2.0, c.borderFocus)
                 .child(icon(glyph, size: 16.0).color(c.iconMuted))
             if hasClearButton {
-                btn = btn.mr(-8.0)
+                btn = btn.mr(-m.paddingX)
             }
             if disabled {
                 btn = btn.disabled(true)
             } else {
-                btn = btn
-                    .hit(true)
-                    .hover(c.hover)
-                    .press(kitPressOver(c.hover, c.pressed))
+                btn = k.interactive(btn.hit(true))
                     .onClick { [onActionHandler] s, tx in
                         onActionHandler?(&s, &tx)
                     }
@@ -1084,7 +1300,8 @@ public struct TextInput<State> {
 
         if !disabled {
             let kp = editKeyPath
-            let leftInset: Float = leadingIconSVG != nil ? (8.0 + leadingIconSizeValue + 6.0) : 8.0
+            let leftInset: Float = leadingIconSVG != nil ? (m.paddingX + leadingIconSizeValue + 6.0) : m.paddingX
+            let rightInset = m.paddingX
             let fontSize = style.size
             e = e.onPointerDown { s, press, tx in
                 var edit = s[keyPath: kp]
@@ -1093,7 +1310,7 @@ public struct TextInput<State> {
                     local: press.local,
                     elementSize: press.elementSize,
                     leftInset: leftInset,
-                    rightInset: 8.0,
+                    rightInset: rightInset,
                     fontSize: fontSize
                 )
                 edit.setCursor(utf8Offset: offset, extendSelection: false)
@@ -1102,36 +1319,49 @@ public struct TextInput<State> {
             }
         }
 
-        if isPlain {
-            return disabled ? e.opacity(0.5) : e
-        }
         let focused = (isFocusedOverride ?? cx?.isFocused(inputKey) ?? false) && !disabled
-        return applyTextFieldShell(k, e, state: visualState, invalid: isInvalid && !disabled, focused: focused)
+        return applyFieldShell(k, e, plain: isPlain, state: visualState, invalid: isInvalid && !disabled, focused: focused)
     }
 }
 
-/// Multi-line text area (`rune_kit::TextArea`): 80pt minimum, 17.5pt line height, 8pt padding, optional `autoGrow` / `maxHeight`.
+private enum AreaScrollBarMode: Sendable {
+    case none
+    case kit
+    case styled(KitScrollBarStyle)
+}
+
+/// Multi-line text area (`rune_kit::TextArea`): 80pt minimum, 17.5pt line height, 8pt padding
+/// (or `Kit.metrics.textArea` / `Kit.metrics.textAreaMinHeight`), optional `autoGrow`, `maxHeight`,
+/// `plain`, `trailing`, and `scrollBar`.
 public struct TextArea<State> {
     public var key: String?
     public var editKeyPath: WritableKeyPath<State, TextEdit>
     public var placeholderText: String = ""
     public var labelText: String?
+    public var descriptionText: String?
     public var widthOverride: Float? = 280.0
     public var rowCount: Int = 3
     public var growBounds: (min: Int, max: Int)?
     public var maxHeightValue: Float?
+    public var isPlain: Bool = false
+    public var trailingEl: El<State>?
+    private var scrollBarMode: AreaScrollBarMode = .none
     public var isInvalid: Bool = false
+    public var isReadOnly: Bool = false
     public var visualState: ControlVisualState = .rest
     public var isFocusedOverride: Bool?
     public var isSecure: Bool = false
     public var isRevealed: Bool = false
     public var isSpellcheck: Bool = false
+    public var usesLineHomeEnd: Bool = false
+    public var revealsCaretOnFocus: Bool = false
     public var wrapsAnywhere: Bool = false
     public var animatesEditLayout: Bool = false
     public var onChangeHandler: ((inout State, String, inout Tx) -> Void)?
     public var onSubmitHandler: ((inout State, String, inout Tx) -> Void)?
     public var onKeyHandler: ((inout State, KeyEvent, inout Tx) -> Bool)?
     private var richModifiers = InputRichModifiers()
+    private var hookModifiers = InputHookModifiers<State>()
 
     public init(key: String? = nil, _ editKeyPath: WritableKeyPath<State, TextEdit>) {
         self.key = key
@@ -1144,6 +1374,11 @@ public struct TextArea<State> {
 
     public func label(_ l: String) -> TextArea<State> {
         var copy = self; copy.labelText = l; return copy
+    }
+
+    /// Help or a validation error for the inner editor, separate from its name (`TextArea::description`).
+    public func description(_ text: String) -> TextArea<State> {
+        var copy = self; copy.descriptionText = text; return copy
     }
 
     public func width(_ w: Float?) -> TextArea<State> {
@@ -1165,6 +1400,30 @@ public struct TextArea<State> {
         var copy = self; copy.maxHeightValue = h; return copy
     }
 
+    /// Borderless multi-line field (`TextArea::plain`).
+    public func plain(_ on: Bool = true) -> TextArea<State> {
+        var copy = self; copy.isPlain = on; return copy
+    }
+
+    /// Trailing accessory element anchored at bottom-end beside the viewport (`TextArea::trailing`).
+    public func trailing(_ el: El<State>) -> TextArea<State> {
+        var copy = self; copy.trailingEl = el; return copy
+    }
+
+    /// Draws a kit scroll bar on the internal scroll viewport (`TextArea::scroll_bar`).
+    public func scrollBar(_ on: Bool = true) -> TextArea<State> {
+        var copy = self
+        copy.scrollBarMode = on ? .kit : .none
+        return copy
+    }
+
+    /// Draws a styled scroll bar on the internal scroll viewport (`TextArea::scroll_bar_styled`).
+    public func scrollBarStyled(_ style: KitScrollBarStyle) -> TextArea<State> {
+        var copy = self
+        copy.scrollBarMode = .styled(style)
+        return copy
+    }
+
     public func animateEditLayout(_ on: Bool = true) -> TextArea<State> {
         var copy = self; copy.animatesEditLayout = on; return copy
     }
@@ -1175,6 +1434,10 @@ public struct TextArea<State> {
 
     public func invalid(_ on: Bool = true) -> TextArea<State> {
         var copy = self; copy.isInvalid = on; return copy
+    }
+
+    public func readOnly(_ on: Bool = true) -> TextArea<State> {
+        var copy = self; copy.isReadOnly = on; return copy
     }
 
     public func state(_ s: ControlVisualState) -> TextArea<State> {
@@ -1203,6 +1466,16 @@ public struct TextArea<State> {
         var copy = self; copy.isSpellcheck = on; return copy
     }
 
+    /// Use visual line start/end for plain `Home`/`End` on macOS (`TextArea::line_home_end`).
+    public func lineHomeEnd(_ on: Bool = true) -> TextArea<State> {
+        var copy = self; copy.usesLineHomeEnd = on; return copy
+    }
+
+    /// Scroll enclosing viewports to reveal caret on focus (`TextArea::reveal_caret_on_focus`).
+    public func revealCaretOnFocus(_ on: Bool = true) -> TextArea<State> {
+        var copy = self; copy.revealsCaretOnFocus = on; return copy
+    }
+
     public func onChange(_ f: @escaping (inout State, String, inout Tx) -> Void) -> TextArea<State> {
         var copy = self; copy.onChangeHandler = f; return copy
     }
@@ -1213,6 +1486,45 @@ public struct TextArea<State> {
 
     public func onKey(_ f: @escaping (inout State, KeyEvent, inout Tx) -> Bool) -> TextArea<State> {
         var copy = self; copy.onKeyHandler = f; return copy
+    }
+
+    public func onSecondaryPress(_ f: @escaping (inout State, PointerPress, inout Tx) -> Void) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onSecondaryPressHandler = f; return copy
+    }
+
+    public func onInputPaste(_ f: @escaping (inout State, ClipboardContent, inout Tx) -> Bool) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onInputPasteHandler = f; return copy
+    }
+
+    public func onInputCopy(_ f: @escaping (inout State, Bool, inout Tx) -> ClipboardContent?) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onInputCopyHandler = f; return copy
+    }
+
+    public func onInputSelection(_ f: @escaping (inout State, inout Tx) -> Void) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onInputSelectionHandler = f; return copy
+    }
+
+    public func onPillPress(_ f: @escaping (inout State, String, PointerPress, inout Tx) -> Bool) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onPillPressHandler = f; return copy
+    }
+
+    public func onPillSecondary(_ f: @escaping (inout State, String, PointerPress, inout Tx) -> Bool) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onPillSecondaryHandler = f; return copy
+    }
+
+    public func fieldMenu(
+        _ build: @escaping (inout State, FieldMenuContext, PopupMenu) -> PopupMenu,
+        onPick: @escaping (inout State, String, FieldMenuContext, inout Tx) -> Void
+    ) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.fieldMenuConfig = (build, onPick); return copy
+    }
+
+    public func onBlur(_ f: @escaping (inout State, inout Tx) -> Void) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onBlurHandler = f; return copy
+    }
+
+    public func onFocusChange(_ f: @escaping (inout State, Bool, inout Tx) -> Void) -> TextArea<State> {
+        var copy = self; copy.hookModifiers.onFocusChangeHandler = f; return copy
     }
 
     public func dir(_ dir: Direction) -> TextArea<State> {
@@ -1231,8 +1543,24 @@ public struct TextArea<State> {
         var copy = self; copy.richModifiers.richStyleOverride = style; return copy
     }
 
+    public func lineFill(_ fill: LineFill) -> TextArea<State> {
+        var copy = self; copy.richModifiers.lineFillsList.append(fill); return copy
+    }
+
+    public func lineFills(_ fills: [LineFill]) -> TextArea<State> {
+        var copy = self; copy.richModifiers.lineFillsList.append(contentsOf: fills); return copy
+    }
+
     public func pillIcon(_ icon: @escaping (String) -> SVGIcon?) -> TextArea<State> {
         var copy = self; copy.richModifiers.pillIconLookup = icon; return copy
+    }
+
+    public func pillImage(_ image: @escaping (String) -> Pixels?) -> TextArea<State> {
+        var copy = self; copy.richModifiers.pillImageLookup = image; return copy
+    }
+
+    public func pillInlineImage(_ image: @escaping (String) -> InlineImage?) -> TextArea<State> {
+        var copy = self; copy.richModifiers.pillInlineImageLookup = image; return copy
     }
 
     public func pillStyle(_ style: @escaping (String) -> PillStyle) -> TextArea<State> {
@@ -1243,13 +1571,27 @@ public struct TextArea<State> {
         var copy = self; copy.richModifiers.pillColorsPair = (bg, fg); return copy
     }
 
+    public func pillCopyText(_ lookup: @escaping (String) -> String?) -> TextArea<State> {
+        var copy = self; copy.richModifiers.pillCopyTextLookup = lookup; return copy
+    }
+
+    public func inputMode(_ mode: InputMode) -> TextArea<State> {
+        var copy = self; copy.richModifiers.inputModeValue = mode; return copy
+    }
+
+    public func autofill(_ hint: Autofill) -> TextArea<State> {
+        var copy = self; copy.richModifiers.autofillHint = hint; return copy
+    }
+
     public func build(_ k: Kit, cx: Cx<State>? = nil) -> El<State> {
         let c = k.c
         let disabled = visualState == .disabled
-        var style = k.ty.ui
-        style.lineHeight = ((13.0 * 1.35 * 2.0).rounded()) / 2.0 // 17.5pt
+        let metrics = k.textAreaMetrics()
+        let style = metrics.style
+        let padding = metrics.padding
+        let minHeight = k.textAreaMinHeight()
         let line = style.resolvedLineHeight
-        let red = isInvalid && !disabled && k.invalidText
+        let red = isInvalid && !disabled && (k.invalidText || isPlain)
         let ink = red ? c.danger.fg : c.textBase
         let hint = red ? c.danger.fg : c.textFaint
 
@@ -1264,7 +1606,10 @@ public struct TextArea<State> {
             .secure(isSecure)
             .revealed(isRevealed)
             .spellcheck(isSpellcheck)
+            .lineHomeEnd(usesLineHomeEnd)
+            .revealCaretOnFocus(revealsCaretOnFocus)
             .invalid(isInvalid)
+            .readOnly(isReadOnly)
             .focusRing(0, offset: 0, .transparent)
         field = richModifiers.apply(to: field, kit: k)
 
@@ -1272,27 +1617,34 @@ public struct TextArea<State> {
             field = field.wrapAnywhere()
         }
 
-        if let labelText {
+        if let labelText, !labelText.isEmpty {
             field = field.label(labelText)
         } else if !placeholderText.isEmpty {
             field = field.label(placeholderText)
         }
+        field = field.description(descriptionText ?? "")
         if animatesEditLayout {
             field = field.animateLayout(k.motion.control).animateEditLayout()
         }
         if disabled {
-            // `Edits::apply` (`text_input.rs:102-110`): a disabled field gets none of its edit handlers.
             field = field.disabled(true).withoutEditAccess()
         } else {
             if let onChangeHandler { field = field.onChange(onChangeHandler) }
             if let onSubmitHandler { field = field.onSubmit(onSubmitHandler) }
             if let onKeyHandler { field = field.onKey(onKeyHandler) }
+            field = hookModifiers.apply(to: field)
         }
 
-        var e: El<State> = col().role(.textInput).p(8.0)
-        if let key {
-            e = e.key(key)
+        func attachBar(_ viewport: El<State>) -> El<State> {
+            switch scrollBarMode {
+            case .none: return viewport
+            case .kit: return viewport.scrollBar(k)
+            case .styled(let style): return viewport.scrollBarStyled(style)
+            }
         }
+
+        let content: El<State>
+        let minH: Float?
         if let (minRows, maxRows) = growBounds {
             let maxBound: Float = maxHeightValue.map { max(line, min($0, Float(maxRows) * line)) } ?? (Float(maxRows) * line)
             let viewport: El<State> = col()
@@ -1304,10 +1656,11 @@ public struct TextArea<State> {
                 .scrollY()
                 .animateLayout(k.motion.control)
                 .child(field.animateLayout(k.motion.control).animateEditLayout())
-            e = e.animateLayout(k.motion.control).child(viewport)
+            content = attachBar(viewport)
+            minH = nil
         } else if let h = maxHeightValue {
-            let maxInner = max(line, h - 16.0)
-            let minInner = min(maxInner, max(Float(rowCount) * line, 80.0 - 16.0))
+            let maxInner = max(line, h - 2.0 * padding)
+            let minInner = min(maxInner, max(Float(rowCount) * line, minHeight - 2.0 * padding))
             let viewport: El<State> = col()
                 .key(key.map { "\($0)-scroll" } ?? "scroll")
                 .wFull()
@@ -1316,11 +1669,33 @@ public struct TextArea<State> {
                 .maxH(maxInner)
                 .scrollY()
                 .child(field.animateLayout(k.motion.control))
-            e = e.minH(minInner + 16.0).child(viewport)
+            content = attachBar(viewport)
+            minH = minInner + 2.0 * padding
         } else {
-            e = e.minH(max(80.0, Float(rowCount) * line + 16.0)).child(field)
+            content = field
+            minH = max(minHeight, Float(rowCount) * line + 2.0 * padding)
         }
 
+        var e: El<State>
+        if let trailingEl {
+            e = row()
+                .role(.textInput)
+                .p(padding)
+                .gap(8.0)
+                .child(content.grow(1.0).shrink(1.0).minW(0))
+                .child(row().key("trailing").alignSelf(.end).child(trailingEl))
+        } else {
+            e = col().role(.textInput).p(padding).child(content)
+        }
+        if let key {
+            e = e.key(key)
+        }
+        if growBounds != nil {
+            e = e.animateLayout(k.motion.control)
+        }
+        if let minH {
+            e = e.minH(minH)
+        }
         if let widthOverride {
             e = e.w(widthOverride)
         } else {
@@ -1336,12 +1711,12 @@ public struct TextArea<State> {
                     edit: edit,
                     local: press.local,
                     elementSize: press.elementSize,
-                    leftInset: 8.0,
-                    rightInset: 8.0,
+                    leftInset: padding,
+                    rightInset: padding,
                     fontSize: fontSize,
                     multiline: true,
                     lineHeight: line,
-                    topPadding: 8.0
+                    topPadding: padding
                 )
                 edit.setCursor(utf8Offset: offset, extendSelection: false)
                 s[keyPath: kp] = edit
@@ -1350,7 +1725,7 @@ public struct TextArea<State> {
         }
 
         let focused = (isFocusedOverride ?? cx?.isFocused(inputKey) ?? false) && !disabled
-        return applyTextFieldShell(k, e, state: visualState, invalid: isInvalid && !disabled, focused: focused)
+        return applyFieldShell(k, e, plain: isPlain, state: visualState, invalid: isInvalid && !disabled, focused: focused)
     }
 }
 
@@ -1358,6 +1733,7 @@ public struct TextArea<State> {
 public struct TextField<State> {
     public var key: String?
     public var labelText: String
+    public var descriptionText: String?
     public var editKeyPath: WritableKeyPath<State, TextEdit>
     public var placeholderText: String = ""
     public var hidesLabel: Bool = false
@@ -1371,6 +1747,7 @@ public struct TextField<State> {
     public var onSubmitHandler: ((inout State, String, inout Tx) -> Void)?
     public var onActionHandler: ((inout State, inout Tx) -> Void)?
     private var richModifiers = InputRichModifiers()
+    private var hookModifiers = InputHookModifiers<State>()
 
     public init(key: String? = nil, _ label: String, _ editKeyPath: WritableKeyPath<State, TextEdit>) {
         self.key = key
@@ -1402,6 +1779,11 @@ public struct TextField<State> {
         var copy = self; copy.trailingEl = el; return copy
     }
 
+    /// Help text for the inner editor, separate from its label and `error` (`TextField::description`).
+    public func description(_ text: String) -> TextField<State> {
+        var copy = self; copy.descriptionText = text; return copy
+    }
+
     public func error(_ msg: String) -> TextField<State> {
         var copy = self; copy.errorText = msg; return copy
     }
@@ -1428,6 +1810,45 @@ public struct TextField<State> {
         var copy = self; copy.onActionHandler = f; return copy
     }
 
+    public func onSecondaryPress(_ f: @escaping (inout State, PointerPress, inout Tx) -> Void) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onSecondaryPressHandler = f; return copy
+    }
+
+    public func onInputPaste(_ f: @escaping (inout State, ClipboardContent, inout Tx) -> Bool) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onInputPasteHandler = f; return copy
+    }
+
+    public func onInputCopy(_ f: @escaping (inout State, Bool, inout Tx) -> ClipboardContent?) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onInputCopyHandler = f; return copy
+    }
+
+    public func onInputSelection(_ f: @escaping (inout State, inout Tx) -> Void) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onInputSelectionHandler = f; return copy
+    }
+
+    public func onPillPress(_ f: @escaping (inout State, String, PointerPress, inout Tx) -> Bool) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onPillPressHandler = f; return copy
+    }
+
+    public func onPillSecondary(_ f: @escaping (inout State, String, PointerPress, inout Tx) -> Bool) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onPillSecondaryHandler = f; return copy
+    }
+
+    public func fieldMenu(
+        _ build: @escaping (inout State, FieldMenuContext, PopupMenu) -> PopupMenu,
+        onPick: @escaping (inout State, String, FieldMenuContext, inout Tx) -> Void
+    ) -> TextField<State> {
+        var copy = self; copy.hookModifiers.fieldMenuConfig = (build, onPick); return copy
+    }
+
+    public func onBlur(_ f: @escaping (inout State, inout Tx) -> Void) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onBlurHandler = f; return copy
+    }
+
+    public func onFocusChange(_ f: @escaping (inout State, Bool, inout Tx) -> Void) -> TextField<State> {
+        var copy = self; copy.hookModifiers.onFocusChangeHandler = f; return copy
+    }
+
     public func dir(_ dir: Direction) -> TextField<State> {
         var copy = self; copy.richModifiers.direction = dir; return copy
     }
@@ -1444,8 +1865,24 @@ public struct TextField<State> {
         var copy = self; copy.richModifiers.richStyleOverride = style; return copy
     }
 
+    public func lineFill(_ fill: LineFill) -> TextField<State> {
+        var copy = self; copy.richModifiers.lineFillsList.append(fill); return copy
+    }
+
+    public func lineFills(_ fills: [LineFill]) -> TextField<State> {
+        var copy = self; copy.richModifiers.lineFillsList.append(contentsOf: fills); return copy
+    }
+
     public func pillIcon(_ icon: @escaping (String) -> SVGIcon?) -> TextField<State> {
         var copy = self; copy.richModifiers.pillIconLookup = icon; return copy
+    }
+
+    public func pillImage(_ image: @escaping (String) -> Pixels?) -> TextField<State> {
+        var copy = self; copy.richModifiers.pillImageLookup = image; return copy
+    }
+
+    public func pillInlineImage(_ image: @escaping (String) -> InlineImage?) -> TextField<State> {
+        var copy = self; copy.richModifiers.pillInlineImageLookup = image; return copy
     }
 
     public func pillStyle(_ style: @escaping (String) -> PillStyle) -> TextField<State> {
@@ -1454,6 +1891,18 @@ public struct TextField<State> {
 
     public func pillColors(_ bg: Color, _ fg: Color? = nil) -> TextField<State> {
         var copy = self; copy.richModifiers.pillColorsPair = (bg, fg); return copy
+    }
+
+    public func pillCopyText(_ lookup: @escaping (String) -> String?) -> TextField<State> {
+        var copy = self; copy.richModifiers.pillCopyTextLookup = lookup; return copy
+    }
+
+    public func inputMode(_ mode: InputMode) -> TextField<State> {
+        var copy = self; copy.richModifiers.inputModeValue = mode; return copy
+    }
+
+    public func autofill(_ hint: Autofill) -> TextField<State> {
+        var copy = self; copy.richModifiers.autofillHint = hint; return copy
     }
 
     public func build(_ k: Kit) -> El<State> {
@@ -1469,26 +1918,45 @@ public struct TextField<State> {
             .color(c.textStrong)
             .placeholder(placeholderText, color: c.textWeak)
             .caret(c.textStrong, selection: k.selection())
-            .label(labelText)
             .invalid(errorText != nil)
             .focusRing(0, offset: 0, .transparent)
         field = richModifiers.apply(to: field, kit: k)
 
+        if !labelText.isEmpty {
+            field = field.label(labelText)
+        } else if !placeholderText.isEmpty {
+            field = field.label(placeholderText)
+        }
+
         if !isMultiline {
-            // `text_input.rs:641`: a one-line TextField is `single_line()`.
             field = field.singleLine().noWrap()
         } else {
             field = field.wrapText()
         }
-        if let errorText {
-            field = field.description(errorText)
+        let nonEmptyDesc = descriptionText.flatMap { $0.isEmpty ? nil : $0 }
+        let nonEmptyErr = errorText.flatMap { $0.isEmpty ? nil : $0 }
+        let combinedDesc: String
+        switch (nonEmptyDesc, nonEmptyErr) {
+        case (let d?, let e?):
+            if d.last == "." || d.last == "!" || d.last == "?" {
+                combinedDesc = "\(d) \(e)"
+            } else {
+                combinedDesc = "\(d). \(e)"
+            }
+        case (let d?, nil):
+            combinedDesc = d
+        case (nil, let e?):
+            combinedDesc = e
+        case (nil, nil):
+            combinedDesc = ""
         }
+        field = field.description(combinedDesc)
         if disabled {
-            // `Edits::apply` (`text_input.rs:102-110`): a disabled field gets none of its edit handlers.
             field = field.disabled(true).withoutEditAccess()
         } else {
             if let onChangeHandler { field = field.onChange(onChangeHandler) }
             if let onSubmitHandler { field = field.onSubmit(onSubmitHandler) }
+            field = hookModifiers.apply(to: field)
         }
 
         var wrapper: El<State> = row()
@@ -1513,19 +1981,15 @@ public struct TextField<State> {
             var copyBtn: El<State> = row()
                 .key(key.map { "\($0)-copy" } ?? "copy")
                 .role(.button)
-                .label("Copy")
+                .label(RuneLabels.shared.label(for: .copy))
                 .size(24.0, 24.0)
                 .center()
                 .rounded(k.radius.md)
-                .hover(c.hover)
                 .child(icon(k.glyph.copy, size: 16.0).color(c.stdIcon))
             if disabled {
                 copyBtn = copyBtn.disabled(true)
             } else {
-                copyBtn = copyBtn
-                    .hit(true)
-                    .hover(c.hover)
-                    .press(kitPressOver(c.hover, c.pressed))
+                copyBtn = k.interactive(copyBtn.hit(true))
                     .onClick { [onActionHandler] s, tx in
                         onActionHandler?(&s, &tx)
                     }
@@ -1574,10 +2038,12 @@ public struct TextField<State> {
                     .key("error")
                     .font(k.ty.textXsmallMedium)
                     .color(c.danger.fg)
+                    .wrapText()
+                    .wFull()
                     .liveRegion(.assertive)
             )
         }
-        return disabled ? root.opacity(0.5) : root
+        return k.disabledDim(root, disabled)
     }
 }
 
@@ -1703,7 +2169,7 @@ extension Kit {
     }
 
     public func divider<State>() -> El<State> {
-        rule(1.0, c.borderMuted)
+        rule(dividerThickness(), c.borderMuted)
     }
 
     public func dividerVertical<State>() -> El<State> {

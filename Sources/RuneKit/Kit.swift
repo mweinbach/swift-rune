@@ -281,18 +281,122 @@ public struct KitRadius: Sendable, Equatable, Hashable {
     public var xl: Float
 }
 
-public struct KitMotion: Sendable, Equatable {
+public struct KitMotion: Sendable, Equatable, Hashable {
     public var control: Spring
     public var overlay: Spring
     public var disclosure: Spring
+    /// Default hover `(enter, exit)` curves for kit controls; `nil` keeps the runtime default.
+    public var hover: (enter: Anim<Float>, exit: Anim<Float>)?
+    /// Default press `(down, up)` curves for kit controls; `nil` keeps the runtime default.
+    public var press: (down: Anim<Float>, up: Anim<Float>)?
+
+    public init(
+        control: Spring = Tok.Motion.SNAPPY,
+        overlay: Spring = Tok.Motion.SNAPPY,
+        disclosure: Spring = Tok.Motion.DEFAULT,
+        hover: (enter: Anim<Float>, exit: Anim<Float>)? = nil,
+        press: (down: Anim<Float>, up: Anim<Float>)? = nil
+    ) {
+        self.control = control
+        self.overlay = overlay
+        self.disclosure = disclosure
+        self.hover = hover
+        self.press = press
+    }
+
+    public static let `default` = KitMotion()
+
+    /// Sets the default hover `(enter, exit)` curves for kit controls.
+    public func hoverMotion(_ enter: Anim<Float>, _ exit: Anim<Float>) -> KitMotion {
+        var copy = self
+        copy.hover = (enter: enter, exit: exit)
+        return copy
+    }
+
+    /// Sets the default hover `(enter, exit)` curves from any `AnimConvertible` (`Curve`, `Spring`, `SpringPair`).
+    public func hoverMotion(_ enter: any AnimConvertible, _ exit: any AnimConvertible) -> KitMotion {
+        hoverMotion(enter.intoAnim(Float.self), exit.intoAnim(Float.self))
+    }
+
+    /// Sets the default hover `(enter, exit)` curves mixing `Anim<Float>` and `AnimConvertible`.
+    public func hoverMotion(_ enter: Anim<Float>, _ exit: any AnimConvertible) -> KitMotion {
+        hoverMotion(enter, exit.intoAnim(Float.self))
+    }
+
+    /// Sets the default hover `(enter, exit)` curves mixing `AnimConvertible` and `Anim<Float>`.
+    public func hoverMotion(_ enter: any AnimConvertible, _ exit: Anim<Float>) -> KitMotion {
+        hoverMotion(enter.intoAnim(Float.self), exit)
+    }
+
+    /// Sets the default press `(down, up)` curves for kit controls.
+    public func pressMotion(_ down: Anim<Float>, _ up: Anim<Float>) -> KitMotion {
+        var copy = self
+        copy.press = (down: down, up: up)
+        return copy
+    }
+
+    /// Sets the default press `(down, up)` curves from any `AnimConvertible` (`Curve`, `Spring`, `SpringPair`).
+    public func pressMotion(_ down: any AnimConvertible, _ up: any AnimConvertible) -> KitMotion {
+        pressMotion(down.intoAnim(Float.self), up.intoAnim(Float.self))
+    }
+
+    /// Sets the default press `(down, up)` curves mixing `Anim<Float>` and `AnimConvertible`.
+    public func pressMotion(_ down: Anim<Float>, _ up: any AnimConvertible) -> KitMotion {
+        pressMotion(down, up.intoAnim(Float.self))
+    }
+
+    /// Sets the default press `(down, up)` curves mixing `AnimConvertible` and `Anim<Float>`.
+    public func pressMotion(_ down: any AnimConvertible, _ up: Anim<Float>) -> KitMotion {
+        pressMotion(down.intoAnim(Float.self), up)
+    }
+
+    public static func == (lhs: KitMotion, rhs: KitMotion) -> Bool {
+        lhs.control == rhs.control
+            && lhs.overlay == rhs.overlay
+            && lhs.disclosure == rhs.disclosure
+            && lhs.hover?.enter == rhs.hover?.enter
+            && lhs.hover?.exit == rhs.hover?.exit
+            && lhs.press?.down == rhs.press?.down
+            && lhs.press?.up == rhs.press?.up
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(control)
+        hasher.combine(overlay)
+        hasher.combine(disclosure)
+        if let h = hover {
+            hasher.combine(UInt8(1))
+            hasher.combine(h.enter)
+            hasher.combine(h.exit)
+        } else {
+            hasher.combine(UInt8(0))
+        }
+        if let p = press {
+            hasher.combine(UInt8(1))
+            hasher.combine(p.down)
+            hasher.combine(p.up)
+        } else {
+            hasher.combine(UInt8(0))
+        }
+    }
 }
 
 /// Curated crisp vector SVG icon catalog (`rune_kit::glyphs`).
 public enum KitIcons {
     public static let check = SVGIcon(viewBox: 12, paths: ["M3 7.17905L5.02703 8.85135L9 3.5"], strokeWidth: 1.5)
     public static let checkSmall = SVGIcon(viewBox: 16, paths: ["M3.53564 8.17857L6.39279 11.75L12.4642 4.25"], strokeWidth: 1.0)
-    public static let minus = SVGIcon(viewBox: 16, paths: ["M3.5 8H12.5"], strokeWidth: 2.0)
-    public static let plus = SVGIcon(viewBox: 16, paths: ["M8 3.5V12.5", "M3.5 8H12.5"], strokeWidth: 1.8)
+    public static let minus = SVGIcon(
+        viewBox: 16,
+        paths: ["M3.5 8H12.5"],
+        strokeWidth: 1.0,
+        body: #"<path d="M3.5 8H12.5" stroke="currentColor" stroke-linecap="round"/>"#
+    )
+    public static let plus = SVGIcon(
+        viewBox: 16,
+        paths: ["M8 3.5V12.5M3.5 8H12.5"],
+        strokeWidth: 1.0,
+        body: #"<path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-linecap="round"/>"#
+    )
     public static let close = SVGIcon(viewBox: 16, paths: ["M4.25 11.75L11.75 4.25", "M11.75 11.75L4.25 4.25"], strokeWidth: 1.0)
     public static let chevronRight = SVGIcon(viewBox: 16, paths: ["M6 3.5L10.5 8L6 12.5"], strokeWidth: 1.8)
     public static let chevronDown = SVGIcon(viewBox: 16, paths: ["M5 6.5L8 9.5L11 6.5"], strokeWidth: 1.0)
@@ -325,6 +429,10 @@ public struct Kit: Sendable, Equatable {
     public var blendOver: Color?
     public var usePaletteRing: Bool = false
     public var invalidText: Bool = false
+    /// System contrast theme highlight (`forced-colors: active`, `Kit::forced`).
+    public var forced: Color? = nil
+    /// Component metric overrides (`Kit::metrics`); default keeps all built-in metrics.
+    public var metrics: Metrics = Metrics()
 
     private static let darkLayers: [Float] = [0.04, 0.07, 0.10, 0.13]
     private static let lightLayers: [Float] = [0.02, 0.045, 0.065, 0.10]
@@ -670,10 +778,12 @@ public struct Kit: Sendable, Equatable {
         return Tok.forBlend(color, over: backdrop)
     }
 
-    /// Elevation layers as painted: rings recolored by `c.borderBase` when `usePaletteRing` is set.
+    /// Elevation layers as painted (back-to-front, reversing CSS `box-shadow` front-to-back order
+    /// so the first CSS shadow paints on top): rings recolored by `c.borderBase` when `usePaletteRing` is set.
     public func shadowLayers(_ layers: [Shadow]) -> [Shadow] {
-        guard usePaletteRing else { return layers }
-        return layers.map { s in
+        let reversed = Array(layers.reversed())
+        guard usePaletteRing else { return reversed }
+        return reversed.map { s in
             if s.blur == 0.0 {
                 var copy = s
                 copy.color = c.borderBase
@@ -698,6 +808,23 @@ public struct Kit: Sendable, Equatable {
         alpha(c.black, a)
     }
 
+    /// Applies `Kit.motion.hover` as a token default unless `e` already carries an explicit hover motion.
+    public func applyHoverMotion<S>(_ e: El<S>) -> El<S> {
+        guard let h = motion.hover else { return e }
+        return e.tokenHoverMotion(h.enter, h.exit)
+    }
+
+    /// Applies `Kit.motion.press` as a token default unless `e` already carries an explicit press motion.
+    public func applyPressMotion<S>(_ e: El<S>) -> El<S> {
+        guard let p = motion.press else { return e }
+        return e.tokenPressMotion(p.down, p.up)
+    }
+
+    /// Applies `Kit.motion.hover` and `Kit.motion.press` as token defaults where not already set on `e`.
+    public func applyInteractionMotion<S>(_ e: El<S>) -> El<S> {
+        applyPressMotion(applyHoverMotion(e))
+    }
+
     /// Gives `e` the kit's hover and press overlays (`c.hover` and `c.pressed`).
     public func interactive<S>(_ e: El<S>) -> El<S> {
         interactiveWith(e, hover: c.hover, pressed: c.pressed)
@@ -705,7 +832,70 @@ public struct Kit: Sendable, Equatable {
 
     /// Gives `e` custom hover and press overlays; `pressed` replaces `hover` while held.
     public func interactiveWith<S>(_ e: El<S>, hover: Color, pressed: Color) -> El<S> {
-        e.hover(hover).press(pressed)
+        applyInteractionMotion(e.hover(hover).press(kitPressOver(hover, pressed)))
+    }
+
+    /// Paints `base` or its forced `.hover`/`.pressed` composite (`kitOver`), and wires live hover/press
+    /// overlays when `state == .rest && interactive` (`Kit::surface_state`).
+    public func surfaceState<S>(
+        _ e: El<S>,
+        _ state: ControlVisualState,
+        base: Color,
+        hover: Color,
+        pressed: Color,
+        interactive: Bool
+    ) -> El<S> {
+        let fill: Color = switch state {
+        case .hover: kitOver(hover, base)
+        case .pressed: kitOver(pressed, base)
+        default: base
+        }
+        let painted = e.bg(fill)
+        return (state == .rest && interactive)
+            ? interactiveWith(painted, hover: hover, pressed: pressed)
+            : painted
+    }
+
+    /// Paints `base` (or `hover` composited over `base` when `forcedHover`) and attaches a live
+    /// `.hover(hover)` overlay with `Kit.motion.hover` when `liveHover` is true (`Kit::hover_surface`).
+    public func hoverSurface<S>(
+        _ e: El<S>,
+        base: Color,
+        hover: Color,
+        forcedHover: Bool,
+        liveHover: Bool
+    ) -> El<S> {
+        let painted = e.bg(forcedHover ? kitOver(hover, base) : base)
+        return liveHover ? applyHoverMotion(painted.hover(hover)) : painted
+    }
+
+    /// Transparent-base interactive state (`Kit::overlay_state`): paints `c.hover` when `forcedHover`,
+    /// `c.pressed` when `state == .pressed`, or wires live hover/press overlays when `live` is true.
+    public func overlayState<S>(
+        _ e: El<S>,
+        _ state: ControlVisualState,
+        forcedHover: Bool,
+        live: Bool
+    ) -> El<S> {
+        if forcedHover {
+            return e.bg(c.hover)
+        } else if state == .pressed {
+            return e.bg(c.pressed)
+        } else if live {
+            return interactive(e)
+        } else {
+            return e
+        }
+    }
+
+    /// Dims a disabled control at the kit's standard 50% layer opacity (`Kit::disabled_dim`).
+    public func disabledDim<S>(_ e: El<S>, _ disabled: Bool) -> El<S> {
+        disabledDimAlpha(e, disabled, alpha: 0.5)
+    }
+
+    /// Dims a disabled control at `alpha` layer opacity (`Kit::disabled_dim_alpha`).
+    public func disabledDimAlpha<S>(_ e: El<S>, _ disabled: Bool, alpha: Float) -> El<S> {
+        disabled ? e.layerOpacity(alpha) : e
     }
 
     /// Paints elevation layers on `e` as box shadows (respecting `usePaletteRing`).
@@ -714,13 +904,13 @@ public struct Kit: Sendable, Equatable {
     }
 
     /// Attaches the kit's keyboard focus ring (`c.borderFocus`) with exact `width` and `offset`.
-    internal func focusRing<S>(_ e: El<S>, _ width: Float, _ offset: Float) -> El<S> {
+    public func focusRing<S>(_ e: El<S>, _ width: Float, _ offset: Float) -> El<S> {
         e.focusRing(width, offset: offset, c.borderFocus)
     }
 
     /// Attaches the kit's keyboard focus ring and paints the matching forced outline when
     /// `forced` is true (e.g. `ControlVisualState.focus`).
-    internal func focusRingState<S>(_ e: El<S>, _ width: Float, _ offset: Float, _ forced: Bool) -> El<S> {
+    public func focusRingState<S>(_ e: El<S>, _ width: Float, _ offset: Float, _ forced: Bool) -> El<S> {
         let ringed = focusRing(e, width, offset)
         return forced ? ringed.outline(width: width, offset: offset, color: c.borderFocus) : ringed
     }

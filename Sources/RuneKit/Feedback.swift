@@ -129,7 +129,7 @@ public struct Spinner<State> {
         var box: El<State> = el()
             .key(key)
             .role(.progress)
-            .label("Loading")
+            .label(RuneLabels.shared.label(for: .loading))
             .size(diameter, diameter)
             .pixelSnap(false)
 
@@ -187,7 +187,7 @@ public struct Loader<State> {
         return el()
             .key(key)
             .role(.progress)
-            .label("Loading")
+            .label(RuneLabels.shared.label(for: .loading))
             .size(diameter, diameter)
             .child(icon(FeedbackAssets.ringIcon, size: diameter).key("\(key)-ring").color(ink).absolute(x: 0, y: 0).opacity(0.2))
             .child(icon(FeedbackAssets.arcIcon, size: diameter).key("\(key)-arc").color(ink)
@@ -236,23 +236,30 @@ public struct Progress<State> {
             root = root.child(header.a11yHidden())
         }
 
+        let m = k.progressMetrics()
         let frac = value?.clamped(to: 0...1) ?? 0.25
         let fill: El<State> = el()
             .key("\(key)-fill")
             .hFull()
             .wFrac(frac)
-            .rounded(999)
+            .rounded(m.fillRadius)
             .bg(c.borderActive)
 
-        let track: El<State> = row()
+        var track: El<State> = row()
             .key("\(key)-track")
             .wFull()
-            .h(8)
+            .h(m.height)
             .rounded(999)
             .bg(c.surfaceBase)
-            .border(1.0, c.borderWeak)
-            .clipSoft(0)
-            .child(value == nil ? fill.looping(Self.indeterminateSlide) : fill)
+        if m.borderWidth > 0.0 {
+            track = track.border(m.borderWidth, c.borderWeak)
+        }
+        // Keep rectangular clip when the fill is already a full pill; clip to the rounded capsule
+        // whenever a sharper fill could poke past the track's rounded ends (`feedback.rs`).
+        track = m.fillRadius < m.height * 0.5
+            ? track.clipRounded(999)
+            : track.clipSoft(0)
+        track = track.child(value == nil ? fill.looping(Self.indeterminateSlide) : fill)
 
         return root.child(track.a11yHidden())
     }

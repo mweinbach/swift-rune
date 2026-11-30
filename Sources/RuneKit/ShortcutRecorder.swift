@@ -97,7 +97,8 @@ public struct ShortcutChord: Sendable, Equatable, Hashable {
     public func requireModifier() -> Result<Void, ShortcutValidationError> {
         let upper = key.uppercased()
         let isFunctionKey = upper.hasPrefix("F") && Int(upper.dropFirst()).map { (1...24).contains($0) } == true
-        if hasPrimaryModifier || isFunctionKey {
+        let isPrintScreen = upper == "PRINTSCREEN" || upper == "PRINT_SCREEN" || upper == "PRINTSCR"
+        if hasPrimaryModifier || isFunctionKey || isPrintScreen {
             return .success(())
         }
         return .failure(.missingModifier)
@@ -767,14 +768,17 @@ extension Kit {
             control = controlTransform(control)
         }
 
-        var root: El<State> = col().key("\(key)-field").gap(4).child(control)
+        var root: El<State> = col().key("\(key)-field").w(width).gap(4).child(control)
         if let err = state.error {
             let resolvedMessage = errorText ?? err.defaultMessage(for: state.refusedChord)
             root = root.child(
                 text(resolvedMessage)
                     .key("\(key)-error")
+                    .role(.alert)
                     .font(ty.smallMedium)
                     .color(c.danger.fg)
+                    .wrapText()
+                    .wFull()
             )
         }
         return root

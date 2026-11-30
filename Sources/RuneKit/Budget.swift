@@ -130,6 +130,27 @@ public final class BudgetCache<Key: Hashable & Sendable, Value: Sendable>: @unch
         }
     }
 
+    /// Drops entries not used in the last commit and trims sparse storage at rest (`Budget::rest`).
+    public func rest() {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = generation
+        let retained = map.filter { now > 0 && $0.value.commit == now }
+        let desiredCap = max(8, retained.count * 2)
+        if map.capacity > desiredCap {
+            var compact: [Key: Slot] = [:]
+            compact.reserveCapacity(retained.count)
+            for (k, v) in retained {
+                compact[k] = v
+            }
+            map = compact
+        } else {
+            map = retained
+        }
+        currentBytes = map.values.reduce(0) { $0 + $1.bytes }
+        oldestCommit = map.values.lazy.map(\.commit).min() ?? .max
+    }
+
     public func clear() {
         lock.lock()
         defer { lock.unlock() }

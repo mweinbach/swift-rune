@@ -108,6 +108,7 @@ public struct Button<State> {
     private var trailingIcon: SVGIcon?
     private var helpText: String?
     private var shortcutText: String?
+    private var showsShortcutInline: Bool = false
     private var visualState: ControlVisualState = .rest
     private var isExpanded: Bool?
     private var pressHandler: ((inout State, inout Tx) -> Void)?
@@ -124,13 +125,29 @@ public struct Button<State> {
 
     public func variant(_ v: ButtonVariant) -> Self { var c = self; c.variant = v; return c }
     public func size(_ s: ControlSize) -> Self { var c = self; c.size = s; return c }
+    public func controlSize(_ s: ControlSize) -> Self { size(s) }
     public func state(_ s: ControlVisualState) -> Self { var c = self; c.visualState = s; return c }
     public func leadingIcon(_ icon: SVGIcon?) -> Self { var c = self; c.leadingIcon = icon; return c }
     public func trailingIcon(_ icon: SVGIcon?) -> Self { var c = self; c.trailingIcon = icon; return c }
+    public func rolling(key rollingKey: String) -> Self {
+        var c = self
+        c.label = .rolling(key: rollingKey, text: label.accessibleLabel)
+        return c
+    }
+    public func labelWith(_ builder: @escaping (TextStyle, Color) -> El<State>) -> Self {
+        var c = self
+        c.label = .custom(accessibilityLabel: label.accessibleLabel, builder)
+        return c
+    }
     public func help(_ text: String) -> Self { var c = self; c.helpText = text; return c }
     public func shortcut(_ text: String) -> Self { var c = self; c.shortcutText = text; return c }
+    /// Renders the configured shortcut inline beside a plain text label at 60% label ink alpha (`Button::show_shortcut`).
+    public func showShortcut(_ on: Bool = true) -> Self { var c = self; c.showsShortcutInline = on; return c }
     public func disabled(_ on: Bool = true) -> Self { on ? state(.disabled) : self }
     public func expanded(_ on: Bool) -> Self { var c = self; c.isExpanded = on; return c }
+    public func onPress(_ f: @escaping (inout State) -> Void) -> Self {
+        onPress { s, _ in f(&s) }
+    }
     public func onPress(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { var c = self; c.pressHandler = f; return c }
 
     public func build(_ k: Kit) -> El<State> {
@@ -143,6 +160,7 @@ public struct Button<State> {
             trailingIcon: trailingIcon,
             help: helpText,
             shortcut: shortcutText,
+            showShortcut: showsShortcutInline,
             visualState: visualState,
             expanded: isExpanded,
             onClick: pressHandler
@@ -151,7 +169,7 @@ public struct Button<State> {
 }
 
 /// Formats a shortcut accelerator string for menu-style display (`rune_kit::actions::format_shortcut`).
-private func formatActionShortcut(_ raw: String) -> String {
+internal func formatActionShortcut(_ raw: String) -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return "" }
     let platform = KeyPlatform.current
@@ -163,7 +181,7 @@ private func formatActionShortcut(_ raw: String) -> String {
 }
 
 /// Formats the shortcut once for use by the tooltip and the accessibility node.
-private func composeActionHelp(
+internal func composeActionHelp(
     help: String?,
     label: String,
     shortcut: String?
@@ -197,12 +215,16 @@ public struct IconButton<State> {
 
     public func variant(_ v: ButtonVariant) -> Self { var c = self; c.variant = v; return c }
     public func size(_ s: ControlSize) -> Self { var c = self; c.size = s; return c }
+    public func controlSize(_ s: ControlSize) -> Self { size(s) }
     public func state(_ s: ControlVisualState) -> Self { var c = self; c.visualState = s; return c }
     public func label(_ text: String) -> Self { var c = self; c.labelText = text; return c }
     public func help(_ text: String) -> Self { var c = self; c.helpText = text; return c }
     public func shortcut(_ text: String) -> Self { var c = self; c.shortcutText = text; return c }
     public func disabled(_ on: Bool = true) -> Self { on ? state(.disabled) : self }
     public func expanded(_ on: Bool) -> Self { var c = self; c.isExpanded = on; return c }
+    public func onPress(_ f: @escaping (inout State) -> Void) -> Self {
+        onPress { s, _ in f(&s) }
+    }
     public func onPress(_ f: @escaping (inout State, inout Tx) -> Void) -> Self { var c = self; c.pressHandler = f; return c }
 
     public func build(_ k: Kit) -> El<State> {
@@ -306,7 +328,7 @@ extension Kit {
         if state == .disabled { button = button.layerOpacity(skin.disabledOpacity) }
         guard enabled else { return button.disabled() }
         if state == .rest {
-            button = button.hover(skin.hover).press(kitPressOver(skin.hover, skin.pressed))
+            button = interactiveWith(button, hover: skin.hover, pressed: skin.pressed)
         }
         button = button.focusable()
         if let onClick { button = button.onClick(onClick) }
@@ -325,6 +347,7 @@ extension Kit {
         trailingIcon: SVGIcon? = nil,
         help: String? = nil,
         shortcut: String? = nil,
+        showShortcut: Bool = false,
         disabled: Bool = false,
         visualState: ControlVisualState = .rest,
         expanded: Bool? = nil,
@@ -339,14 +362,15 @@ extension Kit {
                 skin.icon = c.iconBase
             }
         }
-        let (padding, corner, glyph): (Float, Float, Float) = switch size {
-        case .mini: (8, radius.sm, 12)
-        case .small: (10, radius.sm, 14)
-        case .regular: (12, radius.md, 16)
-        case .large: (14, radius.lg, 16)
-        case .extraLarge: (18, radius.xl, 16)
-        case .sm, .md, .lg: (size.horizontalPadding, radius.md, 14)
-        }
+        let (boxHeight, padding, corner, glyph): (Float, Float, Float, Float) = {
+            switch size {
+            case .mini, .small, .regular, .large, .extraLarge:
+                let m = buttonMetrics(size)
+                return (m.height, m.paddingX, m.radius, m.icon)
+            case .sm, .md, .lg:
+                return (size.height, size.horizontalPadding, radius.md, 14)
+            }
+        }()
         let small = size == .mini || size == .small || size == .sm
         var fontStyle = variant == .ghostMuted ? (small ? ty.small : ty.ui) : (small ? ty.smallMedium : ty.uiMedium)
         if size == .mini { fontStyle.size = 9 }
@@ -354,7 +378,7 @@ extension Kit {
             .key(key)
             .role(.button)
             .label(labelSpec.accessibleLabel)
-            .h(size.height)
+            .h(boxHeight)
             .px(padding)
             .gap(size == .mini ? 4 : 6)
             .center()
@@ -387,6 +411,17 @@ extension Kit {
         switch labelSpec {
         case let .text(title):
             node = node.child(text(title).key("label").font(fontStyle).color(skin.ink).noWrap().a11yHidden())
+            if showShortcut && !shortcutHint.isEmpty {
+                node = node.child(
+                    text(shortcutHint)
+                        .key("shortcut")
+                        .font(fontStyle)
+                        .color(skin.ink.alpha(skin.ink.a * 0.6))
+                        .dir(.ltr)
+                        .noWrap()
+                        .a11yHidden()
+                )
+            }
         case let .rolling(rollingKey, title):
             node = node
                 .animateLayout(LayoutAnim.widthLeads(RollingText<State>.defaultSpring))
