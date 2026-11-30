@@ -372,6 +372,50 @@ struct Sync2921ImageMediaVideoSurfaceTests {
         #expect(reader.isStopped)
         #expect(!reader.send(3))
 
+        // ReadWorker dropped without explicit stop() must deinit cleanly and exit its OS thread
+        final class WeakReadWorker {
+            weak var worker: SurfaceReadWorker<Int>?
+        }
+        let weakBox = WeakReadWorker()
+        let droppedProcessed = SeenListBox()
+        do {
+            let ephemeral = SurfaceReadWorker<Int>(name: "rune-read-drop-test") { item in
+                droppedProcessed.append(item)
+                return true
+            }
+            weakBox.worker = ephemeral
+            #expect(ephemeral.send(99))
+            let waitDrop = Date().addingTimeInterval(2.0)
+            while droppedProcessed.values.isEmpty && Date() < waitDrop {
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+        }
+        #expect(droppedProcessed.values == [99])
+        #expect(weakBox.worker == nil)
+
+        // CompletionWorker rapid wake burst never drops a wakeup when transitioning through .queueEmpty
+        let burstPolls = CounterBox()
+        let burstDone = CounterBox()
+        let burstWorker = SurfaceCompletionWorker {
+            burstPolls.increment()
+            if burstPolls.value <= 20 {
+                return .queueEmpty
+            }
+            burstDone.increment()
+            return .queueEmpty
+        }
+        for _ in 0..<25 {
+            burstWorker.wake()
+            Thread.sleep(forTimeInterval: 0.0005)
+        }
+        let burstDeadline = Date().addingTimeInterval(2.0)
+        while burstPolls.value < 2 && Date() < burstDeadline {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        #expect(burstPolls.value >= 2)
+        burstWorker.stop()
+        #expect(burstWorker.wakeHandle.isStopped)
+
         // UniformCache skips identical uploads and stays coherent across stagingLost
         var cache = SurfaceUniformCache()
         let u1 = [UInt8](repeating: 1, count: 32)

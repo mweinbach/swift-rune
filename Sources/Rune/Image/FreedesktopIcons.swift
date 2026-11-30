@@ -734,17 +734,18 @@ public enum FreedesktopIconTheme: Sendable {
 
     private static func readBoundedBytes(_ url: URL, maxBytes: UInt64) throws -> Data {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
+        let resolved = url.resolvingSymlinksInPath()
+        guard fm.fileExists(atPath: resolved.path) else {
             throw DecodeFailure.notFound("\(url.path): file not found")
         }
-        let attrs = try fm.attributesOfItem(atPath: url.path)
+        let attrs = try fm.attributesOfItem(atPath: resolved.path)
         guard let fileType = attrs[.type] as? FileAttributeType, fileType == .typeRegular else {
             throw DecodeFailure("\(url.path): not a regular file", isNotFound: false)
         }
         if let fileSize = (attrs[.size] as? NSNumber)?.uint64Value, fileSize > maxBytes {
             throw DecodeFailure("\(url.path) is too large for an icon", isNotFound: false)
         }
-        let data = try Data(contentsOf: url)
+        let data = try Data(contentsOf: resolved)
         if UInt64(data.count) > maxBytes {
             throw DecodeFailure("\(url.path) is too large for an icon", isNotFound: false)
         }

@@ -482,6 +482,8 @@ public final class ImageICCTransform: @unchecked Sendable {
                 p[k] = Double(Int32(bitPattern: readBE32(bytes, range.lowerBound + 12 + k * 4))) / 65536.0
             }
             let g = p[0], a = p[1], b = p[2], c = p[3], d = p[4], e = p[5], f = p[6]
+            guard g.isFinite && g >= 0.0 else { return nil }
+            if (funcType == 1 || funcType == 2) && !(a > 0.0) { return nil }
             return (0..<256).map { i in
                 let x = Double(i) / 255.0
                 let y: Double
@@ -489,16 +491,29 @@ public final class ImageICCTransform: @unchecked Sendable {
                 case 0:
                     y = pow(x, g)
                 case 1:
-                    y = x >= (-b / a) ? pow(a * x + b, g) : 0.0
+                    let base = a * x + b
+                    y = (x >= (-b / a) && base > 0.0) ? pow(base, g) : 0.0
                 case 2:
-                    y = x >= (-b / a) ? (pow(a * x + b, g) + c) : c
+                    let base = a * x + b
+                    y = (x >= (-b / a) && base > 0.0) ? (pow(base, g) + c) : c
                 case 3:
-                    y = x >= d ? pow(a * x + b, g) : (c * x)
+                    if x >= d {
+                        let base = a * x + b
+                        y = base > 0.0 ? pow(base, g) : 0.0
+                    } else {
+                        y = c * x
+                    }
                 case 4:
-                    y = x >= d ? (pow(a * x + b, g) + e) : (c * x + f)
+                    if x >= d {
+                        let base = a * x + b
+                        y = (base > 0.0 ? pow(base, g) : 0.0) + e
+                    } else {
+                        y = c * x + f
+                    }
                 default:
                     y = x
                 }
+                guard y.isFinite else { return 0.0 }
                 return Float(min(max(y, 0.0), 1.0))
             }
         }
@@ -588,7 +603,8 @@ private extension Int {
 // MARK: - Zlib Inflate Extension on ImageGzip
 
 extension ImageGzip {
-    /// Inflates a zlib-wrapped (RFC 1950) DEFLATE stream capped at `maxBytes` (used by PNG `iCCP` ICC extraction).
+    /// Inflates a zlib-wrapped (RFC 1950) DEFLATE stream capped at `maxBytes` (used by PNG `iCCP` ICC extraction),
+    /// reusing `ImageGzip.inflateRawDeflate` so Huffman validation and bomb caps match SVGZ decompression.
     internal static func inflateZlib(_ bytes: [UInt8], maxBytes: Int) throws -> [UInt8] {
         guard bytes.count >= 6 else { throw ImageLoadError("malformed zlib stream") }
         let cmf = bytes[0], flg = bytes[1]
@@ -599,167 +615,8 @@ extension ImageGzip {
         if (flg & 0x20) != 0 { start += 4 }
         guard start + 4 <= bytes.count else { throw ImageLoadError("truncated zlib stream") }
         let rawDeflate = Array(bytes[start..<(bytes.count - 4)])
-        // Construct a single-member gzip wrapper? No — we don't know CRC/ISIZE ahead of time,
-        // so decompress via RFC 1951 inflate using PortablePNG's raw inflate if available, or
-        // directly using our own bounded raw-DEFLATE inflater below.
-        return try inflateRawDeflate(rawDeflate, maxBytes: maxBytes)
-    }
-
-    private static func inflateRawDeflate(_ data: [UInt8], maxBytes: Int) throws -> [UInt8] {
-        // Synthesize a temporary gzip frame is impossible without CRC32; decode raw deflate directly.
-        // We reuse the exact RFC 1951 logic cleanly here.
-        var pos = 0
-        var bitBuf: UInt64 = 0
-        var bitLen: UInt32 = 0
         var out: [UInt8] = []
-
-        func readBit() throws -> UInt32 {
-            if bitLen == 0 {
-                guard pos < data.count else { throw ImageLoadError("malformed deflate") }
-                bitBuf = UInt64(data[pos]); pos += 1; bitLen = 8
-            }
-            let v = UInt32(bitBuf & 1)
-            bitBuf >>= 1; bitLen -= 1
-            return v
-        }
-        func readBits(_ n: UInt32) throws -> UInt32 {
-            if n == 0 { return 0 }
-            while bitLen < n {
-                guard pos < data.count else { throw ImageLoadError("malformed deflate") }
-                bitBuf |= UInt64(data[pos]) << UInt64(bitLen); pos += 1; bitLen += 8
-            }
-            let v = UInt32(bitBuf & ((UInt64(1) << UInt64(n)) - 1))
-            bitBuf >>= UInt64(n); bitLen -= n
-            return v
-        }
-        func alignByte() {
-            let d = bitLen % 8
-            bitBuf >>= UInt64(d); bitLen -= d
-            pos -= Int(bitLen / 8); bitBuf = 0; bitLen = 0
-        }
-
-        struct Tree {
-            let counts: [UInt16]
-            let symbols: [UInt16]
-            let maxBits: Int
-            static func build(_ lengths: [UInt8], maxBits: Int) throws -> Tree {
-                var counts = [UInt16](repeating: 0, count: maxBits + 1)
-                var top = 0
-                for raw in lengths {
-                    let l = Int(raw)
-                    if l > maxBits { throw ImageLoadError("malformed huffman") }
-                    if l > 0 { counts[l] += 1; if l > top { top = l } }
-                }
-                var offsets = [Int](repeating: 0, count: maxBits + 1)
-                var total = 0
-                if top >= 1 { for l in 1...top { offsets[l] = total; total += Int(counts[l]) } }
-                var syms = [UInt16](repeating: 0, count: total)
-                for (s, raw) in lengths.enumerated() where raw > 0 {
-                    let l = Int(raw); syms[offsets[l]] = UInt16(s); offsets[l] += 1
-                }
-                return Tree(counts: counts, symbols: syms, maxBits: top)
-            }
-            func decode(_ nextBit: () throws -> UInt32) throws -> UInt16 {
-                guard maxBits > 0 else { throw ImageLoadError("empty huffman") }
-                var code: Int32 = 0, first: Int32 = 0, index = 0
-                for l in 1...maxBits {
-                    code |= Int32(try nextBit())
-                    let c = Int32(counts[l])
-                    if code - c < first { return symbols[index + Int(code - first)] }
-                    index += Int(c); first = (first + c) << 1; code <<= 1
-                }
-                throw ImageLoadError("invalid huffman code")
-            }
-        }
-
-        let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
-        let lb: [UInt16] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258]
-        let le: [UInt8] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0]
-        let db: [UInt16] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577]
-        let de: [UInt8] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13]
-
-        while true {
-            let bfinal = try readBits(1)
-            let btype = try readBits(2)
-            if btype == 0 {
-                alignByte()
-                guard pos + 4 <= data.count else { throw ImageLoadError("truncated stored block") }
-                let len = Int(UInt16(data[pos]) | (UInt16(data[pos + 1]) << 8))
-                let nlen = UInt16(data[pos + 2]) | (UInt16(data[pos + 3]) << 8)
-                guard UInt16(len) == ~nlen else { throw ImageLoadError("invalid stored block") }
-                pos += 4
-                guard pos + len <= data.count, out.count + len <= maxBytes else { throw ImageLoadError("zlib too large") }
-                out.append(contentsOf: data[pos..<(pos + len)])
-                pos += len
-            } else if btype == 1 || btype == 2 {
-                let lit: Tree
-                let dist: Tree
-                if btype == 1 {
-                    var ll = [UInt8](repeating: 8, count: 288)
-                    for i in 144..<256 { ll[i] = 9 }
-                    for i in 256..<280 { ll[i] = 7 }
-                    lit = try Tree.build(ll, maxBits: 15)
-                    dist = try Tree.build([UInt8](repeating: 5, count: 32), maxBits: 15)
-                } else {
-                    let hlit = Int(try readBits(5)) + 257
-                    let hdist = Int(try readBits(5)) + 1
-                    let hclen = Int(try readBits(4)) + 4
-                    guard hlit <= 286 && hdist <= 32 else { throw ImageLoadError("invalid dynamic table") }
-                    var cl = [UInt8](repeating: 0, count: 19)
-                    for idx in 0..<hclen { cl[order[idx]] = UInt8(try readBits(3)) }
-                    let clTree = try Tree.build(cl, maxBits: 7)
-                    let total = hlit + hdist
-                    var lens: [UInt8] = []
-                    lens.reserveCapacity(total)
-                    while lens.count < total {
-                        let s = try clTree.decode(readBit)
-                        if s <= 15 { lens.append(UInt8(s)) }
-                        else if s == 16 {
-                            guard let prev = lens.last else { throw ImageLoadError("bad rle") }
-                            let rep = Int(try readBits(2)) + 3
-                            guard lens.count + rep <= total else { throw ImageLoadError("bad rle") }
-                            for _ in 0..<rep { lens.append(prev) }
-                        } else if s == 17 {
-                            let rep = Int(try readBits(3)) + 3
-                            guard lens.count + rep <= total else { throw ImageLoadError("bad rle") }
-                            for _ in 0..<rep { lens.append(0) }
-                        } else if s == 18 {
-                            let rep = Int(try readBits(7)) + 11
-                            guard lens.count + rep <= total else { throw ImageLoadError("bad rle") }
-                            for _ in 0..<rep { lens.append(0) }
-                        } else { throw ImageLoadError("bad cl sym") }
-                    }
-                    lit = try Tree.build(Array(lens[0..<hlit]), maxBits: 15)
-                    dist = try Tree.build(Array(lens[hlit..<total]), maxBits: 15)
-                }
-                while true {
-                    let sym = try lit.decode(readBit)
-                    if sym < 256 {
-                        guard out.count + 1 <= maxBytes else { throw ImageLoadError("zlib too large") }
-                        out.append(UInt8(sym))
-                    } else if sym == 256 {
-                        break
-                    } else if sym <= 285 {
-                        let li = Int(sym - 257)
-                        let length = Int(lb[li]) + Int(try readBits(UInt32(le[li])))
-                        let dsym = try dist.decode(readBit)
-                        guard dsym < 30 else { throw ImageLoadError("bad dist sym") }
-                        let di = Int(dsym)
-                        let d = Int(db[di]) + Int(try readBits(UInt32(de[di])))
-                        guard d > 0 && d <= out.count, out.count + length <= maxBytes else {
-                            throw ImageLoadError("bad backreference")
-                        }
-                        let base = out.count - d
-                        for k in 0..<length { out.append(out[base + k]) }
-                    } else {
-                        throw ImageLoadError("bad literal sym")
-                    }
-                }
-            } else {
-                throw ImageLoadError("invalid deflate block")
-            }
-            if bfinal != 0 { break }
-        }
+        _ = try inflateRawDeflate(rawDeflate, start: 0, out: &out, maxBytes: maxBytes)
         return out
     }
 }

@@ -472,8 +472,8 @@ public struct DecodedImage: Sendable, Equatable {
         #endif
     }
 
-    #if canImport(ImageIO)
-    private static func straightRGBA(_ img: CGImage, byteCount: Int) throws -> Data {
+    #if canImport(ImageIO) && canImport(CoreGraphics)
+    internal static func straightRGBA(_ img: CGImage, byteCount: Int) throws -> Data {
         let w = img.width, h = img.height
         let byteOrder = img.bitmapInfo.intersection(.byteOrderMask)
         // ImageIO supplies many GIF, PNG, and WebP frames as straight sRGB.

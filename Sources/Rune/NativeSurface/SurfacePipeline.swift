@@ -209,24 +209,33 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
                 shared.condition.unlock()
             }
 
-            while true {
+            inner: while true {
                 switch poll() {
                 case .queueEmpty:
-                    shared.condition.lock()
-                    switch shared.signal {
-                    case .stopped:
-                        shared.condition.unlock()
-                        return
-                    case .polling(rewake: true):
-                        shared.signal = .polling(rewake: false)
-                        shared.condition.unlock()
-                    case .polling(rewake: false), .idle, .pending:
-                        shared.signal = .idle
-                        shared.condition.unlock()
-                        break
+                    enum EmptyDecision {
+                        case exit
+                        case continuePolling
+                        case goIdle
                     }
-                    if shared.condition.withLocked({ shared.signal == .idle }) {
+                    let decision: EmptyDecision = shared.condition.withLocked {
+                        switch shared.signal {
+                        case .stopped:
+                            return .exit
+                        case .polling(rewake: true):
+                            shared.signal = .polling(rewake: false)
+                            return .continuePolling
+                        case .polling(rewake: false), .idle, .pending:
+                            shared.signal = .idle
+                            return .goIdle
+                        }
+                    }
+                    switch decision {
+                    case .exit:
+                        return
+                    case .continuePolling:
                         break
+                    case .goIdle:
+                        break inner
                     }
                 case .pollAgain:
                     shared.condition.lock()
@@ -267,24 +276,41 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
         case stopped
     }
 
-    private let condition = NSCondition()
-    private var state: QueueState = .running([])
-    private var exited: Bool = false
+    /// Separate shared state captured by the worker thread so dropping `SurfaceReadWorker`
+    /// without an explicit `stop()` still invokes `deinit` and terminates the OS thread.
+    private final class Shared: @unchecked Sendable {
+        let condition = NSCondition()
+        var state: QueueState = .running([])
+        var exited: Bool = false
+
+        func waitStopped(timeoutSeconds: Double = 5.0) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while !exited {
+                if !condition.wait(until: deadline) { return exited }
+            }
+            return true
+        }
+    }
+
+    private let shared = Shared()
     private let threadLock = NSLock()
     private var workerThread: Thread?
 
     /// Spawns a named FIFO worker; `run` returns `false` to break (e.g., on device loss).
     public init(name: String = "rune-dmabuf-read", run: @escaping @Sendable (T) -> Bool) {
         #if !os(WASI)
-        let thread = Thread { [self] in
+        let shared = self.shared
+        let thread = Thread {
             Thread.current.name = name
-            self.runQueue(run)
+            Self.runQueue(shared: shared, run: run)
         }
         self.workerThread = thread
         thread.start()
         #else
-        state = .stopped
-        exited = true
+        shared.state = .stopped
+        shared.exited = true
         #endif
     }
 
@@ -295,44 +321,38 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
     /// Enqueues `item` if running; returns `false` once stopping or stopped.
     @discardableResult
     public func send(_ item: T) -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        if case .running(var queue) = state {
+        shared.condition.lock()
+        defer { shared.condition.unlock() }
+        if case .running(var queue) = shared.state {
             queue.append(item)
-            state = .running(queue)
-            condition.signal()
+            shared.state = .running(queue)
+            shared.condition.signal()
             return true
         }
         return false
     }
 
     public var isStopped: Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        if case .stopped = state { return exited }
+        shared.condition.lock()
+        defer { shared.condition.unlock() }
+        if case .stopped = shared.state { return shared.exited }
         return false
     }
 
     public func waitStopped(timeoutSeconds: Double = 5.0) -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while !exited {
-            if !condition.wait(until: deadline) { return exited }
-        }
-        return true
+        shared.waitStopped(timeoutSeconds: timeoutSeconds)
     }
 
     /// Signals stop, drops any unpolled items outside the lock, and waits for the worker to exit (`#1620`).
     public func stop() {
-        let pending: [T] = condition.withLocked {
-            switch state {
+        let pending: [T] = shared.condition.withLocked {
+            switch shared.state {
             case .running(let queue):
-                state = .stopping
-                condition.broadcast()
+                shared.state = .stopping
+                shared.condition.broadcast()
                 return queue
             case .stopping:
-                condition.broadcast()
+                shared.condition.broadcast()
                 return []
             case .stopped:
                 return []
@@ -345,38 +365,38 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
         }
         #if !os(WASI)
         if let thread, thread != Thread.current {
-            _ = waitStopped(timeoutSeconds: 5.0)
+            _ = shared.waitStopped(timeoutSeconds: 5.0)
         }
         #endif
         withExtendedLifetime(pending) {}
     }
 
-    private func runQueue(_ run: @Sendable (T) -> Bool) {
+    private static func runQueue(shared: Shared, run: @Sendable (T) -> Bool) {
         defer {
-            let pending: [T] = condition.withLocked {
+            let pending: [T] = shared.condition.withLocked {
                 let leftovers: [T]
-                if case .running(let q) = state { leftovers = q } else { leftovers = [] }
-                state = .stopped
-                exited = true
-                condition.broadcast()
+                if case .running(let q) = shared.state { leftovers = q } else { leftovers = [] }
+                shared.state = .stopped
+                shared.exited = true
+                shared.condition.broadcast()
                 return leftovers
             }
             withExtendedLifetime(pending) {}
         }
 
         while true {
-            let nextItem: T? = condition.withLocked {
+            let nextItem: T? = shared.condition.withLocked {
                 while true {
-                    switch state {
+                    switch shared.state {
                     case .stopping, .stopped:
                         return nil
                     case .running(var queue):
                         if !queue.isEmpty {
                             let item = queue.removeFirst()
-                            state = .running(queue)
+                            shared.state = .running(queue)
                             return item
                         }
-                        condition.wait()
+                        shared.condition.wait()
                     }
                 }
             }

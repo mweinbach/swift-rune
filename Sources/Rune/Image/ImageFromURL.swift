@@ -607,24 +607,26 @@ public final class ImageCache: @unchecked Sendable {
     static func decodeLocalFile(_ url: URL, pixelSize: UInt32, alive: () -> Bool) -> Result<DecodedImage, DecodeFailure>? {
         guard alive() else { return nil }
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
+        let resolved = url.resolvingSymlinksInPath()
+        guard fm.fileExists(atPath: resolved.path) else {
             return .failure(.notFound("\(url.path): file not found"))
         }
         do {
-            let attrs = try fm.attributesOfItem(atPath: url.path)
+            let attrs = try fm.attributesOfItem(atPath: resolved.path)
             guard let fileType = attrs[.type] as? FileAttributeType, fileType == .typeRegular else {
                 return .failure(DecodeFailure("\(url.path): not a regular file", isNotFound: false))
             }
             if let fileSize = (attrs[.size] as? NSNumber)?.uint64Value, fileSize > IMAGE_MAX_ALLOC {
                 return .failure(DecodeFailure("\(url.path): file is too large", isNotFound: false))
             }
-            let data = try Data(contentsOf: url)
+            let data = try Data(contentsOf: resolved)
             guard alive() else { return nil }
             if UInt64(data.count) > IMAGE_MAX_ALLOC {
                 return .failure(DecodeFailure("\(url.path): file is too large", isNotFound: false))
             }
             let ext = url.pathExtension.lowercased()
-            if ext == "svg" || ext == "svgz" || isSVGContent(data) {
+            let resolvedExt = resolved.pathExtension.lowercased()
+            if ext == "svg" || ext == "svgz" || resolvedExt == "svg" || resolvedExt == "svgz" || isSVGContent(data) {
                 let (w, h, intrinsic, rgba) = try rasterizeSVGWithIntrinsic(data, targetMaxSide: pixelSize, limits: .new())
                 guard alive() else { return nil }
                 return try .success(buildMipDecoded(id: url.path, width: w, height: h, data: rgba, intrinsicSize: intrinsic))

@@ -738,18 +738,33 @@ public final class AnimationWorkerEngine<Source: AnimationFrameSource> {
     }
 }
 
-/// Real frame cursor backed by ImageIO (Apple) or portable APNG/DesktopImageCodec (Linux/Windows).
+/// Real frame cursor backed by O(1)-frame `CGImageSource` on Apple platforms, or eager fallback
+/// with `streamAnimationsOver` cleared on non-ImageIO platforms.
+#if canImport(ImageIO) && canImport(CoreGraphics)
 private struct RealAnimationCursor: AnimationFrameCursor {
     typealias RawFrame = (width: UInt32, height: UInt32, rgba: [UInt8])
-    let frames: [AnimatedImageFrame]
+    let source: CGImageSource
+    let frameCount: Int
+    let limits: ImageLimits
     var index: Int = 0
     let retainedBytes: Int
 
     mutating func nextRaw() throws -> RawFrame? {
-        guard index < frames.count else { return nil }
-        let f = frames[index]
+        guard index < frameCount else { return nil }
+        guard let cgImg = CGImageSourceCreateImageAtIndex(source, index, nil) else {
+            throw ImageLoadError("failed to decode streamed animation frame \(index)")
+        }
+        let w = cgImg.width
+        let h = cgImg.height
+        guard w > 0, h > 0 else {
+            throw ImageLoadError("invalid zero-sized streamed animation frame")
+        }
+        guard limits.fits(width: UInt32(w), height: UInt32(h), bytesPerPixel: 4) else {
+            throw ImageLoadError("streamed animation frame \(w)x\(h) exceeds decode limits")
+        }
+        let rgba = try DecodedImage.straightRGBA(cgImg, byteCount: w * h * 4)
         index += 1
-        return (f.width, f.height, Array(f.rgba))
+        return (UInt32(w), UInt32(h), Array(rgba))
     }
 
     func finishRaw(stream: StreamAnimationMotion, raw: RawFrame) throws -> [ImageMipLevel] {
@@ -771,16 +786,70 @@ private struct RealAnimationSource: AnimationFrameSource {
     typealias Cursor = RealAnimationCursor
 
     func open(stream: StreamAnimationMotion) throws -> RealAnimationCursor {
+        guard let source = CGImageSourceCreateWithData(stream.encodedBytes as CFData, nil) else {
+            throw ImageLoadError("failed to open CGImageSource for streamed animation")
+        }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else {
+            throw ImageLoadError("streamed animation contains no frames")
+        }
+        var retained = 64 * 1024
+        if let props0 = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let pw = props0[kCGImagePropertyPixelWidth] as? Int,
+           let ph = props0[kCGImagePropertyPixelHeight] as? Int,
+           pw > 0, ph > 0 {
+            guard stream.limits.fits(width: UInt32(pw), height: UInt32(ph), bytesPerPixel: 4) else {
+                throw ImageLoadError("streamed animation dimensions \(pw)x\(ph) exceed decode limits")
+            }
+            retained = pw * ph * 4 * 2
+        }
+        return RealAnimationCursor(
+            source: source,
+            frameCount: count,
+            limits: stream.limits,
+            index: 0,
+            retainedBytes: retained
+        )
+    }
+}
+#else
+private struct RealAnimationCursor: AnimationFrameCursor {
+    typealias RawFrame = (width: UInt32, height: UInt32, rgba: [UInt8])
+    let frames: [AnimatedImageFrame]
+    var index: Int = 0
+    let retainedBytes: Int
+
+    mutating func nextRaw() throws -> RawFrame? {
+        guard index < frames.count else { return nil }
+        let f = frames[index]
+        index += 1
+        return (f.width, f.height, Array(f.rgba))
+    }
+
+    func finishRaw(stream _: StreamAnimationMotion, raw: RawFrame) throws -> [ImageMipLevel] {
+        // Non-ImageIO `DecodedImage.decode` already applied ICC conversion and `maxDimension` scaling.
+        LinearMipGenerator.generateChain(width: raw.width, height: raw.height, straightRGBA: Data(raw.rgba))
+    }
+}
+
+private struct RealAnimationSource: AnimationFrameSource {
+    typealias Cursor = RealAnimationCursor
+
+    func open(stream: StreamAnimationMotion) throws -> RealAnimationCursor {
+        // Clear `streamAnimationsOver` so decoding frames 1.. does not re-enter streaming mode.
+        var eagerLimits = stream.limits
+        eagerLimits.streamAnimationsOver = nil
         let decoded = try DecodedImage.decode(
             data: stream.encodedBytes,
             id: "stream-\(stream.id)",
             maxDimension: stream.maxPx.map { Int($0) },
-            limits: stream.limits
+            limits: eagerLimits
         )
         let retained = Int(decoded.width) * Int(decoded.height) * 4 * 2
         return RealAnimationCursor(frames: decoded.frames, retainedBytes: retained)
     }
 }
+#endif
 
 /// Shared lazily-started `rune-anim` thread driving streamed animations with a 3s idle exit.
 public enum StreamAnimationWorker: Sendable {

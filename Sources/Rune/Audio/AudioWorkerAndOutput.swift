@@ -16,6 +16,7 @@ internal final class AudioOutputShared: @unchecked Sendable {
     private var muted: Bool
     private var waker: Waker?
     private var events: [AudioEvent] = []
+    private var flushSeq: UInt64 = 0
     private var shutdownRequested: Bool = false
     private var workerExited: Bool = false
 
@@ -146,7 +147,20 @@ internal final class AudioOutputShared: @unchecked Sendable {
     }
 
     func flush() {
-        dispatchStep(.flush(now: clock()))
+        let now = clock()
+        let wakerToNotify: Waker? = {
+            condition.lock()
+            defer { condition.unlock() }
+            flushSeq &+= 1
+            let effects = AudioMachine.step(phase: &phase, sampleRate: spec.sampleRate, event: .flush(now: now))
+            let (wakeWorker, wake) = applyEffectsLocked(effects)
+            syncOwnerLocked(now: now)
+            if wakeWorker {
+                condition.broadcast()
+            }
+            return wake
+        }()
+        wakerToNotify?.wake()
     }
 
     func finish() {
@@ -271,7 +285,7 @@ internal final class AudioOutputShared: @unchecked Sendable {
                 case exit
                 case flushOnly
                 case pauseRewind
-                case writeQuantum(frames: Int)
+                case writeQuantum(frames: Int, flushSeq: UInt64)
                 case dryPoll
                 case drainPoll
             }
@@ -303,7 +317,7 @@ internal final class AudioOutputShared: @unchecked Sendable {
                                 scratch: &scratch
                             )
                             if frames > 0 {
-                                return .writeQuantum(frames: frames)
+                                return .writeQuantum(frames: frames, flushSeq: flushSeq)
                             }
                         }
                         if started && !underrun {
@@ -320,7 +334,7 @@ internal final class AudioOutputShared: @unchecked Sendable {
                                 scratch: &scratch
                             )
                             if frames > 0 {
-                                return .writeQuantum(frames: frames)
+                                return .writeQuantum(frames: frames, flushSeq: flushSeq)
                             }
                         }
                         return .drainPoll
@@ -362,48 +376,98 @@ internal final class AudioOutputShared: @unchecked Sendable {
                     return
                 }
 
-            case .writeQuantum(let peekedFrames):
+            case .writeQuantum(let peekedFrames, let capturedFlushSeq):
                 let byteCount = peekedFrames * spec.frameBytes
                 let writeResult: Result<Int, AudioSinkError> = scratch.withUnsafeBufferPointer { buf in
                     device.write(UnsafeBufferPointer(rebasing: buf[0..<byteCount]))
                 }
-                switch writeResult {
-                case .success(let wroteFrames):
-                    if wroteFrames > 0 {
-                        let lat: UInt64
-                        switch device.latencyFrames() {
-                        case .success(let frames): lat = frames
-                        case .failure(.underrun): lat = 0
-                        case .failure(.lost(let reason)):
-                            dispatchStep(.deviceLost(reason: reason, now: clock()))
-                            return
+                let latencyResult: Result<UInt64, AudioSinkError>?
+                if case .success = writeResult {
+                    latencyResult = device.latencyFrames()
+                } else {
+                    latencyResult = nil
+                }
+                let pace = device.paceSeconds
+                let now = clock()
+                let outcome: (waker: Waker?, hasPending: Bool, acceptedZero: Bool, lost: Bool) = {
+                    condition.lock()
+                    defer { condition.unlock() }
+                    let acceptedZero: Bool
+                    let writeLost: Bool
+                    var wakerToNotify: Waker? = nil
+                    switch writeResult {
+                    case .success(let rawAccepted):
+                        let accepted = min(max(0, rawAccepted), peekedFrames)
+                        acceptedZero = accepted == 0
+                        writeLost = false
+                        if flushSeq == capturedFlushSeq {
+                            if accepted > 0 {
+                                buffer.commitRead(frames: accepted)
+                                phase.noteInFlightWrite(UInt64(accepted))
+                            }
+                            switch latencyResult {
+                            case .success(let lat):
+                                let effects = AudioMachine.step(
+                                    phase: &phase,
+                                    sampleRate: spec.sampleRate,
+                                    event: .wrote(frames: UInt64(accepted), latency: lat, now: now)
+                                )
+                                (_, wakerToNotify) = applyEffectsLocked(effects)
+                            case .failure(.underrun):
+                                let effects = AudioMachine.step(
+                                    phase: &phase,
+                                    sampleRate: spec.sampleRate,
+                                    event: .deviceUnderrun(now: now)
+                                )
+                                (_, wakerToNotify) = applyEffectsLocked(effects)
+                            case .failure(.lost(let reason)):
+                                let effects = AudioMachine.step(
+                                    phase: &phase,
+                                    sampleRate: spec.sampleRate,
+                                    event: .deviceLost(reason: reason, now: now)
+                                )
+                                (_, wakerToNotify) = applyEffectsLocked(effects)
+                            case nil:
+                                break
+                            }
+                            syncOwnerLocked(now: now)
                         }
-                        let now = clock()
-                        let wakerToNotify: Waker? = {
-                            condition.lock()
-                            defer { condition.unlock() }
-                            // Only commit & record write if no flush/pause intervened while writing.
-                            guard phase.pendingDevice == nil else { return nil }
-                            buffer.commitRead(frames: wroteFrames)
+                    case .failure(.underrun):
+                        acceptedZero = false
+                        writeLost = false
+                        if flushSeq == capturedFlushSeq {
                             let effects = AudioMachine.step(
                                 phase: &phase,
                                 sampleRate: spec.sampleRate,
-                                event: .wrote(frames: UInt64(wroteFrames), latency: lat, now: now)
+                                event: .deviceUnderrun(now: now)
                             )
-                            let (_, wake) = applyEffectsLocked(effects)
+                            (_, wakerToNotify) = applyEffectsLocked(effects)
                             syncOwnerLocked(now: now)
-                            return wake
-                        }()
-                        wakerToNotify?.wake()
-                    } else {
-                        let pace = max(device.paceSeconds, 0.001)
-                        waitPaced(seconds: pace)
+                        }
+                    case .failure(.lost(let reason)):
+                        acceptedZero = false
+                        writeLost = true
+                        let effects = AudioMachine.step(
+                            phase: &phase,
+                            sampleRate: spec.sampleRate,
+                            event: .deviceLost(reason: reason, now: now)
+                        )
+                        (_, wakerToNotify) = applyEffectsLocked(effects)
+                        syncOwnerLocked(now: now)
                     }
-                case .failure(.underrun):
-                    dispatchStep(.deviceUnderrun(now: clock()))
-                case .failure(.lost(let reason)):
-                    dispatchStep(.deviceLost(reason: reason, now: clock()))
+                    let hasPending = phase.pendingDevice != nil
+                    let lost = writeLost || phase.isLost
+                    return (wakerToNotify, hasPending, acceptedZero, lost)
+                }()
+                outcome.waker?.wake()
+                if outcome.lost {
                     return
+                } else if outcome.hasPending {
+                    continue
+                } else if outcome.acceptedZero {
+                    waitPaced(seconds: max(pace, 0.001))
+                } else if pace > 0 {
+                    waitPaced(seconds: pace)
                 }
 
             case .dryPoll:

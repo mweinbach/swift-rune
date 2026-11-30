@@ -102,7 +102,35 @@ public enum ImageGzip: Sendable {
         }
 
         let memberOutStart = out.count
-        var bits = BitReader(data: bytes, pos: pos)
+        let afterPos = try inflateRawDeflate(bytes, start: pos, out: &out, maxBytes: maxBytes)
+        guard afterPos + 8 <= bytes.count else { throw malformed() }
+        let t = afterPos
+        let wantCRC = UInt32(bytes[t])
+            | (UInt32(bytes[t + 1]) << 8)
+            | (UInt32(bytes[t + 2]) << 16)
+            | (UInt32(bytes[t + 3]) << 24)
+        let wantSize = UInt32(bytes[t + 4])
+            | (UInt32(bytes[t + 5]) << 8)
+            | (UInt32(bytes[t + 6]) << 16)
+            | (UInt32(bytes[t + 7]) << 24)
+        let memberSlice = out[memberOutStart..<out.count]
+        if crc32(memberSlice) != wantCRC || UInt32(truncatingIfNeeded: memberSlice.count) != wantSize {
+            throw malformed()
+        }
+        return afterPos + 8
+    }
+
+    /// Inflates a raw RFC 1951 DEFLATE stream starting at `start` into `out`, enforcing `maxBytes`,
+    /// oversubscribed Huffman tree rejection (`left < 0`), and `lens[256] != 0`. Returns the byte
+    /// offset immediately after the final block's byte-aligned end.
+    internal static func inflateRawDeflate(
+        _ bytes: [UInt8],
+        start: Int = 0,
+        out: inout [UInt8],
+        maxBytes: Int
+    ) throws -> Int {
+        guard maxBytes >= 0, start >= 0, start <= bytes.count else { throw malformed() }
+        var bits = BitReader(data: bytes, pos: start)
         while true {
             let bfinal = try bits.readBits(1)
             let btype = try bits.readBits(2)
@@ -121,21 +149,7 @@ public enum ImageGzip: Sendable {
             if bfinal != 0 { break }
         }
         bits.alignByte()
-        guard bits.pos + 8 <= bytes.count else { throw malformed() }
-        let t = bits.pos
-        let wantCRC = UInt32(bytes[t])
-            | (UInt32(bytes[t + 1]) << 8)
-            | (UInt32(bytes[t + 2]) << 16)
-            | (UInt32(bytes[t + 3]) << 24)
-        let wantSize = UInt32(bytes[t + 4])
-            | (UInt32(bytes[t + 5]) << 8)
-            | (UInt32(bytes[t + 6]) << 16)
-            | (UInt32(bytes[t + 7]) << 24)
-        let memberSlice = out[memberOutStart..<out.count]
-        if crc32(memberSlice) != wantCRC || UInt32(truncatingIfNeeded: memberSlice.count) != wantSize {
-            throw malformed()
-        }
-        return bits.pos + 8
+        return bits.pos
     }
 
     private static func skipNul(_ bytes: [UInt8], pos: Int) throws -> Int {

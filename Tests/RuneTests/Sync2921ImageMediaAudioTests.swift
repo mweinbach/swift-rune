@@ -355,6 +355,175 @@ struct Sync2921ImageMediaAudioTests {
         #expect(silent.heardFrames == 480)
     }
 
+    @Test("In-flight device.write races with pause (first & subsequent writes) and flush+play preserve exact samples")
+    func inFlightWriteRacesWithPauseAndFlush() throws {
+        /// Sink that blocks on a chosen write index until the test releases it after calling `pause()` or `flush()`.
+        final class GatedAudioSink: AudioSinkDevice, @unchecked Sendable {
+            let backend: AudioBackend = .silent
+            private let frameBytes: Int
+            private let cond = NSCondition()
+            private var writeCount = 0
+            private var gateOnWriteIndex: Int?
+            private var enteredGate = false
+            private var releaseGate = false
+            private var latency: UInt64 = 0
+            private var flushes = 0
+            private var writtenI16: [Int16] = []
+
+            init(frameBytes: Int, gateOnWriteIndex: Int?) {
+                self.frameBytes = frameBytes
+                self.gateOnWriteIndex = gateOnWriteIndex
+            }
+
+            func setLatency(_ frames: UInt64) {
+                cond.lock(); latency = frames; cond.unlock()
+            }
+
+            func waitForGateEntry(timeout: Double = 2.0) -> Bool {
+                cond.lock()
+                defer { cond.unlock() }
+                let deadline = Date().addingTimeInterval(timeout)
+                while !enteredGate {
+                    if !cond.wait(until: deadline) { return enteredGate }
+                }
+                return true
+            }
+
+            func openGate() {
+                cond.lock()
+                releaseGate = true
+                cond.broadcast()
+                cond.unlock()
+            }
+
+            func flushCount() -> Int {
+                cond.lock(); defer { cond.unlock() }; return flushes
+            }
+
+            func recordedSamples() -> [Int16] {
+                cond.lock(); defer { cond.unlock() }; return writtenI16
+            }
+
+            func write(_ pcm: UnsafeBufferPointer<UInt8>) -> Result<Int, AudioSinkError> {
+                let frames = pcm.count / frameBytes
+                let shouldBlock: Bool = {
+                    cond.lock()
+                    defer { cond.unlock() }
+                    let idx = writeCount
+                    writeCount += 1
+                    if gateOnWriteIndex == idx {
+                        enteredGate = true
+                        cond.broadcast()
+                        while !releaseGate {
+                            cond.wait()
+                        }
+                        return true
+                    }
+                    return false
+                }()
+                _ = shouldBlock
+                var samples: [Int16] = []
+                samples.reserveCapacity(pcm.count / 2)
+                for i in stride(from: 0, to: pcm.count, by: 2) {
+                    let lo = UInt16(pcm[i])
+                    let hi = UInt16(pcm[i + 1])
+                    samples.append(Int16(bitPattern: lo | (hi << 8)))
+                }
+                cond.lock()
+                writtenI16.append(contentsOf: samples)
+                cond.unlock()
+                return .success(frames)
+            }
+
+            func latencyFrames() -> Result<UInt64, AudioSinkError> {
+                cond.lock(); defer { cond.unlock() }; return .success(latency)
+            }
+
+            func flush() -> Result<Void, AudioSinkError> {
+                cond.lock()
+                flushes += 1
+                latency = 0
+                cond.unlock()
+                return .success(())
+            }
+        }
+
+        // Case (a): pause() during the very first in-flight write (written == 0) installs .pauseRewind
+        // and rewinds the unheard first quantum cleanly so resume plays it again without dropping audio.
+        do {
+            let clock = FakeClock()
+            let spec = AudioOutputSpec.new(format: .i16, sampleRate: 48_000, channels: 1).bufferDuration(0.2)
+            let sink = GatedAudioSink(frameBytes: 2, gateOnWriteIndex: 0)
+            sink.setLatency(480) // all 480 frames of first quantum remain unheard in device
+            let audio = try AudioOutput.fromDevice(spec, device: sink, clock: { clock.now() })
+            let samples: [Int16] = (0..<480).map { Int16($0 + 1) }
+            #expect(audio.pushI16(samples) == .success(480))
+            audio.play()
+            #expect(sink.waitForGateEntry())
+            audio.pause() // written == 0 at pause time!
+            sink.openGate()
+            #expect(waitUntil { sink.flushCount() >= 1 })
+            #expect(audio.currentPosition().queuedFrames == 480)
+            #expect(audio.heardFrames == 0)
+            // Resume should replay the exact 480 frames and drain to ended.
+            sink.setLatency(0)
+            audio.play()
+            audio.finish()
+            #expect(waitUntil { audio.state == .ended })
+            #expect(audio.heardFrames == 480)
+        }
+
+        // Case (b): pause() during a subsequent in-flight write (written > 0) commits + adds accepted
+        // to totalWritten so resume rewinds the exact unheard tail without duplicating frames.
+        do {
+            let clock = FakeClock()
+            let spec = AudioOutputSpec.new(format: .i16, sampleRate: 48_000, channels: 1).bufferDuration(0.2)
+            let sink = GatedAudioSink(frameBytes: 2, gateOnWriteIndex: 1)
+            sink.setLatency(0)
+            let audio = try AudioOutput.fromDevice(spec, device: sink, clock: { clock.now() })
+            let samples: [Int16] = (0..<960).map { Int16($0 + 1) }
+            #expect(audio.pushI16(samples) == .success(960))
+            audio.play()
+            #expect(sink.waitForGateEntry())
+            // Quantum 0 (480 frames) already written & heard; quantum 1 (480 frames) is in-flight.
+            // Report latency = 480 so quantum 1 is completely unheard when pause flushes.
+            sink.setLatency(480)
+            audio.pause()
+            sink.openGate()
+            #expect(waitUntil { sink.flushCount() >= 1 })
+            #expect(audio.heardFrames == 480)
+            #expect(audio.currentPosition().queuedFrames == 480) // exact quantum 1, NOT 960!
+            sink.setLatency(0)
+            audio.play()
+            audio.finish()
+            #expect(waitUntil { audio.state == .ended })
+            #expect(audio.heardFrames == 960)
+        }
+
+        // Case (c): flush() + play() during an in-flight write increments flushSeq so the stale write
+        // completion does NOT consume post-flush frames or corrupt the post-flush clock.
+        do {
+            let clock = FakeClock()
+            let spec = AudioOutputSpec.new(format: .i16, sampleRate: 48_000, channels: 1).bufferDuration(0.2)
+            let sink = GatedAudioSink(frameBytes: 2, gateOnWriteIndex: 0)
+            sink.setLatency(0)
+            let audio = try AudioOutput.fromDevice(spec, device: sink, clock: { clock.now() })
+            #expect(audio.pushI16([Int16](repeating: 111, count: 480)) == .success(480))
+            audio.play()
+            #expect(sink.waitForGateEntry())
+            // Flush mid-write, then push fresh post-flush frames (222) while write 0 is still blocked.
+            audio.flush()
+            #expect(audio.pushI16([Int16](repeating: 222, count: 480)) == .success(480))
+            sink.openGate()
+            audio.finish()
+            #expect(waitUntil { audio.state == .ended })
+            // Post-flush heardFrames must be exactly 480 (not 960 and not 0), and all 480 samples of 222 were written.
+            #expect(audio.heardFrames == 480)
+            let tail = sink.recordedSamples().suffix(480)
+            #expect(tail.allSatisfy { $0 == 222 })
+        }
+    }
+
     private final class AudioWakeBox: @unchecked Sendable {
         var count: Int = 0
     }

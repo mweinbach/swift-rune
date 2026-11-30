@@ -171,6 +171,10 @@ struct Sync2921ImageMediaImageTests {
         #expect(rgba[3] == 128) // alpha preserved
         #expect(rgba[2] > 200) // red moved toward blue
         #expect(rgba[0] < 60)
+
+        // Malformed para type 1 TRC with a == 0 must be rejected safely without NaN/crash.
+        let badPara = Data(makeMinimalSwappedRGBProfileWithZeroParaA())
+        #expect(ImageICCTransform.toSRGB(badPara) == nil)
     }
 
     // MARK: - Freedesktop Icon Theme
@@ -222,6 +226,95 @@ struct Sync2921ImageMediaImageTests {
 
         let entry = "[Desktop Entry]\nName=Demo\nIcon=demo-app\n"
         #expect(FreedesktopIconTheme.iconName(inDesktopEntry: entry) == "demo-app")
+
+        // Symlinked icon inside theme directory must resolve & decode cleanly (like Adwaita/Breeze).
+        let symlinkPath = iconDir.appendingPathComponent("demo-link.svg")
+        try FileManager.default.createSymbolicLink(at: symlinkPath, withDestinationURL: iconPath)
+        let dataDir = tmpDir.appendingPathComponent("share")
+        let iconsSubdir = dataDir.appendingPathComponent("icons")
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: iconsSubdir, withDestinationURL: tmpDir)
+        let themedRgba = try FreedesktopIconTheme.themedIconRGBAIn(
+            names: ["demo-link"],
+            theme: "MyTheme",
+            px: 16,
+            scale: 1,
+            dataDirs: [dataDir]
+        )
+        #expect(themedRgba?.width == 16 && themedRgba?.height == 16)
+        #expect(themedRgba?.rgba.count == 16 * 16 * 4)
+
+        // Symlinked local file via ImageCache.file must decode cleanly; broken symlink reports isNotFound.
+        let fileSymlink = tmpDir.appendingPathComponent("linked-icon.svg")
+        try FileManager.default.createSymbolicLink(at: fileSymlink, withDestinationURL: iconPath)
+        let cache = ImageCache()
+        let okHandle = cache.file(fileSymlink, sizePt: 16, scale: 1)
+        let okRes = okHandle.wait(timeout: 2.0)
+        if case .success(let (w, h)) = okRes {
+            #expect(w == 16 && h == 16)
+        } else {
+            Issue.record("expected symlinked file to decode cleanly, got \(okRes)")
+        }
+
+        let brokenLink = tmpDir.appendingPathComponent("broken-link.svg")
+        try FileManager.default.createSymbolicLink(
+            at: brokenLink,
+            withDestinationURL: tmpDir.appendingPathComponent("does-not-exist.svg")
+        )
+        let brokenHandle = cache.file(brokenLink, sizePt: 16, scale: 1)
+        _ = brokenHandle.wait(timeout: 2.0)
+        #expect(brokenHandle.isNotFound)
+    }
+
+    @Test("End-to-end streaming animation decodes frame 1 and frame 2 via RealAnimationSource/StreamAnimationWorker")
+    func endToEndStreamingMultiFrameGIF() throws {
+        // Real 3-frame 2x2 GIF89a: frame 0 = red, frame 1 = green, frame 2 = blue, 100ms each.
+        let gifData = Data(make3FrameTestGIF())
+        let cache = ImageCache()
+        let handle = cache.loadWithLimits(gifData, limits: ImageLimits.new().withStreamAnimationsOver(1))
+        let res = handle.wait(timeout: 3.0)
+        if case .success(let (w, h)) = res {
+            #expect(w == 2 && h == 2)
+        } else {
+            Issue.record("expected streamed 3-frame GIF to decode frame 0, got \(res)")
+            return
+        }
+        #expect(handle.isAnimated)
+
+        let stream = try #require(handle.state.decoded?.streamMotion)
+        #expect(stream.ends.count == 3)
+
+        // Request frame 1 (at t = 0.15s) -> triggers StreamAnimationWorker -> RealAnimationSource.
+        _ = stream.select(at: 0.15)
+        var gotFrame1: [ImageMipLevel]?
+        let deadline1 = Date().addingTimeInterval(3.0)
+        while Date() < deadline1 {
+            let sel = stream.select(at: 0.15)
+            if sel.index == 1, let mips = sel.mips {
+                gotFrame1 = mips
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        let f1Mips = try #require(gotFrame1, "expected streamed frame 1 to decode via RealAnimationSource")
+        #expect(f1Mips[0].width == 2 && f1Mips[0].height == 2)
+        // Frame 1 is pure green: G > 200, R < 20, B < 20
+        #expect(f1Mips[0].rgba[0] < 20 && f1Mips[0].rgba[1] > 200 && f1Mips[0].rgba[2] < 20)
+
+        // Request frame 2 (at t = 0.25s) -> decodes pure blue.
+        _ = stream.select(at: 0.25)
+        var gotFrame2: [ImageMipLevel]?
+        let deadline2 = Date().addingTimeInterval(3.0)
+        while Date() < deadline2 {
+            let sel = stream.select(at: 0.25)
+            if sel.index == 2, let mips = sel.mips {
+                gotFrame2 = mips
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        let f2Mips = try #require(gotFrame2, "expected streamed frame 2 to decode via RealAnimationSource")
+        #expect(f2Mips[0].rgba[0] < 20 && f2Mips[0].rgba[1] < 20 && f2Mips[0].rgba[2] > 200)
     }
 
     // MARK: - Streaming Animation State Machine & Worker
@@ -412,5 +505,107 @@ struct Sync2921ImageMediaImageTests {
         header.replaceSubrange(20..<24, with: Array("XYZ ".utf8))
         header.replaceSubrange(36..<40, with: Array("acsp".utf8))
         return header + tagEntries + body
+    }
+
+    private func makeMinimalSwappedRGBProfileWithZeroParaA() -> [UInt8] {
+        func s15Fixed16(_ v: Double) -> [UInt8] {
+            let fixed = Int32((v * 65536.0).rounded())
+            let u = UInt32(bitPattern: fixed)
+            return [UInt8((u >> 24) & 0xFF), UInt8((u >> 16) & 0xFF), UInt8((u >> 8) & 0xFF), UInt8(u & 0xFF)]
+        }
+        func u32be(_ v: UInt32) -> [UInt8] {
+            [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        func xyzTag(_ x: Double, _ y: Double, _ z: Double) -> [UInt8] {
+            Array("XYZ ".utf8) + [0, 0, 0, 0] + s15Fixed16(x) + s15Fixed16(y) + s15Fixed16(z)
+        }
+        // para funcType = 1 (3 params: g=2.2, a=0.0, b=0.0) -> divide-by-zero if unguarded
+        let badParaTrc: [UInt8] = Array("para".utf8) + [0, 0, 0, 0, 0, 1, 0, 0]
+            + s15Fixed16(2.2) + s15Fixed16(0.0) + s15Fixed16(0.0)
+        let tags: [(String, [UInt8])] = [
+            ("rXYZ", xyzTag(0.14307, 0.06062, 0.71417)),
+            ("gXYZ", xyzTag(0.38506, 0.71687, 0.09710)),
+            ("bXYZ", xyzTag(0.43607, 0.22250, 0.01393)),
+            ("rTRC", badParaTrc),
+            ("gTRC", badParaTrc),
+            ("bTRC", badParaTrc),
+        ]
+        let headerSize = 128
+        let tableSize = 4 + tags.count * 12
+        var bodyOffset = headerSize + tableSize
+        var tagEntries: [UInt8] = u32be(UInt32(tags.count))
+        var body: [UInt8] = []
+        for (sig, data) in tags {
+            tagEntries.append(contentsOf: Array(sig.utf8))
+            tagEntries.append(contentsOf: u32be(UInt32(bodyOffset)))
+            tagEntries.append(contentsOf: u32be(UInt32(data.count)))
+            body.append(contentsOf: data)
+            let pad = (4 - (data.count % 4)) % 4
+            if pad > 0 { body.append(contentsOf: [UInt8](repeating: 0, count: pad)) }
+            bodyOffset += data.count + pad
+        }
+        var header = [UInt8](repeating: 0, count: 128)
+        let totalSize = UInt32(headerSize + tableSize + body.count)
+        header.replaceSubrange(0..<4, with: u32be(totalSize))
+        header.replaceSubrange(16..<20, with: Array("RGB ".utf8))
+        header.replaceSubrange(20..<24, with: Array("XYZ ".utf8))
+        header.replaceSubrange(36..<40, with: Array("acsp".utf8))
+        return header + tagEntries + body
+    }
+
+    /// Minimal valid 3-frame 2x2 GIF89a with distinct solid-color frames:
+    /// frame 0 = red (index 0), frame 1 = green (index 1), frame 2 = blue (index 2), 100ms delay each.
+    private func make3FrameTestGIF() -> [UInt8] {
+        var bytes: [UInt8] = Array("GIF89a".utf8)
+        // Logical Screen Descriptor: 2x2, GCT flag=1, color res=7, size=1 (4 colors)
+        bytes += [0x02, 0x00, 0x02, 0x00, 0xF1, 0x00, 0x00]
+        // Global Color Table (4 entries: Red, Green, Blue, White)
+        bytes += [
+            255, 0, 0,
+            0, 255, 0,
+            0, 0, 255,
+            255, 255, 255,
+        ]
+        // NETSCAPE2.0 looping application extension (infinite loop)
+        bytes += [0x21, 0xFF, 0x0B] + Array("NETSCAPE2.0".utf8) + [0x03, 0x01, 0x00, 0x00, 0x00]
+
+        // Pre-encoded LZW (minCodeSize = 2, clear = 4, EOI = 5) for 4 pixels of a single color index:
+        // Stream of 3-bit codes: [clear(4), c, c, c, c, EOI(5)]? Even simpler:
+        // After clear(4) + c + c -> code 6 is added (c,c); next two pixels use code 6!
+        // Let's pack explicit 3-bit codes (LSB-first) for [4, c, 4, c, 4, c, 4, c, 5] so code width NEVER grows past 3 bits!
+        func encode4Pixels(colorIndex c: UInt8) -> [UInt8] {
+            let codes: [UInt32] = [4, UInt32(c), 4, UInt32(c), 4, UInt32(c), 4, UInt32(c), 5]
+            var bitBuf: UInt64 = 0
+            var bitLen: Int = 0
+            var out: [UInt8] = []
+            for code in codes {
+                bitBuf |= UInt64(code) << UInt64(bitLen)
+                bitLen += 3
+                while bitLen >= 8 {
+                    out.append(UInt8(bitBuf & 0xFF))
+                    bitBuf >>= 8
+                    bitLen -= 8
+                }
+            }
+            if bitLen > 0 {
+                out.append(UInt8(bitBuf & 0xFF))
+            }
+            return out
+        }
+
+        for colorIdx: UInt8 in [0, 1, 2] {
+            // Graphic Control Extension: delay = 10 centiseconds (100ms), dispose = 2
+            bytes += [0x21, 0xF9, 0x04, 0x08, 0x0A, 0x00, 0x00, 0x00]
+            // Image Descriptor: (0,0) 2x2, no LCT
+            bytes += [0x2C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00]
+            // LZW minimum code size = 2
+            bytes.append(0x02)
+            let lzw = encode4Pixels(colorIndex: colorIdx)
+            bytes.append(UInt8(lzw.count))
+            bytes += lzw
+            bytes.append(0x00) // block terminator
+        }
+        bytes.append(0x3B) // GIF trailer
+        return bytes
     }
 }

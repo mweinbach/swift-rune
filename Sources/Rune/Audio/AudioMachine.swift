@@ -84,6 +84,56 @@ internal enum AudioPhase: Sendable, Equatable {
         }
     }
 
+    /// Accounts for frames written to the device by an in-flight `device.write` that ran concurrently
+    /// with `pause()` (`crates/rune-media/src/audio/worker.rs` L340-353).
+    mutating func noteInFlightWrite(_ accepted: UInt64) {
+        guard accepted > 0 else { return }
+        switch self {
+        case .paused(let heard, let resumeDraining, pending: nil):
+            let (sum, ov) = heard.addingReportingOverflow(accepted)
+            self = .paused(
+                heard: heard,
+                resumeDraining: resumeDraining,
+                pending: .pauseRewind(totalWritten: ov ? .max : sum, heardFloor: heard)
+            )
+        case .paused(let heard, let resumeDraining, pending: .pauseRewind(let totalWritten, let heardFloor)):
+            let (sum, ov) = totalWritten.addingReportingOverflow(accepted)
+            self = .paused(
+                heard: heard,
+                resumeDraining: resumeDraining,
+                pending: .pauseRewind(totalWritten: ov ? .max : sum, heardFloor: heardFloor)
+            )
+        case .playing(let heard, let written, let segmentBase, let latency, let anchorAt, let anchorHeard, let started, let underrun, pending: .pauseRewind(let totalWritten, let heardFloor)):
+            let (sum, ov) = totalWritten.addingReportingOverflow(accepted)
+            self = .playing(
+                heard: heard,
+                written: written,
+                segmentBase: segmentBase,
+                latency: latency,
+                anchorAt: anchorAt,
+                anchorHeard: anchorHeard,
+                started: started,
+                underrun: underrun,
+                pending: .pauseRewind(totalWritten: ov ? .max : sum, heardFloor: heardFloor)
+            )
+        case .draining(let heard, let written, let segmentBase, let latency, let anchorAt, let anchorHeard, let drainProgressLatency, let drainProgressSince, pending: .pauseRewind(let totalWritten, let heardFloor)):
+            let (sum, ov) = totalWritten.addingReportingOverflow(accepted)
+            self = .draining(
+                heard: heard,
+                written: written,
+                segmentBase: segmentBase,
+                latency: latency,
+                anchorAt: anchorAt,
+                anchorHeard: anchorHeard,
+                drainProgressLatency: drainProgressLatency,
+                drainProgressSince: drainProgressSince,
+                pending: .pauseRewind(totalWritten: ov ? .max : sum, heardFloor: heardFloor)
+            )
+        default:
+            break
+        }
+    }
+
     /// Monotonic heard frame count evaluated at `now` without mutating state.
     func heardAt(_ now: Double, sampleRate: UInt32) -> UInt64 {
         switch self {
