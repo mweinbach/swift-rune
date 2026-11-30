@@ -113,9 +113,8 @@ private final class GalleryMetalContext: GalleryRendering {
             backdrop: backdropTex,
             sources: sources
         )
-        _ = fx.prepare(frame: frame, slots: b.slots)
-
         let cmd = queue.makeCommandBuffer()!
+        _ = fx.prepareWithEncoder(commandBuffer: cmd, frame: frame, slots: b.slots)
         let transparent = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         let black = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 

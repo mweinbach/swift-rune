@@ -1,7 +1,8 @@
 import Foundation
 import Rune
 
-/// Live motion pacing probe mirroring `crates/rune/examples/pacing.rs`.
+/// Timestamp-only native spring probe mirroring `crates/rune/examples/pacing.rs`.
+/// Upstream: `cargo run --profile perf -p rune --features tooling --example pacing -- --native --trace pacing.jsonl --frames 240`.
 @main
 public enum RunePacingApp {
     public struct State: Sendable {

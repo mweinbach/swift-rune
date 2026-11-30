@@ -122,5 +122,46 @@ struct Phase3CanvasInputTests {
         #expect(near(focused[1] + focused[3] * 0.5, canvasSize * 0.5))
         #expect(gliding > rowRect[1] && near(rowRect[1], canvasLayerRowHeight))
         #expect(rt.state.toolbar == focused)
+
+        // Touchscreen two-finger pinch on the canvas reaches `onMagnify` after the 16 pt span slop.
+        let zoomBefore = rt.state.zoom
+        rt.touch(id: 1, phase: .started, at: Vec2(150.0, 200.0), time: now + 0.01)
+        rt.touch(id: 2, phase: .started, at: Vec2(250.0, 200.0), time: now + 0.02)
+        rt.touch(id: 2, phase: .moved, at: Vec2(310.0, 200.0), time: now + 0.03)
+        rt.touch(id: 2, phase: .ended, at: Vec2(310.0, 200.0), time: now + 0.04)
+        rt.touch(id: 1, phase: .ended, at: Vec2(150.0, 200.0), time: now + 0.05)
+        now += 0.06
+        settle(rt, now: &now)
+        #expect(rt.state.zoom > zoomBefore && !rt.touching())
+
+        // Touchscreen two-finger parallel drag pans via `onWheel`.
+        let panBefore = rt.state.pan
+        rt.touch(id: 3, phase: .started, at: Vec2(150.0, 200.0), time: now + 0.10)
+        rt.touch(id: 4, phase: .started, at: Vec2(250.0, 200.0), time: now + 0.11)
+        rt.touch(id: 3, phase: .moved, at: Vec2(180.0, 200.0), time: now + 0.12)
+        rt.touch(id: 4, phase: .moved, at: Vec2(280.0, 200.0), time: now + 0.13)
+        rt.touch(id: 4, phase: .ended, at: Vec2(280.0, 200.0), time: now + 0.14)
+        rt.touch(id: 3, phase: .ended, at: Vec2(180.0, 200.0), time: now + 0.15)
+        now += 0.16
+        settle(rt, now: &now)
+        #expect(rt.state.pan.x > panBefore.x && !rt.touching())
+
+        // Touchscreen two-finger twist rotates via `onRotate` after the 8 deg angular slop.
+        rt.touch(id: 5, phase: .started, at: Vec2(150.0, 200.0), time: now + 0.20)
+        rt.touch(id: 6, phase: .started, at: Vec2(250.0, 200.0), time: now + 0.21)
+        rt.touch(id: 6, phase: .moved, at: Vec2(220.71, 129.29), time: now + 0.22)
+        rt.touch(id: 6, phase: .ended, at: Vec2(220.71, 129.29), time: now + 0.23)
+        rt.touch(id: 5, phase: .ended, at: Vec2(150.0, 200.0), time: now + 0.24)
+        now += 0.25
+        settle(rt, now: &now)
+        #expect(abs(rt.state.angleDeg) > 30.0 && !rt.touching())
+
+        // Touchscreen left-edge swipe reaches the root's `onEdgeDrag` ahead of the canvas.
+        rt.touch(id: 7, phase: .started, at: Vec2(6.0, 200.0), time: now + 0.30)
+        rt.touch(id: 7, phase: .moved, at: Vec2(96.0, 200.0), time: now + 0.32)
+        rt.touch(id: 7, phase: .ended, at: Vec2(96.0, 200.0), time: now + 0.34)
+        now += 0.35
+        settle(rt, now: &now)
+        #expect(rt.state.drawerX > 80.0 && !rt.touching())
     }
 }

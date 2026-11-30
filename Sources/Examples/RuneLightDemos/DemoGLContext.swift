@@ -32,6 +32,7 @@ final class DemoGLContext: LightDemoContext {
     }
 
     func enableTimings() {
+        layers.light.setTiming(true)
         _ = layers.light.enableTimings(resolve: OffscreenGLContext.resolve)
     }
 

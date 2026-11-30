@@ -73,6 +73,7 @@ public enum RuneWindowPanelApp {
                     .border(1, Color(r: 1, g: 1, b: 1, a: 0.14))
                     .p(16)
                     .gap(8)
+                    .windowDrag()
                     .children([
                         text("Quick Panel")
                             .font(Tok.Typography.title)
@@ -130,6 +131,7 @@ public enum RuneWindowPanelApp {
                     .bg(Color(r: 0.08, g: 0.09, b: 0.12, a: 1.0))
                     .center()
                     .gap(6)
+                    .windowDrag()
                     .children([
                         text("Window Panel Host")
                             .font(Tok.Typography.title)

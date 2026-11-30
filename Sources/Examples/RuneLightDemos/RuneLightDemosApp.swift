@@ -34,7 +34,10 @@ private final class DemoCtx: LightDemoContext {
     let outTex: MTLTexture
     private var timingEnabled = false
     private(set) var gpuMilliseconds: Double?
-    func enableTimings() { timingEnabled = true }
+    func enableTimings() {
+        timingEnabled = true
+        light.setTiming(true)
+    }
 
     init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),

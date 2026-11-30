@@ -31,36 +31,60 @@ enum RuneScrollKeysApp {
             .child(text(String(format: "Card %03d", k)).font(TextStyle(size: 13, weight: 500)).color(.white))
     }
 
+    static func barButton(_ key: String, _ labelText: String, _ onPress: @escaping (inout Board, inout Tx) -> Void) -> El<Board> {
+        row()
+            .key(key)
+            .role(.button)
+            .label(labelText)
+            .focusable(true)
+            .hit()
+            .h(26)
+            .px(10)
+            .itemsCenter()
+            .rounded(6)
+            .bg(oklch(0.28, 0.015, 250.0))
+            .hover(Color.white.alpha(0.08))
+            .onClick(onPress)
+            .child(text(labelText).font(TextStyle(size: 12, weight: 500)).color(.white))
+    }
+
     static func view(_ s: Board, _ cx: inout Cx<Board>) -> El<Board> {
         var cards: El<Board> = col().key("cards").wFull().p(listPad).gap(cardGap)
         for k in 0..<cardCount {
             cards = cards.child(card(s, k))
         }
 
+        let bar: El<Board> = row()
+            .key("bar")
+            .wFull()
+            .h(40)
+            .px(14)
+            .gap(8)
+            .itemsCenter()
+            .child(text("↑ ↓ to move · Esc stop").font(TextStyle(size: 12, weight: 500)).color(oklch(0.7, 0.01, 250.0)).grow(1.0))
+            .child(barButton("to-end", "Glide to end") { _, tx in tx.scrollToBottom("board") })
+            .child(barButton("stop", "Stop") { _, tx in tx.stopScroll("board") })
+
         return col()
             .wFull()
             .hFull()
             .bg(oklch(0.18, 0.01, 250.0))
-            .child(
-                row()
-                    .key("bar")
-                    .wFull()
-                    .h(40)
-                    .px(14)
-                    .itemsCenter()
-                    .child(text("↑ ↓ to move").font(TextStyle(size: 12, weight: 500)).color(oklch(0.7, 0.01, 250.0)))
-            )
+            .child(bar)
             .child(
                 col()
                     .key("board")
                     .wFull()
                     .h(viewportHeight)
-                    .scroll(stickBottom: false)
+                    .scroll(ScrollSpec())
                     .child(cards)
             )
     }
 
     static func onKey(_ s: inout Board, _ e: KeyEvent, _ tx: inout Tx) -> Bool {
+        if e.key == .escape {
+            tx.stopScroll("board")
+            return true
+        }
         switch e.key {
         case .arrowDown:
             s.selected = min(s.selected + 1, cardCount - 1)

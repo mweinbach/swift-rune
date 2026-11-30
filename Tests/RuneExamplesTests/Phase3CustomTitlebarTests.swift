@@ -74,4 +74,60 @@ struct Phase3CustomTitlebarTests {
         let settledTitlebar = try #require(rt.element(byKey: "titlebar"))
         #expect(abs(settledTitlebar.rect[3] - 55.0) < 0.5)
     }
+
+    @Test("rune-custom-titlebar: WM info lines, full-screen toggle, and Dutch label switching")
+    func titlebarFullscreenAndDutchLabels() throws {
+        defer { applyCustomTitlebarLabels(false) }
+        applyCustomTitlebarLabels(false)
+
+        let rt = Runtime<CustomTitlebarState>(
+            state: CustomTitlebarState(),
+            viewport: Vec2(720, 420),
+            pixelScale: 2.0,
+            systemDark: true,
+            view: customTitlebarView
+        )
+        rt.frame(at: 0.0)
+
+        #expect(rt.element(byKey: "wm-line") != nil)
+        let initialLabels = try #require(rt.element(byKey: "labels-line")?.text)
+        #expect(initialLabels.contains("Minimize"))
+        #expect(initialLabels.contains("Close"))
+
+        // Click Language -> switches to Dutch labels
+        let langRect = try #require(rt.element(byKey: "language")?.rect)
+        let langPt = Vec2(langRect[0] + langRect[2] * 0.5, langRect[1] + langRect[3] * 0.5)
+        rt.pointerMove(to: langPt, at: 0.01)
+        rt.pointerDown(at: langPt, at: 0.02)
+        rt.pointerUp(at: langPt, at: 0.03)
+        rt.frame(at: 0.04)
+
+        #expect(rt.state.dutch == true)
+        let dutchLabels = try #require(rt.element(byKey: "labels-line")?.text)
+        #expect(dutchLabels.contains("Minimaliseren"))
+        #expect(dutchLabels.contains("Sluiten"))
+
+        // Click Full screen button -> dispatches setFullScreen request
+        let fsRect = try #require(rt.element(byKey: "full-screen")?.rect)
+        let fsPt = Vec2(fsRect[0] + fsRect[2] * 0.5, fsRect[1] + fsRect[3] * 0.5)
+        rt.pointerMove(to: fsPt, at: 0.05)
+        rt.pointerDown(at: fsPt, at: 0.06)
+        rt.pointerUp(at: fsPt, at: 0.07)
+        rt.frame(at: 0.08)
+        #expect(rt.takeSetFullScreen() == true)
+
+        // Toggle language back to English
+        let langRect2 = try #require(rt.element(byKey: "language")?.rect)
+        let langPt2 = Vec2(langRect2[0] + langRect2[2] * 0.5, langRect2[1] + langRect2[3] * 0.5)
+        rt.pointerMove(to: langPt2, at: 0.09)
+        rt.pointerDown(at: langPt2, at: 0.10)
+        rt.pointerUp(at: langPt2, at: 0.11)
+        rt.frame(at: 0.12)
+        #expect(rt.state.dutch == false)
+
+        // Verify scenes registered on makeApp()
+        let app = makeApp()
+        #expect(app.sceneOrder.contains("default"))
+        #expect(app.sceneOrder.contains("dutch"))
+    }
 }

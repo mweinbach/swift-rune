@@ -40,6 +40,7 @@ let package = Package(
         .library(name: "RuneRegister", targets: ["RuneRegister"]),
         .library(name: "RuneStaging", targets: ["RuneStaging"]),
         .library(name: "RuneHelloAndroid", type: .dynamic, targets: ["RuneHelloAndroid"]),
+        .library(name: "RuneAndroidHello", type: .dynamic, targets: ["RuneAndroidHello"]),
         .executable(name: "rune-hello", targets: ["RuneHello"]),
         .executable(name: "rune-todo", targets: ["RuneTodo"]),
         .executable(name: "rune-settings", targets: ["RuneSettings"]),
@@ -139,6 +140,15 @@ let package = Package(
         .executable(name: "rune-kit-shell", targets: ["RuneKitShell"]),
         .executable(name: "rune-kit-rich-editor", targets: ["RuneKitRichEditor"]),
         .executable(name: "rune-www", targets: ["RuneWww"]),
+        .executable(name: "rune-cpu-vs-software-gpu-bench", targets: ["RuneCpuVsSoftwareGpuBench"]),
+        .executable(name: "rune-effect-warm-bench", targets: ["RuneEffectWarmBench"]),
+        .executable(name: "rune-hold-layout", targets: ["RuneHoldLayout"]),
+        .executable(name: "rune-matched-zoom", targets: ["RuneMatchedZoom"]),
+        .executable(name: "rune-one-snap-proof", targets: ["RuneOneSnapProof"]),
+        .executable(name: "rune-virtual-items-bench", targets: ["RuneVirtualItemsBench"]),
+        .executable(name: "rune-fetch", targets: ["RuneFetch"]),
+        .executable(name: "rune-hello-floor", targets: ["RuneHelloFloor"]),
+        .executable(name: "rune-launch-floor", targets: ["RuneLaunchFloor"]),
     ],
     traits: [
         .default(enabledTraits: ["DesktopMedia"]),
@@ -949,6 +959,58 @@ let package = Package(
             dependencies: ["Rune", "RuneKit", "RuneMotion"],
             path: "Sources/Examples/RuneWww"
         ),
+        .executableTarget(
+            name: "RuneCpuVsSoftwareGpuBench",
+            dependencies: ["Rune", "RuneMotion"],
+            path: "Sources/Examples/RuneCpuVsSoftwareGpuBench"
+        ),
+        .executableTarget(
+            name: "RuneEffectWarmBench",
+            dependencies: ["Rune"],
+            path: "Sources/Examples/RuneEffectWarmBench"
+        ),
+        .executableTarget(
+            name: "RuneHoldLayout",
+            dependencies: ["Rune", "RuneMotion"],
+            path: "Sources/Examples/RuneHoldLayout"
+        ),
+        .executableTarget(
+            name: "RuneMatchedZoom",
+            dependencies: ["Rune", "RuneMotion"],
+            path: "Sources/Examples/RuneMatchedZoom"
+        ),
+        .executableTarget(
+            name: "RuneOneSnapProof",
+            dependencies: ["Rune", "RuneMotion"],
+            path: "Sources/Examples/RuneOneSnapProof"
+        ),
+        .executableTarget(
+            name: "RuneVirtualItemsBench",
+            dependencies: ["Rune", "RunePerf"],
+            path: "Sources/Examples/RuneVirtualItemsBench"
+        ),
+        .executableTarget(
+            name: "RuneFetch",
+            dependencies: ["Rune"],
+            path: "Sources/Examples/RuneFetch"
+        ),
+        .executableTarget(
+            name: "RuneHelloFloor",
+            dependencies: ["Rune"],
+            path: "Sources/Examples/RuneHelloFloor"
+        ),
+        .executableTarget(
+            name: "RuneLaunchFloor",
+            dependencies: ["Rune"],
+            path: "Sources/Examples/RuneLaunchFloor"
+        ),
+        .target(
+            name: "RuneAndroidHello",
+            dependencies: ["Rune"],
+            path: "Sources/Examples/RuneAndroidHello",
+            resources: [.copy("AndroidManifest.xml")],
+            linkerSettings: [.unsafeFlags(["-Xlinker", "--no-undefined"], .when(platforms: [.android]))]
+        ),
         .testTarget(
             name: "RuneMotionTests",
             dependencies: ["RuneMotion"],
@@ -1169,6 +1231,16 @@ let package = Package(
                 "RuneLauncher",
                 "RuneSiteScenes",
                 "OpenCodeTheme",
+                "RuneCpuVsSoftwareGpuBench",
+                "RuneEffectWarmBench",
+                "RuneHoldLayout",
+                "RuneMatchedZoom",
+                "RuneOneSnapProof",
+                "RuneVirtualItemsBench",
+                "RuneFetch",
+                "RuneHelloFloor",
+                "RuneLaunchFloor",
+                "RuneAndroidHello",
             ],
             path: "Tests/RuneExamplesTests"
         ),

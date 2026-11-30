@@ -509,12 +509,88 @@ private final class SiteCtx {
         return [UInt8](repeating: 0, count: pxW * pxH * 4)
     }
 
+    /// A Rune `Runtime` card rendered directly through `OffscreenGPURenderer.renderRuntimeToOffscreen`.
+    func renderRuntime(t: Float) -> [UInt8] {
+        let swatch = Pixels()
+        let sw: UInt32 = 128
+        let sh: UInt32 = 128
+        var rgba: [UInt8] = []
+        rgba.reserveCapacity(Int(sw * sh * 4))
+        for y in 0..<sh {
+            for x in 0..<sw {
+                let u = Float(x) / Float(sw - 1)
+                let v = Float(y) / Float(sh - 1)
+                rgba.append(UInt8(u * 64.0))
+                rgba.append(UInt8((0.35 + 0.45 * v) * 255.0))
+                rgba.append(255)
+                rgba.append(255)
+            }
+        }
+        swatch.set(width: sw, height: sh, rgba: rgba)
+
+        func runtimeView(_ swatch: Pixels, _ cx: inout Cx<Pixels>) -> El<Pixels> {
+            let bg = oklch(0.11, 0.006, hue)
+            let card = oklch(0.18, 0.008, hue)
+            let border = oklcha(0.75, 0.02, hue, 0.22)
+            let accent = oklch(0.62, 0.16, hue)
+            let fg = oklch(0.95, 0.004, hue)
+            let muted = oklch(0.72, 0.01, hue)
+            return col()
+                .wFull()
+                .hFull()
+                .bg(bg)
+                .center()
+                .child(
+                    row()
+                        .w(420.0)
+                        .p(24.0)
+                        .gap(20.0)
+                        .rounded(16.0)
+                        .bg(card)
+                        .border(1.0, border)
+                        .itemsCenter()
+                        .child(el().size(64.0, 64.0).rounded(10.0).pixels(swatch))
+                        .child(
+                            col()
+                                .gap(6.0)
+                                .grow(1.0)
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .itemsCenter()
+                                        .child(el().size(8.0, 8.0).rounded(4.0).bg(accent))
+                                        .child(Rune.text("Offscreen Runtime").font(TextStyle(size: 16.0, weight: 600.0)).color(fg))
+                                )
+                                .child(
+                                    Rune.text("Rendered via Renderer::render_runtime_to_offscreen")
+                                        .font(TextStyle(size: 12.0, weight: 400.0))
+                                        .color(muted)
+                                )
+                        )
+                )
+        }
+
+        let rt = Runtime<Pixels>(
+            state: swatch,
+            viewport: Vec2(wPt, hPt),
+            pixelScale: scaleFactor,
+            systemDark: true,
+            view: runtimeView
+        )
+        if let renderer = try? OffscreenGPURenderer(),
+           let frame = try? renderer.renderRuntimeToOffscreen(rt, at: Double(t)) {
+            return frame.rgba
+        }
+        return [UInt8](repeating: 0, count: pxW * pxH * 4)
+    }
+
     func render(name: String, t: Float) -> [UInt8] {
         switch name {
         case "metal": return renderMetal(t: t)
         case "glass": return renderGlass(t: t)
         case "light": return renderLight(t: t)
-        default: fatalError("unknown scene \(name); scenes: \(sceneNames.joined(separator: ", "))")
+        case "runtime": return renderRuntime(t: t)
+        default: fatalError("unknown scene \(name); scenes: \(sceneNames.joined(separator: ", ")), runtime")
         }
     }
 }
@@ -531,12 +607,13 @@ public enum RuneSiteScenesApp {
             case .metalUnavailable:
                 return "error: Metal unavailable for site-scenes"
             case .unknownScene(let name):
-                return "error: unknown scene \(name); scenes: \(sceneNames.joined(separator: ", "))"
+                return "error: unknown scene \(name); scenes: \(sceneNames.joined(separator: ", ")), runtime"
             }
         }
     }
 
     public static let availableScenes = sceneNames
+    public static let allSupportedScenes = sceneNames + ["runtime"]
 
     @discardableResult
     public static func runCLI(arguments args: [String] = Array(CommandLine.arguments.dropFirst())) throws -> [URL] {
@@ -564,7 +641,7 @@ public enum RuneSiteScenesApp {
         }
 
         if let snapPath {
-            guard sceneNames.contains(snapScene) else {
+            guard allSupportedScenes.contains(snapScene) else {
                 throw CLIError.unknownScene(snapScene)
             }
             let rgba = ctx.render(name: snapScene, t: t)
@@ -575,9 +652,14 @@ public enum RuneSiteScenesApp {
         }
 
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        let targets = sceneNames.filter { only == nil || $0 == only }
-        if targets.isEmpty, let only {
-            throw CLIError.unknownScene(only)
+        let targets: [String]
+        if let only {
+            guard allSupportedScenes.contains(only) else {
+                throw CLIError.unknownScene(only)
+            }
+            targets = [only]
+        } else {
+            targets = sceneNames
         }
         var written: [URL] = []
         for name in targets {

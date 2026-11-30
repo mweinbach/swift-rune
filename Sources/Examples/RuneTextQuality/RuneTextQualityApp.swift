@@ -161,7 +161,7 @@ enum RuneTextQualityApp {
                     copy.fill = ink
                     return copy
                 }
-                let frame = RenderFrame(width: w, height: h, clearColor: linearGrey(bg),
+                let frame = RenderFrame(width: w, height: h, srgbBlend: false, clearColor: linearGrey(bg),
                     glyphs: sheetPages[0], glyphPages: sheetPages, glyphGeneration: revision, instances: tinted)
                 try renderer.renderOffscreen(frame).writePNG(to: directory.appendingPathComponent("rune-\(name).png"))
                 let sheet = Sheet(font: file.path, family: family, scale: scale, width: w, height: h, fg: fg, bg: bg, rows: rows)
@@ -179,7 +179,7 @@ enum RuneTextQualityApp {
                 phases.append(Phase(x: x, instances: line.count))
             }
             let phasePages = pages()
-            let frame = RenderFrame(width: 320, height: 128 * 40, glyphs: phasePages[0],
+            let frame = RenderFrame(width: 320, height: 128 * 40, srgbBlend: false, glyphs: phasePages[0],
                 glyphPages: phasePages, glyphGeneration: revision + 1, instances: instances)
             try renderer.renderOffscreen(frame).writePNG(to: directory.appendingPathComponent("phases-\(suffix).png"))
             try encoder.encode(phases).write(to: directory.appendingPathComponent("phases-\(suffix).json"))

@@ -399,7 +399,7 @@ func buildGalleryScene(name: String, into b: GalleryBuilder) {
         }
 
     case "distort":
-        b.background("Distortion", "liquid-glass lens (gooey union) · shockwave · CRT · chromatic split")
+        b.background("Distortion", "liquid-glass lens (gooey union, veiled 28 pt frost) · shockwave · CRT · chromatic split")
         let tiles: [(UInt32, UInt32, String)] = [
             (0x8b5cf6, 0x5b21b6, "Violet"),
             (0xfb923c, 0xea580c, "Ember"),
@@ -432,7 +432,13 @@ func buildGalleryScene(name: String, into b: GalleryBuilder) {
         b.fx(Fx.lens(LensParams(second: FxShape.circle(cx: lx, cy: 116, r: 30), unionK: 26))
             .on(FxShape.capsule(x: 140, y: 84, w: 200, h: 64)))
         b.backdrop()
-        b.fx(Fx.lens(LensParams(frost: 1.0)).on(FxShape.capsule(x: 388, y: 92, w: 220, h: 66)))
+        b.fx(Fx.lens(LensParams(
+            frost: 1.0,
+            tint: rgb(0x18181b),
+            frostSigma: 28.0,
+            veil: 0.6
+        )).on(FxShape.capsule(x: 388, y: 92, w: 220, h: 66)))
+        b.textC(498.0, 125.0, "Veiled glass · 28 pt", size: 13.0, weight: 2, col(0xf3f4f6, 1.0))
         b.backdrop()
         b.fx(Fx.distort(.shockwave(at: SIMD2<Float>(470, 150), t0: 0.0)).on(FxShape.rounded(x: 0, y: 0, w: galleryW, h: galleryH, radius: 0)))
         b.backdrop()

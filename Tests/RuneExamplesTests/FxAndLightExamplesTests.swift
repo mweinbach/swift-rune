@@ -54,6 +54,10 @@ struct FxAndLightExamplesTests {
             let blendSnap = dir.appendingPathComponent("blend.png")
             try RuneFxGalleryApp.run(args: ["--snap", blendSnap.path, "--effect", "blend"])
             try assertValidPNG(at: blendSnap)
+
+            let distortSnap = dir.appendingPathComponent("distort.png")
+            try RuneFxGalleryApp.run(args: ["--snap", distortSnap.path, "--effect", "distort"])
+            try assertValidPNG(at: distortSnap)
         }
         #endif
     }

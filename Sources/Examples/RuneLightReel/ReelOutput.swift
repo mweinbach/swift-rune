@@ -147,6 +147,7 @@ private func median(_ values: [Double]) -> Double {
 }
 
 func runReelBench(reel: Reel, ctx: ReelCtx, outDir: URL, gpu: String) throws {
+    ctx.light.setTiming(true)
     var runs: [(LightTimings, Double)] = []
     for f in 0..<150 {
         let t: Float = 5.0 + Float(f % 60) / 60.0

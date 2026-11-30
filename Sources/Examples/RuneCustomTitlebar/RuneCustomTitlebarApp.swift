@@ -17,6 +17,7 @@ public struct CustomTitlebarState: Sendable {
     public var presses: UInt32
     public var zoom: Int
     public var dialog: Bool
+    public var dutch: Bool
     public var note: TextEdit
 
     public init(
@@ -24,13 +25,31 @@ public struct CustomTitlebarState: Sendable {
         presses: UInt32 = 0,
         zoom: Int = 0,
         dialog: Bool = false,
+        dutch: Bool = false,
         note: TextEdit = TextEdit("")
     ) {
         self.dark = dark
         self.presses = presses
         self.zoom = zoom
         self.dialog = dialog
+        self.dutch = dutch
         self.note = note
+    }
+}
+
+public func applyCustomTitlebarLabels(_ dutch: Bool) {
+    if dutch {
+        RuneLabels.shared.setLabels { label in
+            switch label {
+            case .minimize: "Minimaliseren"
+            case .maximize: "Maximaliseren"
+            case .restore: "Herstellen"
+            case .close: "Sluiten"
+            default: nil
+            }
+        }
+    } else {
+        RuneLabels.shared.setLabels { _ in nil }
     }
 }
 
@@ -49,6 +68,11 @@ public func customTitlebarView(
     let bandHeight = customTitlebarHeight * customTitlebarZooms[s.zoom % customTitlebarZooms.count]
     cx.titlebarHeight(bandHeight)
     let insets = cx.chromeInsets()
+    let fullScreen = cx.isFullScreen()
+    let inset = cx.titlebarInset()
+    let decorationMode = cx.decorationMode()
+    let tiledEdges = cx.tiledEdges()
+    let windowActions = cx.windowActions()
 
     func button(_ key: String, _ labelText: String) -> El<CustomTitlebarState> {
         row()
@@ -65,6 +89,17 @@ public func customTitlebarView(
             .child(text(labelText).color(ink))
     }
 
+    let fullScreenButton: El<CustomTitlebarState> = button(
+        "full-screen",
+        fullScreen ? "Exit full screen" : "Full screen"
+    ).onClick { _, tx in
+        tx.setFullScreen(!fullScreen)
+    }
+    let languageButton: El<CustomTitlebarState> = button("language", s.dutch ? "NL" : "EN")
+        .onClick { s in
+            s.dutch.toggle()
+            applyCustomTitlebarLabels(s.dutch)
+        }
     let zoomButton: El<CustomTitlebarState> = button("zoom", "Zoom")
         .onClick { s in
             s.zoom = (s.zoom + 1) % customTitlebarZooms.count
@@ -91,6 +126,8 @@ public func customTitlebarView(
         .gap(8.0)
         .child(text("Custom titlebar").color(ink))
         .child(el().grow(1.0))
+        .child(fullScreenButton)
+        .child(languageButton)
         .child(zoomButton)
         .child(dialogButton)
         .child(themeButton)
@@ -153,16 +190,26 @@ public func customTitlebarView(
         .child(note)
         .child(line(
             String(
-                format: "chrome insets: leading %.0f, trailing %.0f, height %.0f",
+                format: "chrome insets: leading %.0f, trailing %.0f, height %.0f | full screen: %@, titlebar inset: %.0f",
                 insets.leading,
                 insets.trailing,
-                insets.height
+                insets.height,
+                fullScreen ? "true" : "false",
+                inset
             ),
             key: "insets-line"
         ))
         .child(line(
+            "wm: mode \(decorationMode) | tiled \(String(describing: tiledEdges)) | actions menu=\(String(describing: windowActions.windowMenu)) max=\(String(describing: windowActions.maximize)) min=\(String(describing: windowActions.minimize)) full=\(String(describing: windowActions.fullscreen)) close=\(String(describing: windowActions.close))",
+            key: "wm-line"
+        ))
+        .child(line(
             String(format: "scale %.2f, theme presses %u", cx.env().scale, s.presses),
             key: "status-line"
+        ))
+        .child(line(
+            "caption labels: \(RuneLabels.shared.label(for: .minimize)) / \(RuneLabels.shared.label(for: .maximize)) (\(RuneLabels.shared.label(for: .restore))) / \(RuneLabels.shared.label(for: .close))",
+            key: "labels-line"
         ))
 
     var root: El<CustomTitlebarState> = col()
@@ -185,6 +232,14 @@ public func makeApp() -> App<CustomTitlebarState> {
         state: CustomTitlebarState(),
         view: customTitlebarView
     )
+    .scene("default") { s, _ in
+        s.dutch = false
+        applyCustomTitlebarLabels(false)
+    }
+    .scene("dutch") { s, _ in
+        s.dutch = true
+        applyCustomTitlebarLabels(true)
+    }
     .titlebar(Titlebar(height: customTitlebarHeight))
 }
 

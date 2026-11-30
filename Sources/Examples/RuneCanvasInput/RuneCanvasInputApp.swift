@@ -2,8 +2,9 @@ import Foundation
 import Rune
 
 /// Port of `crates/rune/examples/canvas_input.rs`: infinite canvas with live camera pan/zoom
-/// (`liveOffset`/`liveScale`, `onWheel`, `onMagnify`, `pointerButtons([.middle])` + `Tx.button`,
-/// Space + drag with `onKeyUp`, `Tx.scrollTo`, `onDrawnLayout`, and `Tx.liveOnly`).
+/// (`liveOffset`/`liveScale`, `onWheel` with `WheelEvent.touch`, `onMagnify` pinch, `onRotate` twist,
+/// `onEdgeDrag`, `pointerButtons([.middle])` + `Tx.button`, Space + drag with `onKeyUp`,
+/// `Tx.scrollTo`, `onDrawnLayout`, and `Tx.liveOnly`).
 public let canvasSize: Float = 400.0
 public let canvasNodeCount = 30
 public let canvasLayerRowHeight: Float = 40.0
@@ -11,6 +12,8 @@ public let canvasLayerRowHeight: Float = 40.0
 public struct CanvasInputState: Sendable {
     public var pan: Vec2
     public var zoom: Float
+    public var angleDeg: Float
+    public var drawerX: Float
     public var livePan: Live<Vec2>
     public var liveZoom: Live<Float>
     public var space: Bool
@@ -21,6 +24,8 @@ public struct CanvasInputState: Sendable {
     public init(
         pan: Vec2 = .zero,
         zoom: Float = 1.0,
+        angleDeg: Float = 0.0,
+        drawerX: Float = 0.0,
         space: Bool = false,
         panAtPress: Vec2 = .zero,
         selected: Int = 7,
@@ -28,6 +33,8 @@ public struct CanvasInputState: Sendable {
     ) {
         self.pan = pan
         self.zoom = zoom
+        self.angleDeg = angleDeg
+        self.drawerX = drawerX
         self.livePan = Live(pan)
         self.liveZoom = Live(zoom)
         self.space = space
@@ -87,6 +94,9 @@ public func canvasInputView(_ s: CanvasInputState, _ cx: inout Cx<CanvasInputSta
         .liveScale(s.liveZoom.binding)
         .children(nodes)
 
+    // Scaling does not clip to the parent, and a clip on `world` itself would scale with its
+    // drawn rect. Clip the unscaled viewport so the zoomed world cannot paint over `side` or
+    // take its presses.
     let canvas: El<CanvasInputState> = el()
         .key("canvas")
         .size(canvasSize, canvasSize)
@@ -106,6 +116,11 @@ public func canvasInputView(_ s: CanvasInputState, _ cx: inout Cx<CanvasInputSta
                 Vec2(q.x - c - (p.x - c) * zoom, q.y - c - (p.y - c) * zoom),
                 zoom
             )
+            tx.liveOnly()
+            return true
+        }
+        .onRotate { state, ev, tx in
+            state.angleDeg += ev.degrees
             tx.liveOnly()
             return true
         }
@@ -173,6 +188,11 @@ public func canvasInputView(_ s: CanvasInputState, _ cx: inout Cx<CanvasInputSta
     return row()
         .wFull()
         .hFull()
+        .onEdgeDrag(.left, width: 20.0) { state, drag, tx in
+            let totalDx = drag.local.x - drag.startLocal.x
+            state.drawerX = (drag.phase == .up && drag.isCancelled) ? 0.0 : max(totalDx, 0.0)
+            tx.liveOnly()
+        }
         .onKeyUp { state, ev, _ in
             let isSpace = ev.key == .text(" ") || ev.key == .space
             if isSpace { state.space = false }

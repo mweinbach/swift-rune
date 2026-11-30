@@ -228,7 +228,10 @@ struct Reel {
 
         if let cmd = ctx.queue.makeCommandBuffer() {
             if !fxLayers.isEmpty {
-                let graph = ctx.fx.prepare(frame: FxFrame(viewport: SIMD2<UInt32>(UInt32(reelW), UInt32(reelH)), scale: reelS, layers: fxLayers))
+                let graph = ctx.fx.prepareWithEncoder(
+                    commandBuffer: cmd,
+                    frame: FxFrame(viewport: SIMD2<UInt32>(UInt32(reelW), UInt32(reelH)), scale: reelS, layers: fxLayers)
+                )
                 let rp = MTLRenderPassDescriptor()
                 rp.colorAttachments[0].texture = ctx.emission
                 rp.colorAttachments[0].loadAction = .clear
@@ -261,7 +264,10 @@ struct Reel {
         let timings: LightTimings? = bench ? ctx.light.readTimings(commandBuffer: nil) : nil
 
         if !fxLayers.isEmpty, let cmd = ctx.queue.makeCommandBuffer() {
-            let graph = ctx.fx.prepare(frame: FxFrame(viewport: SIMD2<UInt32>(UInt32(reelW), UInt32(reelH)), scale: reelS, layers: fxLayers))
+            let graph = ctx.fx.prepareWithEncoder(
+                commandBuffer: cmd,
+                frame: FxFrame(viewport: SIMD2<UInt32>(UInt32(reelW), UInt32(reelH)), scale: reelS, layers: fxLayers)
+            )
             let rp = MTLRenderPassDescriptor()
             rp.colorAttachments[0].texture = ctx.lit
             rp.colorAttachments[0].loadAction = .load
@@ -288,7 +294,10 @@ struct Reel {
             cmdCopy.waitUntilCompleted()
 
             if let cmd = ctx.queue.makeCommandBuffer() {
-                let graph = ctx.fx.prepare(frame: FxFrame(viewport: SIMD2<UInt32>(UInt32(reelW), UInt32(reelH)), scale: reelS, layers: layers, backdrop: ctx.backdrop))
+                let graph = ctx.fx.prepareWithEncoder(
+                    commandBuffer: cmd,
+                    frame: FxFrame(viewport: SIMD2<UInt32>(UInt32(reelW), UInt32(reelH)), scale: reelS, layers: layers, backdrop: ctx.backdrop)
+                )
                 let rp = MTLRenderPassDescriptor()
                 rp.colorAttachments[0].texture = ctx.lit
                 rp.colorAttachments[0].loadAction = .load
