@@ -175,7 +175,7 @@ struct RunePlatformIncrement1Tests {
     @Test("StandardMenuItem: mac standard set, key codes, routing, and top-level ordering")
     func standardMenuItemsAndRouting() throws {
         let plan = StandardMenuItem.items.map { ($0.menu, $0.title, $0.action, $0.key, $0.shift) }
-        #expect(plan.count == 8)
+        #expect(plan.count == 10)
         #expect(plan[0] == ("Edit", "Undo", "undo:", Character("z"), false))
         #expect(plan[1] == ("Edit", "Redo", "redo:", Character("z"), true))
         #expect(plan[2] == ("Edit", "Cut", "cut:", Character("x"), false))
@@ -183,15 +183,17 @@ struct RunePlatformIncrement1Tests {
         #expect(plan[4] == ("Edit", "Paste", "paste:", Character("v"), false))
         #expect(plan[5] == ("Edit", "Select All", "selectAll:", Character("a"), false))
         #expect(plan[6] == ("Window", "Minimize", "performMiniaturize:", Character("m"), false))
-        #expect(plan[7] == ("Window", "Close", "performClose:", Character("w"), false))
+        #expect(plan[7] == ("Window", "Zoom", "performZoom:", Character("\0"), false))
+        #expect(plan[8] == ("Window", "Close", "performClose:", Character("w"), false))
+        #expect(plan[9] == ("Window", "Bring All to Front", "arrangeInFront:", Character("\0"), false))
 
         #expect(StandardMenuItem.items.allSatisfy { $0.action != "terminate:" && $0.key != "q" })
-        #expect(StandardMenuItem.items.filter(\.separatorBefore).map(\.title) == ["Cut"])
+        #expect(StandardMenuItem.items.filter(\.separatorBefore).map(\.title) == ["Cut", "Bring All to Front"])
         #expect(StandardMenuItem.byAction("copy:")?.role == .copy)
         #expect(StandardMenuItem.byAction("terminate:") == nil)
 
         let codes = StandardMenuItem.items.map(\.keyCode)
-        #expect(codes == [6, 6, 7, 8, 9, 0, 46, 13])
+        #expect(codes == [6, 6, 7, 8, 9, 0, 46, 0, 13, 0])
 
         let close = try #require(StandardMenuItem.byAction("performClose:"))
         let minimize = try #require(StandardMenuItem.byAction("performMiniaturize:"))

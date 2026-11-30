@@ -412,19 +412,20 @@ public enum RuneKitMarkdownResizeApp {
             }
 
             if shouldRun("fonts") {
-                let (rt, baseNow) = settledRuntime(src: src, style: style, viewportWidth: width, useMemo: useMemo)
                 let original = FontFamiliesRegistry.currentFamilies()
-                defer { FontFamiliesRegistry.setFamilies(sans: original.sans, mono: original.mono) }
-                var now = baseNow
                 var fontSamples: [FrameSample] = []
-                for i in 0..<40 {
-                    now += 1.0 / 120.0
-                    let (sans, mono) = (i % 2 == 0) ? ("Helvetica Neue", "Menlo") : ("Inter", "Inter")
-                    _ = rt.textSystem.setFamilies(sans: sans, mono: mono)
-                    rt.update(at: now) { st, _ in
-                        st.fontTag = "\(sans)/\(mono)"
+                withFontFamilies(sans: original.sans, mono: original.mono) {
+                    let (rt, baseNow) = settledRuntime(src: src, style: style, viewportWidth: width, useMemo: useMemo)
+                    var now = baseNow
+                    for i in 0..<40 {
+                        now += 1.0 / 120.0
+                        let (sans, mono) = (i % 2 == 0) ? ("Helvetica Neue", "Menlo") : ("Inter", "Inter")
+                        _ = rt.textSystem.setFamilies(sans: sans, mono: mono)
+                        rt.update(at: now) { st, _ in
+                            st.fontTag = "\(sans)/\(mono)"
+                        }
+                        fontSamples.append(sampleFrame(rt: rt, at: now))
                     }
-                    fontSamples.append(sampleFrame(rt: rt, at: now))
                 }
                 emitMetrics(sizeKB: kb, caseName: "fonts", samples: fontSamples, into: &lines)
             }
@@ -574,26 +575,27 @@ public enum RuneKitMarkdownResizeApp {
 
             if testFonts {
                 let original = FontFamiliesRegistry.currentFamilies()
-                defer { FontFamiliesRegistry.setFamilies(sans: original.sans, mono: original.mono) }
-                now += 1.0 / 120.0
-                _ = rt.textSystem.setFamilies(sans: "Helvetica Neue", mono: "Menlo")
-                rt.update(at: now) { st, _ in
-                    st.fontTag = "Helvetica Neue/Menlo"
+                withFontFamilies(sans: original.sans, mono: original.mono) {
+                    now += 1.0 / 120.0
+                    _ = rt.textSystem.setFamilies(sans: "Helvetica Neue", mono: "Menlo")
+                    rt.update(at: now) { st, _ in
+                        st.fontTag = "Helvetica Neue/Menlo"
+                    }
+                    let c0 = threadCpuMs()
+                    let sc = rt.frame(at: now)
+                    let fontsCpu = max(0, threadCpuMs() - c0)
+                    rows.append(MetricRow(
+                        sizeKB: kb,
+                        testCase: "fonts",
+                        medianCpuMs: fontsCpu,
+                        glyphs: glyphCount(sc),
+                        instances: sc.primitives.count
+                    ))
+                    lines.append(String(
+                        format: "METRIC size=%dk case=fonts metric=cpu_ms median=%.4f glyphs=%d",
+                        kb, fontsCpu, glyphCount(sc)
+                    ))
                 }
-                let c0 = threadCpuMs()
-                let sc = rt.frame(at: now)
-                let fontsCpu = max(0, threadCpuMs() - c0)
-                rows.append(MetricRow(
-                    sizeKB: kb,
-                    testCase: "fonts",
-                    medianCpuMs: fontsCpu,
-                    glyphs: glyphCount(sc),
-                    instances: sc.primitives.count
-                ))
-                lines.append(String(
-                    format: "METRIC size=%dk case=fonts metric=cpu_ms median=%.4f glyphs=%d",
-                    kb, fontsCpu, glyphCount(sc)
-                ))
             }
         }
 

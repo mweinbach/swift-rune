@@ -315,7 +315,12 @@ struct LayoutParityTests {
                 .child(
                     row().w(80).h(20)
                         .child(el().key("fixed").size(60, 20).shrink(0))
-                        .child(el().key("shrunk").minW(40).w(60).h(20).shrink())
+                        .child(el().key("shrunk").w(60).h(20).shrink())
+                )
+                .child(
+                    row().w(80).h(20)
+                        .child(el().key("fixed-min").size(60, 20).shrink(0))
+                        .child(el().key("shrunk-min").minW(40).w(60).h(20).shrink())
                 )
         }
         _ = rt.frame(at: 0)
@@ -341,9 +346,10 @@ struct LayoutParityTests {
         #expect(approx(bChild[1] - bParent[1], 2))
         #expect(approx(bChild[2], 96))
         #expect(approx(bChild[3], 26))
-        // shrink() overrides minW(40) to 0 and shrinks shrunk to 20pt beside 60pt fixed
+        // shrink() lowers auto minWidth to 0 (shrinking to 20pt beside 60pt fixed) while preserving an explicit minW(40)
         #expect(approx(targetRect(rt, "fixed")[2], 60))
         #expect(approx(targetRect(rt, "shrunk")[2], 20))
+        #expect(approx(targetRect(rt, "shrunk-min")[2], 40))
     }
 
     @Test("scroll_x: multiple auto-width siblings keep intrinsic widths")

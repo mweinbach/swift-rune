@@ -112,6 +112,7 @@ struct TextP0WiringTests {
                         .w(160)
                         .h(40)
                         .role(.textInput)
+                        .secure()
                         .key("pass-field")
                         .label("PIN")
                 )

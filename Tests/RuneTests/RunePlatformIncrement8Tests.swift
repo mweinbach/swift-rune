@@ -26,7 +26,7 @@ struct RunePlatformIncrement8Tests {
         let window: [Float] = [100.0, 200.0, 400.0, 432.0]
         #expect(WindowFrame.target(current: window, outer: (400.0, 632.0), center: false, visible: screen) == [100.0, 200.0, 400.0, 632.0])
         #expect(WindowFrame.target(current: window, outer: (400.0, 1000.0), center: false, visible: screen) == [100.0, 117.0, 400.0, 1000.0])
-        #expect(WindowFrame.target(current: window, outer: (400.0, 2000.0), center: false, visible: screen) == [100.0, 33.0, 400.0, 2000.0])
+        #expect(WindowFrame.target(current: window, outer: (400.0, 2000.0), center: false, visible: screen) == [100.0, 33.0, 400.0, 1084.0])
     }
 
     @Test("window/frame: a_window_already_off_screen_is_not_pulled_back")

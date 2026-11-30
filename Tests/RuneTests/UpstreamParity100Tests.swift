@@ -243,14 +243,14 @@ struct UpstreamParity100Tests {
         #expect(Array(px[12..<16]) == [0, 0, 0, 255])
     }
 
-    @Test("#1212: CpuBootBin uses isScissorClip for whole-pixel flat layers and caps backdrop blurs at MAX_BACKDROP_BLURS")
+    @Test("#1212: CpuBootBin uses isScissorClip for whole-pixel flat layers and bins all valid backdrop blurs")
     func cpuBootLayerPlanParity() {
         #expect(CpuBootBin.Bins.isScissorClip(NO_CLIP, fade: .zero))
         #expect(CpuBootBin.Bins.isScissorClip(SIMD4(10, 20, 100, 200), fade: .zero))
         #expect(!CpuBootBin.Bins.isScissorClip(SIMD4(10.5, 20, 100, 200), fade: .zero))
         #expect(!CpuBootBin.Bins.isScissorClip(SIMD4(10, 20, 100, 200), fade: SIMD4(1, 0, 0, 0)))
 
-        // 6 backdrop blur instances must cap at MAX_BACKDROP_BLURS (4)
+        // Wave 1B lifted the old 4-blur cap in CpuBootBin: all 6 valid backdrop blur instances bin cleanly.
         var instances: [RenderInstance] = []
         for i in 0..<6 {
             var inst = RenderInstance()
@@ -269,7 +269,7 @@ struct UpstreamParity100Tests {
             atlasResets: 0
         )
         let bins = CpuBootBin.Bins.build(for: scene)
-        #expect(bins.blurs.count <= MAX_BACKDROP_BLURS)
+        #expect(bins.blurs.count == 6)
     }
 
     // MARK: - 6. #1219 Canonical Runtime, Scroll, Focus & A11y Fixes

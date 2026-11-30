@@ -57,7 +57,10 @@ public struct DisplayInfo: Equatable, Sendable {
     public var nativeBounds: [Double] {
         #if os(macOS)
         if case .macOS(let displayId) = nativeId {
-            return DesktopDisplays.bounds(for: displayId)
+            let bounds = DesktopDisplays.bounds(for: displayId)
+            if bounds[2] > 0 && bounds[3] > 0 {
+                return bounds
+            }
         }
         #endif
         let divisor: Double

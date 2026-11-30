@@ -3595,10 +3595,16 @@ public final class Runtime<State> {
             ? KeyDiagnostics.repair(authoredRoot, at: nil) { authoredRenames.append($0) }
             : (tree: authoredRoot, warnings: [])
         // Upstream `El.bindPath` (`PathBind<State>`): resolve element path during flattening and merge handlers/children.
-        // Read-only scan first so memoized child arrays (`memoLayoutChildren`) never undergo CoW copies.
-        func hasPathBind(_ el: El<State>) -> Bool {
-            if el.hasAuthoredHandlers && el.handlers.onPathBind != nil { return true }
-            for child in el.children where hasPathBind(child) { return true }
+        // Read-only iterative scan first so memoized child arrays (`memoLayoutChildren`) never undergo CoW copies
+        // and deeply nested trees stay O(1) stack depth on 512 KB worker threads.
+        func hasPathBind(_ root: El<State>) -> Bool {
+            var stack: [El<State>] = [root]
+            while let el = stack.popLast() {
+                if el._cold?.handlersBox?.value.onPathBind != nil { return true }
+                if !el.children.isEmpty {
+                    stack.append(contentsOf: el.children)
+                }
+            }
             return false
         }
         let rootEl: El<State>
