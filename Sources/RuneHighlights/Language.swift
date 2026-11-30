@@ -101,9 +101,42 @@ public struct Language: Sendable, Equatable, Hashable {
 
     /// Looks up a language by canonical name or alias, ignoring ASCII case.
     public static func fromName(_ name: String) -> Language? {
-        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let id = aliasTable[key] else { return nil }
-        return Language(rawValue: id)
+        let target = name.utf8
+        var lo = 0
+        var hi = aliasList.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let candidate = aliasList[mid].0.utf8
+            let cmp = compareASCIILowercase(candidate, target)
+            if cmp < 0 {
+                lo = mid + 1
+            } else if cmp > 0 {
+                hi = mid
+            } else {
+                return Language(rawValue: aliasList[mid].1)
+            }
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private static func compareASCIILowercase(_ lhs: String.UTF8View, _ rhs: String.UTF8View) -> Int {
+        var li = lhs.startIndex
+        var ri = rhs.startIndex
+        while li < lhs.endIndex && ri < rhs.endIndex {
+            let lb = lhs[li]
+            let rawRb = rhs[ri]
+            let rb = (rawRb >= 0x41 && rawRb <= 0x5A) ? (rawRb | 0x20) : rawRb
+            if lb != rb {
+                return lb < rb ? -1 : 1
+            }
+            li = lhs.index(after: li)
+            ri = rhs.index(after: ri)
+        }
+        if li == lhs.endIndex {
+            return ri == rhs.endIndex ? 0 : -1
+        }
+        return 1
     }
 
     /// All languages with a lexer (excluding `.plain`).
@@ -170,6 +203,4 @@ public struct Language: Sendable, Equatable, Hashable {
         ("wasm", 76), ("wat", 76), ("wgsl", 77), ("xml", 78), ("xsd", 78), ("yaml", 79),
         ("yml", 79), ("zig", 80), ("zon", 80), ("zsh", 4),
     ]
-
-    private static let aliasTable: [String: UInt8] = Dictionary(uniqueKeysWithValues: aliasList)
 }

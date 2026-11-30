@@ -1,9 +1,13 @@
 import Foundation
+#if os(Windows) && canImport(WinSDK)
+import WinSDK
+#endif
 
-/// Errors thrown by runtime catalog loading (`Catalog.loadJSON`).
+/// Errors thrown by runtime catalog loading (`Catalog.loadJSON`, `Catalog.loadBlob`).
 public enum I18nError: Error, Sendable, Equatable, CustomStringConvertible {
     case unknownLocale(Int)
     case invalidJSON(String)
+    case invalidSpanTable(bytes: Int, keys: Int)
 
     public var description: String {
         switch self {
@@ -11,12 +15,17 @@ public enum I18nError: Error, Sendable, Equatable, CustomStringConvertible {
             return "no locale \(index)"
         case .invalidJSON(let message):
             return message
+        case .invalidSpanTable(let bytes, let keys):
+            return "the span table has \(bytes) bytes, the catalog has \(keys) keys"
         }
     }
 }
 
 /// Parsed BCP-47 locale tag (`language[-script][-region]`) plus optional picker metadata (`id`, `label`, `rtl`).
 public struct LocaleInfo: Sendable, Hashable, Codable, CustomStringConvertible {
+    /// The CLDR root locale (`und`), used when a catalog has no locales or a tag is invalid.
+    public static let root = LocaleInfo(id: "und", tag: "und", label: "und", rtl: false)
+
     public var id: String
     public var language: String
     public var script: String?
@@ -239,9 +248,18 @@ private func likelyScript(for locale: LocaleInfo) -> String {
     }
 }
 
-/// Returns the OS's preferred languages as BCP-47 tags, most wanted first.
+/// Returns the OS's preferred languages as BCP-47 tags, most wanted first:
+/// Windows' Preferred languages list (`HKCU\Control Panel\International\User Profile\Languages`,
+/// falling back to `GetUserPreferredUILanguages`), Apple platforms' `Locale.preferredLanguages`,
+/// and POSIX locale environment variables elsewhere (`posixLanguages`).
 public func systemLanguages() -> [String] {
-    Locale.preferredLanguages
+    #if os(Windows) && canImport(WinSDK)
+    return windowsProfileLanguages() ?? windowsUILanguages()
+    #elseif os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+    return normalizeTags(Locale.preferredLanguages)
+    #else
+    return posixLanguages { ProcessInfo.processInfo.environment[$0] }
+    #endif
 }
 
 /// Parses POSIX locale environment variables (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`)
@@ -250,7 +268,7 @@ public func posixLanguages(_ env: (String) -> String?) -> [String] {
     var out: [String] = []
     var rawValues: [String] = []
     if let languageList = env("LANGUAGE") {
-        rawValues.append(contentsOf: languageList.split(separator: ":").map(String.init))
+        rawValues.append(contentsOf: languageList.split(separator: ":", omittingEmptySubsequences: false).map(String.init))
     }
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let val = env(key) {
@@ -258,8 +276,8 @@ public func posixLanguages(_ env: (String) -> String?) -> [String] {
         }
     }
     for value in rawValues {
-        let base = value.split(whereSeparator: { $0 == "." || $0 == "@" }).first.map(String.init) ?? ""
-        let tag = base.replacingOccurrences(of: "_", with: "-")
+        let base = value.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "." || $0 == "@" }).first.map(String.init) ?? ""
+        let tag = base.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "_", with: "-")
         if tag.isEmpty || tag == "C" || tag == "POSIX" || out.contains(tag) {
             continue
         }
@@ -267,6 +285,94 @@ public func posixLanguages(_ env: (String) -> String?) -> [String] {
     }
     return out
 }
+
+/// Trims whitespace, skips empty entries, and removes duplicates while keeping preference order.
+internal func normalizeTags<S: Sequence>(_ tags: S) -> [String] where S.Element: StringProtocol {
+    var out: [String] = []
+    for raw in tags {
+        let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tag.isEmpty || out.contains(tag) {
+            continue
+        }
+        out.append(tag)
+    }
+    return out
+}
+
+/// Parses a Windows double-NUL-terminated (`ZZ` / `MULTI_SZ`) UTF-16 language list, stopping at
+/// the first empty segment (the double-NUL sentinel), trimming whitespace, and deduplicating while
+/// preserving preference order.
+internal func parseWideMultiSZ(_ units: [UInt16]) -> [String] {
+    guard !units.isEmpty else { return [] }
+    let segments = units.split(separator: 0, omittingEmptySubsequences: false)
+    var entries: [String] = []
+    for segment in segments {
+        if segment.isEmpty { break }
+        entries.append(String(decoding: segment, as: UTF16.self))
+    }
+    return normalizeTags(entries)
+}
+
+#if os(Windows) && canImport(WinSDK)
+/// Reads the Windows Preferred languages list (Settings -> Time & language -> Language & region)
+/// directly from `HKCU\Control Panel\International\User Profile\Languages` (`REG_MULTI_SZ`)
+/// to avoid WinRT activation cost during startup.
+internal func windowsProfileLanguages() -> [String]? {
+    let subkey = Array("Control Panel\\International\\User Profile".utf16) + [0]
+    let valueName = Array("Languages".utf16) + [0]
+    return subkey.withUnsafeBufferPointer { subkeyBuf in
+        valueName.withUnsafeBufferPointer { valueBuf in
+            var byteCount: DWORD = 0
+            let probe = RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkeyBuf.baseAddress,
+                valueBuf.baseAddress,
+                DWORD(RRF_RT_REG_MULTI_SZ),
+                nil,
+                nil,
+                &byteCount
+            )
+            guard probe == LSTATUS(ERROR_SUCCESS), byteCount >= 2 else {
+                return nil
+            }
+            var buffer = [UInt16](repeating: 0, count: Int(byteCount + 1) / 2)
+            let status = buffer.withUnsafeMutableBytes { raw in
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    subkeyBuf.baseAddress,
+                    valueBuf.baseAddress,
+                    DWORD(RRF_RT_REG_MULTI_SZ),
+                    nil,
+                    raw.baseAddress,
+                    &byteCount
+                )
+            }
+            guard status == LSTATUS(ERROR_SUCCESS) else {
+                return nil
+            }
+            let written = min(Int(byteCount) / 2, buffer.count)
+            let langs = parseWideMultiSZ(Array(buffer.prefix(written)))
+            return langs.isEmpty ? nil : langs
+        }
+    }
+}
+
+internal func windowsUILanguages() -> [String] {
+    var count: ULONG = 0
+    var length: ULONG = 0
+    guard GetUserPreferredUILanguages(DWORD(MUI_LANGUAGE_NAME), &count, nil, &length).boolValue,
+          length > 0 else {
+        return []
+    }
+    var buffer = [UInt16](repeating: 0, count: Int(length))
+    let ok = buffer.withUnsafeMutableBufferPointer { ptr in
+        GetUserPreferredUILanguages(DWORD(MUI_LANGUAGE_NAME), &count, ptr.baseAddress, &length).boolValue
+    }
+    guard ok else { return [] }
+    let written = min(Int(length), buffer.count)
+    return parseWideMultiSZ(Array(buffer.prefix(written)))
+}
+#endif
 
 /// CLDR cardinal plural category.
 public enum PluralCategory: String, Sendable, Hashable, Codable, CaseIterable {
@@ -277,14 +383,19 @@ public enum PluralCategory: String, Sendable, Hashable, Codable, CaseIterable {
     case many
     case other
 
-    /// Evaluates CLDR cardinal plural category for integer `n` in `locale`.
+    /// Evaluates CLDR cardinal plural category for integer `count` in `locale`.
     public static func select(count: Int, locale: LocaleInfo) -> PluralCategory {
-        let n = abs(count)
+        select(count: UInt64(count.magnitude), locale: locale)
+    }
+
+    /// Evaluates CLDR cardinal plural category for unsigned integer `count` in `locale`.
+    public static func select(count: UInt64, locale: LocaleInfo) -> PluralCategory {
+        let n = count
         let mod10 = n % 10
         let mod100 = n % 100
 
         switch locale.language {
-        case "ja", "zh", "yue", "ko", "vi", "th", "id", "ms", "lo", "km", "my", "bo", "dz", "jv", "su", "wo", "yo", "ig":
+        case "und", "ja", "zh", "yue", "ko", "vi", "th", "id", "ms", "lo", "km", "my", "bo", "dz", "jv", "su", "wo", "yo", "ig":
             return .other
 
         case "pt":
@@ -392,6 +503,171 @@ public enum PluralCategory: String, Sendable, Hashable, Codable, CaseIterable {
             // Germanic / Romance (es, it, ...) / Turkic (tr, az, ...) / Finno-Ugric / Georgian
             return n == 1 ? .one : .other
         }
+    }
+}
+
+/// CLDR plural selection, number formatting, and list formatting for one BCP 47 locale tag,
+/// usable without a generated `Catalog`.
+///
+/// An empty or invalid tag falls back to the CLDR root locale (`und`).
+public struct LocaleFormats: Sendable, Equatable, CustomDebugStringConvertible {
+    /// Formatters for the CLDR root locale (`und`).
+    public static let root = LocaleFormats(validatedTag: "und", localeInfo: .root)
+
+    /// The canonical BCP-47 tag used by these formatters (`"und"` when initialized with an empty or invalid tag).
+    public let tag: String
+    private let localeInfo: LocaleInfo
+
+    /// Formatters for the BCP-47 locale tag `tag`, falling back to the root locale (`und`) if
+    /// `tag` is empty or invalid.
+    public init(_ tag: String) {
+        if let normalized = Self.validatedBCP47Tag(tag) {
+            self.tag = normalized
+            self.localeInfo = normalized == "und" ? .root : LocaleInfo(normalized)
+        } else {
+            self.tag = "und"
+            self.localeInfo = .root
+        }
+    }
+
+    private init(validatedTag: String, localeInfo: LocaleInfo) {
+        self.tag = validatedTag
+        self.localeInfo = localeInfo
+    }
+
+    public var debugDescription: String {
+        "LocaleFormats(locale: \"\(tag)\")"
+    }
+
+    /// The CLDR cardinal plural category for `count` in this locale.
+    public func plural(_ count: Int) -> PluralCategory {
+        PluralCategory.select(count: count, locale: localeInfo)
+    }
+
+    /// The CLDR cardinal plural category for unsigned `count` in this locale.
+    public func plural(_ count: UInt64) -> PluralCategory {
+        PluralCategory.select(count: count, locale: localeInfo)
+    }
+
+    /// `n` with this locale's digits and grouping (`1,234`, `1.234`, `१,२३४`).
+    public func integer(_ n: Int64) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: tag)
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = 0
+        return formatter.string(from: NSNumber(value: n)) ?? String(n)
+    }
+
+    /// `n` rounded half away from zero to at most `maxFraction` fraction digits in this locale,
+    /// with trailing fractional zeros dropped (`1.5`, `1,5`).
+    public func decimal(_ n: Double, maxFraction: Int = 2) -> String {
+        if n.isNaN { return "NaN" }
+        guard n.isFinite else { return n.sign == .minus ? "-inf" : "inf" }
+        let digits = max(0, maxFraction)
+        let raw = n == 0 ? "0" : String(n)
+        guard var dec = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")) else {
+            return raw
+        }
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &dec, digits, .plain)
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: tag)
+        formatter.numberStyle = .decimal
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = digits
+        return formatter.string(from: NSDecimalNumber(decimal: rounded)) ?? raw
+    }
+
+    /// `items` joined as this locale's long conjunction list (`a, b, and c`, `a, b und c`).
+    public func list(_ items: [String]) -> String {
+        if items.isEmpty { return "" }
+        return items.formatted(.list(type: .and).locale(Locale(identifier: tag)))
+    }
+
+    /// `items` joined as this locale's long disjunction list (`a, b, or c`, `a, b oder c`).
+    public func listOr(_ items: [String]) -> String {
+        if items.isEmpty { return "" }
+        return items.formatted(.list(type: .or).locale(Locale(identifier: tag)))
+    }
+
+    private static func isASCIIAlpha(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+    }
+
+    private static func isASCIIDigit(_ b: UInt8) -> Bool {
+        b >= 0x30 && b <= 0x39
+    }
+
+    private static func isASCIIAlnum(_ b: UInt8) -> Bool {
+        isASCIIAlpha(b) || isASCIIDigit(b)
+    }
+
+    private static func validatedBCP47Tag(_ raw: String) -> String? {
+        guard !raw.isEmpty else { return nil }
+        let subtags = raw.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "-" || $0 == "_" })
+        guard let first = subtags.first, !first.isEmpty else { return nil }
+
+        // Language subtag: 2-3 or 5-8 ASCII letters ("und" is 3 letters).
+        let firstBytes = first.utf8
+        guard (firstBytes.count == 2 || firstBytes.count == 3 || (5...8).contains(firstBytes.count)),
+              firstBytes.allSatisfy(isASCIIAlpha) else {
+            return nil
+        }
+
+        enum Stage { case script, region, variant, ext, privateUse }
+        var stage: Stage = .script
+        var needExtValue = false
+
+        for sub in subtags.dropFirst() {
+            let bytes = sub.utf8
+            guard !bytes.isEmpty, bytes.allSatisfy(isASCIIAlnum) else { return nil }
+            let count = bytes.count
+
+            if stage == .privateUse {
+                guard (1...8).contains(count) else { return nil }
+                needExtValue = false
+                continue
+            }
+
+            if count == 1 {
+                guard !needExtValue else { return nil }
+                let singleton = bytes[bytes.startIndex]
+                if singleton == 0x78 || singleton == 0x58 { // 'x' / 'X'
+                    stage = .privateUse
+                } else {
+                    stage = .ext
+                }
+                needExtValue = true
+                continue
+            }
+
+            if stage == .ext {
+                guard (2...8).contains(count) else { return nil }
+                needExtValue = false
+                continue
+            }
+
+            if stage == .script, count == 4, bytes.allSatisfy(isASCIIAlpha) {
+                stage = .region
+                continue
+            }
+            if (stage == .script || stage == .region),
+               ((count == 2 && bytes.allSatisfy(isASCIIAlpha)) || (count == 3 && bytes.allSatisfy(isASCIIDigit)))
+            {
+                stage = .variant
+                continue
+            }
+            if (5...8).contains(count) || (count == 4 && isASCIIDigit(bytes[bytes.startIndex])) {
+                stage = .variant
+                continue
+            }
+            return nil
+        }
+
+        if needExtValue {
+            return nil
+        }
+        return subtags.map(String.init).joined(separator: "-")
     }
 }
 
@@ -518,7 +794,7 @@ public final class Messages: @unchecked Sendable, Equatable {
         }
     }
 
-    /// Returns the message for key index `key`, or `nil` when absent or unloaded.
+    /// Returns the message for key index `key`, or `nil` when absent, unloaded, or out of range.
     public func get(_ key: Int) -> String? {
         guard key >= 0 else { return nil }
         let snapshot: ([UInt8], [UInt8])? = lock.withLock {
@@ -528,8 +804,10 @@ public final class Messages: @unchecked Sendable, Equatable {
             return nil
         }
         guard let (utf8, spans) = snapshot else { return nil }
-        let at = key * 8
-        guard at + 8 <= spans.count else { return nil }
+        let (at, mulOverflow) = key.multipliedReportingOverflow(by: 8)
+        guard !mulOverflow else { return nil }
+        let (end, addOverflow) = at.addingReportingOverflow(8)
+        guard !addOverflow, end <= spans.count else { return nil }
         let start = UInt32(spans[at])
             | (UInt32(spans[at + 1]) << 8)
             | (UInt32(spans[at + 2]) << 16)
@@ -541,9 +819,20 @@ public final class Messages: @unchecked Sendable, Equatable {
             | (UInt32(spans[at + 5]) << 8)
             | (UInt32(spans[at + 6]) << 16)
             | (UInt32(spans[at + 7]) << 24)
-        let s = Int(start)
-        let e = s + Int(len)
-        guard s >= 0, e <= utf8.count else { return nil }
+        let (textEnd, endOverflow) = start.addingReportingOverflow(len)
+        guard !endOverflow,
+              let s = Int(exactly: start),
+              let e = Int(exactly: textEnd),
+              s >= 0,
+              e <= utf8.count else {
+            return nil
+        }
+        if s > 0 && s < utf8.count && (utf8[s] & 0xC0) == 0x80 {
+            return nil
+        }
+        if e < utf8.count && (utf8[e] & 0xC0) == 0x80 {
+            return nil
+        }
         return String(decoding: utf8[s..<e], as: UTF8.self)
     }
 
@@ -599,7 +888,7 @@ public struct Catalog: Sendable, Equatable {
         locales: [LocaleInfo],
         messages: [Messages]
     ) {
-        self.locale = locales.first ?? LocaleInfo("en")
+        self.locale = locales.first ?? .root
         self.entries = [:]
         self.keys = keys
         self.plurals = plurals
@@ -640,6 +929,24 @@ public struct Catalog: Sendable, Equatable {
             message: { dict[$0] as? String },
             isolate: isolate
         )
+        target.setIfAbsent(text: text, spans: spans)
+    }
+
+    /// Fills a locale the build left for run time (`Messages.later()`) from the blob the build
+    /// wrote for it (`I18nCodegen.generateLater`: `<id>.txt` and `<id>.spans`), with nothing to
+    /// parse. The blob must come from the same build as the program: its span table has one entry
+    /// per key (`keys.count * 8` bytes), and one of another length is refused. A locale that is
+    /// already present is left as it is.
+    public func loadBlob(locale: Int, text: String, spans: [UInt8]) throws {
+        guard locale >= 0 && locale < messages.count else {
+            throw I18nError.unknownLocale(locale)
+        }
+        let target = messages[locale]
+        if target.present() { return }
+        let (expectedBytes, overflow) = keys.count.multipliedReportingOverflow(by: 8)
+        if overflow || spans.count != expectedBytes {
+            throw I18nError.invalidSpanTable(bytes: spans.count, keys: keys.count)
+        }
         target.setIfAbsent(text: text, spans: spans)
     }
 
@@ -787,10 +1094,11 @@ public struct I18n: Sendable {
         self.currentIndex = order.firstIndex(of: self.currentLocale.tag) ?? 0
     }
 
-    /// Initializes a translator over a multi-locale blob `Catalog`, starting at locale index 0.
+    /// Initializes a translator over a multi-locale blob `Catalog`, starting at locale index 0
+    /// (falling back to the CLDR root locale `und` when the catalog lists no locales).
     public init(catalog: Catalog) {
         self.catalog = catalog
-        let first = catalog.locales.first ?? LocaleInfo("en")
+        let first = catalog.locales.first ?? .root
         self.currentLocale = first
         self.fallbackLocale = first
         self.catalogs = [:]
@@ -809,11 +1117,17 @@ public struct I18n: Sendable {
         currentIndex
     }
 
-    /// Returns `LocaleInfo` for the current locale.
+    /// Returns `LocaleInfo` for the current locale, falling back to the first locale or root (`und`).
     public func info() -> LocaleInfo {
         let all = locales
         if currentIndex >= 0 && currentIndex < all.count {
             return all[currentIndex]
+        }
+        if let first = all.first {
+            return first
+        }
+        if catalog != nil {
+            return .root
         }
         return currentLocale
     }
@@ -897,38 +1211,38 @@ public struct I18n: Sendable {
         return negotiateLocale(requested: preferred, available: Array(catalogs.keys), default: fallbackLocale.tag)
     }
 
+    private func activeFormats() -> LocaleFormats {
+        if let catalog {
+            if currentIndex >= 0 && currentIndex < catalog.locales.count {
+                return LocaleFormats(catalog.locales[currentIndex].tag)
+            }
+            if let first = catalog.locales.first {
+                return LocaleFormats(first.tag)
+            }
+            return .root
+        }
+        return LocaleFormats(currentLocale.tag)
+    }
+
     /// Formats `n` with the current locale's digits and grouping (`1,234`, `1.234`).
     public func integer(_ n: Int64) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: currentLocale.tag)
-        formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = 0
-        return formatter.string(from: NSNumber(value: n)) ?? String(n)
+        activeFormats().integer(n)
     }
 
     /// Formats `n` rounded half away from zero to at most `maxFraction` fraction digits
     /// using the shortest round-trip decimal representation of `n`.
     public func decimal(_ n: Double, maxFraction: Int = 2) -> String {
-        guard n.isFinite else { return String(n) }
-        let digits = max(0, maxFraction)
-        let raw = n == 0 ? "0" : String(n)
-        guard var dec = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")) else {
-            return raw
-        }
-        var rounded = Decimal()
-        NSDecimalRound(&rounded, &dec, digits, .plain)
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: currentLocale.tag)
-        formatter.numberStyle = .decimal
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = digits
-        return formatter.string(from: NSDecimalNumber(decimal: rounded)) ?? raw
+        activeFormats().decimal(n, maxFraction: maxFraction)
     }
 
     /// Formats `items` as the current locale's long conjunction list (`a, b, and c`).
     public func list(_ items: [String]) -> String {
-        if items.isEmpty { return "" }
-        return items.formatted(.list(type: .and).locale(Locale(identifier: currentLocale.tag)))
+        activeFormats().list(items)
+    }
+
+    /// Formats `items` as the current locale's long disjunction list (`a, b, or c`, `a, b oder c`).
+    public func listOr(_ items: [String]) -> String {
+        activeFormats().listOr(items)
     }
 
     /// Formats `n` in compact notation (`1.2K`, `3.4M`, `5.6B`, `1.2T`) using the current locale's decimal separator.
@@ -956,7 +1270,12 @@ public struct I18n: Sendable {
 
     /// Returns the CLDR cardinal plural category for `count` in the current locale.
     public func pluralCategory(for count: Int) -> PluralCategory {
-        PluralCategory.select(count: count, locale: currentLocale)
+        activeFormats().plural(count)
+    }
+
+    /// Returns the CLDR cardinal plural category for unsigned `count` in the current locale.
+    public func pluralCategory(for count: UInt64) -> PluralCategory {
+        activeFormats().plural(count)
     }
 
     /// Strongly-typed message lookup using a generated `I18nKey`.
@@ -1170,6 +1489,11 @@ public struct I18nKey: Sendable, Hashable, Codable, RawRepresentable {
         self.index = index
     }
 
+    public init(index: Int) {
+        self.rawValue = ""
+        self.index = index
+    }
+
     /// Resolves `name` in sorted `keys`, trapping if missing.
     public static func named(_ keys: [String], _ name: String) -> I18nKey {
         guard let idx = Catalog.find(keys, name: name) else {
@@ -1215,6 +1539,11 @@ public struct I18nPluralKey: Sendable, Hashable, Codable, RawRepresentable {
 
     public init(rawValue: String, index: Int) {
         self.rawValue = rawValue
+        self.index = index
+    }
+
+    public init(index: Int) {
+        self.rawValue = ""
         self.index = index
     }
 

@@ -510,6 +510,27 @@ final class WasmHighlightsModule: @unchecked Sendable {
 
     func copyFrom(_ other: WasmHighlightsModule) {
         self.mem = other.mem
+        copyGlobals(from: other)
+    }
+
+    /// Sets this module to carry on from `other`'s state: its globals and its memory below
+    /// `prefixBytes` (the first page). Memory above `prefixBytes` belongs to each call's own
+    /// input/records scratch space and is preserved without copying `other`'s buffer.
+    func resumeFrom(_ other: WasmHighlightsModule, prefixBytes: Int) {
+        if self.mem.count < prefixBytes {
+            self.mem.append(contentsOf: repeatElement(0 as UInt8, count: prefixBytes - self.mem.count))
+        }
+        self.mem.withUnsafeMutableBytes { dst in
+            other.mem.withUnsafeBytes { src in
+                guard let dstBase = dst.baseAddress, let srcBase = src.baseAddress else { return }
+                let count = min(prefixBytes, min(dst.count, src.count))
+                dstBase.copyMemory(from: srcBase, byteCount: count)
+            }
+        }
+        copyGlobals(from: other)
+    }
+
+    private func copyGlobals(from other: WasmHighlightsModule) {
         self.g0 = other.g0
         self.g1 = other.g1
         self.g2 = other.g2

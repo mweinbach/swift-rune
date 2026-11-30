@@ -75,20 +75,38 @@ public enum I18nCodegenError: Error, Sendable, Equatable, CustomStringConvertibl
     }
 }
 
+/// Prebuilt UTF-8 text blob and little-endian `(start, len)` span table for one locale
+/// (`<id>.txt` and `<id>.spans`), loadable at run time via `Catalog.loadBlob(locale:text:spans:)`.
+public struct I18nLocaleBlob: Sendable, Equatable {
+    public var text: String
+    public var spans: [UInt8]
+
+    public init(text: String, spans: [UInt8]) {
+        self.text = text
+        self.spans = spans
+    }
+}
+
 /// Output of `I18nCodegen.compile(...)`.
 public struct I18nCodegenResult: Sendable, Equatable {
     public var keys: [String]
     public var plurals: [String]
     public var locales: [I18nManifestLocale]
     public var messagesByLocale: [String: [String: String]]
+    public var blobsByLocale: [String: I18nLocaleBlob]
     public var diagnostics: [I18nCodegenDiagnostic]
     public var swiftSource: String
+    public var deferNonSourceLocales: Bool
 }
 
 /// Build-time / CLI catalog validator and Swift source code generator (ports `rune-i18n::codegen`).
 public enum I18nCodegen {
     /// Reads `locales.json` and `<layer>/<id>.json` from `directory`, validates schemas and
-    /// placeholders across locales, and writes deterministic Swift source code to `outputFile`.
+    /// placeholders across locales, writes each locale's blob (`<id>.txt` and `<id>.spans`) into
+    /// `i18n/` beside `outputFile`, and writes deterministic Swift source code to `outputFile`.
+    ///
+    /// A web/WASI build keeps only the source locale's messages in the generated source and defers
+    /// non-source locales to run time (`Messages.later()`), as `generateLater` does on any target.
     @discardableResult
     public static func generate(
         from directory: URL,
@@ -96,28 +114,83 @@ public enum I18nCodegen {
         enumName: String = "I18nKeys",
         strict: Bool = false
     ) throws -> I18nCodegenResult {
-        let result = try compile(from: directory, enumName: enumName, strict: strict)
+        #if os(WASI) || arch(wasm32)
+        let deferOthers = true
+        #else
+        let deferOthers = false
+        #endif
+        return try writeOutputs(
+            from: directory,
+            to: outputFile,
+            enumName: enumName,
+            strict: strict,
+            later: deferOthers
+        )
+    }
+
+    /// As `generate(from:to:enumName:strict:)`, with only the source locale's messages embedded
+    /// in the generated source on every target: every other locale comes at run time, from its
+    /// prebuilt blob in `<outputDir>/i18n/` (`<id>.txt` and `<id>.spans` via `Catalog.loadBlob`)
+    /// or from JSON (`Catalog.loadJSON`).
+    @discardableResult
+    public static func generateLater(
+        from directory: URL,
+        to outputFile: URL,
+        enumName: String = "I18nKeys",
+        strict: Bool = false
+    ) throws -> I18nCodegenResult {
+        try writeOutputs(
+            from: directory,
+            to: outputFile,
+            enumName: enumName,
+            strict: strict,
+            later: true
+        )
+    }
+
+    private static func writeOutputs(
+        from directory: URL,
+        to outputFile: URL,
+        enumName: String,
+        strict: Bool,
+        later: Bool
+    ) throws -> I18nCodegenResult {
+        let result = try compile(from: directory, enumName: enumName, strict: strict, later: later)
         let parent = outputFile.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let blobsDir = parent.appendingPathComponent("i18n", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        for locale in result.locales {
+            if let blob = result.blobsByLocale[locale.id] {
+                try writeAtomically(Data(blob.text.utf8), to: blobsDir.appendingPathComponent("\(locale.id).txt"))
+                try writeAtomically(Data(blob.spans), to: blobsDir.appendingPathComponent("\(locale.id).spans"))
+            }
+        }
+        try writeAtomically(Data(result.swiftSource.utf8), to: outputFile)
+        return result
+    }
+
+    private static func writeAtomically(_ data: Data, to destination: URL) throws {
+        let parent = destination.deletingLastPathComponent()
         #if os(WASI)
         // Stage beside the destination so a single preopened directory covers the rename.
         let staged = parent.appendingPathComponent(".rune-i18n-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: staged) }
-        try Data(result.swiftSource.utf8).write(to: staged, options: .withoutOverwriting)
-        guard rename(staged.path, outputFile.path) == 0 else {
+        try data.write(to: staged, options: .withoutOverwriting)
+        guard rename(staged.path, destination.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         #else
-        try Data(result.swiftSource.utf8).write(to: outputFile, options: .atomic)
+        _ = parent
+        try data.write(to: destination, options: .atomic)
         #endif
-        return result
     }
 
     /// Reads `locales.json` and `<layer>/<id>.json` from `directory` and returns the compiled result.
     public static func compile(
         from directory: URL,
         enumName: String = "I18nKeys",
-        strict: Bool = false
+        strict: Bool = false,
+        later: Bool = false
     ) throws -> I18nCodegenResult {
         let manifestURL = directory.appendingPathComponent("locales.json")
         let manifestObj = try readJSONObject(at: manifestURL)
@@ -147,7 +220,13 @@ public enum I18nCodegen {
         }
 
         let manifest = I18nManifest(layers: layers, locales: locales)
-        return try compile(manifest: manifest, messagesByLocale: mergedByLocale, enumName: enumName, strict: strict)
+        return try compile(
+            manifest: manifest,
+            messagesByLocale: mergedByLocale,
+            enumName: enumName,
+            strict: strict,
+            later: later
+        )
     }
 
     /// Validates an in-memory manifest and per-locale flat message maps, and generates Swift source.
@@ -155,7 +234,8 @@ public enum I18nCodegen {
         manifest: I18nManifest,
         messagesByLocale: [String: [String: String]],
         enumName: String = "I18nKeys",
-        strict: Bool = false
+        strict: Bool = false,
+        later: Bool = false
     ) throws -> I18nCodegenResult {
         guard !manifest.locales.isEmpty else {
             throw I18nCodegenError.emptyLocales
@@ -176,7 +256,7 @@ public enum I18nCodegen {
                 return String(key.dropLast(".other".count))
             }
             .filter { sourceMessages["\($0).one"] != nil }
-            .sorted()
+            .sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
 
         let pluralSet = Set(plurals)
         let pluralSuffixes = Set(PluralCategory.allCases.map(\.rawValue))
@@ -194,7 +274,7 @@ public enum I18nCodegen {
                 }
             }
         }
-        let keys = keySet.sorted()
+        let keys = keySet.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
 
         let diagnostics = validateConsistency(
             locales: manifest.locales,
@@ -210,12 +290,24 @@ public enum I18nCodegen {
             }
         }
 
+        var blobsByLocale: [String: I18nLocaleBlob] = [:]
+        for locale in manifest.locales {
+            let map = messagesByLocale[locale.id] ?? [:]
+            let isolate: ((String) -> String?)? = (locale.rtl && !sourceLocale.rtl)
+                ? { key in sourceMessages[key] }
+                : nil
+            let (text, spans) = Catalog.blob(keys: keys, message: { map[$0] }, isolate: isolate)
+            blobsByLocale[locale.id] = I18nLocaleBlob(text: text, spans: spans)
+        }
+
         let swiftSource = generateSwiftSource(
             enumName: enumName,
             keys: keys,
             plurals: plurals,
             locales: manifest.locales,
-            messagesByLocale: messagesByLocale
+            messagesByLocale: messagesByLocale,
+            blobsByLocale: blobsByLocale,
+            later: later
         )
 
         return I18nCodegenResult(
@@ -223,8 +315,10 @@ public enum I18nCodegen {
             plurals: plurals,
             locales: manifest.locales,
             messagesByLocale: messagesByLocale,
+            blobsByLocale: blobsByLocale,
             diagnostics: diagnostics,
-            swiftSource: swiftSource
+            swiftSource: swiftSource,
+            deferNonSourceLocales: later
         )
     }
 
@@ -294,7 +388,9 @@ public enum I18nCodegen {
         keys: [String],
         plurals: [String],
         locales: [I18nManifestLocale],
-        messagesByLocale: [String: [String: String]]
+        messagesByLocale: [String: [String: String]],
+        blobsByLocale: [String: I18nLocaleBlob],
+        later: Bool
     ) -> String {
         let sourceLocale = locales[0]
         let sourceMap = messagesByLocale[sourceLocale.id] ?? [:]
@@ -338,9 +434,55 @@ public enum I18nCodegen {
         lines.append("    ]")
 
         lines.append("")
+        lines.append("    public static let pluralForms: [[UInt32]] = [")
+        for base in plurals {
+            let forms = PluralCategory.allCases.map { category -> String in
+                let fullKey = "\(base).\(category.rawValue)"
+                if let idx = Catalog.find(keys, name: fullKey) {
+                    return String(idx)
+                }
+                return "UInt32.max"
+            }
+            lines.append("        [\(forms.joined(separator: ", "))],")
+        }
+        lines.append("    ]")
+
+        lines.append("")
+        lines.append("    public static let allLocales: [LocaleInfo] = [")
+        for locale in locales {
+            lines.append("        LocaleInfo(id: \(swiftStringLiteral(locale.id)), tag: \(swiftStringLiteral(locale.tag)), label: \(swiftStringLiteral(locale.label)), rtl: \(locale.rtl)),")
+        }
+        lines.append("    ]")
+
+        lines.append("")
+        lines.append("    public static func makeCatalog() -> Catalog {")
+        lines.append("        Catalog(")
+        lines.append("            keys: allKeys,")
+        lines.append("            plurals: allPlurals,")
+        lines.append("            pluralForms: pluralForms,")
+        lines.append("            locales: allLocales,")
+        lines.append("            messages: [")
+        for (index, locale) in locales.enumerated() {
+            if later && index > 0 {
+                lines.append("                Messages.later(),")
+            } else {
+                let blob = blobsByLocale[locale.id] ?? I18nLocaleBlob(text: "", spans: [])
+                let spansLiteral = blob.spans.map(String.init).joined(separator: ", ")
+                lines.append("                Messages(text: \(swiftStringLiteral(blob.text)), spans: [\(spansLiteral)]),")
+            }
+        }
+        lines.append("            ]")
+        lines.append("        )")
+        lines.append("    }")
+
+        lines.append("")
         lines.append("    public static func makeCatalogs() -> [Catalog] {")
         lines.append("        [")
-        for locale in locales {
+        for (index, locale) in locales.enumerated() {
+            if later && index > 0 {
+                lines.append("            Catalog(locale: LocaleInfo(id: \(swiftStringLiteral(locale.id)), tag: \(swiftStringLiteral(locale.tag)), label: \(swiftStringLiteral(locale.label)), rtl: \(locale.rtl)), entries: [:]),")
+                continue
+            }
             let map = messagesByLocale[locale.id] ?? [:]
             let isolateRTL = locale.rtl && !sourceLocale.rtl
             lines.append("            Catalog(locale: LocaleInfo(id: \(swiftStringLiteral(locale.id)), tag: \(swiftStringLiteral(locale.tag)), label: \(swiftStringLiteral(locale.label)), rtl: \(locale.rtl)), entries: [")
