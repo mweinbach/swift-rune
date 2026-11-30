@@ -287,7 +287,10 @@ let package = Package(
         ),
         .target(
             name: "RuneI18n",
-            path: "Sources/RuneI18n"
+            path: "Sources/RuneI18n",
+            linkerSettings: [
+                .linkedLibrary("advapi32", .when(platforms: [.windows])),
+            ]
         ),
         .target(
             name: "Rune",
