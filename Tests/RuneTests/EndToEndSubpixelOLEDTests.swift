@@ -287,7 +287,7 @@ struct EndToEndSubpixelOLEDTests {
         }
     }
 
-    @Test("Multi-glyph cached LCD DesktopOutlineTile matches between Metal GPU outline_tile and CPU OutlineMaskFiller")
+    @Test("Multi-glyph cached LCD DesktopOutlineTile matches across Metal, OpenGL, and CPU OutlineMaskFiller")
     @MainActor func multiGlyphCachedLCDTileMatchesMetalAndCPU() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { return }
         let renderer = try MetalRenderer(device: device)
@@ -346,7 +346,21 @@ struct EndToEndSubpixelOLEDTests {
             for i in 0..<gpu.count {
                 maxDiff = max(maxDiff, abs(Int(gpu[i]) - Int(cpu[i])))
             }
-            #expect(maxDiff <= 2, "Multi-glyph LCD tile GPU vs CPU maxDiff=\(maxDiff) for \(layout)/\(filter)")
+            #expect(maxDiff <= 2, "Multi-glyph LCD tile Metal vs CPU maxDiff=\(maxDiff) for \(layout)/\(filter)")
+
+            #if (os(macOS) || os(Linux) || os(Windows)) && canImport(CRuneOffscreenGL)
+            try withTestGLTarget { gl, capture in
+                let support = gl.prepareOutlineText(lcd: true)
+                if support.outlines && support.lcd {
+                    let glPixels = try capture(frame.width, frame.height) { try gl.draw(frame) }.rgba
+                    var glCpuDiff = 0
+                    for i in 0..<glPixels.count {
+                        glCpuDiff = max(glCpuDiff, abs(Int(glPixels[i]) - Int(cpu[i])))
+                    }
+                    #expect(glCpuDiff <= 2, "Multi-glyph LCD tile OpenGL vs CPU maxDiff=\(glCpuDiff) for \(layout)/\(filter)")
+                }
+            }
+            #endif
         }
     }
 
@@ -561,5 +575,136 @@ struct EndToEndSubpixelOLEDTests {
         let pxRetina = try renderer.renderOffscreen(fRetina).rgba
         #expect(chromaticStats(pxRetina).maxDiff == 0)
     }
+
+    @Test("RuneMacView wires textDisplayPolicy, displayRenderingInfo, and CLI overrides")
+    @MainActor func runeMacViewPropagatesDisplayPolicyAndInfo() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let explicitPolicy = TextDisplayPolicy(subpixelLayout: .bgr, panel: .lcd, lcdFilter: .light5)
+        let explicitDisplay = DisplayRenderingInfo(
+            scale: 1.0,
+            subpixelLayout: .bgr,
+            panelTechnology: .lcd,
+            osClearTypeEnabled: true
+        )
+        let app = App<Int>(title: "MacViewPolicy", size: Vec2(120, 60), state: 0) { _, _ in
+            text("Policy")
+        }
+            .textDisplayPolicy(explicitPolicy)
+            .displayRenderingInfo(explicitDisplay)
+
+        let view = try RuneMacView(app: app)
+        #expect(view.runtime.textDisplayPolicy == explicitPolicy)
+        #expect(view.runtime.displayRenderingInfo == explicitDisplay)
+
+        let cliArgs = ToolingArgs.parse(["--display-panel", "qd-oled", "--subpixel-layout", "none", "--lcd-filter", "fir5"])
+        let cliView = try RuneMacView(app: app, parsed: cliArgs)
+        #expect(cliView.runtime.textDisplayPolicy.panel == .qdOled)
+        #expect(cliView.runtime.textDisplayPolicy.subpixelLayout == .none)
+        #expect(cliView.runtime.textDisplayPolicy.lcdFilter == .fir5)
+        #expect(cliView.runtime.displayRenderingInfo == explicitDisplay)
+    }
     #endif
+
+    @Test("AppWindowSpec.textDisplayPolicy propagates through TypedHostedWindowEntry.createRuntime")
+    func appWindowSpecPropagatesTextDisplayPolicy() throws {
+        let basePolicy = TextDisplayPolicy(subpixelLayout: .rgb, panel: .lcd, lcdFilter: .box3)
+        let overridePolicy = TextDisplayPolicy(subpixelLayout: .bgr, panel: .qdOled, lcdFilter: .light5)
+
+        let app = App<Int>(title: "WindowSpecPolicy", size: Vec2(200, 100), state: 0) { _, _ in
+            text("Hello")
+        }.textDisplayPolicy(basePolicy)
+
+        // Inherited from App
+        let inheritedSpec = AppWindowSpec(app: app)
+        let inheritedEntry = TypedHostedWindowEntry(spec: inheritedSpec, handle: WindowHandle(title: "Inherited"), secondary: false)
+        let inheritedRt = try #require(inheritedEntry.createRuntime(pixelScale: 1, systemDark: true, reducedMotion: false, waker: Waker()) as? Runtime<Int>)
+        #expect(inheritedRt.textDisplayPolicy == basePolicy)
+
+        // Overridden directly on AppWindowSpec (must win over App.configureRuntime!)
+        let overriddenSpec = AppWindowSpec(app: app).textDisplayPolicy(overridePolicy)
+        let overriddenEntry = TypedHostedWindowEntry(spec: overriddenSpec, handle: WindowHandle(title: "Overridden"), secondary: false)
+        let overriddenRt = try #require(overriddenEntry.createRuntime(pixelScale: 1, systemDark: true, reducedMotion: false, waker: Waker()) as? Runtime<Int>)
+        #expect(overriddenRt.textDisplayPolicy == overridePolicy)
+
+        // Constructed from plain AppSpec without App builder
+        let plainSpec = AppWindowSpec(key: "plain", app: app.intoSpec()).textDisplayPolicy(overridePolicy)
+        let plainEntry = TypedHostedWindowEntry(spec: plainSpec, handle: WindowHandle(title: "Plain"), secondary: false)
+        let plainRt = try #require(plainEntry.createRuntime(pixelScale: 1, systemDark: true, reducedMotion: false, waker: Waker()) as? Runtime<Int>)
+        #expect(plainRt.textDisplayPolicy == overridePolicy)
+    }
+
+    @Test("Desktop mask cache discriminator separates headless default from 1x Flat and ClearType-off displays")
+    @MainActor func desktopCacheKeysDoNotCollideBetweenHeadlessAndFlatOrClearTypeOff() throws {
+        let runtime = Runtime<Int>(state: 0, viewport: Vec2(96, 44), pixelScale: 1) { _, _ in
+            el().wFull().hFull().center().child(
+                text("Hg").font(TextStyle(size: 20).smoothing(.windfoilRgb)).color(.black)
+            )
+        }
+        runtime.clearColor = .white
+        runtime.srgbBlend = true
+        runtime.syncTextDisplayContext()
+
+        let headlessCtx = runtime.textSystem.displayContext
+        let headlessDisc = headlessCtx.desktopMaskKeyDiscriminator(for: .windfoilRgb)
+
+        let flatDisplay = DisplayRenderingInfo(scale: 1.0, subpixelLayout: .none, panelTechnology: .unknown)
+        #expect(runtime.setDisplayRenderingInfo(flatDisplay))
+        let flatCtx = runtime.textSystem.displayContext
+        let flatDisc = flatCtx.desktopMaskKeyDiscriminator(for: .windfoilRgb)
+
+        let ctOffDisplay = DisplayRenderingInfo(
+            scale: 1.0,
+            subpixelLayout: .rgb,
+            panelTechnology: .unknown,
+            osClearTypeEnabled: false
+        )
+        #expect(runtime.setDisplayRenderingInfo(ctOffDisplay))
+        let ctOffCtx = runtime.textSystem.displayContext
+        let ctOffDisc = ctOffCtx.desktopMaskKeyDiscriminator(for: .windfoilRgb)
+
+        // All three share the same profile.cacheKeyBits (1), proving why subpixelMode must also be keyed!
+        #expect(headlessCtx.profile.cacheKeyBits == flatCtx.profile.cacheKeyBits)
+        #expect(headlessCtx.profile.cacheKeyBits == ctOffCtx.profile.cacheKeyBits)
+        #expect(headlessDisc.subpixelMode == DisplaySubpixelLayout.rgb.rawValue)
+        #expect(flatDisc.subpixelMode == DisplaySubpixelLayout.none.rawValue)
+        #expect(ctOffDisc.subpixelMode == DisplaySubpixelLayout.none.rawValue)
+        #expect(headlessDisc != flatDisc)
+        #expect(headlessDisc != ctOffDisc)
+
+        #if os(macOS)
+        if let device = MTLCreateSystemDefaultDevice() {
+            let renderer = try MetalRenderer(device: device)
+            if renderer.renderEngine.outlineSupport(format: .bgra8Unorm, lcd: true).lcd {
+                #expect(runtime.setDisplayRenderingInfo(nil))
+                let headlessPx = try renderer.renderOffscreen(renderer.frame(runtime, at: 0)).rgba
+                #expect(chromaticStats(headlessPx).colored > 6)
+
+                #expect(runtime.setDisplayRenderingInfo(flatDisplay))
+                let flatPx = try renderer.renderOffscreen(renderer.frame(runtime, at: 0.05)).rgba
+                #expect(chromaticStats(flatPx).maxDiff == 0)
+
+                #expect(runtime.setDisplayRenderingInfo(ctOffDisplay))
+                let ctOffPx = try renderer.renderOffscreen(renderer.frame(runtime, at: 0.10)).rgba
+                #expect(chromaticStats(ctOffPx).maxDiff == 0)
+            }
+        }
+        #endif
+    }
+
+    @Test("Default 2x Runtime preserves frame-0 layout cache and prepareText copies display policy without cache wipe")
+    func default2xRuntimePreservesFrame0CacheAndPrepareText() {
+        let rt = Runtime<Int>(state: 0, viewport: Vec2(160, 120)) { _, _ in
+            text("already mounted").key("original")
+        }
+        rt.textDisplayPolicy = .oled
+        rt.clearColor = .white
+        _ = rt.frame(at: 0)
+        let mounted = rt.textSystem.layoutKeys()
+        #expect(mounted.contains { $0.authText == "already mounted" })
+
+        let added = rt.prepareText({ _, _ in text("prepared offscreen text") }, size: rt.viewport)
+        #expect(added > 0)
+        #expect(mounted.isSubset(of: rt.textSystem.layoutKeys()))
+        #expect(rt.textSystem.layoutKeys().contains { $0.authText == "prepared offscreen text" })
+    }
 }

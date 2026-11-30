@@ -642,6 +642,7 @@ public final class Runtime<State> {
             }
             scene.pixelScale = pixelScale
             if pixelScale != oldValue {
+                syncTextDisplayContext()
                 needsCommit = true
                 commitWhyPending |= CommitWhy.relayout
                 stateUnchangedSinceBuild = false
@@ -770,6 +771,13 @@ public final class Runtime<State> {
         syncTextDisplayContext()
         dirtyCommit(at: currentTime)
         return true
+    }
+
+    internal func copyTextDisplayConfiguration(from source: Runtime<State>) {
+        srgbBlend = source.srgbBlend
+        clearColor = source.clearColor
+        displayRenderingInfo = source.displayRenderingInfo
+        textDisplayPolicy = source.textDisplayPolicy
     }
 
     private static func textDisplayEnvironment() -> [String: String] {
@@ -1783,6 +1791,7 @@ public final class Runtime<State> {
             VideoHeadless.reset()
             HeadlessClock.set(0.0)
         }
+        syncTextDisplayContext()
     }
 
     /// Creates the layout and scene state without initializing process-wide window services.
@@ -2732,6 +2741,7 @@ public final class Runtime<State> {
         // Clear the wake before poll, input, or layout can sample a published value.
         // Any subsequent publication remains pending for the next frame.
         let liveWoke = liveLane.take()
+        syncTextDisplayContext()
         if textSystem.followWindowFontFamilies() {
             invalidateFontFamilyLayout(at: now)
         }

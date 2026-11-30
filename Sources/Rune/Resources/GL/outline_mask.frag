@@ -19,10 +19,8 @@ float mask_coverage(vec2 pixel) {
     for (uint i = 0u; i < count; ++i) {
         uint shape = record, hint = uint(vBorder.y);
         float scale = vRadii.z, radius = vBorder.z;
-        bool slug = mode == 1u;
-        bool horiz3 = (mode == 3u || mode == 5u || mode == 6u);
-        bool vert3 = (mode == 7u || mode == 8u || mode == 9u);
-        vec2 local = vec2(p.x / (horiz3 ? 3.0 : 1.0), -p.y / (vert3 ? 3.0 : 1.0));
+        uint gmode = mode;
+        vec2 local;
         if (tile) {
             uint offset = record + 1u + 3u * i;
             vec4 rect = vec4(outline_texel(offset));
@@ -31,25 +29,33 @@ float mask_coverage(vec2 pixel) {
             uvec4 glyph = outline_texel(offset + 2u);
             shape = glyph.x;
             hint = glyph.y;
-            slug = glyph.z == 1u;
-            local = vec2(p.x - transform.x, transform.y - p.y);
+            gmode = glyph.z;
+            bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
+            bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
+            local = vec2((p.x - transform.x) / (horiz3 ? 3.0 : 1.0),
+                         (transform.y - p.y) / (vert3 ? 3.0 : 1.0));
             scale = transform.z;
             radius = transform.w;
+        } else {
+            bool horiz3 = (gmode == 3u || gmode == 5u || gmode == 6u);
+            bool vert3 = (gmode == 7u || gmode == 8u || gmode == 9u);
+            local = vec2(p.x / (horiz3 ? 3.0 : 1.0), -p.y / (vert3 ? 3.0 : 1.0));
         }
+        bool slug = gmode == 1u;
         float coverage;
 #ifdef RUNE_UNIT_WINFOIL
-        if (mode == 5u || mode == 6u) {
-            coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, false, mode == 5u ? 1u : 2u);
-        } else if (mode == 8u || mode == 9u) {
-            coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, true, mode == 8u ? 1u : 2u);
+        if (gmode == 5u || gmode == 6u) {
+            coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, false, gmode == 5u ? 1u : 2u);
+        } else if (gmode == 8u || gmode == 9u) {
+            coverage = outline_fir_sample(shape, 0u, local, 1.0, 0.0, 0.5, true, gmode == 8u ? 1u : 2u);
         } else {
             coverage = outline_coverage(shape, 0u, local, 1.0, 0.0, 0.5, 0.5);
         }
 #else
-        if (!tile && (mode == 5u || mode == 6u)) {
-            coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, false, mode == 5u ? 1u : 2u);
-        } else if (!tile && (mode == 8u || mode == 9u)) {
-            coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, true, mode == 8u ? 1u : 2u);
+        if (gmode == 5u || gmode == 6u) {
+            coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, false, gmode == 5u ? 1u : 2u);
+        } else if (gmode == 8u || gmode == 9u) {
+            coverage = outline_fir_sample(shape, hint, local, scale, radius, 0.5, true, gmode == 8u ? 1u : 2u);
         } else {
             coverage = slug ? outline_slug(shape, hint, local, scale, radius, 0.5)
                             : outline_coverage(shape, hint, local, scale, radius, 0.5, 0.5);

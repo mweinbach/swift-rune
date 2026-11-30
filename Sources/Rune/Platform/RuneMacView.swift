@@ -93,7 +93,13 @@ public final class RuneMacView<State>: NSView {
         rt.recordEvents = false
         rt.urlOpener.headless = false
         rt.srgbBlend = appBuilder.srgbBlendEnabled
-        rt.fontSmoothing = appBuilder.fontSmoothingMode
+        rt.fontSmoothing = parsed.fontSmoothing ?? appBuilder.fontSmoothingMode
+        rt.textDisplayPolicy = parsed.applyingTextDisplayOverrides(to: appBuilder.textDisplayPolicyValue)
+        if let explicitDisplay = appBuilder.displayRenderingInfoValue {
+            _ = rt.setDisplayRenderingInfo(explicitDisplay)
+        } else if let initialScreen = NSScreen.main {
+            _ = rt.setDisplayRenderingInfo(DesktopDisplays.renderingInfo(forScreen: initialScreen))
+        }
         rt.poll = appBuilder.pollHook
         rt.onFocus = appBuilder.onFocusHook
         rt.onModifiers = appBuilder.onModifiersHook
@@ -140,7 +146,8 @@ public final class RuneMacView<State>: NSView {
             vsync: appBuilder.vsyncEnabled,
             frameLatency: UInt8(clamping: appBuilder.frameLatencyValue ?? 2),
             resizeAnchor: appBuilder.resizeAnchorValue,
-            acceptsFirstMouseFlag: appBuilder.macosWindowValue.acceptsFirstMouse ?? false
+            acceptsFirstMouseFlag: appBuilder.macosWindowValue.acceptsFirstMouse ?? false,
+            followScreenDisplayInfo: appBuilder.displayRenderingInfoValue == nil
         )
         host.autoresizingMask = [.width, .height]
 

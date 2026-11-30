@@ -114,6 +114,7 @@ extension TypedHostedWindowEntry: DesktopWindowFactory {
         app.minSize = source.minSize
         app.dark = source.dark
         app.srgbBlendEnabled = source.srgbBlend
+        app.textDisplayPolicyValue = spec.textDisplayPolicy
         app.scenes = source.scenes
         app.sceneOrder = source.sceneOrder
         app.fontData = source.fonts

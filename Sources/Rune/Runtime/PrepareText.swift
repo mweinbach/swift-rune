@@ -121,14 +121,15 @@ extension Runtime {
 
     @discardableResult
     internal func prepareText(_ view: @escaping ViewFn, size: Vec2) -> Int {
-        textSystem.prepareLayouts {
+        syncTextDisplayContext()
+        return textSystem.prepareLayouts {
             // A normal measurement expands virtual rows and computes the same width-dependent
             // text layouts. The retained tree, memo, layout reads and waker belong to this pass.
             let scratch = Runtime(state: state, viewport: size, pixelScale: pixelScale,
                                   systemDark: systemDark, reducedMotion: reducedMotion,
                                   textSystem: textSystem, waker: Waker(), onKey: nil,
                                   runtimeId: runtimeId, view: view)
-            scratch.srgbBlend = srgbBlend
+            scratch.copyTextDisplayConfiguration(from: self)
             scratch.cxSettings = cxSettings
             scratch.windowFocused = windowFocused
             scratch.layoutSeen.rects = layoutSeen.rects

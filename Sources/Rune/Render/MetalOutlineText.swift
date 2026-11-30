@@ -121,7 +121,11 @@ internal final class MetalOutlineText {
         if let existing = dummyTexture { return existing }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Uint, width: 1, height: 1, mipmapped: false)
         desc.usage = .shaderRead
+        #if os(macOS)
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        #else
         desc.storageMode = .shared
+        #endif
         guard let tex = device.makeTexture(descriptor: desc) else {
             throw MetalRenderer.RendererError.textureAllocationFailed(resource: "Glyph outlines stand-in", width: 1, height: 1)
         }

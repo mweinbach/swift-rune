@@ -450,6 +450,23 @@ internal struct ResolvedTextContext: Sendable, Equatable, Hashable {
         return 0
     }
 
+    /// Cache discriminator separating headless default (`display == nil`) from 1× flat /
+    /// ClearType-off displays that share identical `profile.cacheKeyBits` while changing
+    /// `effectiveSubpixel(for:)` or `effectiveLcdFilter`.
+    struct DesktopMaskKeyDiscriminator: Equatable, Hashable, Sendable {
+        let profileBits: UInt16
+        let subpixelMode: UInt8
+        let lcdFilterMode: UInt8
+    }
+
+    func desktopMaskKeyDiscriminator(for smoothing: FontSmoothing) -> DesktopMaskKeyDiscriminator {
+        DesktopMaskKeyDiscriminator(
+            profileBits: profile.cacheKeyBits,
+            subpixelMode: effectiveSubpixel(for: smoothing, dualSourceSupported: true).rawValue,
+            lcdFilterMode: effectiveLcdFilter.rawValue
+        )
+    }
+
     /// Whether a change from `other` alters cached glyph rasterization/shaping.
     func rasterizationDiffers(from other: ResolvedTextContext) -> Bool {
         profile != other.profile
