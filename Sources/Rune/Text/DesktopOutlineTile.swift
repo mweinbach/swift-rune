@@ -10,34 +10,46 @@ final class DesktopOutlineTile: @unchecked Sendable {
 
     let generation: UInt64
     let components: [Component]
-    /// Subpixel packing factor along X (`3` for packed horizontal LCD tiles, `1` otherwise).
+    /// Subpixel packing factor along X (`3` for packed horizontal LCD / 2D subpixel tiles, `1` otherwise).
     let horizontalScale: Int
     /// Subpixel packing factor along Y (`3` for packed vertical LCD tiles, `1` otherwise).
     let verticalScale: Int
+    /// 2D subpixel geometry parameters for modes `10...12` (`.none` for grayscale and 1D LCD modes).
+    let subpixel2D: OutlineSubpixel2D
     private let lock = NSLock()
     private var rowBounds: [Range<Int>: Range<Int>] = [:]
 
-    /// Whether any component requests LCD subpixel coverage (`2`, `3`, or `5...9`).
+    /// Whether any component requests LCD or 2D subpixel coverage (`2`, `3`, or `5...12`).
     var hasLCD: Bool {
         components.contains { Self.isLCDCoverage($0.fill.coverage) }
     }
 
+    /// Whether any component requests 2D geometry-aware subpixel coverage (`10...12`).
+    var has2DSubpixel: Bool {
+        components.contains { Self.is2DSubpixelCoverage($0.fill.coverage) }
+    }
+
     static func isLCDCoverage(_ coverage: UInt32) -> Bool {
-        coverage == 2 || coverage == 3 || (coverage >= 5 && coverage <= 9)
+        coverage == 2 || coverage == 3 || (coverage >= 5 && coverage <= 12)
     }
 
     static func isHorizontalLCDCoverage(_ coverage: UInt32) -> Bool {
-        coverage == 3 || coverage == 5 || coverage == 6
+        coverage == 3 || coverage == 5 || coverage == 6 || (coverage >= 10 && coverage <= 12)
     }
 
     static func isVerticalLCDCoverage(_ coverage: UInt32) -> Bool {
         coverage == 7 || coverage == 8 || coverage == 9
     }
 
+    static func is2DSubpixelCoverage(_ coverage: UInt32) -> Bool {
+        coverage >= 10 && coverage <= 12
+    }
+
     init?(group: TextOutlineGroup, width: Int, height: Int) {
         generation = group.generation
         horizontalScale = 1
         verticalScale = 1
+        subpixel2D = .none
         components = group.glyphs.compactMap { glyph in
             let b = glyph.rect
             let x = max(0, Int(floorf(b.x))), y = max(0, Int(floorf(b.y)))
@@ -51,11 +63,19 @@ final class DesktopOutlineTile: @unchecked Sendable {
         if components.isEmpty { return nil }
     }
 
-    /// Builds a 3×-packed LCD tile (`3*logicalWidth × logicalHeight` for horizontal modes `3, 5, 6`,
-    /// or `logicalWidth × 3*logicalHeight` for vertical modes `7, 8, 9`) from a logical-space group.
-    /// Automatically expands each component's logical crop by the FIR padding (`+1 px` on the
-    /// subpixel axis for 5-tap FIR modes `5, 6, 8, 9`) clamped to `[0, logicalWidth] × [0, logicalHeight]`.
-    init?(group: TextOutlineGroup, logicalWidth: Int, logicalHeight: Int, lcdCoverage: UInt32) {
+    /// Builds a 3×-packed LCD tile (`3*logicalWidth × logicalHeight` for horizontal modes `3, 5, 6`
+    /// and 2D subpixel modes `10, 11, 12`, or `logicalWidth × 3*logicalHeight` for vertical modes
+    /// `7, 8, 9`) from a logical-space group. Automatically expands each component's logical crop
+    /// by `GlyphOutline.firPadding(forCoverage:)` (`+1 px` on the subpixel axis for 5-tap FIR modes
+    /// `5, 6, 8, 9` and `+1 px` on both axes for 2D subpixel modes `10, 11, 12`) clamped to
+    /// `[0, logicalWidth] × [0, logicalHeight]`.
+    init?(
+        group: TextOutlineGroup,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        lcdCoverage: UInt32,
+        subpixel2D: OutlineSubpixel2D = .none
+    ) {
         let horiz = Self.isHorizontalLCDCoverage(lcdCoverage)
         let vert = Self.isVerticalLCDCoverage(lcdCoverage)
         guard horiz || vert, logicalWidth > 0, logicalHeight > 0 else { return nil }
@@ -66,9 +86,11 @@ final class DesktopOutlineTile: @unchecked Sendable {
         let padY = Int(pad.padY)
         let packedWidth = logicalWidth * sx
         let packedHeight = logicalHeight * sy
+        let resolvedSubpixel2D = Self.is2DSubpixelCoverage(lcdCoverage) ? subpixel2D : .none
         generation = group.generation
         horizontalScale = sx
         verticalScale = sy
+        self.subpixel2D = resolvedSubpixel2D
         components = group.glyphs.compactMap { glyph in
             let b = glyph.rect
             let lx0 = max(0, Int(floorf(b.x)) - padX)
@@ -83,7 +105,7 @@ final class DesktopOutlineTile: @unchecked Sendable {
             let g = glyph.outline
             let packedPen = SIMD2(g.pen.x * Float(sx) - Float(x), g.pen.y * Float(sy) - Float(y))
             let fill = OutlineFillParams(record: g.record, hint: g.hint, scale: g.scale, radius: g.radius,
-                pen: packedPen, coverage: lcdCoverage)
+                pen: packedPen, coverage: lcdCoverage, subpixel2D: resolvedSubpixel2D)
             return Component(rect: SIMD4(x, y, right - x, bottom - y), fill: fill)
         }
         if components.isEmpty { return nil }

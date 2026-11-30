@@ -214,6 +214,26 @@ public enum OutlineCover {
         }
     }
 
+    /// Returns whether `coverage` selects one of the 2D geometry-aware subpixel modes (`10, 11, 12`).
+    @inline(__always)
+    public static func is2DSubpixelCoverage(_ coverage: UInt32) -> Bool {
+        coverage >= 10 && coverage <= 12
+    }
+
+    /// 2-tier wedding-cake filter parameters `(w0, scale0, w1, scale1)` for 2D subpixel defringing
+    /// modes `11` (`fir5`, smooth) and `12` (`light5`, crisp), or `nil` for single-tier mode `10`.
+    @inline(__always)
+    public static func subpixel2DTiers(forCoverage coverage: UInt32) -> (w0: Float, scale0: Float, w1: Float, scale1: Float)? {
+        switch coverage {
+        case 11:
+            return (w0: 0.55, scale0: 0.65, w1: 0.45, scale1: 1.35)
+        case 12:
+            return (w0: 0.65, scale0: 0.70, w1: 0.35, scale1: 1.30)
+        default:
+            return nil
+        }
+    }
+
     /// Closed-form box-filtered coverage in `[0, 1]` at `local` (rest px from pen, y up).
     public static func coverage(
         store: OutlineStore,
@@ -273,6 +293,91 @@ public enum OutlineCover {
         let cP2 = coverage(store: store, record: record, hint: hint, local: local + axis * 2, scale: scale, radius: r, halfWidthX: hx, halfHeightY: hy, slug: false)
         let sum = weights.w2 * (cM2 + cP2) + weights.w1 * (cM1 + cP1) + weights.w0 * c0
         return min(1.0, max(0.0, sum))
+    }
+
+    /// Evaluates one channel (`0 = R, 1 = G, 2 = B`) of 2D geometry-aware subpixel coverage at
+    /// logical pixel center `local` (rest px from pen, y up) for modes `10` (box), `11` (2-tier
+    /// smooth `fir5`), and `12` (2-tier crisp `light5`).
+    ///
+    /// Matches Metal/OpenGL/CPU Boot `outline_glyph` and CPU `OutlineMaskFiller` bit-for-bit:
+    /// - `pxStep = 2.0 * hw` (`= 1.0 / z`)
+    /// - `sampleLocal = (local.x + ox * pxStep, local.y - oy * pxStep)`
+    /// - `rx = max(ch.z, 0.05) * pxStep`, `ry = max(ch.w, 0.05) * pxStep`
+    ///
+    /// Pass `checkerboardParityFlip: true` only for direct screen-space PenTile evaluation on odd
+    /// `(px + py) & 1` pixels; cached R8 atlas fills (`10, 11, 12`) keep `false`.
+    public static func subpixel2DCoverage(
+        store: OutlineStore,
+        record: UInt32,
+        hint: UInt32 = 0,
+        local: SIMD2<Float>,
+        scale: Float,
+        radius r: Float = 0,
+        halfWidth hw: Float = 0.5,
+        coverage mode: UInt32,
+        subpixel2D: OutlineSubpixel2D,
+        channel: Int,
+        checkerboardParityFlip: Bool = false
+    ) -> Float {
+        let ch = subpixel2D.channel(channel)
+        let s = subpixel2D.clampedStrength
+        let pxStep = 2.0 * hw
+        var ox = ch.x * s
+        if checkerboardParityFlip {
+            ox = -ox
+        }
+        let oy = ch.y * s
+        let sampleLocal = SIMD2<Float>(local.x + ox * pxStep, local.y - oy * pxStep)
+        let rx = max(ch.z, 0.05) * pxStep
+        let ry = max(ch.w, 0.05) * pxStep
+        guard let tiers = subpixel2DTiers(forCoverage: mode) else {
+            return coverage(
+                store: store, record: record, hint: hint, local: sampleLocal,
+                scale: scale, radius: r, halfWidthX: rx, halfHeightY: ry, slug: false
+            )
+        }
+        let c0 = coverage(
+            store: store, record: record, hint: hint, local: sampleLocal,
+            scale: scale, radius: r, halfWidthX: rx * tiers.scale0, halfHeightY: ry * tiers.scale0, slug: false
+        )
+        let c1 = coverage(
+            store: store, record: record, hint: hint, local: sampleLocal,
+            scale: scale, radius: r, halfWidthX: rx * tiers.scale1, halfHeightY: ry * tiers.scale1, slug: false
+        )
+        return min(1.0, max(0.0, tiers.w0 * c0 + tiers.w1 * c1))
+    }
+
+    /// Evaluates all three `(R, G, B)` channels of 2D geometry-aware subpixel coverage at
+    /// logical pixel center `local` (rest px from pen, y up).
+    public static func subpixel2DCoverageRGB(
+        store: OutlineStore,
+        record: UInt32,
+        hint: UInt32 = 0,
+        local: SIMD2<Float>,
+        scale: Float,
+        radius r: Float = 0,
+        halfWidth hw: Float = 0.5,
+        coverage mode: UInt32,
+        subpixel2D: OutlineSubpixel2D,
+        checkerboardParityFlip: Bool = false
+    ) -> SIMD3<Float> {
+        SIMD3<Float>(
+            subpixel2DCoverage(
+                store: store, record: record, hint: hint, local: local, scale: scale, radius: r,
+                halfWidth: hw, coverage: mode, subpixel2D: subpixel2D, channel: 0,
+                checkerboardParityFlip: checkerboardParityFlip
+            ),
+            subpixel2DCoverage(
+                store: store, record: record, hint: hint, local: local, scale: scale, radius: r,
+                halfWidth: hw, coverage: mode, subpixel2D: subpixel2D, channel: 1,
+                checkerboardParityFlip: checkerboardParityFlip
+            ),
+            subpixel2DCoverage(
+                store: store, record: record, hint: hint, local: local, scale: scale, radius: r,
+                halfWidth: hw, coverage: mode, subpixel2D: subpixel2D, channel: 2,
+                checkerboardParityFlip: checkerboardParityFlip
+            )
+        )
     }
 
     static func coverage(store: OutlineStore, record: UInt32, hint: UInt32, local: SIMD2<Float>,
@@ -407,6 +512,57 @@ public enum OutlineCover {
 
 // MARK: - Atlas Fill Residency & CPU Mask Rasterizer (atlas_fill, outline/fill, fill_bench)
 
+/// Per-channel 2D subpixel centroid offsets and anisotropic filter radii for non-stripe
+/// panel geometries (PenTile RGGB diamond, QD-OLED triangular, S-Stripe, Large-Blue RGB,
+/// WOLED RWBG/RGWB, and custom 2D arrangements).
+///
+/// Each channel packs `(offsetX, offsetY, filterRadiusX, filterRadiusY)` in logical pixel units:
+/// - `+offsetX`: screen right (`+X` in outline coordinates)
+/// - `+offsetY`: screen down (`-Y` in outline coordinates)
+/// - `filterRadiusX`, `filterRadiusY`: reconstruction half-extents (clamped `>= 0.05`;
+///   `0.5` is a standard 1-px box).
+public struct OutlineSubpixel2D: Sendable, Equatable, Hashable {
+    public var red: SIMD4<Float>
+    public var green: SIMD4<Float>
+    public var blue: SIMD4<Float>
+    public var strength: Float
+
+    public static let none = OutlineSubpixel2D(
+        red: SIMD4<Float>(0, 0, 0.5, 0.5),
+        green: SIMD4<Float>(0, 0, 0.5, 0.5),
+        blue: SIMD4<Float>(0, 0, 0.5, 0.5),
+        strength: 0
+    )
+
+    public init(
+        red: SIMD4<Float> = SIMD4<Float>(0, 0, 0.5, 0.5),
+        green: SIMD4<Float> = SIMD4<Float>(0, 0, 0.5, 0.5),
+        blue: SIMD4<Float> = SIMD4<Float>(0, 0, 0.5, 0.5),
+        strength: Float = 1.0
+    ) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.strength = strength.isFinite ? min(1.0, max(0.0, strength)) : 0.0
+    }
+
+    /// Clamped subpixel offset strength in `[0, 1]`.
+    @inline(__always)
+    public var clampedStrength: Float {
+        strength.isFinite ? min(1.0, max(0.0, strength)) : 0.0
+    }
+
+    /// Returns `(offsetX, offsetY, filterRadiusX, filterRadiusY)` for `0 = R, 1 = G, 2 = B`.
+    @inline(__always)
+    public func channel(_ index: Int) -> SIMD4<Float> {
+        switch index {
+        case 0: return red
+        case 1: return green
+        default: return blue
+        }
+    }
+}
+
 /// One mask the renderer or CPU fills (`rune::text::atlas_fill::Fill`).
 public struct OutlineFillParams: Sendable, Equatable {
     public var record: UInt32
@@ -415,6 +571,7 @@ public struct OutlineFillParams: Sendable, Equatable {
     public var radius: Float
     public var pen: SIMD2<Float>
     public var coverage: UInt32
+    public var subpixel2D: OutlineSubpixel2D
 
     public init(
         record: UInt32,
@@ -422,7 +579,8 @@ public struct OutlineFillParams: Sendable, Equatable {
         scale: Float,
         radius: Float = 0,
         pen: SIMD2<Float>,
-        coverage: UInt32 = 0
+        coverage: UInt32 = 0,
+        subpixel2D: OutlineSubpixel2D = .none
     ) {
         self.record = record
         self.hint = hint
@@ -430,6 +588,7 @@ public struct OutlineFillParams: Sendable, Equatable {
         self.radius = radius
         self.pen = pen
         self.coverage = coverage
+        self.subpixel2D = subpixel2D
     }
 }
 
@@ -568,6 +727,10 @@ public enum OutlineMaskFiller {
                 fir = OutlineCover.firWeights(forCoverage: coverage)
                 firHorizontal = false; firVertical = true
                 rowStartOffset = -2; rowExtra = 4; colStartOffset = 0; colExtra = 0
+            case 10, 11, 12:
+                across = 3.0; down = 1.0; hx = hw; hy = hw
+                fir = nil; firHorizontal = false; firVertical = false
+                rowStartOffset = 0; rowExtra = 0; colStartOffset = 0; colExtra = 0
             default:
                 // Modes 0 (Windfoil box), 1 (Slug software box fallback), 2 (direct subpixel R8 fallback).
                 across = 1.0; down = 1.0; hx = hw; hy = hw
@@ -579,6 +742,8 @@ public enum OutlineMaskFiller {
 
     private struct RowTable {
         var coverage: UInt32 = 0
+        var hx: Float = 0.5
+        var hy: Float = 0.5
         var starts: [Int] = []
         var rows: [RowPiece] = []
         var byMin: [Int] = []
@@ -586,6 +751,40 @@ public enum OutlineMaskFiller {
         var tails: [Float] = []
         var ly: [Float] = []
         var pieceCount: Int = 0
+    }
+
+    private struct RowTable2DKey: Hashable {
+        var lyOffsetBits: UInt32
+        var hxBits: UInt32
+        var hyBits: UInt32
+    }
+
+    private struct Channel2DPlan {
+        var offsetX: Float
+        var tableIndex0: Int
+        var tableIndex1: Int
+        var weight0: Float
+        var weight1: Float
+    }
+
+    private struct RowTableSet2D {
+        var record: UInt32 = 0
+        var hint: UInt32 = 0
+        var scaleBits: UInt32 = 0
+        var radiusBits: UInt32 = 0
+        var coverage: UInt32 = 0
+        var subpixel2D: OutlineSubpixel2D = .none
+        var height: Int = 0
+        var penYBits: UInt32 = 0
+        var tileRow0: Int = 0
+        var tables: [RowTable] = []
+        var channels: [Channel2DPlan] = []
+        var pieceCount: Int = 0
+    }
+
+    @inline(__always)
+    private static func floorDiv3(_ x: Int) -> Int {
+        x >= 0 ? (x / 3) : -((-x + 2) / 3)
     }
 
     /// Fills a single `w x h` R8 mask at `(atX, atY)` on its atlas page.
@@ -599,11 +798,24 @@ public enum OutlineMaskFiller {
     ) -> [UInt8] {
         guard w > 0 && h > 0 else { return [] }
         if fill.coverage == 4 {
-            return fillTile(store: store, record: fill.record, width: w, height: h)
+            return fillTile(store: store, record: fill.record, width: w, height: h, subpixel2D: fill.subpixel2D)
+        }
+        if OutlineCover.is2DSubpixelCoverage(fill.coverage) {
+            var census: OutlineFillCensus? = nil
+            return fillMask2D(
+                OutlineF4.self,
+                store: store,
+                fill: fill,
+                tileCol0: 0,
+                tileRow0: 0,
+                width: w,
+                height: h,
+                census: &census
+            )
         }
         var table = RowTable()
         var census: OutlineFillCensus? = nil
-        buildRows(OutlineF4.self, store: store, fill: fill, atY: atY, height: h, into: &table)
+        buildRows(OutlineF4.self, store: store, fill: fill, atY: Int(atY), height: h, into: &table)
         var out: [UInt8] = []
         fillTexels(
             OutlineF4.self,
@@ -619,9 +831,43 @@ public enum OutlineMaskFiller {
         return out
     }
 
+    private static func fillMask2D<L: OutlineCoverageLanes>(
+        _ lanes: L.Type,
+        store: OutlineStore,
+        fill: OutlineFillParams,
+        tileCol0: Int,
+        tileRow0: Int,
+        width w: UInt32,
+        height h: UInt32,
+        census: inout OutlineFillCensus?
+    ) -> [UInt8] {
+        guard w > 0 && h > 0 else { return [] }
+        var set = RowTableSet2D()
+        buildRows2D(lanes, store: store, fill: fill, tileRow0: tileRow0, height: h, into: &set)
+        var out: [UInt8] = []
+        out.reserveCapacity(Int(w) * Int(h))
+        fillTexels2D(
+            lanes,
+            set: set,
+            penX: fill.pen.x,
+            tileCol0: tileCol0,
+            width: w,
+            height: h,
+            out: &out,
+            census: &census
+        )
+        return out
+    }
+
     /// Composite the same byte-rounded source coverage as native text rasterization.
     /// The GPU reads this ordered list from the same immutable outline snapshot.
-    private static func fillTile(store: OutlineStore, record: UInt32, width: UInt32, height: UInt32) -> [UInt8] {
+    private static func fillTile(
+        store: OutlineStore,
+        record: UInt32,
+        width: UInt32,
+        height: UInt32,
+        subpixel2D: OutlineSubpixel2D = .none
+    ) -> [UInt8] {
         var pixels = [UInt8](repeating: 0, count: Int(width) * Int(height))
         let count = store.texel(record).x
         guard count <= 64 else { return pixels }
@@ -629,11 +875,36 @@ public enum OutlineMaskFiller {
             let base = record &+ 1 &+ 3 * i
             let r = store.texel(base), p = store.texel(base &+ 1), g = store.texel(base &+ 2)
             guard r.x < width, r.y < height, r.z > 0, r.w > 0,
-                  r.z <= width - r.x, r.w <= height - r.y, g.z != 4, g.z <= 9 else { continue }
-            let pen = SIMD2(Float(bitPattern: p.x) - Float(r.x), Float(bitPattern: p.y) - Float(r.y))
-            let part = OutlineFillParams(record: g.x, hint: g.y, scale: Float(bitPattern: p.z),
-                                         radius: Float(bitPattern: p.w), pen: pen, coverage: g.z)
-            let mask = fillMask(store: store, fill: part, atX: 0, atY: 0, width: r.z, height: r.w)
+                  r.z <= width - r.x, r.w <= height - r.y, g.z != 4, g.z <= 12 else { continue }
+            let mask: [UInt8]
+            if OutlineCover.is2DSubpixelCoverage(g.z) {
+                let tilePen = SIMD2(Float(bitPattern: p.x), Float(bitPattern: p.y))
+                let part = OutlineFillParams(
+                    record: g.x,
+                    hint: g.y,
+                    scale: Float(bitPattern: p.z),
+                    radius: Float(bitPattern: p.w),
+                    pen: tilePen,
+                    coverage: g.z,
+                    subpixel2D: subpixel2D
+                )
+                var census: OutlineFillCensus? = nil
+                mask = fillMask2D(
+                    OutlineF4.self,
+                    store: store,
+                    fill: part,
+                    tileCol0: Int(r.x),
+                    tileRow0: Int(r.y),
+                    width: r.z,
+                    height: r.w,
+                    census: &census
+                )
+            } else {
+                let pen = SIMD2(Float(bitPattern: p.x) - Float(r.x), Float(bitPattern: p.y) - Float(r.y))
+                let part = OutlineFillParams(record: g.x, hint: g.y, scale: Float(bitPattern: p.z),
+                                             radius: Float(bitPattern: p.w), pen: pen, coverage: g.z)
+                mask = fillMask(store: store, fill: part, atX: 0, atY: 0, width: r.z, height: r.w)
+            }
             for row in 0..<Int(r.w) {
                 let src = row * Int(r.z)
                 let dst = (Int(r.y) + row) * Int(width) + Int(r.x)
@@ -650,9 +921,23 @@ public enum OutlineMaskFiller {
     /// paint the full mask. A fringe query builds a single row at its original pen.
     static func hasInk(store: OutlineStore, fill: OutlineFillParams, columns: Range<Int>, row: Int) -> Bool {
         guard !columns.isEmpty else { return false }
+        if OutlineCover.is2DSubpixelCoverage(fill.coverage) {
+            var census: OutlineFillCensus? = nil
+            let out = fillMask2D(
+                OutlineF4.self,
+                store: store,
+                fill: fill,
+                tileCol0: columns.lowerBound,
+                tileRow0: row,
+                width: UInt32(columns.count),
+                height: 1,
+                census: &census
+            )
+            return out.contains(where: { $0 != 0 })
+        }
         var rows = RowTable(), out: [UInt8] = []
         var census: OutlineFillCensus?
-        buildRows(OutlineF4.self, store: store, fill: fill, atY: UInt32(row), height: 1,
+        buildRows(OutlineF4.self, store: store, fill: fill, atY: row, height: 1,
                   absolutePenY: fill.pen.y, into: &rows)
         fillTexels(OutlineF4.self, table: rows, coverage: fill.coverage, penX: fill.pen.x, atX: UInt32(columns.lowerBound),
                    width: UInt32(columns.count), height: 1, absolutePenX: fill.pen.x, out: &out, census: &census)
@@ -670,6 +955,7 @@ public enum OutlineMaskFiller {
     public static func shareRows(_ fills: [QueuedOutlineFill]) -> [[UInt32]] {
         struct Key: Hashable {
             var r, h, s, rad, c, ht, py: UInt32
+            var subpixel2D: OutlineSubpixel2D
         }
         var groups: [[UInt32]] = []
         var index: [Key: Int] = Dictionary(minimumCapacity: fills.count)
@@ -682,7 +968,8 @@ public enum OutlineMaskFiller {
                 rad: f.radius.bitPattern,
                 c: f.coverage,
                 ht: q.rect[3],
-                py: f.pen.y.bitPattern
+                py: f.pen.y.bitPattern,
+                subpixel2D: OutlineCover.is2DSubpixelCoverage(f.coverage) ? f.subpixel2D : .none
             )
             let gi: Int
             if let existing = index[k] {
@@ -708,6 +995,8 @@ public enum OutlineMaskFiller {
     ) {
         var table = RowTable()
         var hasRows = false
+        var table2D = RowTableSet2D()
+        var hasRows2D = false
         for (idx, fillIndex) in group.enumerated() {
             let q = fills[Int(fillIndex)]
             // A native tile can refer to multiple outlines or clip one outline to a cell.
@@ -724,6 +1013,40 @@ public enum OutlineMaskFiller {
                 outs[idx].removeAll(keepingCapacity: true)
                 continue
             }
+            if OutlineCover.is2DSubpixelCoverage(q.fill.coverage) {
+                let f = q.fill
+                let same2D = hasRows2D
+                    && table2D.record == f.record
+                    && table2D.hint == f.hint
+                    && table2D.scaleBits == f.scale.bitPattern
+                    && table2D.radiusBits == f.radius.bitPattern
+                    && table2D.coverage == f.coverage
+                    && table2D.subpixel2D == f.subpixel2D
+                    && table2D.height == Int(h)
+                    && table2D.penYBits == f.pen.y.bitPattern
+                    && table2D.tileRow0 == 0
+                if !same2D {
+                    buildRows2D(lanes, store: store, fill: f, tileRow0: 0, height: h, into: &table2D)
+                    hasRows2D = true
+                    if var c = census {
+                        c.pieces += UInt64(table2D.pieceCount)
+                        c.rowSets += 1
+                        census = c
+                    }
+                }
+                outs[idx].removeAll(keepingCapacity: true)
+                fillTexels2D(
+                    lanes,
+                    set: table2D,
+                    penX: f.pen.x,
+                    tileCol0: 0,
+                    width: w,
+                    height: h,
+                    out: &outs[idx],
+                    census: &census
+                )
+                continue
+            }
             let spec = CoverageSpec(q.fill.coverage)
             let penY = Float(y) + q.fill.pen.y
             let expectedRows = Int(h) + spec.rowExtra
@@ -733,7 +1056,7 @@ public enum OutlineMaskFiller {
                 return ly == table.ly[row]
             }
             if !same {
-                buildRows(lanes, store: store, fill: q.fill, atY: y, height: h, into: &table)
+                buildRows(lanes, store: store, fill: q.fill, atY: Int(y), height: h, into: &table)
                 hasRows = true
                 if var c = census {
                     c.pieces += UInt64(table.pieceCount)
@@ -756,13 +1079,102 @@ public enum OutlineMaskFiller {
         }
     }
 
+    private static func buildRows2D<L: OutlineCoverageLanes>(
+        _: L.Type,
+        store: OutlineStore,
+        fill: OutlineFillParams,
+        tileRow0: Int,
+        height h: UInt32,
+        into set: inout RowTableSet2D
+    ) {
+        let sub = fill.subpixel2D
+        let s = sub.clampedStrength
+        let tiers = OutlineCover.subpixel2DTiers(forCoverage: fill.coverage)
+
+        var keyToIndex: [RowTable2DKey: Int] = [:]
+        var tables: [RowTable] = []
+        var channels: [Channel2DPlan] = []
+        channels.reserveCapacity(3)
+
+        func tableIndex(offsetY: Float, hx: Float, hy: Float) -> Int {
+            let oy = offsetY == 0 ? 0 : offsetY
+            let key = RowTable2DKey(lyOffsetBits: oy.bitPattern, hxBits: hx.bitPattern, hyBits: hy.bitPattern)
+            if let existing = keyToIndex[key] {
+                return existing
+            }
+            let idx = tables.count
+            keyToIndex[key] = idx
+            var table = RowTable()
+            buildRows(
+                L.self,
+                store: store,
+                fill: fill,
+                atY: tileRow0,
+                height: h,
+                absolutePenY: fill.pen.y,
+                customHx: hx,
+                customHy: hy,
+                lyOffset: -oy,
+                into: &table
+            )
+            tables.append(table)
+            return idx
+        }
+
+        for chIdx in 0..<3 {
+            let ch = sub.channel(chIdx)
+            let ox = ch.x * s
+            let oy = ch.y * s
+            let rx = max(ch.z, 0.05)
+            let ry = max(ch.w, 0.05)
+            if let tiers {
+                let t0 = tableIndex(offsetY: oy, hx: rx * tiers.scale0, hy: ry * tiers.scale0)
+                let t1 = tableIndex(offsetY: oy, hx: rx * tiers.scale1, hy: ry * tiers.scale1)
+                channels.append(Channel2DPlan(
+                    offsetX: ox,
+                    tableIndex0: t0,
+                    tableIndex1: t1,
+                    weight0: tiers.w0,
+                    weight1: tiers.w1
+                ))
+            } else {
+                let t0 = tableIndex(offsetY: oy, hx: rx, hy: ry)
+                channels.append(Channel2DPlan(
+                    offsetX: ox,
+                    tableIndex0: t0,
+                    tableIndex1: -1,
+                    weight0: 1.0,
+                    weight1: 0.0
+                ))
+            }
+        }
+
+        var totalPieces = 0
+        for t in tables { totalPieces += t.pieceCount }
+        set.record = fill.record
+        set.hint = fill.hint
+        set.scaleBits = fill.scale.bitPattern
+        set.radiusBits = fill.radius.bitPattern
+        set.coverage = fill.coverage
+        set.subpixel2D = sub
+        set.height = Int(h)
+        set.penYBits = fill.pen.y.bitPattern
+        set.tileRow0 = tileRow0
+        set.tables = tables
+        set.channels = channels
+        set.pieceCount = totalPieces
+    }
+
     private static func buildRows<L: OutlineCoverageLanes>(
         _: L.Type,
         store: OutlineStore,
         fill: OutlineFillParams,
-        atY: UInt32,
+        atY: Int,
         height h: UInt32,
         absolutePenY: Float? = nil,
+        customHx: Float? = nil,
+        customHy: Float? = nil,
+        lyOffset: Float = 0,
         into table: inout RowTable
     ) {
         @inline(__always) func f(_ bits: UInt32) -> Float { Float(bitPattern: bits) }
@@ -770,8 +1182,8 @@ public enum OutlineMaskFiller {
         let rec = fill.record
         let scale = fill.scale
         let r = fill.radius
-        let hx = spec.hx
-        let hyVal = spec.hy
+        let hx = customHx ?? spec.hx
+        let hyVal = customHy ?? spec.hy
         let down = spec.down
         let rowStartOffset = spec.rowStartOffset
         let rowCount = Int(h) + spec.rowExtra
@@ -804,8 +1216,9 @@ public enum OutlineMaskFiller {
         }
 
         @inline(__always) func lyOf(_ row: Int) -> Float {
-            let raw = penY - (Float(Int(atY) + rowStartOffset + row) + 0.5)
-            return down == 1.0 ? raw : (raw / down)
+            let raw = penY - (Float(atY + rowStartOffset + row) + 0.5)
+            let base = down == 1.0 ? raw : (raw / down)
+            return lyOffset == 0 ? base : (base + lyOffset)
         }
 
         func firstRow(near: Float, test: (Float, Float) -> Bool, y: Float) -> UInt32 {
@@ -817,7 +1230,7 @@ public enum OutlineMaskFiller {
 
         let firstBand = rowBands(lyOf(rowCount > 0 ? rowCount - 1 : 0)).0
         let lastBand = rowBands(lyOf(0)).1
-        let top = penY - Float(Int(atY) + rowStartOffset) - 0.5
+        let top = penY - Float(atY + rowStartOffset) - 0.5 + (lyOffset == 0 ? 0 : lyOffset * down)
 
         var pieces: [Piece] = []
         if count > 0 && rowCount > 0 {
@@ -985,6 +1398,8 @@ public enum OutlineMaskFiller {
         }
 
         table.coverage = fill.coverage
+        table.hx = hx
+        table.hy = hyVal
         table.starts = starts
         table.rows = rows
         table.byMin = byMin
@@ -1012,6 +1427,31 @@ public enum OutlineMaskFiller {
         into dst: inout [Float],
         integrals: inout UInt64
     ) -> Int {
+        let across = spec.across
+        return evalRowCoverageCore(
+            L.self,
+            table: table,
+            row: row,
+            evalWidth: evalWidth,
+            lxAt: { col in
+                let raw = Float(Int(atX) + colStartOffset + col) + 0.5 - pen
+                return across == 1.0 ? raw : (raw / across)
+            },
+            into: &dst,
+            integrals: &integrals
+        )
+    }
+
+    @inline(__always)
+    private static func evalRowCoverageCore<L: OutlineCoverageLanes>(
+        _: L.Type,
+        table: RowTable,
+        row: Int,
+        evalWidth: Int,
+        lxAt: (Int) -> Float,
+        into dst: inout [Float],
+        integrals: inout UInt64
+    ) -> Int {
         let a = table.starts[row]
         let b = table.starts[row + 1]
         let n = b - a
@@ -1020,13 +1460,8 @@ public enum OutlineMaskFiller {
             return 0
         }
 
-        let across = spec.across
-        let hxVal = spec.hx
-        let area = 4.0 * spec.hx * spec.hy
-        @inline(__always) func lxOf(_ col: Int) -> Float {
-            let raw = Float(Int(atX) + colStartOffset + col) + 0.5 - pen
-            return across == 1.0 ? raw : (raw / across)
-        }
+        let hxVal = table.hx
+        let area = 4.0 * table.hx * table.hy
 
         let zero = L.splat(0.0)
         let one = L.splat(1.0)
@@ -1046,7 +1481,7 @@ public enum OutlineMaskFiller {
             let activeLanes = min(laneN, evalWidth - c0)
             var lxs = SIMD4<Float>.zero
             for k in 0..<laneN {
-                lxs[k] = lxOf(c0 + min(k, activeLanes - 1))
+                lxs[k] = lxAt(c0 + min(k, activeLanes - 1))
             }
             let lx = L.load(lxs)
             var started = zero
@@ -1133,6 +1568,117 @@ public enum OutlineMaskFiller {
             }
         }
         return n
+    }
+
+    private static func fillTexels2D<L: OutlineCoverageLanes>(
+        _: L.Type,
+        set: RowTableSet2D,
+        penX: Float,
+        tileCol0: Int,
+        width w: UInt32,
+        height h: UInt32,
+        out: inout [UInt8],
+        census: inout OutlineFillCensus?
+    ) {
+        let widthInt = Int(w)
+        let heightInt = Int(h)
+        let baseOut = out.count
+        out.append(contentsOf: repeatElement(0, count: widthInt * heightInt))
+        guard widthInt > 0, heightInt > 0 else { return }
+
+        let penLogicalX = penX / 3.0
+        let maxColCount = (widthInt + 2) / 3
+        var buf0 = [Float](repeating: 0, count: maxColCount)
+        var buf1 = [Float](repeating: 0, count: maxColCount)
+        var totalIntegrals: UInt64 = 0
+        var totalRowPieces: UInt64 = 0
+        let colRem = ((tileCol0 % 3) + 3) % 3
+
+        for chIdx in 0..<3 {
+            let firstCol = (chIdx - colRem + 3) % 3
+            guard firstCol < widthInt else { continue }
+            let colCount = (widthInt - 1 - firstCol) / 3 + 1
+            let logicalCol0 = floorDiv3(tileCol0 + firstCol)
+            let plan = set.channels[chIdx]
+            let table0 = set.tables[plan.tableIndex0]
+            let ox = plan.offsetX
+
+            if plan.tableIndex1 < 0 {
+                for row in 0..<heightInt {
+                    if table0.starts[row + 1] == table0.starts[row] { continue }
+                    let n = evalRowCoverageCore(
+                        L.self,
+                        table: table0,
+                        row: row,
+                        evalWidth: colCount,
+                        lxAt: { k in (Float(logicalCol0 + k) + 0.5 - penLogicalX) + ox },
+                        into: &buf0,
+                        integrals: &totalIntegrals
+                    )
+                    totalRowPieces += UInt64(n)
+                    let rowBase = baseOut + row * widthInt + firstCol
+                    for k in 0..<colCount {
+                        let norm = buf0[k] * 255.0
+                        out[rowBase + k * 3] = UInt8(clamping: Int(norm.rounded(.toNearestOrEven)))
+                    }
+                }
+            } else {
+                let table1 = set.tables[plan.tableIndex1]
+                let w0 = plan.weight0
+                let w1 = plan.weight1
+                for row in 0..<heightInt {
+                    let has0 = table0.starts[row + 1] != table0.starts[row]
+                    let has1 = table1.starts[row + 1] != table1.starts[row]
+                    if !has0 && !has1 { continue }
+                    if has0 {
+                        let n0 = evalRowCoverageCore(
+                            L.self,
+                            table: table0,
+                            row: row,
+                            evalWidth: colCount,
+                            lxAt: { k in (Float(logicalCol0 + k) + 0.5 - penLogicalX) + ox },
+                            into: &buf0,
+                            integrals: &totalIntegrals
+                        )
+                        totalRowPieces += UInt64(n0)
+                    } else {
+                        for k in 0..<colCount { buf0[k] = 0 }
+                    }
+                    if has1 {
+                        let n1 = evalRowCoverageCore(
+                            L.self,
+                            table: table1,
+                            row: row,
+                            evalWidth: colCount,
+                            lxAt: { k in (Float(logicalCol0 + k) + 0.5 - penLogicalX) + ox },
+                            into: &buf1,
+                            integrals: &totalIntegrals
+                        )
+                        totalRowPieces += UInt64(n1)
+                    } else {
+                        for k in 0..<colCount { buf1[k] = 0 }
+                    }
+                    let rowBase = baseOut + row * widthInt + firstCol
+                    for k in 0..<colCount {
+                        let sum = min(1.0, max(0.0, w0 * buf0[k] + w1 * buf1[k]))
+                        let norm = sum * 255.0
+                        out[rowBase + k * 3] = UInt8(clamping: Int(norm.rounded(.toNearestOrEven)))
+                    }
+                }
+            }
+        }
+
+        if var c = census {
+            c.integrals += totalIntegrals
+            c.rowPieces += totalRowPieces
+            c.texels += UInt64(widthInt * heightInt)
+            for i in baseOut..<(baseOut + widthInt * heightInt) {
+                let byte = out[i]
+                if byte == 0 { c.clear += 1 }
+                if byte == 255 { c.solid += 1 }
+            }
+            census = c
+        }
     }
 
     private static func fillTexels<L: OutlineCoverageLanes>(

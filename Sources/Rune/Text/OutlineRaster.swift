@@ -40,6 +40,9 @@ public struct GlyphOutline: Sendable, Hashable {
     /// - `7`: Vertical 3×-tall R8 atlas fill, box-3 (`[1/3, 1/3, 1/3]`)
     /// - `8`: Vertical 3×-tall R8 atlas fill, 5-tap FIR FreeType (`(8, 77, 86, 77, 8) / 256`)
     /// - `9`: Vertical 3×-tall R8 atlas fill, 5-tap FIR Light/Gibson (`(1, 2, 3, 2, 1) / 9`)
+    /// - `10`: Horizontal 3×-wide `[R, G, B]` R8 atlas fill, 2D subpixel single-tier analytic box
+    /// - `11`: Horizontal 3×-wide `[R, G, B]` R8 atlas fill, 2D subpixel smooth 2-tier `fir5` defringing
+    /// - `12`: Horizontal 3×-wide `[R, G, B]` R8 atlas fill, 2D subpixel crisp 2-tier `light5` defringing
     public var coverage: UInt32
 
     public init(
@@ -61,11 +64,13 @@ public struct GlyphOutline: Sendable, Hashable {
     }
 
     /// Extra rest-pixel mask bbox padding `(padX, padY)` needed so 5-tap LCD FIR filter
-    /// tails (`±2/3 px` from outer subpixels) never clip at glyph mask edges.
+    /// tails (`±2/3 px` from outer subpixels) or 2D subpixel geometry offsets/2-tier outer radii
+    /// (`10, 11, 12`) never clip at glyph mask edges.
     public static func firPadding(forCoverage coverage: UInt32) -> (padX: Float, padY: Float) {
         switch coverage {
         case 5, 6: return (1.0, 0.0)
         case 8, 9: return (0.0, 1.0)
+        case 10, 11, 12: return (1.0, 1.0)
         default: return (0.0, 0.0)
         }
     }
@@ -781,7 +786,9 @@ public final class OutlineStore: @unchecked Sendable {
             packed.append(SIMD4(f.record, f.hint, f.coverage, 0))
         }
         guard let record = push(packed, relative: false) else { return nil }
-        return OutlineFillParams(record: record, scale: 1, pen: .zero, coverage: 4)
+        let subpixel2D = tile.components.first(where: { OutlineCover.is2DSubpixelCoverage($0.fill.coverage) })?.fill.subpixel2D
+            ?? tile.subpixel2D
+        return OutlineFillParams(record: record, scale: 1, pen: .zero, coverage: 4, subpixel2D: subpixel2D)
     }
 
     private func push(_ incoming: [SIMD4<UInt32>], relative: Bool) -> UInt32? {
