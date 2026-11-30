@@ -60,15 +60,20 @@ extension Runtime {
         return at < target ? at : nil
     }
 
-    /// Schedules a direct deadline in `wakeDeadlines` (`Runtime::wake_at`).
+    /// Schedules a direct deadline in `wakeDeadlines` (`Runtime::wake_at`, `2d480018f`).
+    /// Non-finite deadlines never wake; enormous finite deadlines clamp to 1 year from `currentTime`.
     public func wakeAt(_ due: Double) {
-        scheduleWakes(from: due, delays: [0.0])
+        guard let delay = Tx.wakeDelay(due: due, clock: currentTime) else { return }
+        scheduleWakes(from: currentTime, delays: [delay])
     }
 
     /// Schedules `delays` relative to `base` into sorted, deduplicated `wakeDeadlines` (`Runtime::schedule_wakes_from`).
     public func scheduleWakes(from base: Double, delays: [Double]) {
+        guard base.isFinite else { return }
         for delay in delays where delay.isFinite {
-            let deadline = base + max(0.0, delay)
+            let clamped = min(max(0.0, delay), Tx.maxWakeDelaySeconds)
+            let deadline = base + clamped
+            guard deadline.isFinite else { continue }
             if let existingIdx = wakeDeadlines.firstIndex(where: { $0 >= deadline }) {
                 if wakeDeadlines[existingIdx] != deadline {
                     wakeDeadlines.insert(deadline, at: existingIdx)

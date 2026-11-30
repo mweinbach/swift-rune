@@ -149,8 +149,13 @@ public struct MaskCache: Sendable, Equatable {
         public var color: Bool
         public var offset: Int
 
+        /// Byte length of this entry's rasterized mask, saturated to avoid arithmetic overflow
+        /// on corrupt cache files (`mask_cache.rs::Entry::len`).
         public var byteCount: Int {
-            Int(width) * Int(height) * (color ? 4 : 1)
+            let (texels, of1) = Int(width).multipliedReportingOverflow(by: Int(height))
+            if of1 { return Int.max }
+            let (total, of2) = texels.multipliedReportingOverflow(by: color ? 4 : 1)
+            return of2 ? Int.max : total
         }
 
         public init(
@@ -253,8 +258,12 @@ public struct MaskCache: Sendable, Equatable {
         guard readU64LE(bytes[...], at: restOffset + 4) == stamp else { return nil }
         let count = Int(readU32LE(bytes[...], at: restOffset + 12))
         let tableStart = headerSize
-        let tableEnd = tableStart + count * entryBytes
-        guard tableEnd <= bytes.count else { return nil }
+        // A count or an entry larger than the bytes that hold it is no cache: checked arithmetic
+        // prevents corrupt files from overflowing table or mask sizes (`46dfcd834`).
+        let (tableLen, tableMulOF) = count.multipliedReportingOverflow(by: entryBytes)
+        guard !tableMulOF else { return nil }
+        let (tableEnd, tableAddOF) = tableStart.addingReportingOverflow(tableLen)
+        guard !tableAddOF, tableEnd <= bytes.count else { return nil }
 
         var entries: [StableKey: Entry] = Dictionary(minimumCapacity: count)
         var order: [StableKey] = []
@@ -274,6 +283,10 @@ public struct MaskCache: Sendable, Equatable {
             let w = wl & 0x3FFF_FFFF
             let lcd = (wl >> 31) != 0
             let color = ((wl >> 30) & 1) != 0
+            // A mask wider or taller than an atlas page is no cache, whatever the file claims.
+            guard w <= UInt32(GlyphAtlas.atlasSize), h <= UInt32(GlyphAtlas.atlasSize) else {
+                return nil
+            }
 
             let entry = Entry(
                 width: w,
@@ -291,7 +304,9 @@ public struct MaskCache: Sendable, Equatable {
             }
             entries[key] = entry
             order.append(key)
-            offset += byteCount
+            let (nextOffset, offsetOF) = offset.addingReportingOverflow(byteCount)
+            guard !offsetOF else { return nil }
+            offset = nextOffset
         }
 
         let payload = Array(bytes[tableEnd...])

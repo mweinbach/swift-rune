@@ -462,6 +462,7 @@ final class LinuxWindowSession<State> {
     var didNotifyReady = false
     var appliedCursor: Cursor?
     var nativeCursor: UnsafeMutableRawPointer?
+    var hostImeSync = LayerShellTextInput.HostImeSync()
     private var windowRest = WindowRestMachine()
     var nextFrame: Double?
     var title: String
@@ -734,7 +735,16 @@ final class LinuxWindowSession<State> {
                 firstFrame = false
             }
             syncCursor()
-            if runtime.windowFocused, let area = runtime.imeCursorArea ?? runtime.imeArea, area.count == 4 {
+            let imeArea = runtime.imeCursorArea ?? runtime.imeArea
+            let imeStep = hostImeSync.step(
+                reset: runtime.consumeImeReset(),
+                area: imeArea,
+                purpose: runtime.effectiveImePurpose,
+                secureFocus: runtime.hasSecureFocus,
+                focused: runtime.windowFocused,
+                scale: runtime.pixelScale
+            )
+            if let area = imeStep.cursorArea, area.count == 4 {
                 let rect = runtime.toWindow(area)
                 rune_linux_set_ime_rect(Self.coordinate(rect[0]), Self.coordinate(rect[1]), nativeDimension(rect[2]), nativeDimension(rect[3]))
             }
@@ -778,7 +788,11 @@ final class LinuxWindowSession<State> {
 
     private func syncCursor() {
         guard rune_linux_has_mouse(window) else { appliedCursor = nil; return }
-        let wanted = runtime.currentCursor()
+        let wanted = WindowPointerGrab.resolveCursor(
+            runtime.currentCursor(),
+            hideCursor: runtime.hidesCursor,
+            focused: runtime.windowFocused
+        )
         guard wanted != appliedCursor else { return }
         let old = nativeCursor
         appliedCursor = wanted

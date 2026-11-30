@@ -121,6 +121,84 @@ public enum MacOSDragOutLogic {
     }
 }
 
+/// Joins concurrent asynchronous file-promise and image-write drop work into a single delivery
+/// preserving item order (`platform/macos/drop.rs::PendingDrop`, commit `0d6f2445a`).
+/// Lands the drop at most once: callbacks arriving while still registering wait for
+/// `finishRegistering()`, and callbacks after delivery (or more than expected) are ignored.
+public struct PendingDropJoin: Sendable, Equatable {
+    public enum Phase: Sendable, Equatable {
+        /// Receivers are still being asked for their files, so more pieces may be expected.
+        case registering
+        /// Every piece is expected; the drop lands when the last one finishes.
+        case waiting
+        /// The drop was handed on; any later callback changes nothing.
+        case delivered
+    }
+
+    public private(set) var phase: Phase
+    public private(set) var expected: Int
+    public private(set) var finished: Int
+    private var leading: [URL]
+    private var promised: [URL]
+
+    public init(expected: Int, leading: [URL] = []) {
+        self.phase = .waiting
+        self.expected = max(0, expected)
+        self.finished = 0
+        self.leading = leading
+        self.promised = []
+    }
+
+    public static func registering(leading: [URL] = []) -> PendingDropJoin {
+        var join = PendingDropJoin(expected: 0, leading: leading)
+        join.phase = .registering
+        return join
+    }
+
+    public mutating func addExpected(_ pieces: Int) {
+        guard phase == .registering, pieces > 0 else { return }
+        let (sum, overflow) = expected.addingReportingOverflow(pieces)
+        expected = overflow ? Int.max : sum
+    }
+
+    public mutating func finishRegistering() -> [URL]? {
+        if phase == .registering {
+            phase = .waiting
+        }
+        return deliverIfDone()
+    }
+
+    public mutating func finishLeading(_ urls: [URL]) -> [URL]? {
+        guard phase != .delivered else { return nil }
+        leading = urls
+        return completeOne()
+    }
+
+    public mutating func finishPromise(_ url: URL?) -> [URL]? {
+        guard phase != .delivered else { return nil }
+        if let url {
+            promised.append(url)
+        }
+        return completeOne()
+    }
+
+    private mutating func completeOne() -> [URL]? {
+        let (sum, overflow) = finished.addingReportingOverflow(1)
+        finished = overflow ? Int.max : sum
+        return deliverIfDone()
+    }
+
+    private mutating func deliverIfDone() -> [URL]? {
+        guard phase == .waiting, finished >= expected else { return nil }
+        phase = .delivered
+        var urls = leading
+        urls.append(contentsOf: promised)
+        leading.removeAll()
+        promised.removeAll()
+        return urls
+    }
+}
+
 #if os(macOS)
 
 // MARK: - macOS Drag Pasteboard Reader (`platform/macos/drop.rs`)
@@ -189,19 +267,54 @@ public enum MacOSDropReader {
                 completion([])
                 return
             }
-            let group = DispatchGroup()
-            let box = URLCollectorBox()
-            for receiver in promises {
-                group.enter()
-                receiver.receivePromisedFiles(atDestination: destDir, options: [:], operationQueue: dropQueue) { url, error in
-                    if error == nil {
-                        box.append(url)
-                    }
-                    group.leave()
+            // Keep receivers alive until delivery and release them on the main thread rather than
+            // on the operation queue's worker, and use `PendingDropJoin` so old-style multi-file
+            // promises or extra callbacks land the drop exactly once (`platform/macos/drop.rs`, `0d6f2445a`).
+            struct MainThreadReceivers: @unchecked Sendable {
+                let held: [NSFilePromiseReceiver]
+            }
+            final class PromiseDropSession: @unchecked Sendable {
+                let lock = NSLock()
+                var join = PendingDropJoin.registering()
+                var heldReceivers: MainThreadReceivers?
+                init(receivers: [NSFilePromiseReceiver]) {
+                    self.heldReceivers = MainThreadReceivers(held: receivers)
                 }
             }
-            group.notify(queue: .main) {
-                completion(box.takeAll())
+            let session = PromiseDropSession(receivers: promises)
+            let deliverOnMain: @Sendable ([URL]) -> Void = { urls in
+                let receivers: MainThreadReceivers? = session.lock.withLock {
+                    let held = session.heldReceivers
+                    session.heldReceivers = nil
+                    return held
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        completion(urls)
+                    }
+                    _ = receivers
+                }
+            }
+            for receiver in promises {
+                receiver.receivePromisedFiles(atDestination: destDir, options: [:], operationQueue: dropQueue) { url, error in
+                    let delivered: [URL]? = session.lock.withLock {
+                        session.join.finishPromise(error == nil ? url : nil)
+                    }
+                    if let urls = delivered {
+                        deliverOnMain(urls)
+                    }
+                }
+                // An old-style promise names its files only once asked and may name more than its types.
+                let fileCount = max(receiver.fileNames.count, receiver.fileTypes.count, 1)
+                session.lock.withLock {
+                    session.join.addExpected(fileCount)
+                }
+            }
+            let immediate: [URL]? = session.lock.withLock {
+                session.join.finishRegistering()
+            }
+            if let urls = immediate {
+                deliverOnMain(urls)
             }
             return
         }

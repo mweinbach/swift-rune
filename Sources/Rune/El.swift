@@ -418,6 +418,9 @@ public struct Tx {
     public internal(set) var scaleValue: Float = 1.0
     public internal(set) var windowVisibleValue: Bool = true
     public internal(set) var windowMaximizedValue: Bool = false
+    public internal(set) var pointerModeValue: PointerMode = .free
+    public internal(set) var pointerModeSet: PointerMode? = nil
+    internal var rawPointerBuffer: RawPointerInputBuffer? = nil
     public internal(set) var dragPathsValue: [URL] = []
     public internal(set) var dragModsValue: Mods = .none
     public internal(set) var dragOperationsValue: DragOperations = []
@@ -510,9 +513,24 @@ public struct Tx {
         colorMotionSpring = spring
     }
 
+    /// Maximum wake delay clamped for enormous finite deadlines (1 year, `2d480018f`).
+    public static let maxWakeDelaySeconds: Double = 31_536_000.0
+
+    /// Converts an absolute deadline `due` relative to `clock` into a bounded wake delay:
+    /// returns `nil` for NaN/Inf deadlines (never wakes) and caps huge finite waits at 1 year (`Tx::wake_delay`, `2d480018f`).
+    public static func wakeDelay(due: Double, clock: Double) -> Double? {
+        guard due.isFinite, clock.isFinite else { return nil }
+        let delta = due - clock
+        if !delta.isFinite {
+            return delta > 0 ? maxWakeDelaySeconds : 0.0
+        }
+        return min(max(0.0, delta), maxWakeDelaySeconds)
+    }
+
     /// Requests a wake deadline `seconds` from now (`Tx::wake_after`).
     public mutating func wakeAfter(_ seconds: Double) {
-        let clamped = max(0.0, seconds)
+        guard seconds.isFinite else { return }
+        let clamped = min(max(0.0, seconds), Self.maxWakeDelaySeconds)
         if let existing = runtimeActions["wakeAfter"] as? Double {
             runtimeActions["wakeAfter"] = min(existing, clamped)
         } else {
@@ -560,8 +578,10 @@ public struct Tx {
     }
 
     /// Requests a wake once the logical `clock` reaches `due` (`Tx::wake_at`).
+    /// Non-finite (`NaN`/`Inf`) deadlines never wake; enormous finite deadlines clamp to 1 year.
     public mutating func wakeAt(_ due: Double) {
-        wakeAfter(max(0.0, due - clock))
+        guard let delay = Self.wakeDelay(due: due, clock: clock) else { return }
+        wakeAfter(delay)
     }
 
     /// Evicts memoized subtrees whose keys begin with `prefix` (`Tx::invalidate_memos_by_prefix`).
@@ -759,6 +779,7 @@ public struct Tx {
         if let fs = one.setFullScreenRequest { setFullScreenRequest = fs }
         if let edited = one.documentEditedRequest { documentEditedRequest = edited }
         if let file = one.representedFileRequest { representedFileRequest = file }
+        if let mode = one.pointerModeSet { pointerModeSet = mode }
         traceEvents.append(contentsOf: one.traceEvents)
         traceChannels.append(contentsOf: one.traceChannels)
         if let ann = one.announcement { announcement = ann }
@@ -1664,6 +1685,7 @@ final class ElColdData<State> {
     var noWindowDrag: Bool = false
     var isImeCursor: Bool = false
     var optionAsAlt: Bool = false
+    var imePurpose: ImePurpose = .normal
     var spellcheck: Bool = false
     @ElColdOptional var richStyle: RichStyle? = nil
     @ElColdOptional var pillColors: (bg: Color, fg: Color?)? = nil
@@ -2038,6 +2060,7 @@ final class ElColdData<State> {
         c.noWindowDrag = noWindowDrag
         c.isImeCursor = isImeCursor
         c.optionAsAlt = optionAsAlt
+        c.imePurpose = imePurpose
         c.spellcheck = spellcheck
         c._richStyle = _richStyle
         c._pillColors = _pillColors
@@ -2240,6 +2263,14 @@ public struct El<State> {
     public var noWindowDrag: Bool { get { _cold?.noWindowDrag ?? false } set { ensureCold().noWindowDrag = newValue } }
     public var isImeCursor: Bool { get { _cold?.isImeCursor ?? false } set { ensureCold().isImeCursor = newValue } }
     public var isImeOptionAsAlt: Bool { get { _cold?.optionAsAlt ?? false } set { ensureCold().optionAsAlt = newValue } }
+    public var imePurposeValue: ImePurpose {
+        get { _cold?.imePurpose ?? .normal }
+        set {
+            if newValue != .normal || _cold != nil {
+                ensureCold().imePurpose = newValue
+            }
+        }
+    }
     public var isSpellcheck: Bool { get { _cold?.spellcheck ?? false } set { ensureCold().spellcheck = newValue } }
     public var textReveal: Float { get { _cold?.textReveal ?? -1.0 } set { ensureCold().textReveal = newValue } }
     public var foldGlideSpec: FoldGlide? { get { _cold?.foldGlideSpec } set { ensureCold().foldGlideSpec = newValue } }
@@ -4137,6 +4168,16 @@ public struct El<State> {
         var copy = self
         if on || copy._cold != nil {
             copy.isImeOptionAsAlt = on
+        }
+        return copy
+    }
+
+    /// With `imeCursor`: advertise the input method's content purpose while this caret holds the
+    /// input method (`.normal`, `.password`, `.terminal`) (`El::ime_purpose`, `#2942`).
+    public func imePurpose(_ purpose: ImePurpose) -> Self {
+        var copy = self
+        if purpose != .normal || copy._cold != nil {
+            copy.imePurposeValue = purpose
         }
         return copy
     }

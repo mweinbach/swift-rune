@@ -16,10 +16,140 @@ import AppKit
 import ObjectiveC.runtime
 #endif
 
+/// Task-local quit override for headless script replay and isolated unit tests (`quit.rs::ScopedQuit`).
+public enum ScopedQuit: Sendable, Equatable {
+    case none
+    /// Inside `App.onQuitRequest` / `App.onQuitRequestWithReason`: `quitting()` is `false`, `quitReason()` is `reason`.
+    case request(QuitReason)
+    /// Inside `App.onQuit` / `App.onClose` during a quit: `quitting()` is `true`, `quitReason()` is `reason`.
+    case quitting(QuitReason)
+}
+
+internal enum ScopedQuitTaskLocal {
+    @TaskLocal static var current: ScopedQuit = .none
+}
+
+/// Whether the app is quitting (`rune::quitting`, `#2926`).
+/// False while `App.onQuitRequest` / `App.onQuitRequestWithReason` is deciding.
+public func quitting() -> Bool {
+    switch ScopedQuitTaskLocal.current {
+    case .request:
+        return false
+    case .quitting:
+        return true
+    case .none:
+        return QuitLifecycle.isQuitting
+    }
+}
+
+/// Why the app was asked to quit or is quitting, or `nil` while running normally (`rune::quit_reason`, `#2926`).
+public func quitReason() -> QuitReason? {
+    switch ScopedQuitTaskLocal.current {
+    case .request(let reason), .quitting(let reason):
+        return reason
+    case .none:
+        return QuitLifecycle.currentReason ?? QuitRequestController.pendingReason
+    }
+}
+
+/// Whether the operating system is ending the user's session, restarting, or shutting down (`rune::session_ending`, `#2926`).
+public func sessionEnding() -> Bool {
+    quitReason() == .sessionEnd
+}
+
+/// macOS Apple Event four-character codes and quit-reason classifier (`quit.rs::mac_ae`, `#2926`).
+public enum MacOSQuitAppleEvent {
+    /// `'aevt'` (`kCoreEventClass`).
+    public static let coreEventClass: UInt32 = 0x6165_7674
+    /// `'quit'` (`kAEQuitApplication`).
+    public static let quitApplication: UInt32 = 0x7175_6974
+    /// `'why?'` (`kAEQuitReason` / `kEventParamReason`).
+    public static let quitReasonKeyword: UInt32 = 0x7768_793F
+
+    /// `'logo'` (`kAELogOut`).
+    public static let logOut: UInt32 = 0x6C6F_676F
+    /// `'rlgo'` (`kAEReallyLogOut`).
+    public static let reallyLogOut: UInt32 = 0x726C_676F
+    /// `'rrst'` (`kAEShowRestartDialog`).
+    public static let showRestartDialog: UInt32 = 0x7272_7374
+    /// `'rest'` (`kAERestart`).
+    public static let restart: UInt32 = 0x7265_7374
+    /// `'rsdn'` (`kAEShowShutdownDialog`).
+    public static let showShutdownDialog: UInt32 = 0x7273_646E
+    /// `'shut'` (`kAEShutDown`).
+    public static let shutDown: UInt32 = 0x7368_7574
+
+    /// Classifies an optional `kAEQuitReason` (`'why?'`) four-character code.
+    public static func classifyQuitReason(_ reasonCode: UInt32?) -> QuitReason {
+        guard let code = reasonCode else { return .user }
+        switch code {
+        case logOut, reallyLogOut, showRestartDialog, restart, showShutdownDialog, shutDown:
+            return .sessionEnd
+        default:
+            return .unknown
+        }
+    }
+
+    #if os(macOS)
+    /// Classifies an `NSAppleEventDescriptor` representing the current Apple Event (or `nil` for ⌘Q / Quit menu).
+    public static func classifyAppleEvent(_ event: NSAppleEventDescriptor?) -> QuitReason {
+        guard let event else { return .user }
+        guard event.eventClass == coreEventClass, event.eventID == quitApplication else {
+            return .user
+        }
+        guard let desc = event.attributeDescriptor(forKeyword: quitReasonKeyword)
+                ?? event.paramDescriptor(forKeyword: quitReasonKeyword) else {
+            return classifyQuitReason(nil)
+        }
+        var code = desc.enumCodeValue
+        if code == 0 {
+            code = desc.typeCodeValue
+        }
+        return classifyQuitReason(code)
+    }
+
+    /// Synchronously captures the quit reason from `NSAppleEventManager.shared().currentAppleEvent`
+    /// inside `applicationShouldTerminate:` before returning `.terminateLater`.
+    @MainActor
+    public static func currentQuitReason() -> QuitReason {
+        classifyAppleEvent(NSAppleEventManager.shared().currentAppleEvent)
+    }
+    #endif
+}
+
+/// Action the Windows hidden session window takes for one Win32 message (`quit.rs::win32_session`, `#2926`).
+public enum Win32SessionMessage: Sendable, Equatable {
+    case query(QuitReason)
+    case end(QuitReason)
+    case cancel
+    case other
+}
+
+/// Windows session-end message classification (`WM_QUERYENDSESSION`, `WM_ENDSESSION`, `#2926`).
+public enum Win32SessionQuit {
+    public static let wmQueryEndSession: UInt32 = 0x0011
+    public static let wmEndSession: UInt32 = 0x0016
+
+    public static func classifyMessage(_ message: UInt32, wParam: UInt, lParam: Int = 0) -> Win32SessionMessage {
+        _ = lParam
+        switch message {
+        case wmQueryEndSession:
+            return .query(.sessionEnd)
+        case wmEndSession where wParam != 0:
+            return .end(.sessionEnd)
+        case wmEndSession:
+            return .cancel
+        default:
+            return .other
+        }
+    }
+}
+
 /// Result of terminating/exiting the process cleanly or fast (`rune::quit`).
 public enum QuitLifecycle {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var state: QuitState = .running
+    nonisolated(unsafe) private static var reasonStorage: QuitReason? = nil
     nonisolated(unsafe) private static var fastExitHookFn: (@Sendable () -> Void)?
     nonisolated(unsafe) private static var orderly: Bool = false
     nonisolated(unsafe) private static var quitGeneration: UInt64 = 0
@@ -61,10 +191,25 @@ public enum QuitLifecycle {
         return state
     }
 
+    /// Current recorded quit reason while quitting/closed/done, or `nil` while `.running`.
+    public static var currentReason: QuitReason? {
+        lock.withLock {
+            state == .running ? nil : reasonStorage
+        }
+    }
+
+    /// Runs `body` with a task-local quit scope (for headless script replay and isolated unit tests).
+    public static func withScopedQuit<T>(_ scope: ScopedQuit, _ body: () throws -> T) rethrows -> T {
+        try ScopedQuitTaskLocal.$current.withValue(scope, operation: body)
+    }
+
     #if os(Windows) || os(Linux)
     internal static func beginWindowGroup() {
         lock.withLock {
-            if state == .done { state = .running }
+            if state == .done {
+                state = .running
+                reasonStorage = nil
+            }
         }
     }
     #endif
@@ -73,6 +218,7 @@ public enum QuitLifecycle {
     internal static func resetForTesting() {
         lock.lock()
         state = .running
+        reasonStorage = nil
         fastExitHookFn = nil
         orderly = false
         quitGeneration &+= 1
@@ -82,6 +228,11 @@ public enum QuitLifecycle {
 
     @discardableResult
     public static func send(_ event: QuitEvent) -> [QuitEffect] {
+        send(event, reason: nil)
+    }
+
+    @discardableResult
+    public static func send(_ event: QuitEvent, reason: QuitReason?) -> [QuitEffect] {
         lock.lock()
         let prev = state
         let (next, effects) = QuitMachine.step(prev, event: event)
@@ -89,6 +240,19 @@ public enum QuitLifecycle {
             if case .quitting = next { return true }
             return false
         }()
+        switch (prev, event, next) {
+        case (_, .cancel, .running):
+            reasonStorage = nil
+        case (.running, .start, .quitting):
+            reasonStorage = reason ?? .user
+        case (.quitting, .start, .quitting):
+            let nextReason = reason ?? .user
+            reasonStorage = reasonStorage.map { $0.merged(with: nextReason) } ?? nextReason
+        case (.running, .exited, .done):
+            reasonStorage = reason ?? .unknown
+        default:
+            break
+        }
         state = next
         #if !os(WASI)
         if startedQuit { quitGeneration &+= 1 }
@@ -103,6 +267,21 @@ public enum QuitLifecycle {
             #endif
         }
         return effects
+    }
+
+    /// Starts a programmatic quit or relaunch, preserving any pending OS quit request's reason
+    /// or defaulting to `.user` (`quit::start_programmatic_quit`, `#2926`).
+    @discardableResult
+    public static func startProgrammaticQuit(after: QuitAfter) -> Bool {
+        let reason = QuitRequestController.pendingReason ?? .user
+        _ = send(.start(ending: false, after: after), reason: reason)
+        let effects = QuitRequestController.send(.programmaticQuit)
+        #if os(macOS)
+        if effects.contains(.scheduleReply), Thread.isMainThread {
+            MainActor.assumeIsolated { MacOSQuitHook.scheduleReplyIfNeeded() }
+        }
+        #endif
+        return effects.contains(.suppressExit)
     }
 
     /// Registers a per-window `on_quit` hook keyed by host/window identity.
@@ -453,6 +632,7 @@ public func stepQuitRequest(
 public enum QuitRequestController {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var stateStorage: QuitRequestState = .idle
+    nonisolated(unsafe) private static var pendingReasonStorage: QuitReason? = nil
     nonisolated(unsafe) private static var hasHooksFlag: Bool = false
     nonisolated(unsafe) private static var loopPhaseStorage: QuitLoopPhase = .idle
     nonisolated(unsafe) private static var wakeHandler: (@Sendable () -> Bool)? = nil
@@ -467,6 +647,29 @@ public enum QuitRequestController {
 
     public static var isAsking: Bool {
         lock.withLock { stateStorage == .asking }
+    }
+
+    /// Captured `QuitReason` when currently waiting for hooks to decide, or `nil` otherwise.
+    public static var askingReason: QuitReason? {
+        lock.withLock {
+            stateStorage == .asking ? (pendingReasonStorage ?? .user) : nil
+        }
+    }
+
+    /// Active quit reason for an in-flight OS quit request (nil when idle or deferred).
+    public static var pendingReason: QuitReason? {
+        lock.withLock {
+            switch stateStorage {
+            case .idle:
+                return nil
+            case .asking:
+                return pendingReasonStorage ?? .user
+            case .replyQueued(allow: true), .waitingForIdle(allow: true):
+                return pendingReasonStorage ?? .user
+            case .replyQueued(allow: false), .waitingForIdle(allow: false):
+                return nil
+            }
+        }
     }
 
     public static var currentState: QuitRequestState {
@@ -494,14 +697,56 @@ public enum QuitRequestController {
 
     @discardableResult
     public static func send(_ event: QuitRequestEvent) -> [QuitRequestEffect] {
+        send(event, reason: nil)
+    }
+
+    @discardableResult
+    public static func send(_ event: QuitRequestEvent, reason: QuitReason?) -> [QuitRequestEffect] {
         lock.withLock {
-            stepQuitRequest(state: &stateStorage, event: event)
+            let prev = stateStorage
+            let effects = stepQuitRequest(state: &stateStorage, event: event)
+            switch (prev, event, stateStorage) {
+            case (.idle, .osQuitRequested(hasHooks: true, quitting: false), .asking):
+                pendingReasonStorage = reason ?? .user
+            case (.asking, .osQuitRequested, .asking),
+                 (.replyQueued(allow: true), .osQuitRequested, .replyQueued(allow: true)),
+                 (.waitingForIdle(allow: true), .osQuitRequested, .waitingForIdle(allow: true)):
+                let next = reason ?? .user
+                pendingReasonStorage = pendingReasonStorage.map { $0.merged(with: next) } ?? next
+            case (_, .wakeFailed, .idle):
+                pendingReasonStorage = nil
+            case (.asking, .decided(allow: false), .replyQueued(allow: false)):
+                pendingReasonStorage = nil
+            case (.replyQueued, .programmaticQuit, .replyQueued(allow: true)),
+                 (.waitingForIdle, .programmaticQuit, .waitingForIdle(allow: true)):
+                if pendingReasonStorage == nil {
+                    pendingReasonStorage = .user
+                }
+            case (.replyQueued, .flushReply(.idle), .idle):
+                pendingReasonStorage = nil
+            default:
+                break
+            }
+            return effects
+        }
+    }
+
+    /// Flushes a queued reply while returning the captured `QuitReason` (if allowed) atomically.
+    public static func flushReply(loopState: QuitLoopPhase) -> (effects: [QuitRequestEffect], reason: QuitReason?) {
+        lock.withLock {
+            let captured = pendingReasonStorage
+            let effects = stepQuitRequest(state: &stateStorage, event: .flushReply(loopState: loopState))
+            if stateStorage == .idle {
+                pendingReasonStorage = nil
+            }
+            return (effects, captured)
         }
     }
 
     public static func resetForTesting() {
         lock.withLock {
             stateStorage = .idle
+            pendingReasonStorage = nil
             hasHooksFlag = false
             loopPhaseStorage = .idle
             wakeHandler = nil
@@ -525,12 +770,15 @@ public enum MacOSQuitHook {
         let runLoop = CFRunLoopGetMain()
         CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
             let phase = QuitRequestController.loopPhase
-            let effects = QuitRequestController.send(.flushReply(loopState: phase))
+            let (effects, capturedReason) = QuitRequestController.flushReply(loopState: phase)
             for effect in effects {
                 if case .sendReply(let allow) = effect {
                     MainActor.assumeIsolated {
                         if allow {
-                            _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                            _ = QuitLifecycle.send(
+                                .start(ending: false, after: .exit),
+                                reason: capturedReason ?? .user
+                            )
                         }
                         NSApplication.shared.reply(toApplicationShouldTerminate: allow)
                     }
@@ -561,20 +809,22 @@ public enum MacOSQuitHook {
             return
         }
         let imp: @convention(block) (AnyObject, NSApplication) -> NSApplication.TerminateReply = { _, _ in
+            let reason = MainActor.assumeIsolated { MacOSQuitAppleEvent.currentQuitReason() }
             let effects = QuitRequestController.send(
-                .osQuitRequested(hasHooks: QuitRequestController.hasHooks, quitting: QuitLifecycle.isQuitting)
+                .osQuitRequested(hasHooks: QuitRequestController.hasHooks, quitting: QuitLifecycle.isQuitting),
+                reason: reason
             )
             for effect in effects {
                 switch effect {
                 case .returnNow:
-                    _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                    _ = QuitLifecycle.send(.start(ending: false, after: .exit), reason: reason)
                     return .terminateNow
                 case .wakeAndReturnLater:
                     if QuitRequestController.wakeForQuitRequest() {
                         return .terminateLater
                     }
                     _ = QuitRequestController.send(.wakeFailed)
-                    _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                    _ = QuitLifecycle.send(.start(ending: false, after: .exit), reason: reason)
                     return .terminateNow
                 case .returnLater:
                     return .terminateLater
@@ -582,7 +832,7 @@ public enum MacOSQuitHook {
                     break
                 }
             }
-            _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+            _ = QuitLifecycle.send(.start(ending: false, after: .exit), reason: reason)
             return .terminateNow
         }
         let blockImp = imp_implementationWithBlock(imp)

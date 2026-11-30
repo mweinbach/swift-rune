@@ -1301,6 +1301,11 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
     private let pool: LatestPool
     private var debounceStorage: TimeInterval
 
+    private static func clampedDebounce(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return min(seconds, Tx.maxWakeDelaySeconds)
+    }
+
     public var debounceSeconds: TimeInterval {
         get {
             inner.cond.lock()
@@ -1309,7 +1314,7 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         }
         set {
             inner.cond.lock()
-            debounceStorage = max(0, newValue)
+            debounceStorage = Self.clampedDebounce(newValue)
             inner.cond.unlock()
         }
     }
@@ -1320,7 +1325,7 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
     ) {
         self.pool = LatestPool.shared
         self.inner = LatestInner<T>(waker: waker)
-        self.debounceStorage = max(0, debounceSeconds)
+        self.debounceStorage = Self.clampedDebounce(debounceSeconds)
     }
 
     internal init(
@@ -1330,22 +1335,24 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
     ) {
         self.pool = pool
         self.inner = LatestInner<T>(waker: waker)
-        self.debounceStorage = max(0, debounceSeconds)
+        self.debounceStorage = Self.clampedDebounce(debounceSeconds)
     }
 
     deinit {
         inner.cond.lock()
+        let oldWaker = inner.slot.waker
         inner.slot.waker = nil
-        inner.slot.cancel()
+        let dropped = inner.slot.cancel()
         inner.cond.broadcast()
         inner.cond.unlock()
+        _ = (oldWaker, dropped)
     }
 
     /// Builder-style debounce configuration (`latest.rs: debounce`).
     @discardableResult
     public func debounce(_ seconds: TimeInterval) -> Self {
         inner.cond.lock()
-        debounceStorage = max(0, seconds)
+        debounceStorage = Self.clampedDebounce(seconds)
         inner.cond.unlock()
         return self
     }
@@ -1359,8 +1366,10 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
 
     public func setWaker(_ waker: @escaping @Sendable () -> Void) {
         inner.cond.lock()
+        let old = inner.slot.waker
         inner.slot.waker = waker
         inner.cond.unlock()
+        _ = old
     }
 
     /// Submits a background task; only the newest request's result is retained.
@@ -1379,8 +1388,10 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         work: @escaping @Sendable (Input) throws -> T
     ) {
         inner.cond.lock()
+        let oldKey = inner.slot.key
         inner.slot.key = nil
-        enqueueLocked(input, work: { value in try work(value) })
+        let oldRequest = enqueueLocked(input, work: { value in try work(value) })
+        _ = (oldKey, oldRequest)
     }
 
     /// Submits a background task that may settle with `nil` (superseding older answers without waking).
@@ -1389,8 +1400,10 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
         work: @escaping @Sendable (Input) -> T?
     ) {
         inner.cond.lock()
+        let oldKey = inner.slot.key
         inner.slot.key = nil
-        enqueueLocked(input, work: { value in work(value) })
+        let oldRequest = enqueueLocked(input, work: { value in work(value) })
+        _ = (oldKey, oldRequest)
     }
 
     /// Submits `work` only if `key` differs from the previous request's key.
@@ -1404,25 +1417,32 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
             inner.cond.unlock()
             return
         }
+        let oldKey = inner.slot.key
         inner.slot.key = wrapped
-        enqueueLocked(key, work: { value in work(value) })
+        let oldRequest = enqueueLocked(key, work: { value in work(value) })
+        _ = (oldKey, oldRequest)
     }
 
     private func enqueueLocked<Input: Sendable>(
         _ input: Input,
         work: @escaping @Sendable (Input) throws -> T?
-    ) {
-        let due = ProcessInfo.processInfo.systemUptime + debounceStorage
-        inner.slot.wait(due: due, work: { try work(input) })
+    ) -> LatestSlot<T>.Request {
+        let now = ProcessInfo.processInfo.systemUptime
+        let rawDue = now + debounceStorage
+        let due = rawDue.isFinite ? rawDue : now
+        let oldRequest = inner.slot.wait(due: due, work: { try work(input) })
         let shouldSubmit = !inner.slot.driven
         if shouldSubmit {
             inner.slot.driven = true
         }
         inner.cond.broadcast()
         inner.cond.unlock()
-        if shouldSubmit {
-            pool.submit(inner)
+        if shouldSubmit && !pool.submit(inner) {
+            inner.cond.lock()
+            inner.slot.driven = false
+            inner.cond.unlock()
         }
+        return oldRequest
     }
 
     /// Takes the latest completed result once, returning `nil` if none is ready.
@@ -1439,9 +1459,10 @@ public final class Latest<T: Sendable>: @unchecked Sendable {
     /// Cancels any in-flight or debounced request.
     public func cancel() {
         inner.cond.lock()
-        inner.slot.cancel()
+        let dropped = inner.slot.cancel()
         inner.cond.broadcast()
         inner.cond.unlock()
+        _ = dropped
     }
 }
 

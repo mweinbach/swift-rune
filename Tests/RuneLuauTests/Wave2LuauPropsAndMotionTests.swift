@@ -755,4 +755,21 @@ struct Wave2LuauPropsAndMotionTests {
             #expect(errs.contains { $0.contains("dragAxis") }, "expected dragAxis error for \(bad), got \(errs)")
         }
     }
+
+    @Test("prop_key_with_interior_nul_reports_unknown_prop_instead_of_truncating")
+    func propKeyWithInteriorNulReportsUnknownPropInsteadOfTruncating() {
+        #if DEBUG
+        let expectedLevel = LogLevel.error
+        #else
+        let expectedLevel = LogLevel.warn
+        #endif
+        for val in [##""#ff0000""##, "123"] {
+            let src = "local ui = require(\"@rune/ui\")\nreturn { render = function() return ui.col({ [\"fill\\0x\"] = \(val) }) end }"
+            let (_, logs) = makePropsRuntime(src, viewport: Vec2(200, 100))
+            #expect(
+                logs.entries.contains { $0.0 == expectedLevel && $0.1.contains("unknown prop `fill\\0x`") },
+                "expected unknown prop diagnostic for `\(val)`, got \(logs.entries)"
+            )
+        }
+    }
 }

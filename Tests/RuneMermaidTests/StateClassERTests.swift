@@ -155,6 +155,24 @@ struct StateClassERTests {
         )
     }
 
+    @Test("a_name_ending_in_one_tilde_is_skipped_not_sliced")
+    func aNameEndingInOneTildeIsSkippedNotSliced() {
+        // `A~` has nothing between its tildes to read as a generic, so the name is no name and
+        // the statement is skipped like any other that doesn't read: no inverted range slice.
+        #expect(MermaidParser.parse("classDiagram\nclass A~") == nil)
+        #expect(!supportedMermaid("classDiagram\nclass A~"))
+        #expect(!supportedMermaid("classDiagram\nclass ~"))
+        #expect(cls("classDiagram\nclass A~~").classes[0].label == "A<>", "an empty generic reads as it always did")
+
+        let c = cls("classDiagram\nclass A~\nclass A~T~\nA~ --> B\nB --> C")
+        let ids = c.classes.map { ($0.id, $0.label) }
+        #expect(ids.count == 3)
+        #expect(ids[0] == ("A", "A<T>"))
+        #expect(ids[1] == ("B", "B"))
+        #expect(ids[2] == ("C", "C"))
+        #expect(c.edges.count == 1)
+    }
+
     // MARK: - ER Diagram
 
     private func er(_ src: String) -> ErDiagram {

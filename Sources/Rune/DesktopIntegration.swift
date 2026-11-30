@@ -2837,36 +2837,48 @@ public final class SystemTray: @unchecked Sendable {
         init(owner: SystemTray) { self.owner = owner }
 
         @objc func onMenuItem(_ sender: NSMenuItem) {
-            guard sender.isEnabled, let id = sender.representedObject as? String else { return }
-            owner?.simulateEvent(.menu(id))
+            // AppKit's item target does not retain `self`; keep both `self` and `owner` alive
+            // until the callback returns even if the callback drops the tray (`tray/macos.rs`, `0d6f2445a`).
+            withExtendedLifetime(self) {
+                guard sender.isEnabled, let id = sender.representedObject as? String, let owner else { return }
+                withExtendedLifetime(owner) {
+                    owner.simulateEvent(.menu(id))
+                }
+            }
         }
 
         @objc func onButtonClick(_ sender: Any?) {
-            guard !showingMenu, let owner else { return }
-            let event = NSApp.currentEvent
-            let isRight = event?.type == .rightMouseUp || event?.type == .rightMouseDown
-            let ctrl = event?.modifierFlags.contains(.control) ?? false
-            let action = MacOSTrayLogic.classifyClick(isRight: isRight, control: ctrl)
-            switch action {
-            case .activate:
-                owner.refreshMacOSRect()
-                owner.simulateEvent(.activate(token: nil))
-            case .showMenu:
-                let items = owner.spec.menu
-                if !items.isEmpty, let statusItem = owner.statusItem, let button = statusItem.button {
-                    let menu = owner.buildMacOSMenu(items: items, target: self)
-                    if let old = lastMenu { Self.clearTargets(in: old) }
-                    lastMenu = menu
-                    showingMenu = true
-                    statusItem.menu = menu
-                    button.performClick(nil)
-                    statusItem.menu = nil
-                    showingMenu = false
-                }
-            }
-            if owner.isHighlighted {
-                DispatchQueue.main.async { [weak owner] in
-                    owner?.reapplyMacOSHighlight()
+            withExtendedLifetime(self) {
+                guard !showingMenu, let owner else { return }
+                withExtendedLifetime(owner) {
+                    let event = NSApp.currentEvent
+                    let isRight = event?.type == .rightMouseUp || event?.type == .rightMouseDown
+                    let ctrl = event?.modifierFlags.contains(.control) ?? false
+                    let action = MacOSTrayLogic.classifyClick(isRight: isRight, control: ctrl)
+                    switch action {
+                    case .activate:
+                        owner.refreshMacOSRect()
+                        owner.simulateEvent(.activate(token: nil))
+                    case .showMenu:
+                        let items = owner.spec.menu
+                        if !items.isEmpty, let statusItem = owner.statusItem, let button = statusItem.button {
+                            let menu = owner.buildMacOSMenu(items: items, target: self)
+                            if let old = lastMenu { Self.clearTargets(in: old) }
+                            lastMenu = menu
+                            showingMenu = true
+                            defer {
+                                statusItem.menu = nil
+                                showingMenu = false
+                            }
+                            statusItem.menu = menu
+                            button.performClick(nil)
+                        }
+                    }
+                    if owner.isHighlighted {
+                        DispatchQueue.main.async { [weak owner] in
+                            owner?.reapplyMacOSHighlight()
+                        }
+                    }
                 }
             }
         }

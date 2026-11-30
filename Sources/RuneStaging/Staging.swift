@@ -72,11 +72,14 @@ public protocol StagingTextureHandle: AnyObject, Sendable {
     var width: Int { get }
     var height: Int { get }
     var bytesPerPixel: Int { get }
+    /// Whether the texture format has a single copyable block size (`false` for combined depth-stencil).
+    var hasSingleBlockCopySize: Bool { get }
     /// Identity key used to detect pending staged writes targeting the same underlying texture.
     var stagingIdentityKey: ObjectIdentifier { get }
 }
 
 public extension StagingTextureHandle {
+    var hasSingleBlockCopySize: Bool { bytesPerPixel > 0 }
     var stagingIdentityKey: ObjectIdentifier { ObjectIdentifier(self) }
 }
 
@@ -241,6 +244,10 @@ private func alignUp(_ value: Int, to alignment: Int) -> Int {
 @inline(__always)
 private func nextPowerOfTwo(_ value: Int) -> Int {
     if value <= 1 { return 1 }
+    let maxPow2 = 1 << (Int.bitWidth - 2)
+    if value > maxPow2 {
+        return value
+    }
     var v = UInt(value - 1)
     v |= v >> 1
     v |= v >> 2
@@ -514,9 +521,13 @@ public final class Staging: @unchecked Sendable {
     }
 
     /// Stages a write of tightly packed full-width texture rows starting at row `y`.
+    /// A format without a single block size (combined depth-stencil), or rows past mip 0, writes nothing.
     public func writeTextureRows(_ texture: any StagingTextureHandle, y: Int, rows: UnsafeRawBufferPointer) {
-        let rowBytes = texture.width * texture.bytesPerPixel
-        guard rowBytes > 0 else { return }
+        guard texture.hasSingleBlockCopySize else { return }
+        let bpp = texture.bytesPerPixel
+        guard bpp > 0, texture.width > 0 else { return }
+        let (rowBytes, rowOverflow) = texture.width.multipliedReportingOverflow(by: bpp)
+        guard !rowOverflow, rowBytes > 0 else { return }
         let count = rows.count / rowBytes
         guard count > 0 else { return }
         let byteLen = rowBytes * count
@@ -537,6 +548,8 @@ public final class Staging: @unchecked Sendable {
     }
 
     /// Stages a write of a tightly packed `width × height` rectangle into `texture` at `(x, y)`.
+    /// A rectangle past the texture's mip 0, or a format without a single block size (combined
+    /// depth-stencil), writes nothing.
     public func writeTextureRect(
         _ texture: any StagingTextureHandle,
         x: Int,
@@ -545,11 +558,17 @@ public final class Staging: @unchecked Sendable {
         height: Int,
         data: UnsafeRawBufferPointer
     ) {
-        guard width > 0, height > 0 else { return }
+        guard width > 0, height > 0, x >= 0, y >= 0 else { return }
+        guard texture.hasSingleBlockCopySize else { return }
         let bpp = texture.bytesPerPixel
         guard bpp > 0 else { return }
         let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: bpp)
         guard !rowOverflow, rowBytes > 0 else { return }
+        let (endX, xOverflow) = x.addingReportingOverflow(width)
+        let (endY, yOverflow) = y.addingReportingOverflow(height)
+        guard !xOverflow, endX <= texture.width, !yOverflow, endY <= texture.height else {
+            return
+        }
         let (byteLen, lenOverflow) = rowBytes.multipliedReportingOverflow(by: height)
         guard !lenOverflow, data.count >= byteLen else { return }
         let trimmed = UnsafeRawBufferPointer(start: data.baseAddress, count: byteLen)

@@ -261,15 +261,17 @@ public struct VirtualListBookkeeping: Sendable {
     }
 
     public func prefix(_ end: Int) -> Float {
-        if end == 0 || end < keys.count {
-            return sumsCache[end]
+        let clamped = min(max(0, end), keys.count)
+        if clamped == 0 || clamped < keys.count {
+            return sumsCache[clamped]
         }
-        return sumsCache[end] - gap
+        return sumsCache[clamped] - gap
     }
 
     /// The bottom of the first `end` rows (without the gap after row `end - 1`).
     public func rowEnd(_ end: Int) -> Float {
-        end == 0 ? 0 : sumsCache[end] - gap
+        let clamped = min(max(0, end), keys.count)
+        return clamped == 0 ? 0 : sumsCache[clamped] - gap
     }
 
     /// The first row still visible at `offset`, among those `keep` accepts, and its top.

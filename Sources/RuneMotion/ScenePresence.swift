@@ -35,6 +35,8 @@ extension Scene {
             return
         }
 
+        // A parent removed since the app asked to insert: the node roots, as it would have on
+        // its own, rather than trapping for a stale id.
         let parentIdx = spec.parent.flatMap { slot($0) }.map(UInt32.init) ?? Self.noneIdx
         let i = allocNodeSlot(id: id, parent: parentIdx, spec: spec)
         linkNodeSlot(i, parent: parentIdx)
@@ -265,7 +267,7 @@ extension Scene {
             case let .run(target, anim):
                 trackAnimate(i, Props.PRESENCE, target, anim)
             case .dirty:
-                nodes[i].dirty = true
+                markDirty(i)
             case .retire:
                 toRemove.append(UInt32(i))
             case .unmount:

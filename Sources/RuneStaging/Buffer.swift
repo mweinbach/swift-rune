@@ -8,37 +8,44 @@ import Foundation
 public let copyBytesPerRowAlignment: UInt32 = UInt32(Staging.rowAlign)
 
 /// Row stride in bytes for a texture copy of `width` pixels at `bytesPerPixel` bytes each,
-/// rounded up to `copyBytesPerRowAlignment` (`256` bytes).
+/// rounded up to `copyBytesPerRowAlignment` (`256` bytes). A stride past `UInt32.max` saturates
+/// to the largest aligned `UInt32`, which no texture copy fits in.
 @inline(__always)
 public func paddedRowBytes(width: UInt32, bytesPerPixel: UInt32) -> UInt32 {
-    let align = copyBytesPerRowAlignment
-    let row = width * bytesPerPixel
-    let (q, r) = row.quotientAndRemainder(dividingBy: align)
-    return (q + (r == 0 ? 0 : 1)) * align
+    let align = UInt64(copyBytesPerRowAlignment)
+    let raw = UInt64(width) * UInt64(bytesPerPixel)
+    let (q, r) = raw.quotientAndRemainder(dividingBy: align)
+    let padded = (q + (r == 0 ? 0 : 1)) * align
+    let maxAligned = (UInt64(UInt32.max) / align) * align
+    return padded > maxAligned ? UInt32(maxAligned) : UInt32(padded)
 }
 
 /// Copies `height` tightly packed rows of `rowBytes` bytes each out of `data`, whose rows are
-/// `paddedRow` bytes apart.
+/// `paddedRow` bytes apart. Stops at the first row `data` doesn't hold whole.
 public func unpadRows(_ data: UnsafeRawBufferPointer, rowBytes: Int, height: UInt32, paddedRow: UInt32) -> [UInt8] {
-    let h = Int(height)
-    guard h > 0, rowBytes > 0, let srcBase = data.baseAddress else {
+    guard height > 0, rowBytes > 0, let srcBase = data.baseAddress else {
         return []
     }
-    let stride = Int(paddedRow)
-    var out = [UInt8](repeating: 0, count: rowBytes * h)
-    out.withUnsafeMutableBytes { dst in
-        guard let dstBase = dst.baseAddress else { return }
-        for y in 0..<h {
-            let start = y * stride
-            precondition(start + rowBytes <= data.count, "unpadRows source buffer shorter than padded rows")
-            dstBase.advanced(by: y * rowBytes).copyMemory(from: srcBase.advanced(by: start), byteCount: rowBytes)
-        }
+    let rowBytesU64 = UInt64(rowBytes)
+    let strideU64 = UInt64(paddedRow)
+    let dataCountU64 = UInt64(data.count)
+    let (totalNeeded, totalOverflow) = rowBytesU64.multipliedReportingOverflow(by: UInt64(height))
+    let reserveCount = totalOverflow ? data.count : Int(min(totalNeeded, dataCountU64))
+    var out: [UInt8] = []
+    out.reserveCapacity(reserveCount)
+    for y in UInt64(0)..<UInt64(height) {
+        let (start, mulOverflow) = y.multipliedReportingOverflow(by: strideU64)
+        if mulOverflow { break }
+        let (end, addOverflow) = start.addingReportingOverflow(rowBytesU64)
+        if addOverflow || end > dataCountU64 { break }
+        let slice = UnsafeRawBufferPointer(start: srcBase.advanced(by: Int(start)), count: rowBytes)
+        out.append(contentsOf: slice)
     }
     return out
 }
 
 /// Copies `height` tightly packed rows of `rowBytes` bytes each out of `data`, whose rows are
-/// `paddedRow` bytes apart.
+/// `paddedRow` bytes apart. Stops at the first row `data` doesn't hold whole.
 public func unpadRows(_ data: [UInt8], rowBytes: Int, height: UInt32, paddedRow: UInt32) -> [UInt8] {
     data.withUnsafeBytes { raw in
         unpadRows(raw, rowBytes: rowBytes, height: height, paddedRow: paddedRow)
@@ -46,8 +53,12 @@ public func unpadRows(_ data: [UInt8], rowBytes: Int, height: UInt32, paddedRow:
 }
 
 @inline(__always)
-private func nextPowerOfTwoCount(_ value: Int) -> Int {
+internal func nextPowerOfTwoCount(_ value: Int) -> Int {
     if value <= 1 { return 1 }
+    let maxPow2 = 1 << (Int.bitWidth - 2)
+    if value > maxPow2 {
+        return value
+    }
     var v = UInt(value - 1)
     v |= v >> 1
     v |= v >> 2
@@ -74,6 +85,8 @@ public struct GrowBuffer: @unchecked Sendable {
     public let stride: Int
     public let minBytes: Int
     public private(set) var capacity: Int
+    /// `true` when the most recent growth requested a byte size the Metal device refused.
+    public private(set) var allocationFailed: Bool = false
 
     /// Allocates a buffer for `initialCapacity` items of `stride` bytes, floored to `minBytes`.
     public init(
@@ -90,18 +103,24 @@ public struct GrowBuffer: @unchecked Sendable {
         self.stride = max(stride, 1)
         self.minBytes = max(minBytes, 0)
         self.capacity = cap
-        self.buffer = Self.alloc(
+        guard let buf = Self.tryAlloc(
             device: device,
             label: label,
             options: options,
             stride: self.stride,
             capacity: cap,
             minBytes: self.minBytes
-        )
+        ) else {
+            let length = Self.saturatedByteLength(capacity: cap, stride: self.stride, minBytes: self.minBytes)
+            fatalError("GrowBuffer failed to allocate \(length)-byte Metal buffer '\(label)'")
+        }
+        self.buffer = buf
     }
 
-    /// Ensures room for at least `count` items. Returns `true` if a new buffer was allocated
-    /// (capacity grows to the next power of two >= `count`).
+    /// Ensures room for at least `count` items. Returns `true` if growth was triggered
+    /// (capacity grows to the next power of two >= `count`, or keeps `count` past the largest
+    /// representable power of two). If the saturated byte size exceeds what the device can
+    /// allocate, `allocationFailed` becomes `true` and the previous backing buffer stays intact.
     @inline(__always)
     public mutating func ensure(device: MTLDevice, count: Int) -> Bool {
         if count <= capacity {
@@ -113,28 +132,38 @@ public struct GrowBuffer: @unchecked Sendable {
 
     private mutating func grow(device: MTLDevice, count: Int) {
         capacity = nextPowerOfTwoCount(count)
-        buffer = Self.alloc(
+        if let buf = Self.tryAlloc(
             device: device,
             label: label,
             options: options,
             stride: stride,
             capacity: capacity,
             minBytes: minBytes
-        )
+        ) {
+            buffer = buf
+            allocationFailed = false
+        } else {
+            allocationFailed = true
+        }
     }
 
-    private static func alloc(
+    internal static func saturatedByteLength(capacity: Int, stride: Int, minBytes: Int) -> Int {
+        let (prod, overflow) = capacity.multipliedReportingOverflow(by: stride)
+        let bytes = overflow ? Int.max : prod
+        return max(max(bytes, minBytes), 1)
+    }
+
+    private static func tryAlloc(
         device: MTLDevice,
         label: String,
         options: MTLResourceOptions,
         stride: Int,
         capacity: Int,
         minBytes: Int
-    ) -> MTLBuffer {
-        let requested = max(capacity * stride, minBytes)
-        let length = max(requested, 1)
+    ) -> MTLBuffer? {
+        let length = saturatedByteLength(capacity: capacity, stride: stride, minBytes: minBytes)
         guard let buf = device.makeBuffer(length: length, options: options) else {
-            fatalError("GrowBuffer failed to allocate \(length)-byte Metal buffer '\(label)'")
+            return nil
         }
         buf.label = label
         return buf
@@ -178,7 +207,7 @@ public struct Readback: @unchecked Sendable {
     /// Unpadded row width in bytes (`width * bytesPerPixel`).
     @inline(__always)
     public var rowBytes: Int {
-        Int(width * bytesPerPixel)
+        Int(clamping: UInt64(width) * UInt64(bytesPerPixel))
     }
 
     /// Records a blit copy of `texture`'s mip 0 from `(0, 0, 0)` into this readback buffer.

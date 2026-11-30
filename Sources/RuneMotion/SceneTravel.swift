@@ -76,30 +76,32 @@ extension Scene {
     }
 
     /// `matchGeometry` for a `from` that was mid-flight with renderer edge delta `delta` blended
-    /// by `travel` (moving at `travelVelocity`) and drawn radius scale `radiusScale`.
+    /// by its travel progress and drawn radius scale `radiusScale`.
+    /// Samples `Props.TRAVEL` at `now` alongside `exactShown` so between-tick re-matches keep
+    /// the path and renderer delta aligned.
     public mutating func matchGeometryFromFlight(
         _ from: NodeId,
         _ to: NodeId,
         delta: [Float],
-        travel: Vec2,
-        travelVelocity: Vec2,
         radiusScale: Float,
         _ anim: LayoutAnim
     ) {
         precondition(delta.count >= 4, "matchGeometryFromFlight requires 4 edge deltas")
         guard let a = slot(from) else { return }
         let (fe, fv) = exactShown(a)
+        var travel = [SceneDual.c(1.0), SceneDual.c(1.0)]
+        lanesDual(a, Props.TRAVEL.id, into: &travel)
         let start: (Float, Float, Float, Float) = (
-            fe.0 + delta[0] * travel.x,
-            fe.1 + delta[1] * travel.y,
-            fe.2 + delta[2] * travel.x,
-            fe.3 + delta[3] * travel.y
+            fe.0 + delta[0] * travel[0].x,
+            fe.1 + delta[1] * travel[1].x,
+            fe.2 + delta[2] * travel[0].x,
+            fe.3 + delta[3] * travel[1].x
         )
         let vel: (Float, Float, Float, Float) = (
-            fv.0 + delta[0] * travelVelocity.x,
-            fv.1 + delta[1] * travelVelocity.y,
-            fv.2 + delta[2] * travelVelocity.x,
-            fv.3 + delta[3] * travelVelocity.y
+            fv.0 + delta[0] * travel[0].v,
+            fv.1 + delta[1] * travel[1].v,
+            fv.2 + delta[2] * travel[0].v,
+            fv.3 + delta[3] * travel[1].v
         )
         finishMatch(from, to, start: start, vel: vel, radiusScale: radiusScale, anim: anim)
     }
@@ -236,16 +238,9 @@ extension Scene {
         if abs(wOn - wLaid) > q || abs(hOn - hLaid) > q {
             return nil
         }
-        if let sr = path.startRotation {
-            let ownRot = values(i, Props.ROTATE.id)?.first ?? nodes[i].baseRotate
-            let tp: (Float, Float)
-            if let vals = values(i, Props.TRAVEL.id), vals.count >= 2 {
-                let b = vals.startIndex
-                tp = (vals[b], vals[b + 1])
-            } else {
-                tp = (1.0, 1.0)
-            }
-            let curRot = blendRotation(from: sr, to: ownRot, t: 0.5 * (tp.0 + tp.1))
+        if path.startRotation != nil {
+            let ownRot = currentValue(i, Props.ROTATE) ?? nodes[i].baseRotate
+            let curRot = shownRotation(i)
             let rem = abs(shortestAngleDelta(from: curRot, to: ownRot))
             let radius = 0.5 * hypotf(laid.2.x - laid.0.x, laid.3.x - laid.1.x)
             if rem * max(radius, 1.0) > q {
@@ -267,7 +262,7 @@ extension Scene {
         guard let i = slot(id), let path = nodes[i].path else { return }
         endPath(i)
         trackSet(i, Props.FRAME, path.endLocal)
-        nodes[i].dirty = true
+        markDirty(i)
     }
 
     /// Starts or updates screen-space path for slot `i`.
@@ -298,7 +293,7 @@ extension Scene {
         if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] != nil {
             trackSet(i, Props.FRAME, endLocal)
         }
-        nodes[i].dirty = true
+        markDirty(i)
     }
 
     internal mutating func endPath(_ i: Int) {

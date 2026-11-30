@@ -90,3 +90,134 @@ public enum FrameProfiling {
         return saved & (budget | interaction) == 0 ? .off : .wallOnly
     }
 }
+
+/// JSON-lines frame profiling log (`RUNE_FRAME_LOG`, `frame/profile.rs::Log`, commit `8705dbea5`).
+/// Reports open/write/close failures without crashing and caps initial row capacity at 65,536.
+public final class FrameProfileLog: @unchecked Sendable {
+    public static let maxPreallocatedRows: Int = 65_536
+
+    public struct Row: Sendable, Equatable {
+        public var frame: Int
+        public var commits: Int
+        public var shaped: Int
+        public var animating: Bool
+        public var totalMs: Double
+        public var why: [String]
+
+        public init(
+            frame: Int,
+            commits: Int = 0,
+            shaped: Int = 0,
+            animating: Bool = false,
+            totalMs: Double = 0,
+            why: [String] = []
+        ) {
+            self.frame = frame
+            self.commits = commits
+            self.shaped = shaped
+            self.animating = animating
+            self.totalMs = totalMs
+            self.why = why
+        }
+    }
+
+    public private(set) var rows: [Row] = []
+    public private(set) var hasOpenStream: Bool = false
+    public private(set) var lastError: String?
+    #if !os(WASI)
+    private var handle: FileHandle?
+    #endif
+    private let onError: @Sendable (String) -> Void
+
+    private static func defaultReport(_ message: String) {
+        #if !os(WASI)
+        try? FileHandle.standardError.write(contentsOf: Data((message + "\n").utf8))
+        #endif
+    }
+
+    /// Opens `path` for JSON-lines output, or records and reports why it could not and keeps
+    /// summary rows in memory (`frame/profile.rs::Log::open`).
+    public static func open(
+        path: String?,
+        frames: Int = 0,
+        onError: (@Sendable (String) -> Void)? = nil
+    ) -> FrameProfileLog {
+        FrameProfileLog(path: path, frames: frames, onError: onError ?? defaultReport)
+    }
+
+    private init(path: String?, frames: Int, onError: @escaping @Sendable (String) -> Void) {
+        self.onError = onError
+        self.rows.reserveCapacity(min(max(0, frames), Self.maxPreallocatedRows))
+        guard let path else { return }
+        #if !os(WASI)
+        let url = URL(fileURLWithPath: path)
+        do {
+            try Data().write(to: url)
+            self.handle = try FileHandle(forWritingTo: url)
+            self.hasOpenStream = true
+        } catch {
+            let msg = "rune: RUNE_FRAME_LOG \(path): \(error.localizedDescription)"
+            self.lastError = msg
+            onError(msg)
+        }
+        #else
+        let msg = "rune: RUNE_FRAME_LOG \(path): unsupported on WASI"
+        self.lastError = msg
+        onError(msg)
+        #endif
+    }
+
+    /// Appends one profiled frame row, disabling disk streaming cleanly if a write fails.
+    public func push(_ row: Row) {
+        #if !os(WASI)
+        if let fh = handle {
+            var obj: [String: Any] = [
+                "frame": row.frame,
+                "total_ms": row.totalMs,
+                "commits": row.commits,
+                "shaped": row.shaped,
+                "animating": row.animating,
+            ]
+            if row.commits > 0 && !row.why.isEmpty {
+                obj["why"] = row.why
+            }
+            do {
+                var data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+                data.append(0x0A)
+                try fh.write(contentsOf: data)
+            } catch {
+                let msg = "rune-frame-profile: the frame log stopped taking writes; keeping the summary only"
+                lastError = msg
+                onError(msg)
+                try? fh.close()
+                handle = nil
+                hasOpenStream = false
+            }
+        }
+        #endif
+        rows.append(row)
+    }
+
+    /// Writes a final summary line and closes the log, reporting any I/O error instead of crashing.
+    public func finish(summary: [String: Any] = [:]) {
+        #if !os(WASI)
+        guard let fh = handle else { return }
+        handle = nil
+        hasOpenStream = false
+        do {
+            var payload = summary
+            payload["summary"] = true
+            payload["frames"] = rows.count
+            var data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            data.append(0x0A)
+            try fh.write(contentsOf: data)
+            try fh.close()
+        } catch {
+            let msg = "rune-frame-profile: could not close the frame log: \(error.localizedDescription)"
+            lastError = msg
+            onError(msg)
+            try? fh.close()
+        }
+        #endif
+    }
+}

@@ -7,7 +7,7 @@ internal struct ElStrikeSpec: Sendable, Hashable {
     var color: Color?
 }
 
-private enum ShellElExtrasKey {
+internal enum ShellElExtrasKey {
     static let spanRadius = "shell.spanRadius"
     static let strikes = "shell.strikes"
     static let wrapAnywhere = "shell.wrapAnywhere"

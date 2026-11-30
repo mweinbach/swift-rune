@@ -554,13 +554,73 @@ private func fadeMagnitude(_ width: Float) -> Float {
     width > STOP_FADE_BIAS ? abs(width - STOP_FADE_BIAS) : abs(width)
 }
 
+extension PixelSnap {
+    /// Quantizes a device-pixel offset onto the 1/64 px grid so adding it to a snapped integer
+    /// coordinate and translating by an integer scroll shift stays bit-exact across `Float` binades
+    /// (`runtime/paint/pixel_snap.rs::quantize_px`, commits `59471bc8e` & `5cbe0f9c7`).
+    @inline(__always)
+    public static func quantizePx(_ v: Float) -> Float {
+        abs(v) < 131_072.0 ? ((v * 64.0).rounded() / 64.0 + 0.0) : v
+    }
+
+    /// Quantizes `v` (device px) on the device grid against rigid translation `c` (paint containment,
+    /// scroll, sticky and growth offsets): both the rigid origin and the 1/64-quantized offset from it
+    /// round half-up (`runtime/paint/content.rs::on_grid`, commit `b21a08132`).
+    @inline(__always)
+    public static func onGridQuantized(_ v: Float, rigid c: Float) -> Float {
+        let roundHalfUp: (Float) -> Float = { floor($0 + 0.5) }
+        let grid: (Float) -> Float = { ($0 * 64.0).rounded() / 64.0 }
+        return roundHalfUp(grid(v - c)) + roundHalfUp(c)
+    }
+
+    /// Resting square icon origin on one axis inside a box starting at `lo` with exact extent `span`
+    /// and square side `exact` (all device px), snapped against rigid translation `c`
+    /// (`runtime/paint/content.rs::icon_on_grid`, commit `b21a08132`).
+    @inline(__always)
+    public static func iconOnGrid(lo: Float, span: Float, exact: Float, rigid c: Float) -> Float {
+        let roundHalfUp: (Float) -> Float = { floor($0 + 0.5) }
+        let grid: (Float) -> Float = { ($0 * 64.0).rounded() / 64.0 }
+        return roundHalfUp(grid(lo - c) + (grid(span) - grid(exact)) * 0.5) + roundHalfUp(c)
+    }
+
+    /// Destination rect (device px) for an inline or pill image of native size `size` fitted inside
+    /// `[at.x, at.y, drawn.x, drawn.y]`. At rest, near-1:1 sizes snap to exact native texels and the
+    /// origin snaps onto the 1/64-quantized device grid (`runtime/paint/content.rs::inline_image_rect`, `d248a58a7`).
+    @inline(__always)
+    public static func inlineImageRect(
+        at: SIMD2<Float>,
+        drawn: SIMD2<Float>,
+        size: SIMD2<Float>,
+        resting: Bool
+    ) -> SIMD4<Float> {
+        let w = size.x
+        let h = size.y
+        let k = min(drawn.x / w, drawn.y / h)
+        let dw: Float
+        let dh: Float
+        if resting && abs(w * k - w) < 0.05 && abs(h * k - h) < 0.05 {
+            dw = w
+            dh = h
+        } else {
+            dw = w * k
+            dh = h * k
+        }
+        let x = at.x + (drawn.x - dw) * 0.5
+        let y = at.y + (drawn.y - dh) * 0.5
+        if resting {
+            return SIMD4<Float>(onGridQuantized(x, rigid: 0.0), onGridQuantized(y, rigid: 0.0), dw, dh)
+        }
+        return SIMD4<Float>(x, y, dw, dh)
+    }
+}
+
 /// Scales a hairline box (`El.hairline`) by half on its thin axis around its midpoint, matching
-/// Chromium's `height: 1px; transform: scaleY(0.5)` (`runtime/paint/pixel_snap.rs::hairline`).
+/// Chromium's `height: 1px; transform: scaleY(0.5)` (`runtime/paint/pixel_snap.rs::hairline`, `5cbe0f9c7`).
 public func snapHairlineRect(_ edges: SIMD4<Float>, exact: SIMD4<Float>) -> (edges: SIMD4<Float>, alpha: Float) {
     let ew = max(0.0, exact.z - exact.x)
     let eh = max(0.0, exact.w - exact.y)
     let isY = eh <= ew
-    let extent = isY ? eh : ew
+    let extent = PixelSnap.quantizePx(isY ? eh : ew)
     let h = max(floor(extent + 0.5), 1.0)
     var r = edges
     let lo = isY ? r.y : r.x
@@ -574,7 +634,7 @@ public func snapHairlineRect(_ edges: SIMD4<Float>, exact: SIMD4<Float>) -> (edg
         }
         return (r, 0.5 * h)
     }
-    let pad = 0.25 * extent
+    let pad = PixelSnap.quantizePx(0.25 * extent)
     if isY {
         r.y = lo + pad
         r.w = lo + 0.5 * h + pad
@@ -1220,6 +1280,7 @@ extension Runtime {
             clipEdges: SIMD4<Float>,
             fade: SIMD4<UInt32>,
             rotated: Bool,
+            restingImage: Bool = false,
             cullY: (Float, Float)? = nil
         ) {
             for (bgRect, bgColor) in shaped.backgrounds {
@@ -1279,13 +1340,16 @@ extension Runtime {
             }
             for inline in shaped.inlineIcons {
                 if let img = inline.image, img.width > 0, img.height > 0 {
-                    var box = deviceRect(inline.rect)
-                    let fit = min(box.z / Float(img.width), box.w / Float(img.height))
-                    let w = Float(img.width) * fit, h = Float(img.height) * fit
-                    box = SIMD4(box.x + (box.z - w) / 2, box.y + (box.w - h) / 2, w, h)
+                    let rawBox = deviceRect(inline.rect)
+                    let box = PixelSnap.inlineImageRect(
+                        at: SIMD2<Float>(rawBox.x, rawBox.y),
+                        drawn: SIMD2<Float>(rawBox.z, rawBox.w),
+                        size: SIMD2<Float>(Float(img.width), Float(img.height)),
+                        resting: restingImage
+                    )
                     let region = imagePacker.insert(img)
                     let uv = region.edges
-                    let radius = min(inline.cornerRadius * min(sc.x, sc.y) * scale, min(w, h) / 2)
+                    let radius = min(inline.cornerRadius * min(sc.x, sc.y) * scale, min(box.z, box.w) / 2)
                     imageFixups.append((instances.count, uv, Float(img.width), Float(img.height)))
                     instances.append(RenderInstance(rect: box, radii: SIMD4(repeating: radius),
                         fill: SIMD4(repeating: localOpacity), params: SIMD4(Float(region.page), KIND_IMAGE, 0, 1), uv: uv, clip: clipEdges, fade: fade))
@@ -2817,10 +2881,12 @@ extension Runtime {
 
             if !flatFocusWithinShadows {
                 for (sIdx, sh) in shadows.enumerated() where !sh.inset {
-                let sp = sh.spread * scale
+                let sp = PixelSnap.quantizePx(sh.spread * scale)
+                let dx = PixelSnap.quantizePx(sh.x * scale - sp)
+                let dy = PixelSnap.quantizePx(sh.y * scale - sp)
                 let sr = SIMD4<Float>(
-                    rectPx.x + sh.x * scale - sp,
-                    rectPx.y + sh.y * scale - sp,
+                    rectPx.x + dx,
+                    rectPx.y + dy,
                     max(0, rectPx.z + 2 * sp),
                     max(0, rectPx.w + 2 * sp)
                 )
@@ -2848,11 +2914,14 @@ extension Runtime {
                     marks.append(0)
                     continue
                 }
+                // Compute hole/band offset relatively from `(-dx, -dy)` rather than `rectPx - sr`
+                // so `uv` stays position-invariant across float binades (`59471bc8e`).
+                let casterRel = SIMD4<Float>(0.0 - dx, 0.0 - dy, rectPx.z, rectPx.w)
                 let finalRadii: SIMD4<Float>
                 let finalUV: SIMD4<Float>
                 if let hole = shadowHole {
                     finalRadii = SIMD4<Float>(sradii.x, sradii.y, sradii.z, hole)
-                    finalUV = SIMD4<Float>(rectPx.x - sr.x, rectPx.y - sr.y, rectPx.z, rectPx.w)
+                    finalUV = casterRel
                 } else {
                     finalRadii = sradii
                     finalUV = .zero
@@ -2868,7 +2937,7 @@ extension Runtime {
                     fade: activeFade
                 )
                 if opaqueForBands {
-                    PaintBands.pushShadow(into: &instances, marks: &marks, inst: shadowInst, caster: rectPx, radii: radiiPx)
+                    PaintBands.pushShadowRel(into: &instances, marks: &marks, inst: shadowInst, casterRel: casterRel, radii: radiiPx)
                 } else {
                     instances.append(shadowInst)
                     marks.append(0)
@@ -3322,12 +3391,19 @@ extension Runtime {
                 } else {
                     (sx, sy) = (swScale, scale * sc.y)
                     if nodeScaleMotion == .still && !boxGliding && unscaled {
-                        ox = PixelSnap.onGrid(exactEdgesPx.x, contain: inheritedSnap.contain.x * scale)
-                        oy = PixelSnap.onGrid(exactEdgesPx.y, contain: inheritedSnap.contain.y * scale)
+                        ox = PixelSnap.onGridQuantized(exactEdgesPx.x, rigid: inheritedSnap.rigid.x * scale)
+                        oy = PixelSnap.onGridQuantized(exactEdgesPx.y, rigid: inheritedSnap.rigid.y * scale)
                     } else {
                         ox = rectPx.x + (rectPx.z - (exactEdgesPx.z - exactEdgesPx.x)) * 0.5
                         oy = rectPx.y + (rectPx.w - (exactEdgesPx.w - exactEdgesPx.y)) * 0.5
                     }
+                }
+                @inline(__always)
+                func shapeAt(_ p: Vec2) -> SIMD2<Float> {
+                    SIMD2<Float>(
+                        ox + PixelSnap.quantizePx(p.x * sx),
+                        oy + PixelSnap.quantizePx(p.y * sy)
+                    )
                 }
 
                 for op in effective.ops {
@@ -3335,17 +3411,18 @@ extension Runtime {
                     case let .stroke(points, closed, strokeWidth, cap, color):
                         guard points.count >= 2 else { continue }
                         let hw = strokeWidth * 0.5 * swScale
-                        let pad = max(0.5, hw) + 1
+                        let rawPad = max(0.5, hw) + 1.0
+                        let pad = rawPad < 131_072.0 ? (ceil(rawPad * 64.0) / 64.0) : rawPad
                         let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
                         let capFlag: Float = cap == .round ? 1.0 : 0.0
                         let segCount = closed ? points.count : (points.count - 1)
                         for sIdx in 0..<segCount {
-                            let pa = points[sIdx]
-                            let pb = points[(sIdx + 1) % points.count]
-                            let ax = ox + pa.x * sx
-                            let ay = oy + pa.y * sy
-                            let bx = ox + pb.x * sx
-                            let by = oy + pb.y * sy
+                            let va = shapeAt(points[sIdx])
+                            let vb = shapeAt(points[(sIdx + 1) % points.count])
+                            let ax = va.x
+                            let ay = va.y
+                            let bx = vb.x
+                            let by = vb.y
                             let minX = min(ax, bx) - pad
                             let minY = min(ay, by) - pad
                             let maxX = max(ax, bx) + pad
@@ -3366,12 +3443,9 @@ extension Runtime {
                         let tris = Shape.triangulate(points)
                         let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
                         for (indices, aaMask) in tris {
-                            let p0 = points[indices[0]]
-                            let p1 = points[indices[1]]
-                            let p2 = points[indices[2]]
-                            let v0 = SIMD2<Float>(ox + p0.x * sx, oy + p0.y * sy)
-                            let v1 = SIMD2<Float>(ox + p1.x * sx, oy + p1.y * sy)
-                            let v2 = SIMD2<Float>(ox + p2.x * sx, oy + p2.y * sy)
+                            let v0 = shapeAt(points[indices[0]])
+                            let v1 = shapeAt(points[indices[1]])
+                            let v2 = shapeAt(points[indices[2]])
                             let minX = min(v0.x, min(v1.x, v2.x))
                             let minY = min(v0.y, min(v1.y, v2.y))
                             let maxX = max(v0.x, max(v1.x, v2.x))
@@ -3392,10 +3466,9 @@ extension Runtime {
                         let (verts, tris) = Shape.triangulateCompound(contours, rule: rule)
                         let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
                         for (indices, aaMask) in tris {
-                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
-                            let v0 = SIMD2<Float>(ox + p0.x * sx, oy + p0.y * sy)
-                            let v1 = SIMD2<Float>(ox + p1.x * sx, oy + p1.y * sy)
-                            let v2 = SIMD2<Float>(ox + p2.x * sx, oy + p2.y * sy)
+                            let v0 = shapeAt(verts[indices[0]])
+                            let v1 = shapeAt(verts[indices[1]])
+                            let v2 = shapeAt(verts[indices[2]])
                             let minX = min(v0.x, min(v1.x, v2.x))
                             let minY = min(v0.y, min(v1.y, v2.y))
                             let maxX = max(v0.x, max(v1.x, v2.x))
@@ -3416,10 +3489,9 @@ extension Runtime {
                         let (verts, tris) = area.triangles()
                         let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
                         for (indices, aaMask) in tris {
-                            let p0 = verts[indices[0]], p1 = verts[indices[1]], p2 = verts[indices[2]]
-                            let v0 = SIMD2<Float>(ox + p0.x * sx, oy + p0.y * sy)
-                            let v1 = SIMD2<Float>(ox + p1.x * sx, oy + p1.y * sy)
-                            let v2 = SIMD2<Float>(ox + p2.x * sx, oy + p2.y * sy)
+                            let v0 = shapeAt(verts[indices[0]])
+                            let v1 = shapeAt(verts[indices[1]])
+                            let v2 = shapeAt(verts[indices[2]])
                             let minX = min(v0.x, min(v1.x, v2.x))
                             let minY = min(v0.y, min(v1.y, v2.y))
                             let maxX = max(v0.x, max(v1.x, v2.x))
@@ -3446,7 +3518,12 @@ extension Runtime {
                             (radii.count > 3 ? radii[3] : 0) * swScale
                         )
                         instances.append(RenderInstance(
-                            rect: SIMD4<Float>(ox + r[0] * sx, oy + r[1] * sy, r[2] * sx, r[3] * sy),
+                            rect: SIMD4<Float>(
+                                ox + PixelSnap.quantizePx(r[0] * sx),
+                                oy + PixelSnap.quantizePx(r[1] * sy),
+                                PixelSnap.quantizePx(r[2] * sx),
+                                PixelSnap.quantizePx(r[3] * sy)
+                            ),
                             radii: r4,
                             fill: col,
                             border: .zero,
@@ -3461,10 +3538,9 @@ extension Runtime {
                         for t in 0..<masks.count {
                             let color = colors[min(t, colors.count - 1)]
                             let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
-                            let p0 = points[t * 3], p1 = points[t * 3 + 1], p2 = points[t * 3 + 2]
-                            let v0 = SIMD2<Float>(ox + p0.x * sx, oy + p0.y * sy)
-                            let v1 = SIMD2<Float>(ox + p1.x * sx, oy + p1.y * sy)
-                            let v2 = SIMD2<Float>(ox + p2.x * sx, oy + p2.y * sy)
+                            let v0 = shapeAt(points[t * 3])
+                            let v1 = shapeAt(points[t * 3 + 1])
+                            let v2 = shapeAt(points[t * 3 + 2])
                             let minX = min(v0.x, min(v1.x, v2.x))
                             let minY = min(v0.y, min(v1.y, v2.y))
                             let maxX = max(v0.x, max(v1.x, v2.x))
@@ -3512,9 +3588,9 @@ extension Runtime {
                     let ix: Float
                     let iy: Float
                     if restingExact && exactSide > 1e-4 {
-                        let contain = inheritedSnap.contain * scale
-                        ix = PixelSnap.onGrid(exactEdgesPx.x + (effRect.width * scale - exactSide) * 0.5, contain: contain.x)
-                        iy = PixelSnap.onGrid(exactEdgesPx.y + (effRect.height * scale - exactSide) * 0.5, contain: contain.y)
+                        let rigidPx = inheritedSnap.rigid * scale
+                        ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
+                        iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
                     } else {
                         ix = rectPx.x + (rectPx.z - pw) * 0.5
                         iy = rectPx.y + (rectPx.w - ph) * 0.5
@@ -3601,9 +3677,9 @@ extension Runtime {
                        abs(exactSide - iconSizePt * scale) < 1.0 / 512.0,
                        abs(exactSide - pw) < 1.0 / 512.0, pw == ph,
                        abs(paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation) < 1e-6 {
-                        let contain = inheritedSnap.contain * scale
-                        ix = PixelSnap.onGrid(exactEdgesPx.x + (effRect.width * scale - exactSide) * 0.5, contain: contain.x)
-                        iy = PixelSnap.onGrid(exactEdgesPx.y + (effRect.height * scale - exactSide) * 0.5, contain: contain.y)
+                        let rigidPx = inheritedSnap.rigid * scale
+                        ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
+                        iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
                     } else {
                         ix = rectPx.x + (rectPx.z - pw) * 0.5
                         iy = rectPx.y + (rectPx.w - ph) * 0.5
@@ -3703,7 +3779,8 @@ extension Runtime {
                     defaultTextColor: defaultTextColor,
                     clipEdges: inputClipEdges,
                     fade: activeFade,
-                    rotated: parentIsRotated || abs(el.rotate) > 1e-4
+                    rotated: parentIsRotated || abs(el.rotate) > 1e-4,
+                    restingImage: !inheritedSnap.off && nodeScaleMotion == .still && !boxGliding && unscaled && !(parentIsRotated || abs(el.rotate) > 1e-4)
                 )
                 if focused && edit.hasSelection && edit.preedit == nil && !resolvedInput.showingPlaceholder {
                     let displayRange = resolvedInput.selectionRange(for: edit)
@@ -4011,6 +4088,7 @@ extension Runtime {
                     clipEdges: activeClip,
                     fade: activeFade,
                     rotated: parentIsRotated || abs(el.rotate) > 1e-4,
+                    restingImage: !inheritedSnap.off && nodeScaleMotion == .still && !boxGliding && unscaled && !(parentIsRotated || abs(el.rotate) > 1e-4),
                     cullY: isRotatedScope ? nil : (visibleMinY, visibleMaxY)
                 )
                 var combinedHighlights = el.textHighlights ?? []

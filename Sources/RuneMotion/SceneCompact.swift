@@ -15,6 +15,8 @@ extension Scene {
             || free.capacity > 64
             || index.capacity > nodeFloor
             || order.capacity > nodeFloor
+            || orderPos.capacity > nodeFloor
+            || dirtySlots.capacity > 64
             || out.capacity > nodeFloor
             || late.capacity > 64
             || exitingNodes.capacity > 64
@@ -60,6 +62,17 @@ extension Scene {
             index = newIndex
             free = []
             order = []
+            orderPos = []
+            var remappedDirty: [UInt32] = []
+            remappedDirty.reserveCapacity(dirtySlots.count)
+            for slot in dirtySlots {
+                let mapped = mapSlot(slot)
+                if mapped != Self.noneIdx {
+                    remappedDirty.append(mapped)
+                }
+            }
+            dirtySlots = remappedDirty
+            shrinkArray(&dirtySlots, floor: 16)
             orderDirty = true
             invalidateSnapshot()
             shrinkArray(&out, floor: max(live, 16))

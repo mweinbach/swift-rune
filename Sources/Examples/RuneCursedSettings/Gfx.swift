@@ -70,6 +70,51 @@ final class CursedCompositor: Compositor, @unchecked Sendable {
         res = nil
     }
 
+    /// Flattens `KIND_LAYER` / `KIND_LAYER_END` scopes before partitioning UI primitives into
+    /// background (non-glyph) and foreground (glyph) passes (`examples/cursed-settings/src/gfx.rs`, #2948).
+    ///
+    /// This demo owns a different effect graph: it splits glyphs from their backgrounds and
+    /// inserts effects between individual nodes. Preserving flattened opacity semantics avoids
+    /// splitting a `KIND_LAYER` scope across `drawRange` passes or leaving unencoded layer targets.
+    static func flattenLayerScopes(
+        _ instances: [RenderInstance],
+        marks: [UInt32]
+    ) -> (bg: [RenderInstance], bgMarks: [UInt32], fg: [RenderInstance], fgMarks: [UInt32]) {
+        var bg: [RenderInstance] = []
+        var bgMarks: [UInt32] = []
+        var fg: [RenderInstance] = []
+        var fgMarks: [UInt32] = []
+        bg.reserveCapacity(instances.count)
+        bgMarks.reserveCapacity(instances.count)
+        fg.reserveCapacity(instances.count / 2)
+        fgMarks.reserveCapacity(instances.count / 2)
+
+        var opacity: Float = 1.0
+        var opacityStack: [Float] = []
+        for (i, ins) in instances.enumerated() {
+            if ins.params.y == KIND_LAYER {
+                opacityStack.append(opacity)
+                let layerOpacity: Float = ins.fill.w.isFinite ? min(max(ins.fill.w, 0.0), 1.0) : 1.0
+                opacity *= layerOpacity
+                continue
+            }
+            if ins.params.y == KIND_LAYER_END {
+                opacity = opacityStack.popLast() ?? 1.0
+                continue
+            }
+            let flattened = CursedGfx.applyOpacity(ins, opacity)
+            let mark = i < marks.count ? marks[i] : 0
+            if flattened.params.y == KIND_GLYPH {
+                fg.append(flattened)
+                fgMarks.append(mark)
+            } else {
+                bg.append(flattened)
+                bgMarks.append(mark)
+            }
+        }
+        return (bg, bgMarks, fg, fgMarks)
+    }
+
     func render(frame: CompositorFrame<CursedState>) {
         let state = frame.runtime.state
         let p = state.p
@@ -121,6 +166,38 @@ final class CursedCompositor: Compositor, @unchecked Sendable {
             res = current
         }
 
+        var flatRenderFrame: RenderFrame? = nil
+        var bgCount = 0
+        var fgCount = 0
+        if var rf = frame.renderFrame {
+            let split = Self.flattenLayerScopes(rf.instances, marks: rf.marks)
+            bgCount = split.bg.count
+            fgCount = split.fg.count
+            var combined: [RenderInstance] = []
+            combined.reserveCapacity(bgCount + fgCount)
+            combined.append(contentsOf: split.bg)
+            combined.append(contentsOf: split.fg)
+            var combinedMarks: [UInt32] = []
+            combinedMarks.reserveCapacity(bgCount + fgCount)
+            combinedMarks.append(contentsOf: split.bgMarks)
+            combinedMarks.append(contentsOf: split.fgMarks)
+            rf.instances = combined
+            rf.marks = combinedMarks
+            flatRenderFrame = rf
+        }
+
+        if let uiRenderer = frame.renderer, let target = frame.targetTexture, let flatFrame = flatRenderFrame {
+            _ = uiRenderer.prepare(frame: flatFrame, viewport: size)
+            if bgCount > 0 {
+                _ = uiRenderer.drawRange(
+                    frame: flatFrame,
+                    into: target,
+                    commandBuffer: cmd,
+                    range: 0..<bgCount
+                )
+            }
+        }
+
         var layers: [FxLayer] = []
         let wf = Float(w)
         let hf = Float(h)
@@ -159,6 +236,15 @@ final class CursedCompositor: Compositor, @unchecked Sendable {
                 enc.endEncoding()
             }
         }
+
+        if let uiRenderer = frame.renderer, let target = frame.targetTexture, let flatFrame = flatRenderFrame, fgCount > 0 {
+            _ = uiRenderer.drawRange(
+                frame: flatFrame,
+                into: target,
+                commandBuffer: cmd,
+                range: bgCount..<(bgCount + fgCount)
+            )
+        }
         #else
         let deviceKey = frame.deviceKey
         let size = frame.pixelSize
@@ -174,6 +260,16 @@ final class CursedCompositor: Compositor, @unchecked Sendable {
 /// (Firewall flames, Electric fence arcs, Hot-reload embers, Spotlight glow) into `RGBA8Atlas`.
 enum CursedGfx {
     static let flushSeconds: Double = 1.6
+
+    /// Applies flattened `KIND_LAYER` opacity to `ins` without corrupting non-colour `border` payloads
+    /// (Windfoil outline glyphs store their GPU outline record metadata in `border`, wrapped images
+    /// store their placed rect in `border`, and layer headers store rotation/pivot in `border`).
+    /// Port of `examples/cursed-settings/src/gfx.rs::apply_opacity` (#2948).
+    static func applyOpacity(_ ins: RenderInstance, _ opacity: Float) -> RenderInstance {
+        var out = ins
+        out.scaleOpacity(opacity)
+        return out
+    }
 
     #if canImport(Metal)
     private final class Box: @unchecked Sendable {

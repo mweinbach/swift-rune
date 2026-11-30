@@ -481,7 +481,9 @@ public enum Fx: Sendable, Equatable {
             let (s, a): (UInt32, UInt32) = switch d {
             case .heatHaze: (1, 6)
             case .shockwave: (3, 0)
-            case .lens(let l): (l.frost > 0 ? 12 : 12, 0)
+            // Frosted reads the blur pyramid at each of the refracted three channels; the clear
+            // lens reads the backdrop there alone, its rim-soften loop staying in the thin rim band.
+            case .lens(let l): (l.frost > 0 ? 12 : 4, 0)
             case .crt: (7, 0)
             case .chromaSplit: (3, 0)
             }

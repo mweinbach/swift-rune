@@ -1,6 +1,6 @@
 import Foundation
 #if canImport(Metal)
-import Metal
+@preconcurrency import Metal
 #endif
 
 // MARK: - Per-Thread GPU Error Scopes (`crates/rune-gpu/src/metal/device.rs`, `health.rs`)
@@ -63,9 +63,21 @@ public final class GpuErrorScopeStack: @unchecked Sendable {
         lock.withLock { stack.count }
     }
 
+    private final class ScopeThreadToken: Sendable {}
+    private static let scopeThreadTokenKey = "rune.gpu.errorScopeThreadToken"
+
+    private static func currentThreadId() -> ObjectIdentifier {
+        if let existing = RuneExecutionContext.locals[scopeThreadTokenKey] as? ScopeThreadToken {
+            return ObjectIdentifier(existing)
+        }
+        let created = ScopeThreadToken()
+        RuneExecutionContext.locals[scopeThreadTokenKey] = created
+        return ObjectIdentifier(created)
+    }
+
     /// Pushes an error scope for the current thread.
     public func push(_ filter: GpuErrorFilter) -> GpuErrorScopeToken {
-        let tid = ObjectIdentifier(Thread.current)
+        let tid = Self.currentThreadId()
         return lock.withLock {
             let id = nextId
             nextId &+= 1
@@ -89,7 +101,7 @@ public final class GpuErrorScopeStack: @unchecked Sendable {
     /// Returns `true` when captured; `false` when no matching scope is active on this thread.
     @discardableResult
     public func capture(_ filter: GpuErrorFilter, message: String) -> Bool {
-        let tid = ObjectIdentifier(Thread.current)
+        let tid = Self.currentThreadId()
         return lock.withLock {
             guard let idx = stack.lastIndex(where: { $0.threadId == tid && $0.filter == filter }) else {
                 return false
@@ -765,6 +777,19 @@ public enum MetalDeviceCapabilities {
         return false
     }
 
+    /// Checks whether a Metal device supports pass-boundary timestamp queries: requires BOTH
+    /// stage-boundary counter sampling AND a `"timestamp"` counter set (`ed8e5d46b`).
+    public static func supportsTimestampQueries(_ device: MTLDevice) -> Bool {
+        #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+        if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
+            let stageBoundary = device.supportsCounterSampling(.atStageBoundary)
+            let names = device.counterSets?.map(\.name) ?? []
+            return MetalTimestampSupport.isSupported(stageBoundary: stageBoundary, counterSetNames: names)
+        }
+        #endif
+        return false
+    }
+
     /// Directly writes a rectangle into a CPU-accessible (`storageModeShared` / `managed`) Metal
     /// texture via `replace(region:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:)`
     /// (`metal::encode::replace_texture`, `#2414`).
@@ -787,6 +812,49 @@ public enum MetalDeviceCapabilities {
             bytesPerRow: bytesPerRow,
             bytesPerImage: bytesPerImage
         )
+    }
+
+    /// Bounds-checked in-place rectangle write into mip 0 of a shared Metal texture (`ed8e5d46b`).
+    /// Returns `false` without asserting or writing when `format` has no single block size,
+    /// `width == 0 || height == 0`, `data` is too short, or the rectangle extends past mip 0.
+    @discardableResult
+    public static func replaceTextureRect(
+        texture: MTLTexture,
+        format: GpuTextureFormat,
+        x: UInt32,
+        y: UInt32,
+        width: UInt32,
+        height: UInt32,
+        data: [UInt8]
+    ) -> Bool {
+        guard let block = format.blockCopySize(aspect: .all),
+              width > 0, height > 0,
+              let rowBytes = Int(exactly: UInt64(width) * UInt64(block))
+        else {
+            return false
+        }
+        let (need, needOv) = rowBytes.multipliedReportingOverflow(by: Int(height))
+        guard !needOv, data.count >= need else { return false }
+        let (xEnd, xOv) = Int(x).addingReportingOverflow(Int(width))
+        let (yEnd, yOv) = Int(y).addingReportingOverflow(Int(height))
+        guard !xOv, !yOv, xEnd <= texture.width, yEnd <= texture.height else { return false }
+        let region = MTLRegion(
+            origin: MTLOrigin(x: Int(x), y: Int(y), z: 0),
+            size: MTLSize(width: Int(width), height: Int(height), depth: 1)
+        )
+        let bpr = height > 1 ? rowBytes : 0
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                slice: 0,
+                withBytes: base,
+                bytesPerRow: bpr,
+                bytesPerImage: 0
+            )
+        }
+        return true
     }
 
     /// Encodes a clear-only render pass to zero an uninitialized Private render-target subresource

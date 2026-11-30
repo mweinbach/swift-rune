@@ -795,16 +795,6 @@ public struct Scene: Sendable {
             p == Props.FILL.id || p == Props.CORNERS.id
         }
 
-        /// Marks the node to present again for a change to `p`.
-        @inline(__always)
-        mutating func changed(_ p: PropId) {
-            if Self.isSelfOnly(p) {
-                paintDirty = true
-            } else {
-                dirty = true
-            }
-        }
-
         /// Moves this node's presence one event on, updating `exiting`, and asks for what the
         /// scene should do about it.
         mutating func phaseStep(exiting: inout [NodeId], _ event: PhaseEvent) -> [PhaseAct] {
@@ -832,7 +822,11 @@ public struct Scene: Sendable {
     internal var rootHead: UInt32 = Scene.noneIdx
     internal var rootTail: UInt32 = Scene.noneIdx
     internal var order: [UInt32] = []
+    internal var orderPos: [UInt32] = []
     internal var orderDirty: Bool = false
+    internal var dirtySlots: [UInt32] = []
+    internal var dirtyAll: Bool = false
+    internal var forceFullPresent: Bool = false
     // One actual exit proves that live ID lookups may succeed. A frame replaces a retired witness.
     internal var exitingSlot = Scene.noneIdx
     fileprivate var snapshot: OrderedScenePoses?
@@ -912,41 +906,71 @@ public struct Scene: Sendable {
         store.setNodeTimeScale(id, scale)
     }
 
+    @inline(__always)
+    internal mutating func markDirty(_ i: Int) {
+        if !nodes[i].alive {
+            return
+        }
+        if !dirtyAll && !nodes[i].dirty && !nodes[i].paintDirty {
+            dirtySlots.append(UInt32(i))
+        }
+        nodes[i].dirty = true
+    }
+
+    @inline(__always)
+    internal mutating func markChanged(_ i: Int, _ p: PropId) {
+        if !nodes[i].alive {
+            return
+        }
+        if !dirtyAll && !nodes[i].dirty && !nodes[i].paintDirty {
+            dirtySlots.append(UInt32(i))
+        }
+        if Node.isSelfOnly(p) {
+            nodes[i].paintDirty = true
+        } else {
+            nodes[i].dirty = true
+        }
+    }
+
+    internal mutating func markAllDirty() {
+        var any = false
+        for i in nodes.indices where nodes[i].alive {
+            nodes[i].dirty = true
+            any = true
+        }
+        dirtySlots.removeAll(keepingCapacity: true)
+        dirtyAll = any
+    }
+
     public mutating func setPixelScale(_ s: Float) {
         let prev = store.pixelScale
         store.setPixelScale(s)
         if store.pixelScale != prev {
-            for i in nodes.indices where nodes[i].alive {
-                nodes[i].dirty = true
-            }
+            markAllDirty()
         }
     }
 
     public mutating func setReducedMotion(_ on: Bool) {
         store.setReducedMotion(on)
-        for i in nodes.indices where nodes[i].alive {
-            nodes[i].dirty = true
-        }
+        markAllDirty()
     }
 
     public mutating func setTrace(_ trace: MotionTrace?) {
         self.trace = trace
-        for i in nodes.indices where nodes[i].alive {
-            nodes[i].dirty = true
-        }
+        markAllDirty()
     }
 
     public var isTracing: Bool { trace != nil }
 
     public mutating func traceName(_ id: NodeId, _ name: String?) {
         if trace?.name(id, name) == true, let i = slot(id) {
-            nodes[i].dirty = true
+            markDirty(i)
         }
     }
 
     public mutating func traceNamespace(_ id: NodeId, _ ns: (String, String)?) {
         if trace?.namespace(id, ns) == true, let i = slot(id) {
-            nodes[i].dirty = true
+            markDirty(i)
         }
     }
 
@@ -970,6 +994,11 @@ public struct Scene: Sendable {
     public func phase(_ id: NodeId) -> ScenePhase? {
         guard let i = slot(id) else { return nil }
         return nodes[i].presence.public(nodes[i].generation)
+    }
+
+    /// Nodes presented during the most recent `frame()` (plus any subsequent `present()`).
+    public var changed: [Presented] {
+        out
     }
 
     /// Nodes currently in `ScenePhase.exiting`, in no fixed order.
@@ -1077,7 +1106,7 @@ public struct Scene: Sendable {
             if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] != nil || store.has(id, Props.FRAME) {
                 trackSet(i, Props.FRAME, frame)
             }
-            nodes[i].dirty = true
+            markDirty(i)
             return
         }
         if old == frame && !hadPath {
@@ -1212,7 +1241,7 @@ public struct Scene: Sendable {
                 delay: anim.y.delay, velocityRule: anim.y.velocityRule, token: anim.y.token, laneVelocities: nil
             )
         }
-        nodes[i].dirty = true
+        markDirty(i)
     }
 
     internal func parentTargetOrigin(_ i: Int) -> Vec2 {
@@ -1398,9 +1427,9 @@ public struct Scene: Sendable {
 
         for (tid, node, p) in store.touchedTracks() {
             guard let i = slot(node) else { continue }
-            nodes[i].changed(p)
             let pid = Int(p.rawValue)
             nodes[i].tracks[pid] = tid
+            markChanged(i, p)
         }
 
         // Screen travel checks in start order (travelling), not tree order.
@@ -1513,9 +1542,104 @@ public struct Scene: Sendable {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree again;
     /// one only `paintDirty` presents alone.
     private mutating func presentDirty() {
+        if !forceFullPresent && !dirtyAll && dirtySlots.isEmpty {
+            return
+        }
         let firstChange = out.count
         let scale = store.pixelScale
         let reduced = store.reducedMotion
+        let cap = max(order.count / 2, 8)
+        if !forceFullPresent && !dirtyAll && dirtySlots.count <= cap {
+            var k = 0
+            while k < dirtySlots.count {
+                let i = Int(dirtySlots[k])
+                k += 1
+                if i >= nodes.count || !nodes[i].alive {
+                    continue
+                }
+                if nodes[i].dirty || nodes[i].cascades {
+                    var c = nodes[i].firstChild
+                    while c != Self.noneIdx {
+                        let ci = Int(c)
+                        if !nodes[ci].cascades {
+                            if !nodes[ci].dirty && dirtySlots.count >= cap {
+                                dirtyAll = true
+                                break
+                            }
+                            nodes[ci].cascades = true
+                            if !nodes[ci].dirty {
+                                dirtySlots.append(c)
+                            }
+                        }
+                        c = nodes[ci].nextSibling
+                    }
+                    if dirtyAll {
+                        break
+                    }
+                }
+            }
+        } else {
+            dirtyAll = true
+        }
+        if !dirtyAll {
+            dirtySlots.removeAll { s in
+                let i = Int(s)
+                return !(i < nodes.count && nodes[i].alive && i < orderPos.count && orderPos[i] != Self.noneIdx)
+            }
+            dirtySlots.sort { orderPos[Int($0)] < orderPos[Int($1)] }
+            if dirtySlots.count > 1 {
+                var write = 1
+                for read in 1..<dirtySlots.count {
+                    if dirtySlots[read] != dirtySlots[write - 1] {
+                        dirtySlots[write] = dirtySlots[read]
+                        write += 1
+                    }
+                }
+                if write < dirtySlots.count {
+                    dirtySlots.removeLast(dirtySlots.count - write)
+                }
+            }
+            var lastParent = Self.noneIdx
+            var targetOrigin = Vec2.zero
+            for k in 0..<dirtySlots.count {
+                let i = Int(dirtySlots[k])
+                let parentDirty = nodes[i].cascades
+                let own = nodes[i].dirty || nodes[i].paintDirty
+                nodes[i].cascades = false
+                nodes[i].dirty = false
+                nodes[i].paintDirty = false
+                if own || parentDirty {
+                    let parent = nodes[i].parent
+                    if parent != lastParent {
+                        targetOrigin = parentTargetOrigin(i)
+                        lastParent = parent
+                    }
+                    let p = computePresented(
+                        i,
+                        scale: scale,
+                        reduced: reduced,
+                        ownDirty: own,
+                        parentDirty: parentDirty,
+                        targetOrigin: targetOrigin
+                    )
+                    nodes[i].last = p
+                    out.append(p)
+                }
+            }
+            dirtySlots.removeAll(keepingCapacity: true)
+            if out.count != firstChange {
+                snapshot = nil
+            }
+            return
+        }
+        dirtyAll = false
+        for s in dirtySlots {
+            let i = Int(s)
+            if i < nodes.count {
+                nodes[i].cascades = false
+            }
+        }
+        dirtySlots.removeAll(keepingCapacity: true)
         // Siblings are adjacent in presentation order and share the same target origin.
         var lastParent = Self.noneIdx
         var targetOrigin = Vec2.zero
@@ -1532,11 +1656,20 @@ public struct Scene: Sendable {
                     targetOrigin = parentTargetOrigin(i)
                     lastParent = parent
                 }
-                let p = computePresented(i, scale: scale, reduced: reduced, ownDirty: own,
-                                         parentDirty: parentDirty, targetOrigin: targetOrigin)
+                let p = computePresented(
+                    i,
+                    scale: scale,
+                    reduced: reduced,
+                    ownDirty: own,
+                    parentDirty: parentDirty,
+                    targetOrigin: targetOrigin
+                )
                 nodes[i].last = p
                 out.append(p)
             }
+        }
+        for slotIdx in order {
+            nodes[Int(slotIdx)].cascades = false
         }
         if out.count != firstChange {
             snapshot = nil
@@ -1879,11 +2012,12 @@ public struct Scene: Sendable {
                 generation: 0, anchor: Vec2(0.5, 0.5), reveal: nil, path: nil,
                 rideTrailing: false, rideVertical: 0.0,
                 tracks: NodeTracks(),
-                dirty: true, paintDirty: false, cascades: false, world: .zero, origin: .zero, last: nil
+                dirty: false, paintDirty: false, cascades: false, world: .zero, origin: .zero, last: nil
             ))
             rests.append(SceneRest())
             index[id.rawValue] = UInt32(idx)
             orderDirty = true
+            markDirty(idx)
             return idx
         }
         nodes[idx] = Node(
@@ -1901,11 +2035,12 @@ public struct Scene: Sendable {
             generation: 0, anchor: Vec2(0.5, 0.5), reveal: nil, path: nil,
             rideTrailing: false, rideVertical: 0.0,
             tracks: NodeTracks(),
-            dirty: true, paintDirty: false, cascades: false, world: .zero, origin: .zero, last: nil
+            dirty: false, paintDirty: false, cascades: false, world: .zero, origin: .zero, last: nil
         )
         rests[idx] = SceneRest()
         index[id.rawValue] = UInt32(idx)
         orderDirty = true
+        markDirty(idx)
         return idx
     }
 
@@ -1961,7 +2096,7 @@ public struct Scene: Sendable {
         if nodes[i].parent == newParentIdx { return }
         unlinkNodeSlot(i)
         linkNodeSlot(i, parent: newParentIdx)
-        nodes[i].dirty = true
+        markDirty(i)
     }
 
     /// Re-links `parentIdx`'s children so active seen slots follow `orderedSlots` (preserving any exiting tail).
@@ -2074,6 +2209,18 @@ public struct Scene: Sendable {
                 c = nodes[Int(c)].nextSibling
             }
             k += 1
+        }
+        orderPos.removeAll(keepingCapacity: true)
+        orderPos.reserveCapacity(nodes.count)
+        for _ in 0..<nodes.count {
+            orderPos.append(Self.noneIdx)
+        }
+        for (pos, slot) in order.enumerated() {
+            orderPos[Int(slot)] = UInt32(pos)
+        }
+        let need = max(nodes.count, 8)
+        if dirtySlots.capacity < need {
+            dirtySlots.reserveCapacity(need)
         }
         orderDirty = false
     }
@@ -2251,7 +2398,7 @@ public struct Scene: Sendable {
                Self.matchesRestingSpec(existing, spec, localFrame: localFrame, nodes: nodes, store: store) {
                 // Ordinary commits publish unchanged nodes too. Virtual remounts only
                 // present these nodes when their parent moves.
-                if !retainingUnchanged { nodes[existing].dirty = true }
+                if !retainingUnchanged { markDirty(existing) }
                 children.append((nodes[existing].parent, UInt32(existing)))
                 continue
             }
@@ -2423,7 +2570,7 @@ public struct Scene: Sendable {
                         }
                     }
                 }
-                nodes[existingIdx].dirty = true
+                markDirty(existingIdx)
             } else if !cut, let m = matchedStarts[spec.id] {
                 insert(spec.id, localSpec, .initial)
                 if let i = slot(spec.id) {
@@ -2575,7 +2722,10 @@ public struct Scene: Sendable {
         rootHead = Self.noneIdx
         rootTail = Self.noneIdx
         order.removeAll(keepingCapacity: true)
+        orderPos.removeAll(keepingCapacity: true)
         orderDirty = false
+        dirtySlots.removeAll(keepingCapacity: true)
+        dirtyAll = false
         snapshot = nil
         snapshotPositions = nil
         travelling.removeAll(keepingCapacity: true)

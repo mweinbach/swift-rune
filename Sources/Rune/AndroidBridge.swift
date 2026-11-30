@@ -48,6 +48,47 @@ public enum AndroidLogcat {
     }
 }
 
+/// Guards Android JNI native entry points so thrown errors are logged and converted into a safe
+/// fallback (`nil`, `false`, `0`, or `Void`) instead of propagating unhandled across JNI
+/// (`platform/android/bridge.rs::jni_guard`, commits `5a3d1d898` & `fc69f189b`).
+public enum AndroidJniGuard {
+    public static func run<R>(
+        entryPoint: String,
+        fallback: R,
+        logSink: ((AndroidLogPriority, String, String) -> Void)? = nil,
+        _ body: () throws -> R
+    ) -> R {
+        do {
+            return try body()
+        } catch {
+            AndroidLogcat.write(
+                priority: .error,
+                text: "rune: android JNI handler '\(entryPoint)' failed: \(error)",
+                sink: logSink
+            )
+            return fallback
+        }
+    }
+
+    public static func runVoid(
+        entryPoint: String,
+        logSink: ((AndroidLogPriority, String, String) -> Void)? = nil,
+        _ body: () throws -> Void
+    ) {
+        run(entryPoint: entryPoint, fallback: (), logSink: logSink, body)
+    }
+
+    /// Sanitizes an incoming JNI float coordinate or scroll delta so NaN/Inf never reach runtime layout.
+    public static func cleanFiniteFloat(_ value: Float, fallback: Float = 0.0) -> Float {
+        value.isFinite ? value : fallback
+    }
+
+    /// Sanitizes an incoming JNI display density so NaN/Inf/non-positive values never divide by zero.
+    public static func cleanPositiveDensity(_ density: Float, fallback: Float = 1.0) -> Float {
+        (density.isFinite && density > 0.0) ? density : fallback
+    }
+}
+
 /// Specification of one JNI `RegisterNatives` method exposed on `dev.rune.RuneView` or
 /// `dev.rune.RuneClipboard` (`platform/android/host.rs` + `bridge.rs` + `selection_jni.rs`).
 public struct AndroidNativeMethodSpec: Equatable, Sendable {

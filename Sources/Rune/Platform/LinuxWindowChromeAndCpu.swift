@@ -260,6 +260,21 @@ public enum LinuxCpuHandover {
     public static let retryAfter: TimeInterval = 30.0
     /// Maximum automatic GPU startup retries before staying on CPU permanently.
     public static let maxTries: UInt8 = 3
+    /// Maximum X11 CPU frame buffer allocation (256 MiB: 8192x8192 at 32 bpp)
+    /// (`platform/cpu_frames/x11.rs::MAX_FRAME_BYTES`, `5a3d1d898`).
+    public static let maxX11FrameBytes: Int = 256 * 1024 * 1024
+
+    /// Computes the byte length of an X11 BGRX frame (`width * height * 4`), returning `nil` if
+    /// multiplication overflows `Int` or exceeds `maxX11FrameBytes` (`256 MiB`)
+    /// (`platform/cpu_frames/x11.rs::frame_len`, `5a3d1d898`).
+    public static func x11FrameLength(width: UInt32, height: UInt32) -> Int? {
+        guard let w = Int(exactly: width), let h = Int(exactly: height) else { return nil }
+        let (stride, strideOverflow) = w.multipliedReportingOverflow(by: 4)
+        guard !strideOverflow else { return nil }
+        let (len, lenOverflow) = stride.multipliedReportingOverflow(by: h)
+        guard !lenOverflow, len <= maxX11FrameBytes else { return nil }
+        return len
+    }
 
     /// GPU adapter selection policy (`gpu::fallback::Policy`).
     public enum AdapterPolicy: Sendable, Equatable {

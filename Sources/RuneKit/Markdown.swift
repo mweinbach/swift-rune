@@ -1067,6 +1067,57 @@ public enum MarkdownFind {
         return findAll(in: src, doc: MarkdownDocCache.shared.docCached(src, autolink: true), query: query, caseSensitivity: caseSensitivity)
     }
 
+    /// Bytes of Mermaid sources `mermaidSupported` remembers per execution context (`SUPPORTED_BYTES`, r547).
+    internal static let mermaidSupportedBytes: Int = 64 << 10
+
+    private final class MermaidSupportedStore {
+        var cache = BudgetCache<String, Bool>(
+            limitBytes: MarkdownFind.mermaidSupportedBytes,
+            entryLimit: .max,
+            frameGeneration: { 0 }
+        )
+        var parses: Int = 0
+    }
+
+    private static func mermaidSupportedStore() -> MermaidSupportedStore {
+        runeExecutionLocal(forKey: "rune.kit.markdownFindMermaidSupported", create: MermaidSupportedStore.init)
+    }
+
+    /// Whether `src` draws as a Mermaid diagram, memoised per execution context within
+    /// `mermaidSupportedBytes` (64 KiB, counting 64 bytes of overhead per source). A diagram bigger
+    /// than the whole memo is asked every time instead of emptying it for every fence that follows.
+    internal static func mermaidSupported(_ src: String) -> Bool {
+        let store = mermaidSupportedStore()
+        if let draws = store.cache.get(src) {
+            return draws
+        }
+        store.parses += 1
+        let draws = KitMermaid.supported(src)
+        let bytes = src.utf8.count + 64
+        if bytes <= mermaidSupportedBytes {
+            store.cache.insert(src, value: draws, bytes: bytes)
+        }
+        return draws
+    }
+
+    internal static func mermaidSupportedParses() -> Int {
+        mermaidSupportedStore().parses
+    }
+
+    internal static func mermaidSupportedBytesUsed() -> Int {
+        mermaidSupportedStore().cache.bytes
+    }
+
+    internal static func resetMermaidSupportedCache() {
+        let store = mermaidSupportedStore()
+        store.cache = BudgetCache<String, Bool>(
+            limitBytes: mermaidSupportedBytes,
+            entryLimit: .max,
+            frameGeneration: { 0 }
+        )
+        store.parses = 0
+    }
+
     /// Calls `f` with each searchable text of `blocks` and its map back to the source, in
     /// document order (`find.rs` `each_text`): paragraphs, headings, image alt text, code and
     /// diff blocks (skipping rendered math fences and supported Mermaid diagrams), table head and
@@ -1110,7 +1161,7 @@ public enum MarkdownFind {
                 f(code, m)
             case let (.mermaid(code), .code(m)):
                 nextSource += 1
-                if KitMermaid.supported(code) { continue }
+                if mermaidSupported(code) { continue }
                 f(code, m)
             case let (.table(t), .table(head, rows)):
                 for (j, cell) in t.head.enumerated() where j < head.count {
@@ -4000,8 +4051,9 @@ public enum MarkdownParser {
         // shifted past a trailing `\u{200B}` break opportunity when appended to `CLOSE`.
         var openStarts: [Int] = []
         // O(1) tracker for the most recently appended non-link closing `.codePad` so `appendRaw`
-        // never linearly scans `spans` on huge paragraphs (`#135` / `#2566`).
+        // never linearly scans `spans` on huge paragraphs (`#135` / `#2566` / r522).
         var pendingCloseCodePad: (spanIndex: Int, end: Int, lastScalar: Unicode.Scalar?)? = nil
+        let backwardScanCounter = backwardScanStore()
         let hasInlineMathCandidates = mayHaveInlineMathBytes(bytes)
         let opaqueRanges: [Range<Int>] = hasInlineMathCandidates ? scanOpaqueInlineRanges(bytes) : []
         var opaqueIdx = 0
@@ -4064,6 +4116,7 @@ public enum MarkdownParser {
             guard !s.isEmpty else { return }
             let prevLen = text.utf8.count
             if let pending = pendingCloseCodePad {
+                backwardScanCounter.steps += 1
                 pendingCloseCodePad = nil
                 if pending.end == prevLen,
                    let nextScalar = s.unicodeScalars.first,
@@ -4075,6 +4128,8 @@ public enum MarkdownParser {
                         openStarts[k] = newLen
                     }
                 }
+            } else if !spans.isEmpty {
+                backwardScanCounter.steps += 1
             }
             let out0 = text.utf8.count
             text.append(s)
@@ -4360,22 +4415,81 @@ public enum MarkdownParser {
         map.truncateOut(cut)
     }
 
+    private final class BackwardScanStore {
+        var steps: Int = 0
+    }
+
+    private static func backwardScanStore() -> BackwardScanStore {
+        runeExecutionLocal(forKey: "rune.kit.markdownBackwardScanSteps", create: BackwardScanStore.init)
+    }
+
+    internal static func resetBackwardScanSteps() {
+        backwardScanStore().steps = 0
+    }
+
+    internal static func backwardScanSteps() -> Int {
+        backwardScanStore().steps
+    }
+
     private static func applyGFMAutolinks(to inl: inout MarkdownInline, excluding: [Range<Int>] = []) {
         let scans = MarkdownAutolink.scan(inl.text)
         guard !scans.isEmpty else { return }
+        // Build sorted merged forbidden intervals once so scanning links is O((S + M) log(S + M))
+        // instead of O(M * (S + L)) (`r522`).
+        var rawForbidden: [Range<Int>] = []
+        rawForbidden.reserveCapacity(inl.links.count + excluding.count)
+        for l in inl.links where l.start < l.end {
+            rawForbidden.append(l.start..<l.end)
+        }
+        for r in excluding where !r.isEmpty {
+            rawForbidden.append(r)
+        }
+        for sp in inl.spans where sp.start < sp.end {
+            switch sp.style {
+            case .code, .codePad, .link, .math:
+                rawForbidden.append(sp.start..<sp.end)
+            case .strong, .em, .strike:
+                break
+            }
+        }
+        rawForbidden.sort { ($0.lowerBound, $0.upperBound) < ($1.lowerBound, $1.upperBound) }
+        var forbidden: [Range<Int>] = []
+        forbidden.reserveCapacity(rawForbidden.count)
+        for r in rawForbidden {
+            if let last = forbidden.last, r.lowerBound <= last.upperBound {
+                forbidden[forbidden.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                forbidden.append(r)
+            }
+        }
+
+        let hadLinks = !inl.links.isEmpty
+        var addedAny = false
+        var fIdx = 0
         for m in scans {
             let b0 = inl.text.utf8.distance(from: inl.text.startIndex, to: m.range.lowerBound)
             let b1 = inl.text.utf8.distance(from: inl.text.startIndex, to: m.range.upperBound)
-            // Skip if inside an existing link, image alt, math, or code span
-            let overlaps = inl.links.contains(where: { $0.start < b1 && b0 < $0.end }) ||
-                excluding.contains(where: { $0.lowerBound < b1 && b0 < $0.upperBound }) ||
-                inl.spans.contains(where: { ($0.style == .code || $0.style == .codePad || $0.style == .link || $0.style == .math) && $0.start < b1 && b0 < $0.end })
-            if overlaps { continue }
+            guard b0 < b1 else { continue }
+            while fIdx < forbidden.count && forbidden[fIdx].upperBound <= b0 {
+                fIdx += 1
+            }
+            if fIdx < forbidden.count && forbidden[fIdx].lowerBound < b1 {
+                continue
+            }
             inl.spans.append(MarkdownStyleSpan(start: b0, end: b1, style: .link))
             inl.links.append(MarkdownLinkSpan(start: b0, end: b1, url: m.url))
+            addedAny = true
         }
-        inl.spans.sort { ($0.start, $0.end) < ($1.start, $1.end) }
-        inl.links.sort { ($0.start, $0.end) < ($1.start, $1.end) }
+        if addedAny && hadLinks {
+            inl.links.sort { ($0.start, $0.end) < ($1.start, $1.end) }
+            // Keep `.link` spans in `inl.spans` ordered by `(start, end)` to match `inl.links` (`autolink.rs`).
+            var k = 0
+            for i in inl.spans.indices where inl.spans[i].style == .link {
+                inl.spans[i].start = inl.links[k].start
+                inl.spans[i].end = inl.links[k].end
+                k += 1
+            }
+        }
     }
 
     private static func sliceInline(
@@ -7234,6 +7348,7 @@ public struct Markdown: Sendable {
         var linkHelpFn: (@Sendable (String) -> String?)?
         var linkFaviconFn: (@Sendable (String) -> RGBA8Atlas?)?
         var codeLinkMatchFn: (@Sendable (String) -> (url: String, color: Color)?)?
+        var codeLinkColorValue: Color?
         var imageAltVisible: Bool = false
 
         init(_ source: String) {
@@ -7266,6 +7381,7 @@ public struct Markdown: Sendable {
             c.linkHelpFn = linkHelpFn
             c.linkFaviconFn = linkFaviconFn
             c.codeLinkMatchFn = codeLinkMatchFn
+            c.codeLinkColorValue = codeLinkColorValue
             c.imageAltVisible = imageAltVisible
             return c
         }
@@ -7304,6 +7420,7 @@ public struct Markdown: Sendable {
     public var linkHelpFn: (@Sendable (String) -> String?)? { get { _s.linkHelpFn } set { ensureUnique(); _s.linkHelpFn = newValue } }
     public var linkFaviconFn: (@Sendable (String) -> RGBA8Atlas?)? { get { _s.linkFaviconFn } set { ensureUnique(); _s.linkFaviconFn = newValue } }
     public var codeLinkMatchFn: (@Sendable (String) -> (url: String, color: Color)?)? { get { _s.codeLinkMatchFn } set { ensureUnique(); _s.codeLinkMatchFn = newValue } }
+    internal var codeLinkColorValue: Color? { get { _s.codeLinkColorValue } set { ensureUnique(); _s.codeLinkColorValue = newValue } }
     public var imageAltVisible: Bool { get { _s.imageAltVisible } set { ensureUnique(); _s.imageAltVisible = newValue } }
 
     public init(_ source: String) {
@@ -7339,6 +7456,7 @@ public struct Markdown: Sendable {
     public func codeLink(match: @escaping @Sendable (String) -> String?, color: Color) -> Markdown {
         var c = self
         c.codeLinkMatchFn = { code in match(code).map { ($0, color) } }
+        c.codeLinkColorValue = color
         return c
     }
     public func linkStyle(_ fn: @escaping @Sendable (String) -> (color: Color?, underline: Bool, weight: Float?, hoverColor: Color?)?) -> Markdown {
@@ -8108,8 +8226,64 @@ public struct MarkdownView<State>: Sendable {
     private func matchBlockKeys(starts: [Int], callerKeys: [(offset: Int, key: String)]) -> [String] {
         guard !callerKeys.isEmpty else { return [] }
         var byOffset: [Int: String] = [:]
+        byOffset.reserveCapacity(callerKeys.count)
         for (offset, key) in callerKeys where byOffset[offset] == nil { byOffset[offset] = key }
         return starts.map { byOffset[$0] ?? "" }
+    }
+}
+
+extension Markdown {
+    /// Resolves block keys in `O(B + K)` while keeping first-seen caller keys and avoiding
+    /// forward collisions with later caller-claimed keys (`markdown/render.rs::rendered_keys`, r522).
+    internal static func renderedKeys(count: Int, keys: [String]) -> [String] {
+        if keys.isEmpty {
+            return (0..<count).map { "b\($0)" }
+        }
+        var remaining: [String: Int] = [:]
+        remaining.reserveCapacity(keys.count)
+        for k in keys where !k.isEmpty {
+            remaining[k, default: 0] += 1
+        }
+        var used: Set<String> = []
+        used.reserveCapacity(count)
+        var nextN = 0
+        var out: [String] = []
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            if i < keys.count {
+                let k = keys[i]
+                if !k.isEmpty {
+                    if let rem = remaining[k] {
+                        remaining[k] = rem - 1
+                    }
+                    if used.insert(k).inserted {
+                        out.append(k)
+                        continue
+                    }
+                }
+            }
+            var cand = "b\(i)"
+            while used.contains(cand) || (remaining[cand] ?? 0) > 0 {
+                cand = "b\(nextN)"
+                nextN += 1
+            }
+            used.insert(cand)
+            out.append(cand)
+        }
+        return out
+    }
+
+    /// Exposes resolved `TextSpan`s for a parsed inline block for white-box tests
+    /// (`markdown/perf_tests.rs::five_thousand_links_in_one_paragraph_merge_spans_linearly_and_keep_precedence`).
+    internal func debugTextSpans(
+        for inline: MarkdownInline,
+        style: MarkdownStyle,
+        font: TextStyle? = nil,
+        baseColor: Color? = nil
+    ) -> [TextSpan] {
+        let doc = MarkdownDocCache.shared.docCached(source, autolink: isAutolinkEnabled, hardBreaks: hardBreaks)
+        let renderer = MarkdownRenderer<Void>(view: self.view(for: Void.self), style: style, doc: doc, meta: [])
+        return renderer.buildTextSpans(inline, font: font ?? style.body, baseColor: baseColor ?? style.text)
     }
 }
 
@@ -8233,7 +8407,7 @@ private final class MarkdownRenderer<State> {
         let itemMaps: [[MarkdownBlockMap]]
         let savedFlow: FlowState
         let indent: Float
-        let space: Float
+        var space: Float?
         let openTail: Bool
         let allowMemo: Bool
         let listDir: MarkdownDirection?
@@ -8249,7 +8423,7 @@ private final class MarkdownRenderer<State> {
             itemMaps: [[MarkdownBlockMap]],
             savedFlow: FlowState,
             indent: Float,
-            space: Float,
+            space: Float? = nil,
             openTail: Bool,
             allowMemo: Bool,
             listDir: MarkdownDirection?,
@@ -8366,22 +8540,7 @@ private final class MarkdownRenderer<State> {
     }
 
     private func renderedKeys(count: Int, keys: [String]) -> [String] {
-        guard !keys.isEmpty else { return (0..<count).map { "b\($0)" } }
-        let reserved = Set(keys)
-        var used: Set<String> = []
-        var nextFree = 0
-        return (0..<count).map { index in
-            if index < keys.count, !keys[index].isEmpty, used.insert(keys[index]).inserted {
-                return keys[index]
-            }
-            var key = "b\(index)"
-            while used.contains(key) || reserved.contains(key) {
-                key = "b\(nextFree)"
-                nextFree += 1
-            }
-            used.insert(key)
-            return key
-        }
+        Markdown.renderedKeys(count: count, keys: keys)
     }
 
     private func margins(_ b: MarkdownDocBlock) -> (top: Float, bottom: Float) {
@@ -8548,12 +8707,14 @@ private final class MarkdownRenderer<State> {
         h.writeByte(1)
         h.writeInline(resolved)
         hashEmoji(inl, into: &h)
+        let codeRanges = codeLinkRanges(in: resolved)
+        let sortedLinks = Self.isLinksSorted(resolved.links)
+            ? resolved.links
+            : resolved.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
         for lk in resolved.links {
-            if let matcher = view.config.codeLinkMatchFn,
-               let slice = utf8Slice(resolved.text, range: lk.start..<lk.end),
-               let m = matcher(slice) {
+            if let c = codeLinkColorIn(start: lk.start, end: lk.end, codeRanges: codeRanges, links: sortedLinks, text: resolved.text) {
                 h.writeByte(1)
-                h.writeColor(m.color)
+                h.writeColor(c)
             } else {
                 h.writeByte(0)
             }
@@ -8974,7 +9135,6 @@ private final class MarkdownRenderer<State> {
             let itemMaps = map.listMaps ?? []
             let saved = flow
             let indent = listIndent(start: start, listsDepth: saved.lists)
-            let space = listOutsideSpace(start: start)
             let lFrame = ListFrame(
                 start: start,
                 items: items,
@@ -8982,7 +9142,7 @@ private final class MarkdownRenderer<State> {
                 itemMaps: itemMaps,
                 savedFlow: saved,
                 indent: indent,
-                space: space,
+                space: nil,
                 openTail: false,
                 allowMemo: false,
                 listDir: blockDir(b, pre: pre),
@@ -8999,13 +9159,6 @@ private final class MarkdownRenderer<State> {
             return start != nil ? nested[1] : nested[0]
         }
         return s.listIndent
-    }
-
-    private func listOutsideSpace(start: UInt64?) -> Float {
-        if start != nil && s.listOutside {
-            return TextMeasure.measure("x x", style: s.body).x - TextMeasure.measure("xx", style: s.body).x
-        }
-        return 0
     }
 
     @inline(never)
@@ -9188,7 +9341,6 @@ private final class MarkdownRenderer<State> {
                 let itemMaps = map.listMaps ?? []
                 let saved = flow
                 let indent = listIndent(start: start, listsDepth: saved.lists)
-                let space = listOutsideSpace(start: start)
                 stack.append(.list(ListFrame(
                     start: start,
                     items: items,
@@ -9196,7 +9348,7 @@ private final class MarkdownRenderer<State> {
                     itemMaps: itemMaps,
                     savedFlow: saved,
                     indent: indent,
-                    space: space,
+                    space: nil,
                     openTail: childOpenTail,
                     allowMemo: frame.allowMemo,
                     listDir: own,
@@ -9306,7 +9458,7 @@ private final class MarkdownRenderer<State> {
                         itemBody: itemBody, markerOffset: task.markerOffset, state: task.state
                     )
                 } else {
-                    let rawMarker = withReveal(renderListMarker(start: frame.start, k: p.k, indent: frame.indent, space: frame.space))
+                    let rawMarker = withReveal(renderListMarker(start: frame.start, k: p.k, indent: frame.indent, space: &frame.space))
                     let marker = frame.start != nil ? rawMarker.role("list-marker") : rawMarker.a11yHidden()
                     rowEl = row()
                         .key("i\(p.k)")
@@ -9389,7 +9541,7 @@ private final class MarkdownRenderer<State> {
                         item: item, ipre: ipre, imap: imap,
                         srcAt: srcAt, srcN: srcN, taskAt: taskAt, taskN: taskN, digest: digest
                     )
-                    let rawMarker = withReveal(renderListMarker(start: frame.start, k: k, indent: frame.indent, space: frame.space))
+                    let rawMarker = withReveal(renderListMarker(start: frame.start, k: k, indent: frame.indent, space: &frame.space))
                     let marker = frame.start != nil ? rawMarker.role("list-marker") : rawMarker.a11yHidden()
                     let rowEl: El<State> = row()
                         .key("i\(k)")
@@ -9424,14 +9576,24 @@ private final class MarkdownRenderer<State> {
         ret = frame.listCol.markdownDirection(frame.listDir)
     }
 
-    private func renderListMarker(start: UInt64?, k: Int, indent: Float, space: Float) -> El<State> {
+    private func renderListMarker(start: UInt64?, k: Int, indent: Float, space: inout Float?) -> El<State> {
         if start == nil && s.listOutside {
             return el().w(indent).h(s.body.linePx()).child(el().outsideListDisc(s.body).bg(s.muted))
         }
         let label = start.map { "\($0 + UInt64(k))." } ?? "•"
         let font = start != nil ? s.body.tabularNums(true) : s.body
         let words: El<State> = text(label).font(font).color(s.muted).exactLines().w(indent)
-        return s.listOutside ? words.textAlign(.trailing).pr(space) : words.textAlign(.center)
+        if s.listOutside {
+            let sp: Float
+            if let cached = space {
+                sp = cached
+            } else {
+                sp = TextMeasure.measure("x x", style: s.body).x - TextMeasure.measure("xx", style: s.body).x
+                space = sp
+            }
+            return words.textAlign(.trailing).pr(sp)
+        }
+        return words.textAlign(.center)
     }
 
     /// Renders a past-bound deep-tail block as one selectable, searchable, copyable plain card
@@ -9635,45 +9797,171 @@ private final class MarkdownRenderer<State> {
         return imgBox
     }
 
+    private static func isLinksSorted(_ links: [MarkdownLinkSpan]) -> Bool {
+        guard links.count > 1 else { return true }
+        for i in 1..<links.count {
+            let prev = links[i - 1]
+            let cur = links[i]
+            if (cur.start, cur.end) < (prev.start, prev.end) { return false }
+        }
+        return true
+    }
+
+    private static func isSpansSorted(_ spans: [MarkdownStyleSpan]) -> Bool {
+        guard spans.count > 1 else { return true }
+        for i in 1..<spans.count {
+            let prev = spans[i - 1]
+            let cur = spans[i]
+            if (cur.start, cur.end) < (prev.start, prev.end) { return false }
+        }
+        return true
+    }
+
+    private static func findLinkURL(in links: [MarkdownLinkSpan], start a: Int, end b: Int) -> String? {
+        var lo = 0
+        var hi = links.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            let l = links[mid]
+            if (l.start, l.end) < (a, b) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        guard lo < links.count, links[lo].start == a, links[lo].end == b else { return nil }
+        return links[lo].url
+    }
+
+    private static func isInsideLink(_ links: [MarkdownLinkSpan], start a: Int, end b: Int) -> Bool {
+        var lo = 0
+        var hi = links.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if links[mid].start <= a {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        guard lo > 0 else { return false }
+        return b <= links[lo - 1].end
+    }
+
+    private static func containsCodeRange(_ sorted: [(Int, Int)], _ target: (Int, Int)) -> Bool {
+        var lo = 0
+        var hi = sorted.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if sorted[mid] < target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo < sorted.count && sorted[lo] == target
+    }
+
     private func withCodeLinks(_ inl: MarkdownInline) -> MarkdownInline {
         guard let matcher = view.config.codeLinkMatchFn else { return inl }
-        var out = inl
+        let sortedLinks = Self.isLinksSorted(inl.links)
+            ? inl.links
+            : inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+        var found: [(Int, Int, String)] = []
         for sp in inl.spans where sp.style == .code {
-            guard !out.links.contains(where: { $0.start <= sp.start && sp.end <= $0.end }),
+            guard !Self.isInsideLink(sortedLinks, start: sp.start, end: sp.end),
                   let code = utf8Slice(inl.text, range: sp.start..<sp.end),
-                  let (url, _) = matcher(code) else { continue }
-            out.links.append(MarkdownLinkSpan(start: sp.start, end: sp.end, url: url))
-            out.spans.append(MarkdownStyleSpan(start: sp.start, end: sp.end, style: .link))
+                  let (url, _) = matcher(code.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
+            found.append((sp.start, sp.end, url))
+        }
+        guard !found.isEmpty else { return inl }
+        var out = inl
+        out.spans.reserveCapacity(out.spans.count + found.count)
+        out.links.reserveCapacity(out.links.count + found.count)
+        for (a, b, url) in found {
+            out.spans.append(MarkdownStyleSpan(start: a, end: b, style: .link))
+            out.links.append(MarkdownLinkSpan(start: a, end: b, url: url))
+        }
+        out.links.sort { ($0.start, $0.end) < ($1.start, $1.end) }
+        var k = 0
+        for i in out.spans.indices where out.spans[i].style == .link {
+            out.spans[i].start = out.links[k].start
+            out.spans[i].end = out.links[k].end
+            k += 1
         }
         return out
     }
 
-    private func codeLinkColor(start a: Int, end b: Int, in inl: MarkdownInline) -> Color? {
-        guard let matcher = view.config.codeLinkMatchFn else { return nil }
-        let isExactCode = inl.spans.contains { $0.style == .code && $0.start == a && $0.end == b }
-        let isExactLink = inl.links.contains { $0.start == a && $0.end == b }
-        guard isExactCode && isExactLink, let slice = utf8Slice(inl.text, range: a..<b) else { return nil }
-        return matcher(slice)?.color
+    /// Sorted `.code` byte ranges of `inl` when `Markdown.codeLink` is set (empty otherwise, `links.rs::code_link_ranges`).
+    private func codeLinkRanges(in inl: MarkdownInline) -> [(Int, Int)] {
+        guard view.config.codeLinkMatchFn != nil else { return [] }
+        var ranges: [(Int, Int)] = []
+        var sorted = true
+        for sp in inl.spans where sp.style == .code {
+            let cur = (sp.start, sp.end)
+            if let last = ranges.last, cur < last { sorted = false }
+            ranges.append(cur)
+        }
+        if !sorted {
+            ranges.sort { $0 < $1 }
+        }
+        return ranges
     }
 
-    private func buildTextSpans(_ rawInl: MarkdownInline, font: TextStyle, baseColor: Color) -> [TextSpan] {
-        let inl = withCodeLinks(rawInl)
+    /// The colour of the code link over `a..<b`, resolved via binary search (`links.rs::code_link_color_in`).
+    private func codeLinkColorIn(
+        start a: Int,
+        end b: Int,
+        codeRanges: [(Int, Int)],
+        links: [MarkdownLinkSpan],
+        text: String
+    ) -> Color? {
+        guard let matcher = view.config.codeLinkMatchFn else { return nil }
+        guard Self.containsCodeRange(codeRanges, (a, b)),
+              Self.findLinkURL(in: links, start: a, end: b) != nil else { return nil }
+        if let color = view.config.codeLinkColorValue {
+            return color
+        }
+        guard let slice = utf8Slice(text, range: a..<b) else { return nil }
+        return matcher(slice.trimmingCharacters(in: .whitespacesAndNewlines))?.color
+    }
+
+    internal func buildTextSpans(_ rawInl: MarkdownInline, font: TextStyle, baseColor: Color) -> [TextSpan] {
+        buildResolvedTextSpans(withCodeLinks(rawInl), font: font, baseColor: baseColor)
+    }
+
+    private func buildResolvedTextSpans(_ inl: MarkdownInline, font: TextStyle, baseColor: Color) -> [TextSpan] {
         if inl.spans.isEmpty && inl.links.isEmpty { return [TextSpan(inl.text, color: baseColor)] }
         let bytes = Array(inl.text.utf8)
         guard !bytes.isEmpty else { return [TextSpan("", color: baseColor)] }
 
-        var cuts: Set<Int> = [0, bytes.count]
+        var cuts: [Int] = []
+        cuts.reserveCapacity(2 + inl.spans.count * 2 + inl.links.count * 2)
+        cuts.append(0)
+        cuts.append(bytes.count)
         for s in inl.spans {
-            cuts.insert(max(0, min(bytes.count, s.start)))
-            cuts.insert(max(0, min(bytes.count, s.end)))
+            cuts.append(max(0, min(bytes.count, s.start)))
+            cuts.append(max(0, min(bytes.count, s.end)))
         }
         for l in inl.links {
-            cuts.insert(max(0, min(bytes.count, l.start)))
-            cuts.insert(max(0, min(bytes.count, l.end)))
+            cuts.append(max(0, min(bytes.count, l.start)))
+            cuts.append(max(0, min(bytes.count, l.end)))
         }
-        let sorted = cuts.sorted()
-        let spansByStart = inl.spans.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
-        let linksByStart = inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+        cuts.sort()
+        var sorted: [Int] = []
+        sorted.reserveCapacity(cuts.count)
+        for c in cuts {
+            if sorted.last != c {
+                sorted.append(c)
+            }
+        }
+        let spansByStart = Self.isSpansSorted(inl.spans)
+            ? inl.spans
+            : inl.spans.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+        let linksByStart = Self.isLinksSorted(inl.links)
+            ? inl.links
+            : inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+        let codeRanges = codeLinkRanges(in: inl)
         var sIdx = 0
         var lIdx = 0
         var activeSpans: [MarkdownStyleSpan] = []
@@ -9724,7 +10012,7 @@ private final class MarkdownRenderer<State> {
             var spanSize: Float? = nil
             var spanPad: Float = 0
 
-            if let clColor = isCode ? codeLinkColor(start: a, end: b, in: inl) : nil {
+            if let clColor = isCode ? codeLinkColorIn(start: a, end: b, codeRanges: codeRanges, links: linksByStart, text: inl.text) : nil {
                 fg = clColor
                 weight = s.inlineCodeWeight
                 spanSize = font.size * s.inlineCodeScale
@@ -9783,25 +10071,33 @@ private final class MarkdownRenderer<State> {
         return view.config.isStreaming ? node.reveal(0) : node
     }
 
+    /// Resolves `hl` against `MarkdownStyle` into a `TextHighlight` template (`0..<0`, `render/inline.rs::text_highlight_template`).
+    private func textHighlightTemplate(idx: Int, hl: MarkdownHighlight) -> TextHighlight {
+        let bg = hl.bg ?? (hl.current ? s.highlightCurrentBg : s.highlightBg)
+        let fg = hl.fg ?? (hl.current ? s.highlightCurrentFg : s.highlightFg)
+        let ringTuple = (hl.ringColor != nil && hl.ringWidth != nil)
+            ? (hl.ringColor!, hl.ringWidth!)
+            : (hl.current ? s.highlightCurrentRing : s.highlightRing)
+        let rawKey = hl.key ?? Markdown.highlightKey(idx)
+        let key = (hl.key == nil && rawKey.isEmpty) ? Markdown.highlightKey(idx) : rawKey
+        var th = TextHighlight(0..<0, bg: bg, fg: fg, ring: ringTuple.map { TextRing(color: $0.0, width: $0.1) }, key: key)
+        if let p = hl.pad { th = th.pad(p) }
+        if let rad = hl.radius { th = th.radius(rad) }
+        if let vp = hl.vpad { th = th.vpad(vp) }
+        return th
+    }
+
     private func makeTextHighlights(for renderedText: String, map: MarkdownSpanMap?) -> [TextHighlight] {
         guard let map, !view.config.highlightsList.isEmpty else { return [] }
         var out: [TextHighlight] = []
         for (idx, item) in view.config.highlightsList.enumerated() {
-            let hl = item.style
-            let bg = hl.bg ?? (hl.current ? s.highlightCurrentBg : s.highlightBg)
-            let fg = hl.fg ?? (hl.current ? s.highlightCurrentFg : s.highlightFg)
-            let ringTuple = (hl.ringColor != nil && hl.ringWidth != nil)
-                ? (hl.ringColor!, hl.ringWidth!)
-                : (hl.current ? s.highlightCurrentRing : s.highlightRing)
-            let key = hl.key ?? Markdown.highlightKey(idx)
-            for r in map.mapRanges(item.ranges, in: renderedText) {
-                var th = TextHighlight(r, bg: bg, fg: fg, ring: ringTuple.map { TextRing(color: $0.0, width: $0.1) }, key: key)
-                if hl.key == nil && key.isEmpty {
-                    th.key = Markdown.highlightKey(idx)
-                }
-                if let p = hl.pad { th = th.pad(p) }
-                if let rad = hl.radius { th = th.radius(rad) }
-                if let vp = hl.vpad { th = th.vpad(vp) }
+            let mapped = map.mapRanges(item.ranges, in: renderedText)
+            guard !mapped.isEmpty else { continue }
+            let template = textHighlightTemplate(idx: idx, hl: item.style)
+            out.reserveCapacity(out.count + mapped.count)
+            for r in mapped {
+                var th = template
+                th.byteRange = r
                 out.append(th)
             }
         }
@@ -9867,21 +10163,29 @@ private final class MarkdownRenderer<State> {
         // selectInline only decorates rich-text leaves created by this renderer.
         var links = node.textLinks
         links.reserveCapacity(links.count + inl.links.count)
+        let codeRanges = codeLinkRanges(in: inl)
+        let sortedLinks = Self.isLinksSorted(inl.links)
+            ? inl.links
+            : inl.links.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
         for link in inl.links {
-            let look = resolvedLinkStyle(link.url)
-            let hoverInk = look?.hoverColor ?? s.linkHover
-            let underlineOn = look?.underline ?? true
-            let ringTuple = view.config.linkRingFn?(link.url)
             var paint = LinkPaint()
-            if let hoverInk {
-                paint = paint.color(hoverInk)
-            }
-            if let hoverBg = look?.hoverBg {
-                paint = paint.bg(hoverBg)
-            }
-            paint = paint.underline(underlineOn)
-            if let ringTuple {
-                paint = paint.ring(ringTuple.0, width: ringTuple.1)
+            if codeLinkColorIn(start: link.start, end: link.end, codeRanges: codeRanges, links: sortedLinks, text: inl.text) != nil {
+                paint = paint.underline(true)
+            } else {
+                let look = resolvedLinkStyle(link.url)
+                let hoverInk = look?.hoverColor ?? s.linkHover
+                let underlineOn = look?.underline ?? true
+                let ringTuple = view.config.linkRingFn?(link.url)
+                if let hoverInk {
+                    paint = paint.color(hoverInk)
+                }
+                if let hoverBg = look?.hoverBg {
+                    paint = paint.bg(hoverBg)
+                }
+                paint = paint.underline(underlineOn)
+                if let ringTuple {
+                    paint = paint.ring(ringTuple.0, width: ringTuple.1)
+                }
             }
             let help = view.config.linkHelpFn?(link.url)
             links.append(TextLink(link.start..<link.end, id: link.url, hover: paint, help: help))
@@ -10046,7 +10350,7 @@ private final class MarkdownRenderer<State> {
 
     private func renderPara(_ rawInl: MarkdownInline, map: MarkdownSpanMap?, font: TextStyle, color: Color) -> El<State> {
         let inl = withCodeLinks(rawInl)
-        let spans = buildTextSpans(inl, font: font, baseColor: color)
+        let spans = buildResolvedTextSpans(inl, font: font, baseColor: color)
         var rawRich: El<State> = rich(spans).font(font).color(color).wrap(.wrap)
         if view.config.wrapAnywhere {
             rawRich = rawRich.wrapAnywhere()
@@ -10115,10 +10419,10 @@ private final class MarkdownRenderer<State> {
                 outSpans.append(copy)
             }
         }
-        let shiftedHighlights = highlights.map { h -> TextHighlight in
-            var c = h
-            c.byteRange = shiftByte(h.byteRange.lowerBound)..<shiftByte(h.byteRange.upperBound)
-            return c
+        var shiftedHighlights = highlights
+        for i in shiftedHighlights.indices {
+            let r = shiftedHighlights[i].byteRange
+            shiftedHighlights[i].byteRange = shiftByte(r.lowerBound)..<shiftByte(r.upperBound)
         }
         var elNode: El<State> = rich(outSpans).font(style).color(color).wrap(.wrap).textHighlights(shiftedHighlights)
         for t in tabs where t.pad > 0 {
@@ -10651,7 +10955,7 @@ private final class MarkdownRenderer<State> {
                 if align == .start { align = .end }
                 else if align == .end { align = .start }
             }
-            let spans = buildTextSpans(inl, font: font, baseColor: color)
+            let spans = buildResolvedTextSpans(inl, font: font, baseColor: color)
             var cellText: El<State> = rich(spans).font(font).color(color).textAlign(align.textAlign).wrap(view.config.isScrollWide ? .noWrap : .wrap)
             if view.config.wrapAnywhere {
                 cellText = cellText.wrapAnywhere()

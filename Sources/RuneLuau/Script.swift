@@ -476,7 +476,7 @@ public final class Script: @unchecked Sendable {
             let el: El<State> = try LuauUIBridge.withSession(vm: vm, stateType: State.self, env: env) { viewTable in
                 try runTimed {
                     let res = try vm.call(value: renderFnVal, args: [.table(viewTable)]).first ?? .nil
-                    return try LuauUIBridge.unwrapEl(res, State.self)
+                    return try LuauUIBridge.unwrapEl(res, State.self, expectedEpoch: env.renderEpoch)
                 }
             }
             trackedScrollKeysBySurface[name] = env.trackedScrollKeys
@@ -562,7 +562,7 @@ public final class Script: @unchecked Sendable {
             let el: El<State> = try LuauUIBridge.withSession(vm: vm, stateType: State.self, env: env) { viewTable in
                 try runTimed {
                     let res = try vm.call(value: fn, args: [.table(viewTable)] + args).first ?? .nil
-                    return try LuauUIBridge.unwrapEl(res, State.self)
+                    return try LuauUIBridge.unwrapEl(res, State.self, expectedEpoch: env.renderEpoch)
                 }
             }
             if let surfaceID {

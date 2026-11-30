@@ -651,7 +651,7 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
             let built = Rune.memo("\(env.prefix)\(itemKey)", deps: verHash) { () -> El<State> in
                 do {
                     let res = try vm.call(value: buildFn, args: [item, .number(Double(i))]).first ?? .nil
-                    let node = try LuauUIBridge.unwrapEl(res, State.self)
+                    let node = try LuauUIBridge.unwrapEl(res, State.self, expectedEpoch: env.renderEpoch)
                     return node.keyId == nil ? node.key(itemKey) : node
                 } catch {
                     capturedError = error
@@ -674,9 +674,13 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
         let countVal = props.rawGet("count")
         let count: Int
         switch countVal {
-        case .nil: count = 0
-        case .number(let value) where value.isNaN || value <= 0: count = 0
-        case .number(let value) where value < Double(Int.max): count = Int(value)
+        case .nil:
+            count = 0
+        case .number(let value):
+            guard value.isFinite && value >= 0.0 && value <= 1_000_000.0 else {
+                throw LuauRuntimeError(value: .string("ui.virtualList count must be 0..1000000"))
+            }
+            count = Int(value)
         default:
             throw LuauRuntimeError(value: .string("ui.virtualList count must be a representable number"))
         }
@@ -686,7 +690,10 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
         case .nil:
             estimate = 32.0
         case .number(let n):
-            estimate = Float(max(1.0, n))
+            guard n.isFinite && n >= 1.0 && n <= 100_000.0 else {
+                throw LuauRuntimeError(value: .string("ui.virtualList estimatedRowHeight must be 1..100000"))
+            }
+            estimate = Float(n)
         default:
             throw LuauRuntimeError(value: .string("ui.virtualList estimatedRowHeight must be a number, got \(estimateVal.typeName)"))
         }
@@ -736,6 +743,9 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
         case .nil:
             gap = 0.0
         case .number(let n):
+            guard n.isFinite && n >= 0.0 && n <= 100_000.0 else {
+                throw LuauRuntimeError(value: .string("ui.virtualList gap must be 0..100000"))
+            }
             gap = Float(n)
         default:
             throw LuauRuntimeError(value: .string("ui.virtualList gap must be a number, got \(gapVal.typeName)"))
@@ -834,7 +844,7 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
                         let rowEnv = self.env.forRow(dark: rowDark, reducedMotion: rowReducedMotion)
                         let built: El<State> = LuauUIBridge.withSession(vm: vm, stateType: State.self, env: rowEnv) { _ in
                             script.runTimed {
-                                self.renderRow(vm: vm, index: i, callback: renderRow, fallback: rowErrorFn).key(rowID)
+                                self.renderRow(vm: vm, index: i, callback: renderRow, fallback: rowErrorFn, expectedEpoch: rowEnv.renderEpoch).key(rowID)
                             }
                         }
                         if rowEnv.memoFailed {
@@ -960,12 +970,13 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
         return .table(event)
     }
 
-    private func renderRow(vm: LuauVM, index: Int, callback: LuauValue, fallback: LuauValue) -> El<State> {
+    private func renderRow(vm: LuauVM, index: Int, callback: LuauValue, fallback: LuauValue, expectedEpoch: UInt64? = nil) -> El<State> {
+        let epoch = expectedEpoch ?? env.renderEpoch
         env.script?.incrementRowsMetric()
         defer { env.script?.noteSchedule() }
         do {
             let res = try vm.call(value: callback, args: [.number(Double(index + 1))]).first ?? .nil
-            return try LuauUIBridge.unwrapEl(res, State.self)
+            return try LuauUIBridge.unwrapEl(res, State.self, expectedEpoch: epoch)
         } catch {
             let message: String = switch error {
             case let rt as LuauRuntimeError: rt.toScriptError().message
@@ -975,7 +986,7 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
             env.script?.logError(message)
             if !fallback.isNil,
                let result = try? vm.call(value: fallback, args: [.number(Double(index + 1)), .string(message)]).first,
-               !result.isNil, let el = try? LuauUIBridge.unwrapEl(result, State.self) {
+               !result.isNil, let el = try? LuauUIBridge.unwrapEl(result, State.self, expectedEpoch: epoch) {
                 return el
             }
             return LuauCard.rowError(message: message)
@@ -1095,7 +1106,7 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
         let el = Rune.memo(memoID, deps: ver) { () -> El<State> in
             do {
                 let res = try vm.call(value: buildFn, args: []).first ?? .nil
-                let built = try LuauUIBridge.unwrapEl(res, State.self)
+                let built = try LuauUIBridge.unwrapEl(res, State.self, expectedEpoch: env.renderEpoch)
                 return built.key(memoID)
             } catch {
                 capturedError = error
@@ -1212,9 +1223,12 @@ internal enum LuauUIBridge {
         return try body(ctx.viewTable)
     }
 
-    static func unwrapEl<State>(_ val: LuauValue, _ type: State.Type) throws -> El<State> {
+    static func unwrapEl<State>(_ val: LuauValue, _ type: State.Type, expectedEpoch: UInt64? = nil) throws -> El<State> {
         if val.isNil { return Rune.el() as El<State> }
         if case .userdata(let u) = val, let box = u.payload as? LuauElBox<State> {
+            if let expectedEpoch, box.renderEpoch != expectedEpoch {
+                throw LuauRuntimeError(value: .string("elements cannot be saved across renders"))
+            }
             return box.element
         }
         throw LuauRuntimeError(value: .string("expected a ui node, got \(val.typeName)"))
@@ -1325,9 +1339,12 @@ internal enum LuauUIBridge {
 
     fileprivate static func extractChildren<State>(_ val: LuauValue, _ type: State.Type, env: UIRenderEnv) throws -> [El<State>] {
         guard case .table(let t) = val else { return [] }
-        var result: [El<State>] = []
         let len = t.rawLength
-        var indices: [Int] = len > 0 ? Array(1...len) : []
+        var result: [El<State>] = []
+        // Holes (`nil`, `false`) are rare; cap initial pre-allocation so huge sparse tables stay small.
+        if len > 0 {
+            result.reserveCapacity(min(len, 64))
+        }
         var extra: [Int] = []
         for hk in t.hashOrder {
             if case .number(let bits) = hk {
@@ -1340,15 +1357,10 @@ internal enum LuauUIBridge {
                 }
             }
         }
-        if !extra.isEmpty {
-            extra.sort()
-            indices.append(contentsOf: extra)
-        }
-        for i in indices {
-            let item = t.rawGet(i)
+        func appendChild(_ item: LuauValue, index i: Int) throws {
             switch item {
             case .nil, .bool(false):
-                continue
+                return
             case .string(let s):
                 result.append((Rune.text(s) as El<State>).dir(.auto).font(env.baseTextStyle).color(env.defaultTextColor))
             case .number(let n):
@@ -1367,6 +1379,17 @@ internal enum LuauUIBridge {
                 result.append(box.element)
             default:
                 throw LuauRuntimeError(value: .string("child \(i) is a \(item.typeName), not a ui node"))
+            }
+        }
+        if len > 0 {
+            for i in 1...len {
+                try appendChild(t.rawGet(i), index: i)
+            }
+        }
+        if !extra.isEmpty {
+            extra.sort()
+            for i in extra {
+                try appendChild(t.rawGet(i), index: i)
             }
         }
         return result
@@ -1434,7 +1457,8 @@ internal enum LuauUIBridge {
     /// A prop a node doesn't have: an error in debug builds and a warning once per script in release
     /// (`crates/rune-luau/src/ui/mod.rs::unknown_prop`).
     internal static func unknownProp(env: UIRenderEnv, node: String?, name: String) throws {
-        let message = node.map { "ui.\($0): unknown prop `\(name)`" } ?? "unknown prop `\(name)`"
+        let displayName = name.contains("\0") ? name.replacingOccurrences(of: "\0", with: "\\0") : name
+        let message = node.map { "ui.\($0): unknown prop `\(displayName)`" } ?? "unknown prop `\(displayName)`"
         #if DEBUG
         throw LuauRuntimeError(value: .string(message))
         #else

@@ -1585,6 +1585,7 @@ struct Wave4KitAppsTests {
         return device.makeTexture(descriptor: td)
     }
 
+    @discardableResult
     private func drawOn<S, C: Compositor>(
         _ compositor: C,
         runtime rt: Runtime<S>,
@@ -1592,9 +1593,10 @@ struct Wave4KitAppsTests {
         queue: MTLCommandQueue,
         deviceKey: DeviceKey,
         target: MTLTexture,
+        renderer: MetalRenderer? = nil,
         at time: Double,
         dt: Float
-    ) throws where C.State == S {
+    ) throws -> RenderFrame where C.State == S {
         _ = rt.frame(at: time)
         let renderFrame = rt.renderFrame(at: time)
         let cmdBuf = try #require(queue.makeCommandBuffer(), "failed to allocate Metal command buffer")
@@ -1610,7 +1612,7 @@ struct Wave4KitAppsTests {
             commandBuffer: cmdBuf,
             targetTexture: target,
             pixelFormat: target.pixelFormat,
-            renderer: nil,
+            renderer: renderer,
             drawUI: {}
         )
         frame.renderFrame = renderFrame
@@ -1620,6 +1622,7 @@ struct Wave4KitAppsTests {
         if let err = cmdBuf.error {
             throw err
         }
+        return renderFrame
     }
     #endif
 
@@ -1731,6 +1734,214 @@ struct Wave4KitAppsTests {
         _ = rt.frame(at: 2.0 / 60.0)
         let netNodes = flattenA11y(rt.accessibilitySnapshot())
         #expect(netNodes.contains { $0.label == "IP address" })
+    }
+
+    @Test("cursed-settings/gfx_tests::apply_opacity_preserves_non_colour_border_payloads (#2948)")
+    func cursedApplyOpacityPreservesNonColourBorderPayloads() {
+        let glyph = RenderInstance(
+            rect: SIMD4<Float>(10.0, 20.0, 9.0, 14.0),
+            radii: SIMD4<Float>(10.5, 31.0, 0.006, 1.0),
+            fill: SIMD4<Float>(0.4, 0.8, 0.6, 1.0),
+            border: SIMD4<Float>(4172.0, 128.0, 0.25, 1.0),
+            params: SIMD4<Float>(0.0, KIND_GLYPH, 0.0, 0.6),
+            uv: .zero,
+            clip: NO_CLIP,
+            fade: .zero
+        )
+        let fadedGlyph = CursedGfx.applyOpacity(glyph, 0.5)
+        #expect(fadedGlyph.fill == SIMD4<Float>(0.2, 0.4, 0.3, 0.5))
+        #expect(
+            fadedGlyph.border == glyph.border,
+            "Windfoil outline record metadata in border must not be scaled by opacity"
+        )
+
+        var wrappedImg = glyph
+        wrappedImg.border = SIMD4<Float>(12.0, 24.0, 64.0, 48.0)
+        wrappedImg.params = SIMD4<Float>(0.0, KIND_IMAGE, 0.0, 3.0)
+        #expect(
+            CursedGfx.applyOpacity(wrappedImg, 0.5).border == wrappedImg.border,
+            "wrapped image placement rect in border must not be scaled"
+        )
+
+        var boxInst = glyph
+        boxInst.border = SIMD4<Float>(0.2, 0.4, 0.6, 0.8)
+        boxInst.params = SIMD4<Float>(1.0, KIND_RECT, 0.0, 1.0)
+        let fadedBox = CursedGfx.applyOpacity(boxInst, 0.5)
+        #expect(fadedBox.border == SIMD4<Float>(0.1, 0.2, 0.3, 0.4))
+        #expect(fadedBox.params.w == 0.5)
+
+        var grad = glyph
+        grad.border = SIMD4<Float>(0.2, 0.4, 0.6, 0.8)
+        grad.uv = SIMD4<Float>(0.8, 0.6, 0.4, 1.0)
+        grad.params = SIMD4<Float>(1.0, KIND_GRADIENT, 0.0, 1.0)
+        let fadedGrad = CursedGfx.applyOpacity(grad, 0.5)
+        #expect(fadedGrad.border == SIMD4<Float>(0.1, 0.2, 0.3, 0.4))
+        #expect(fadedGrad.uv == SIMD4<Float>(0.4, 0.3, 0.2, 0.5))
+        #expect(fadedGrad.params.w == 0.5)
+    }
+
+    @Test("cursed-settings/gfx: flattenLayerScopes strips KIND_LAYER scopes and folds nested opacity (#2948)")
+    func cursedCompositorFlattenLayerScopesFoldsNestedOpacityAndStripsRecords() {
+        let layerOuter = RenderInstance(
+            rect: SIMD4<Float>(0, 0, 200, 200),
+            radii: .zero,
+            fill: SIMD4<Float>(0, 0, 0, 0.5),
+            border: .zero,
+            params: SIMD4<Float>(0, KIND_LAYER, 0, 0),
+            uv: .zero,
+            clip: NO_CLIP,
+            fade: .zero
+        )
+        let layerInner = RenderInstance(
+            rect: SIMD4<Float>(0, 0, 100, 100),
+            radii: .zero,
+            fill: SIMD4<Float>(0, 0, 0, 0.5),
+            border: .zero,
+            params: SIMD4<Float>(0, KIND_LAYER, 0, 0),
+            uv: .zero,
+            clip: NO_CLIP,
+            fade: .zero
+        )
+        let layerEnd = RenderInstance(
+            rect: .zero,
+            radii: .zero,
+            fill: .zero,
+            border: .zero,
+            params: SIMD4<Float>(0, KIND_LAYER_END, 0, 0),
+            uv: .zero,
+            clip: NO_CLIP,
+            fade: .zero
+        )
+        let rectInst = RenderInstance(
+            rect: SIMD4<Float>(10, 10, 50, 20),
+            radii: .zero,
+            fill: SIMD4<Float>(0.8, 0.4, 0.2, 1.0),
+            border: SIMD4<Float>(0.4, 0.4, 0.4, 0.8),
+            params: SIMD4<Float>(1.0, KIND_RECT, 0.0, 1.0),
+            uv: .zero,
+            clip: NO_CLIP,
+            fade: .zero
+        )
+        let glyphInst = RenderInstance(
+            rect: SIMD4<Float>(12, 12, 8, 12),
+            radii: SIMD4<Float>(10, 20, 0.01, 1),
+            fill: SIMD4<Float>(1.0, 0.8, 0.4, 1.0),
+            border: SIMD4<Float>(4172.0, 128.0, 0.25, 1.0),
+            params: SIMD4<Float>(0.0, KIND_GLYPH, 0.0, 0.6),
+            uv: .zero,
+            clip: NO_CLIP,
+            fade: .zero
+        )
+
+        let instances = [layerOuter, layerInner, rectInst, glyphInst, layerEnd, layerEnd, rectInst]
+        let marks: [UInt32] = [0, 0, 7, 9, 0, 0, 11]
+        let flat = CursedCompositor.flattenLayerScopes(instances, marks: marks)
+
+        #expect(flat.bg.count == 2)
+        #expect(flat.bgMarks == [7, 11])
+        #expect(flat.fg.count == 1)
+        #expect(flat.fgMarks == [9])
+        #expect(!flat.bg.contains(where: { $0.params.y == KIND_LAYER || $0.params.y == KIND_LAYER_END }))
+        #expect(!flat.fg.contains(where: { $0.params.y == KIND_LAYER || $0.params.y == KIND_LAYER_END }))
+
+        // Nested 0.5 * 0.5 = 0.25 opacity applied to inner rect & glyph; outer rect stays at 1.0.
+        #expect(abs(flat.bg[0].fill.w - 0.25) < 1e-5)
+        #expect(abs(flat.bg[0].border.w - 0.2) < 1e-5)
+        #expect(abs(flat.bg[1].fill.w - 1.0) < 1e-5)
+        #expect(abs(flat.fg[0].fill.w - 0.25) < 1e-5)
+        #expect(flat.fg[0].border == glyphInst.border)
+    }
+
+    @Test("cursed-settings/gfx_tests::cursed_gfx_page_switch_with_active_effects_does_not_split_layer_scope (#2948)")
+    func cursedGfxPageSwitchWithActiveEffectsDoesNotSplitLayerScope() throws {
+        #if canImport(Metal)
+        guard let (device, queue) = requireMetalDevice() else { return }
+        let size = (480, 640)
+        for (appearance, reduceMotion) in [
+            (AppearancePick.light, false),
+            (AppearancePick.light, true),
+            (AppearancePick.dark, false),
+        ] {
+            var cursed = CursedState()
+            cursed.page = .network
+            cursed.p.appearance = appearance
+            cursed.p.firewall = true
+            cursed.p.staticIP = true
+            cursed.p.fence = true
+            cursed.p.hotReload = true
+            cursed.p.reduceMotion = reduceMotion
+
+            let rt = Runtime<CursedState>(
+                state: cursed,
+                viewport: Vec2(Float(size.0), Float(size.1)),
+                pixelScale: 1.0,
+                systemDark: appearance == .dark,
+                view: cursedView
+            )
+
+            let gfx = CursedCompositor()
+            let uiRen = try MetalRenderer(device: device)
+            let off = try #require(makeOffscreenTarget(device: device, width: size.0, height: size.1))
+            let deviceKey = DeviceKey.next()
+            var t: Double = 0.0
+            let dt: Float = 1.0 / 60.0
+
+            // Settle initial Network frame with Firewall + Static IP active.
+            try drawOn(gfx, runtime: rt, device: device, queue: queue, deviceKey: deviceKey, target: off, renderer: uiRen, at: t, dt: 0.0)
+            t += Double(dt)
+            try drawOn(gfx, runtime: rt, device: device, queue: queue, deviceKey: deviceKey, target: off, renderer: uiRen, at: t, dt: dt)
+
+            // Switch away to General while effects are active (including turning flags off mid-switch
+            // while envelopes cool down), then switch across Security, Developer (with cache flush),
+            // and back to Network so entering/exiting pages emit KIND_LAYER scopes around anchored nodes.
+            var sawLayer = false
+            let transitions: [(CursedPage, Bool, Bool)] = [
+                (.general, false, false),
+                (.network, false, false),
+                (.security, false, false),
+                (.developer, true, false),
+                (.network, false, true),
+                (.general, false, true),
+            ]
+            for (nextPage, requestFlush, turnOffFirewall) in transitions {
+                rt.update(at: t) { s, _ in
+                    s.page = nextPage
+                    s.now = t
+                    if requestFlush {
+                        s.flushRequested = true
+                    }
+                    if turnOffFirewall {
+                        s.p.firewall = false
+                    }
+                }
+                for _ in 0..<4 {
+                    t += Double(dt)
+                    let renderFrame = try drawOn(
+                        gfx,
+                        runtime: rt,
+                        device: device,
+                        queue: queue,
+                        deviceKey: deviceKey,
+                        target: off,
+                        renderer: uiRen,
+                        at: t,
+                        dt: dt
+                    )
+                    if renderFrame.instances.contains(where: { $0.params.y == KIND_LAYER }) {
+                        sawLayer = true
+                    }
+                    #expect(
+                        uiRen.layerStats().targets == 0,
+                        "cursed-settings flattens KIND_LAYER scopes instead of leaving unencoded layer targets"
+                    )
+                }
+            }
+            #expect(
+                sawLayer,
+                "page switch must emit KIND_LAYER scopes (appearance=\(appearance), reduceMotion=\(reduceMotion))"
+            )
+        }
+        #endif
     }
 
     // MARK: - 2. RuneLab (lab/src/gfx/tests.rs + knobs.rs + lens-veil)

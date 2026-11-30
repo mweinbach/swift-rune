@@ -3,6 +3,7 @@ import Foundation
 /// Shared synchronized state between `AudioOutput` handles and the background audio worker (`rune_media::audio::worker::Shared`).
 internal final class AudioOutputShared: @unchecked Sendable {
     private static let pollIntervalSeconds: Double = 0.005
+    private static let activeWorkerKey = "rune.audioOutput.activeWorker"
 
     let spec: ValidatedAudioSpec
     let backend: AudioBackend
@@ -254,14 +255,18 @@ internal final class AudioOutputShared: @unchecked Sendable {
     }
 
     func requestShutdownAndWait() {
+        // Avoid self-joining when the last `AudioOutput` drops inside its own waker callback (`3462ac124`).
+        let onOwnWorker = (RuneExecutionContext.locals[Self.activeWorkerKey] as? ObjectIdentifier) == ObjectIdentifier(self)
         condition.lock()
         shutdownRequested = true
         condition.broadcast()
         #if !os(WASI)
-        let deadline = Date().addingTimeInterval(2.0)
-        while !workerExited {
-            if !condition.wait(until: deadline) {
-                break
+        if !onOwnWorker {
+            let deadline = Date().addingTimeInterval(2.0)
+            while !workerExited {
+                if !condition.wait(until: deadline) {
+                    break
+                }
             }
         }
         #endif
@@ -271,8 +276,16 @@ internal final class AudioOutputShared: @unchecked Sendable {
     // MARK: - Worker Loop
 
     func runWorker(device: any AudioSinkDevice) {
+        let myId = ObjectIdentifier(self)
+        let prevWorker = RuneExecutionContext.locals[Self.activeWorkerKey]
+        RuneExecutionContext.locals[Self.activeWorkerKey] = myId
         var scratch = [UInt8](repeating: 0, count: spec.quantumFrames * spec.frameBytes)
         defer {
+            if let prevWorker {
+                RuneExecutionContext.locals[Self.activeWorkerKey] = prevWorker
+            } else {
+                RuneExecutionContext.locals.removeObject(forKey: Self.activeWorkerKey)
+            }
             condition.lock()
             workerExited = true
             condition.broadcast()
@@ -520,9 +533,9 @@ internal final class AudioOutputEngine: @unchecked Sendable {
         #if !os(WASI)
         let workerShared = shared
         let thread = Thread {
-            Thread.current.name = "rune-audio-output"
             workerShared.runWorker(device: device)
         }
+        thread.name = "rune-audio-output"
         thread.start()
         #endif
     }

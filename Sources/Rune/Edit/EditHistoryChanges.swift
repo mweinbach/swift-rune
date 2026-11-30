@@ -97,15 +97,20 @@ extension TextEdit {
         /// `next`, from this step's document after (`mid`), folded into this step: one step from
         /// this one's before to `next`'s after (`Change::join`).
         mutating func join(mid: String, next: HistoryChange) {
-            let insEnd = at + inserted.utf8.count
+            let saturatingAdd = { (a: Int, b: Int) -> Int in
+                let (sum, of) = a.addingReportingOverflow(b)
+                return of ? Int.max : sum
+            }
+            let insEnd = saturatingAdd(at, inserted.utf8.count)
+            let nextRemEnd = saturatingAdd(next.at, next.removed.utf8.count)
             let s = min(at, next.at)
-            let e = max(insEnd, next.at + next.removed.utf8.count)
+            let e = max(insEnd, nextRemEnd)
             var newRemoved = HistoryText.slice(mid, s, at)
             newRemoved += removed
             newRemoved += HistoryText.slice(mid, insEnd, max(e, insEnd))
             var newInserted = HistoryText.slice(mid, s, next.at)
             newInserted += next.inserted
-            newInserted += HistoryText.slice(mid, min(next.at + next.removed.utf8.count, e), e)
+            newInserted += HistoryText.slice(mid, min(nextRemEnd, e), e)
             (at, removed, inserted) = (s, newRemoved, newInserted)
             lens.1 = next.lens.1
             after = next.after
@@ -171,8 +176,10 @@ internal enum HistoryText {
     static func bytes(of text: String, at: Int, equal there: String) -> Bool {
         withBytes(text) { t in
             withBytes(there) { w in
-                guard at >= 0, at + w.count <= t.count else { return false }
-                guard isBoundary(t, at), isBoundary(t, at + w.count) else { return false }
+                guard at >= 0 else { return false }
+                let (end, overflow) = at.addingReportingOverflow(w.count)
+                guard !overflow, end <= t.count else { return false }
+                guard isBoundary(t, at), isBoundary(t, end) else { return false }
                 return w.count == 0 || memcmp(t.baseAddress! + at, w.baseAddress!, w.count) == 0
             }
         }
@@ -343,7 +350,7 @@ extension TextEdit {
         var softBreaks: [Int] = []
         softBreaks.reserveCapacity(rawSoft.count)
         for item in rawSoft {
-            guard let n = historyInt(item) else { return nil }
+            guard let n = historyInt(item), n <= Int(UInt32.max) else { return nil }
             softBreaks.append(n)
         }
         var secondary: [Caret] = []
@@ -413,7 +420,14 @@ extension TextEdit {
         if type(of: num) == type(of: NSNumber(value: true)) { return nil }
         #endif
         let d = num.doubleValue
-        guard d >= 0, d.rounded(.towardZero) == d, d <= Double(Int.max) else { return nil }
-        return Int(d)
+        guard d.isFinite, d >= 0, d.rounded(.towardZero) == d else { return nil }
+        // `Double(Int.max)` rounds up to 2^63 in IEEE 754, so reject values >= 2^63 cleanly
+        // and use integer extraction when available (`46dfcd834`).
+        if let exact = Int(exactly: num.int64Value), exact >= 0, Double(exact) == d {
+            // Confirm unsigned values > Int.max weren't wrapped into a negative or mismatched int64Value.
+            if num.uint64Value > UInt64(Int.max) { return nil }
+            return exact
+        }
+        return nil
     }
 }

@@ -16,6 +16,61 @@ final class NotifyLock<State>: @unchecked Sendable {
     }
 }
 
+/// Process-wide FIFO-bounded category registry (`CATEGORIES_MAX = 64` in upstream `mac.rs`).
+///
+/// The lock is held across creating a missing category and replacing the system center's whole
+/// category set so concurrent threads do not drop one another's categories.
+internal final class BoundedCategoryStore<Element>: @unchecked Sendable {
+    internal static var defaultLimit: Int { 64 }
+
+    private let lock = NSLock()
+    private let limit: Int
+    private var entries: [(id: String, element: Element)] = []
+
+    internal init(limit: Int = 64) {
+        self.limit = max(limit, 1)
+    }
+
+    internal var ids: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.map(\.id)
+    }
+
+    internal var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
+    /// Returns `true` if `id` was newly inserted and `apply` was invoked with the full retained set.
+    @discardableResult
+    internal func registerIfNeeded(
+        id: String,
+        make: () -> Element,
+        apply: ([Element]) -> Void
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries.contains(where: { $0.id == id }) {
+            return false
+        }
+        let item = make()
+        if entries.count >= limit {
+            entries.removeFirst()
+        }
+        entries.append((id: id, element: item))
+        apply(entries.map(\.element))
+        return true
+    }
+
+    internal func clear() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
 /// Abstraction over a platform notification delivery backend.
 public protocol NotificationBackend: Sendable {
     var isAvailable: Bool { get }

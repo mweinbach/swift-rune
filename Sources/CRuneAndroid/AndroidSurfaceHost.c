@@ -550,6 +550,14 @@ static RuneAndroidSurface *surface_from_handle(JNIEnv *env, jobject thiz, jlong 
     return s;
 }
 
+static inline float sanitize_finite_float(float v, float fallback) {
+    return isfinite(v) ? v : fallback;
+}
+
+static inline float sanitize_positive_density(float v, float fallback) {
+    return (isfinite(v) && v > 0.0f) ? v : fallback;
+}
+
 JNIEXPORT jlong JNICALL Java_dev_rune_RuneSurfaceView_nativeCreate(
     JNIEnv *env,
     jobject thiz,
@@ -560,14 +568,16 @@ JNIEXPORT jlong JNICALL Java_dev_rune_RuneSurfaceView_nativeCreate(
     jfloat density,
     jboolean dark
 ) {
-    if (!app_context || !assets || !factory_name) return 0;
+    if (!env || !app_context || !assets || !factory_name) return 0;
     const char *name = (*env)->GetStringUTFChars(env, factory_name, NULL);
     if (!name || !*name) {
         if (name) (*env)->ReleaseStringUTFChars(env, factory_name, name);
         return 0;
     }
 
-    RuneAndroidSurface *s = allocate_surface_host(env, thiz, app_context, assets, density_dpi, density, dark ? 1 : 0, 1);
+    jint safe_dpi = density_dpi > 0 ? density_dpi : 160;
+    jfloat safe_density = sanitize_positive_density(density, (float)safe_dpi / 160.0f);
+    RuneAndroidSurface *s = allocate_surface_host(env, thiz, app_context, assets, safe_dpi, safe_density, dark ? 1 : 0, 1);
     if (!s) {
         (*env)->ReleaseStringUTFChars(env, factory_name, name);
         return 0;
@@ -663,10 +673,10 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnSurfaceChanged(
             }
         }
     }
-    s->width = width;
-    s->height = height;
+    s->width = width > 0 ? width : 0;
+    s->height = height > 0 ? height : 0;
     int32_t next_dark = dark ? 1 : 0;
-    float next_density = density > 0.0f ? density : s->density;
+    float next_density = sanitize_positive_density(density, s->density > 0.0f ? s->density : 1.0f);
     if (s->attached && s->state && s->callbacks.config_changed &&
         (next_density != s->density || next_dark != s->dark)) {
         s->density = next_density;
@@ -752,7 +762,7 @@ JNIEXPORT jdouble JNICALL Java_dev_rune_RuneSurfaceView_nativeDrawFrame(
 
     s->width = w;
     s->height = h;
-    s->density = density > 0.0f ? density : 1.0f;
+    s->density = sanitize_positive_density(density, 1.0f);
     s->dark = dark ? 1 : 0;
 
     double delay = s->callbacks.frame(s->state, w, h, s->density, s->dark);
@@ -814,10 +824,10 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnMotion(
         .mouse = is_mouse ? 1 : 0,
         .buttons = buttons,
         .meta = meta,
-        .x = x,
-        .y = y,
-        .hscroll = hscroll,
-        .vscroll = vscroll
+        .x = sanitize_finite_float(x, 0.0f),
+        .y = sanitize_finite_float(y, 0.0f),
+        .hscroll = sanitize_finite_float(hscroll, 0.0f),
+        .vscroll = sanitize_finite_float(vscroll, 0.0f)
     };
     s->callbacks.motion(s->state, m);
     schedule_surface_text_idle(s);
@@ -878,7 +888,7 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnConfigurationChange
     RuneAndroidSurface *s = surface_from_handle(env, thiz, handle);
     if (!s) return;
     s->density_dpi = density_dpi > 0 ? density_dpi : 160;
-    s->density = density > 0.0f ? density : (float)s->density_dpi / 160.0f;
+    s->density = sanitize_positive_density(density, (float)s->density_dpi / 160.0f);
     s->dark = dark ? 1 : 0;
     if (s->attached && s->state && s->callbacks.config_changed) {
         s->callbacks.config_changed(s->state, s->density_dpi, s->density, s->dark);
@@ -896,7 +906,12 @@ JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnSafeAreaInsetsChang
 ) {
     RuneAndroidSurface *s = surface_from_handle(env, thiz, handle);
     if (!s || !s->attached || !s->state || !s->callbacks.safe_area) return;
-    s->callbacks.safe_area(s->state, top, right, bottom, left);
+    float st = sanitize_finite_float(top, 0.0f);
+    float sr = sanitize_finite_float(right, 0.0f);
+    float sb = sanitize_finite_float(bottom, 0.0f);
+    float sl = sanitize_finite_float(left, 0.0f);
+    s->callbacks.safe_area(s->state, st > 0.0f ? st : 0.0f, sr > 0.0f ? sr : 0.0f,
+                           sb > 0.0f ? sb : 0.0f, sl > 0.0f ? sl : 0.0f);
 }
 
 JNIEXPORT void JNICALL Java_dev_rune_RuneSurfaceView_nativeOnSuspendInput(

@@ -1053,6 +1053,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
         }
     }
     private var lastAppliedCursor: Cursor = .default
+    private var pointerGrab = WindowPointerGrab()
     private var didSyncToolTips = false
     /// The accessibility tree must go out again although no commit changed it (#980).
     private var a11yFollowUp = false
@@ -1484,8 +1485,14 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
             in: self
         )
 
-        MacOSHostViewHelper.applyCursor(
+        entry.syncPointerGrab(runtimeObj: runtime, grab: &pointerGrab, focused: focused)
+        let resolvedCursor = WindowPointerGrab.resolveCursor(
             entry.currentCursor(runtimeObj: runtime),
+            hideCursor: entry.hidesCursor(runtimeObj: runtime),
+            focused: focused
+        )
+        MacOSHostViewHelper.applyCursor(
+            resolvedCursor,
             previous: &lastAppliedCursor,
             in: self
         )
@@ -1559,7 +1566,13 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        arrived(.pointer, event) { entry.pointerMove(runtimeObj: runtime, to: localPoint(for: event), mods: mods(for: event), at: nowSeconds()) }
+        arrived(.pointer, event) {
+            let t = nowSeconds()
+            if entry.wantsRawPointerMotion(runtimeObj: runtime) {
+                entry.pointerMotion(runtimeObj: runtime, dx: Float(event.deltaX), dy: Float(event.deltaY), at: t)
+            }
+            entry.pointerMove(runtimeObj: runtime, to: localPoint(for: event), mods: mods(for: event), at: t)
+        }
         requestRender()
     }
 
@@ -1569,7 +1582,13 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        arrived(.pointer, event) { entry.pointerMove(runtimeObj: runtime, to: localPoint(for: event), mods: mods(for: event), at: nowSeconds()) }
+        arrived(.pointer, event) {
+            let t = nowSeconds()
+            if entry.wantsRawPointerMotion(runtimeObj: runtime) {
+                entry.pointerMotion(runtimeObj: runtime, dx: Float(event.deltaX), dy: Float(event.deltaY), at: t)
+            }
+            entry.pointerMove(runtimeObj: runtime, to: localPoint(for: event), mods: mods(for: event), at: t)
+        }
         requestRender()
     }
 
@@ -2131,7 +2150,8 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+        let reason = MacOSQuitAppleEvent.currentQuitReason()
+        _ = QuitLifecycle.send(.start(ending: false, after: .exit), reason: reason)
         return .terminateNow
     }
 

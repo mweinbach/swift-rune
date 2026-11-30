@@ -123,6 +123,7 @@ extension Runtime {
     }
 
     internal func subtreeExiting(_ idx: Int) -> Bool {
+        guard !scene.exiting.isEmpty else { return false }
         var cur: Int? = idx
         while let i = cur, flatNodes.indices.contains(i) {
             if case .exiting = scene.phase(flatNodes[i].nodeId) { return true }
@@ -470,7 +471,10 @@ extension Runtime {
         case .secondary:
             secondaryDown(at: pos, at: now)
         case .middle, .back, .forward:
-            if pressedPath != nil || hasActivePointerDrag { return }
+            if pressedPath != nil || hasActivePointerDrag {
+                _ = recordRawPointerButton(button, pressed: true)
+                return
+            }
             pointerDown(at: pos, button: button, mods: mods, at: now)
         }
     }
@@ -486,6 +490,8 @@ extension Runtime {
             let holdingButton = (activeDrag?.button == button) || (inputMachines.pressedButton == button)
             if holdingButton || slice2State.autoscroll.willTakeRelease(button) || (button == .middle && primaryPointerHeld) {
                 pointerUp(at: pos, button: button, mods: mods, at: now)
+            } else {
+                _ = recordRawPointerButton(button, pressed: false)
             }
         }
     }

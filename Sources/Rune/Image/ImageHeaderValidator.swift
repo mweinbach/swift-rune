@@ -10,35 +10,71 @@ public enum AvifLimits: Sendable {
     private static func tooLarge() -> ImageLoadError { ImageLoadError("AVIF is too large") }
     private static func invalid(_ msg: String) -> ImageLoadError { ImageLoadError("AVIF: \(msg)") }
 
-    /// Sniffs whether `bytes` starts with an ISO-BMFF `ftyp` box with `avif` or `avis` brand.
-    public static func isAvif(_ data: Data) -> Bool {
-        data.withUnsafeBytes { raw in
-            let b = raw.bindMemory(to: UInt8.self)
-            guard b.count >= 12, b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 else {
-                return false
-            }
-            let size32 = readBE32(b, 0)
-            let hdr: Int
-            let end: Int
-            if size32 == 0 {
-                hdr = 8; end = b.count
-            } else if size32 == 1 {
-                guard b.count >= 16 else { return false }
-                let s64 = readBE64(b, 8)
-                guard s64 >= 16, s64 <= UInt64(Int.max) else { return false }
-                hdr = 16; end = min(Int(s64), b.count)
-            } else if size32 < 8 {
-                return false
-            } else {
-                hdr = 8; end = min(Int(size32), b.count)
-            }
-            guard end >= hdr + 4 else { return false }
-            let m0 = b[hdr], m1 = b[hdr + 1], m2 = b[hdr + 2], m3 = b[hdr + 3]
-            if m0 == 0x61 && m1 == 0x76 && m2 == 0x69 && (m3 == 0x66 || m3 == 0x73) {
-                return true
-            }
-            return false
+    /// An AVIF brand declared in an ISO-BMFF `ftyp` box (`avif/mod.rs::FtypBrand`, `5a228fe80`).
+    public enum FtypBrand: Sendable, Equatable {
+        /// `avif`: a still image.
+        case still
+        /// `avis`: an image sequence.
+        case sequence
+    }
+
+    /// The AVIF brand an ISO-BMFF `ftyp` box declares, checking the major brand and the first 32
+    /// compatible brands like Chromium's AVIF sniffer (`avis` wins over `avif`).
+    public static func ftypBrand(_ bytes: UnsafeBufferPointer<UInt8>) -> FtypBrand? {
+        guard bytes.count >= 12,
+              bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 else {
+            return nil
         }
+        let size32 = readBE32(bytes, 0)
+        let hdr: Int
+        let end: Int
+        if size32 == 0 {
+            hdr = 8; end = bytes.count
+        } else if size32 == 1 {
+            guard bytes.count >= 16 else { return nil }
+            let s64 = readBE64(bytes, 8)
+            guard s64 >= 16, s64 <= UInt64(Int.max) else { return nil }
+            hdr = 16; end = min(Int(s64), bytes.count)
+        } else if size32 < 8 {
+            return nil
+        } else {
+            hdr = 8; end = min(Int(size32), bytes.count)
+        }
+        guard end >= hdr + 4 else { return nil }
+        func matches(_ at: Int, _ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
+            bytes[at] == b0 && bytes[at + 1] == b1 && bytes[at + 2] == b2 && bytes[at + 3] == b3
+        }
+        var hasStill = matches(hdr, 0x61, 0x76, 0x69, 0x66) // "avif"
+        if matches(hdr, 0x61, 0x76, 0x69, 0x73) { // "avis"
+            return .sequence
+        }
+        if end >= hdr + 12 {
+            var p = hdr + 8
+            var checked = 0
+            while p + 4 <= end && checked < 32 {
+                if matches(p, 0x61, 0x76, 0x69, 0x73) { return .sequence }
+                if matches(p, 0x61, 0x76, 0x69, 0x66) { hasStill = true }
+                p += 4
+                checked += 1
+            }
+        }
+        return hasStill ? .still : nil
+    }
+
+    public static func ftypBrand(_ data: Data) -> FtypBrand? {
+        data.withUnsafeBytes { raw in
+            ftypBrand(raw.bindMemory(to: UInt8.self))
+        }
+    }
+
+    public static func ftypBrand(_ bytes: [UInt8]) -> FtypBrand? {
+        bytes.withUnsafeBufferPointer { ftypBrand($0) }
+    }
+
+    /// Sniffs whether `bytes` starts with an ISO-BMFF `ftyp` box with `avif` or `avis` in its
+    /// major brand or first 32 compatible brands (`avif/mod.rs::is_avif`, `5a228fe80`).
+    public static func isAvif(_ data: Data) -> Bool {
+        ftypBrand(data) != nil
     }
 
     public static func check(_ data: Data, limits: ImageLimits = .new()) throws {
@@ -497,12 +533,15 @@ public enum AvifLimits: Sendable {
             if obuType == 1 {
                 let hdr = try parseSeqHdr(data, start: payloadStart, end: payloadEnd)
                 let sampleBytes: UInt64 = hdr.highBitDepth ? 2 : 1
+                // Budget the planes `rav1d` actually allocates: an alpha item is mono by spec but
+                // may declare 4:2:0/4:2:2/4:4:4 (3 channels × 2 bytes = 6 B/px at high bit depth),
+                // and the primary carries one more plane when an alpha item exists (`5a228fe80`).
+                let planeChannels: UInt64 = hdr.monochrome ? 1 : 3
                 let bpp: UInt64
                 if isAlpha {
-                    bpp = sampleBytes
+                    bpp = planeChannels * sampleBytes
                 } else {
-                    let channels: UInt64 = hasAlpha ? 4 : (hdr.monochrome ? 1 : 3)
-                    bpp = max(channels * sampleBytes, 4)
+                    bpp = max((planeChannels + (hasAlpha ? 1 : 0)) * sampleBytes, 4)
                 }
                 guard limits.fits(width: hdr.maxWidth, height: hdr.maxHeight, bytesPerPixel: bpp) else {
                     throw tooLarge()
@@ -1070,36 +1109,11 @@ public enum ImageHeaderValidator: Sendable {
     private enum AvifKind { case still, sequence }
 
     private static func avifKind(_ bytes: [UInt8]) -> AvifKind? {
-        guard bytes.count >= 12 && fourCCAt(bytes, 4) == fourCC("ftyp") else { return nil }
-        let size32 = readBE32Arr(bytes, 0)
-        let hdr: Int
-        let end: Int
-        if size32 == 0 {
-            hdr = 8; end = bytes.count
-        } else if size32 == 1 {
-            guard bytes.count >= 16 else { return nil }
-            let s64 = readBE64Arr(bytes, 8)
-            guard s64 >= 16, s64 <= UInt64(Int.max) else { return nil }
-            hdr = 16; end = min(Int(s64), bytes.count)
-        } else if size32 < 8 {
-            return nil
-        } else {
-            hdr = 8; end = min(Int(size32), bytes.count)
+        switch AvifLimits.ftypBrand(bytes) {
+        case .still: return .still
+        case .sequence: return .sequence
+        case nil: return nil
         }
-        guard end - hdr >= 4 else { return nil }
-        let major = fourCCAt(bytes, hdr)
-        if major == fourCC("avis") { return .sequence }
-        if major == fourCC("avif") { return .still }
-        if end - hdr >= 12 {
-            var p = hdr + 8
-            var checked = 0
-            while p + 4 <= end && checked < 32 {
-                if fourCCAt(bytes, p) == fourCC("avis") { return .sequence }
-                p += 4
-                checked += 1
-            }
-        }
-        return nil
     }
 
     private static func readBmffBox(_ bytes: [UInt8], pos: Int, end limit: Int, invalid: ImageLoadError) throws -> (kind: UInt32, start: Int, end: Int, next: Int)? {

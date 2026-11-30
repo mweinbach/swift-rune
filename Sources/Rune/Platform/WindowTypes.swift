@@ -1070,9 +1070,14 @@ extension HostedWindowEntry {
 /// Production frames and timed wakes for a native window opened from an `AppWindowSpec`.
 internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     func wakeDeadline(runtimeObj: AnyObject, covered: Bool) -> Double?
+    func hidesCursor(runtimeObj: AnyObject) -> Bool
+    func wantsRawPointerMotion(runtimeObj: AnyObject) -> Bool
+    func pointerMotion(runtimeObj: AnyObject, dx: Float, dy: Float, at: Double)
+    func currentImePurpose(runtimeObj: AnyObject) -> ImePurpose
     #if os(macOS)
     @MainActor func synchronizeAccessibility(runtimeObj: AnyObject, host: MacOSAccessibilityHost, view: NSView,
                                              force: Bool, callbacks: MacOSAccessibilityCallbacks) -> Bool
+    func syncPointerGrab(runtimeObj: AnyObject, grab: inout WindowPointerGrab, focused: Bool)
     func resolvedWindowArgs(inheriting args: ToolingArgs) -> ToolingArgs
     @MainActor func applyMacAppUpdates(runtimeObj: AnyObject, at now: Double, shortcuts: ShortcutGuard?,
                                        dispatch: (WindowHandleRequest) -> Void)
@@ -1527,10 +1532,30 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
         rt(runtimeObj).currentCursor()
     }
 
+    func hidesCursor(runtimeObj: AnyObject) -> Bool {
+        rt(runtimeObj).hidesCursor
+    }
+
+    func wantsRawPointerMotion(runtimeObj: AnyObject) -> Bool {
+        rt(runtimeObj).wantsRawPointerMotion
+    }
+
+    func pointerMotion(runtimeObj: AnyObject, dx: Float, dy: Float, at time: Double) {
+        rt(runtimeObj).pointerMotion(dx: dx, dy: dy, at: time)
+    }
+
+    func currentImePurpose(runtimeObj: AnyObject) -> ImePurpose {
+        rt(runtimeObj).imePurpose
+    }
+
     #if os(macOS)
     @MainActor func synchronizeAccessibility(runtimeObj: AnyObject, host: MacOSAccessibilityHost, view: NSView,
                                              force: Bool, callbacks: MacOSAccessibilityCallbacks) -> Bool {
         host.synchronize(rt(runtimeObj), in: view, force: force, callbacks: callbacks)
+    }
+
+    func syncPointerGrab(runtimeObj: AnyObject, grab: inout WindowPointerGrab, focused: Bool) {
+        _ = grab.sync(runtime: rt(runtimeObj), focused: focused, setGrab: MacOSPointerGrab.apply)
     }
     #endif
 

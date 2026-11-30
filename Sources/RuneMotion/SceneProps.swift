@@ -51,7 +51,7 @@ extension Scene {
         if nodes[i].tracks[Int(Props.FRAME.id.rawValue)] != nil || store.has(id, Props.FRAME) {
             trackSet(i, Props.FRAME, frame)
         }
-        nodes[i].dirty = true
+        markDirty(i)
     }
 
     /// Moves the scene's coordinates with its scrolling viewport, retaining progress and velocity.
@@ -63,14 +63,14 @@ extension Scene {
                 let edges = MotionLanes(localDelta.x, localDelta.y, localDelta.x, localDelta.y)
                 store.translateTrack(track, delta: edges, count: 4)
             }
-            nodes[i].dirty = true
+            markDirty(i)
         }
         if var path = nodes[i].path {
             if carryTakeoff { path.start = path.start.translated(screenDelta) }
             path.endLocal = path.endLocal.translated(localDelta)
             path.origin = Vec2(path.origin.x + screenDelta.x - localDelta.x, path.origin.y + screenDelta.y - localDelta.y)
             nodes[i].path = path
-            nodes[i].dirty = true
+            markDirty(i)
         }
     }
 
@@ -200,7 +200,7 @@ extension Scene {
         let pid = Int(propId.rawValue)
         nodes[i].tracks[pid] = tid
         if changed {
-            nodes[i].changed(propId)
+            markChanged(i, propId)
         }
     }
 

@@ -239,9 +239,12 @@ public final class Pixels: @unchecked Sendable {
             return reclaimed
         }
         guard width <= IMAGE_MAX_SIDE, height <= IMAGE_MAX_SIDE else { return [] }
-        let needed = Int(width) * Int(height) * 4
-        guard rgba.count >= needed else { return [] }
-        let incoming = rgba.count == needed ? rgba : Array(rgba.prefix(needed))
+        // Drop any buffer whose byte length is not exactly `width * height * 4` without
+        // publishing a frame or advancing the latest-wins ticket (`pixels.rs::replace`, `5a228fe80`).
+        let (pixelCount, mulOF1) = Int(width).multipliedReportingOverflow(by: Int(height))
+        let (needed, mulOF2) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !mulOF1, !mulOF2, rgba.count == needed else { return [] }
+        let incoming = rgba
 
         // Fast path: reuse SharedRGBABuffer in place when uniquely referenced.
         let fastResult: ([UInt8], [Waker], [LiveWake])? = lock.withLock {

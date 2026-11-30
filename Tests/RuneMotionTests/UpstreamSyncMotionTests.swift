@@ -1262,9 +1262,7 @@ struct UpstreamSyncMotionTests {
         let mid = s.presented(b)!.rect
         s.insert(c, spec(100, 200, 40, 40), .initial)
         s.set(c, Props.OFFSET, Vec2(15, -25))
-        let travel = s.get(b, Props.TRAVEL)!
-        let travelVel = s.store.sampleVelocity(b, Props.TRAVEL) ?? .zero
-        s.matchGeometryFromFlight(b, c, delta: [0, 0, 0, 0], travel: travel, travelVelocity: travelVel, radiusScale: 1.0, LayoutAnim(MotionTokens.REFLOW).screen())
+        s.matchGeometryFromFlight(b, c, delta: [0, 0, 0, 0], radiusScale: 1.0, LayoutAnim(MotionTokens.REFLOW).screen())
         t += 0.001
         _ = s.frameAt(t)
         let after = s.presented(c)!.rect
@@ -1349,9 +1347,7 @@ struct UpstreamSyncMotionTests {
 
         s.insert(c, spec(100, 200, 40, 40), .initial)
         s.set(c, Props.ROTATE, 1.2)
-        let travel = s.get(b, Props.TRAVEL)!
-        let travelVel = s.store.sampleVelocity(b, Props.TRAVEL) ?? .zero
-        s.matchGeometryFromFlight(b, c, delta: [0, 0, 0, 0], travel: travel, travelVelocity: travelVel, radiusScale: 1.0, LayoutAnim(MotionTokens.REFLOW).screen())
+        s.matchGeometryFromFlight(b, c, delta: [0, 0, 0, 0], radiusScale: 1.0, LayoutAnim(MotionTokens.REFLOW).screen())
         t += 0.001
         _ = s.frameAt(t)
         #expect(angleDiff(s.presented(c)!.transform.rot, midRot) < 0.03)
@@ -1711,5 +1707,253 @@ struct UpstreamSyncMotionTests {
         #expect(abs(tSp1Add - tSp1Mrg) <= 0.004)
         #expect(abs(tSp3Add - tSp3Mrg) <= 0.004)
         #expect(tSp1Add + 0.03 < tSp3Add)
+    }
+
+    // MARK: - Upstream Sync 596e51e7..33cf66c7 (347d68d13, 2d480018f, 0cc60937d)
+
+    @Test("flight_rematched_between_ticks_in_scrolled_view_starts_at_drawn_rect")
+    func flightRematchedBetweenTicksInScrolledViewStartsAtDrawnRect() {
+        let scrollY: Float = -1737.0
+        func drawnY(_ s: Scene, _ id: NodeId) -> Float {
+            let y = s.presented(id)!.rect.y
+            let t = s.get(id, Props.TRAVEL)?.y ?? 1.0
+            return y + scrollY * t
+        }
+        var s = Scene()
+        let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3))
+        s.insert(a, spec(0, 2000, 200, 32), .initial)
+        _ = s.frameAt(0.0)
+
+        let anim = LayoutAnim(Spring(duration: 0.095, bounce: 0.0))
+        s.insert(b, spec(0, 2033, 200, 32), .initial)
+        s.matchGeometryOffset(a, b, offset: Vec2(0, scrollY), anim)
+        let t1 = 1.0 / 60.0
+        _ = s.frameAt(t1)
+        let before = drawnY(s, b)
+
+        // Input arrives 12 ms after the last tick, before the next frame.
+        s.setTime(t1 + 0.012)
+        s.insert(c, spec(0, 2066, 200, 32), .initial)
+        s.matchGeometryFromFlight(b, c, delta: [0, scrollY, 0, scrollY], radiusScale: 1.0, anim)
+        _ = s.frameAt(t1 + 1.0 / 60.0)
+        let after = drawnY(s, c)
+        #expect(abs(after - before) < 33.0, "between-ticks rematch jumped: before=\(before), after=\(after)")
+    }
+
+    @Test("chained_between_ticks_rematches_in_scrolled_view_do_not_compound_drift")
+    func chainedBetweenTicksRematchesInScrolledViewDoNotCompoundDrift() {
+        let scrollY: Float = -1737.0
+        let rowH: Float = 33.0
+        let startRow = 55
+        func drawnY(_ s: Scene, _ id: NodeId) -> Float {
+            let y = s.presented(id)!.rect.y
+            let t = s.get(id, Props.TRAVEL)?.y ?? 1.0
+            return y + scrollY * t
+        }
+        var s = Scene()
+        var prev = NodeId(1)
+        let firstY = Float(startRow) * rowH
+        s.insert(prev, spec(0, firstY, 200, rowH), .initial)
+        _ = s.frameAt(0.0)
+
+        let anim = LayoutAnim(Spring(duration: 0.095, bounce: 0.0))
+        let startScreenY = firstY + scrollY
+        var t = 0.0
+        let dt = 1.0 / 60.0
+        var prevDrawn = startScreenY
+        for step in 1...15 {
+            let next = NodeId(UInt64(step + 1))
+            let rowY = Float(startRow + step) * rowH
+            let targetScreenY = rowY + scrollY
+            s.insert(next, spec(0, rowY, 200, rowH), .initial)
+            if step == 1 {
+                s.matchGeometryOffset(prev, next, offset: Vec2(0, scrollY), anim)
+            } else {
+                s.setTime(t + 0.012)
+                s.matchGeometryFromFlight(prev, next, delta: [0, scrollY, 0, scrollY], radiusScale: 1.0, anim)
+            }
+            t += dt
+            _ = s.frameAt(t)
+            let curDrawn = drawnY(s, next)
+            #expect(
+                curDrawn >= startScreenY - 4.0 && curDrawn <= targetScreenY + 4.0,
+                "step \(step): drawnY=\(curDrawn) escaped [\(startScreenY), \(targetScreenY)] (prev=\(prevDrawn))"
+            )
+            #expect(
+                abs(curDrawn - prevDrawn) < rowH * 2.0,
+                "step \(step): jumped from \(prevDrawn) to \(curDrawn)"
+            )
+            prevDrawn = curDrawn
+            prev = next
+        }
+
+        _ = s.frameAt(t + 2.0)
+        let finalTarget = Float(startRow + 15) * rowH + scrollY
+        let landed = drawnY(s, prev)
+        #expect(abs(landed - finalTarget) < 0.5, "landed=\(landed), expected=\(finalTarget)")
+    }
+
+    @Test("a_child_under_a_removed_parent_roots_instead_of_panicking")
+    func aChildUnderARemovedParentRootsInsteadOfPanicking() {
+        var scene = Scene()
+        let gone = NodeId(7)
+        scene.insert(gone, spec(0, 0, 10, 10), .initial)
+        scene.unmount(gone)
+        #expect(scene.slot(gone) == nil, "the parent is gone from the scene")
+        let child = NodeId(8)
+        scene.insert(child, spec(0, 0, 5, 5).parent(gone), .initial)
+        let i = scene.slot(child)
+        #expect(i != nil, "the child still mounts")
+        if let i {
+            #expect(scene.nodes[i].alive)
+            #expect(scene.nodes[i].parent == Scene.noneIdx, "a stale parent id roots the node")
+        }
+    }
+
+    @Test("present_dirty_matches_full_walk_across_clean_paint_only_cascade_present_and_compact")
+    func presentDirtyMatchesFullWalkAcrossCleanPaintOnlyCascadePresentAndCompact() {
+        func assertScenesMatch(_ fast: Scene, _ reference: Scene, ids: [NodeId], step: String) {
+            #expect(fast.changed == reference.changed, "\(step): changed slice mismatch")
+            for id in ids {
+                #expect(fast.contains(id) == reference.contains(id), "\(step): contains(\(id))")
+                #expect(fast.presented(id) == reference.presented(id), "\(step): presented(\(id))")
+                #expect(fast.world(id) == reference.world(id), "\(step): world(\(id))")
+                #expect(fast.rest(id) == reference.rest(id), "\(step): rest(\(id))")
+            }
+            #expect(
+                fast.nodes.allSatisfy { !$0.dirty && !$0.paintDirty && !$0.cascades },
+                "\(step): fast left stale dirty/cascades flags"
+            )
+            #expect(fast.dirtySlots.isEmpty && !fast.dirtyAll, "\(step): fast left dirty queue")
+        }
+
+        func populate(_ s: inout Scene) {
+            s.insert(NodeId(1), spec(0, 0, 500, 400), .initial)
+            s.insert(NodeId(2), spec(520, 0, 300, 400), .initial)
+            for p: UInt64 in 3...8 {
+                let root = p <= 6 ? NodeId(1) : NodeId(2)
+                s.insert(
+                    NodeId(p),
+                    spec(10, Float(p - 3) * 50, 200, 40)
+                        .parent(root)
+                        .transition(.opacity),
+                    .initial
+                )
+            }
+            for c: UInt64 in 9...20 {
+                let p = NodeId(3 + ((c - 9) % 6))
+                s.insert(
+                    NodeId(c),
+                    spec(4, 4, 80, 16)
+                        .parent(p)
+                        .fill(MotionColor.rgba(0.2, 0.3, 0.4, 1.0))
+                        .radius(4.0),
+                    .initial
+                )
+            }
+            for g: UInt64 in 21...30 {
+                let c = NodeId(9 + ((g - 21) % 10))
+                s.insert(
+                    NodeId(g),
+                    spec(2, 2, 20, 10).parent(c),
+                    .initial
+                )
+            }
+            s.setRideTrailing(NodeId(9), true)
+            s.setRideVertical(NodeId(10), 1.0)
+        }
+
+        var fast = Scene(pixelScale: 1.0)
+        var refScene = Scene(pixelScale: 1.0)
+        refScene.forceFullPresent = true
+        let allIds = (UInt64(1)...UInt64(30)).map(NodeId.init)
+        populate(&fast)
+        populate(&refScene)
+
+        func stepBoth(_ t: Double, _ label: String) {
+            let fastOut = fast.frameAt(t).changed
+            let refOut = refScene.frameAt(t).changed
+            #expect(fastOut == refOut, "\(label)")
+            assertScenesMatch(fast, refScene, ids: allIds, step: label)
+        }
+
+        // 1. Initial full mount.
+        stepBoth(0.0, "initial mount")
+
+        // 2. Clean frames + clean present() after frame(): zero changed nodes.
+        stepBoth(1.0 / 120.0, "clean frame 1")
+        #expect(fast.changed.isEmpty)
+        fast.present()
+        refScene.present()
+        #expect(fast.changed.isEmpty, "clean present() after clean frame produces nothing")
+        assertScenesMatch(fast, refScene, ids: allIds, step: "clean present()")
+
+        // 3. Paint-only dirty (FILL + RADIUS on two children in reverse order of tree order):
+        //    children and grandchildren of NodeId(12) and NodeId(9) must NOT cascade!
+        fast.set(NodeId(12), Props.FILL, MotionColor.rgba(0.8, 0.1, 0.2, 1.0))
+        fast.set(NodeId(9), Props.RADIUS, Corners.all(8.0))
+        refScene.set(NodeId(12), Props.FILL, MotionColor.rgba(0.8, 0.1, 0.2, 1.0))
+        refScene.set(NodeId(9), Props.RADIUS, Corners.all(8.0))
+        stepBoth(2.0 / 120.0, "sparse paint-only set")
+        #expect(
+            fast.changed.map(\.node) == [NodeId(9), NodeId(12)],
+            "paint-only changes emit in tree order without cascading to grandchildren"
+        )
+
+        // 4. Child marked paintDirty BEFORE parent marked dirty in the same commit:
+        //    must still cascade from parent through child down to grandchild!
+        fast.set(NodeId(9), Props.FILL, MotionColor.rgba(0.1, 0.9, 0.3, 1.0))
+        fast.setFrame(NodeId(3), .fromXYWH(24, 0, 240, 48), MotionTokens.SMOOTH)
+        refScene.set(NodeId(9), Props.FILL, MotionColor.rgba(0.1, 0.9, 0.3, 1.0))
+        refScene.setFrame(NodeId(3), .fromXYWH(24, 0, 240, 48), MotionTokens.SMOOTH)
+        stepBoth(3.0 / 120.0, "child paintDirty before parent dirty")
+        stepBoth(4.0 / 120.0, "cascading spring tick")
+
+        // 5. Post-frame present() with both landFrame and paint-only set (with trace enabled too).
+        let fastBuf = SharedBuffer()
+        let refBuf = SharedBuffer()
+        let hdr = TraceHeader(launch: "test", width: 800, height: 600, hz: 120, scale: 1.0)
+        fast.setTrace(MotionTrace.inMemory(header: hdr, buffer: fastBuf))
+        refScene.setTrace(MotionTrace.inMemory(header: hdr, buffer: refBuf))
+        stepBoth(5.0 / 120.0, "trace enabled dirtyAll")
+
+        fast.landFrame(NodeId(5), .fromXYWH(18, 102, 200, 40))
+        fast.set(NodeId(14), Props.RADIUS, Corners.all(6.0))
+        fast.present()
+        refScene.landFrame(NodeId(5), .fromXYWH(18, 102, 200, 40))
+        refScene.set(NodeId(14), Props.RADIUS, Corners.all(6.0))
+        refScene.present()
+        assertScenesMatch(fast, refScene, ids: allIds, step: "present() after frame()")
+
+        // 6. Settle springs, unmount a subtree (animated exit + retirement), pixel scale, compact.
+        for k in 6..<120 {
+            stepBoth(Double(k) / 120.0, "settling")
+        }
+        fast.remove(NodeId(8))
+        refScene.remove(NodeId(8))
+        for k in 0..<40 {
+            stepBoth(1.1 + Double(k) / 120.0, "animated exit + retire")
+        }
+        fast.unmount(NodeId(7))
+        fast.setPixelScale(2.0)
+        refScene.unmount(NodeId(7))
+        refScene.setPixelScale(2.0)
+        stepBoth(2.0, "unmount + pixel scale")
+
+        fast.set(NodeId(11), Props.FILL, MotionColor.rgba(0.5, 0.5, 0.5, 1.0))
+        fast.shrinkToLive()
+        refScene.set(NodeId(11), Props.FILL, MotionColor.rgba(0.5, 0.5, 0.5, 1.0))
+        refScene.shrinkToLive()
+        stepBoth(2.01, "dirty across shrinkToLive")
+
+        // 7. Timed paint-only animation ticks only that single node per frame.
+        let radiusAnim = Anim<Corners>.tween(duration: 0.1, easing: .easeOut)
+        fast.animate(NodeId(11), Props.RADIUS, to: Corners.all(12.0), anim: radiusAnim)
+        refScene.animate(NodeId(11), Props.RADIUS, to: Corners.all(12.0), anim: radiusAnim)
+        stepBoth(2.02, "timed radius start")
+        stepBoth(2.05, "timed radius mid")
+        #expect(fast.changed.count == 1)
+        #expect(fast.changed[0].node == NodeId(11))
+        #expect(fastBuf.contents() == refBuf.contents(), "JSONL motion trace matches bit-for-bit")
     }
 }

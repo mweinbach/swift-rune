@@ -257,7 +257,7 @@ public enum MacOSApp {
             onWindowGeometry: appBuilder.onWindowGeometryHook,
             onPower: appBuilder.onPowerHook,
             onDisplays: appBuilder.onDisplaysHook,
-            onQuitRequest: appBuilder.onQuitRequestHook
+            onQuitRequest: appBuilder.effectiveOnQuitRequestHook
         )
 
         RuneMacWindowConfig.bindExtended(
@@ -308,13 +308,14 @@ public enum MacOSApp {
         }
         defer { macDisplayWatch?.stop() }
 
-        // Wire OS quit request interception (`App.onQuitRequest`, `#2310`).
-        QuitRequestController.setHasHooks(appBuilder.onQuitRequestHook != nil)
+        // Wire OS quit request interception (`App.onQuitRequest` / `App.onQuitRequestWithReason`, `#2310`, `#2926`).
+        let hasQuitRequestHook = appBuilder.effectiveOnQuitRequestHook != nil
+        QuitRequestController.setHasHooks(hasQuitRequestHook)
         defer {
             QuitRequestController.setHasHooks(false)
             QuitRequestController.setWakeHandler(nil)
         }
-        if appBuilder.onQuitRequestHook != nil {
+        if hasQuitRequestHook {
             QuitRequestController.setWakeHandler { [weak hostView] in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -383,18 +384,19 @@ public enum MacOSApp {
         let delegate = RuneAppDelegate(
             keepRunning: appBuilder.keepsRunning || appBuilder.isWindowless,
             onFocusChange: { [weak hostView] focused in
+                guard let hostView, hostView.shouldProceedWithFocusChange(focused) else { return }
                 // `WindowEvent::Focused(focused)`, gained or lost: re-read accessibility & locale settings.
                 _ = runtime.syncHostSystemPreferences(forceReducedMotion: parsed.reducedMotion)
-                hostView?.setWindowFocused(focused)
-                runtime.dispatchFocus(focused, at: hostView?.currentElapsedTime() ?? 0.0)
+                hostView.setWindowFocused(focused)
+                runtime.dispatchFocus(focused, at: hostView.currentElapsedTime())
                 if focused {
-                    RuneStandardMenuRouter.setActiveKeyDispatcher {
+                    RuneStandardMenuRouter.setActiveKeyDispatcher { [weak hostView] in
                         { ev in
                             hostView?.dispatchNativeKeyEvent(ev) ?? false
                         }
                     }
                 }
-                hostView?.requestRender()
+                hostView.requestRender()
             },
             onShouldClose: { [weak hostView] in
                 let t = hostView?.currentElapsedTime() ?? 0.0
@@ -616,20 +618,22 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let reason = MacOSQuitAppleEvent.currentQuitReason()
         let effects = QuitRequestController.send(
-            .osQuitRequested(hasHooks: QuitRequestController.hasHooks, quitting: QuitLifecycle.isQuitting)
+            .osQuitRequested(hasHooks: QuitRequestController.hasHooks, quitting: QuitLifecycle.isQuitting),
+            reason: reason
         )
         for effect in effects {
             switch effect {
             case .returnNow:
-                _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                _ = QuitLifecycle.send(.start(ending: false, after: .exit), reason: reason)
                 return .terminateNow
             case .wakeAndReturnLater:
                 if QuitRequestController.wakeForQuitRequest() {
                     return .terminateLater
                 }
                 _ = QuitRequestController.send(.wakeFailed)
-                _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+                _ = QuitLifecycle.send(.start(ending: false, after: .exit), reason: reason)
                 return .terminateNow
             case .returnLater:
                 return .terminateLater
@@ -637,7 +641,7 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 break
             }
         }
-        _ = QuitLifecycle.send(.start(ending: false, after: .exit))
+        _ = QuitLifecycle.send(.start(ending: false, after: .exit), reason: reason)
         return .terminateNow
     }
 
@@ -712,6 +716,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         }
     }
     private var lastAppliedCursor: Cursor = .default
+    private var pointerGrab = WindowPointerGrab()
     private var didSyncToolTips = false
     /// The accessibility tree must go out again although no commit changed it: held announcer
     /// words, or a client that just attached (`A11yTree::held` / `full`, #980).
@@ -740,7 +745,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     private let onWindowGeometry: ((WindowGeometry) -> Void)?
     private let onPower: ((inout State, PowerEvent, inout Tx) -> Void)?
     private let onDisplays: ((inout State, [DisplayEvent], inout Tx) -> Void)?
-    private let onQuitRequest: ((inout State, inout Tx) -> QuitResponse)?
+    private let onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)?
 
     init(
         frame: NSRect,
@@ -774,7 +779,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         onWindowGeometry: ((WindowGeometry) -> Void)? = nil,
         onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil,
         onDisplays: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil,
-        onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil
+        onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil
     ) {
         self.launcher = launcher
         self.chromeStyle = chrome
@@ -860,8 +865,24 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         acceptsFirstMouseFlag
     }
 
+    /// Focus prologue matching `92b3a6cbb`: updates secure input before any early return, and
+    /// stops the focus event when a launcher's first frame has not been notified yet or a stale
+    /// focus-loss arrives for an already-key panel.
+    func shouldProceedWithFocusChange(_ focused: Bool) -> Bool {
+        let stale = !focused && (window?.isKeyWindow == true)
+        if !stale {
+            runtime.syncSecureInput(secureInputClaim, windowFocused: focused)
+        }
+        if launcher && !didFireReady { return false }
+        if stale { return false }
+        return true
+    }
+
     func setWindowFocused(_ focused: Bool) {
         displayLinkDriver.setWindowFocused(focused)
+        _ = pointerGrab.sync(runtime: runtime, focused: focused, setGrab: MacOSPointerGrab.apply)
+        let resolved = WindowPointerGrab.resolveCursor(runtime.currentCursor(), hideCursor: runtime.hidesCursor, focused: focused)
+        MacOSHostViewHelper.applyCursor(resolved, previous: &lastAppliedCursor, in: self)
     }
 
     func updateResizeAnchor(_ anchor: ResizeAnchor) {
@@ -922,9 +943,12 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
             MacOSQuitHook.decide(allow: true)
             return
         }
+        let reason = QuitRequestController.askingReason ?? .user
         var response: QuitResponse = .quit
-        runtime.update(at: nowSeconds()) { state, tx in
-            response = onQuitRequest(&state, &tx)
+        QuitLifecycle.withScopedQuit(.request(reason)) {
+            runtime.update(at: nowSeconds()) { state, tx in
+                response = onQuitRequest(&state, reason, &tx)
+            }
         }
         MacOSQuitHook.decide(allow: response == .quit)
         requestRender()
@@ -1336,7 +1360,9 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         )
         runtime.syncSecureInput(secureInputClaim, windowFocused: window?.isKeyWindow ?? false)
 
-        MacOSHostViewHelper.applyCursor(runtime.currentCursor(), previous: &lastAppliedCursor, in: self)
+        _ = pointerGrab.sync(runtime: runtime, focused: focused, setGrab: MacOSPointerGrab.apply)
+        let resolvedCursor = WindowPointerGrab.resolveCursor(runtime.currentCursor(), hideCursor: runtime.hidesCursor, focused: focused)
+        MacOSHostViewHelper.applyCursor(resolvedCursor, previous: &lastAppliedCursor, in: self)
 
         if treeCommitted || !didSyncToolTips {
             didSyncToolTips = true
@@ -1480,7 +1506,13 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     }
 
     override func mouseMoved(with event: NSEvent) {
-        arrived(.pointer, event) { runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: nowSeconds()) }
+        arrived(.pointer, event) {
+            let t = nowSeconds()
+            if runtime.wantsRawPointerMotion {
+                runtime.pointerMotion(dx: Float(event.deltaX), dy: Float(event.deltaY), at: t)
+            }
+            runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: t)
+        }
         renderTick()
     }
 
@@ -1490,17 +1522,35 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     }
 
     override func mouseDragged(with event: NSEvent) {
-        arrived(.pointer, event) { runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: nowSeconds()) }
+        arrived(.pointer, event) {
+            let t = nowSeconds()
+            if runtime.wantsRawPointerMotion {
+                runtime.pointerMotion(dx: Float(event.deltaX), dy: Float(event.deltaY), at: t)
+            }
+            runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: t)
+        }
         renderTick()
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        arrived(.pointer, event) { runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: nowSeconds()) }
+        arrived(.pointer, event) {
+            let t = nowSeconds()
+            if runtime.wantsRawPointerMotion {
+                runtime.pointerMotion(dx: Float(event.deltaX), dy: Float(event.deltaY), at: t)
+            }
+            runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: t)
+        }
         renderTick()
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        arrived(.pointer, event) { runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: nowSeconds()) }
+        arrived(.pointer, event) {
+            let t = nowSeconds()
+            if runtime.wantsRawPointerMotion {
+                runtime.pointerMotion(dx: Float(event.deltaX), dy: Float(event.deltaY), at: t)
+            }
+            runtime.pointerMove(to: localPoint(for: event), mods: mods(for: event), at: t)
+        }
         renderTick()
     }
 
@@ -1886,8 +1936,10 @@ extension Runtime {
         let minimize = shellTakeMinimize()
         if quitRequested || relaunchRequested {
             let after: QuitAfter = relaunchRequested ? .relaunch : .exit
-            _ = QuitLifecycle.send(.start(ending: false, after: after))
-            NSApplication.shared.terminate(nil)
+            let suppressExit = QuitLifecycle.startProgrammaticQuit(after: after)
+            if !suppressExit {
+                NSApplication.shared.terminate(nil)
+            }
             return true
         }
         if closeWindowRequested {

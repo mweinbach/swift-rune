@@ -381,7 +381,7 @@ public struct FakeMicrophone: Sendable, Equatable {
         let rate = u32(f + 4)
         let bits = u16(f + 14)
         let width = Int(bits) / 8
-        guard channels > 0, rate > 0, width > 0 else {
+        guard channels > 0, rate > 0, rate <= 768_000, width > 0 else {
             return .failure(.message("invalid fmt chunk"))
         }
 

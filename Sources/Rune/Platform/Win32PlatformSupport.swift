@@ -772,6 +772,120 @@ public enum Win32LayeredOverlay {
         }
     }
 
+    /// Validates requested DIB dimensions against `maxLayeredDim` (8,192 px) and computes the mapped
+    /// BGRA8 byte length matching `DibHeaderSpec.topDownBgra` (`platform/win32/dib.rs::validated_dib_spec`, `60ccdb938`).
+    /// Returns `nil` if either dimension exceeds `maxLayeredDim` or the byte length overflows.
+    public static func validatedDibSpec(
+        width: UInt32,
+        height: UInt32
+    ) -> (header: DibHeaderSpec, byteLength: Int)? {
+        let w = max(width, 1)
+        let h = max(height, 1)
+        guard w <= maxLayeredDim, h <= maxLayeredDim else { return nil }
+        let header = DibHeaderSpec.topDownBgra(width: w, height: h)
+        let dims = header.dimensions
+        let (pixels, pxOverflow) = Int(dims.0).multipliedReportingOverflow(by: Int(dims.1))
+        guard !pxOverflow else { return nil }
+        let (bytes, byteOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow else { return nil }
+        return (header, bytes)
+    }
+
+    /// Computes initial CPU frame-buffer capacity `(width, height)` for a window of `size` on a
+    /// monitor of `display` physical pixels, clamping `display` to `maxLayeredDim` so normal windows
+    /// on >8,192 px Surround displays still boot on CPU while >8,192 px windows exceed the DIB cap
+    /// (`platform/win32/dib.rs::cpu_dib_capacity`, `60ccdb938`).
+    public static func cpuDibCapacity(
+        size: (UInt32, UInt32),
+        display: (UInt32, UInt32)
+    ) -> (UInt32, UInt32) {
+        let clampedDisplay = (min(display.0, maxLayeredDim), min(display.1, maxLayeredDim))
+        return (max(size.0, clampedDisplay.0), max(size.1, clampedDisplay.1))
+    }
+
+    /// Whether `size` exceeds the maximum supported CPU DIB dimension (`maxLayeredDim` = 8,192 px)
+    /// (`platform/win32/dib.rs::exceeds_dib_limit`, `60ccdb938`).
+    public static func exceedsDibLimit(_ size: (UInt32, UInt32)) -> Bool {
+        size.0 > maxLayeredDim || size.1 > maxLayeredDim
+    }
+
+    /// Compares a CPU DIB BGRA buffer against a GPU readback BGRA buffer using each buffer's own
+    /// backing dimensions so a concurrent resize during handover never indexes past `dibBytes`
+    /// (`window/win32/handover.rs::measure_handover_drift`, `60ccdb938`).
+    public struct HandoverDrift: Sendable, Equatable {
+        public var comparedPixels: Int
+        public var driftedPixels: Int
+        public var maxChannelDelta: UInt8
+
+        public init(comparedPixels: Int = 0, driftedPixels: Int = 0, maxChannelDelta: UInt8 = 0) {
+            self.comparedPixels = comparedPixels
+            self.driftedPixels = driftedPixels
+            self.maxChannelDelta = maxChannelDelta
+        }
+    }
+
+    public static func measureHandoverDrift(
+        dibBytes: [UInt8],
+        dibSize: (UInt32, UInt32),
+        dibStride: Int,
+        gpuBytes: [UInt8],
+        readbackSize: (UInt32, UInt32),
+        readbackRow: Int,
+        channelTolerance: UInt8 = 2
+    ) -> HandoverDrift {
+        let w = Int(min(dibSize.0, readbackSize.0))
+        let h = Int(min(dibSize.1, readbackSize.1))
+        guard w > 0, h > 0, dibStride >= w * 4, readbackRow >= w * 4 else {
+            return HandoverDrift()
+        }
+        var compared = 0
+        var drifted = 0
+        var maxDelta: UInt8 = 0
+        for y in 0..<h {
+            let (dibRow, dOv) = y.multipliedReportingOverflow(by: dibStride)
+            let (gpuRow, gOv) = y.multipliedReportingOverflow(by: readbackRow)
+            if dOv || gOv { break }
+            let dibEnd = dibRow + w * 4
+            let gpuEnd = gpuRow + w * 4
+            if dibEnd > dibBytes.count || gpuEnd > gpuBytes.count { break }
+            for x in 0..<w {
+                let dOff = dibRow + x * 4
+                let gOff = gpuRow + x * 4
+                let db = dibBytes[dOff] >= gpuBytes[gOff] ? dibBytes[dOff] - gpuBytes[gOff] : gpuBytes[gOff] - dibBytes[dOff]
+                let dg = dibBytes[dOff + 1] >= gpuBytes[gOff + 1] ? dibBytes[dOff + 1] - gpuBytes[gOff + 1] : gpuBytes[gOff + 1] - dibBytes[dOff + 1]
+                let dr = dibBytes[dOff + 2] >= gpuBytes[gOff + 2] ? dibBytes[dOff + 2] - gpuBytes[gOff + 2] : gpuBytes[gOff + 2] - dibBytes[dOff + 2]
+                let da = dibBytes[dOff + 3] >= gpuBytes[gOff + 3] ? dibBytes[dOff + 3] - gpuBytes[gOff + 3] : gpuBytes[gOff + 3] - dibBytes[dOff + 3]
+                let delta = max(max(db, dg), max(dr, da))
+                compared += 1
+                if delta > maxDelta { maxDelta = delta }
+                if delta > channelTolerance { drifted += 1 }
+            }
+        }
+        return HandoverDrift(comparedPixels: compared, driftedPixels: drifted, maxChannelDelta: maxDelta)
+    }
+
+    /// Per-registration COM STA (`OleInitialize` / `OleUninitialize`) balance tracker
+    /// (`platform/win32/drop_target.rs::OleApartment`, `60ccdb938`).
+    public struct OleApartment: Sendable, Equatable {
+        public private(set) var isInitialized: Bool
+
+        public init(initialized: Bool = false) {
+            self.isInitialized = initialized
+        }
+
+        public static func initialized() -> OleApartment {
+            OleApartment(initialized: true)
+        }
+
+        /// Consumes the initialization obligation once so every `OleInitialize` is balanced
+        /// by exactly one `OleUninitialize`.
+        public mutating func takeUninitialize() -> Bool {
+            let was = isInitialized
+            isInitialized = false
+            return was
+        }
+    }
+
     public struct BlendSpec: Sendable, Equatable {
         public var blendOp: UInt8
         public var blendFlags: UInt8

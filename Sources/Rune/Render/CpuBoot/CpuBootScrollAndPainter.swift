@@ -68,6 +68,9 @@ public final class CpuBootPool: @unchecked Sendable {
 
     deinit {
         state.cond.lock()
+        while state.running > 0 {
+            state.cond.wait()
+        }
         state.leaving = true
         state.cond.broadcast()
         state.cond.unlock()
@@ -85,6 +88,7 @@ public final class CpuBootPool: @unchecked Sendable {
             withUnsafePointer(to: escapingJob) { ptr in
                 state.cond.lock()
                 if state.running > 0 || state.leaving {
+                    // A job is already in flight (nested call): run in place without holding the lock (`b5d991dda`).
                     state.cond.unlock()
                     ptr.pointee()
                     return
@@ -96,14 +100,16 @@ public final class CpuBootPool: @unchecked Sendable {
                 state.cond.broadcast()
                 state.cond.unlock()
 
-                ptr.pointee()
-
-                state.cond.lock()
-                while state.running > 0 {
-                    state.cond.wait()
+                // Guarantee every worker has finished reading `ptr` before returning (`Join` guard).
+                defer {
+                    state.cond.lock()
+                    while state.running > 0 {
+                        state.cond.wait()
+                    }
+                    state.currentJobPtr = nil
+                    state.cond.unlock()
                 }
-                state.currentJobPtr = nil
-                state.cond.unlock()
+                ptr.pointee()
             }
         }
     }

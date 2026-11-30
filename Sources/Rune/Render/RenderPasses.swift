@@ -858,7 +858,9 @@ public final class LayersPool {
                 beginInstanceToScopeIndex[idx] = sIdx
                 scopes.append(scope)
                 stack.append(sIdx)
-            } else if kind == KIND_LAYER_END, let openIdx = stack.popLast() {
+            } else if kind == KIND_LAYER_END {
+                // A stray end closes nothing (`b5d991dda`).
+                guard let openIdx = stack.popLast() else { continue }
                 scopes[openIdx].end = UInt32(idx)
                 let grow = ceilf(3.0 * scopes[openIdx].blur)
                 let e = scopes[openIdx].edges
@@ -905,6 +907,8 @@ public final class LayersPool {
                 Self.unionEdges(&scopes[at].edges, inst.layerBounds())
             }
         }
+        // Unclosed layer scopes (and any inner layers inside them) draw nothing (`b5d991dda`).
+        LayerPlannerConstants.hideUnclosed(plan: &scopes, open: &stack, instanceCount: instances.count)
 
         while targetSlots.count > scopes.count {
             if let entry = targetSlots.popLast() ?? nil {
@@ -930,7 +934,8 @@ public final class LayersPool {
             return
         }
 
-        if device != nil {
+        if let dev = device {
+            let maxTarget = UInt32(MetalTextureLimits.max2D(on: dev))
             let slotHeld: [LayerHeld?] = targetSlots.map { entry in
                 guard let entry else { return nil }
                 return LayerHeld(
@@ -962,7 +967,8 @@ public final class LayersPool {
                 pools: snap,
                 budget: UInt64(cacheBudgetBytes),
                 isolate: isolate,
-                maxDim: UInt32(LayerPoolLimits.maxDimension)
+                maxDim: UInt32(LayerPoolLimits.maxDimension),
+                maxTarget: maxTarget
             )
             for move in planner.moves {
                 switch move {
@@ -991,9 +997,10 @@ public final class LayersPool {
                         }
                     }
                 case .create(let slot, let size):
-                    if slot < targetSlots.count, let dev = device {
-                        let w = min(max(Int(size.x), 1), LayerPoolLimits.maxDimension)
-                        let h = min(max(Int(size.y), 1), LayerPoolLimits.maxDimension)
+                    if slot < targetSlots.count {
+                        let limit = Int(maxTarget)
+                        let w = min(max(Int(size.x), 1), limit)
+                        let h = min(max(Int(size.y), 1), limit)
                         let desc = MTLTextureDescriptor.texture2DDescriptor(
                             pixelFormat: .rgba16Float,
                             width: w,

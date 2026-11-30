@@ -888,7 +888,9 @@ public final class VideoPlayer: @unchecked Sendable {
     }
 
     public func setRate(_ rate: Float) {
-        lock.withLock { _rate = max(0.0, rate) }
+        guard rate.isFinite && rate > 0.0 else { return }
+        let clamped = min(max(rate, 0.01), 64.0)
+        lock.withLock { _rate = clamped }
     }
 
     /// Advances playback by `deltaSeconds` (if `.playing`) and returns the current video frame.

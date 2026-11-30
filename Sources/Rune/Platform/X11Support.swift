@@ -661,4 +661,23 @@ public enum XWaylandMonitorSelection {
             pointer: pointer
         )
     }
+
+    /// Parses desktop scale (`dpi / 96`, clamped to `1.0...4.0`) from an X11 `RESOURCE_MANAGER`
+    /// string's `Xft.dpi:` entry, returning `1.0` when unset, unparsable, NaN, infinite, or `<= 0`
+    /// (`platform/x11/xwayland.rs::parse_xft_scale`, `5a3d1d898`).
+    public static func parseXftScale(_ resources: String) -> Float {
+        var parsedDpi: Float?
+        for line in resources.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            guard line.hasPrefix("Xft.dpi:") else { continue }
+            let raw = line.dropFirst("Xft.dpi:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let value = Float(raw) {
+                parsedDpi = value
+                break
+            }
+        }
+        guard let dpi = parsedDpi, dpi.isFinite, dpi > 0.0 else {
+            return 1.0
+        }
+        return min(max(dpi / 96.0, 1.0), 4.0)
+    }
 }

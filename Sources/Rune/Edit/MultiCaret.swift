@@ -562,11 +562,21 @@ extension TextEdit {
         }
     }
 
-    private func sortedCaretRanges() -> [(primary: Bool, range: (Int, Int))] {
+    /// All carets in ascending document order as `(primary, range)`, clamped to UTF-8 scalar
+    /// boundaries first: `text` is public, so an app may have replaced it under them (`46dfcd834`).
+    private mutating func sortedCaretRanges() -> [(primary: Bool, range: (Int, Int))] {
+        let pa = clampScalarBoundary(anchor)
+        let pc = clampScalarBoundary(cursor)
+        if pa != anchor || pc != cursor {
+            setSelectionRaw(anchor: pa, cursor: pc)
+        }
+        for i in secondaryCaretsStorage.indices {
+            secondaryCaretsStorage[i].anchor = clampScalarBoundary(secondaryCaretsStorage[i].anchor)
+            secondaryCaretsStorage[i].focus = clampScalarBoundary(secondaryCaretsStorage[i].focus)
+        }
         var out: [(Bool, (Int, Int))] = []
         out.reserveCapacity(1 + secondaryCaretsStorage.count)
-        let pr = selectedUTF8Range
-        out.append((true, (pr.lowerBound, pr.upperBound)))
+        out.append((true, (min(pa, pc), max(pa, pc))))
         for c in secondaryCaretsStorage {
             out.append((false, c.orderedRange))
         }
@@ -587,8 +597,12 @@ extension TextEdit {
         if kind == .other {
             breakHistoryGroup()
         }
+        // The carets these ranges came from may predate the app replacing `text`, so clamp them
+        // to its scalar boundaries again after syncing (`46dfcd834`).
         var edits = rawEdits.map { item -> (primary: Bool, range: (Int, Int), text: String) in
-            (item.primary, coverPills(item.range.0, item.range.1), item.text)
+            let lo = clampScalarBoundary(min(item.range.0, item.range.1))
+            let hi = clampScalarBoundary(max(item.range.0, item.range.1))
+            return (item.primary, coverPills(lo, hi), item.text)
         }
         edits.sort { lhs, rhs in
             if lhs.range.0 != rhs.range.0 { return lhs.range.0 < rhs.range.0 }

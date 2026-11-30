@@ -235,6 +235,15 @@ struct RuneFXTests {
         #expect(graph.passes.count == 3)
     }
 
+    @Test("a_frosted_lens_costs_more_samples_than_a_clear_one")
+    func aFrostedLensCostsMoreSamplesThanAClearOne() {
+        let clear = Fx.lens(LensParams())
+        let frosted = Fx.lens(LensParams(frost: 1.0))
+        #expect(clear.cost.samples == 4, "a clear lens reads only its refracted taps")
+        #expect(frosted.cost.samples == 12, "frost adds a pyramid read per refracted channel")
+        #expect(frosted.cost.samples > clear.cost.samples, "frost costs more than the clear lens it blurs")
+    }
+
     #if canImport(Metal)
     @Test func metalShadersCompileOnHostDevice() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { return }

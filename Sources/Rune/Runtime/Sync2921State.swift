@@ -26,54 +26,136 @@ public enum PointerLockEvent: Sendable, Equatable {
     case platformReleased
 }
 
-/// Pure state machine matching `crates/rune/src/runtime/input/pointer_lock.rs`.
+/// Unified state machine for declarative `El.pointerLock` and programmatic per-window `PointerMode`
+/// (`crates/rune/src/runtime/input/pointer_lock.rs`, `#2924`).
 public struct PointerLockMachine: Sendable, Equatable {
     public private(set) var phase: PointerLockPhase = .off
     public var supported: Bool = true
     /// Desktop hosts grant immediately on press; async hosts (web) enter `.pending` until `granted`.
     public var asyncGrant: Bool = false
     private var pendingEffect: PointerLockEffect? = nil
+    public private(set) var programmatic: ProgrammaticPointerState = .free
+    public private(set) var windowFocused: Bool = true
+    internal var rawBuffer: RawPointerInputBuffer? = nil
 
     public init(supported: Bool = true, asyncGrant: Bool = false) {
         self.supported = supported
         self.asyncGrant = asyncGrant
     }
 
+    public static func == (lhs: PointerLockMachine, rhs: PointerLockMachine) -> Bool {
+        lhs.phase == rhs.phase
+            && lhs.supported == rhs.supported
+            && lhs.asyncGrant == rhs.asyncGrant
+            && lhs.pendingEffect == rhs.pendingEffect
+            && lhs.programmatic == rhs.programmatic
+            && lhs.windowFocused == rhs.windowFocused
+    }
+
+    public var policy: PointerLockPolicy {
+        if !supported { return .unsupported }
+        return asyncGrant ? .async : .immediate
+    }
+
     public var isLocked: Bool { phase == .locked }
     public var isOff: Bool { phase == .off }
     public var isPending: Bool { phase == .pending }
+    public var supportsProgrammatic: Bool { supported && !asyncGrant }
+    public var requestedMode: PointerMode { programmatic.requested }
+    public var appliedMode: PointerMode { programmatic.applied }
+    public var isProgrammaticTaken: Bool { appliedMode.isTaken }
 
-    /// Advances the state machine; returns `true` when `isLocked` flipped.
+    /// Whether programmatic `.locked` mode is actively holding a grab (including X11 fallback to `.confined`).
+    public var divertsPointerInput: Bool {
+        appliedMode.grab != .none && requestedMode.grab == .locked
+    }
+
+    /// Whether the OS cursor should be hidden by either declarative lock or programmatic mode.
+    public var hidesCursor: Bool {
+        isLocked || appliedMode.hidden
+    }
+
+    /// Whether this window wants raw relative pointer motion deltas.
+    public var wantsRawMotion: Bool {
+        isLocked || isProgrammaticTaken
+    }
+
+    /// Sets the host grant policy; returns `true` when visible state (`isLocked` or `appliedMode`) flipped.
+    @discardableResult
+    public mutating func setPolicy(_ newPolicy: PointerLockPolicy) -> Bool {
+        var flipped = false
+        switch newPolicy {
+        case .unsupported:
+            flipped = step(.asked(false)) || flipped
+            supported = false
+            asyncGrant = false
+        case .immediate:
+            supported = true
+            asyncGrant = false
+        case .async:
+            supported = true
+            asyncGrant = true
+        }
+        if !supportsProgrammatic {
+            let before = appliedMode
+            _ = stepProgrammaticPointerMode(state: &programmatic, event: .unsupported)
+            if appliedMode != before { flipped = true }
+        }
+        return flipped
+    }
+
+    /// Advances the declarative state machine; returns `true` when `isLocked` flipped.
     @discardableResult
     public mutating func step(_ event: PointerLockEvent) -> Bool {
         let wasLocked = isLocked
-        switch (phase, event) {
-        case (_, .asked(false)):
-            if phase == .locked || phase == .pending {
-                pendingEffect = .ungrab
-            }
-            phase = .off
-        case (.off, .asked(true)):
-            if supported {
-                phase = .waiting
-            }
-        case (.waiting, .pressed):
-            guard supported else { break }
-            pendingEffect = .grab
-            phase = asyncGrant ? .pending : .locked
-        case (.pending, .granted):
-            phase = .locked
-        case (.pending, .released), (.pending, .platformReleased):
-            pendingEffect = (event == .released) ? .ungrab : nil
-            phase = .waiting
-        case (.locked, .released):
-            pendingEffect = .ungrab
-            phase = .waiting
-        case (.locked, .platformReleased):
+        if event == .platformReleased && pendingEffect == .grab {
             pendingEffect = nil
-            phase = .waiting
-        default:
-            break
+        }
+        let emitted: PointerLockEffect?
+        if !supported {
+            let wasActive = phase == .locked || phase == .pending
+            phase = .off
+            emitted = wasActive ? .ungrab : nil
+        } else {
+            switch (phase, event) {
+            case (_, .asked(false)):
+                let wasActive = phase == .locked || phase == .pending
+                phase = .off
+                emitted = wasActive ? .ungrab : nil
+            case (.off, .asked(true)):
+                phase = .waiting
+                emitted = nil
+            case (.waiting, .pressed):
+                phase = asyncGrant ? .pending : .locked
+                emitted = .grab
+            case (.pending, .granted):
+                phase = .locked
+                emitted = nil
+            case (.pending, .released):
+                phase = .waiting
+                emitted = .ungrab
+            case (.pending, .platformReleased):
+                phase = .waiting
+                emitted = nil
+            case (.locked, .released):
+                phase = .waiting
+                emitted = .ungrab
+            case (.locked, .platformReleased):
+                phase = .waiting
+                emitted = nil
+            case (.off, .granted), (.waiting, .granted):
+                emitted = .ungrab
+            default:
+                emitted = nil
+            }
+        }
+        if let effect = emitted {
+            switch (pendingEffect, effect) {
+            case (.grab, .ungrab), (.ungrab, .grab):
+                pendingEffect = nil
+            default:
+                pendingEffect = effect
+            }
         }
         return isLocked != wasLocked
     }
@@ -81,6 +163,88 @@ public struct PointerLockMachine: Sendable, Equatable {
     public mutating func takeEffect() -> PointerLockEffect? {
         defer { pendingEffect = nil }
         return pendingEffect
+    }
+
+    /// Updates programmatic pointer mode request (idempotent); returns `true` when `appliedMode` changed immediately.
+    @discardableResult
+    public mutating func setProgrammatic(_ mode: PointerMode) -> Bool {
+        let before = appliedMode
+        _ = stepProgrammaticPointerMode(
+            state: &programmatic,
+            event: .set(mode: mode, focused: windowFocused, supported: supportsProgrammatic)
+        )
+        return appliedMode != before
+    }
+
+    /// Updates window focus for programmatic pointer mode; returns `true` when `appliedMode` changed.
+    @discardableResult
+    public mutating func setWindowFocused(_ focused: Bool) -> Bool {
+        guard windowFocused != focused else { return false }
+        windowFocused = focused
+        let before = appliedMode
+        _ = stepProgrammaticPointerMode(
+            state: &programmatic,
+            event: .focus(focused: focused, supported: supportsProgrammatic)
+        )
+        return appliedMode != before
+    }
+
+    /// Records the OS-applied programmatic pointer mode confirmed by the desktop host.
+    @discardableResult
+    public mutating func reportApplied(_ applied: PointerMode) -> Bool {
+        let before = appliedMode
+        _ = stepProgrammaticPointerMode(state: &programmatic, event: .applied(applied))
+        return appliedMode != before
+    }
+
+    /// Unified effective grab and active programmatic mode for desktop hosts.
+    public func desire(focused: Bool) -> PointerDesire {
+        guard focused, supported else {
+            return PointerDesire(grab: .none, programmatic: nil)
+        }
+        let prog: PointerMode?
+        if case .active(let requested, _) = programmatic, supportsProgrammatic {
+            prog = requested
+        } else {
+            prog = nil
+        }
+        let grab: PointerGrab
+        if isLocked || isPending {
+            grab = .locked
+        } else if let req = prog {
+            grab = req.grab
+        } else {
+            grab = .none
+        }
+        return PointerDesire(grab: grab, programmatic: prog)
+    }
+
+    private mutating func ensureRawBuffer() -> RawPointerInputBuffer {
+        if let existing = rawBuffer { return existing }
+        let buf = RawPointerInputBuffer()
+        rawBuffer = buf
+        return buf
+    }
+
+    internal mutating func pushRawMotion(dx: Float, dy: Float) {
+        ensureRawBuffer().pushMotion(dx: dx, dy: dy)
+    }
+
+    internal mutating func pushRawButton(_ button: PointerButton, pressed: Bool) {
+        ensureRawBuffer().pushButton(button, pressed: pressed)
+    }
+
+    internal func shareRawIfNonEmpty() -> RawPointerInputBuffer? {
+        guard let buf = rawBuffer, !buf.isEmpty else { return nil }
+        return buf
+    }
+
+    internal mutating func takeRawMotion() -> Vec2 {
+        rawBuffer?.takeMotion() ?? .zero
+    }
+
+    internal mutating func takeRawButtons() -> [PointerButtonEvent] {
+        rawBuffer?.takeButtons() ?? []
     }
 }
 

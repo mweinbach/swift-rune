@@ -207,6 +207,29 @@ public enum LayerPlannerConstants {
         let bh = ((h + 63) / 64) * 64
         return (SIMD2<UInt32>(bw, bh), w, h)
     }
+
+    /// Hides the layers `open` still holds when a frame's instances end, and every layer opened after
+    /// the first of them (all inside it): a layer never closed draws nothing, its scope running to
+    /// the frame's last instance (`render/layers/plan.rs::hide_unclosed`, commit `b5d991dda`).
+    public static func hideUnclosed(
+        plan: inout [LayerPlanScope],
+        open: inout [Int],
+        instanceCount: Int
+    ) {
+        guard let first = open.first else { return }
+        let last = UInt32(max(0, instanceCount - 1))
+        for at in open {
+            if at < plan.count {
+                plan[at].end = last
+            }
+        }
+        if first < plan.count {
+            for idx in first..<plan.count {
+                plan[idx].planned = .hidden
+            }
+        }
+        open.removeAll(keepingCapacity: true)
+    }
 }
 
 public struct LayerPoolSnapshot<T: LayerHeldDescribing> {
@@ -366,16 +389,22 @@ public struct LayerPlanner: @unchecked Sendable {
         pools: LayerPoolSnapshot<T>,
         budget: UInt64,
         isolate: Bool,
-        maxDim: UInt32
+        maxDim: UInt32,
+        maxTarget: UInt32 = .max
     ) {
         let bpp = LayerPlannerConstants.bpp
         dispositions.removeAll(keepingCapacity: true)
         dispositions.reserveCapacity(plan.count)
         for _ in 0..<plan.count { dispositions.append(.skip) }
         slots.removeAll(keepingCapacity: true)
-        slots.reserveCapacity(pools.slots.count)
-        for (index, item) in pools.slots.enumerated() {
-            slots.append(item != nil ? .slot(index) : nil)
+        let slotCount = max(pools.slots.count, plan.count)
+        slots.reserveCapacity(slotCount)
+        for index in 0..<slotCount {
+            if index < pools.slots.count, pools.slots[index] != nil {
+                slots.append(.slot(index))
+            } else {
+                slots.append(nil)
+            }
         }
         moves.removeAll(keepingCapacity: true)
         kept.reset(pools.retained.count)
@@ -465,6 +494,18 @@ public struct LayerPlanner: @unchecked Sendable {
                 continue
             }
 
+            if b.width == 0 || b.height == 0 {
+                dispositions[index] = .skip
+                parkSlot(index, pools: pools)
+                continue
+            }
+            if b.bucket.x > maxTarget || b.bucket.y > maxTarget {
+                // No texture that size can be made: drawn unisolated beats failing the frame (`b5d991dda`).
+                dispositions[index] = .inline
+                parkSlot(index, pools: pools)
+                continue
+            }
+
             dispositions[index] = .render(rect: bounds, cache: cache)
             let fits: Bool = if let source = slots[index] {
                 {
@@ -525,7 +566,7 @@ public struct LayerPlanner: @unchecked Sendable {
     }
 
     private mutating func parkSlot<T: LayerHeldDescribing>(_ index: Int, pools: LayerPoolSnapshot<T>) {
-        guard let source = slots[index] else { return }
+        guard index < slots.count, let source = slots[index] else { return }
         slots[index] = nil
         moves.append(.park(index))
         parked.push(source)

@@ -520,6 +520,7 @@ public struct AppWindowSpec<State> {
     public var onReady: ((WindowHandle) -> Void)?
     public var onQuit: ((inout State, inout Tx) -> Void)?
     public var onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil
+    public var onQuitRequestWithReason: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil
     public var onCloseRequest: ((inout State, inout Tx) -> CloseResponse)? = nil
     public var onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil
     public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
@@ -601,6 +602,7 @@ public struct AppWindowSpec<State> {
         self.onReady = app.onReadyHook
         self.onQuit = app.onQuitHook
         self.onQuitRequest = app.onQuitRequestHook
+        self.onQuitRequestWithReason = app.onQuitRequestWithReasonHook
         self.onCloseRequest = app.onCloseRequestHook
         self.onPower = app.onPowerHook
         self.onPopupMenu = app.onPopupMenuHook
@@ -815,7 +817,18 @@ public struct AppWindowSpec<State> {
     }
 
     public func onQuitRequest(_ body: @escaping (inout State, inout Tx) -> QuitResponse) -> AppWindowSpec<State> {
-        var copy = self; copy.onQuitRequest = body; return copy
+        var copy = self; copy.onQuitRequest = body; copy.onQuitRequestWithReason = nil; return copy
+    }
+
+    /// Like `onQuitRequest`, passing the synchronously captured `QuitReason` (`WindowSpec::on_quit_request_with_reason`, `#2926`).
+    public func onQuitRequestWithReason(_ body: @escaping (inout State, QuitReason, inout Tx) -> QuitResponse) -> AppWindowSpec<State> {
+        var copy = self; copy.onQuitRequestWithReason = body; copy.onQuitRequest = nil; return copy
+    }
+
+    internal var effectiveOnQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)? {
+        if let withReason = onQuitRequestWithReason { return withReason }
+        if let simple = onQuitRequest { return { state, _, tx in simple(&state, &tx) } }
+        return nil
     }
 
     public func onPower(_ body: @escaping (inout State, PowerEvent, inout Tx) -> Void) -> AppWindowSpec<State> {
@@ -1144,6 +1157,7 @@ public struct App<State> {
     public var onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)? = nil
     public var onQuitHook: ((inout State, inout Tx) -> Void)? = nil
     public var onQuitRequestHook: ((inout State, inout Tx) -> QuitResponse)? = nil
+    public var onQuitRequestWithReasonHook: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil
     public var onPowerHook: ((inout State, PowerEvent, inout Tx) -> Void)? = nil
     public var onPopupMenuHook: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
     public var onFieldMenuHook: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
@@ -1535,7 +1549,23 @@ public struct App<State> {
     public func onQuitRequest(_ hook: @escaping (inout State, inout Tx) -> QuitResponse) -> App<State> {
         var copy = self
         copy.onQuitRequestHook = hook
+        copy.onQuitRequestWithReasonHook = nil
         return copy
+    }
+
+    /// Like `onQuitRequest`, passing the synchronously captured `QuitReason` so the hook can
+    /// distinguish interactive user quits (`.user`) from OS session end (`.sessionEnd`) (`App::on_quit_request_with_reason`, `#2926`).
+    public func onQuitRequestWithReason(_ hook: @escaping (inout State, QuitReason, inout Tx) -> QuitResponse) -> App<State> {
+        var copy = self
+        copy.onQuitRequestWithReasonHook = hook
+        copy.onQuitRequestHook = nil
+        return copy
+    }
+
+    internal var effectiveOnQuitRequestHook: ((inout State, QuitReason, inout Tx) -> QuitResponse)? {
+        if let withReason = onQuitRequestWithReasonHook { return withReason }
+        if let simple = onQuitRequestHook { return { state, _, tx in simple(&state, &tx) } }
+        return nil
     }
 
     public func onPower(_ hook: @escaping (inout State, PowerEvent, inout Tx) -> Void) -> App<State> {

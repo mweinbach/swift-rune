@@ -216,11 +216,9 @@ public enum CpuBootBin {
                     if scene.instances[n].params.y == KIND_LAYER {
                         switch l.show {
                         case .hidden:
-                            let endIdx = min(Int(l.end), bounds.count - 1)
-                            if n <= endIdx {
-                                for m in n...endIdx { bounds[m] = .zero }
-                            }
-                            n = Int(l.end) + 1
+                            let endIdx = min(max(Int(l.end), n), bounds.count - 1)
+                            for m in n...endIdx { bounds[m] = .zero }
+                            n = endIdx + 1
                             continue
                         case .flat:
                             bounds[n] = .zero
@@ -500,8 +498,16 @@ public enum CpuBootBin {
                     open[open.count - 1].edges = SIMD4<Float>(min(pe.x, add.x), min(pe.y, add.y), max(pe.z, add.z), max(pe.w, add.w))
                 }
             }
-            for o in open {
-                plans[o.at].show = .hidden
+            // A layer that was never closed draws nothing (nor any inner layers opened inside it):
+            // its scope runs to the frame's end (`b5d991dda`).
+            if let first = open.first?.at {
+                let last = UInt32(max(0, instances.count - 1))
+                for o in open {
+                    plans[o.at].end = last
+                }
+                for idx in first..<plans.count {
+                    plans[idx].show = .hidden
+                }
             }
             return (plans, scope)
         }

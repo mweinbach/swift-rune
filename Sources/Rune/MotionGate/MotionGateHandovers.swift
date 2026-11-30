@@ -383,6 +383,23 @@ internal enum MotionGateOverlap {
         return leaves
     }
 
+    /// True when `a` and `b` share an ancestor marked with `MotionIntent.composite` on frame `k`,
+    /// so their overlap is an intentional layered composition of one visual rather than colliding ink.
+    private static func sameComposite(_ rec: MotionGateRecording, frame k: Int, a: Int, b: Int) -> Bool {
+        var anc = rec.tracks[a].parent
+        var hops = 0
+        while let m = anc, m >= 0, m < rec.tracks.count, hops < rec.tracks.count {
+            if let mp = rec.tracks[m].paintAt(k),
+               mp.intends(.composite),
+               isAncestor(rec.tracks, anc: m, node: b) {
+                return true
+            }
+            anc = rec.tracks[m].parent
+            hops += 1
+        }
+        return false
+    }
+
     private static func frameOverlaps(_ rec: MotionGateRecording, frame k: Int, thresh: Float) -> [(Int, Int, [Float], Float)] {
         let leaves = frameLeaves(rec, frame: k)
         var hits: [(Int, Int, [Float], Float)] = []
@@ -400,7 +417,9 @@ internal enum MotionGateOverlap {
                     let ia = MotionGateCheckHelpers.rectArea(inter)
                     if ia < minInterArea { continue }
                     let ratio = ia / min(aa, ab)
-                    if ratio > thresh && !occluded(rec, frame: k, a: a, b: b, inter: inter) {
+                    if ratio > thresh
+                        && !sameComposite(rec, frame: k, a: a, b: b)
+                        && !occluded(rec, frame: k, a: a, b: b, inter: inter) {
                         hits.append((min(a, b), max(a, b), inter, ratio))
                     }
                 }

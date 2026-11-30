@@ -115,7 +115,7 @@ final class WindowsCPUWindow {
         let resized = target.width != frame.width || target.height != frame.height
         if resized {
             guard frame.width > 0, frame.height > 0,
-                  frame.width <= Int(Int32.max) / 4, frame.height <= Int(Int32.max) else {
+                  !Win32LayeredOverlay.exceedsDibLimit((UInt32(clamping: frame.width), UInt32(clamping: frame.height))) else {
                 startGPU(window, required: true)
                 return false
             }

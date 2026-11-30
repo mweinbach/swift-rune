@@ -18,9 +18,15 @@ import UIKit
 public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUserNotificationCenterDelegate, @unchecked Sendable {
     public static let shared = UserNotificationsBackend()
 
+    /// Maximum categories retained process-wide before the oldest is evicted (`mac.rs::CATEGORIES_MAX`).
+    public static let categoriesMax = 64
+
+    /// Process-wide registered `UNNotificationCategory` table: `UNUserNotificationCenter` keeps one
+    /// set replaced whole, and `add` runs on the center's completion queues across threads.
+    internal static let processCategories = BoundedCategoryStore<UNNotificationCategory>(limit: categoriesMax)
+
     private struct State: Sendable {
         var clickHandler: (@Sendable (NotificationClick) -> Void)?
-        var registeredCategories: [String: [NotificationAction]] = [:]
         var delegateInstalled: Bool = false
     }
 
@@ -314,17 +320,13 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
 
         let categoryId = notification.categoryIdentifier
             ?? NotificationCategoryHasher.identifier(for: notification.actions)
+        let actions = Array(notification.actions.prefix(10))
 
-        let allCategories: [String: [NotificationAction]]? = lock.withLock { state in
-            if state.registeredCategories[categoryId] != nil {
-                return nil
-            }
-            state.registeredCategories[categoryId] = Array(notification.actions.prefix(10))
-            return state.registeredCategories
-        }
-
-        if let allCategories {
-            let unCategories = Set(allCategories.map { catId, actions in
+        // Held across building the category and updating the center: the set is replaced whole, so
+        // two threads adding at once would otherwise each send a set without the other's category.
+        Self.processCategories.registerIfNeeded(
+            id: categoryId,
+            make: {
                 let unActions: [UNNotificationAction] = actions.map { action in
                     switch action {
                     case .button(let id, let label):
@@ -340,14 +342,16 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
                     }
                 }
                 return UNNotificationCategory(
-                    identifier: catId,
+                    identifier: categoryId,
                     actions: unActions,
                     intentIdentifiers: [],
                     options: []
                 )
-            })
-            center.setNotificationCategories(unCategories)
-        }
+            },
+            apply: { allCategories in
+                center.setNotificationCategories(Set(allCategories))
+            }
+        )
         return categoryId
     }
 
@@ -383,6 +387,7 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        defer { completionHandler() }
         let request = response.notification.request
         let userText = (response as? UNTextInputNotificationResponse)?.userText
         let click = Self.parseClick(
@@ -391,9 +396,10 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
             actionIdentifier: response.actionIdentifier,
             userText: userText
         )
+        // Copy out and drop the lock before running the handler so a handler calling `onClick`
+        // installs its replacement without deadlocking.
         let handler = lock.withLock { $0.clickHandler }
         handler?(click)
-        completionHandler()
     }
 
     public func userNotificationCenter(

@@ -41,6 +41,7 @@ public enum FontFamiliesRegistry {
         var mono: String
         var emojiFamily: String? = nil
         var fonts: [Data] = []
+        var aliases: FamilyAliases = FamilyAliases()
         var epoch: UInt64
         var scope: UInt64 = 0
 
@@ -105,10 +106,16 @@ public enum FontFamiliesRegistry {
         return storage.settingsEpoch
     }
 
-    internal static func makeState(sans: String, mono: String, emojiFamily: String? = nil, fonts: [Data] = [], scope: UInt64 = 0) -> State {
+    internal static func makeState(sans: String, mono: String, emojiFamily: String? = nil, fonts: [Data] = [], aliases: FamilyAliases? = nil, scope: UInt64 = 0) -> State {
+        var resolvedAliases = aliases ?? FamilyAliases()
+        if aliases == nil && !fonts.isEmpty {
+            for blob in fonts {
+                resolvedAliases.recordFontData(blob)
+            }
+        }
         storage.lock.lock()
         defer { storage.lock.unlock() }
-        return State(sans: sans, mono: mono, emojiFamily: normalizeEmojiFamily(emojiFamily), fonts: fonts, epoch: storage.allocateEpoch(), scope: scope)
+        return State(sans: sans, mono: mono, emojiFamily: normalizeEmojiFamily(emojiFamily), fonts: fonts, aliases: resolvedAliases, epoch: storage.allocateEpoch(), scope: scope)
     }
 
     internal static func chooseWindowFamilies(sans: String, mono: String) {
@@ -177,6 +184,7 @@ public enum FontFamiliesRegistry {
         guard !bytes.isEmpty else {
             return storage.lock.withLock { storage.runtimeFonts.count }
         }
+        FamilyAliasesRegistry.recordFontData(bytes)
         let count: Int = storage.lock.withLock {
             storage.runtimeFonts.append(bytes)
             storage.settingsEpoch = storage.allocateEpoch()
@@ -192,6 +200,29 @@ public enum FontFamiliesRegistry {
             threadFonts = state
         }
         return count
+    }
+
+    /// Resolves a localized or alternate family name against scoped `withFonts` aliases first,
+    /// then process-wide `FamilyAliasesRegistry` (canonical names always take precedence).
+    public static func resolveFamilyName(_ name: String) -> String {
+        let scoped = snapshot().aliases
+        if !scoped.isEmpty {
+            var merged = FamilyAliasesRegistry.snapshot()
+            merged.merge(scoped)
+            return merged.resolveName(name)
+        }
+        return FamilyAliasesRegistry.resolveName(name)
+    }
+
+    /// Resolves a list of candidate family names through active OpenType name-table aliases.
+    public static func resolveFamilyCandidates(_ candidates: [String]) -> [String] {
+        let scoped = snapshot().aliases
+        if !scoped.isEmpty {
+            var merged = FamilyAliasesRegistry.snapshot()
+            merged.merge(scoped)
+            return merged.resolveCandidates(candidates)
+        }
+        return FamilyAliasesRegistry.resolveCandidates(candidates)
     }
 
     public static func registeredRuntimeFonts() -> [Data] {
@@ -211,6 +242,7 @@ public enum FontFamiliesRegistry {
             mono: mono,
             emojiFamily: previous.emojiFamily,
             fonts: previous.fonts,
+            aliases: previous.aliases,
             epoch: storage.allocateEpoch(),
             scope: previous.scope
         )
@@ -238,6 +270,7 @@ public enum FontFamiliesRegistry {
             mono: previous.mono,
             emojiFamily: normalized,
             fonts: previous.fonts,
+            aliases: previous.aliases,
             epoch: storage.allocateEpoch(),
             scope: previous.scope
         )
@@ -258,12 +291,17 @@ public enum FontFamiliesRegistry {
     public static func withFonts<R>(_ fonts: [Data], sans: String, mono: String, _ body: () throws -> R) rethrows -> R {
         let previous = threadOverride
         let previousWindowChoice = windowChoice
+        var scopedAliases = FamilyAliases()
+        for blob in fonts where !blob.isEmpty {
+            scopedAliases.recordFontData(blob)
+        }
         storage.lock.lock()
         let epoch = storage.allocateEpoch()
         let scope = storage.allocateScope()
         let baseEmoji = (previous ?? threadFonts ?? storage.defaults).emojiFamily
         storage.lock.unlock()
-        threadOverride = State(sans: sans, mono: mono, emojiFamily: baseEmoji, fonts: fonts, epoch: epoch, scope: scope)
+        threadOverride = State(sans: sans, mono: mono, emojiFamily: baseEmoji, fonts: fonts, aliases: scopedAliases, epoch: epoch, scope: scope)
+        RuneExecutionContext.locals.removeObject(forKey: windowKey)
         defer {
             threadOverride = previous
             if let previousWindowChoice {

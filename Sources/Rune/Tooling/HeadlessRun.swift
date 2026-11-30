@@ -199,6 +199,7 @@ public enum HeadlessScriptEvent: Sendable, Equatable {
     case power(PowerEvent)
     case closeRequest
     case quitRequest
+    case quitRequestWithReason(QuitReason)
     case openURL(String)
     case openFiles([URL])
     case fileDrop(FileDropPhase)

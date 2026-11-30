@@ -7,7 +7,7 @@ extension Scene {
         guard let i = slot(id) else { return }
         if nodes[i].rideTrailing != on {
             nodes[i].rideTrailing = on
-            nodes[i].dirty = true
+            markDirty(i)
         }
     }
 
@@ -24,10 +24,10 @@ extension Scene {
                     path.endLocal = path.endLocal.translated(Vec2(dw, 0))
                     nodes[ci].path = path
                 }
-                nodes[ci].dirty = true
                 if let tid = nodes[ci].tracks[Int(Props.FRAME.id.rawValue)] {
                     store.translateTrack(tid, delta: MotionLanes(dw, 0, dw, 0), count: 4)
                 }
+                markDirty(ci)
             }
             c = nodes[ci].nextSibling
         }
@@ -43,7 +43,7 @@ extension Scene {
         guard let i = slot(id) else { return }
         if nodes[i].rideVertical != clamped {
             nodes[i].rideVertical = clamped
-            nodes[i].dirty = true
+            markDirty(i)
         }
     }
 
@@ -64,17 +64,17 @@ extension Scene {
                 path.endLocal = path.endLocal.translated(Vec2(0, dy))
                 nodes[i].path = path
             }
-            nodes[i].dirty = true
             if let tid = nodes[i].tracks[Int(Props.FRAME.id.rawValue)] {
                 store.translateTrack(tid, delta: MotionLanes(0, dy, 0, dy), count: 4)
             }
+            markDirty(i)
         }
-        for slotIdx in travelling {
-            let si = Int(slotIdx)
+        for k in 0..<travelling.count {
+            let si = Int(travelling[k])
             if var path = nodes[si].path {
                 path.start = path.start.translated(Vec2(0, dy))
                 nodes[si].path = path
-                nodes[si].dirty = true
+                markDirty(si)
             }
         }
     }
@@ -96,10 +96,10 @@ extension Scene {
                     path.endLocal = path.endLocal.translated(Vec2(0, dy))
                     nodes[ci].path = path
                 }
-                nodes[ci].dirty = true
                 if let tid = nodes[ci].tracks[Int(Props.FRAME.id.rawValue)] {
                     store.translateTrack(tid, delta: MotionLanes(0, dy, 0, dy), count: 4)
                 }
+                markDirty(ci)
             }
             c = nodes[ci].nextSibling
         }

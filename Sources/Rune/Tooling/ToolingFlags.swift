@@ -381,3 +381,72 @@ public final class HeadlessWakeSignal: @unchecked Sendable {
         #endif
     }
 }
+
+// MARK: - Window Script Clock Scheduler (`window/host/window_script.rs`, commit 8705dbea5)
+
+/// Schedules `--window-script` events on a monotonic `UInt64` nanosecond clock using overflow-safe
+/// arithmetic so unreachable event times (such as `1e25` s) end the replay cleanly instead of trapping.
+public struct WindowScriptScheduler: Sendable {
+    public static let noFrameTimeoutNs: UInt64 = 10_000_000_000
+
+    public let createdNs: UInt64
+    public private(set) var startNs: UInt64?
+    public private(set) var events: [ScriptStep]
+    public private(set) var nextIndex: Int = 0
+    public private(set) var stopped: Bool = false
+    public private(set) var doneReported: Bool = false
+
+    public init(events: [ScriptStep], createdNs: UInt64) {
+        self.events = events
+        self.createdNs = createdNs
+    }
+
+    public mutating func start(at nowNs: UInt64) {
+        guard startNs == nil else { return }
+        startNs = nowNs
+    }
+
+    public mutating func stop() {
+        stopped = true
+    }
+
+    /// Next deadline in nanoseconds, or `nil` if stopped, finished, or the next event's time
+    /// cannot be represented on the monotonic clock.
+    public func nextAtNs() -> UInt64? {
+        guard !stopped else { return nil }
+        guard let start = startNs else {
+            let (deadline, overflow) = createdNs.addingReportingOverflow(Self.noFrameTimeoutNs)
+            return overflow ? nil : deadline
+        }
+        guard nextIndex < events.count else { return nil }
+        let t = events[nextIndex].t
+        let clamped = t.isFinite ? max(0.0, t) : Double.nan
+        guard let bounded = HeadlessRunner.boundedDurationSeconds(clamped) else {
+            return nil
+        }
+        let waitNs = UInt64((bounded * 1_000_000_000.0).rounded(.towardZero))
+        let (deadline, overflow) = start.addingReportingOverflow(waitNs)
+        return overflow ? nil : deadline
+    }
+
+    /// Returns all events due at or before `nowNs`, advancing `nextIndex`.
+    public mutating func takeDue(at nowNs: UInt64) -> [ScriptStep] {
+        guard !stopped, startNs != nil else { return [] }
+        var due: [ScriptStep] = []
+        while let target = nextAtNs(), target <= nowNs {
+            due.append(events[nextIndex])
+            nextIndex += 1
+        }
+        return due
+    }
+
+    /// Returns `true` once all events have been delivered (never returns `true` for an
+    /// unreachable event that failed clock conversion).
+    public mutating func takeDone() -> Bool {
+        guard !stopped, !doneReported, startNs != nil, nextIndex >= events.count else {
+            return false
+        }
+        doneReported = true
+        return true
+    }
+}

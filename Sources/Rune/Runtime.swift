@@ -1087,6 +1087,8 @@ public final class Runtime<State> {
     public internal(set) var imeCursorArea: [Float]? = nil
     /// Whether the active `El.imeCursor` caret asks for Option as Alt on macOS (`El::ime_option_as_alt`).
     public internal(set) var imeOptionAsAlt: Bool = false
+    /// Content purpose hint advertised by the active `El.imeCursor` caret (`El::ime_purpose`, `#2942`).
+    public internal(set) var imePurpose: ImePurpose = .normal
     public internal(set) var noWindowDragRects: [MotionRect] = []
     internal var activeByKeys: Bool = false
     internal var pendingSentKeys: [KeyEvent] = []
@@ -2871,6 +2873,12 @@ public final class Runtime<State> {
 
     @inline(never)
     internal func commitTree(at now: Double, cut: Bool, resizeSnap: Bool = false) {
+        if RuntimeIdScope.current != runtimeId {
+            RuntimeIdScope.$current.withValue(runtimeId) {
+                commitTree(at: now, cut: cut, resizeSnap: resizeSnap)
+            }
+            return
+        }
         // Whatever a poll changed lands in this commit (`why & CommitWhy::POLL` is spent).
         polledChange = false
         let wasCommitting = isCommittingTree
@@ -3177,6 +3185,7 @@ public final class Runtime<State> {
         cx.envState.safeAreaInsets = cxSettings.safeAreaInsets
         cx.envState.primaryPointer = cxSettings.primaryPointer
         cx.envState.pointerLocked = cxSettings.pointerLocked
+        cx.envState.pointerMode = sync2921.pointerLock.appliedMode
         cx.envState.anchorPlacements = cxSettings.lastCommittedAnchorPlacements
         cx.envState.zoom = 1.0
         cx.envState.caret = focusedCaret
@@ -3192,7 +3201,8 @@ public final class Runtime<State> {
             scrollerOverlay: cxSettings.scrollBarsState.isOverlay,
             hoverNone: cx.hoverNone(),
             touchControls: cx.touchControls(),
-            safeAreaInsets: cxSettings.safeAreaInsets
+            safeAreaInsets: cxSettings.safeAreaInsets,
+            pointerMode: cx.envState.pointerMode.encodedUInt8
         )
         return (cx, envHash)
     }
@@ -8428,6 +8438,7 @@ public final class Runtime<State> {
         var newHelpHeld: NodeId? = nil
         var nextImeCursorArea: [Float]? = nil
         var nextImeOptionAsAlt: Bool = false
+        var nextImePurpose: ImePurpose = .normal
         var nextNoWindowDragRects: [MotionRect] = []
         var newInteractiveHits: [HelpInteractiveHitRecord] = []
         var newLinkBoxes: [String: [TextLinkBox]] = [:]
@@ -10898,12 +10909,18 @@ public final class Runtime<State> {
             if let c = caretOut, isFocused, !nodeIsSecure, !snap.effectiveInert, !p.isExiting,
                visibleRect.width > 0, visibleRect.height > 0 {
                 imeArea = c
+                nextImeOptionAsAlt = false
+                nextImePurpose = .normal
             } else if isFocused && !nodeIsSecure && el.handlers.editLens != nil,
                       !snap.effectiveInert, !p.isExiting,
                       visibleRect.width > 0, visibleRect.height > 0 {
                 imeArea = rect.xywh
+                nextImeOptionAsAlt = false
+                nextImePurpose = .normal
             } else if el.isImeCursor, imeArea == nil, !snap.effectiveInert, !p.isExiting {
                 imeArea = rect.xywh
+                nextImeOptionAsAlt = el.isImeOptionAsAlt
+                nextImePurpose = el.imePurposeValue
             }
             let spatialMoving = p.isMoving || liveSpatialSpringingById.contains(p.id) || trailingMoved
             let growing = !movingGrowthPaths.isEmpty && movingGrowthPaths.contains(snap.path)
@@ -11033,6 +11050,7 @@ public final class Runtime<State> {
                 if el.isImeCursor && !hasFocusedTextInput && nextImeCursorArea == nil {
                     nextImeCursorArea = rect.xywh
                     nextImeOptionAsAlt = el.isImeOptionAsAlt
+                    nextImePurpose = el.imePurposeValue
                 }
                 if el.noWindowDrag {
                     nextNoWindowDragRects.append(visibleRect)
@@ -11476,6 +11494,7 @@ public final class Runtime<State> {
         finishAnimatedIconFrame(at: now)
         imeCursorArea = nextImeCursorArea
         imeOptionAsAlt = nextImeOptionAsAlt
+        imePurpose = nextImePurpose
         noWindowDragRects = nextNoWindowDragRects
         presentedRectByPath = FrameGeometry(byPath: newRectByPath)
         presentedScales = PresentedScales(scaleByPath: newScaleByPath, motionById: nodeScaleMotionById)
@@ -12039,6 +12058,7 @@ public final class Runtime<State> {
     }
 
     public func pointerMove(to pos: Vec2, mods: Mods = .none, at now: Double) {
+        if pointerPositionLocked { return }
         let inputMark = beginInputDispatch(at: now)
         defer { endInputDispatch(inputMark) }
         let prevMods = slice2State.currentMods
@@ -12361,6 +12381,9 @@ public final class Runtime<State> {
     }
 
     internal func pressDown(at pos: Vec2, button: PointerButton = .primary, mods: Mods = .none, at now: Double, mouse: Bool) {
+        if mouse && recordRawPointerButton(button, pressed: true) {
+            return
+        }
         let inputMark = noteInput(at: now)
         let focusBeforePress = focusedPath
         defer {
@@ -12922,6 +12945,9 @@ public final class Runtime<State> {
     }
 
     public func pointerUp(at pos: Vec2, button: PointerButton = .primary, mods: Mods = .none, at now: Double) {
+        if recordRawPointerButton(button, pressed: false) {
+            return
+        }
         let inputMark = noteInput(at: now)
         // The release queued a press (`Action::Press`), an input action whatever it changes.
         var releaseQueuedPress = false
@@ -13761,14 +13787,19 @@ public final class Runtime<State> {
                     curIdx = flatNodes[ci].parentIndex
                 }
             }
-            // Space activates non-input focused controls; Enter activates rows/links (`takesReturn`) or falls back when no `.defaultButton()` exists.
+            // Space activates non-input focused controls; Enter activates rows/links/opted-in controls (`takesReturn`) ahead of `.defaultButton()`.
             let takesReturn = fNode.el.role == .listItem || fNode.el.role == .option ||
                 fNode.el.role == .treeItem || fNode.el.role == .menuItem ||
                 fNode.el.role == .link || fNode.el.role == .row ||
                 fNode.el.role == .gridCell || fNode.el.focusHighlightColor != nil ||
-                fNode.el._cold?.pressOnReturn == true
+                ((fNode.el._cold?.pressOnReturn == true ||
+                  cxSettings.viewDefaults.pressOnReturn ||
+                  cxSettings.viewDefaults.webFocus) &&
+                 fNode.el.handlers.hasPress &&
+                 nodeTakesFocus(fNode.el))
             if fNode.el.handlers.editLens == nil && ev.mods == .none &&
-               (pressesOnSpace || (ev.key == .enter && (takesReturn || defaultButtonNode() == nil))) {
+               fNode.el.handlers.hasPress &&
+               (pressesOnSpace || (ev.key == .enter && takesReturn)) {
                 if isRepeat { return true }
                 if invokeKeyboardPress(fNode, at: now) { return true }
             }
@@ -14575,24 +14606,31 @@ public final class Runtime<State> {
             syncedEditFocusedPaths.removeAll()
         } else if let fk = tx.requestedFocusKey, !tx.focusAskedWhenShown {
             pendingFocusWhenShown = nil
-            hoveredHighlightActive = false
-            let matchedNode = flatNodes.first(where: { matchesAuthoredKey($0.key, fk) })
-            if matchedNode?.path != focusedPath {
-                let prevNode = focusedPath.flatMap { nodeByPath[$0] }.map { flatNodes[$0] }
-                handleKitFocusTransition(prevNode: prevNode, newPath: matchedNode?.path, at: now, why: why == 0 ? CommitWhy.dirty : why)
-            }
-            pendingTxBlurRequested = false
-            pendingTxFocusKey = fk
-            kitHooks.pendingTxFocusVisible = tx.requestedFocusVisible
-            pendingTxFocusVisible = tx.focusAskedByReturn ? tx.requestedFocusVisible : nil
-            focusVisible = tx.requestedFocusVisible
-            inputMachines.focusMachine.step(.set(path: matchedNode?.path, keyboard: tx.requestedFocusVisible))
-            blurredFocusPath = nil
-            focusHandoff = false
-            webFocusTabStartPath = nil
-            focusedKey = fk
-            if let match = matchedNode {
-                assignFocusPath(match.path, keyboard: tx.requestedFocusVisible)
+            let mountedAny = flatNodes.first(where: { matchesAuthoredKey($0.key, fk) })
+            let matchedNode = flatNodes.first(where: { matchesAuthoredKey($0.key, fk) && canFocusIndex($0.index) })
+            if let any = mountedAny, matchedNode == nil, !nodeTakesFocus(any.el) || any.el.a11yDisabled {
+                // Element is mounted in the current tree and genuinely cannot take focus
+                // (e.g. non-focusable button or disabled, rather than merely inert behind a closing modal);
+                // ignore without changing focus.
+            } else {
+                hoveredHighlightActive = false
+                if matchedNode?.path != focusedPath {
+                    let prevNode = focusedPath.flatMap { nodeByPath[$0] }.map { flatNodes[$0] }
+                    handleKitFocusTransition(prevNode: prevNode, newPath: matchedNode?.path, at: now, why: why == 0 ? CommitWhy.dirty : why)
+                }
+                pendingTxBlurRequested = false
+                pendingTxFocusKey = fk
+                kitHooks.pendingTxFocusVisible = tx.requestedFocusVisible
+                pendingTxFocusVisible = tx.focusAskedByReturn ? tx.requestedFocusVisible : nil
+                focusVisible = tx.requestedFocusVisible
+                inputMachines.focusMachine.step(.set(path: matchedNode?.path, keyboard: tx.requestedFocusVisible))
+                blurredFocusPath = nil
+                focusHandoff = false
+                webFocusTabStartPath = nil
+                focusedKey = fk
+                if let match = matchedNode {
+                    assignFocusPath(match.path, keyboard: tx.requestedFocusVisible)
+                }
             }
         }
         if let fk = tx.requestedFocusKey, tx.focusAskedWhenShown {
@@ -15165,8 +15203,9 @@ public final class Runtime<State> {
     }
 
     public func dispatchFocus(_ focused: Bool, at now: Double? = nil) {
-        guard windowFocused != focused else { return }
         let t = now ?? currentTime
+        let pointerFocusFlipped = syncPointerFocus(focused, at: t)
+        guard windowFocused != focused else { return }
         let prevStale = needsCommit
         let prevWhy = commitWhyPending
         let previousCommits = commitCount
@@ -15181,7 +15220,7 @@ public final class Runtime<State> {
         windowFocused = focused
         kitHooks.windowFocused = focused
         var handledFocus = false
-        var cancelOrHoverDirty = false
+        var cancelOrHoverDirty = pointerFocusFlipped
         func resetInputMachinesOnBlur() {
             if cancelActiveDrag(at: nil, time: t) { cancelOrHoverDirty = true }
             inputMachines.secondaryCapture = .up
@@ -15271,6 +15310,12 @@ public final class Runtime<State> {
     /// Effective Option-as-Alt flag while IME is held by an `imeCursor` (`Runtime.ime_option_as_alt`).
     public var effectiveImeOptionAsAlt: Bool {
         !hasSecureFocus && !hasFocusedTextInput && imeCursorArea != nil && imeOptionAsAlt
+    }
+
+    /// Effective IME content purpose while IME is active (`Runtime.ime_purpose`, `#2942`).
+    /// Restores `.normal` whenever an ordinary text field takes over or no custom caret holds IME.
+    public var effectiveImePurpose: ImePurpose {
+        (!hasSecureFocus && !hasFocusedTextInput && imeCursorArea != nil) ? imePurpose : .normal
     }
 
     /// Returns the focused input caret rect in window coordinates, if available.

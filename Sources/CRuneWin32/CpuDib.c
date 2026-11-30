@@ -11,7 +11,10 @@ void rune_win_dib_dispose(RuneWinDib *dib) {
     *dib = (RuneWinDib){0};
 }
 
+#define RUNE_MAX_LAYERED_DIM 8192
+
 static BOOL allocate_dib(RuneWinDib *dib, HDC display, int32_t width, int32_t height) {
+    if (width <= 0 || height <= 0 || width > RUNE_MAX_LAYERED_DIM || height > RUNE_MAX_LAYERED_DIM) return FALSE;
     if ((uint64_t)width * height > SIZE_MAX / sizeof(uint32_t)) return FALSE;
     BITMAPINFO info = {0};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -44,8 +47,8 @@ static BOOL fit_dib(RuneWinDib *dib, HWND window, int32_t width, int32_t height)
     int32_t capacity_height = max(height, dib->capacity_height);
     MONITORINFO info = {.cbSize = sizeof(info)};
     if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)) {
-        capacity_width = max(capacity_width, info.rcMonitor.right - info.rcMonitor.left);
-        capacity_height = max(capacity_height, info.rcMonitor.bottom - info.rcMonitor.top);
+        capacity_width = max(capacity_width, min(RUNE_MAX_LAYERED_DIM, info.rcMonitor.right - info.rcMonitor.left));
+        capacity_height = max(capacity_height, min(RUNE_MAX_LAYERED_DIM, info.rcMonitor.bottom - info.rcMonitor.top));
     }
     // Reserve for ordinary resizes. A smaller allocation can still serve the current window.
     HDC display = GetDC(window);

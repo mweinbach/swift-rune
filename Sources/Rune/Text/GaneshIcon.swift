@@ -682,6 +682,10 @@ internal enum GaneshIcon {
         return box
     }
 
+    /// The largest canvas `coverageAt` draws, in device pixels: an icon is placed on an atlas
+    /// page or not at all, and a hostile size must not ask for gigabytes (`icon.rs::MAX_ICON_PX`).
+    internal static let maxIconPx: Int = 8192
+
     static func coverageAt(
         _ icon: SVGIcon,
         pixelSize px: Int,
@@ -689,7 +693,10 @@ internal enum GaneshIcon {
         origin: GPoint = .zero,
         strokeScale: Float = 1.0
     ) -> [UInt8] {
-        guard px > 0 else { return [] }
+        guard px > 0, px <= maxIconPx else { return [] }
+        if let body = icon.body, body.utf8.count > 256 * 1024 {
+            return []
+        }
         let (count, overflow) = px.multipliedReportingOverflow(by: px)
         guard !overflow else { return [] }
         var acc = [UInt8](repeating: 0, count: count)

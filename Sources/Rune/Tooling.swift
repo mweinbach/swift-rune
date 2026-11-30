@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 #if canImport(Dispatch)
 import Dispatch
 #endif
@@ -699,6 +702,7 @@ public struct ScriptStep: Sendable, Equatable {
         case power(PowerEvent)
         case closeRequest
         case quitRequest
+        case quitRequestWithReason(QuitReason)
         case openUrl(String)
         case openFiles([URL])
         case dragFiles([URL])
@@ -819,20 +823,99 @@ public enum HeadlessRunner {
         public var settleOutcome: SettleOutcome? = nil
     }
 
+    /// The longest moment a script may name: a day (`tooling/script.rs::MAX_SCRIPT_SECS`).
+    public static let maxScriptSeconds: Double = 86_400.0
+    /// The longest a gesture (`drag`, `scroll`, `resize`) may be eased over (`MAX_GESTURE_SECS`).
+    public static let maxGestureSeconds: Double = 600.0
+    /// The most steps an eased gesture may expand into (`MAX_GESTURE_STEPS`).
+    public static let maxGestureSteps: Int = 72_000
+
     /// Reads and parses a `--window-script` JSON file (`tooling.rs::read_window_script`).
     public static func readWindowScript(from path: String) throws -> [ScriptStep] {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         return try parseScript(jsonData: data)
     }
 
+    /// Converts a floating-point duration in seconds into a clock-safe bounded duration,
+    /// rejecting NaN, infinity, negative values, and values that would overflow a `UInt64`
+    /// nanosecond clock (`Duration::try_from_secs_f64` equivalent).
+    public static func boundedDurationSeconds(_ seconds: Double) -> Double? {
+        let maxClockSeconds = Double(UInt64.max / 1_000_000_000)
+        guard seconds.isFinite, seconds >= 0.0, seconds <= maxClockSeconds else {
+            return nil
+        }
+        return seconds
+    }
+
+    /// Computes `startNs + secs` with overflow checking (`tooling/script.rs::wait_until`).
+    public static func waitUntil(startNs: UInt64, seconds: Double) throws -> UInt64 {
+        let clamped = seconds.isFinite ? max(0.0, seconds) : Double.nan
+        guard let valid = boundedDurationSeconds(clamped) else {
+            throw ToolingError.invalidArgument("wait_s \(seconds) s is beyond what this clock can wait")
+        }
+        let deltaNs = UInt64((valid * 1_000_000_000.0).rounded(.towardZero))
+        let (deadline, overflow) = startNs.addingReportingOverflow(deltaNs)
+        guard !overflow else {
+            throw ToolingError.invalidArgument("wait_s \(seconds) s is beyond what this clock can wait")
+        }
+        return deadline
+    }
+
+    /// Distinguishes a JSON boolean (`true`/`false`) from an `NSNumber` (`0`/`1`), which Swift on
+    /// Apple platforms otherwise bridges to `Bool` via `is Bool`.
+    private static func isJSONBool(_ value: Any) -> Bool {
+        #if canImport(CoreFoundation)
+        if let num = value as? NSNumber {
+            return CFGetTypeID(num) == CFBooleanGetTypeID()
+        }
+        return false
+        #else
+        return value is Bool
+        #endif
+    }
+
+    /// Extracts a JSON number as `Double`, ignoring `NSNull` and booleans.
+    private static func scriptDouble(_ raw: Any?) -> Double? {
+        guard let raw, !(raw is NSNull), !isJSONBool(raw), let num = raw as? NSNumber else {
+            return nil
+        }
+        return num.doubleValue
+    }
+
+    /// Validates a script field holding seconds: finite, non-negative, and `<= maxScriptSeconds`
+    /// (`tooling/script.rs::script_secs`).
+    private static func parseScriptSeconds(from dict: [String: Any], key: String, default fallback: Double) throws -> Double {
+        let secs = scriptDouble(dict[key]) ?? fallback
+        guard secs.isFinite && secs >= 0.0 && secs <= maxScriptSeconds else {
+            throw ToolingError.invalidArgument(
+                "a script's \"\(key)\" must be between 0 and \(Int(maxScriptSeconds)) seconds: \(secs)"
+            )
+        }
+        return secs
+    }
+
+    /// Validates a gesture's `"dur"` (`drag`, `scroll`, `resize`) against `0...maxGestureSeconds`
+    /// and returns `(clampedDur, steps)` with steps clamped to `1...maxGestureSteps`
+    /// (`tooling/eased_input.rs::gesture_steps`).
+    public static func gestureSteps(dur: Double, gesture: String) throws -> (dur: Double, steps: Int) {
+        guard dur.isFinite && dur >= 0.0 && dur <= maxGestureSeconds else {
+            throw ToolingError.invalidArgument(
+                "\(gesture) \"dur\" must be between 0 and \(Int(maxGestureSeconds)) seconds: \(dur)"
+            )
+        }
+        let clampedDur = max(0.01, dur)
+        let steps = min(max(1, Int(ceil(clampedDur * 120.0))), maxGestureSteps)
+        return (clampedDur, steps)
+    }
+
     private static func parseWaitSeconds(from value: Any?) throws -> Double? {
         guard let value, !(value is NSNull) else { return nil }
-        guard let num = value as? NSNumber, !(value is Bool) else {
-            throw ToolingError.invalidArgument("wait_s must be a non-negative finite number of seconds")
+        guard let num = value as? NSNumber, !isJSONBool(value) else {
+            throw ToolingError.invalidArgument("wait_s must be between 0 and \(Int(maxScriptSeconds)) seconds")
         }
         let w = num.doubleValue
-        guard w.isFinite && w >= 0.0 else {
-            throw ToolingError.invalidArgument("wait_s must be a non-negative finite number of seconds")
+        guard w.isFinite && w >= 0.0 && w <= maxScriptSeconds else {
+            throw ToolingError.invalidArgument("wait_s must be between 0 and \(Int(maxScriptSeconds)) seconds")
         }
         return w > 0.0 ? w : nil
     }
@@ -984,7 +1067,17 @@ public enum HeadlessRunner {
 
         var out: [ScriptStep] = []
         for e in items {
-            let t = (e["t"] as? NSNumber)?.doubleValue ?? 0.0
+            let t: Double
+            if let rawT = e["t"], !(rawT is NSNull), !isJSONBool(rawT), let numT = rawT as? NSNumber {
+                t = numT.doubleValue
+            } else {
+                t = 0.0
+            }
+            guard t.isFinite && t >= 0.0 && t <= maxScriptSeconds else {
+                throw ToolingError.invalidArgument(
+                    "a script event's \"t\" must be between 0 and \(Int(maxScriptSeconds)) seconds: \(t)"
+                )
+            }
 
             if let focused = e["focus"] as? Bool {
                 out.append(ScriptStep(t: t, position: .relative(0, 0), action: .windowFocus(focused)))
@@ -1037,9 +1130,38 @@ public enum HeadlessRunner {
                 out.append(ScriptStep(t: t, position: .relative(0, 0), action: .closeRequest))
                 continue
             }
-            if let quitReq = e["quit_request"] as? Bool, quitReq {
-                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .quitRequest))
-                continue
+            if let quitRaw = e["quit_request"] {
+                func parseQuitReason(_ s: String) throws -> QuitReason {
+                    switch s {
+                    case "user": return .user
+                    case "session_end", "session-end": return .sessionEnd
+                    case "unknown": return .unknown
+                    default:
+                        throw ToolingError.invalidArgument(
+                            "unknown quit_request reason \"\(s)\"; expected user, session_end, or unknown"
+                        )
+                    }
+                }
+                if let quitReq = quitRaw as? Bool, quitReq {
+                    if let reasonStr = e["reason"] as? String {
+                        out.append(ScriptStep(
+                            t: t,
+                            position: .relative(0, 0),
+                            action: .quitRequestWithReason(try parseQuitReason(reasonStr))
+                        ))
+                    } else {
+                        out.append(ScriptStep(t: t, position: .relative(0, 0), action: .quitRequest))
+                    }
+                    continue
+                }
+                if let reasonStr = quitRaw as? String {
+                    out.append(ScriptStep(
+                        t: t,
+                        position: .relative(0, 0),
+                        action: .quitRequestWithReason(try parseQuitReason(reasonStr))
+                    ))
+                    continue
+                }
             }
             if let openUrl = e["open_url"] as? String {
                 out.append(ScriptStep(t: t, position: .relative(0, 0), action: .openUrl(openUrl)))
@@ -1091,7 +1213,8 @@ public enum HeadlessRunner {
                     out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: k, waitS: waitS)))
                 }
                 let urls = paths.map { URL(fileURLWithPath: $0) }
-                if let hover = (dropObj["hover"] as? NSNumber)?.doubleValue, hover > 0 {
+                let hover = try parseScriptSeconds(from: dropObj, key: "hover", default: 0.0)
+                if hover > 0 {
                     out.append(ScriptStep(t: t, position: pos, action: .dragFiles(urls)))
                     out.append(ScriptStep(t: t + hover, position: pos, action: .dropFiles(urls)))
                 } else {
@@ -1120,20 +1243,20 @@ public enum HeadlessRunner {
                 out.append(ScriptStep(t: t, position: pos, action: .up(button, mods)))
 
             case "secondary-click":
-                let hold = (e["hold"] as? NSNumber)?.doubleValue ?? 0.08
+                let hold = try parseScriptSeconds(from: e, key: "hold", default: 0.08)
                 out.append(ScriptStep(t: t, position: pos, action: .move))
                 out.append(ScriptStep(t: t, position: pos, action: .down(.secondary, mods)))
                 out.append(ScriptStep(t: t + hold, position: pos, action: .up(.secondary, mods)))
 
             case "tap", "click":
-                let hold = (e["hold"] as? NSNumber)?.doubleValue ?? 0.08
+                let hold = try parseScriptSeconds(from: e, key: "hold", default: 0.08)
                 out.append(ScriptStep(t: t, position: pos, action: .move))
                 out.append(ScriptStep(t: t, position: pos, action: .down(button, mods)))
                 out.append(ScriptStep(t: t + hold, position: .relative(0, 0), action: .up(button, mods)))
 
             case "double-click", "double-tap", "triple-click":
-                let hold = (e["hold"] as? NSNumber)?.doubleValue ?? 0.06
-                let gap = max(hold + 0.01, (e["gap"] as? NSNumber)?.doubleValue ?? 0.15)
+                let hold = try parseScriptSeconds(from: e, key: "hold", default: 0.06)
+                let gap = max(hold + 0.01, try parseScriptSeconds(from: e, key: "gap", default: 0.15))
                 let count = (ty == "triple-click") ? 3 : 2
                 for k in 0..<count {
                     let start = t + gap * Double(k)
@@ -1143,7 +1266,8 @@ public enum HeadlessRunner {
                 }
 
             case "drag":
-                let dur = max(0.01, (e["dur"] as? NSNumber)?.doubleValue ?? 0.3)
+                let rawDur = scriptDouble(e["dur"]) ?? 0.3
+                let (dur, steps) = try gestureSteps(dur: rawDur, gesture: "drag")
                 let toKey: String?
                 if let rawTo = e["to"], !(rawTo is NSNull) {
                     let hasDx = e["dx"].map { !($0 is NSNull) } ?? false
@@ -1162,7 +1286,6 @@ public enum HeadlessRunner {
                 let dy = (e["dy"] as? NSNumber)?.floatValue ?? 0
                 out.append(ScriptStep(t: t, position: pos, action: .move))
                 out.append(ScriptStep(t: t, position: pos, action: .down(button, mods)))
-                let steps = max(2, Int(ceil(dur * 120.0)))
                 for s in 1...steps {
                     let f = Float(s) / Float(steps)
                     let eased = f * f * (3.0 - 2.0 * f)
@@ -1178,7 +1301,7 @@ public enum HeadlessRunner {
 
             case "type":
                 let text = (e["text"] as? String) ?? ""
-                let every = (e["every"] as? NSNumber)?.doubleValue ?? 0.035
+                let every = try parseScriptSeconds(from: e, key: "every", default: 0.035)
                 for (k, ch) in text.enumerated() {
                     let ev = KeyEvent(key: .text(String(ch)), mods: .none)
                     out.append(ScriptStep(t: t + every * Double(k), position: .relative(0, 0), action: .keyDown(ev)))
@@ -1251,7 +1374,8 @@ public enum HeadlessRunner {
             case "drop_files", "drop-files":
                 if let paths = e["paths"] as? [String] {
                     let urls = paths.map { URL(fileURLWithPath: $0) }
-                    if let hover = (e["hover"] as? NSNumber)?.doubleValue, hover > 0 {
+                    let hover = try parseScriptSeconds(from: e, key: "hover", default: 0.0)
+                    if hover > 0 {
                         out.append(ScriptStep(t: t, position: pos, action: .dragFiles(urls)))
                         out.append(ScriptStep(t: t + hover, position: pos, action: .dropFiles(urls)))
                     } else {
@@ -1328,8 +1452,8 @@ public enum HeadlessRunner {
             case "scroll":
                 let dx = (e["dx"] as? NSNumber)?.floatValue ?? 0
                 let dy = (e["dy"] as? NSNumber)?.floatValue ?? 0
-                let duration = max(0.01, (e["dur"] as? NSNumber)?.doubleValue ?? 0.2)
-                let steps = Int(ceil(duration * 120))
+                let rawDur = scriptDouble(e["dur"]) ?? 0.2
+                let (duration, steps) = try gestureSteps(dur: rawDur, gesture: "scroll")
                 out.append(ScriptStep(t: t, position: pos, action: .move))
                 var previous = Vec2.zero
                 for index in 1...steps {
@@ -1359,8 +1483,8 @@ public enum HeadlessRunner {
                     let dw = (e["dw"] as? NSNumber)?.floatValue ?? 0
                     let dh = (e["dh"] as? NSNumber)?.floatValue ?? 0
                     let defaultDur: Double = (ty == "resize_delta") ? 0.01 : 0.3
-                    let dur = max(0.01, (e["dur"] as? NSNumber)?.doubleValue ?? defaultDur)
-                    let steps = max(1, Int(ceil(dur * 120.0)))
+                    let rawDur = scriptDouble(e["dur"]) ?? defaultDur
+                    let (dur, steps) = try gestureSteps(dur: rawDur, gesture: "resize")
                     for s in 0...steps {
                         let f = Float(s) / Float(steps)
                         let eased = f * f * (3.0 - 2.0 * f)
@@ -1430,6 +1554,7 @@ public enum HeadlessRunner {
         onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil,
         onCloseRequest: ((inout State, inout Tx) -> CloseResponse)? = nil,
         onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil,
+        onQuitRequestWithReason: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil,
         onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil,
         onQuit: ((inout State, inout Tx) -> Void)? = nil,
         onReopen: ((inout State, Bool, inout Tx) -> Bool)? = nil,
@@ -1455,6 +1580,7 @@ public enum HeadlessRunner {
             onPower: onPower,
             onCloseRequest: onCloseRequest,
             onQuitRequest: onQuitRequest,
+            onQuitRequestWithReason: onQuitRequestWithReason,
             onOpenFiles: onOpenFiles,
             shortcutRegistry: shortcutRegistry,
             extraConfigure: { runtime, waker in
@@ -1512,6 +1638,7 @@ public enum HeadlessRunner {
             onPower: app.onPowerHook,
             onCloseRequest: app.onCloseRequestHook,
             onQuitRequest: app.onQuitRequestHook,
+            onQuitRequestWithReason: app.onQuitRequestWithReasonHook,
             onOpenFiles: app.onOpenFilesHook,
             shortcutRegistry: shortcutRegistry,
             extraConfigure: { runtime, _ in
@@ -1580,7 +1707,7 @@ public enum HeadlessRunner {
         let settleTimeoutSeconds: Double
         let onPower: ((inout State, PowerEvent, inout Tx) -> Void)?
         let onCloseRequest: ((inout State, inout Tx) -> CloseResponse)?
-        let onQuitRequest: ((inout State, inout Tx) -> QuitResponse)?
+        let onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)?
         let onOpenFiles: ((inout State, [URL], inout Tx) -> Void)?
         let standardError: FileHandle
 
@@ -1620,7 +1747,7 @@ public enum HeadlessRunner {
             settleTimeoutSeconds: Double,
             onPower: ((inout State, PowerEvent, inout Tx) -> Void)?,
             onCloseRequest: ((inout State, inout Tx) -> CloseResponse)?,
-            onQuitRequest: ((inout State, inout Tx) -> QuitResponse)?,
+            onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)?,
             onOpenFiles: ((inout State, [URL], inout Tx) -> Void)?,
             standardError: FileHandle,
             steps: [ScriptStep],
@@ -1829,11 +1956,16 @@ public enum HeadlessRunner {
         onPower: ((inout State, PowerEvent, inout Tx) -> Void)? = nil,
         onCloseRequest: ((inout State, inout Tx) -> CloseResponse)? = nil,
         onQuitRequest: ((inout State, inout Tx) -> QuitResponse)? = nil,
+        onQuitRequestWithReason: ((inout State, QuitReason, inout Tx) -> QuitResponse)? = nil,
         onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil,
         shortcutRegistry: ShortcutRegistry? = nil,
         standardError: FileHandle = .standardError,
         extraConfigure: ((Runtime<State>, Waker) -> Void)? = nil
     ) throws -> Output {
+        let effectiveOnQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)? =
+            onQuitRequestWithReason ?? onQuitRequest.map { hook in
+                { state, _, tx in hook(&state, &tx) }
+            }
         switch try prepareHeadlessRun(
             spec: spec,
             args: args,
@@ -1854,7 +1986,7 @@ public enum HeadlessRunner {
             settleTimeoutSeconds: settleTimeoutSeconds,
             onPower: onPower,
             onCloseRequest: onCloseRequest,
-            onQuitRequest: onQuitRequest,
+            onQuitRequest: effectiveOnQuitRequest,
             onOpenFiles: onOpenFiles,
             shortcutRegistry: shortcutRegistry,
             standardError: standardError,
@@ -1890,7 +2022,7 @@ public enum HeadlessRunner {
         settleTimeoutSeconds: Double,
         onPower: ((inout State, PowerEvent, inout Tx) -> Void)?,
         onCloseRequest: ((inout State, inout Tx) -> CloseResponse)?,
-        onQuitRequest: ((inout State, inout Tx) -> QuitResponse)?,
+        onQuitRequest: ((inout State, QuitReason, inout Tx) -> QuitResponse)?,
         onOpenFiles: ((inout State, [URL], inout Tx) -> Void)?,
         shortcutRegistry: ShortcutRegistry?,
         standardError: FileHandle,
@@ -1914,8 +2046,9 @@ public enum HeadlessRunner {
         // Allow a sampling profiler to attach before the configured run starts.
         if args.htmlPath == nil,
            let setting = ProcessInfo.processInfo.environment["RUNE_HEADLESS_WAIT"],
-           let seconds = Double(setting), seconds.isFinite, seconds > 0 {
-            Thread.sleep(forTimeInterval: seconds)
+           let seconds = Double(setting),
+           let bounded = Self.boundedDurationSeconds(seconds), bounded > 0 {
+            Thread.sleep(forTimeInterval: bounded)
         }
         #endif
         if args.listScenes {
@@ -2441,6 +2574,11 @@ public enum HeadlessRunner {
             let wallStart = Date()
             #endif
 
+            if args.stripPath != nil, !args.cropRects.isEmpty {
+                let frameW = max(1, Int((vp.x * args.pixelScale).rounded()))
+                let frameH = max(1, Int((vp.y * args.pixelScale).rounded()))
+                _ = try Self.cropsPx(args.cropRects, scale: args.pixelScale, frameWidth: frameW, frameHeight: frameH)
+            }
             if let dumpDir {
                 try FileManager.default.createDirectory(atPath: dumpDir, withIntermediateDirectories: true)
             }
@@ -2448,7 +2586,10 @@ public enum HeadlessRunner {
             while simTime <= maxSimTime || (targetOutputFrames != nil && dumpedFrameCount < (targetOutputFrames ?? 0)) {
                 #if !os(WASI)
                 if args.realtime {
-                    let deadline = wallStart.addingTimeInterval(simTime)
+                    guard let boundedSim = Self.boundedDurationSeconds(simTime) else {
+                        throw ToolingError.invalidArgument("--realtime frame \(simStep): \(simTime) s is beyond the clock")
+                    }
+                    let deadline = wallStart.addingTimeInterval(boundedSim)
                     while true {
                         let remaining = deadline.timeIntervalSinceNow
                         if remaining <= 0 { break }
@@ -2466,10 +2607,7 @@ public enum HeadlessRunner {
                     if case let .awaitKey(waitKey, waitS) = s.action {
                         if runtime.find(waitKey) == nil {
                             let startWaitNs = RuneExecutionContext.uptimeNanoseconds
-                            let clampedWaitS = waitS.isFinite ? min(max(0.0, waitS), 1_000_000_000.0) : 1_000_000_000.0
-                            let deltaNs = UInt64(clampedWaitS * 1_000_000_000.0)
-                            let (sumWaitNs, waitOverflow) = startWaitNs.addingReportingOverflow(deltaNs)
-                            let deadlineWaitNs = waitOverflow ? UInt64.max : sumWaitNs
+                            let deadlineWaitNs = try Self.waitUntil(startNs: startWaitNs, seconds: waitS)
                             while true {
                                 drainSharedUpdates(at: runtime.currentTime)
                                 lastCaptured = try captureFrame(at: runtime.currentTime)
@@ -2628,13 +2766,23 @@ public enum HeadlessRunner {
                         if decision == .close {
                             _ = runtime.dispatchClose(at: animNow)
                         }
-                    case .quitRequest:
+                    case .quitRequest, .quitRequestWithReason:
+                        let reason: QuitReason
+                        if case .quitRequestWithReason(let r) = s.action {
+                            reason = r
+                        } else {
+                            reason = .user
+                        }
                         var decision: QuitResponse = .quit
-                        if let onQuitRequest {
-                            runtime.update(at: animNow) { state, tx in decision = onQuitRequest(&state, &tx) }
+                        QuitLifecycle.withScopedQuit(.request(reason)) {
+                            if let onQuitRequest {
+                                runtime.update(at: animNow) { state, tx in decision = onQuitRequest(&state, reason, &tx) }
+                            }
                         }
                         if decision == .quit {
-                            runtime.dispatchQuit(at: animNow)
+                            QuitLifecycle.withScopedQuit(.quitting(reason)) {
+                                runtime.dispatchQuit(at: animNow)
+                            }
                         }
                     case .openUrl(let url):
                         runtime.dispatchOpenUrl(url, at: animNow)
@@ -2838,7 +2986,9 @@ public enum HeadlessRunner {
             try finalFrame.writePNG(to: URL(fileURLWithPath: snapPath))
         }
         if let stripPath = args.stripPath, !capturedStripFrames.isEmpty {
-            let strip = stitchGridStrip(frames: capturedStripFrames, cols: args.stripCols, gap: Int(4 * args.pixelScale))
+            guard let strip = Self.tiledStrip(frames: capturedStripFrames, cols: args.stripCols, gap: max(0, Int(4 * args.pixelScale))) else {
+                throw ToolingError.invalidArgument("\(stripPath): the strip is too large to build")
+            }
             try strip.writePNG(to: URL(fileURLWithPath: stripPath))
         }
         try traceWriter?.finish()
@@ -2890,64 +3040,194 @@ public enum HeadlessRunner {
         )
     }
 
+    /// Validates `--strip`'s `--crop` point rects as pixel rects inside `(frameWidth, frameHeight)`
+    /// (`tooling/strip.rs::crops_px`, commit `8705dbea5`).
+    /// Rejects non-finite, negative, empty (`w <= 0` or `h <= 0`), or out-of-frame rects.
+    public static func cropsPx(_ crops: [[Float]], scale: Float, frameWidth: Int, frameHeight: Int) throws -> [[Int]] {
+        guard scale.isFinite, scale > 0, frameWidth >= 0, frameHeight >= 0 else {
+            throw ToolingError.invalidArgument("--crop requires a positive finite scale and non-negative frame dimensions")
+        }
+        func whole(_ v: Float, max edge: Int) -> Int? {
+            let px = (Double(v) * Double(scale)).rounded()
+            guard px.isFinite, px >= 0.0, px <= Double(edge) else { return nil }
+            return Int(px)
+        }
+        return try crops.map { rect in
+            guard rect.count == 4 else {
+                throw ToolingError.invalidArgument("--crop expects 4 numbers x,y,w,h")
+            }
+            let x = rect[0], y = rect[1], cw = rect[2], ch = rect[3]
+            let outsideMsg = "--crop \(x),\(y),\(cw),\(ch) is outside the \(frameWidth)x\(frameHeight) frame"
+            guard let xPx = whole(x, max: frameWidth),
+                  let yPx = whole(y, max: frameHeight),
+                  let cwPx = whole(cw, max: frameWidth),
+                  let chPx = whole(ch, max: frameHeight),
+                  cwPx > 0, chPx > 0 else {
+                throw ToolingError.invalidArgument(outsideMsg)
+            }
+            let (right, rightOverflow) = xPx.addingReportingOverflow(cwPx)
+            let (bottom, bottomOverflow) = yPx.addingReportingOverflow(chPx)
+            guard !rightOverflow, right <= frameWidth, !bottomOverflow, bottom <= frameHeight else {
+                throw ToolingError.invalidArgument(outsideMsg)
+            }
+            return [xPx, yPx, cwPx, chPx]
+        }
+    }
+
+    /// Checked strip tile sizing (`tooling/strip.rs::tile_size`).
+    public static func stripTileSize(width: Int, height: Int, cropsPx: [[Int]], gap: Int) -> (width: Int, height: Int)? {
+        guard width >= 0, height >= 0, gap >= 0 else { return nil }
+        guard !cropsPx.isEmpty else { return (width, height) }
+        var tw = 0
+        var th = 0
+        for rect in cropsPx {
+            guard rect.count == 4, rect[2] >= 0, rect[3] >= 0 else { return nil }
+            tw = max(tw, rect[2])
+            let (sum, overflow) = th.addingReportingOverflow(rect[3])
+            if overflow { return nil }
+            th = sum
+        }
+        let gapCount = max(0, cropsPx.count - 1)
+        let (gapTotal, gapMulOverflow) = gap.multipliedReportingOverflow(by: gapCount)
+        if gapMulOverflow { return nil }
+        let (finalH, hOverflow) = th.addingReportingOverflow(gapTotal)
+        if hOverflow { return nil }
+        return (tw, finalH)
+    }
+
     static func tileCrops(_ frame: Frame, cropRectsPt: [[Float]], scale: Float) throws -> Frame {
         guard !cropRectsPt.isEmpty else { return frame }
+        guard scale.isFinite, scale > 0 else {
+            throw ToolingError.invalidArgument("--crop outside the frame")
+        }
         let cropped = try cropRectsPt.map { rect -> Frame in
             // Strip rectangles round each origin and length separately, unlike a named element crop.
-            let pixel = rect.map { max(0, ($0 * scale).rounded()) }
-            guard pixel.count == 4, let x = Int(exactly: pixel[0]), let y = Int(exactly: pixel[1]),
+            guard rect.count == 4, rect.allSatisfy(\.isFinite) else {
+                throw ToolingError.invalidArgument("--crop outside the frame")
+            }
+            let pixel = rect.map { (Double($0) * Double(scale)).rounded() }
+            guard pixel.allSatisfy({ $0.isFinite && $0 >= 0.0 && $0 <= Double(Int.max) }),
+                  let x = Int(exactly: pixel[0]), let y = Int(exactly: pixel[1]),
                   let width = Int(exactly: pixel[2]), let height = Int(exactly: pixel[3]),
                   x <= frame.width, y <= frame.height, width <= frame.width - x, height <= frame.height - y else {
                 throw ToolingError.invalidArgument("--crop outside the frame")
             }
-            return clippedFrame(frame, rectPt: pixel, scale: 1) ?? Frame(width: width, height: height, rgba: [])
+            return clippedFrame(frame, rectPt: pixel.map(Float.init), scale: 1) ?? Frame(width: width, height: height, rgba: [])
         }
         if cropped.count == 1 { return cropped[0] }
-        let gap = Int(4 * scale)
+        let gap = max(0, Int((4.0 * Double(scale)).rounded(.towardZero)))
         let tw = cropped.map(\.width).max() ?? frame.width
-        let th = cropped.map(\.height).reduce(0, +) + gap * (cropped.count - 1)
-        var out = [UInt8](repeating: 0, count: tw * th * 4)
+        var th = 0
+        for part in cropped {
+            let (sum, overflow) = th.addingReportingOverflow(part.height)
+            guard !overflow else { throw ToolingError.invalidArgument("--crop outside the frame") }
+            th = sum
+        }
+        let (gapSum, gapMulOverflow) = gap.multipliedReportingOverflow(by: max(0, cropped.count - 1))
+        guard !gapMulOverflow else { throw ToolingError.invalidArgument("--crop outside the frame") }
+        let (totalH, thOverflow) = th.addingReportingOverflow(gapSum)
+        guard !thOverflow else { throw ToolingError.invalidArgument("--crop outside the frame") }
+        th = totalH
+        let (pixelCount, pxOverflow) = tw.multipliedReportingOverflow(by: th)
+        let (byteCount, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        guard !pxOverflow, !byteOverflow else {
+            throw ToolingError.invalidArgument("--crop outside the frame")
+        }
+        var out = [UInt8](repeating: 0, count: byteCount)
         for idx in stride(from: 0, to: out.count, by: 4) {
             out[idx] = 128; out[idx + 1] = 128; out[idx + 2] = 128; out[idx + 3] = 255
         }
         var oy = 0
         for part in cropped {
-            for row in 0..<part.height {
-                let srcStart = row * part.width * 4
-                let dstStart = ((oy + row) * tw) * 4
-                out.replaceSubrange(dstStart..<(dstStart + part.width * 4), with: part.rgba[srcStart..<(srcStart + part.width * 4)])
+            guard let rowBytes = checkedMul(part.width, 4) else {
+                throw ToolingError.invalidArgument("--crop outside the frame")
             }
-            oy += part.height + gap
+            for row in 0..<part.height {
+                guard let srcStart = checkedMul(row, rowBytes),
+                      let srcEnd = checkedAdd(srcStart, rowBytes),
+                      let dstY = checkedAdd(oy, row),
+                      let dstPx = checkedMul(dstY, tw),
+                      let dstStart = checkedMul(dstPx, 4),
+                      let dstEnd = checkedAdd(dstStart, rowBytes),
+                      srcEnd <= part.rgba.count, dstEnd <= out.count else {
+                    throw ToolingError.invalidArgument("--crop outside the frame")
+                }
+                out.replaceSubrange(dstStart..<dstEnd, with: part.rgba[srcStart..<srcEnd])
+            }
+            guard let nextOy = checkedAdd(oy, part.height).flatMap({ checkedAdd($0, gap) }) else {
+                throw ToolingError.invalidArgument("--crop outside the frame")
+            }
+            oy = nextOy
         }
         return Frame(width: tw, height: th, rgba: out)
     }
 
-    private static func stitchGridStrip(frames: [Frame], cols: Int, gap: Int) -> Frame {
+    private static func checkedAdd(_ a: Int, _ b: Int) -> Int? {
+        let (val, overflow) = a.addingReportingOverflow(b)
+        return overflow ? nil : val
+    }
+
+    private static func checkedMul(_ a: Int, _ b: Int) -> Int? {
+        let (val, overflow) = a.multipliedReportingOverflow(by: b)
+        return overflow ? nil : val
+    }
+
+    /// Builds the tiled contact-sheet strip with checked integer arithmetic, returning `nil` if
+    /// dimensions or byte offsets overflow (`tooling/strip.rs::tiled_strip`, commit `8705dbea5`).
+    public static func tiledStrip(frames: [Frame], cols: Int, gap: Int) -> Frame? {
         guard let first = frames.first else {
             return Frame(width: 1, height: 1, rgba: [0, 0, 0, 255])
         }
         let w = first.width
         let h = first.height
-        let colCount = max(1, min(frames.count, cols))
+        guard w >= 0, h >= 0, gap >= 0 else { return nil }
+        let colCount = max(1, min(frames.count, max(1, cols)))
         let rowCount = (frames.count + colCount - 1) / colCount
-        let totalW = colCount * w + max(0, colCount - 1) * gap
-        let totalH = rowCount * h + max(0, rowCount - 1) * gap
-        var out = [UInt8](repeating: 0, count: totalW * totalH * 4)
+        guard let wCols = checkedMul(colCount, w),
+              let hRows = checkedMul(rowCount, h),
+              let colGap = checkedMul(max(0, colCount - 1), gap),
+              let rowGap = checkedMul(max(0, rowCount - 1), gap),
+              let totalW = checkedAdd(wCols, colGap),
+              let totalH = checkedAdd(hRows, rowGap),
+              totalW <= Int(UInt32.max),
+              totalH <= Int(UInt32.max),
+              let totalPixels = checkedMul(totalW, totalH),
+              let totalBytes = checkedMul(totalPixels, 4),
+              let strideW = checkedAdd(w, gap),
+              let strideH = checkedAdd(h, gap),
+              let rowBytes = checkedMul(w, 4) else {
+            return nil
+        }
+        var out = [UInt8](repeating: 0, count: totalBytes)
         if gap > 0 {
             for idx in stride(from: 0, to: out.count, by: 4) {
                 out[idx] = 128; out[idx + 1] = 128; out[idx + 2] = 128; out[idx + 3] = 255
             }
         }
         for (idx, frame) in frames.enumerated() where frame.width == w && frame.height == h {
-            let cx = (idx % colCount) * (w + gap)
-            let cy = (idx / colCount) * (h + gap)
+            guard let cx = checkedMul(idx % colCount, strideW),
+                  let cy = checkedMul(idx / colCount, strideH) else {
+                return nil
+            }
             for row in 0..<h {
-                let srcStart = row * w * 4
-                let dstStart = ((cy + row) * totalW + cx) * 4
-                out.replaceSubrange(dstStart..<(dstStart + w * 4), with: frame.rgba[srcStart..<(srcStart + w * 4)])
+                guard let srcStart = checkedMul(row, rowBytes),
+                      let srcEnd = checkedAdd(srcStart, rowBytes),
+                      let dstY = checkedAdd(cy, row),
+                      let dstRow = checkedMul(dstY, totalW),
+                      let dstPx = checkedAdd(dstRow, cx),
+                      let dstStart = checkedMul(dstPx, 4),
+                      let dstEnd = checkedAdd(dstStart, rowBytes),
+                      srcEnd <= frame.rgba.count, dstEnd <= out.count else {
+                    return nil
+                }
+                out.replaceSubrange(dstStart..<dstEnd, with: frame.rgba[srcStart..<srcEnd])
             }
         }
         return Frame(width: totalW, height: totalH, rgba: out)
+    }
+
+    private static func stitchGridStrip(frames: [Frame], cols: Int, gap: Int) -> Frame {
+        tiledStrip(frames: frames, cols: cols, gap: gap) ?? Frame(width: 1, height: 1, rgba: [0, 0, 0, 255])
     }
 
     /// 4 pt clearance box `[left, top, right, bottom]` around all three traffic lights,
@@ -3085,6 +3365,7 @@ public enum HeadlessRunner {
         case .power(let p): ev = .power(p)
         case .closeRequest: ev = .closeRequest
         case .quitRequest: ev = .quitRequest
+        case .quitRequestWithReason(let reason): ev = .quitRequestWithReason(reason)
         case .openUrl(let u): ev = .openURL(u)
         case .openFiles(let urls): ev = .openFiles(urls)
         case .dragFiles(let urls):

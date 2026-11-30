@@ -25,6 +25,9 @@ public struct MotionIntent: OptionSet, Sendable, Hashable {
     public static let step = MotionIntent(rawValue: 1 << 4)
     public static let cut = MotionIntent(rawValue: 1 << 5)
     public static let pulse = MotionIntent(rawValue: 1 << 6)
+    /// Deliberate layered composition of one visual (`ink-overlap`): leaves sharing a `.composite`
+    /// ancestor do not report `ink-overlap` against each other, while still checking outside it.
+    public static let composite = MotionIntent(rawValue: 1 << 7)
 
     public static let bounce: MotionIntent = [.overshoot, .recoil, .jiggle]
     public static let kick: MotionIntent = [.bounce, .impulse]

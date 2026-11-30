@@ -1021,6 +1021,9 @@ public final class GlyphAtlas: @unchecked Sendable {
             self.bearingPx = bearingPx
             self.rgba = rgba
         }
+
+        /// Empty color glyph image returned for index `0` or an out-of-range index.
+        public static let empty = ColorGlyphEntry(index: 0, pixelSize: .zero, bearingPx: .zero, rgba: Data())
     }
 
     /// Upstream steady-state shelf page size (`atlas.rs:7`, `ATLAS_SIZE`).
@@ -1796,7 +1799,9 @@ public final class GlyphAtlas: @unchecked Sendable {
     }
 
     /// Looks up a previously emitted color glyph bitmap by its `PositionedGlyph.colorGlyphIndex` (`#807`).
+    /// Index `0` names no color glyph and always returns `nil`.
     public func colorGlyph(_ index: UInt32) -> ColorGlyphEntry? {
+        guard index != 0 else { return nil }
         lock.lock()
         defer { lock.unlock() }
         return colorGlyphByIndex[index]
@@ -2400,8 +2405,8 @@ public final class GlyphAtlas: @unchecked Sendable {
         drawnSize: Float? = nil,
         strokeScale: Float = 1.0
     ) -> [UInt8] {
-        let px = max(1, pixelSize)
-        return GaneshIcon.coverageAt(icon, pixelSize: px, drawnSize: drawnSize, origin: .zero, strokeScale: strokeScale)
+        guard pixelSize > 0, pixelSize <= GaneshIcon.maxIconPx else { return [] }
+        return GaneshIcon.coverageAt(icon, pixelSize: pixelSize, drawnSize: drawnSize, origin: .zero, strokeScale: strokeScale)
     }
 
     public func rasterizeIconIfPlaced(
@@ -2411,7 +2416,10 @@ public final class GlyphAtlas: @unchecked Sendable {
         mirrored: Bool = false,
         strokeScale: Float = 1.0
     ) -> Entry? {
+        guard pixelSize > 0 else { return nil }
         let px = drawnSize != nil ? max(1, pixelSize) : max(4, pixelSize)
+        let (borderedPx, borderOverflow) = px.addingReportingOverflow(4)
+        guard !borderOverflow, borderedPx <= Self.atlasSize else { return nil }
         let q: UInt8
         let rasterDrawn: Float?
         if let d = drawnSize {
@@ -4770,6 +4778,16 @@ public final class TextSystem: @unchecked Sendable {
         glyphAtlas.colorGlyph(index)
     }
 
+    /// The RGBA image of a color glyph quad, or `nil` for `0` and an index past the list (`TextSystem::color_glyph_opt`).
+    public func colorGlyphOpt(_ index: UInt32) -> GlyphAtlas.ColorGlyphEntry? {
+        glyphAtlas.colorGlyph(index)
+    }
+
+    /// The RGBA image of a color glyph quad, returning an empty image for `0` or an out-of-range index.
+    public func colorGlyphOrEmpty(_ index: UInt32) -> GlyphAtlas.ColorGlyphEntry {
+        colorGlyphOpt(index) ?? .empty
+    }
+
     /// Looks up the pixels held by this shaped glyph, including uncached and evicted glyphs.
     public func colorGlyph(for glyph: PositionedGlyph) -> GlyphAtlas.ColorGlyphEntry? {
         glyph.retainedColorGlyph ?? glyph.colorGlyphIndex.flatMap(glyphAtlas.colorGlyph)
@@ -4842,6 +4860,36 @@ public final class TextSystem: @unchecked Sendable {
         activeFamilies().emojiFamily
     }
 
+    /// Resolves any localized or alternate OpenType `name`-table aliases in `emojiFamily`
+    /// into canonical family candidates (`e642c7d9e`).
+    public func resolvedEmojiFamilies() -> [String] {
+        guard let raw = activeFamilies().emojiFamily else { return [] }
+        return FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: raw))
+    }
+
+    /// Resolves `family` to the canonical family name registered for its first resolvable candidate
+    /// (honoring OpenType `name`-table localized aliases, `TextSystem::resolved_family`).
+    public func resolvedFamily(for family: FontFamily) -> String? {
+        let active = activeFamilies()
+        let stack = family.stack(sans: active.sans, mono: active.mono)
+        let candidates = FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        DefaultFonts.registerIfNeeded()
+        if let matched = Self.firstMatchingFont(in: candidates, sizePx: 14) {
+            return CTFontCopyFamilyName(matched) as String
+        }
+        #endif
+        for name in candidates {
+            if let canonical = FamilyAliasesRegistry.resolveCanonical(name) {
+                return canonical
+            }
+            if let canonical = active.aliases.resolveCanonical(name) {
+                return canonical
+            }
+        }
+        return candidates.first
+    }
+
     /// Sets an opt-in preferred emoji font family (or comma-separated list) tried first for emoji
     /// graphemes (`TextSystem::set_emoji_family`, upstream #2075). Returns `false` if unchanged.
     @discardableResult
@@ -4873,6 +4921,10 @@ public final class TextSystem: @unchecked Sendable {
            let provider = CGDataProvider(data: bytes as CFData),
            let cgFont = CGFont(provider) {
             CTFontManagerRegisterGraphicsFont(cgFont, nil)
+        }
+        #elseif canImport(CRuneDesktopText)
+        if !bytes.isEmpty {
+            DesktopAppFonts.shared.register([bytes])
         }
         #endif
         syncGlobalFamiliesIfNeeded()
@@ -5064,7 +5116,7 @@ public final class TextSystem: @unchecked Sendable {
         DefaultFonts.registerIfNeeded()
 
         let stack = style.family.stack(sans: families.sans, mono: families.mono)
-        let candidates = FontFamily.candidates(in: stack)
+        let candidates = FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
         let mono = style.family.isMonospace
         let baseFont = Self.firstMatchingFont(in: candidates, sizePx: CGFloat(sizePx))
             ?? CTFontCreateUIFontForLanguage(mono ? .userFixedPitch : .system, CGFloat(sizePx), nil)
@@ -6561,12 +6613,29 @@ public final class TextSystem: @unchecked Sendable {
                             }
                             // Keep pill chips and bare inline icons attached to their label/word when they fit on a line.
                             let tentativeEnd = cursor + count
-                            for vp in preparedPills {
-                                let fullLo = vp.leadShapedU16
-                                let fullHi = (vp.trailShapedU16 ?? max(vp.labelShapedU16Hi - 1, vp.leadShapedU16)) + 1
-                                if tentativeEnd > fullLo && tentativeEnd < fullHi && fullLo > cursor {
-                                    count = fullLo - cursor
-                                    break
+                            if !preparedPills.isEmpty {
+                                // Binary-search the first pill whose full span ends past `cursor` (`7ab84d67d`).
+                                var pLo = 0
+                                var pHi = preparedPills.count
+                                while pLo < pHi {
+                                    let mid = pLo + (pHi - pLo) / 2
+                                    let p = preparedPills[mid]
+                                    let pHiU16 = (p.trailShapedU16 ?? max(p.labelShapedU16Hi - 1, p.leadShapedU16)) + 1
+                                    if pHiU16 <= cursor {
+                                        pLo = mid + 1
+                                    } else {
+                                        pHi = mid
+                                    }
+                                }
+                                for idx in pLo..<preparedPills.count {
+                                    let vp = preparedPills[idx]
+                                    let fullLo = vp.leadShapedU16
+                                    if fullLo >= tentativeEnd { break }
+                                    let fullHi = (vp.trailShapedU16 ?? max(vp.labelShapedU16Hi - 1, vp.leadShapedU16)) + 1
+                                    if tentativeEnd > fullLo && tentativeEnd < fullHi && fullLo > cursor {
+                                        count = fullLo - cursor
+                                        break
+                                    }
                                 }
                             }
                             count = max(1, count)
@@ -7449,9 +7518,23 @@ public final class TextSystem: @unchecked Sendable {
         let scale = pixelScale > 0 ? max(pixelScale, 0.0625) : 1.0
         let invS = 1.0 / scale
         var rects: [SIMD4<Float>] = []
-        for lineIdx in lines {
+        // Binary-search the first line that could intersect `utf8Range` (including hard-break at `lineEnd == lowerBound`).
+        var loIdx = lines.lowerBound
+        var hiIdx = lines.upperBound
+        while loIdx < hiIdx {
+            let mid = loIdx + (hiIdx - loIdx) / 2
+            let rec = shaped.lineStrings[mid]
+            let lineEnd = rec.utf8Start + rec.text.utf8.count
+            if lineEnd < utf8Range.lowerBound {
+                loIdx = mid + 1
+            } else {
+                hiIdx = mid
+            }
+        }
+        for lineIdx in loIdx..<lines.upperBound {
             let rec = shaped.lineStrings[lineIdx]
             let lineStart = rec.utf8Start
+            if lineStart >= utf8Range.upperBound { break }
             let lineEnd = lineStart + rec.text.utf8.count
             let lo = max(lineStart, utf8Range.lowerBound)
             let hi = min(lineEnd, utf8Range.upperBound)
@@ -8719,10 +8802,26 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     internal func selectionRectsPortable(in shaped: ShapedText, lines: Range<Int>? = nil, utf8Range: Range<Int>, pixelScale: Float) -> [SIMD4<Float>] {
+        guard !utf8Range.isEmpty else { return [] }
+        let lineRange = lines ?? shaped.portableLines.indices
+        guard !lineRange.isEmpty else { return [] }
+        var loIdx = lineRange.lowerBound
+        var hiIdx = lineRange.upperBound
+        while loIdx < hiIdx {
+            let mid = loIdx + (hiIdx - loIdx) / 2
+            let rec = shaped.portableLines[mid]
+            let lineEnd = rec.utf8Start + rec.text.utf8.count
+            if lineEnd < utf8Range.lowerBound {
+                loIdx = mid + 1
+            } else {
+                hiIdx = mid
+            }
+        }
         var rects: [SIMD4<Float>] = []
-        for index in lines ?? shaped.portableLines.indices {
+        for index in loIdx..<lineRange.upperBound {
             let rec = shaped.portableLines[index]
             let lineStart = rec.utf8Start
+            if lineStart >= utf8Range.upperBound { break }
             let lineEnd = lineStart + rec.text.utf8.count
             let lo = max(utf8Range.lowerBound, lineStart)
             let hi = min(utf8Range.upperBound, lineEnd)

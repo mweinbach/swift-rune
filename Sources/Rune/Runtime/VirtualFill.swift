@@ -228,7 +228,9 @@ internal struct RuntimeVirtualListState: Sendable {
 
     /// The bottom of the last included row, before the gap to the next row.
     func rowEnd(_ end: Int, prefix: [Float]) -> Float {
-        end > 0 && end < lastKeys.count ? prefix[end] - gap : prefix[end]
+        guard !prefix.isEmpty else { return 0 }
+        let clamped = min(max(0, end), min(lastKeys.count, prefix.count - 1))
+        return clamped > 0 && clamped < lastKeys.count ? prefix[clamped] - gap : prefix[clamped]
     }
 
     /// Spacer nodes participate in the stack's flex gap alongside the mounted rows.

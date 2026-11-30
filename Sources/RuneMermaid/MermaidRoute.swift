@@ -211,15 +211,6 @@ struct RouteCtx {
         return (slots[i][0], slots[i][1])
     }
 
-    func onBorder(_ r: (Float, Float, Float, Float)) -> Bool {
-        let a = screen(Vec2(r.0, r.1))
-        let b = screen(Vec2(r.2, r.3))
-        let rect = (min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y))
-        return placed.clusters.contains { c in
-            c != (0, 0, 0, 0) && RouteMath.straddles(rect, c)
-        }
-    }
-
     func screen(_ p: Vec2) -> Vec2 {
         across ? Vec2(p.y, p.x) : p
     }

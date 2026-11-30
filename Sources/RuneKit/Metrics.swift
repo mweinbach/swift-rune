@@ -8,17 +8,7 @@ internal func kitNonNeg(_ v: Float) -> Float {
 }
 
 internal func kitUnitAlpha(_ v: Float) -> Float {
-    if v.isNaN {
-        return 1.0
-    } else if !v.isFinite {
-        return v > 0.0 ? 1.0 : 0.0
-    } else if v <= 0.0 {
-        return 0.0
-    } else if v >= 1.0 {
-        return 1.0
-    } else {
-        return v
-    }
+    v.isNaN ? 1.0 : min(max(v, 0.0), 1.0)
 }
 
 // MARK: - Per-Size Lookup (`BySize<T>`)

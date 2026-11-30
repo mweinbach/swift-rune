@@ -191,7 +191,27 @@ enum MermaidParser {
         try? tryParseWith(source, maxItems: maxItems).get()
     }
 
+    /// Runs `body`, turning any unexpected thrown error into `MermaidError.internalError`.
+    internal static func guarded<T>(_ body: () throws -> T) -> Result<T, MermaidError> {
+        do {
+            return .success(try body())
+        } catch {
+            return .failure(.internalError)
+        }
+    }
+
     static func tryParseWith(_ source: String, maxItems: Int) -> Result<ParsedMermaid, MermaidError> {
+        // Defensive: a bug in a parser must cost a diagram, not the app. Search asks whether a
+        // fence draws without laying it out, outside the layout's own guard.
+        switch guarded({ parseInner(source, maxItems: maxItems) }) {
+        case let .success(result):
+            return result
+        case let .failure(error):
+            return .failure(error)
+        }
+    }
+
+    private static func parseInner(_ source: String, maxItems: Int) -> Result<ParsedMermaid, MermaidError> {
         let cap = min(max(maxItems, 1), MermaidLimits.maxItemsCeiling)
         let (fmTitle, lines) = cleaned(source)
         guard let headerLine = lines.first else {

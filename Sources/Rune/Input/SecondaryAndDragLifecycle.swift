@@ -81,6 +81,7 @@ extension Runtime {
 
     /// Leaves the window without discarding an active capture (`Runtime::pointer_leave`).
     public func pointerLeave(at now: Double = 0.0) {
+        if pointerPositionLocked { return }
         let inputMark = beginInputDispatch(at: now)
         defer { endInputDispatch(inputMark) }
         if pressing() {
@@ -311,6 +312,7 @@ extension Runtime {
 
     /// Captures a secondary press at `pos` without firing primary handlers (`Runtime::secondary_down`).
     public func secondaryDown(at pos: Vec2, at now: Double = 0.0) {
+        if recordRawPointerButton(.secondary, pressed: true) { return }
         if slice2State.autoscroll.press(.secondary) { return }
         // A secondary press is input: a resting poll's change splits from it (#970).
         let inputMark = noteInput(at: now)
@@ -352,6 +354,7 @@ extension Runtime {
 
     /// Completes a captured secondary press at `pos` (`Runtime::secondary_up`).
     public func secondaryUp(at pos: Vec2, mods: Mods = .none, at now: Double = 0.0) {
+        if recordRawPointerButton(.secondary, pressed: false) { return }
         if slice2State.autoscroll.release(.secondary) { return }
         let inputMark = noteInput(at: now)
         // The release queued `Action::LinkSecondary`, `Action::SecondaryPress` or a field menu:

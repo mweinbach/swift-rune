@@ -133,18 +133,45 @@ public final class SurfaceCompletionWake: @unchecked Sendable {
 
 /// Background worker that polls GPU work after video submissions and stops/joins cleanly before device teardown (`#1500`).
 public final class SurfaceCompletionWorker: @unchecked Sendable {
+    private static let activeWorkerKey = "rune.surfaceCompletionWorker.active"
+
     public let wakeHandle: SurfaceCompletionWake
     private let lock = NSLock()
     private var workerThread: Thread?
+
+    /// Creates a degraded stopped worker matching failed thread-spawn degradation (`3462ac124`).
+    public static func degradedStopped() -> SurfaceCompletionWorker {
+        SurfaceCompletionWorker(degraded: true)
+    }
+
+    private init(degraded _: Bool) {
+        let shared = SurfaceCompletionWake()
+        shared.condition.lock()
+        shared.signal = .stopped
+        shared.exited = true
+        shared.condition.unlock()
+        self.wakeHandle = shared
+        self.workerThread = nil
+    }
 
     public init(name: String = "rune-video-completion", poll: @escaping @Sendable () -> SurfacePollStatus) {
         let shared = SurfaceCompletionWake()
         self.wakeHandle = shared
         #if !os(WASI)
         let thread = Thread {
-            Thread.current.name = name
+            let myId = ObjectIdentifier(shared)
+            let prev = RuneExecutionContext.locals[Self.activeWorkerKey]
+            RuneExecutionContext.locals[Self.activeWorkerKey] = myId
+            defer {
+                if let prev {
+                    RuneExecutionContext.locals[Self.activeWorkerKey] = prev
+                } else {
+                    RuneExecutionContext.locals.removeObject(forKey: Self.activeWorkerKey)
+                }
+            }
             Self.runLoop(shared: shared, poll: poll)
         }
+        thread.name = name
         self.workerThread = thread
         thread.start()
         #else
@@ -171,13 +198,15 @@ public final class SurfaceCompletionWorker: @unchecked Sendable {
         wakeHandle.condition.broadcast()
         wakeHandle.condition.unlock()
 
-        let thread: Thread? = lock.withLock {
-            let t = workerThread
+        let hadThread: Bool = lock.withLock {
+            let had = workerThread != nil
             workerThread = nil
-            return t
+            return had
         }
         #if !os(WASI)
-        if let thread, thread != Thread.current {
+        let onOwnWorker = (RuneExecutionContext.locals[Self.activeWorkerKey] as? ObjectIdentifier)
+            == ObjectIdentifier(wakeHandle)
+        if hadThread && !onOwnWorker {
             _ = wakeHandle.waitStopped(timeoutSeconds: 5.0)
         }
         #endif
@@ -294,6 +323,7 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
         }
     }
 
+    private static var activeWorkerKey: String { "rune.surfaceReadWorker.active" }
     private let shared = Shared()
     private let threadLock = NSLock()
     private var workerThread: Thread?
@@ -303,9 +333,19 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
         #if !os(WASI)
         let shared = self.shared
         let thread = Thread {
-            Thread.current.name = name
+            let myId = ObjectIdentifier(shared)
+            let prev = RuneExecutionContext.locals[Self.activeWorkerKey]
+            RuneExecutionContext.locals[Self.activeWorkerKey] = myId
+            defer {
+                if let prev {
+                    RuneExecutionContext.locals[Self.activeWorkerKey] = prev
+                } else {
+                    RuneExecutionContext.locals.removeObject(forKey: Self.activeWorkerKey)
+                }
+            }
             Self.runQueue(shared: shared, run: run)
         }
+        thread.name = name
         self.workerThread = thread
         thread.start()
         #else
@@ -358,13 +398,15 @@ public final class SurfaceReadWorker<T: Sendable>: @unchecked Sendable {
                 return []
             }
         }
-        let thread: Thread? = threadLock.withLock {
-            let t = workerThread
+        let hadThread: Bool = threadLock.withLock {
+            let had = workerThread != nil
             workerThread = nil
-            return t
+            return had
         }
         #if !os(WASI)
-        if let thread, thread != Thread.current {
+        let onOwnWorker = (RuneExecutionContext.locals[Self.activeWorkerKey] as? ObjectIdentifier)
+            == ObjectIdentifier(shared)
+        if hadThread && !onOwnWorker {
             _ = shared.waitStopped(timeoutSeconds: 5.0)
         }
         #endif

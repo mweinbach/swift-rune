@@ -43,6 +43,49 @@ public enum LayerShellLifecycleEffect: Sendable, Equatable {
     case sendCloseSync
 }
 
+/// Tracks the post-close `wl_display.sync` callback across a single dispatch turn so a
+/// `wl_callback.done` arriving in the same read as `wl_registry.global_remove` defers
+/// `closeSyncDone` until after `reconcileOutput` (`platform/layer_shell.rs::CloseSyncState`, `e2ea98996`).
+public enum LayerShellCloseSyncState: Sendable, Equatable {
+    case idle
+    case pending(callbackId: UInt64)
+    case answered
+}
+
+/// Bounded `(wl_output protocolId, globalName)` history for outputs released on `GlobalRemove`
+/// while a sibling layer surface's queue still holds `wl_surface.enter` / `wl_surface.leave`
+/// (`platform/layer_shell/globals.rs::ReleasedOutputs`, `e2ea98996`).
+public final class LayerShellReleasedOutputs: @unchecked Sendable {
+    public static let maxEntries: Int = 16
+
+    private let lock = NSLock()
+    private var ring: [(protoId: UInt32, name: UInt32)] = []
+
+    public init() {}
+
+    public func note(protoId: UInt32, name: UInt32) {
+        lock.withLock {
+            ring.removeAll { $0.protoId == protoId }
+            if ring.count >= Self.maxEntries {
+                ring.removeFirst()
+            }
+            ring.append((protoId, name))
+        }
+    }
+
+    public func forget(protoId: UInt32) {
+        lock.withLock {
+            ring.removeAll { $0.protoId == protoId }
+        }
+    }
+
+    public func lookup(protoId: UInt32) -> UInt32? {
+        lock.withLock {
+            ring.reversed().first { $0.protoId == protoId }?.name
+        }
+    }
+}
+
 public enum LayerShellLifecycleState: Sendable, Equatable {
     case configuring(scale: Int32?)
     case ready(width: UInt32?, height: UInt32?, scale: Int32?)
@@ -370,13 +413,22 @@ public enum LayerShellKeyboard {
         canRequestKeys(policy: policy, layerVersion: layerVersion) && hasSeat
     }
 
+    /// Converts a Wayland evdev wire key into XKB keycode space (`key + 8`), returning `nil`
+    /// when `key > UInt32.max - 8` so overflowing keys are dropped instead of wrapping onto
+    /// keycode `7` or trapping (`layer_shell_machine/keyboard.rs::xkb_keycode`, `5a3d1d898`).
+    public static func xkbKeycode(for wireKey: UInt32) -> UInt32? {
+        let (code, overflow) = wireKey.addingReportingOverflow(8)
+        return overflow ? nil : code
+    }
+
     /// Reads a `wl_keyboard.keymap` payload of `size` bytes, truncating at first NUL and validating UTF-8.
     public static func decodeKeymap(
         size: UInt32,
         readAt: (inout [UInt8], UInt64) -> Bool
     ) -> String? {
         guard size > 0, size <= maxKeymapBytes else { return nil }
-        var buf = [UInt8](repeating: 0, count: Int(size))
+        guard let count = Int(exactly: size) else { return nil }
+        var buf = [UInt8](repeating: 0, count: count)
         guard readAt(&buf, 0) else { return nil }
         if let nul = buf.firstIndex(of: 0) {
             buf.removeSubrange(nul...)
@@ -583,6 +635,19 @@ public enum LayerShellPointer {
         return copy
     }
 
+    /// Maximum magnitude allowed for a sanitized Wayland wire coordinate or scroll delta
+    /// (`layer_shell_machine/pointer.rs::CLEAN_WIRE_LIMIT`, `5a3d1d898`).
+    public static let cleanWireLimit: Float = 1_000_000.0
+
+    /// Sanitizes a Wayland wire `Double` (pointer surface coord, touch position, or axis delta)
+    /// into a finite `Float` clamped to `[-cleanWireLimit, cleanWireLimit]`, mapping NaN and
+    /// infinities to `0.0` (`layer_shell_machine/pointer.rs::clean_wire`, `5a3d1d898`).
+    public static func cleanWire(_ value: Double) -> Float {
+        guard value.isFinite else { return 0.0 }
+        let clamped = min(max(value, -Double(cleanWireLimit)), Double(cleanWireLimit))
+        return Float(clamped)
+    }
+
     /// Maps Linux `input-event-codes.h` pointer button codes to `PointerButton?`.
     public static func buttonFromLinux(_ code: UInt32) -> PointerButton? {
         switch code {
@@ -631,9 +696,11 @@ public enum LayerShellPointer {
             state = .idle(pending: nil)
             return .none
         case .axis(let axis, let value):
+            // Sanitize per wire event so NaN, Inf, or 1e300 never reaches a WheelInput (`5a3d1d898`).
+            let cleaned = Double(cleanWire(value))
             mutatePending(&state) { f in
-                if axis == .horizontal { f.horizontal.absolute += value }
-                else { f.vertical.absolute += value }
+                if axis == .horizontal { f.horizontal.absolute += cleaned }
+                else { f.vertical.absolute += cleaned }
             }
             return .none
         case .axisSource(let source):
@@ -768,12 +835,77 @@ public enum LayerShellTextInput {
     public struct ImeSyncStep: Sendable, Equatable {
         public var setAllowed: Bool?
         public var cancel: Bool
+        public var setPurpose: ImePurpose?
         public var cursorArea: [Float]?
 
-        public init(setAllowed: Bool? = nil, cancel: Bool = false, cursorArea: [Float]? = nil) {
+        public init(
+            setAllowed: Bool? = nil,
+            cancel: Bool = false,
+            setPurpose: ImePurpose? = nil,
+            cursorArea: [Float]? = nil
+        ) {
             self.setAllowed = setAllowed
             self.cancel = cancel
+            self.setPurpose = setPurpose
             self.cursorArea = cursorArea
+        }
+    }
+
+    /// Host-side IME sync state deduplicating enable/purpose/cursor updates across frames (`input/host_events.rs::ImeSync`, `#2942`).
+    public struct HostImeSync: Sendable, Equatable {
+        private var enabled: Bool = false
+        private var sentArea: [Float]? = nil
+        private var sentScale: Float? = nil
+        /// Last IME purpose published to the host window, or `nil` when unknown after `clear()`.
+        public private(set) var purpose: ImePurpose? = .normal
+
+        public init() {}
+
+        public var isEnabled: Bool { enabled }
+
+        public mutating func clear() {
+            let kept: ImePurpose? = (purpose == .normal) ? .normal : nil
+            enabled = false
+            sentArea = nil
+            sentScale = nil
+            purpose = kept
+        }
+
+        public mutating func step(
+            reset: Bool,
+            area: [Float]?,
+            purpose nextPurpose: ImePurpose = .normal,
+            secureFocus: Bool,
+            focused: Bool,
+            scale: Float
+        ) -> ImeSyncStep {
+            let allowed = area != nil && !secureFocus && focused
+            let changed = reset || allowed != enabled
+            let setAllowed: Bool?
+            if changed {
+                enabled = allowed
+                sentArea = nil
+                sentScale = nil
+                setAllowed = allowed
+            } else {
+                setAllowed = nil
+            }
+            let setPurpose: ImePurpose?
+            if allowed && purpose != nextPurpose {
+                purpose = nextPurpose
+                setPurpose = nextPurpose
+            } else {
+                setPurpose = nil
+            }
+            let cursorArea: [Float]?
+            if enabled, let a = area, sentArea != a || sentScale != scale {
+                sentArea = a
+                sentScale = scale
+                cursorArea = a
+            } else {
+                cursorArea = nil
+            }
+            return ImeSyncStep(setAllowed: setAllowed, cancel: reset, setPurpose: setPurpose, cursorArea: cursorArea)
         }
     }
 
@@ -800,16 +932,17 @@ public enum LayerShellTextInput {
     }
 
     public enum State: Sendable, Equatable {
-        case outside(desired: Desired)
-        case enteredDisabled
+        case outside(desired: Desired, purpose: ImePurpose)
+        case enteredDisabled(purpose: ImePurpose)
         case enteredEnabled(
             sentRect: CursorRect?,
+            sentPurpose: ImePurpose,
             pendingPreedit: Preedit?,
             pendingCommit: String?,
             composing: Bool
         )
 
-        public static let initial: State = .outside(desired: .disabled)
+        public static let initial: State = .outside(desired: .disabled, purpose: .normal)
     }
 
     public enum Event: Sendable, Equatable {
@@ -826,11 +959,23 @@ public enum LayerShellTextInput {
     public enum Effect: Sendable, Equatable {
         case enable
         case disable
-        case setContentTypeNormal
+        case setContentType(ImePurpose)
         case setCursorRectangle(CursorRect)
         case commit
         case ime(Ime)
         case resetCompose
+
+        /// Backwards-compatible alias for `.setContentType(.normal)`.
+        public static let setContentTypeNormal: Effect = .setContentType(.normal)
+    }
+
+    /// Maps `ImePurpose` to Wayland `zwp_text_input_v3.set_content_type` `(ContentHint, ContentPurpose)`.
+    public static func waylandContentType(for purpose: ImePurpose) -> (hint: UInt32, purpose: UInt32) {
+        switch purpose {
+        case .normal: return (0, 0)
+        case .password: return (0x40, 9)
+        case .terminal: return (0, 12)
+        }
     }
 
     /// Validates `zwp_text_input_v3.preedit_string` cursor UTF-8 byte offsets against char boundaries.
@@ -861,9 +1006,14 @@ public enum LayerShellTextInput {
         return idx.samePosition(in: text.unicodeScalars) != nil
     }
 
-    private static func pushEnable(_ effects: inout Effects<Effect>, rect: CursorRect?, emitIme: Bool) {
+    private static func pushEnable(
+        _ effects: inout Effects<Effect>,
+        purpose: ImePurpose,
+        rect: CursorRect?,
+        emitIme: Bool
+    ) {
         effects.push(.enable)
-        effects.push(.setContentTypeNormal)
+        effects.push(.setContentType(purpose))
         if let rect { effects.push(.setCursorRectangle(rect)) }
         effects.push(.commit)
         if emitIme { effects.push(.ime(.enabled)) }
@@ -874,18 +1024,30 @@ public enum LayerShellTextInput {
         case .enter(ours: true):
             let prev = state
             switch prev {
-            case .outside(desired: .disabled), .enteredDisabled:
-                state = .enteredDisabled
+            case .outside(desired: .disabled, let purpose), .enteredDisabled(let purpose):
+                state = .enteredDisabled(purpose: purpose)
                 return .none
-            case .outside(desired: .enabled(let rect)):
-                state = .enteredEnabled(sentRect: rect, pendingPreedit: nil, pendingCommit: nil, composing: false)
+            case .outside(desired: .enabled(let rect), let purpose):
+                state = .enteredEnabled(
+                    sentRect: rect,
+                    sentPurpose: purpose,
+                    pendingPreedit: nil,
+                    pendingCommit: nil,
+                    composing: false
+                )
                 var effects = Effects<Effect>.none
-                pushEnable(&effects, rect: rect, emitIme: true)
+                pushEnable(&effects, purpose: purpose, rect: rect, emitIme: true)
                 return effects
-            case .enteredEnabled(let sentRect, _, _, _):
-                state = .enteredEnabled(sentRect: sentRect, pendingPreedit: nil, pendingCommit: nil, composing: false)
+            case .enteredEnabled(let sentRect, let sentPurpose, _, _, _):
+                state = .enteredEnabled(
+                    sentRect: sentRect,
+                    sentPurpose: sentPurpose,
+                    pendingPreedit: nil,
+                    pendingCommit: nil,
+                    composing: false
+                )
                 var effects = Effects<Effect>.none
-                pushEnable(&effects, rect: sentRect, emitIme: true)
+                pushEnable(&effects, purpose: sentPurpose, rect: sentRect, emitIme: true)
                 return effects
             }
 
@@ -894,11 +1056,11 @@ public enum LayerShellTextInput {
             switch prev {
             case .outside:
                 return .none
-            case .enteredDisabled:
-                state = .outside(desired: .disabled)
+            case .enteredDisabled(let purpose):
+                state = .outside(desired: .disabled, purpose: purpose)
                 return .none
-            case .enteredEnabled(let sentRect, _, _, _):
-                state = .outside(desired: .enabled(cursorRect: sentRect))
+            case .enteredEnabled(let sentRect, let sentPurpose, _, _, _):
+                state = .outside(desired: .enabled(cursorRect: sentRect), purpose: sentPurpose)
                 var effects = Effects<Effect>.two(.disable, .commit)
                 effects.push(.ime(.disabled))
                 return effects
@@ -908,11 +1070,12 @@ public enum LayerShellTextInput {
             return .none
 
         case .preedit(let rawText, let cursorBegin, let cursorEnd):
-            if case .enteredEnabled(let sentRect, _, let pendingCommit, let composing) = state {
+            if case .enteredEnabled(let sentRect, let sentPurpose, _, let pendingCommit, let composing) = state {
                 let text = rawText ?? ""
                 let cursor = validatePreeditCursor(text: text, cursorBegin: cursorBegin, cursorEnd: cursorEnd)
                 state = .enteredEnabled(
                     sentRect: sentRect,
+                    sentPurpose: sentPurpose,
                     pendingPreedit: Preedit(text: text, cursor: cursor),
                     pendingCommit: pendingCommit,
                     composing: composing
@@ -921,10 +1084,11 @@ public enum LayerShellTextInput {
             return .none
 
         case .commit(let rawText):
-            if case .enteredEnabled(let sentRect, let pendingPreedit, _, let composing) = state {
+            if case .enteredEnabled(let sentRect, let sentPurpose, let pendingPreedit, _, let composing) = state {
                 let filtered = rawText.flatMap { $0.isEmpty ? nil : $0 }
                 state = .enteredEnabled(
                     sentRect: sentRect,
+                    sentPurpose: sentPurpose,
                     pendingPreedit: pendingPreedit,
                     pendingCommit: filtered,
                     composing: composing
@@ -933,7 +1097,7 @@ public enum LayerShellTextInput {
             return .none
 
         case .done:
-            guard case .enteredEnabled(let sentRect, let rawPreedit, let commit, let wasComposing) = state else {
+            guard case .enteredEnabled(let sentRect, let sentPurpose, let rawPreedit, let commit, let wasComposing) = state else {
                 return .none
             }
             let preedit = rawPreedit.flatMap { $0.text.isEmpty ? nil : $0 }
@@ -957,6 +1121,7 @@ public enum LayerShellTextInput {
             }
             state = .enteredEnabled(
                 sentRect: sentRect,
+                sentPurpose: sentPurpose,
                 pendingPreedit: nil,
                 pendingCommit: nil,
                 composing: nowComposing
@@ -966,7 +1131,8 @@ public enum LayerShellTextInput {
         case .sync(let sync):
             let rect = sync.cursorArea.map(CursorRect.fromLogical)
             switch state {
-            case .outside(var desired):
+            case .outside(var desired, var purpose):
+                if let p = sync.setPurpose { purpose = p }
                 if sync.setAllowed == false {
                     desired = .disabled
                 } else if sync.setAllowed == true {
@@ -974,56 +1140,85 @@ public enum LayerShellTextInput {
                 } else if case .enabled = desired, let r = rect {
                     desired = .enabled(cursorRect: r)
                 }
-                state = .outside(desired: desired)
+                state = .outside(desired: desired, purpose: purpose)
                 return .none
 
-            case .enteredDisabled:
+            case .enteredDisabled(var purpose):
+                if let p = sync.setPurpose { purpose = p }
                 if sync.setAllowed == true {
-                    state = .enteredEnabled(sentRect: rect, pendingPreedit: nil, pendingCommit: nil, composing: false)
+                    state = .enteredEnabled(
+                        sentRect: rect,
+                        sentPurpose: purpose,
+                        pendingPreedit: nil,
+                        pendingCommit: nil,
+                        composing: false
+                    )
                     var effects = Effects<Effect>.none
-                    pushEnable(&effects, rect: rect, emitIme: true)
+                    pushEnable(&effects, purpose: purpose, rect: rect, emitIme: true)
                     return effects
                 }
+                state = .enteredDisabled(purpose: purpose)
                 return .none
 
-            case .enteredEnabled(let sentRect, let pendingPreedit, let pendingCommit, let composing):
+            case .enteredEnabled(let sentRect, let sentPurpose, let pendingPreedit, let pendingCommit, let composing):
+                let nextPurpose = sync.setPurpose ?? sentPurpose
                 if sync.setAllowed == false {
-                    state = .enteredDisabled
+                    state = .enteredDisabled(purpose: nextPurpose)
                     var effects = Effects<Effect>.two(.disable, .commit)
                     effects.push(.ime(.disabled))
                     return effects
                 } else if sync.cancel || sync.setAllowed == true {
                     let nextRect = rect ?? sentRect
-                    state = .enteredEnabled(sentRect: nextRect, pendingPreedit: nil, pendingCommit: nil, composing: false)
-                    var effects = Effects<Effect>.two(.disable, .commit)
-                    pushEnable(&effects, rect: nextRect, emitIme: false)
-                    return effects
-                } else if let r = rect, sentRect != r {
                     state = .enteredEnabled(
-                        sentRect: r,
-                        pendingPreedit: pendingPreedit,
-                        pendingCommit: pendingCommit,
-                        composing: composing
+                        sentRect: nextRect,
+                        sentPurpose: nextPurpose,
+                        pendingPreedit: nil,
+                        pendingCommit: nil,
+                        composing: false
                     )
-                    return .two(.setCursorRectangle(r), .commit)
+                    var effects = Effects<Effect>.two(.disable, .commit)
+                    pushEnable(&effects, purpose: nextPurpose, rect: nextRect, emitIme: false)
+                    return effects
+                } else {
+                    var effects = Effects<Effect>.none
+                    var updatedPurpose = sentPurpose
+                    var updatedRect = sentRect
+                    if nextPurpose != sentPurpose {
+                        updatedPurpose = nextPurpose
+                        effects.push(.setContentType(nextPurpose))
+                    }
+                    if let r = rect, sentRect != r {
+                        updatedRect = r
+                        effects.push(.setCursorRectangle(r))
+                    }
+                    if !effects.isEmpty {
+                        effects.push(.commit)
+                        state = .enteredEnabled(
+                            sentRect: updatedRect,
+                            sentPurpose: updatedPurpose,
+                            pendingPreedit: pendingPreedit,
+                            pendingCommit: pendingCommit,
+                            composing: composing
+                        )
+                    }
+                    return effects
                 }
-                return .none
             }
 
         case .drain:
             switch state {
-            case .outside:
-                state = .outside(desired: .disabled)
+            case .outside(_, let purpose):
+                state = .outside(desired: .disabled, purpose: purpose)
                 return .none
             case .enteredDisabled:
                 return .none
-            case .enteredEnabled:
-                state = .enteredDisabled
+            case .enteredEnabled(_, let sentPurpose, _, _, _):
+                state = .enteredDisabled(purpose: sentPurpose)
                 return .two(.disable, .commit)
             }
 
         case .gone:
-            state = .outside(desired: .disabled)
+            state = .initial
             return .none
         }
     }
@@ -1519,6 +1714,22 @@ public enum LayerShellWatchLoop {
                 return
             }
         }
+    }
+
+    /// Tears down a foreign-display Wayland watch by signalling stop and joining the reader thread
+    /// unconditionally (skipping only if called from the reader thread itself), so a foreign
+    /// `wl_display*` is never disconnected while the reader thread is still polling it
+    /// (`platform/wayland/drop/watch.rs::WaylandWatch::drop`, `5a3d1d898`).
+    @discardableResult
+    public static func shutdownForeignDisplayWatch(
+        isSelfThread: Bool,
+        markStoppedAndWake: () -> Void,
+        joinReader: () -> Void
+    ) -> Bool {
+        markStoppedAndWake()
+        guard !isSelfThread else { return false }
+        joinReader()
+        return true
     }
 }
 

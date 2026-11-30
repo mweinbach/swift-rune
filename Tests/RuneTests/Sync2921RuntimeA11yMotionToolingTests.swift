@@ -1113,7 +1113,7 @@ struct Sync2921ToolingWave1BTests {
             "--at", "0.2",
             "--scale", "1",
             "--trace", tracePath,
-            "--script", #"[{"t":0.01,"type":"click","key":"open-btn","hold":0.01},{"t":0.08,"type":"file-dialog","paths":["/tmp/x.txt","/tmp/y.txt"]},{"t":0.12,"type":"move","key":"root","wait_s":1e15}]"#,
+            "--script", #"[{"t":0.01,"type":"click","key":"open-btn","hold":0.01},{"t":0.08,"type":"file-dialog","paths":["/tmp/x.txt","/tmp/y.txt"]},{"t":0.12,"type":"move","key":"root","wait_s":86400}]"#,
         ])
         args.forceCPU = true
         _ = try HeadlessRunner.run(scriptApp, args: args)

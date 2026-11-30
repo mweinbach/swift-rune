@@ -82,7 +82,7 @@ internal struct SliderBinding: Sendable {
         return Float(snapped).clamped(to: min...max)
     }
 
-    func fromFrac(_ frac: Float) -> Float {
+    func valueFromFrac(_ frac: Float) -> Float {
         let f = Double(frac.clamped(to: 0.0...1.0))
         return snap(min64 + f * span64)
     }
@@ -94,7 +94,7 @@ internal struct SliderBinding: Sendable {
         return snap(Double(current) + Double(delta) * kbdStep)
     }
 
-    func fromA11y(_ current: Float, target: Double) -> Float {
+    func valueFromA11y(_ current: Float, target: Double) -> Float {
         guard target.isFinite else { return current }
         return snap(target)
     }
@@ -114,7 +114,7 @@ internal func handleSliderDrag(
     let travel = max(0.0, w - b.knob)
     func toValue(_ lx: Float) -> Float {
         let frac: Float = travel > 0.0 ? ((lx - b.knob * 0.5) / travel).clamped(to: 0.0...1.0) : 0.0
-        return b.fromFrac(frac)
+        return b.valueFromFrac(frac)
     }
     func grabOffset(_ preValue: Float) -> Float {
         let knobCenter = b.knob * 0.5 + b.frac(preValue) * travel
@@ -347,7 +347,7 @@ public struct Slider<State> {
                         handler(&s, next, true, &tx)
                     }
                     .onSetValue { s, target, tx in
-                        let next = b.fromA11y(live.value, target: target)
+                        let next = b.valueFromA11y(live.value, target: target)
                         live.value = next
                         handler(&s, next, true, &tx)
                     }

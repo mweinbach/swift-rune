@@ -9,6 +9,31 @@ internal enum PaintBands {
     /// Minimum hole width and height (device pixels) before splitting into 4 bands pays.
     static let minHole: Float = 96.0
 
+    /// Pushes the outer shadow `inst` of an opaque box at `casterRel` (`[x - inst.rect.x, y -
+    /// inst.rect.y, w, h]` in device px) with corner `radii` (negative for Apple continuous corners).
+    /// Taking the relative offset directly keeps band `uv`s position-invariant across f32 binades (`59471bc8e`).
+    static func pushShadowRel(
+        into instances: inout [RenderInstance],
+        marks: inout [UInt32],
+        inst: RenderInstance,
+        casterRel: SIMD4<Float>,
+        radii: SIMD4<Float>
+    ) {
+        let e = max(
+            max(cornerExtent(radii.x), cornerExtent(radii.y)),
+            max(cornerExtent(radii.z), cornerExtent(radii.w))
+        ) + 1.0
+        let x = casterRel.x
+        let y = casterRel.y
+        push(
+            into: &instances,
+            marks: &marks,
+            inst: inst,
+            hole: SIMD4<Float>(x + e, y + e, x + casterRel.z - e, y + casterRel.w - e),
+            grow: inst.params.z * 3.0 + 1.0
+        )
+    }
+
     /// Pushes the outer shadow `inst` of an opaque box at `caster` (device px `[x, y, w, h]`)
     /// with corner `radii` (negative for Apple continuous corners).
     static func pushShadow(
@@ -18,18 +43,12 @@ internal enum PaintBands {
         caster: SIMD4<Float>,
         radii: SIMD4<Float>
     ) {
-        let e = max(
-            max(cornerExtent(radii.x), cornerExtent(radii.y)),
-            max(cornerExtent(radii.z), cornerExtent(radii.w))
-        ) + 1.0
-        let x = caster.x - inst.rect.x
-        let y = caster.y - inst.rect.y
-        push(
+        pushShadowRel(
             into: &instances,
             marks: &marks,
             inst: inst,
-            hole: SIMD4<Float>(x + e, y + e, x + caster.z - e, y + caster.w - e),
-            grow: inst.params.z * 3.0 + 1.0
+            casterRel: SIMD4<Float>(caster.x - inst.rect.x, caster.y - inst.rect.y, caster.z, caster.w),
+            radii: radii
         )
     }
 

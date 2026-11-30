@@ -55,7 +55,7 @@ extension Runtime {
     }
 
     internal func foldLaunchScroll(_ id: NodeId) {
-        guard let travel = scene.get(id, Props.TRAVEL) else { return }
+        guard let travel = scene.store.sample(id, Props.TRAVEL) ?? scene.get(id, Props.TRAVEL) else { return }
         launchScrollById[id]?.fold(at: travel)
     }
 
@@ -142,7 +142,8 @@ extension Runtime {
         }
         var carried = sum
         for (id, inner) in launches {
-            guard let travel = scene.get(id, Props.TRAVEL), var launch = launchScrollById[id] else { continue }
+            guard let travel = scene.store.sample(id, Props.TRAVEL) ?? scene.get(id, Props.TRAVEL),
+                  var launch = launchScrollById[id] else { continue }
             launch.last = Vec2(sum.x - inner.x, sum.y - inner.y)
             let fix = launch.correction(at: launch.last, travel: travel)
             carried.x -= fix.x

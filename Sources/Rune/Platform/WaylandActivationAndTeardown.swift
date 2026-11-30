@@ -355,12 +355,6 @@ public enum WaylandSerial {
         var order: UInt64
     }
 
-    private struct TouchPoint: Sendable, Equatable {
-        var surface: WaylandSurfaceId
-        var serial: UInt32
-        var order: UInt64
-    }
-
     private struct SeatSerials: Sendable, Equatable {
         var hasPointer = false
         var hasTouch = false
@@ -368,7 +362,6 @@ public enum WaylandSerial {
         var pointerFocus: WaylandSurfaceId?
         var keyboardFocus: WaylandSurfaceId?
         var pointerPress: PressEntry?
-        var touches: [Int32: TouchPoint] = [:]
         var lastTouchPress: PressEntry?
         var lastInput: InputEntry?
     }
@@ -494,7 +487,6 @@ public enum WaylandSerial {
                     effects.append(.getTouch(seat: seat))
                 } else if !touch && info.hasTouch {
                     info.hasTouch = false
-                    info.touches.removeAll()
                     info.lastTouchPress = nil
                     if info.lastInput?.kind == .touch {
                         info.lastInput = nil
@@ -539,10 +531,9 @@ public enum WaylandSerial {
                     )
                 }
                 seats[seat] = info
-            case .touchDown(let seat, let surface, let id, let serial):
+            case .touchDown(let seat, let surface, id: _, let serial):
                 let order = bumpOrder()
                 var info = seats[seat] ?? SeatSerials()
-                info.touches[id] = TouchPoint(surface: surface, serial: serial, order: order)
                 info.lastTouchPress = PressEntry(surface: surface, serial: serial, order: order)
                 info.lastInput = InputEntry(
                     surface: surface,
@@ -551,16 +542,10 @@ public enum WaylandSerial {
                     order: order
                 )
                 seats[seat] = info
-            case .touchUp(let seat, let id):
-                if var info = seats[seat] {
-                    info.touches.removeValue(forKey: id)
-                    seats[seat] = info
-                }
-            case .touchCancel(let seat):
-                if var info = seats[seat] {
-                    info.touches.removeAll()
-                    seats[seat] = info
-                }
+            case .touchUp, .touchCancel:
+                // Lifting or cancelling a finger keeps `lastTouchPress` for drag start without
+                // maintaining an unbounded per-touch-id map (`platform/wayland/serial.rs`, `5a3d1d898`).
+                break
             case .keyboardEnter(let seat, let surface):
                 var info = seats[seat] ?? SeatSerials()
                 info.keyboardFocus = surface

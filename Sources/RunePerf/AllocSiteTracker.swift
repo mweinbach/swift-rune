@@ -104,7 +104,7 @@ public final class AllocTracker: @unchecked Sendable {
     public static let defaultMaxFrames: Int = 28
 
     /// Registers a named memory section reporter included in every snapshot dump (`procwatch::alloc::sites::contribute`).
-    public static func contribute(_ name: String, report: @escaping @Sendable () -> String) {
+    public static func contribute(_ name: String, report: @escaping @Sendable () throws -> String) {
         shared.contribute(name, report: report)
     }
 
@@ -114,13 +114,14 @@ public final class AllocTracker: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let sectionsLock = NSLock()
     private let intervalBytes: Int
     private let maxSites: Int
     private let maxFrames: Int
 
     private var sites: [UInt64: AllocSite] = [:]
     private var livePointers: [UInt64: LiveRecord] = [:]
-    private var contributedSections: [(name: String, report: @Sendable () -> String)] = []
+    private var contributedSections: [(name: String, report: @Sendable () throws -> String)] = []
     private var countdownBytes: Int
     private var droppedCount: UInt64 = 0
     private var totalLiveBytes: Int64 = 0
@@ -240,10 +241,59 @@ public final class AllocTracker: @unchecked Sendable {
     }
 
     /// Registers a named memory section reporter included in snapshot dumps (`procwatch::alloc::sites::contribute`).
-    public func contribute(_ name: String, report: @escaping @Sendable () -> String) {
-        lock.lock()
+    public func contribute(_ name: String, report: @escaping @Sendable () throws -> String) {
+        sectionsLock.lock()
         contributedSections.append((name: name, report: report))
-        lock.unlock()
+        sectionsLock.unlock()
+    }
+
+    /// Names of contributed sections currently queued, in registration order.
+    internal var contributedSectionNames: [String] {
+        sectionsLock.lock()
+        defer { sectionsLock.unlock() }
+        return contributedSections.map(\.name)
+    }
+
+    /// Runs every contributed section once outside the section lock (`procwatch::alloc::sites::run_sections`).
+    ///
+    /// Taken out of the table before running and restored in `defer` ahead of anything contributed
+    /// while the dump ran: a section that throws leaves subsequent sections and the table intact,
+    /// and a section that calls `contribute` queues its addition for the next dump without
+    /// deadlocking or extending the current pass.
+    internal func runContributedSections() -> [AllocSiteSection] {
+        sectionsLock.lock()
+        var taken = contributedSections
+        contributedSections.removeAll(keepingCapacity: true)
+        sectionsLock.unlock()
+
+        defer {
+            sectionsLock.lock()
+            let added = contributedSections
+            taken.append(contentsOf: added)
+            contributedSections = taken
+            sectionsLock.unlock()
+        }
+
+        var resolved: [AllocSiteSection] = []
+        resolved.reserveCapacity(taken.count)
+        for entry in taken {
+            let text: String
+            do {
+                text = try entry.report()
+            } catch {
+                text = "(panicked)\n"
+            }
+            resolved.append(AllocSiteSection(name: entry.name, report: text))
+        }
+        return resolved
+    }
+
+    /// Appends every contributed section into `out` under `section <name>` (`sites.rs::run_sections`).
+    internal func formatContributedSections(into out: inout String) {
+        for section in runContributedSections() {
+            out += "section \(section.name)\n"
+            out += section.report
+        }
     }
 
     /// Returns a snapshot of the top `limit` allocation sites sorted by descending live bytes (then sampled bytes).
@@ -261,15 +311,12 @@ public final class AllocTracker: @unchecked Sendable {
                 return lhs.hash < rhs.hash
             }
         let limited = Array(activeSites.prefix(max(0, limit)))
-        let reporters = contributedSections
         let bytes = totalLiveBytes
         let blocks = totalLiveBlocks
         let dropped = droppedCount
         lock.unlock()
 
-        let resolvedSections = reporters.map { entry in
-            AllocSiteSection(name: entry.name, report: entry.report())
-        }
+        let resolvedSections = runContributedSections()
         return AllocSiteSnapshot(
             intervalBytes: intervalBytes,
             droppedCount: dropped,
@@ -285,12 +332,15 @@ public final class AllocTracker: @unchecked Sendable {
         lock.lock()
         sites.removeAll()
         livePointers.removeAll()
-        contributedSections.removeAll()
         countdownBytes = intervalBytes
         droppedCount = 0
         totalLiveBytes = 0
         totalLiveBlocks = 0
         lock.unlock()
+
+        sectionsLock.lock()
+        contributedSections.removeAll()
+        sectionsLock.unlock()
     }
 }
 

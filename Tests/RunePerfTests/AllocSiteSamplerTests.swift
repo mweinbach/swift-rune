@@ -239,4 +239,71 @@ struct AllocSiteSamplerTests {
         #expect(AllocSiteSampler.siteHash([0x10, 0x20]) != AllocSiteSampler.siteHash([0x20, 0x10]))
         #expect(MemoryLayout<AllocSiteSampler.LiveEntry>.stride == 3 * MemoryLayout<UInt>.stride)
     }
+
+    // MARK: - Contributed Sections Runner (crates/procwatch/src/alloc/sites_tests.rs, 86d58e50b)
+
+    @Test("a_panicking_section_leaves_the_ones_after_it_and_the_table_intact")
+    func aThrowingSectionLeavesTheOnesAfterItAndTheTableIntact() {
+        enum SectionError: Error { case boom }
+        let tracker = AllocTracker()
+        tracker.contribute("before") { "one\n" }
+        tracker.contribute("bad") { throw SectionError.boom }
+        tracker.contribute("after") { "three\n" }
+
+        var out = ""
+        tracker.formatContributedSections(into: &out)
+        #expect(out == "section before\none\nsection bad\n(panicked)\nsection after\nthree\n")
+        // The error doesn't cost the table its sections: the next dump has them all again.
+        #expect(tracker.contributedSectionNames == ["before", "bad", "after"])
+    }
+
+    @Test("a_section_that_contributes_another_does_not_deadlock_and_runs_it_on_the_next_dump")
+    func aSectionThatContributesAnotherDoesNotDeadlockAndRunsItOnTheNextDump() {
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func testAndSet() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                let prev = fired
+                fired = true
+                return prev
+            }
+        }
+        let tracker = AllocTracker()
+        let once = OnceFlag()
+        tracker.contribute("first") {
+            if !once.testAndSet() {
+                tracker.contribute("added") { "added\n" }
+            }
+            return "first\n"
+        }
+        tracker.contribute("second") { "second\n" }
+
+        var out1 = ""
+        tracker.formatContributedSections(into: &out1)
+        #expect(out1 == "section first\nfirst\nsection second\nsecond\n")
+
+        var out2 = ""
+        tracker.formatContributedSections(into: &out2)
+        #expect(out2 == "section first\nfirst\nsection second\nsecond\nsection added\nadded\n")
+        #expect(tracker.contributedSectionNames == ["first", "second", "added"])
+    }
+
+    @Test("a_section_that_contributes_every_time_finishes_its_dump")
+    func aSectionThatContributesEveryTimeFinishesItsDump() {
+        let tracker = AllocTracker()
+        tracker.contribute("always") {
+            tracker.contribute("again") { "again\n" }
+            return "always\n"
+        }
+
+        var out1 = ""
+        tracker.formatContributedSections(into: &out1)
+        #expect(out1 == "section always\nalways\n")
+
+        var out2 = ""
+        tracker.formatContributedSections(into: &out2)
+        #expect(out2 == "section always\nalways\nsection again\nagain\n")
+    }
 }

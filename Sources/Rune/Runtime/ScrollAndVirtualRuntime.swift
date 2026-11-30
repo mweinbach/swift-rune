@@ -1,6 +1,23 @@
 import Foundation
 import RuneMotion
 
+/// Once-logged diagnostic guard for virtual-stack configuration fallbacks (`4d1640158`).
+internal enum VirtualStackDiagnostics {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var warnedSites: Set<String> = []
+
+    static func warnOnce(site: String, message: String) {
+        let inserted = lock.withLock { warnedSites.insert(site).inserted }
+        if inserted {
+            RuneStandardIO.error("rune: \(message)\n")
+        }
+    }
+
+    static func resetForTesting() {
+        lock.withLock { warnedSites.removeAll() }
+    }
+}
+
 // MARK: - Increment 4 Runtime Support (TxCommit, ScrollRequests, Sticky, VirtualRows/VirtualFill, Growth)
 
 extension Runtime {
@@ -251,6 +268,8 @@ extension Runtime {
         tx.scaleValue = pixelScale
         tx.windowVisibleValue = liveVisible
         tx.windowMaximizedValue = cxSettings.isMaximized
+        tx.pointerModeValue = sync2921.pointerLock.appliedMode
+        tx.rawPointerBuffer = sync2921.pointerLock.shareRawIfNonEmpty()
         tx.dragPathsValue = sync2921.activeDragPaths
         tx.dragModsValue = sync2921.activeDragMods
         tx.dragOperationsValue = sync2921.activeDragOperations
@@ -539,8 +558,21 @@ extension Runtime {
             count = el.children.count
             var childKeys: [String] = []
             childKeys.reserveCapacity(count)
+            var hadUnkeyed = false
             for (idx, child) in el.children.enumerated() {
-                childKeys.append(child.storageKeyId ?? "__vrow_\(idx)")
+                if let key = child.storageKeyId {
+                    childKeys.append(key)
+                } else {
+                    hadUnkeyed = true
+                    childKeys.append("__unkeyed_\(idx)")
+                }
+            }
+            if hadUnkeyed {
+                let message = "virtual stack at \"\(path)\" has unkeyed row children; give virtual rows stable keys"
+                if !ctx.warnings.contains(message) {
+                    ctx.warnings.append(message)
+                }
+                VirtualStackDiagnostics.warnOnce(site: "unkeyed-virtual:\(path)", message: message)
             }
             vState.replaceRowPlaces(virtualRowPlaces(childKeys, previous: vState.rowPlaces, listPath: path, warnings: &ctx.warnings))
             keys = vState.lastKeys
@@ -549,8 +581,16 @@ extension Runtime {
 
         vState.measuredByKey.prepareOffsets(estimated: est, gap: vState.gap)
         let (prefix, total) = vState.computeOffsets(estimated: est)
+        let hasScroll = nextScrollPath != nil
+        if !hasScroll {
+            let message = "virtual stack at \"\(path)\" is not inside a scroll viewport; wrap it in .scroll(..) or set scrollY = true"
+            if !ctx.warnings.contains(message) {
+                ctx.warnings.append(message)
+            }
+            VirtualStackDiagnostics.warnOnce(site: "missing-scroll:\(path)", message: message)
+        }
         let vpPath = nextScrollPath ?? path
-        let oldVpH = scrollViewportSizes[vpPath]?.y
+        let oldVpH = hasScroll ? scrollViewportSizes[vpPath]?.y : nil
         let oldRootH = flatNodes.first?.targetRect.height
         let vpH: Float
         if let oldVpH {

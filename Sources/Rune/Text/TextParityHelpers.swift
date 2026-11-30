@@ -770,12 +770,14 @@ public enum IconSwapRegistry {
     }
 
     public static func iconCoverageAt(icon: SVGIcon, pixelSize: Int) -> [UInt8] {
+        guard pixelSize > 0, pixelSize <= GaneshIcon.maxIconPx else { return [] }
         let (resolved, _) = resolvedIcon(for: icon)
-        return GlyphAtlas.rasterizeIconBitmap(resolved, pixelSize: max(1, pixelSize))
+        return GlyphAtlas.rasterizeIconBitmap(resolved, pixelSize: pixelSize)
     }
 
     public static func iconCoveragePlaced(icon: SVGIcon, pixelSize: Int, origin: SIMD2<Float>) -> [UInt8] {
+        guard pixelSize > 0, pixelSize <= GaneshIcon.maxIconPx else { return [] }
         let (resolved, _) = resolvedIcon(for: icon)
-        return GaneshIcon.coverageAt(resolved, pixelSize: max(1, pixelSize), origin: GPoint(x: origin.x, y: origin.y))
+        return GaneshIcon.coverageAt(resolved, pixelSize: pixelSize, origin: GPoint(x: origin.x, y: origin.y))
     }
 }

@@ -670,5 +670,122 @@ struct RuneNotifyTests {
             #expect(seen == UserNotificationsBackend.authorizationOptions(sound: false).rawValue)
         }
     }
+
+    @Test("a_handler_that_installs_another_completes_and_installs_it (UserNotificationsBackend)")
+    func userNotificationsReentrantOnClickReplacementCompletes() {
+        let fakeClass: AnyClass = {
+            if let existing = objc_getClass("RuneMacFakeReentrantNotificationResponse") as? AnyClass {
+                return existing
+            }
+            let cls: AnyClass = objc_allocateClassPair(NSObject.self, "RuneMacFakeReentrantNotificationResponse", 0)!
+            let selfImp: @convention(c) (AnyObject, Selector) -> AnyObject = { obj, _ in obj }
+            let idImp: @convention(c) (AnyObject, Selector) -> AnyObject = { _, _ in "n-reentrant" as NSString }
+            let infoImp: @convention(c) (AnyObject, Selector) -> AnyObject = { _, _ in NSDictionary() }
+            let actionImp: @convention(c) (AnyObject, Selector) -> AnyObject = { _, _ in
+                "com.apple.UNNotificationDefaultActionIdentifier" as NSString
+            }
+            class_addMethod(cls, NSSelectorFromString("notification"), unsafeBitCast(selfImp, to: IMP.self), "@@:")
+            class_addMethod(cls, NSSelectorFromString("request"), unsafeBitCast(selfImp, to: IMP.self), "@@:")
+            class_addMethod(cls, NSSelectorFromString("content"), unsafeBitCast(selfImp, to: IMP.self), "@@:")
+            class_addMethod(cls, NSSelectorFromString("identifier"), unsafeBitCast(idImp, to: IMP.self), "@@:")
+            class_addMethod(cls, NSSelectorFromString("userInfo"), unsafeBitCast(infoImp, to: IMP.self), "@@:")
+            class_addMethod(cls, NSSelectorFromString("actionIdentifier"), unsafeBitCast(actionImp, to: IMP.self), "@@:")
+            objc_registerClassPair(cls)
+            return cls
+        }()
+
+        let backend = UserNotificationsBackend()
+        let seen = NotifyLock(initialState: [String]())
+        backend.setClickHandler { _ in
+            backend.setClickHandler { click in
+                seen.withLock { $0.append(click.id) }
+            }
+        }
+        defer { backend.setClickHandler(nil) }
+
+        let responseObject: NSObject = (fakeClass as! NSObject.Type).init()
+        let centerObject = NSObject()
+        let fakeResponse = Unmanaged<UNNotificationResponse>.fromOpaque(
+            Unmanaged.passUnretained(responseObject).toOpaque()
+        ).takeUnretainedValue()
+        let fakeCenter = Unmanaged<UNUserNotificationCenter>.fromOpaque(
+            Unmanaged.passUnretained(centerObject).toOpaque()
+        ).takeUnretainedValue()
+
+        let firstDone = NotifyLock(initialState: false)
+        backend.userNotificationCenter(fakeCenter, didReceive: fakeResponse) {
+            firstDone.withLock { $0 = true }
+        }
+        #expect(firstDone.withLock { $0 })
+        #expect(seen.withLock { $0 }.isEmpty)
+
+        let secondDone = NotifyLock(initialState: false)
+        backend.userNotificationCenter(fakeCenter, didReceive: fakeResponse) {
+            secondDone.withLock { $0 = true }
+        }
+        #expect(secondDone.withLock { $0 })
+        #expect(seen.withLock { $0 } == ["n-reentrant"])
+    }
     #endif
+
+    @Test("a_handler_that_installs_another_completes_and_installs_it")
+    func aHandlerThatInstallsAnotherCompletesAndInstallsIt() {
+        let mock = MockNotificationBackend()
+        let service = NotificationService(backend: mock)
+        let seen = NotifyLock(initialState: [String]())
+
+        service.onClick { _ in
+            service.onClick { click in
+                seen.withLock { $0.append(click.id) }
+            }
+        }
+
+        _ = mock.simulateClick(notificationId: "n-1")
+        #expect(seen.withLock { $0 }.isEmpty)
+
+        _ = mock.simulateClick(notificationId: "n-2")
+        #expect(seen.withLock { $0 } == ["n-2"])
+    }
+
+    @Test("bounded_category_store_caps_at_64_and_evicts_oldest")
+    func boundedCategoryStoreCapsAt64AndEvictsOldest() {
+        let store = BoundedCategoryStore<String>(limit: BoundedCategoryStore<String>.defaultLimit)
+        #expect(BoundedCategoryStore<String>.defaultLimit == 64)
+
+        var appliedCounts: [Int] = []
+        for i in 0..<64 {
+            let inserted = store.registerIfNeeded(
+                id: "cat-\(i)",
+                make: { "val-\(i)" },
+                apply: { appliedCounts.append($0.count) }
+            )
+            #expect(inserted)
+        }
+        #expect(store.count == 64)
+        #expect(appliedCounts.last == 64)
+
+        // Duplicate registration is a no-op and does not invoke apply or evict.
+        let dup = store.registerIfNeeded(
+            id: "cat-10",
+            make: { "dup" },
+            apply: { _ in Issue.record("Duplicate category should not re-apply") }
+        )
+        #expect(!dup)
+        #expect(store.count == 64)
+
+        // Adding a 65th evicts the oldest ("cat-0") and retains 64 items ending in "cat-64".
+        let inserted65 = store.registerIfNeeded(
+            id: "cat-64",
+            make: { "val-64" },
+            apply: { all in
+                #expect(all.count == 64)
+                #expect(all.first == "val-1")
+                #expect(all.last == "val-64")
+            }
+        )
+        #expect(inserted65)
+        #expect(store.ids.first == "cat-1")
+        #expect(store.ids.last == "cat-64")
+        #expect(store.count == 64)
+    }
 }

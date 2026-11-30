@@ -74,6 +74,8 @@ public struct ViewDefaults: Sendable, Equatable {
     public var help: HelpLook?
     public var pressCursor: Cursor?
     public var webFocus: Bool = false
+    /// Window-wide Return activation opt-in (`Cx::press_on_return`).
+    public var pressOnReturn: Bool = false
     public var forceFocusRings: Bool = false
 
     public init(
@@ -82,6 +84,7 @@ public struct ViewDefaults: Sendable, Equatable {
         help: HelpLook? = nil,
         pressCursor: Cursor? = nil,
         webFocus: Bool = false,
+        pressOnReturn: Bool = false,
         forceFocusRings: Bool = false
     ) {
         self.foreground = foreground
@@ -89,6 +92,7 @@ public struct ViewDefaults: Sendable, Equatable {
         self.help = help
         self.pressCursor = pressCursor
         self.webFocus = webFocus
+        self.pressOnReturn = pressOnReturn
         self.forceFocusRings = forceFocusRings
     }
 }
@@ -191,6 +195,7 @@ struct CxEnvironmentState {
     var keyboardInset: Float = 0.0
     var primaryPointer: PrimaryPointer = .hover
     var pointerLocked: Bool = false
+    var pointerMode: PointerMode = .free
     var isMaximized: Bool = false
     var isFullScreen: Bool = false
     var windowBackdrop: WindowBackdrop = .none
@@ -243,6 +248,7 @@ struct RuntimeShellSettings {
     var keyboardInset: Float = 0.0
     var primaryPointer: PrimaryPointer = .hover
     var pointerLocked: Bool = false
+    var pointerMode: PointerMode = .free
     var isMaximized: Bool = false
     var isFullScreen: Bool = false
     var windowBackdrop: WindowBackdrop = .none
@@ -417,6 +423,13 @@ extension Cx {
         envState.defaults.webFocus = true
     }
 
+    /// Unmodified Return activates any focused focusable control with `onPress` / `onClick`
+    /// window-wide, without enabling `webFocus()`'s click-to-focus or Tab-stop changes
+    /// (`Cx::press_on_return`).
+    public mutating func pressOnReturn() {
+        envState.defaults.pressOnReturn = true
+    }
+
     /// Sets the custom titlebar height in window points (`Cx::titlebar_height`).
     public mutating func titlebarHeight(_ points: Float) {
         envState.titlebar.height = max(1.0, points)
@@ -572,6 +585,11 @@ extension Cx {
     /// Whether pointer lock is currently active (`Cx::pointer_locked`).
     public func pointerLocked() -> Bool {
         envState.pointerLocked
+    }
+
+    /// Platform-applied programmatic pointer mode (`Cx::pointer_mode`, `#2924`).
+    public var pointerMode: PointerMode {
+        envState.pointerMode
     }
 
     /// Ordered BCP-47 system preferred languages (`Cx::system_languages`).

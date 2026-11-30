@@ -190,18 +190,137 @@ extension Runtime {
     }
 }
 
-// MARK: - Declarative Pointer Lock (`crates/rune/src/runtime/input/pointer_lock.rs`)
+// MARK: - Unified Pointer Lock & Programmatic Pointer Mode (`crates/rune/src/runtime/input/pointer_lock.rs`)
 
 extension Runtime {
-    /// Whether pointer lock is currently held (`Cx.pointerLocked`).
+    /// Whether declarative pointer lock is currently held (`Cx.pointerLocked`).
     public var isPointerLocked: Bool {
         sync2921.pointerLock.isLocked
     }
 
+    /// Platform-applied programmatic pointer mode (`Runtime::pointer_mode`, `#2924`).
+    public var pointerMode: PointerMode {
+        sync2921.pointerLock.appliedMode
+    }
+
+    /// Programmatic pointer mode last requested via `Tx.setPointerMode(_:)`.
+    public var requestedPointerMode: PointerMode {
+        sync2921.pointerLock.requestedMode
+    }
+
+    /// Whether the OS cursor should be hidden by declarative lock or programmatic pointer mode.
+    public var hidesCursor: Bool {
+        sync2921.pointerLock.hidesCursor
+    }
+
+    /// Whether raw relative pointer motion deltas should be delivered to `pointerMotion(dx:dy:at:)`.
+    public var wantsRawPointerMotion: Bool {
+        sync2921.pointerLock.wantsRawMotion
+    }
+
+    /// Whether programmatic `.locked` mode is diverting mouse buttons and cursor moves from elements.
+    public var divertsPointerInput: Bool {
+        sync2921.pointerLock.divertsPointerInput
+    }
+
+    /// Whether cursor coordinates are frozen (either declarative lock or programmatic `.locked`).
+    internal var pointerPositionLocked: Bool {
+        sync2921.pointerLock.isLocked || sync2921.pointerLock.divertsPointerInput
+    }
+
     /// Configures whether the host platform supports pointer lock and whether grants are async (web).
     public func configurePointerLock(supported: Bool, asyncGrant: Bool = false) {
-        sync2921.pointerLock.supported = supported
-        sync2921.pointerLock.asyncGrant = asyncGrant
+        let policy: PointerLockPolicy
+        if !supported {
+            policy = .unsupported
+        } else {
+            policy = asyncGrant ? .async : .immediate
+        }
+        setPointerLockPolicy(policy)
+    }
+
+    /// Sets the host pointer-lock grant policy (`.immediate`, `.async`, or `.unsupported`).
+    public func setPointerLockPolicy(_ policy: PointerLockPolicy, at now: Double? = nil) {
+        if sync2921.pointerLock.setPolicy(policy) {
+            cxSettings.pointerLocked = sync2921.pointerLock.isLocked
+            cxSettings.pointerMode = sync2921.pointerLock.appliedMode
+            dirtyCommit(at: now ?? currentTime)
+        }
+    }
+
+    /// Updates the requested programmatic pointer mode (idempotent when unchanged).
+    public func setPointerMode(_ mode: PointerMode, at now: Double? = nil) {
+        if sync2921.pointerLock.setProgrammatic(mode) {
+            cxSettings.pointerMode = sync2921.pointerLock.appliedMode
+            dirtyCommit(at: now ?? currentTime)
+        }
+    }
+
+    /// Updates window focus for programmatic pointer mode (releases on blur, re-arms on return).
+    @discardableResult
+    public func syncPointerFocus(_ focused: Bool, at now: Double? = nil) -> Bool {
+        if sync2921.pointerLock.setWindowFocused(focused) {
+            cxSettings.pointerMode = sync2921.pointerLock.appliedMode
+            dirtyCommit(at: now ?? currentTime)
+            return true
+        }
+        return false
+    }
+
+    /// Reports the OS-applied programmatic pointer mode back from the desktop window host.
+    /// Marks the view dirty when the applied mode changed and clears active element press/drag/hover
+    /// when entering programmatic `.locked` input diversion.
+    public func reportAppliedPointerMode(_ applied: PointerMode, at now: Double? = nil) {
+        let t = now ?? currentTime
+        let divertedBefore = divertsPointerInput
+        if sync2921.pointerLock.reportApplied(applied) {
+            cxSettings.pointerMode = sync2921.pointerLock.appliedMode
+            dirtyCommit(at: t)
+        }
+        if !divertedBefore && divertsPointerInput {
+            _ = cancelActiveDrag(at: nil, time: t)
+            cancelActiveEdgeDrag(at: t)
+            pressedPath = nil
+            pressedKey = nil
+            pressedLink = nil
+            primaryPointerHeld = false
+            secondaryPointerHeld = false
+            pressedTint = nil
+            inputMachines.secondaryCapture = .up
+            hoveredPath = nil
+            hoveredKey = nil
+            hoveredCallbackPaths = []
+            hoveredLink = nil
+            sync2921.hoveredLinkPath = nil
+            sync2921.hoveredLinkId = nil
+            sync2921.hoveredLinkRect = nil
+        }
+    }
+
+    /// Unified effective grab and active programmatic mode for desktop window hosts.
+    public func pointerGrabDesire(focused: Bool) -> PointerDesire {
+        _ = syncPointerLock(at: currentTime)
+        _ = sync2921.pointerLock.takeEffect()
+        return sync2921.pointerLock.desire(focused: focused)
+    }
+
+    /// Records a mouse button event into the raw pointer button stream while programmatic mode is
+    /// taken. Returns `true` when the button event must be diverted from elements (programmatic `.locked`).
+    @discardableResult
+    public func recordRawPointerButton(_ button: PointerButton, pressed: Bool) -> Bool {
+        guard sync2921.pointerLock.isProgrammaticTaken else { return false }
+        sync2921.pointerLock.pushRawButton(button, pressed: pressed)
+        return sync2921.pointerLock.divertsPointerInput
+    }
+
+    /// Drains summed raw mouse motion in logical points recorded while programmatic pointer mode was taken.
+    public func takeRawPointerMotion() -> Vec2 {
+        sync2921.pointerLock.takeRawMotion()
+    }
+
+    /// Drains raw mouse button events recorded while programmatic pointer mode was taken, in arrival order.
+    public func takeRawPointerButtons() -> [PointerButtonEvent] {
+        sync2921.pointerLock.takeRawButtons()
     }
 
     /// Finds the topmost eligible mounted element asking for `El.pointerLock`.
@@ -282,9 +401,14 @@ extension Runtime {
         return sync2921.pointerLock.takeEffect()
     }
 
-    /// Delivers a relative mouse-motion delta `(dx, dy)` in logical points while pointer lock is held (`Runtime::pointer_motion`).
+    /// Delivers a relative mouse-motion delta `(dx, dy)` in logical points while declarative
+    /// pointer lock or programmatic pointer mode (grabbed or hidden) is active (`Runtime::pointer_motion`).
     public func pointerMotion(dx: Float, dy: Float, at now: Double? = nil) {
-        guard sync2921.pointerLock.isLocked, dx.isFinite, dy.isFinite, (dx != 0 || dy != 0) else { return }
+        guard dx.isFinite, dy.isFinite, (dx != 0 || dy != 0) else { return }
+        if sync2921.pointerLock.isProgrammaticTaken {
+            sync2921.pointerLock.pushRawMotion(dx: dx, dy: dy)
+        }
+        guard sync2921.pointerLock.isLocked else { return }
         let t = now ?? currentTime
         let targetIdx = sync2921.pointerLockTargetPath.flatMap { nodeByPath[$0] } ?? pointerLockTargetIndex()
         guard let idx = targetIdx,

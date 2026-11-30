@@ -930,6 +930,9 @@ extension TextEdit {
         })
         guard !isSecure && !cleanLabel.isEmpty else { return }
         syncRichInvariants()
+        // The pill replaces one range: extra carets would be left pointing into it (`46dfcd834`).
+        _ = clearExtraCarets()
+        breakHistoryGroup()
         let before = captureUndoBaseline()
         let lo = clampScalarBoundary(min(range.lowerBound, range.upperBound))
         let hi = clampScalarBoundary(max(range.lowerBound, range.upperBound))
@@ -2116,6 +2119,9 @@ extension TextEdit {
             }
         }
 
+        // The paste replaces one range at the primary caret: extra carets would be left
+        // pointing at text it never went into (`46dfcd834`).
+        _ = clearExtraCarets()
         breakHistoryGroup()
         let before = captureUndoBaseline()
         let covered = coverPills(selectedUTF8Range.lowerBound, selectedUTF8Range.upperBound)

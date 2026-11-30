@@ -224,7 +224,7 @@ private final class WindowsGroupWake: @unchecked Sendable {
             let wake = Unmanaged<WindowsGroupWake>.fromOpaque(context).takeUnretainedValue()
             MainActor.assumeIsolated {
                 if event != RuneWinSessionCancelled, QuitLifecycle.currentState == .running {
-                    QuitLifecycle.send(.start(ending: event == RuneWinSessionEnding, after: .exit))
+                    QuitLifecycle.send(.start(ending: event == RuneWinSessionEnding, after: .exit), reason: .sessionEnd)
                 }
                 wake.pendingSession.append(event)
                 if idle != 0 { wake.drainSession() }
@@ -358,7 +358,7 @@ enum DesktopWindowGroup {
                 for slot in slots.values { slot.session.cancelSessionQuit() }
                 return
             }
-            let effects = QuitLifecycle.send(.start(ending: event == RuneWinSessionEnding, after: .exit))
+            let effects = QuitLifecycle.send(.start(ending: event == RuneWinSessionEnding, after: .exit), reason: .sessionEnd)
             if effects.contains(.runHooks) {
                 for slot in slots.values { slot.session.runSessionQuitHook() }
                 QuitMarks.record("quit.hooks")

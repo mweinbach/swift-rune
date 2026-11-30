@@ -820,6 +820,8 @@ public struct TextEdit: Sendable, Equatable {
             anchor = snapped
         }
         secondaryCaretsStorage.removeAll()
+        // An app may have replaced `text` under the marks this snaps out of (`46dfcd834`).
+        syncRichInvariants()
         snapToPills()
         typingStyle = .inherited
         caretColumn = .free
@@ -832,6 +834,8 @@ public struct TextEdit: Sendable, Equatable {
         anchor = clampScalarBoundary(newAnchor)
         cursor = clampScalarBoundary(newFocus)
         secondaryCaretsStorage.removeAll()
+        // An app may have replaced `text` under the marks this snaps out of (`46dfcd834`).
+        syncRichInvariants()
         snapToPills()
         typingStyle = .inherited
         caretColumn = .free
@@ -2117,6 +2121,20 @@ public struct TextEdit: Sendable, Equatable {
             return text.isEmpty ? "" : Self.multilineSecureMask
         }
         return String(repeating: "•", count: text.unicodeScalars.count)
+    }
+
+    /// UTF-8 byte offset in `displayString` corresponding to `byte` in `text` (`TextEdit::display_index`, `46dfcd834`).
+    /// On a hidden single-line secure field, a mid-character byte floors to its scalar start before counting bullets.
+    public func displayIndex(forUTF8Offset byte: Int) -> Int {
+        if isSecure && !isRevealed {
+            if multiline {
+                return text.isEmpty ? 0 : Self.multilineSecureMask.utf8.count
+            }
+            let floored = clampScalarBoundary(byte)
+            let endIdx = text.utf8.index(text.utf8.startIndex, offsetBy: floored)
+            return text[..<endIdx].unicodeScalars.count * "•".utf8.count
+        }
+        return min(max(0, byte), text.utf8.count)
     }
 
     // MARK: - Grapheme & Word Boundary Helpers

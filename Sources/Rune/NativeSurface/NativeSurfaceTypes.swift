@@ -362,9 +362,10 @@ public struct ByteFrame: Sendable, Equatable {
     }
 
     /// Synthetic bars, gradient and one-pixel text-like strokes (`native_surface::synthetic`).
+    /// Clamps dimensions to even values in `2...16_384` without trapping (`3462ac124`).
     public static func synthetic(width: UInt32, height: UInt32, index: UInt64) -> ByteFrame {
-        precondition(width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0,
-                     "ByteFrame.synthetic requires non-zero even dimensions")
+        let clampedW = min(max(width, 2), 16_384) & ~1
+        let clampedH = min(max(height, 2), 16_384) & ~1
         let bars: [(UInt8, UInt8, UInt8)] = [
             (235, 128, 128),
             (210, 16, 146),
@@ -375,9 +376,8 @@ public struct ByteFrame: Sendable, Equatable {
             (41, 240, 110),
             (16, 128, 128),
         ]
-        let w = Int(width)
-        let h = Int(height)
-        let phase = UInt32(truncatingIfNeeded: index)
+        let w = Int(clampedW)
+        let h = Int(clampedH)
         var yPlane = Data(count: w * h)
         var uvPlane = Data(repeating: 128, count: (w * h) / 2)
         yPlane.withUnsafeMutableBytes { raw in
@@ -389,7 +389,7 @@ public struct ByteFrame: Sendable, Equatable {
                         val = bars[(x * 8) / w].0
                     } else if row < (2 * h) / 3 {
                         val = UInt8(16 + (x * 219) / w)
-                    } else if ((UInt32(x) &+ phase) % 8 == 0) || (row % 9 == 0) {
+                    } else if ((UInt64(x) &+ index) % 8 == 0) || (row % 9 == 0) {
                         val = 235
                     } else {
                         val = 16
@@ -410,8 +410,8 @@ public struct ByteFrame: Sendable, Equatable {
             }
         }
         return try! ByteFrame(
-            width: width,
-            height: height,
+            width: clampedW,
+            height: clampedH,
             format: .nv12Video,
             color: .bt709,
             planes: [yPlane, uvPlane]

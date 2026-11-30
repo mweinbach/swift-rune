@@ -23,6 +23,34 @@ public enum QuitResponse: String, Sendable, Hashable, Codable {
     case `defer`
 }
 
+/// Why the application was asked to quit or is quitting (`rune::QuitReason`, `#2926`).
+public enum QuitReason: String, Sendable, Equatable, Hashable, Codable {
+    /// Interactive user quit or app-initiated exit (⌘Q, Dock Quit, closing last main window, `Tx.quit`, etc.).
+    case user = "user"
+    /// The operating system is ending the login session, restarting, or shutting down.
+    case sessionEnd = "session_end"
+    /// The quit source could not be determined.
+    case unknown = "unknown"
+
+    /// Returns `true` when the operating system is ending the session, restarting, or shutting down.
+    public var isSessionEnd: Bool {
+        self == .sessionEnd
+    }
+
+    /// Combines an already-captured reason with a follow-up start or duplicate OS quit request:
+    /// concrete reasons never downgrade to `.unknown`, and `.sessionEnd` outranks `.user`.
+    public func merged(with next: QuitReason) -> QuitReason {
+        switch (self, next) {
+        case (.sessionEnd, _), (_, .sessionEnd):
+            return .sessionEnd
+        case (.user, _), (_, .user):
+            return .user
+        case (.unknown, .unknown):
+            return .unknown
+        }
+    }
+}
+
 /// Stage at which browser GPU initialization fell back to CPU (`rune::GpuFallbackStage`).
 public enum GpuFallbackStage: String, Sendable, Hashable, Codable {
     case `init`
@@ -1563,6 +1591,19 @@ public enum OptionAsAlt: String, Sendable, Hashable, Codable {
     case both
 
     public static let `default`: OptionAsAlt = .none
+}
+
+/// Content purpose hint published to the platform input method while an `El.imeCursor` caret
+/// holds the input method (`El.imePurpose(_:)`, `rune::ImePurpose`, `#2942`).
+public enum ImePurpose: String, Sendable, Equatable, Hashable, Codable {
+    /// Ordinary text input (the default).
+    case normal
+    /// Password or secret input.
+    case password
+    /// Terminal input (e.g. suppresses virtual-keyboard hold-key accent popups on Wayland).
+    case terminal
+
+    public static let `default`: ImePurpose = .normal
 }
 
 /// Wheel scroll delta in line or point units (`rune::WheelDelta`).

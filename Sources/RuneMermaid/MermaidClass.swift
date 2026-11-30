@@ -282,7 +282,13 @@ enum ClassParser {
         mutating func ensureClass(_ raw: String) -> Int? {
             let idPart: String
             let generic: String?
-            if let at = raw.firstIndex(of: "~"), raw.hasSuffix("~"), at > raw.startIndex {
+            // `A~` ends in a tilde with nothing after the first one: slicing
+            // `index(after: at)..<index(before: endIndex)` would run backwards, and there is no
+            // generic to read either way, so the name is no name. (`A~~` keeps its empty generic.)
+            if let at = raw.firstIndex(of: "~"),
+               raw.hasSuffix("~"),
+               at > raw.startIndex,
+               raw.index(after: at) < raw.endIndex {
                 idPart = String(raw[..<at])
                 generic = String(raw[raw.index(after: at)..<raw.index(before: raw.endIndex)])
             } else {

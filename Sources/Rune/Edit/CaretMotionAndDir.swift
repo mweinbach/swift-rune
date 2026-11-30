@@ -560,32 +560,95 @@ private enum WordMotionRun: Equatable {
 }
 
 private func wordMotionLineStart(in s: String, before j: Int) -> Int {
-    let bytes = Array(s.utf8)
-    var k = min(j, bytes.count)
+    let utf8 = s.utf8
+    let clamped = min(max(0, j), utf8.count)
+    if let pos = utf8.withContiguousStorageIfAvailable({ buf -> Int in
+        var k = clamped
+        while k > 0 {
+            k -= 1
+            if buf[k] == 0x0A { return k + 1 }
+        }
+        return 0
+    }) {
+        return pos
+    }
+    var idx = utf8.index(utf8.startIndex, offsetBy: clamped)
+    var k = clamped
     while k > 0 {
+        utf8.formIndex(before: &idx)
         k -= 1
-        if bytes[k] == 0x0A { return k + 1 }
+        if utf8[idx] == 0x0A { return k + 1 }
     }
     return 0
 }
 
 private func wordMotionLineEnd(in s: String, from j: Int) -> Int {
-    let bytes = Array(s.utf8)
-    var k = min(j, bytes.count)
-    while k < bytes.count {
-        if bytes[k] == 0x0A { return k }
+    let utf8 = s.utf8
+    let total = utf8.count
+    let clamped = min(max(0, j), total)
+    if let pos = utf8.withContiguousStorageIfAvailable({ buf -> Int in
+        var k = clamped
+        while k < total {
+            if buf[k] == 0x0A { return k }
+            k += 1
+        }
+        return total
+    }) {
+        return pos
+    }
+    var idx = utf8.index(utf8.startIndex, offsetBy: clamped)
+    var k = clamped
+    while k < total {
+        if utf8[idx] == 0x0A { return k }
+        utf8.formIndex(after: &idx)
         k += 1
     }
-    return bytes.count
+    return total
 }
 
-private func wordMotionRuns(in line: String) -> [(Int, Int, WordMotionRun)] {
-    var out: [(Int, Int, WordMotionRun)] = []
+@inline(__always)
+private func wordMotionByte(in s: String, at offset: Int) -> UInt8 {
+    let utf8 = s.utf8
+    if let b = utf8.withContiguousStorageIfAvailable({ $0[offset] }) {
+        return b
+    }
+    return utf8[utf8.index(utf8.startIndex, offsetBy: offset)]
+}
+
+/// Cached word-run segmentation for the active `\n`-bounded line so multi-step word motion
+/// segments each visited line at most once (`7ab84d67d`).
+private struct CachedWordLine {
+    var start: Int
+    var end: Int
+    var runs: [(Int, Int, WordMotionRun)]
+}
+
+private func pushWordMotionRun(
+    _ out: inout [(Int, Int, WordMotionRun)],
+    start: Int,
+    end: Int,
+    run: WordMotionRun
+) {
+    guard start < end else { return }
+    if let last = out.last, last.2 == run && run != .word {
+        out[out.count - 1].1 = end
+    } else {
+        out.append((start, end, run))
+    }
+}
+
+private func pushSegmentedWordChunk(
+    _ chunk: Substring,
+    base: Int,
+    into out: inout [(Int, Int, WordMotionRun)]
+) {
+    guard !chunk.isEmpty else { return }
+    let chunkStr = String(chunk)
     var start = 0
-    for end in TextSegmenter.wordEnds(line) {
-        let sIdx = line.utf8.index(line.startIndex, offsetBy: start)
-        let eIdx = line.utf8.index(line.startIndex, offsetBy: end)
-        let seg = line[sIdx..<eIdx]
+    for end in TextSegmenter.wordEnds(chunkStr) {
+        let sIdx = chunkStr.utf8.index(chunkStr.startIndex, offsetBy: start)
+        let eIdx = chunkStr.utf8.index(chunkStr.startIndex, offsetBy: end)
+        let seg = chunkStr[sIdx..<eIdx]
         let run: WordMotionRun
         if seg.unicodeScalars.allSatisfy({ Character($0).isWhitespace }) {
             run = .space
@@ -594,45 +657,119 @@ private func wordMotionRuns(in line: String) -> [(Int, Int, WordMotionRun)] {
         } else {
             run = .punct
         }
-        if let last = out.last, last.2 == run && run != .word {
-            out[out.count - 1].1 = end
-        } else {
-            out.append((start, end, run))
-        }
+        pushWordMotionRun(&out, start: base + start, end: base + end, run: run)
         start = end
+    }
+}
+
+private func wordMotionRuns(in line: String) -> [(Int, Int, WordMotionRun)] {
+    var out: [(Int, Int, WordMotionRun)] = []
+    let bytes = Array(line.utf8)
+    if bytes.count < 64 {
+        pushSegmentedWordChunk(line[...], base: 0, into: &out)
+        return out
+    }
+    // Coalesce long runs of plain ASCII spaces (`0x20`) directly so 100k-space lines never walk
+    // the dictionary segmenter byte-by-byte, keeping one leading space attached to preceding
+    // non-ASCII bytes and skipping when followed by non-ASCII (UAX #29 WB4 combining marks).
+    var chunkStart = 0
+    var i = 0
+    let utf8 = line.utf8
+    while i < bytes.count {
+        if bytes[i] == 0x20 {
+            let spStart = i
+            while i < bytes.count && bytes[i] == 0x20 {
+                i += 1
+            }
+            let spEnd = i
+            let rightSafe = spEnd == bytes.count || bytes[spEnd] < 0x80
+            let cutStart = (spStart > chunkStart && bytes[spStart - 1] >= 0x80) ? (spStart + 1) : spStart
+            if rightSafe && spEnd - cutStart >= 64 {
+                if cutStart > chunkStart {
+                    let sIdx = utf8.index(utf8.startIndex, offsetBy: chunkStart)
+                    let eIdx = utf8.index(sIdx, offsetBy: cutStart - chunkStart)
+                    pushSegmentedWordChunk(line[sIdx..<eIdx], base: chunkStart, into: &out)
+                }
+                pushWordMotionRun(&out, start: cutStart, end: spEnd, run: .space)
+                chunkStart = spEnd
+            }
+        } else {
+            i += 1
+        }
+    }
+    if chunkStart < bytes.count {
+        let sIdx = utf8.index(utf8.startIndex, offsetBy: chunkStart)
+        pushSegmentedWordChunk(line[sIdx...], base: chunkStart, into: &out)
     }
     return out
 }
 
-private func wordMotionRunBefore(in s: String, at j: Int) -> (Int, WordMotionRun)? {
+private func ensureCachedWordLine(
+    in s: String,
+    at j: Int,
+    cache: inout CachedWordLine?
+) -> CachedWordLine {
+    if let c = cache, c.start <= j && j <= c.end {
+        return c
+    }
+    let start = wordMotionLineStart(in: s, before: j)
+    let end = wordMotionLineEnd(in: s, from: j)
+    let lStart = s.utf8.index(s.startIndex, offsetBy: start)
+    let lEnd = s.utf8.index(lStart, offsetBy: end - start)
+    let built = CachedWordLine(start: start, end: end, runs: wordMotionRuns(in: String(s[lStart..<lEnd])))
+    cache = built
+    return built
+}
+
+private func wordMotionRunBefore(in s: String, at j: Int, cache: inout CachedWordLine?) -> (Int, WordMotionRun)? {
     guard j > 0 else { return nil }
-    let line = wordMotionLineStart(in: s, before: j)
-    if line == j {
+    if wordMotionByte(in: s, at: j - 1) == 0x0A {
         return (prevChar(in: s, before: j), .lineBreak)
     }
-    let end = wordMotionLineEnd(in: s, from: j)
-    let rel = j - line
-    let lStart = s.utf8.index(s.startIndex, offsetBy: line)
-    let lEnd = s.utf8.index(s.startIndex, offsetBy: end)
-    for r in wordMotionRuns(in: String(s[lStart..<lEnd])) where r.0 < rel && rel <= r.1 {
-        return (line + r.0, r.2)
+    let c = ensureCachedWordLine(in: s, at: j, cache: &cache)
+    let rel = j - c.start
+    var lo = 0
+    var hi = c.runs.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.runs[mid].1 < rel {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < c.runs.count {
+        let r = c.runs[lo]
+        if r.0 < rel && rel <= r.1 {
+            return (c.start + r.0, r.2)
+        }
     }
     return nil
 }
 
-private func wordMotionRunAfter(in s: String, at j: Int) -> (Int, WordMotionRun)? {
+private func wordMotionRunAfter(in s: String, at j: Int, cache: inout CachedWordLine?) -> (Int, WordMotionRun)? {
     let total = s.utf8.count
     guard j < total else { return nil }
-    let end = wordMotionLineEnd(in: s, from: j)
-    if end == j {
+    if wordMotionByte(in: s, at: j) == 0x0A {
         return (nextChar(in: s, after: j), .lineBreak)
     }
-    let line = wordMotionLineStart(in: s, before: j)
-    let rel = j - line
-    let lStart = s.utf8.index(s.startIndex, offsetBy: line)
-    let lEnd = s.utf8.index(s.startIndex, offsetBy: end)
-    for r in wordMotionRuns(in: String(s[lStart..<lEnd])) where r.0 <= rel && rel < r.1 {
-        return (line + r.1, r.2)
+    let c = ensureCachedWordLine(in: s, at: j, cache: &cache)
+    let rel = j - c.start
+    var lo = 0
+    var hi = c.runs.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.runs[mid].1 <= rel {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < c.runs.count {
+        let r = c.runs[lo]
+        if r.0 <= rel && rel < r.1 {
+            return (c.start + r.1, r.2)
+        }
     }
     return nil
 }
@@ -643,12 +780,13 @@ public func prevWordIn(_ s: String, from i: Int, pills: [(Int, Int)] = []) -> In
     func pillBefore(_ at: Int) -> Int? {
         pills.first { $0.0 < at && at <= $0.1 }?.0
     }
+    var cache: CachedWordLine? = nil
     var j = min(max(0, i), s.utf8.count)
     while true {
         if let start = pillBefore(j) {
             return start
         }
-        guard let (start, run) = wordMotionRunBefore(in: s, at: j) else { return 0 }
+        guard let (start, run) = wordMotionRunBefore(in: s, at: j, cache: &cache) else { return 0 }
         switch run {
         case .space where wordMotionLineStart(in: s, before: start) == start && start > 0:
             return start
@@ -673,13 +811,14 @@ public func nextWordIn(_ s: String, from i: Int, pills: [(Int, Int)] = [], platf
     func clipToPillStart(_ from: Int, _ end: Int) -> Int {
         pills.filter { from < $0.0 && $0.0 < end }.map(\.0).min() ?? end
     }
+    var cache: CachedWordLine? = nil
     let len = s.utf8.count
     var j = min(max(0, i), len)
     if !platform.isMac {
         if let end = pillAfter(j) {
             j = end
         } else {
-            guard let (end, run) = wordMotionRunAfter(in: s, at: j) else { return len }
+            guard let (end, run) = wordMotionRunAfter(in: s, at: j, cache: &cache) else { return len }
             switch run {
             case .word, .punct:
                 j = clipToPillStart(j, end)
@@ -687,8 +826,8 @@ public func nextWordIn(_ s: String, from i: Int, pills: [(Int, Int)] = [], platf
                 return end
             }
         }
-        if case let (end, .space)? = wordMotionRunAfter(in: s, at: j) {
-            let afterSpace = wordMotionRunAfter(in: s, at: end)
+        if case let (end, .space)? = wordMotionRunAfter(in: s, at: j, cache: &cache) {
+            let afterSpace = wordMotionRunAfter(in: s, at: end, cache: &cache)
             let followedByWordOrPunct: Bool = {
                 guard let (_, r) = afterSpace else { return false }
                 return r == .word || r == .punct
@@ -703,7 +842,7 @@ public func nextWordIn(_ s: String, from i: Int, pills: [(Int, Int)] = [], platf
         if let end = pillAfter(j) {
             return end
         }
-        guard let (end, run) = wordMotionRunAfter(in: s, at: j) else { return len }
+        guard let (end, run) = wordMotionRunAfter(in: s, at: j, cache: &cache) else { return len }
         switch run {
         case .space, .lineBreak:
             j = end

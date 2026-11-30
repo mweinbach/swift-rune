@@ -1434,7 +1434,8 @@ public enum WaylandPrimarySelection {
     public static let maxPendingOffers: Int = 16
     public static let maxConcurrentWriters: Int = 8
     private static let maxRetiredSources: Int = 8
-    private static let maxOfferMimes: Int = 64
+    /// Maximum distinct MIME entries kept per primary-selection offer (`MAX_OFFER_MIMES`).
+    public static let maxOfferMimes: Int = 64
 
     public typealias SeatId = UInt32
     public typealias OfferId = UInt32
@@ -1538,8 +1539,27 @@ public enum WaylandPrimarySelection {
 
         mutating func pushMime(_ mime: String) {
             if mimes.contains(mime) { return }
-            if mimes.count < maxOfferMimes || mimePriority(mime) != nil {
+            if mimes.count < maxOfferMimes {
                 mimes.append(mime)
+                return
+            }
+            // Full: cap at `maxOfferMimes`, allowing a recognized text MIME to replace a non-text
+            // entry or the worst-priority text entry only when strictly higher priority (`5a3d1d898`).
+            guard let (priority, _) = mimePriority(mime) else { return }
+            if let nonTextIdx = mimes.firstIndex(where: { mimePriority($0) == nil }) {
+                mimes[nonTextIdx] = mime
+                return
+            }
+            var worstIdx: Int?
+            var worstPriority = -1
+            for (idx, existing) in mimes.enumerated() {
+                if let (p, _) = mimePriority(existing), Int(p) > worstPriority {
+                    worstPriority = Int(p)
+                    worstIdx = idx
+                }
+            }
+            if let idx = worstIdx, Int(priority) < worstPriority {
+                mimes[idx] = mime
             }
         }
     }
@@ -1640,6 +1660,11 @@ public enum WaylandPrimarySelection {
         }
 
         public var activeSourceId: SourceId? { activeSource?.id }
+
+        /// Returns the MIME list currently kept for `seat`'s active selection offer.
+        public func selectionMimes(forSeat seat: SeatId) -> [String] {
+            seats[seat]?.selection?.mimes ?? []
+        }
 
         private mutating func allocSourceId() -> SourceId {
             let id = nextSourceId

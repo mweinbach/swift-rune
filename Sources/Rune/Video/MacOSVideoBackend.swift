@@ -655,9 +655,10 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
 
     public func setRate(_ rate: Float) {
         guard rate.isFinite && rate > 0.0 else { return }
+        let clamped = min(max(rate, 0.01), 64.0)
         inner.lock.lock()
-        inner.request.rate = rate
-        let effects = inner.machine.apply(.setRate(rate), at: currentClockLocked())
+        inner.request.rate = clamped
+        let effects = inner.machine.apply(.setRate(clamped), at: currentClockLocked())
         inner.generation &+= 1
         inner.lock.unlock()
         applyMachineEffects(effects)

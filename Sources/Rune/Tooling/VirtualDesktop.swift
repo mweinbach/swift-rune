@@ -885,6 +885,7 @@ public protocol DesktopMember: AnyObject {
     func runPowerHook(_ event: PowerEvent)
     func closeRequested()
     func quitRequested() -> QuitResponse?
+    func quitRequested(reason: QuitReason) -> QuitResponse?
     func isFileDialogOpen() -> Bool
     func resolveFileDialog(_ url: URL?) throws
     func resolveFileDialogFiles(_ urls: [URL]?) throws
@@ -898,6 +899,7 @@ public extension DesktopMember {
     func runPowerHook(_ event: PowerEvent) {}
     func closeRequested() {}
     func quitRequested() -> QuitResponse? { nil }
+    func quitRequested(reason: QuitReason) -> QuitResponse? { quitRequested() }
     func isFileDialogOpen() -> Bool { false }
     func resolveFileDialog(_ url: URL?) throws {}
     func resolveFileDialogFiles(_ urls: [URL]?) throws {}
@@ -953,7 +955,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     private var shortcutGuard: ShortcutGuard?
     private let onCloseHook: ((inout State, inout Tx) -> Bool)?
     private let onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)?
-    private let onQuitRequestHook: ((inout State, inout Tx) -> QuitResponse)?
+    private let onQuitRequestHook: ((inout State, QuitReason, inout Tx) -> QuitResponse)?
     private let onPowerHook: ((inout State, PowerEvent, inout Tx) -> Void)?
     private let onReopenHook: ((inout State, Bool, inout Tx) -> Bool)?
     private let waker: Waker
@@ -1040,7 +1042,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         }
         self.onCloseHook = rt.onClose
         self.onCloseRequestHook = spec.onCloseRequest
-        self.onQuitRequestHook = spec.onQuitRequest
+        self.onQuitRequestHook = spec.effectiveOnQuitRequest
         self.onPowerHook = spec.onPower
         self.onReopenHook = rt.onReopen
         self.resizeAnchor = spec.options.resizeAnchor
@@ -1407,9 +1409,15 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     }
 
     public func quitRequested() -> QuitResponse? {
+        quitRequested(reason: .user)
+    }
+
+    public func quitRequested(reason: QuitReason) -> QuitResponse? {
         guard !life.isFinished, let hook = onQuitRequestHook else { return nil }
         var decision: QuitResponse = .quit
-        runtime.update(at: currentTime) { state, tx in decision = hook(&state, &tx) }
+        QuitLifecycle.withScopedQuit(.request(reason)) {
+            runtime.update(at: currentTime) { state, tx in decision = hook(&state, reason, &tx) }
+        }
         return decision
     }
 
@@ -1901,10 +1909,18 @@ public final class VirtualDesk {
                 if desk.members.indices.contains(i) {
                     desk.members[i].closeRequested()
                 }
-            case .quitRequest:
-                for m in desk.members {
-                    if m.quitRequested() == .defer {
-                        break
+            case .quitRequest, .quitRequestWithReason:
+                let reason: QuitReason
+                if case .quitRequestWithReason(let r) = step.action {
+                    reason = r
+                } else {
+                    reason = .user
+                }
+                QuitLifecycle.withScopedQuit(.request(reason)) {
+                    for m in desk.members {
+                        if m.quitRequested(reason: reason) == .defer {
+                            break
+                        }
                     }
                 }
             case .openFiles:

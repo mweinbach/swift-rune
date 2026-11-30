@@ -413,29 +413,38 @@ public enum CpuBootDriftMeter {
         state.lock.unlock()
     }
 
+    /// Reads pixel `(x, y)` as `(B, G, R, A)`, returning zeros when `pixels.bytes` is shorter
+    /// than its declared size or arithmetic overflows (`cpu_boot/drift.rs::bgra_at`, `b5d991dda`).
+    @inline(__always)
+    private static func bgraAt(_ pixels: CpuBootPixels, x: Int, y: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+        guard x >= 0, y >= 0, pixels.stride >= 0 else { return (0, 0, 0, 0) }
+        let (row, rowOF) = y.multipliedReportingOverflow(by: pixels.stride)
+        if rowOF { return (0, 0, 0, 0) }
+        let (col, colOF) = x.multipliedReportingOverflow(by: 4)
+        if colOF { return (0, 0, 0, 0) }
+        let (at, atOF) = row.addingReportingOverflow(col)
+        if atOF { return (0, 0, 0, 0) }
+        let (end, endOF) = at.addingReportingOverflow(4)
+        guard !endOF, end <= pixels.bytes.count else { return (0, 0, 0, 0) }
+        if pixels.format == .rgba {
+            return (pixels.bytes[at + 2], pixels.bytes[at + 1], pixels.bytes[at + 0], pixels.bytes[at + 3])
+        } else {
+            return (pixels.bytes[at + 0], pixels.bytes[at + 1], pixels.bytes[at + 2], pixels.bytes[at + 3])
+        }
+    }
+
     /// Computes per-channel RGBA channel max-diff statistics between two pixel buffers (`cpu_boot::drift`).
     public static func drift(_ a: CpuBootPixels, _ b: CpuBootPixels) -> CpuBootDrift {
-        let w = min(a.width, b.width)
-        let h = min(a.height, b.height)
+        let w = Swift.max(0, min(a.width, b.width))
+        let h = Swift.max(0, min(a.height, b.height))
         var differ = 0
         var overTwo = 0
         var worst: UInt8 = 0
 
         for y in 0..<h {
-            let ra = y * a.stride
-            let rb = y * b.stride
             for x in 0..<w {
-                let pa = ra + x * 4
-                let pb = rb + x * 4
-                let aR = a.format == .bgra ? a.bytes[pa + 2] : a.bytes[pa + 0]
-                let aG = a.bytes[pa + 1]
-                let aB = a.format == .bgra ? a.bytes[pa + 0] : a.bytes[pa + 2]
-                let aA = a.bytes[pa + 3]
-
-                let bR = b.format == .bgra ? b.bytes[pb + 2] : b.bytes[pb + 0]
-                let bG = b.bytes[pb + 1]
-                let bB = b.format == .bgra ? b.bytes[pb + 0] : b.bytes[pb + 2]
-                let bA = b.bytes[pb + 3]
+                let (aB, aG, aR, aA) = bgraAt(a, x: x, y: y)
+                let (bB, bG, bR, bA) = bgraAt(b, x: x, y: y)
 
                 let d = Swift.max(
                     Swift.max(aR >= bR ? aR - bR : bR - aR, aG >= bG ? aG - bG : bG - aG),

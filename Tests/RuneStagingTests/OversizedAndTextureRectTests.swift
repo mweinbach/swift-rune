@@ -757,5 +757,116 @@ struct OversizedAndTextureRectTests {
         #expect(lostSt.lost == 1, "unsubmitted Metal one-shot oversized encoder must increment lost")
         #expect(lostSt.debugKeptOversized() == (0, 0))
     }
+
+    @Test("tests.rs (Metal): depth-stencil and out-of-range texture writes stage nothing; far-corner rect stages")
+    func metalTextureWritesOutOfRangeOrWithoutBlockSizeStageNothing() throws {
+        guard let (device, queue) = Self.requireMetalDevice() else { return }
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float_stencil8,
+            width: 16,
+            height: 16,
+            mipmapped: false
+        )
+        depthDesc.storageMode = .private
+        depthDesc.usage = [.renderTarget]
+        let depthTex = try #require(device.makeTexture(descriptor: depthDesc))
+        let depthHandle = MetalStagingTextureHandle(depthTex, bytesPerPixel: 4)
+        #expect(!depthHandle.hasSingleBlockCopySize)
+
+        let st = Staging(device: device, queue: queue)
+        st.writeTextureRows(depthHandle, y: 0, rows: [UInt8](repeating: 0, count: 16 * 4 * 2))
+        st.writeTextureRect(depthHandle, x: 0, y: 0, width: 4, height: 4, data: [UInt8](repeating: 0, count: 4 * 4 * 4))
+
+        let tex = try #require(MetalStagingBackend.makeSampledTexture(
+            device: device,
+            width: 32,
+            height: 16,
+            pixelFormat: .rgba8Unorm,
+            bytesPerPixel: 4,
+            label: "bounds test"
+        ))
+        let px = [UInt8](repeating: 7, count: 8 * 8 * 4)
+        for (x, y, w, h) in [(30, 0, 4, 4), (0, 14, 4, 4), (32, 0, 1, 1), (Int.max, 0, 1, 1), (0, Int.max, 1, 1), (-1, 0, 2, 2)] {
+            st.writeTextureRect(tex, x: x, y: y, width: w, height: h, data: px)
+        }
+        // Rows from 15: two rows of 32 texels reach past the 16-row texture.
+        st.writeTextureRows(tex, y: 15, rows: [UInt8](repeating: 7, count: 32 * 4 * 2))
+        #expect(!st.isPending, "nothing staged")
+        #expect(st.stats.writes == 0)
+
+        st.writeTextureRect(tex, x: 28, y: 12, width: 4, height: 4, data: px)
+        #expect(st.isPending, "a rectangle at the far corner stages")
+        let cb = try #require(queue.makeCommandBuffer())
+        st.flush(into: MetalStagingCommandEncoder(commandBuffer: cb))
+        cb.commit()
+        cb.waitUntilCompleted()
+        #expect(st.stats.writes == 1)
+    }
+
+    @Test("tests.rs (Metal): grow_buffer_past_the_largest_power_of_two_saturates")
+    func growBufferPastLargestPowerOfTwoSaturates() {
+        guard let (device, _) = Self.requireMetalDevice() else { return }
+        var grow = GrowBuffer(
+            device: device,
+            label: "grow test",
+            stride: 16,
+            initialCapacity: 4,
+            minBytes: 64
+        )
+        let count = (Int.max >> 1) + 2
+        let grew = grow.ensure(device: device, count: count)
+        #expect(grew)
+        #expect(grow.capacity == count)
+        #expect(grow.allocationFailed, "a buffer of saturated size is refused")
+    }
     #endif
+
+    @Test("tests.rs: texture_writes_out_of_range_or_without_a_block_size_stage_nothing")
+    func textureWritesOutOfRangeOrWithoutBlockSizeStageNothing() {
+        final class DepthStencilMockTexture: StagingTextureHandle, @unchecked Sendable {
+            let width = 16
+            let height = 16
+            let bytesPerPixel = 4
+            let hasSingleBlockCopySize = false
+        }
+        let backend = InMemoryStagingBackend()
+        let st = Staging(backend: backend)
+        let depth = DepthStencilMockTexture()
+        st.writeTextureRows(depth, y: 0, rows: [UInt8](repeating: 0, count: 16 * 4 * 2))
+        st.writeTextureRect(depth, x: 0, y: 0, width: 4, height: 4, data: [UInt8](repeating: 0, count: 4 * 4 * 4))
+
+        let tex = InMemoryStagingTexture(width: 32, height: 16, bytesPerPixel: 4)
+        let px = [UInt8](repeating: 7, count: 8 * 8 * 4)
+        for (x, y, w, h) in [(30, 0, 4, 4), (0, 14, 4, 4), (32, 0, 1, 1), (Int.max, 0, 1, 1), (0, Int.max, 1, 1), (-1, 0, 1, 1)] {
+            st.writeTextureRect(tex, x: x, y: y, width: w, height: h, data: px)
+        }
+        // Rows from 15: two rows of 32 texels reach past the 16-row texture.
+        st.writeTextureRows(tex, y: 15, rows: [UInt8](repeating: 7, count: 32 * 4 * 2))
+        #expect(!st.isPending, "nothing staged")
+        #expect(st.stats.writes == 0)
+
+        st.writeTextureRect(tex, x: 28, y: 12, width: 4, height: 4, data: px)
+        #expect(st.isPending, "a rectangle at the far corner stages")
+        let enc = backend.createCommandEncoder()
+        st.flush(into: enc)
+        backend.submit(enc)
+        #expect(st.stats.writes == 1)
+    }
+
+    @Test("tests.rs: row_math_saturates_and_unpad_stops_at_the_data")
+    func rowMathSaturatesAndUnpadStopsAtTheData() {
+        let align = copyBytesPerRowAlignment
+        let maxAligned = (UInt32.max / align) * align
+        #expect(paddedRowBytes(width: UInt32.max, bytesPerPixel: 4) == maxAligned, "saturates to the largest aligned stride")
+        #expect(paddedRowBytes(width: UInt32.max / 4 + 1, bytesPerPixel: 4) == maxAligned)
+        #expect(paddedRowBytes(width: 64, bytesPerPixel: 4) == 256, "unchanged where it fits")
+
+        let data: [UInt8] = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6]
+        #expect(unpadRows(data, rowBytes: 4, height: 3, paddedRow: 8) == [1, 2, 3, 4], "the second row isn't whole: stops there")
+        #expect(unpadRows(data, rowBytes: 4, height: UInt32.max, paddedRow: UInt32.max) == [1, 2, 3, 4])
+        #expect(unpadRows(data, rowBytes: Int.max, height: 2, paddedRow: 8).isEmpty)
+
+        let hugeCount = (Int.max >> 1) + 2
+        #expect(nextPowerOfTwoCount(hugeCount) == hugeCount)
+    }
 }

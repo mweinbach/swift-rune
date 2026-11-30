@@ -1419,4 +1419,174 @@ struct Wave2LuauScriptScrollThemeTests {
         let _: El<FnHost> = rt3.state.script.renderUncached(name: "render", dark: true)
         #expect(try evalExport(rt3.state.script, "state").get("reduced") == .bool(false))
     }
+
+    // MARK: - Upstream Sync 4d1640158 (rows_tests.rs, script_tests.rs)
+
+    @Test("stale_node_handle_is_rejected_after_4096_renders")
+    func staleNodeHandleIsRejectedAfter4096Renders() {
+        let src = """
+        local ui = require("@rune/ui")
+        local saved = nil
+        local n = 0
+        return {
+            render = function()
+                n += 1
+                if n == 1 then
+                    saved = ui.box({ key = "stale" })
+                    return ui.col({}, {})
+                elseif n <= 4096 then
+                    return ui.col({}, {})
+                else
+                    local _fresh = ui.box({ key = "fresh" })
+                    return ui.col({}, { saved })
+                end
+            end,
+        }
+        """
+        let script = Script(name: "gen_wrap_64", sources: Sources.single(src))
+        #expect(script.error == nil)
+        for _ in 0..<4096 {
+            let _: El<Void> = script.renderUncached(name: "render", dark: true)
+        }
+        #expect(script.log.isEmpty, "renders 1..4096 must succeed: \(script.log)")
+        let _: El<Void> = script.renderUncached(name: "render", dark: true)
+        #expect(
+            script.log.contains { $0.message.contains("elements cannot be saved across renders") },
+            "render 4097 must reject cached handle from render 1, got \(script.log)"
+        )
+    }
+
+    @Test("sparse_boolean_children_cap_initial_vec_capacity")
+    func sparseBooleanChildrenCapInitialVecCapacity() throws {
+        let seen = CellBox<(Int, Int)?>(nil)
+        let probe = HostNode(name: "capProbe") { (args: NodeArgs) -> El<Void> in
+            let kids: [El<Void>] = args.children(Void.self)
+            seen.value = (kids.count, kids.capacity)
+            return Rune.el()
+        }
+        let src = """
+        local ui = require("@rune/ui")
+        local holes = table.create(200000, false)
+        return {
+            render = function()
+                holes[1] = ui.box({})
+                return ui.capProbe({}, holes)
+            end,
+        }
+        """
+        let script = Script(
+            name: "sparse_children_cap",
+            sources: Sources.single(src),
+            options: ScriptOptions().node(probe)
+        )
+        #expect(script.error == nil)
+        let _: El<Void> = script.renderUncached(name: "render", dark: true)
+        #expect(script.log.isEmpty, "unexpected logs: \(script.log)")
+        let (len, cap) = try #require(seen.value, "probe called")
+        #expect(len == 1)
+        #expect(cap <= 65, "expected capped capacity <= 65, got \(cap)")
+    }
+
+    @Test("virtual_list_scroll_y_false_inside_scroll_col_mounts_cleanly")
+    func virtualListScrollYFalseInsideScrollColMountsCleanly() {
+        let src = """
+        local ui = require("@rune/ui")
+        return {
+            render = function()
+                return ui.col({ key = "outer", w = 200, h = 100, scrollY = true }, {
+                    ui.virtualList({
+                        key = "inline_list",
+                        scrollY = false,
+                        count = 3,
+                        estimatedRowHeight = 30,
+                        rowKey = function(i) return "r" .. i end,
+                        renderRow = function(i)
+                            return ui.box({ w = 200, h = 30 }, { ui.text("row-" .. i) })
+                        end,
+                    }),
+                })
+            end,
+        }
+        """
+        let script = Script(name: "vlist_inline_valid", sources: Sources.single(src))
+        #expect(script.error == nil)
+        let rt = Runtime<Script>(state: script, viewport: Vec2(200, 100), pixelScale: 1.0, systemDark: true) { s, cx in
+            s.view(cx)
+        }
+        _ = rt.frame(at: 0.0)
+        #expect(rt.state.log.isEmpty, "unexpected logs: \(rt.state.log)")
+        #expect(rt.find("r1") != nil && rt.find("r3") != nil)
+    }
+
+    @Test("virtual_list_scroll_y_false_at_root_renders_without_panicking")
+    func virtualListScrollYFalseAtRootRendersWithoutPanicking() throws {
+        let src = """
+        local ui = require("@rune/ui")
+        local version = 1
+        return {
+            render = function()
+                return ui.virtualList({
+                    key = "root_inline",
+                    scrollY = false,
+                    count = 3,
+                    estimatedRowHeight = 30,
+                    version = version,
+                    rowKey = function(i) return "root_r" .. i end,
+                    renderRow = function(i)
+                        return ui.box({ w = 200, h = 30 }, { ui.text("row-" .. i) })
+                    end,
+                })
+            end,
+            bump = function()
+                version += 1
+            end,
+        }
+        """
+        let script = Script(name: "vlist_inline_root", sources: Sources.single(src))
+        #expect(script.error == nil)
+        let rt = Runtime<Script>(state: script, viewport: Vec2(200, 120), pixelScale: 1.0, systemDark: true) { s, cx in
+            s.view(cx)
+        }
+        _ = rt.frame(at: 0.0)
+        #expect(rt.find("root_r1") != nil && rt.find("root_r3") != nil)
+        try rt.state.call("bump")
+        rt.invalidate()
+        _ = rt.frame(at: 0.016)
+        #expect(rt.find("root_r2") != nil)
+    }
+
+    @Test("virtual_list_rejects_invalid_count_estimated_row_height_and_gap")
+    func virtualListRejectsInvalidCountEstimatedRowHeightAndGap() {
+        let cases: [(String, String)] = [
+            ("count = 1e18", "ui.virtualList count must be 0..1000000"),
+            ("count = -1", "ui.virtualList count must be 0..1000000"),
+            ("count = 1000001", "ui.virtualList count must be 0..1000000"),
+            ("count = 0/0", "ui.virtualList count must be 0..1000000"),
+            ("count = math.huge", "ui.virtualList count must be 0..1000000"),
+            ("count = 2, estimatedRowHeight = 1/0", "estimatedRowHeight"),
+            ("count = 2, estimatedRowHeight = 0/0", "estimatedRowHeight"),
+            ("count = 2, estimatedRowHeight = 0", "estimatedRowHeight"),
+            ("count = 2, estimatedRowHeight = 100001", "estimatedRowHeight"),
+            ("count = 2, gap = 0/0", "gap"),
+            ("count = 2, gap = 1/0", "gap"),
+            ("count = 2, gap = -1", "gap"),
+            ("count = 2, gap = 100001", "gap"),
+        ]
+        for (props, want) in cases {
+            let src = "local ui = require(\"@rune/ui\")\nreturn { render = function() return ui.virtualList({ \(props), renderRow = function() return ui.box({}) end }) end }"
+            let script = Script(name: "vlist_bounds", sources: Sources.single(src))
+            let start = Date()
+            let _: El<Void> = script.renderUncached(name: "render", dark: true)
+            let elapsed = Date().timeIntervalSince(start)
+            #expect(
+                script.log.contains { $0.message.contains(want) },
+                "expected `\(want)` for `\(props)`, got \(script.log)"
+            )
+            #expect(elapsed < 1.0, "`\(props)` took \(elapsed)s")
+            let rt = Runtime<Script>(state: script, viewport: Vec2(200, 120), pixelScale: 1.0, systemDark: true) { s, cx in
+                s.view(cx)
+            }
+            _ = rt.frame(at: 0.0)
+        }
+    }
 }

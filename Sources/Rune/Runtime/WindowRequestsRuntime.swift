@@ -243,6 +243,9 @@ extension Runtime {
         if let file = tx.representedFileRequest {
             sync2921.pendingRepresentedFile = file
         }
+        if let mode = tx.pointerModeSet {
+            setPointerMode(mode, at: now)
+        }
         if !tx.openUrlThenRequests.isEmpty {
             for req in tx.openUrlThenRequests {
                 let id = sync2921.nextOpenUrlThenId

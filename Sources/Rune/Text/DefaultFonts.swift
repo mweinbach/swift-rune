@@ -35,6 +35,11 @@ public enum DefaultFonts {
     ]
 
     private static let registrationResult: Bool = {
+        for name in bundledFontNames {
+            if let url = fontURL(named: name), let data = try? Data(contentsOf: url) {
+                FamilyAliasesRegistry.recordFontData(data)
+            }
+        }
         #if canImport(CoreText)
         var allOK = true
         for name in bundledFontNames {
@@ -115,6 +120,7 @@ internal final class DesktopAppFonts: @unchecked Sendable {
                 }
                 if ok {
                     registered.insert(digest)
+                    FamilyAliasesRegistry.recordFontData(font)
                     changed = true
                 }
             }

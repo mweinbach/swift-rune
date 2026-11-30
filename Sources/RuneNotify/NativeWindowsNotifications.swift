@@ -128,7 +128,7 @@ final class NativeWindowsNotifications: NotificationBackend, @unchecked Sendable
         guard let args else { return }
         let arguments = String(decodingCString: args, as: UTF16.self)
         var values: [(String, String)] = []
-        if let inputs {
+        if let inputs, count > 0 {
             for pair in UnsafeBufferPointer(start: inputs, count: count) {
                 if let key = pair.key, let value = pair.value {
                     values.append((String(decodingCString: key, as: UTF16.self),
@@ -142,6 +142,7 @@ final class NativeWindowsNotifications: NotificationBackend, @unchecked Sendable
             let box = Unmanaged<NotifyLock<NotificationClick?>>.fromOpaque(context).takeUnretainedValue()
             box.withLock { $0 = click }
         } else {
+            // Copy out and drop the lock before running so a handler calling `onClick` cannot deadlock.
             let handler = shared.lock.withLock { $0.handler }
             handler?(click)
         }

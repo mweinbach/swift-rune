@@ -1,9 +1,9 @@
 {
   "swiftExecutables" : 99,
   "swiftTargets" : 19,
-  "syncedAt" : "2026-11-30T13:57:52Z",
-  "syncedCommit" : "596e51e77b307843c018a15f138140d7d60b0740",
-  "syncedCommitDate" : "2026-11-29T20:59:00-06:00",
-  "syncedCommitSubject" : "feat(rune-kit): add opt-in modal_wheel_outside on Menu, Popover, PopupList, Select, and Combobox (#2921)",
+  "syncedAt" : "2026-11-30T18:06:37Z",
+  "syncedCommit" : "33cf66c732ce38e3d3b0de5395bdc584c776d9bb",
+  "syncedCommitDate" : "2026-11-30T15:11:58Z",
+  "syncedCommitSubject" : "fix(examples): flatten KIND_LAYER scopes in cursed-settings compositor (#2948)",
   "upstreamRepo" : "https:\/\/github.com\/anomalyco\/rune"
 }

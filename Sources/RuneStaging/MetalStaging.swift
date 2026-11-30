@@ -103,7 +103,24 @@ public final class MetalStagingTextureHandle: StagingTextureHandle, @unchecked S
     public let isDirectReplaceable: Bool
     public var width: Int { texture.width }
     public var height: Int { texture.height }
+    public var hasSingleBlockCopySize: Bool {
+        bytesPerPixel > 0 && Self.hasSingleBlockCopySize(texture.pixelFormat)
+    }
     public var stagingIdentityKey: ObjectIdentifier { ObjectIdentifier(texture) }
+
+    /// Whether `pixelFormat` has a single copyable block size (`false` for combined depth-stencil).
+    public static func hasSingleBlockCopySize(_ pixelFormat: MTLPixelFormat) -> Bool {
+        switch pixelFormat {
+        case .depth32Float_stencil8, .x32_stencil8:
+            return false
+        #if os(macOS)
+        case .depth24Unorm_stencil8, .x24_stencil8:
+            return false
+        #endif
+        default:
+            return true
+        }
+    }
 
     private let lock = NSLock()
     private var activeUses: Int = 0
@@ -118,7 +135,8 @@ public final class MetalStagingTextureHandle: StagingTextureHandle, @unchecked S
     /// `supportsFamily(.apple1)` excludes Intel iGPUs (which report `hasUnifiedMemory` but reject
     /// shared textures).
     public static func canUseDirectReplace(_ texture: MTLTexture) -> Bool {
-        texture.device.supportsFamily(.apple1)
+        Self.hasSingleBlockCopySize(texture.pixelFormat)
+            && texture.device.supportsFamily(.apple1)
             && texture.storageMode == .shared
             && texture.sampleCount == 1
             && !texture.usage.contains(.renderTarget)
@@ -185,14 +203,18 @@ public final class MetalStagingTextureHandle: StagingTextureHandle, @unchecked S
         data: UnsafeRawBufferPointer
     ) -> Bool {
         guard isDirectReplaceable,
+              hasSingleBlockCopySize,
               isIdle,
               rectWidth > 0,
               rectHeight > 0,
               x >= 0,
               y >= 0,
-              x + rectWidth <= width,
-              y + rectHeight <= height,
               bytesPerPixel > 0 else {
+            return false
+        }
+        let (endX, xOverflow) = x.addingReportingOverflow(rectWidth)
+        let (endY, yOverflow) = y.addingReportingOverflow(rectHeight)
+        guard !xOverflow, endX <= width, !yOverflow, endY <= height else {
             return false
         }
         let (rowBytes, rowOverflow) = rectWidth.multipliedReportingOverflow(by: bytesPerPixel)

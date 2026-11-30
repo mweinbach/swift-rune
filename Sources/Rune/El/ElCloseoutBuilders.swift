@@ -301,8 +301,8 @@ extension El {
 
     /// Inserts queued directional isolate marks into text and shifts all byte ranges idempotently.
     internal func applyingIsolates() -> Self {
-        let isolates = isolatesSpec
-        guard !isolates.isEmpty,
+        let rawIsolates = isolatesSpec
+        guard !rawIsolates.isEmpty,
               !hasEditLens,
               advanceInRun == nil,
               !(isSecure && !isRevealed) else {
@@ -310,13 +310,36 @@ extension El {
         }
         let authored = plainText ?? richSpans?.map(\.text).joined() ?? ""
         let utf8 = Array(authored.utf8)
+        func isUTF8CharBoundary(_ offset: Int) -> Bool {
+            if offset == 0 || offset == utf8.count { return true }
+            guard offset > 0 && offset < utf8.count else { return false }
+            // UTF-8 continuation bytes start with 0b10xxxxxx.
+            return (utf8[offset] & 0xC0) != 0x80
+        }
+        // Drop any range that no longer fits the string or splits a UTF-8 codepoint (`2d480018f`).
+        var isolates: [(range: Range<Int>, dir: Direction)] = []
+        isolates.reserveCapacity(rawIsolates.count)
+        var lastEnd = 0
+        for iso in rawIsolates {
+            let a = iso.range.lowerBound
+            let b = iso.range.upperBound
+            if a >= lastEnd && a < b && b <= utf8.count && isUTF8CharBoundary(a) && isUTF8CharBoundary(b) {
+                isolates.append(iso)
+                lastEnd = b
+            }
+        }
+        if isolates.isEmpty {
+            var cleared = self
+            cleared.isolatesSpec = []
+            return cleared
+        }
         let markLen = 3 // LRI (U+2066), RLI (U+2067), FSI (U+2068), PDI (U+2069) are all 3 UTF-8 bytes.
         var marked = String()
         marked.reserveCapacity(utf8.count + isolates.count * markLen * 2)
         var cursor = 0
         for iso in isolates {
-            let a = min(iso.range.lowerBound, utf8.count)
-            let b = min(max(a, iso.range.upperBound), utf8.count)
+            let a = iso.range.lowerBound
+            let b = iso.range.upperBound
             if a > cursor {
                 marked.append(String(decoding: utf8[cursor..<a], as: UTF8.self))
             }

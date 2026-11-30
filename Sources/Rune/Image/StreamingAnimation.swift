@@ -860,6 +860,37 @@ public enum StreamAnimationWorker: Sendable {
     private nonisolated(unsafe) static var running = false
 
     public static func enqueue(stream: StreamAnimationMotion, generation: UInt64) {
+        enqueueWith(stream: stream, generation: generation) {
+            let thread = Thread {
+                workerLoop()
+            }
+            thread.name = "rune-anim"
+            thread.stackSize = 8 * 1024 * 1024
+            thread.start()
+            return true
+        }
+    }
+
+    /// Stops the running worker state and takes back any queued commands under lock so callers
+    /// can drop them AFTER releasing `condition` — dropping the last `StreamAnimationMotion`
+    /// invokes `deinit -> releaseIfRunning`, which takes this same lock (`5a228fe80`).
+    private static func stopAndTakeQueue() -> [AnimationWorkerEngine<RealAnimationSource>.Command] {
+        condition.lock()
+        running = false
+        var stale: [AnimationWorkerEngine<RealAnimationSource>.Command] = []
+        while let cmd = queue.popFront() {
+            stale.append(cmd)
+        }
+        condition.unlock()
+        return stale
+    }
+
+    /// Testable enqueue path allowing injection of a spawn failure without deadlocking on drop (`5a228fe80`).
+    internal static func enqueueWith(
+        stream: StreamAnimationMotion,
+        generation: UInt64,
+        spawn: () -> Bool
+    ) {
         condition.lock()
         queue.pushBack(.decode(stream: stream, generation: generation))
         if running {
@@ -870,12 +901,10 @@ public enum StreamAnimationWorker: Sendable {
         running = true
         condition.unlock()
 
-        let thread = Thread {
-            Thread.current.name = "rune-anim"
-            workerLoop()
+        if !spawn() {
+            let stale = stopAndTakeQueue()
+            withExtendedLifetime(stale) {}
         }
-        thread.stackSize = 8 * 1024 * 1024
-        thread.start()
     }
 
     public static func releaseIfRunning(id: UInt64, beforeGeneration: UInt64) {

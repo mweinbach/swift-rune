@@ -85,15 +85,16 @@ struct DesktopFont: Hashable {
         #endif
         settingsEpoch = epoch
         mono = requested.isMonospace
-        let candidates = FontFamily.candidates(in: stack)
+        let candidates = FontFamiliesRegistry.resolveFamilyCandidates(FontFamily.candidates(in: stack))
+        let resolvedStack = candidates.joined(separator: ", ")
         #if os(Linux)
         // Pango separates families on every comma. Skip an unrepresentable literal
         // name so its fragments cannot match unrelated installed faces.
         familyName = TextUTF8Key(candidates.filter { !$0.contains(",") }.joined(separator: ", "))
         #elseif os(Windows) || (os(WASI) && RUNE_BROWSER_TEXT)
-        familyName = TextUTF8Key(stack)
+        familyName = TextUTF8Key(resolvedStack.isEmpty ? stack : resolvedStack)
         #else
-        family = stack
+        family = resolvedStack.isEmpty ? stack : resolvedStack
         #endif
         sizePx = size
         let declared = candidates.first.flatMap {

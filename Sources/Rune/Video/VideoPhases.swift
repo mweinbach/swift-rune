@@ -306,7 +306,7 @@ public enum VideoPhases {
                 volume = min(max(0.0, v), 1.0)
             case .setRate(let r):
                 guard r.isFinite && r > 0 else { return [] }
-                rate = r
+                rate = min(max(r, 0.01), 64.0)
                 if playing, case .ready = run, hasPlayer {
                     effects.append(.setRate(rate))
                 }

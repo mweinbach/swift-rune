@@ -221,6 +221,49 @@ struct TextSpanInkMap: Sendable {
         }
         return Self(ranges: clipped)
     }
+}
+
+extension TextElision {
+    /// Remaps `boxes` onto drawn UTF-8 byte offsets into `out`, clearing `out` first
+    /// (`crates/rune/src/runtime/commit/text_layout.rs::Elision::inline_boxes_into`, commit `eeb2a18f3`).
+    ///
+    /// When `head == tail < contentLength` (empty cut before end of content, e.g. head/middle elision),
+    /// boxes at or past `tail` shift past the 3-byte ellipsis (`afterEllipsis`), while an end-of-text
+    /// box at `head == tail == contentLength` stays at `contentLength` before the ellipsis.
+    public func inlineBoxesInto(_ boxes: [InlineBoxRun], contentLength: Int, into out: inout [InlineBoxRun]) {
+        out.removeAll(keepingCapacity: true)
+        guard !boxes.isEmpty else { return }
+        out.reserveCapacity(boxes.count)
+        let after = afterEllipsis
+        for b in boxes {
+            let at = b.offset
+            let mapped: Int?
+            if at < head {
+                mapped = at
+            } else if at > tail {
+                mapped = after + (at - tail)
+            } else if at == tail && tail < contentLength {
+                mapped = after
+            } else if head == tail && at == contentLength {
+                mapped = at
+            } else {
+                mapped = nil
+            }
+            if let mapped {
+                out.append(InlineBoxRun(offset: mapped, box: b.box))
+            }
+        }
+    }
+
+    /// Convenience returning remapped inline boxes (`Elision::inline_boxes`).
+    public func inlineBoxes(_ boxes: [InlineBoxRun], contentLength: Int) -> [InlineBoxRun] {
+        var out: [InlineBoxRun] = []
+        inlineBoxesInto(boxes, contentLength: contentLength, into: &out)
+        return out
+    }
+}
+
+extension TextSpanInkMap {
 
     func color(at byte: Int) -> Color? {
         map.value(at: byte)

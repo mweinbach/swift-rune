@@ -59,8 +59,11 @@ internal enum FaceWeightsRegistry {
         family: String,
         requestedWeight: Float
     ) -> FaceWeights? {
+        let resolvedFamily = FontFamiliesRegistry.resolveFamilyName(family)
         for f in faces {
-            if f.family.caseInsensitiveCompare(family) == .orderedSame &&
+            let declaredResolved = FontFamiliesRegistry.resolveFamilyName(f.family)
+            if (f.family.caseInsensitiveCompare(family) == .orderedSame
+                || declaredResolved.caseInsensitiveCompare(resolvedFamily) == .orderedSame) &&
                f.range.lowerBound <= requestedWeight &&
                requestedWeight <= f.range.upperBound {
                 return f
@@ -152,7 +155,8 @@ internal enum FaceWeightsRegistry {
         italic: Bool,
         sizePx: CGFloat
     ) -> CTFont? {
-        let family = faces(in: familyName)
+        let resolvedName = FontFamiliesRegistry.resolveFamilyName(familyName)
+        let family = faces(in: resolvedName)
         // For a normal-width request CSS prefers progressively narrower faces before wider ones.
         let preferredWidth = family.map(\.width).min { a, b in
             (a > 5 ? 1 : 0, abs(a - 5)) < (b > 5 ? 1 : 0, abs(b - 5))

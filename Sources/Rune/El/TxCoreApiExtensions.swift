@@ -57,6 +57,29 @@ extension Tx {
         windowMaximizedValue
     }
 
+    /// Sets this window's programmatic pointer grab and cursor visibility mode (`Tx::set_pointer_mode`, `#2924`).
+    /// Idempotent when called with the same mode every frame; last call wins in a single turn.
+    public mutating func setPointerMode(_ mode: PointerMode) {
+        pointerModeSet = mode
+    }
+
+    /// Platform-applied programmatic pointer mode (`Tx::pointer_mode`, `#2924`).
+    public var pointerMode: PointerMode {
+        pointerModeValue
+    }
+
+    /// Drains summed raw relative pointer motion in logical points accumulated while programmatic
+    /// pointer mode was taken (`Tx::take_raw_pointer_motion`, `#2924`).
+    public mutating func takeRawPointerMotion() -> Vec2 {
+        rawPointerBuffer?.takeMotion() ?? .zero
+    }
+
+    /// Drains raw mouse button press/release events accumulated while programmatic pointer mode
+    /// was taken (`Tx::take_raw_pointer_buttons`, `#2924`).
+    public mutating func takeRawPointerButtons() -> [PointerButtonEvent] {
+        rawPointerBuffer?.takeButtons() ?? []
+    }
+
     /// File URLs currently being dragged over a drop target (`Tx::drag_paths`).
     public func dragPaths() -> [URL] {
         dragPathsValue

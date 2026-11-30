@@ -748,7 +748,8 @@ struct InputsAndContainersTests {
         #expect(rt.state.colOpen)
         #expect(rt.element(byKey: "col-body") != nil)
 
-        // Keyboard Tab -> Space/Enter activation on focused Accordion trigger (`accordions_and_collapsibles_read_open_and_open_by_any_input`)
+        // Keyboard Tab -> Space activation on focused Accordion trigger (`accordions_and_collapsibles_read_open_and_open_by_any_input`).
+        // Under the AppKit default (without `cx.pressOnReturn()`), Space activates the button trigger and Return does not (#2923).
         _ = rt.keyDown(KeyEvent(key: .tab), at: t + 0.01)
         t += 0.02
         _ = rt.frame(at: t)
@@ -760,11 +761,16 @@ struct InputsAndContainersTests {
         _ = rt.keyDown(KeyEvent(key: .enter), at: t + 0.01)
         t += 0.02
         _ = rt.frame(at: t)
+        #expect(!rt.state.open)
+        _ = rt.keyDown(KeyEvent(key: .space), at: t + 0.01)
+        t += 0.02
+        _ = rt.frame(at: t)
         #expect(rt.state.open)
 
-        // Collapsible trigger opens/closes on Tab -> Space / Enter and accessibilityAction(.press)
-        let colRt = Runtime<Bool>(state: false, viewport: Vec2(320, 160), pixelScale: 1.0, systemDark: true) { open, _ in
-            Collapsible<Bool>("Details", isOpen: open)
+        // Collapsible trigger opens/closes on Tab -> Space, Enter (when `cx.pressOnReturn()` is enabled), and accessibilityAction(.press)
+        let colRt = Runtime<Bool>(state: false, viewport: Vec2(320, 160), pixelScale: 1.0, systemDark: true) { open, cx in
+            cx.pressOnReturn()
+            return Collapsible<Bool>("Details", isOpen: open)
                 .onToggle { s, _ in s.toggle() }
                 .child(text("More words").key("col-body"))
                 .build(kit)

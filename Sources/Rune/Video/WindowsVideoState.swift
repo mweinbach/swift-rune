@@ -10,6 +10,110 @@ public enum WindowsVideoState {
     public static let soundBurst: UInt32 = 8
     public static let muteMarginSeconds: Double = 0.1
     public static let layerStarvedSeconds: Double = 0.25
+    /// Consecutive sample-less `ReadSample` iterations before still/thumbnail decoding stops (`3462ac124`).
+    public static let maxEmptyStillReads: Int = 64
+    /// Startup timeout for opening Windows WASAPI playback streams (`3462ac124`).
+    public static let wasapiStartupTimeoutSeconds: Double = 0.75
+
+    /// Playback clock anchor relating monotonic time `at` (seconds) to media position `pos` at `rate` (`3462ac124`).
+    public struct Anchor: Sendable, Equatable {
+        /// Maximum delta in seconds representable without overflowing nanosecond `Int64` clocks (~292 years).
+        public static let maxDeltaSeconds: Double = 9_223_372_036.0
+
+        public var at: Double
+        public var pos: Double
+        public var rate: Double
+
+        public init(at: Double, pos: Double, rate: Double) {
+            self.at = at
+            self.pos = pos
+            self.rate = rate
+        }
+
+        /// Media position at monotonic instant `t`.
+        public func position(at t: Double) -> Double {
+            if t >= at {
+                return pos + (t - at) * rate
+            } else {
+                return pos - (at - t) * rate
+            }
+        }
+
+        /// Monotonic instant when the clock reaches `targetPos`; returns `at` on non-positive/non-finite
+        /// rates or deltas that would overflow monotonic clock arithmetic (`3462ac124`).
+        public func when(_ targetPos: Double) -> Double {
+            guard rate > 0.0 && rate.isFinite else { return at }
+            let d = (targetPos - pos) / rate
+            guard d.isFinite && abs(d) <= Self.maxDeltaSeconds else { return at }
+            let target = at + d
+            return target.isFinite ? target : at
+        }
+    }
+
+    /// Clamps an `MF_MT_MINIMUM_DISPLAY_APERTURE` box `(offsetX, offsetY, width, height)` inside
+    /// `coded` (`>= 2 x 2`), keeping all four coordinates even and at least `2 x 2` (`3462ac124`).
+    public static func clampAperture(
+        coded: (UInt32, UInt32),
+        offsetX: Int16,
+        offsetY: Int16,
+        width: Int32,
+        height: Int32
+    ) -> (UInt32, UInt32, UInt32, UInt32) {
+        if width <= 0 || height <= 0 {
+            return (0, 0, max(coded.0 & ~1, 2), max(coded.1 & ~1, 2))
+        }
+        let maxX = coded.0 > 2 ? coded.0 - 2 : 0
+        let maxY = coded.1 > 2 ? coded.1 - 2 : 0
+        let x = min(UInt32(max(offsetX, 0)), maxX) & ~1
+        let y = min(UInt32(max(offsetY, 0)), maxY) & ~1
+        let remW = coded.0 >= x ? coded.0 - x : 0
+        let remH = coded.1 >= y ? coded.1 - y : 0
+        let w = max(min(UInt32(width), remW) & ~1, 2)
+        let h = max(min(UInt32(height), remH) & ~1, 2)
+        return (x, y, w, h)
+    }
+
+    /// Validates NV12 plane pitch and byte length against `crop` (`(x, y, w, h)`), returning the
+    /// luma plane row count (`uv` starts at `rows * pitch`) when every luma and chroma row slice
+    /// lies within `avail` bytes from scanline 0 (`3462ac124`).
+    public static func nv12LumaRows(
+        pitch: Int32,
+        avail: Int,
+        codedHeight: UInt32,
+        crop: (UInt32, UInt32, UInt32, UInt32)
+    ) -> Int? {
+        guard pitch > 0, avail >= 0 else { return nil }
+        let p = Int(pitch)
+        let x = Int(crop.0)
+        let y = Int(crop.1)
+        let w = Int(crop.2)
+        let h = Int(crop.3)
+        if w < 2 || h < 2 || ((x | y | w | h) & 1) != 0 {
+            return nil
+        }
+        let (xEnd, xOv) = x.addingReportingOverflow(w)
+        if xOv || xEnd > p {
+            return nil
+        }
+        let (yEnd, yOv) = y.addingReportingOverflow(h)
+        if yOv {
+            return nil
+        }
+        let (avail2, aOv) = UInt64(avail).multipliedReportingOverflow(by: 2)
+        let (pitch3, pOv) = UInt64(p).multipliedReportingOverflow(by: 3)
+        let inferred: Int
+        if aOv || pOv || pitch3 == 0 {
+            inferred = 0
+        } else {
+            inferred = Int(min(avail2 / pitch3, UInt64(Int.max)))
+        }
+        let rows: Int = (inferred == 0) ? max(Int(codedHeight), yEnd) : max(inferred, yEnd)
+        let (totalRows, trOv) = rows.addingReportingOverflow(yEnd / 2)
+        if trOv { return nil }
+        let (neededBytes, nbOv) = totalRows.multipliedReportingOverflow(by: p)
+        if nbOv || neededBytes > avail { return nil }
+        return rows
+    }
 
     public struct LayerSize: Sendable, Equatable, Hashable {
         public var width: UInt32

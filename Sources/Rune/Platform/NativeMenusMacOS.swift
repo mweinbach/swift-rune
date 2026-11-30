@@ -475,13 +475,17 @@ public final class RuneNativeMenuTarget: NSObject {
     }
 
     @objc public func runeMenuAction(_ sender: NSMenuItem) {
-        guard isEnabledFlag else { return }
-        let id = itemId
-        let cb = handler
-        if keysFirst && RuneStandardMenuRouter.deferKey({ cb(id) }) {
-            return
+        // AppKit's NSMenuItem target is non-retaining; keep self alive until the callback returns
+        // even if the callback clears or replaces the menu snapshot (`native_menu/macos.rs`).
+        withExtendedLifetime(self) {
+            guard isEnabledFlag else { return }
+            let id = itemId
+            let cb = handler
+            if keysFirst && RuneStandardMenuRouter.deferKey({ cb(id) }) {
+                return
+            }
+            cb(id)
         }
-        cb(id)
     }
 
     @objc public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -504,16 +508,23 @@ public final class RuneNativeMenuHost {
 
     public init() {}
 
-    public func clear() {
-        func clearTargets(_ item: NSMenuItem) {
-            item.target = nil
-            item.action = nil
-            if let sub = item.submenu {
-                for child in sub.items { clearTargets(child) }
-            }
+    private static func clearItemTargets(_ item: NSMenuItem) {
+        item.target = nil
+        item.action = nil
+        if let sub = item.submenu {
+            for child in sub.items { clearItemTargets(child) }
         }
+    }
+
+    private static func clearMenuTargets(_ menu: NSMenu) {
+        for item in menu.items {
+            clearItemTargets(item)
+        }
+    }
+
+    public func clear() {
         for pair in entries {
-            clearTargets(pair.item)
+            Self.clearItemTargets(pair.item)
             pair.menu.removeItem(pair.item)
         }
         entries.removeAll()
@@ -521,6 +532,9 @@ public final class RuneNativeMenuHost {
             RuneDefaultMacMenus.removeTopIfEmpty(root: topPair.root, top: topPair.top)
         }
         tops.removeAll()
+        if let oldDock = dockMenu {
+            Self.clearMenuTargets(oldDock)
+        }
         targets.removeAll()
         dockMenu = nil
         RuneDefaultMacMenus.syncStandard()
@@ -708,7 +722,13 @@ public final class RuneNativeMenuHost {
             }
         }
 
+        let previousJumpMenu = jumpMenu
         jumpMenu = menu
+        // AppKit's item targets are non-retaining and the Dock may still hold the replaced menu:
+        // detach its items before releasing the previous targets (`native_menu/macos.rs`, `0d6f2445a`).
+        if let previousJumpMenu {
+            Self.clearMenuTargets(previousJumpMenu)
+        }
         jumpTargets = newTargets
     }
 

@@ -237,6 +237,43 @@ public enum ImageSVGSecurity: Sendable {
     /// Maximum output raster side for `svg_rgba` and `svg_rgba_cover`.
     public static let maxSVGSide: UInt32 = 4096
 
+    /// Validates and computes an SVG layer's padded integer bounding box (`svg.rs::layer_int_rect`, `5a228fe80`).
+    /// Returns `nil` when any coordinate is non-finite or the padded bounds overflow `Int32` / `UInt32`.
+    public static func checkedLayerBounds(
+        x: Float,
+        y: Float,
+        width: Float,
+        height: Float,
+        pad: Int32
+    ) -> (x: Int32, y: Int32, width: UInt32, height: UInt32)? {
+        guard x.isFinite, y.isFinite, width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return nil
+        }
+        let (growSigned, growOF) = pad.multipliedReportingOverflow(by: 2)
+        guard !growOF, let grow = UInt32(exactly: growSigned) else { return nil }
+        let fx = Double(floor(x))
+        let fy = Double(floor(y))
+        let cw = Double(ceil(width))
+        let ch = Double(ceil(height))
+        guard fx >= Double(Int32.min), fx <= Double(Int32.max),
+              fy >= Double(Int32.min), fy <= Double(Int32.max),
+              cw >= 0, cw <= Double(UInt32.max),
+              ch >= 0, ch <= Double(UInt32.max) else {
+            return nil
+        }
+        let (ix, xOF) = Int32(fx).subtractingReportingOverflow(pad)
+        let (iy, yOF) = Int32(fy).subtractingReportingOverflow(pad)
+        let (iw, wOF) = max(UInt32(1), UInt32(cw)).addingReportingOverflow(grow)
+        let (ih, hOF) = max(UInt32(1), UInt32(ch)).addingReportingOverflow(grow)
+        guard !xOF, !yOF, !wOF, !hOF else { return nil }
+        // Confirm right/bottom edges also fit in Int32 (matching `tiny_skia::IntRect::from_xywh`).
+        guard Int64(ix) + Int64(iw) <= Int64(Int32.max),
+              Int64(iy) + Int64(ih) <= Int64(Int32.max) else {
+            return nil
+        }
+        return (ix, iy, iw, ih)
+    }
+
     /// Iterative byte scan for open XML element depth, run before parsing so deeply nested
     /// input (including markup expanded through reachable DTD `<!ENTITY>` definitions) cannot
     /// overflow the stack (`crates/rune-image/src/svg.rs` `svg_exceeds_depth`).
@@ -269,15 +306,36 @@ public enum ImageSVGSecurity: Sendable {
                 i = pos
 
                 if b[i] == UInt8(ascii: "&") {
-                    if let (name, after) = parseEntityRef(b, start: i), let val = entities[name] {
-                        i = after
-                        if frames.count >= 10 || entityRefs >= 255 { return true }
-                        expandedBytes += val.count
-                        if expandedBytes > maxSVGBytes { return true }
-                        entityRefs += 1
-                        frames.append((b, i))
-                        frames.append((val, 0))
-                        break
+                    if let (name, after) = parseEntityRef(b, start: i) {
+                        if let val = entities[name] {
+                            i = after
+                            if frames.count >= 10 || entityRefs >= 255 { return true }
+                            expandedBytes += val.count
+                            if expandedBytes > maxSVGBytes { return true }
+                            entityRefs += 1
+                            frames.append((b, i))
+                            frames.append((val, 0))
+                            break
+                        }
+                    } else {
+                        // A `&` whose name runs past the 256-byte bound with no whitespace, `<`,
+                        // `&`, or `;` before it could expand uncounted inside an XML parser: refuse
+                        // it while keeping numeric character references (`&#...`) valid (`5a228fe80`).
+                        let nextIdx = i + 1
+                        if nextIdx < b.count && b[nextIdx] != UInt8(ascii: "#") {
+                            let boundEnd = min(b.count, nextIdx + 256)
+                            var hasTerminator = false
+                            for k in nextIdx..<boundEnd {
+                                let c = b[k]
+                                if c == UInt8(ascii: ";") || c == UInt8(ascii: "<") || c == UInt8(ascii: "&") || isAsciiWS(c) {
+                                    hasTerminator = true
+                                    break
+                                }
+                            }
+                            if !hasTerminator {
+                                return true
+                            }
+                        }
                     }
                     i += 1
                     continue

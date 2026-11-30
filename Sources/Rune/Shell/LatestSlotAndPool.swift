@@ -61,16 +61,25 @@ internal struct LatestSlot<T: Sendable>: @unchecked Sendable {
         return nil
     }
 
-    /// Supersedes every earlier request, waiting until `due` and dropping any untaken answer.
-    mutating func wait(due: Double, work: @escaping @Sendable () throws -> T?) {
+    /// Supersedes every earlier request, waiting until `due` and returning any superseded request
+    /// so the caller drops it outside the lock (`2d480018f`).
+    @discardableResult
+    mutating func wait(due: Double, work: @escaping @Sendable () throws -> T?) -> Request {
         let attempt = seq.next()
+        let previous = request
         request = .waiting(Job(attempt: attempt, due: due, work: work))
+        return previous
     }
 
-    /// Drops the newest request, running or not, and any untaken answer.
-    mutating func cancel() {
+    /// Drops the newest request, running or not, returning any superseded request and key
+    /// so the caller drops them outside the lock (`2d480018f`).
+    @discardableResult
+    mutating func cancel() -> (previous: Request, oldKey: AnyHashable?) {
+        let previous = request
+        let oldKey = key
         request = .settled(nil)
         key = nil
+        return (previous, oldKey)
     }
 
     /// Transitions the waiting request into `.running` and returns its job.
@@ -172,22 +181,44 @@ internal final class LatestPool: @unchecked Sendable {
     private var startedThreads: Int = 0
     private let maxThreads: Int
     private let idleExit: TimeInterval
+    private var refuseWorkerSpawns: Bool = false
 
     init(maxThreads: Int, idleExit: TimeInterval) {
         self.maxThreads = max(1, maxThreads)
         self.idleExit = max(0.001, idleExit)
     }
 
-    func submit(_ task: any LatestDrive) {
+    /// Test seam simulating worker thread spawn refusal (`2d480018f`).
+    func setRefuseWorkers(_ refuse: Bool) {
+        cond.lock()
+        refuseWorkerSpawns = refuse
+        cond.unlock()
+    }
+
+    /// Submits `task`; returns `true` when queued on an active or newly started worker, or `false`
+    /// when a worker could not be started and the task was rolled back for the next submit (`2d480018f`).
+    @discardableResult
+    func submit(_ task: any LatestDrive) -> Bool {
         #if os(WASI)
         WASIEventLoop.schedule { task.drive() }
+        return true
         #else
         cond.lock()
         queue.pushBack(task)
         cond.signal()
         if queue.count <= idleThreads || liveThreads >= maxThreads {
             cond.unlock()
-            return
+            return true
+        }
+        if refuseWorkerSpawns {
+            // Undo queueing when no worker can run it so the next submit retries cleanly.
+            var remaining = QueueDeque<any LatestDrive>()
+            while let queued = queue.popFront() {
+                if queued !== task { remaining.pushBack(queued) }
+            }
+            queue = remaining
+            cond.unlock()
+            return false
         }
         liveThreads += 1
         startedThreads += 1
@@ -198,6 +229,7 @@ internal final class LatestPool: @unchecked Sendable {
         }
         thread.name = "rune-latest"
         thread.start()
+        return true
         #endif
     }
 

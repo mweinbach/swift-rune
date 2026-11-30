@@ -1296,6 +1296,13 @@
           "note": "Exercises commit intent sequences and two-handler merges."
         },
         {
+          "upstream": "src/el/tx/wake_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/el/tx/window.rs",
           "swift": [
             "Sources/Rune/El/TxCoreApiExtensions.swift",
@@ -1384,7 +1391,7 @@
           "status": "partial"
         },
         {
-          "upstream": "src/el/visuals.rs",
+          "upstream": "src/el/visuals/image.rs",
           "swift": [
             "Sources/Rune/El.swift",
             "Sources/Rune/Runtime.swift",
@@ -1392,8 +1399,51 @@
             "Tests/RuneTests/MotionGateExtendedParityTests.swift",
             "Sources/Rune/El/ElCoreApiExtensions.swift"
           ],
-          "status": "partial",
-          "note": "Authored blur motion drives the actual native layer. Four curves across seven sample times and two blend spaces matched Rust layer sigma and bounds within 0.001. Native Metal pixels matched within two sRGB channel values and four in linear blending. Other visual modifiers retain separate comparisons."
+          "status": "partial"
+        },
+        {
+          "upstream": "src/el/visuals/interaction.rs",
+          "swift": [
+            "Sources/Rune/El.swift",
+            "Sources/Rune/Runtime.swift",
+            "Tests/RuneTests/RenderSlice3CacheTests.swift",
+            "Tests/RuneTests/MotionGateExtendedParityTests.swift",
+            "Sources/Rune/El/ElCoreApiExtensions.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/el/visuals/mod.rs",
+          "swift": [
+            "Sources/Rune/El.swift",
+            "Sources/Rune/Runtime.swift",
+            "Tests/RuneTests/RenderSlice3CacheTests.swift",
+            "Tests/RuneTests/MotionGateExtendedParityTests.swift",
+            "Sources/Rune/El/ElCoreApiExtensions.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/el/visuals/motion.rs",
+          "swift": [
+            "Sources/Rune/El.swift",
+            "Sources/Rune/Runtime.swift",
+            "Tests/RuneTests/RenderSlice3CacheTests.swift",
+            "Tests/RuneTests/MotionGateExtendedParityTests.swift",
+            "Sources/Rune/El/ElCoreApiExtensions.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/el/visuals/paint.rs",
+          "swift": [
+            "Sources/Rune/El.swift",
+            "Sources/Rune/Runtime.swift",
+            "Tests/RuneTests/RenderSlice3CacheTests.swift",
+            "Tests/RuneTests/MotionGateExtendedParityTests.swift",
+            "Sources/Rune/El/ElCoreApiExtensions.swift"
+          ],
+          "status": "partial"
         },
         {
           "upstream": "src/file_dialog.rs",
@@ -1924,6 +1974,13 @@
           ],
           "status": "ported",
           "note": "Shared host event translation across window, overlay, web, and virtual desktop hosts (#1222, #1226)."
+        },
+        {
+          "upstream": "src/input/host_events_ime_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/input/host_events_tests.rs",
@@ -2650,7 +2707,28 @@
           "status": "ported"
         },
         {
-          "upstream": "src/overlay/draw.rs",
+          "upstream": "src/overlay/draw/mod.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/overlay/draw/present.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/overlay/draw/warm.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/overlay/draw/work.rs",
           "swift": [
             "Sources/Rune/Runtime.swift"
           ],
@@ -2731,7 +2809,28 @@
           "status": "ported"
         },
         {
-          "upstream": "src/overlay/input.rs",
+          "upstream": "src/overlay/input/hold.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/overlay/input/mod.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/overlay/input/native.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/overlay/input/wake.rs",
           "swift": [
             "Sources/Rune/Runtime.swift"
           ],
@@ -3070,7 +3169,31 @@
           "status": "ported"
         },
         {
-          "upstream": "src/platform/android/host.rs",
+          "upstream": "src/platform/android/host/emit.rs",
+          "swift": [
+            "Sources/Rune/AndroidBridge.swift",
+            "Sources/CRuneAndroid/AndroidBridgeShims.c"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/platform/android/host/jni.rs",
+          "swift": [
+            "Sources/Rune/AndroidBridge.swift",
+            "Sources/CRuneAndroid/AndroidBridgeShims.c"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/platform/android/host/mod.rs",
+          "swift": [
+            "Sources/Rune/AndroidBridge.swift",
+            "Sources/CRuneAndroid/AndroidBridgeShims.c"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/platform/android/host/selection.rs",
           "swift": [
             "Sources/Rune/AndroidBridge.swift",
             "Sources/CRuneAndroid/AndroidBridgeShims.c"
@@ -4823,6 +4946,13 @@
           "note": "The standard Win32 CPU path retains a top-down DIB and repaints from saved pixels. Native Windows ARM64 and emulated x64 checked disjoint dirty rectangles, untouched gaps, exposure, odd stride, resize, failed-GetDC recovery and GDI handle release. The pinned asynchronous prefault/free helper has no corresponding implementation here."
         },
         {
+          "upstream": "src/platform/win32/dib_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/platform/win32/dpi_drag.rs",
           "swift": [
             "Sources/Rune/Win32Platform.swift",
@@ -5510,6 +5640,13 @@
           "status": "ported"
         },
         {
+          "upstream": "src/quit/tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/quit/win32.rs",
           "swift": [
             "Sources/CRuneWin32/GroupWake.c",
@@ -5622,6 +5759,13 @@
           "status": "partial"
         },
         {
+          "upstream": "src/render/cpu_boot/bin_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/render/cpu_boot/blend.rs",
           "swift": [
             "Sources/Rune/MetalRenderer.swift"
@@ -5641,6 +5785,13 @@
             "Sources/Rune/MetalRenderer.swift"
           ],
           "status": "partial"
+        },
+        {
+          "upstream": "src/render/cpu_boot/drift_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/render/cpu_boot/fill.rs",
@@ -5666,6 +5817,13 @@
             "Sources/Rune/MetalRenderer.swift"
           ],
           "status": "partial"
+        },
+        {
+          "upstream": "src/render/cpu_boot/pool_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/render/cpu_boot/raster.rs",
@@ -6482,12 +6640,60 @@
           "status": "ported"
         },
         {
-          "upstream": "src/runtime/api.rs",
+          "upstream": "src/runtime/api/a11y.rs",
           "swift": [
             "Sources/Rune/Runtime.swift"
           ],
-          "status": "ported",
-          "note": "Runtime public frame/input/query API surface."
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/api/elements.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/api/frame.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/api/mod.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/api/motion.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/api/settings.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/api/test_support.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/api/update.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/runtime/aspect_fit_tests.rs",
@@ -6690,6 +6896,13 @@
           "status": "partial"
         },
         {
+          "upstream": "src/runtime/commit/text_layout_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/runtime/commit/watch.rs",
           "swift": [
             "Sources/Rune/Runtime.swift"
@@ -6856,6 +7069,13 @@
           ],
           "status": "ported",
           "note": "Frame wake deadline resolution (#1237 split)."
+        },
+        {
+          "upstream": "src/runtime/frame/wakes_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/runtime/grid_tests.rs",
@@ -7051,7 +7271,47 @@
           "status": "partial"
         },
         {
-          "upstream": "src/runtime/input/focus.rs",
+          "upstream": "src/runtime/input/focus/keys.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Runtime/FocusWhenShownAndPollSplit.swift",
+            "Tests/RuneTests/FocusWhenShownParityTests.swift",
+            "Tests/RuneTests/Slice4EdgeParityWave3BTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/focus/mod.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Runtime/FocusWhenShownAndPollSplit.swift",
+            "Tests/RuneTests/FocusWhenShownParityTests.swift",
+            "Tests/RuneTests/Slice4EdgeParityWave3BTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/focus/query.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Runtime/FocusWhenShownAndPollSplit.swift",
+            "Tests/RuneTests/FocusWhenShownParityTests.swift",
+            "Tests/RuneTests/Slice4EdgeParityWave3BTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/focus/set.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Runtime/FocusWhenShownAndPollSplit.swift",
+            "Tests/RuneTests/FocusWhenShownParityTests.swift",
+            "Tests/RuneTests/Slice4EdgeParityWave3BTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/focus/sync.rs",
           "swift": [
             "Sources/Rune/Runtime.swift",
             "Sources/Rune/Runtime/FocusWhenShownAndPollSplit.swift",
@@ -7308,7 +7568,7 @@
           "note": "Extracted sibling unit tests"
         },
         {
-          "upstream": "src/runtime/input/pointer.rs",
+          "upstream": "src/runtime/input/pointer/cursor.rs",
           "swift": [
             "Sources/Rune/Runtime.swift",
             "Sources/Rune/Input/PointerHitParity.swift",
@@ -7317,10 +7577,70 @@
             "Tests/RuneTests/WheelOwnerHandoffParityTests.swift",
             "Sources/Rune/Input/CanvasGestureAndTouch.swift",
             "Tests/RuneTests/TouchTapParityTests.swift",
-            "Tests/RuneTests/WheelChainParityTests.swift"
+            "Tests/RuneTests/WheelChainParityTests.swift",
+            "Sources/Rune/Input/PointerMode.swift"
           ],
-          "status": "partial",
-          "note": "A mouse pressOnDown runs immediately with touchTap() false. A finger waits for release inside the target."
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/pointer/drag.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Input/PointerHitParity.swift",
+            "Tests/RuneTests/PointerHitParityTests.swift",
+            "Sources/Rune/Input/WheelLock.swift",
+            "Tests/RuneTests/WheelOwnerHandoffParityTests.swift",
+            "Sources/Rune/Input/CanvasGestureAndTouch.swift",
+            "Tests/RuneTests/TouchTapParityTests.swift",
+            "Tests/RuneTests/WheelChainParityTests.swift",
+            "Sources/Rune/Input/PointerMode.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/pointer/mod.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Input/PointerHitParity.swift",
+            "Tests/RuneTests/PointerHitParityTests.swift",
+            "Sources/Rune/Input/WheelLock.swift",
+            "Tests/RuneTests/WheelOwnerHandoffParityTests.swift",
+            "Sources/Rune/Input/CanvasGestureAndTouch.swift",
+            "Tests/RuneTests/TouchTapParityTests.swift",
+            "Tests/RuneTests/WheelChainParityTests.swift",
+            "Sources/Rune/Input/PointerMode.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/pointer/press.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Input/PointerHitParity.swift",
+            "Tests/RuneTests/PointerHitParityTests.swift",
+            "Sources/Rune/Input/WheelLock.swift",
+            "Tests/RuneTests/WheelOwnerHandoffParityTests.swift",
+            "Sources/Rune/Input/CanvasGestureAndTouch.swift",
+            "Tests/RuneTests/TouchTapParityTests.swift",
+            "Tests/RuneTests/WheelChainParityTests.swift",
+            "Sources/Rune/Input/PointerMode.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/input/pointer/wheel.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Input/PointerHitParity.swift",
+            "Tests/RuneTests/PointerHitParityTests.swift",
+            "Sources/Rune/Input/WheelLock.swift",
+            "Tests/RuneTests/WheelOwnerHandoffParityTests.swift",
+            "Sources/Rune/Input/CanvasGestureAndTouch.swift",
+            "Tests/RuneTests/TouchTapParityTests.swift",
+            "Tests/RuneTests/WheelChainParityTests.swift",
+            "Sources/Rune/Input/PointerMode.swift"
+          ],
+          "status": "partial"
         },
         {
           "upstream": "src/runtime/input/pointer_lock.rs",
@@ -7333,6 +7653,13 @@
           "upstream": "src/runtime/input/pointer_lock_tests.rs",
           "swift": [
             "Tests/RuneTests/Sync2921RuntimeA11yInputTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/runtime/input/pointer_mode_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
           ],
           "status": "ported"
         },
@@ -7991,11 +8318,72 @@
           "note": "Both original Rust tests and native Swift passed all 37,448 transitions, including emitted layer reuse. Real Metal tests also verify an overflowing 2\u00d7 scale settles, pinch reuses across 60 steps and the resting texture is upgraded at the final resolution."
         },
         {
-          "upstream": "src/runtime/paint/content.rs",
+          "upstream": "src/runtime/paint/content/clip.rs",
           "swift": [
             "Sources/Rune/Runtime.swift",
             "Sources/Rune/Render/RenderElAndRuntime.swift",
-            "Tests/RuneTests/ParagraphsFindParityTests.swift"
+            "Tests/RuneTests/ParagraphsFindParityTests.swift",
+            "Sources/Rune/Render/PaintBands.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/paint/content/icon.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Render/RenderElAndRuntime.swift",
+            "Tests/RuneTests/ParagraphsFindParityTests.swift",
+            "Sources/Rune/Render/PaintBands.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/paint/content/mod.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Render/RenderElAndRuntime.swift",
+            "Tests/RuneTests/ParagraphsFindParityTests.swift",
+            "Sources/Rune/Render/PaintBands.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/paint/content/shape.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Render/RenderElAndRuntime.swift",
+            "Tests/RuneTests/ParagraphsFindParityTests.swift",
+            "Sources/Rune/Render/PaintBands.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/paint/content/text/deco.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Render/RenderElAndRuntime.swift",
+            "Tests/RuneTests/ParagraphsFindParityTests.swift",
+            "Sources/Rune/Render/PaintBands.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/paint/content/text/field.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Render/RenderElAndRuntime.swift",
+            "Tests/RuneTests/ParagraphsFindParityTests.swift",
+            "Sources/Rune/Render/PaintBands.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/runtime/paint/content/text/mod.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Render/RenderElAndRuntime.swift",
+            "Tests/RuneTests/ParagraphsFindParityTests.swift",
+            "Sources/Rune/Render/PaintBands.swift"
           ],
           "status": "partial"
         },
@@ -8089,6 +8477,13 @@
           "note": "Internal Rust paint subtree/quad copy cache (matching src/runtime/paint/keep.rs); byte-identical output."
         },
         {
+          "upstream": "src/runtime/paint/quads_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/runtime/paint/raster_check.rs",
           "swift": [
             "Sources/Rune/Runtime.swift",
@@ -8124,6 +8519,13 @@
           "swift": [],
           "status": "n/a",
           "note": "Internal Rust paint subtree/quad copy cache (matching src/runtime/paint/keep.rs); byte-identical output."
+        },
+        {
+          "upstream": "src/runtime/paint/shift_shadow_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/runtime/paint/shift_tests.rs",
@@ -10313,6 +10715,13 @@
           "status": "ported"
         },
         {
+          "upstream": "src/system_material/windows/policy_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Sync2921GpuRenderRuntimeAndMaterialTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/system_material/windows/probe.rs",
           "swift": [
             "Sources/Rune/SystemMaterial/SystemMaterialWindows.swift"
@@ -10348,6 +10757,14 @@
             "Sources/CRuneWin32/Taskbar.c"
           ],
           "status": "partial"
+        },
+        {
+          "upstream": "src/testing.rs",
+          "swift": [
+            "Sources/Rune/Runtime.swift",
+            "Sources/Rune/Tooling.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/text.rs",
@@ -10774,6 +11191,13 @@
           "note": "The CLI numbers captured source frames, scales retained image sizes and includes the gutter in strip dimensions. Native Rust and Swift matched across skipped frames, scale 2, scale 1.375, empty and keyed crops."
         },
         {
+          "upstream": "src/tooling/strip_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2CoreRuntimePlatformTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/tooling/test_alloc.rs",
           "swift": [
             "Sources/Rune/Tooling.swift"
@@ -10929,13 +11353,6 @@
             "Tests/RuneTests/Sync2921WebAndroidWebTests.swift"
           ],
           "status": "ported"
-        },
-        {
-          "upstream": "src/window.rs",
-          "swift": [
-            "Sources/Rune/MacOSApp.swift"
-          ],
-          "status": "partial"
         },
         {
           "upstream": "src/window/app_events.rs",
@@ -11234,6 +11651,20 @@
           "note": "An unbound WindowHandle queues focus, position and hide for a headless consumer. The test sees pending only before draining and checks ordered requests and a second empty drain. Additional bound/unbound coverage checks forwarding."
         },
         {
+          "upstream": "src/window/handler.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/helpers.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift"
+          ],
+          "status": "partial"
+        },
+        {
           "upstream": "src/window/host.rs",
           "swift": [
             "Sources/Rune/MacOSApp.swift",
@@ -11277,7 +11708,62 @@
           "note": "Type-erased window host app bridge."
         },
         {
-          "upstream": "src/window/host/create.rs",
+          "upstream": "src/window/host/create/a11y.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/create/first_frame.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/create/gpu.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/create/mod.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/create/plan.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/create/surface.rs",
           "swift": [
             "Sources/Rune/MacOSApp.swift",
             "Sources/Rune/Win32Platform.swift",
@@ -11303,7 +11789,95 @@
           "note": "Window host draw and reblend miss tests (#1236)."
         },
         {
-          "upstream": "src/window/host/events.rs",
+          "upstream": "src/window/host/events/a11y.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/files.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/mod.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/paint.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/user.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/window/geometry.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/window/keys.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/window/mod.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/Rune/LinuxPlatform.swift",
+            "Sources/Rune/Platform/DesktopWindowGroup.swift",
+            "Tests/RuneTests/DesktopWindowGroupTests.swift"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/host/events/window/pointer.rs",
           "swift": [
             "Sources/Rune/MacOSApp.swift",
             "Sources/Rune/Win32Platform.swift",
@@ -11493,6 +12067,13 @@
           "status": "ported"
         },
         {
+          "upstream": "src/window/mod.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift"
+          ],
+          "status": "partial"
+        },
+        {
           "upstream": "src/window/panic_trap.rs",
           "swift": [
             "Sources/Rune/Platform/WindowLifecycleMachines.swift"
@@ -11646,6 +12227,13 @@
           ],
           "status": "partial",
           "note": "Extracted sibling unit tests"
+        },
+        {
+          "upstream": "src/window/startup.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift"
+          ],
+          "status": "partial"
         },
         {
           "upstream": "src/window/state.rs",
@@ -12092,6 +12680,13 @@
           "status": "ported"
         },
         {
+          "upstream": "src/window/wake.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift"
+          ],
+          "status": "partial"
+        },
+        {
           "upstream": "src/window/warm_frame.rs",
           "swift": [
             "Sources/Rune/Render/WarmMachine.swift"
@@ -12154,6 +12749,39 @@
           ],
           "status": "partial",
           "note": "Ordinary Windows ARM64 App.run proved CPU-only drawing without OpenGL, matched first CPU and GPU colors during handoff, direct GPU, and interactive fallback after genuine shader failures through all three 30-second retries. Rust uses distinct delayed-handoff timing and in-place prefaulted DIB writes. Direct WGL sharing still requires suitable hardware."
+        },
+        {
+          "upstream": "src/window/win32/handover/host.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Platform/WindowsCPUWindow.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/CRuneWin32/CpuDib.c",
+            "Sources/CRuneWin32/WGLHandover.cpp"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/win32/handover/surface.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Platform/WindowsCPUWindow.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/CRuneWin32/CpuDib.c",
+            "Sources/CRuneWin32/WGLHandover.cpp"
+          ],
+          "status": "partial"
+        },
+        {
+          "upstream": "src/window/win32/handover/thread.rs",
+          "swift": [
+            "Sources/Rune/MacOSApp.swift",
+            "Sources/Rune/Platform/WindowsCPUWindow.swift",
+            "Sources/Rune/Win32Platform.swift",
+            "Sources/CRuneWin32/CpuDib.c",
+            "Sources/CRuneWin32/WGLHandover.cpp"
+          ],
+          "status": "partial"
         },
         {
           "upstream": "src/window/win32/handover/waiting.rs",
@@ -13013,6 +13641,13 @@
           "status": "partial"
         },
         {
+          "upstream": "src/markdown/find_tests.rs",
+          "swift": [
+            "Tests/RuneKitTests/MarkdownPerfAndFindTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/markdown/hard_breaks_tests.rs",
           "swift": [
             "Tests/RuneKitTests/Sync2921KitMathMarkdownTests.swift"
@@ -13126,6 +13761,13 @@
           ],
           "status": "ported",
           "note": "Markdown GFM table parser."
+        },
+        {
+          "upstream": "src/markdown/perf_tests.rs",
+          "swift": [
+            "Tests/RuneKitTests/MarkdownPerfAndFindTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/markdown/plain.rs",
@@ -13640,6 +14282,20 @@
           "status": "ported"
         },
         {
+          "upstream": "src/shell/split_pane.rs",
+          "swift": [
+            "Sources/RuneKit/Shell/SplitPane.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/shell/split_pane_tests.rs",
+          "swift": [
+            "Tests/RuneKitTests/SplitPaneTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/shell/tab_strip.rs",
           "swift": [
             "Sources/RuneKit/Shell.swift",
@@ -14024,6 +14680,13 @@
           "note": "Motion scene per-frame stepping."
         },
         {
+          "upstream": "src/scene/frame_tests.rs",
+          "swift": [
+            "Tests/RuneMotionTests/UpstreamSyncMotionTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/scene/layout.rs",
           "swift": [
             "Sources/RuneMotion/Scene.swift"
@@ -14049,6 +14712,13 @@
           "upstream": "src/scene/presence.rs",
           "swift": [
             "Sources/RuneMotion/ScenePresence.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/scene/presence_tests.rs",
+          "swift": [
+            "Tests/RuneMotionTests/UpstreamSyncMotionTests.swift"
           ],
           "status": "ported"
         },
@@ -16662,6 +17332,15 @@
           "note": "Extracted sibling unit tests"
         },
         {
+          "upstream": "src/sync.rs",
+          "swift": [
+            "Sources/Rune/Core/Wave1BStubs.swift",
+            "Sources/Rune/Live.swift",
+            "Sources/Rune/Shell/LatestSlotAndPool.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/task.rs",
           "swift": [
             "Sources/Rune/Runtime.swift",
@@ -16776,6 +17455,13 @@
           ],
           "status": "ported",
           "note": "UAX #29 path word segmentation, ZWNJ preservation, pill stops, bidi CaretVisualStepper wired in Edit.handleKey(_:layout:) & Runtime.keyDown (CaretMotionAndDir.swift + Edit.swift + Runtime.swift + TextAuditCloseoutTests.swift)"
+        },
+        {
+          "upstream": "src/caret_motion_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/color_tests.rs",
@@ -17496,6 +18182,22 @@
           "status": "ported"
         },
         {
+          "upstream": "src/cache.rs",
+          "swift": [
+            "Sources/Rune/Image/RuntimeImageAtlas.swift",
+            "Sources/Rune/Image/ImageContentDigest.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/decode.rs",
+          "swift": [
+            "Sources/Rune/Image/ImageDecoders.swift",
+            "Sources/Rune/Image/ImageHeaderValidator.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/decode_tests.rs",
           "swift": [
             "Tests/RuneTests/Sync2921ImageMediaImageTests.swift"
@@ -17576,6 +18278,14 @@
           "upstream": "src/icc_tests.rs",
           "swift": [
             "Tests/RuneTests/Sync2921ImageMediaImageTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/image.rs",
+          "swift": [
+            "Sources/Rune/Image/PixelsAtlas.swift",
+            "Sources/Rune/Image/ImageSVGSecurity.swift"
           ],
           "status": "ported"
         },
@@ -17820,6 +18530,14 @@
           "note": "Media and native surface module root."
         },
         {
+          "upstream": "src/lock.rs",
+          "swift": [
+            "Sources/Rune/MediaPipeline.swift",
+            "Sources/Rune/Audio/AudioWorkerAndOutput.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/native_surface/completion_tests.rs",
           "swift": [
             "Tests/RuneTests/Sync2921ImageMediaVideoSurfaceTests.swift"
@@ -17892,6 +18610,13 @@
             "Tests/Browser/production-surfaces.html"
           ],
           "status": "partial"
+        },
+        {
+          "upstream": "src/native_surface/observer_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/native_surface/pipeline.rs",
@@ -18019,11 +18744,25 @@
           "status": "partial"
         },
         {
+          "upstream": "src/recorder/fake_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/recorder/macos.rs",
           "swift": [
             "Sources/Rune/RecorderAndRewind.swift"
           ],
           "status": "partial"
+        },
+        {
+          "upstream": "src/recorder/macos_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/recorder/meter.rs",
@@ -18064,6 +18803,21 @@
             "Sources/Rune/RecorderAndRewind.swift"
           ],
           "status": "partial"
+        },
+        {
+          "upstream": "src/video/clock_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/video/control.rs",
+          "swift": [
+            "Sources/Rune/MediaPipeline.swift",
+            "Sources/Rune/Video/VideoPhases.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/video/foreign.rs",
@@ -18181,6 +18935,22 @@
           ],
           "status": "ported",
           "note": "PhaseTestHarness drives real VideoTurn.phaseTurn/phaseReconcile and VideoPhases.phaseStep against a scripted backend and old flag oracle. It compares responses after each symbol, including stale poster tokens, independent seeks, error precedence, 29 requests at the same time, end-clamp at 1s and the 60fps frame interval of an overtaken poster."
+        },
+        {
+          "upstream": "src/video/player.rs",
+          "swift": [
+            "Sources/Rune/MediaPipeline.swift",
+            "Sources/Rune/Video/MacOSVideoBackend.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/video/source.rs",
+          "swift": [
+            "Sources/Rune/MediaPipeline.swift",
+            "Sources/Rune/Video/VideoPhases.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/video/tests.rs",
@@ -18352,6 +19122,13 @@
           ],
           "status": "partial",
           "note": "The production Media Foundation source reader supplied six actual H.264 DXGI samples, reporting cropped display bounds and BT.709 from its negotiated media type. Native Windows-N/Media Feature Pack absence and DLL loading on such a host are outside this acceptance."
+        },
+        {
+          "upstream": "src/video/windows/mf_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/video/windows/mod.rs",
@@ -18636,6 +19413,20 @@
           ],
           "status": "ported",
           "note": "Font catalog and fallback resolution."
+        },
+        {
+          "upstream": "src/fonts/aliases.rs",
+          "swift": [
+            "Sources/Rune/Text/FamilyAliases.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/fonts/aliases_tests.rs",
+          "swift": [
+            "Tests/RuneTests/Pass2TextMediaGPURenderTests.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/fonts/collate.rs",
@@ -19389,7 +20180,35 @@
           "status": "ported"
         },
         {
-          "upstream": "src/layout/tabular/tables.rs",
+          "upstream": "src/layout/tabular/tables/context.rs",
+          "swift": [
+            "Sources/Rune/Text/TabularCache.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/layout/tabular/tables/mod.rs",
+          "swift": [
+            "Sources/Rune/Text/TabularCache.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/layout/tabular/tables/placement.rs",
+          "swift": [
+            "Sources/Rune/Text/TabularCache.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/layout/tabular/tables/run.rs",
+          "swift": [
+            "Sources/Rune/Text/TabularCache.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/layout/tabular/tables/subst.rs",
           "swift": [
             "Sources/Rune/Text/TabularCache.swift"
           ],
@@ -19513,13 +20332,12 @@
           "status": "ported"
         },
         {
-          "upstream": "src/paragraphs.rs",
+          "upstream": "src/paragraphs/flow.rs",
           "swift": [
             "Sources/Rune/Text/Paragraphs.swift",
             "Sources/Rune/Text.swift"
           ],
-          "status": "ported",
-          "note": "Ported (3aea1e4a #865, 165f87a4 #957, 2371240d #990, as of 615f06a4). Plain fields (no spans or pills, every block a paragraph): ParagraphLayout/Paragraph, key_paragraphs (forced/start_flow, runs <= 512, LineScan), reuse_keys, common_start/common_end, count_newlines, flow_of, pieces_in/piece_at/piece_at_y, the layout cache (Entry cost, evict/STALE_BYTES, last_paragraphs per commit), TextFlow::range_boxes with the newline-wide selected line break (ParagraphLineSpan, paragraphSelectionRects), text_width/spec_height; the stacked lines feed caret/selection/hit/motion (lineIsRTL per paragraph) and paint draws pieces_in. TextSpec::by_paragraph/paragraphs_flow/plaintext_flow: ElDisplayResolver.applyByParagraph (TextStyle.byParagraphStart, the element's flow for dirByParagraph). Fields with spans, pills or other blocks keep one CoreText layout whose paragraphs resolve as key_paragraphs does (TextSystem.paragraphIsRTL: forced, or first strong outside isolates, else the paragraph before, the first start_flow) and whose pill labels are shaped between FSI and PDI (preparePills isolate, with_isolates/ISOLATE); per-paragraph reshaping of those is internal perf. Tests: ParagraphsLazyParityTests, ParagraphsFlowParityTests"
+          "status": "ported"
         },
         {
           "upstream": "src/paragraphs/keying.rs",
@@ -19528,6 +20346,14 @@
           ],
           "status": "ported",
           "note": "Per-paragraph layout keying and byLine reuse (#1133)."
+        },
+        {
+          "upstream": "src/paragraphs/layout.rs",
+          "swift": [
+            "Sources/Rune/Text/Paragraphs.swift",
+            "Sources/Rune/Text.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/paragraphs/lazy.rs",
@@ -19540,9 +20366,25 @@
           "note": "CoreText packs lazy ASCII paragraphs and shapes them within the frame budget. Packed runs preserve source byte offsets for find/reveal (#957, #990, #1057). The portable text backend lays paragraphs out eagerly."
         },
         {
+          "upstream": "src/paragraphs/mod.rs",
+          "swift": [
+            "Sources/Rune/Text/Paragraphs.swift",
+            "Sources/Rune/Text.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/paragraphs/tests.rs",
           "swift": [
             "Tests/RuneTests/Sync2921TextEditLayoutPositionedTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/paragraphs/types.rs",
+          "swift": [
+            "Sources/Rune/Text/Paragraphs.swift",
+            "Sources/Rune/Text.swift"
           ],
           "status": "ported"
         },
@@ -19780,6 +20622,46 @@
           ],
           "status": "partial",
           "note": "System ICU warms after the first frame, or after one second headless. Windows 11 ARM64 verified cold availability, Thai boundaries after emoji, visual word movement and Khmer nonstarter filtering. Before system ICU becomes available the Swift Unicode fallback differs from the ICU4X implementation."
+        },
+        {
+          "upstream": "src/system/fonts.rs",
+          "swift": [
+            "Sources/Rune/Text.swift",
+            "Sources/Rune/Text/DefaultFonts.swift",
+            "Sources/Rune/Text/FamilyAliases.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/system/frame.rs",
+          "swift": [
+            "Sources/Rune/Text.swift",
+            "Sources/Rune/Text/TextLayoutAndGlyphCache.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/system/icons.rs",
+          "swift": [
+            "Sources/Rune/Text/RichTextAndColorIcons.swift",
+            "Sources/Rune/Text/GaneshIcon.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/system/mod.rs",
+          "swift": [
+            "Sources/Rune/Text.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/system/pipelines.rs",
+          "swift": [
+            "Sources/Rune/Text.swift",
+            "Sources/Rune/Text/TextParityHelpers.swift"
+          ],
+          "status": "ported"
         },
         {
           "upstream": "src/tests.rs",

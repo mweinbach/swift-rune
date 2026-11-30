@@ -285,6 +285,37 @@ extension El {
         return copy
     }
 
+    /// Replaces the text content of a text element reused as a template, clearing stale byte-offset
+    /// metadata (isolates, inline boxes, inline anchors, pills, highlights, links, rings, line fills,
+    /// span boxes, overlines, and rich spans) (`El::set_content`, `2d480018f`).
+    public func setContent(_ content: String) -> Self {
+        var copy = self
+        copy.plainText = content
+        if let cold = copy._cold {
+            let cleared = cold.clone()
+            cleared.richSpans = nil
+            cleared.textHighlights = nil
+            cleared.textLinks = nil
+            cleared.spanBoxes = nil
+            cleared.lineFills = nil
+            cleared.isolates = nil
+            cleared.inlineBoxes = nil
+            cleared.spanRings = nil
+            cleared.overlines = nil
+            cleared.runtimeExtras.removeValue(forKey: "pillChips")
+            cleared.runtimeExtras.removeValue(forKey: "inlineIcons")
+            cleared.runtimeExtras.removeValue(forKey: "inlineAnchors")
+            cleared.runtimeExtras.removeValue(forKey: "richSpanDefs")
+            cleared.runtimeExtras.removeValue(forKey: "resolvedPillInputPills")
+            cleared.runtimeExtras.removeValue(forKey: "resolvedPillInputRanges")
+            cleared.runtimeExtras.removeValue(forKey: "resolvedPillInputText")
+            cleared.runtimeExtras.removeValue(forKey: ShellElExtrasKey.strikes)
+            cleared.runtimeExtras.removeValue(forKey: El.uncopiedExtraKey)
+            copy._cold = cleared
+        }
+        return copy
+    }
+
     /// Indents the first line of wrapped text by `points` (`El::text_indent`).
     public func textIndent(_ points: Float) -> Self {
         var copy = self

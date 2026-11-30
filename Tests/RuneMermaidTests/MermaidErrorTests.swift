@@ -277,4 +277,38 @@ struct MermaidErrorTests {
         #expect((try? tryRenderSvgBare(okSrc, style: style).get()) == renderSvgBare(okSrc, style: style))
         #expect(tryRenderSvgBare(badSrc, style: style) == .failure(expected))
     }
+
+    @Test("a_class_name_ending_in_one_tilde_is_unreadable_not_a_panic")
+    func aClassNameEndingInOneTildeIsUnreadableNotAPanic() {
+        let style = MermaidTheme.neutral(dark: true)
+        for src in ["classDiagram\n  class A~", "classDiagram\n  A~ --> B", "classDiagram\n  A~ : +f()"] {
+            #expect(!supportedMermaid(src), "\(src) has no class to draw")
+            let rendered: Result<El<Int>, MermaidError> = tryRender(src, style: style)
+            if case .success = rendered {
+                Issue.record("\(src) should fail cleanly")
+            }
+        }
+    }
+
+    @Test("a_parser_panic_costs_a_diagram_not_the_app")
+    func aParserPanicCostsADiagramNotTheApp() {
+        enum ParserBug: Error { case boom }
+        let guardedResult: Result<Result<ParsedMermaid, MermaidError>, MermaidError> = MermaidParser.guarded {
+            throw ParserBug.boom
+        }
+        if case .failure(.internalError) = guardedResult {
+            // Expected barrier error.
+        } else {
+            Issue.record("Expected MermaidError.internalError from guarded barrier")
+        }
+
+        let bad = "classDiagram\nclass A~"
+        if case .failure(.noItems) = MermaidParser.tryParseWith(bad, maxItems: MermaidLimits.maxItems) {
+            // Expected parse failure.
+        } else {
+            Issue.record("Expected MermaidError.noItems for \(bad)")
+        }
+        #expect(!supportedMermaid(bad))
+        #expect(supportedMermaid("classDiagram\nA <|-- B"))
+    }
 }
