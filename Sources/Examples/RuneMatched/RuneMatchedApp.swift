@@ -78,6 +78,44 @@ func fillCheckerboard(_ buf: inout [UInt8], phase: UInt32) {
     }
 }
 
+final class MatchedImageCacheBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cache: ImageCache?
+
+    func set(_ cache: ImageCache) {
+        lock.lock()
+        self.cache = cache
+        lock.unlock()
+    }
+
+    func get() -> ImageCache? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache
+    }
+}
+
+private final class MatchedSignal: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var ready = false
+
+    func signal() {
+        cond.lock()
+        ready = true
+        cond.signal()
+        cond.unlock()
+    }
+
+    func wait(timeout seconds: TimeInterval) {
+        let deadline = Date(timeIntervalSinceNow: seconds)
+        cond.lock()
+        while !ready {
+            if !cond.wait(until: deadline) { break }
+        }
+        cond.unlock()
+    }
+}
+
 struct MatchedState: Sendable {
     var picked: Int = 0
     var zoomed: Bool = false
@@ -89,6 +127,7 @@ struct MatchedState: Sendable {
     var toast: UInt32? = nil
     var toastSeq: UInt32 = 0
     var cache: ImageCache? = nil
+    var cacheBox: MatchedImageCacheBox? = nil
     var streamed: Pixels = Pixels()
     var mipmapped: Pixels = Pixels()
     var spare: [UInt8] = []
@@ -108,12 +147,12 @@ struct MatchedState: Sendable {
             reused &+= 1
         }
         if waitMips {
-            let sem = DispatchSemaphore(value: 0)
-            let localCache = ImageCache(wake: { sem.signal() })
+            let sig = MatchedSignal()
+            let localCache = ImageCache(wake: { sig.signal() })
             localCache.rgbaInto(mipmapped, width: matchedBoardSide, height: matchedBoardSide, data: mipBytes)
-            _ = sem.wait(timeout: .now() + .seconds(10))
-        } else if let cache {
-            cache.rgbaInto(mipmapped, width: matchedBoardSide, height: matchedBoardSide, data: mipBytes)
+            sig.wait(timeout: 10.0)
+        } else if let activeCache = cache ?? cacheBox?.get() {
+            activeCache.rgbaInto(mipmapped, width: matchedBoardSide, height: matchedBoardSide, data: mipBytes)
         }
     }
 
@@ -602,12 +641,15 @@ func matchedOnKey(_ state: inout MatchedState, _ event: KeyEvent, _ tx: inout Tx
 @main
 enum RuneMatchedApp {
     static func makeSpec() -> AppSpec<MatchedState> {
-        AppSpec<MatchedState>(
+        let cacheBox = MatchedImageCacheBox()
+        var initialState = MatchedState()
+        initialState.cacheBox = cacheBox
+        return AppSpec<MatchedState>(
             title: "Matched",
             size: Vec2(720, 480),
-            state: MatchedState(),
+            state: initialState,
             setup: { waker in
-                _ = ImageCache(wake: { waker.wake() })
+                cacheBox.set(ImageCache(wake: { waker.wake() }))
             },
             onKey: matchedOnKey,
             view: matchedView

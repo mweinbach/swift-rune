@@ -11,6 +11,7 @@ import Darwin
 public final class LabActionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var fn: (@Sendable () -> Void)?
+    private var intFn: (@Sendable (Int) -> Void)?
 
     public init(_ fn: (@Sendable () -> Void)? = nil) {
         self.fn = fn
@@ -22,11 +23,29 @@ public final class LabActionBox: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func setInt(_ fn: @escaping @Sendable (Int) -> Void) {
+        lock.lock()
+        self.intFn = fn
+        lock.unlock()
+    }
+
     public func call() {
         lock.lock()
         let copy = fn
         lock.unlock()
         copy?()
+    }
+
+    public func call(_ value: Int) {
+        lock.lock()
+        let copyInt = intFn
+        let copy = fn
+        lock.unlock()
+        if let copyInt {
+            copyInt(value)
+        } else {
+            copy?()
+        }
     }
 }
 
@@ -279,19 +298,36 @@ public final class LabController: @unchecked Sendable {
         pill.update { $0.expanded = expanded }
     }
 
-    public func cycleEdge() {
-        pill.update { state in
-            state.edgeSlot = (state.edgeSlot + 1) % RuneOverlayLabApp.edgeSlots.count
-            let slot = RuneOverlayLabApp.edgeSlots[state.edgeSlot]
-            state.hovered = state.workArea.isEmpty ? slot.label : "\(slot.label) · \(state.workArea)"
-        }
-        let idx = pill.runtime.state.edgeSlot % RuneOverlayLabApp.edgeSlots.count
+    public func applyEdgePlacement(slotIndex: Int) {
+        let count = RuneOverlayLabApp.edgeSlots.count
+        let idx = ((slotIndex % count) + count) % count
         let slot = RuneOverlayLabApp.edgeSlots[idx]
+        pill.place(edge: slot.edge, margin: slot.margin)
+        pill.setAlign(slot.align, inset: slot.inset)
         pill.setPlacement(.edge(slot.edge, margin: slot.margin, align: slot.align, inset: slot.inset))
     }
 
-    public func injectPointerDemo() {
-        pill.update { $0.hovered = "Injecting cross-thread pointer sweep..." }
+    public func cycleEdge(slotIndex: Int? = nil, updatePillState: Bool = true) {
+        let idx: Int
+        if updatePillState {
+            var nextIdx = 0
+            pill.update { state in
+                state.edgeSlot = (slotIndex ?? (state.edgeSlot + 1)) % RuneOverlayLabApp.edgeSlots.count
+                let slot = RuneOverlayLabApp.edgeSlots[state.edgeSlot]
+                state.hovered = state.workArea.isEmpty ? slot.label : "\(slot.label) · \(state.workArea)"
+                nextIdx = state.edgeSlot
+            }
+            idx = nextIdx
+        } else {
+            idx = slotIndex ?? 0
+        }
+        applyEdgePlacement(slotIndex: idx)
+    }
+
+    public func injectPointerDemo(updatePillState: Bool = true) {
+        if updatePillState {
+            pill.update { $0.hovered = "Injecting cross-thread pointer sweep..." }
+        }
         let handle = pill
         Thread.detachNewThread {
             let steps: [(Float, Float)] = [(120.0, 68.0), (220.0, 68.0), (340.0, 68.0)]
@@ -635,7 +671,7 @@ public enum RuneOverlayLabApp {
                             .onClick { state in
                                 var box: LabActionBox?
                                 mutate({ p in
-                                    p.hovered = "Inject"
+                                    p.hovered = "Injecting cross-thread pointer sweep..."
                                     box = p.onInjectPointer
                                 }, &state)
                                 box?.call()
@@ -655,13 +691,15 @@ public enum RuneOverlayLabApp {
                             .bg(blueColor.alpha(0.16))
                             .onClick { state in
                                 var box: LabActionBox?
+                                var nextSlot = 0
                                 mutate({ p in
                                     p.edgeSlot = (p.edgeSlot + 1) % edgeSlots.count
+                                    nextSlot = p.edgeSlot
                                     let slot = edgeSlots[p.edgeSlot]
                                     p.hovered = p.workArea.isEmpty ? slot.label : "\(slot.label) · \(p.workArea)"
                                     box = p.onCycleEdge
                                 }, &state)
-                                box?.call()
+                                box?.call(nextSlot)
                             }
                             .child(text("Edge").size(11).color(.white))
                     )
@@ -1091,11 +1129,11 @@ public enum RuneOverlayLabApp {
         showPickerAction.set { [weak controller] in
             controller?.showPicker(updatePillState: false)
         }
-        cycleEdgeAction.set { [weak controller] in
-            controller?.cycleEdge()
+        cycleEdgeAction.setInt { [weak controller] slotIndex in
+            controller?.cycleEdge(slotIndex: slotIndex, updatePillState: false)
         }
         injectPointerAction.set { [weak controller] in
-            controller?.injectPointerDemo()
+            controller?.injectPointerDemo(updatePillState: false)
         }
         return controller
     }

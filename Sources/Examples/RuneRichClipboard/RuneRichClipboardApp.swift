@@ -85,7 +85,7 @@ public struct RichClipboardState: Sendable {
         self.githubLogo = badgePixels(bg: [36, 41, 47, 255], fg: [255, 255, 255, 255], stripe: [139, 148, 158, 255])
         self.spellcheck = true
         self.last = nil
-        self.revision = Clipboard.revision()
+        self.revision = clipboard.kind == .memory ? clipboard.revision() : Clipboard.revision()
         self.hit = nil
         self.lastCopy = nil
         self.inspectedPill = nil
@@ -94,6 +94,10 @@ public struct RichClipboardState: Sendable {
         self.optionAsAlt = .none
         self.customCaret = false
         self.clipboard = clipboard
+    }
+
+    public func currentRevision() -> UInt64? {
+        clipboard.kind == .memory ? clipboard.revision() : Clipboard.revision()
     }
 
     public mutating func decorationsScene() {
@@ -218,7 +222,7 @@ public func recordSeen(_ s: inout RichClipboardState, how: String, content: Clip
         print(html)
     }
     s.last = (how, content)
-    s.revision = Clipboard.revision()
+    s.revision = s.currentRevision()
 }
 
 public func revisionStatus(_ revision: UInt64?) -> String {
@@ -627,7 +631,7 @@ public func richClipboardView(_ s: RichClipboardState, _ cx: inout Cx<RichClipbo
                     }
                 })
                 .child(richButton(key: "check-revision", label: "Check revision") { state, _ in
-                    state.revision = Clipboard.revision()
+                    state.revision = state.currentRevision()
                 })
         )
         .child(optionRow)

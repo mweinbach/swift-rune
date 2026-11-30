@@ -529,6 +529,7 @@ struct Wave4KitPlaygroundTests {
 
         try click(rt, key: "check-revision", at: 0.07)
         _ = rt.frame(at: 0.08)
+        #expect(rt.state.revision == board.revision())
         #expect(revisionStatus(7) == "Clipboard revision: 7")
         #expect(revisionStatus(nil) == "Clipboard revision: unavailable")
 
@@ -2815,5 +2816,106 @@ struct Wave4KitAppsTests {
         // Multi-display RuneOverlay smoke.
         let overlayWindows = RuneOverlayApp.makeWindows(displays: [display], arguments: ["--headless"])
         #expect(overlayWindows.count == 2)
+    }
+
+    @Test("overlay-lab: clicking Edge and Inject on controller.pill.runtime has no exclusivity crash and advances edgeSlot by 1")
+    func overlayLabPillClickEdgeAndInject() throws {
+        let display = DisplayInfo(
+            id: RuneDisplayId(),
+            name: "Main",
+            position: (0, 0),
+            size: (1440, 900),
+            scale: 2.0,
+            primary: true
+        )
+        let controller = RuneOverlayLabApp.makeLab(
+            displays: [display],
+            cpuOverlay: false,
+            candidatesMode: false
+        )
+        let rt = controller.pill.runtime
+        _ = rt.frame(at: 0.0)
+        #expect(rt.state.edgeSlot == 0)
+
+        let edgePos = try center(rt, key: "Edge")
+        rt.pointerMove(to: edgePos, at: 0.01)
+        rt.pointerDown(at: edgePos, at: 0.01)
+        rt.pointerUp(at: edgePos, at: 0.01)
+        _ = rt.frame(at: 0.02)
+        #expect(rt.state.edgeSlot == 1)
+        let slot1 = RuneOverlayLabApp.edgeSlots[1]
+        #expect(controller.pill.placementSpec.edge == slot1.edge)
+        #expect(controller.pill.placementSpec.align == slot1.align)
+
+        let edgePos2 = try center(rt, key: "Edge")
+        rt.pointerMove(to: edgePos2, at: 0.03)
+        rt.pointerDown(at: edgePos2, at: 0.03)
+        rt.pointerUp(at: edgePos2, at: 0.03)
+        _ = rt.frame(at: 0.04)
+        #expect(rt.state.edgeSlot == 2)
+        let slot2 = RuneOverlayLabApp.edgeSlots[2]
+        #expect(controller.pill.placementSpec.edge == slot2.edge)
+
+        let injectPos = try center(rt, key: "Inject")
+        rt.pointerMove(to: injectPos, at: 0.05)
+        rt.pointerDown(at: injectPos, at: 0.05)
+        rt.pointerUp(at: injectPos, at: 0.05)
+        _ = rt.frame(at: 0.06)
+        #expect(rt.state.hovered == "Injecting cross-thread pointer sweep...")
+    }
+
+    @Test("matched: makeSpec setup wires ImageCache into state for interactive mips updates")
+    func matchedSetupWiresImageCacheIntoState() throws {
+        let spec = RuneMatchedApp.makeSpec()
+        final class WakeSignal: @unchecked Sendable {
+            let cond = NSCondition()
+            var count = 0
+            func bump() {
+                cond.lock()
+                count += 1
+                cond.signal()
+                cond.unlock()
+            }
+            func waitForWake(timeout: TimeInterval) -> Bool {
+                let deadline = Date(timeIntervalSinceNow: timeout)
+                cond.lock()
+                defer { cond.unlock() }
+                while count == 0 {
+                    if !cond.wait(until: deadline) { return false }
+                }
+                return true
+            }
+        }
+        let signal = WakeSignal()
+        let waker = Waker { signal.bump() }
+        spec.setup?(waker)
+        var state = spec.makeState()
+        #expect(state.cacheBox?.get() != nil)
+
+        var tx = Tx()
+        _ = matchedOnKey(&state, KeyEvent(key: .text("m")), &tx)
+        #expect(state.mipsMode == true)
+        let prevFrame = state.frame
+        _ = matchedOnKey(&state, KeyEvent(key: .text("r")), &tx)
+        #expect(state.frame == prevFrame + 1)
+        #expect(signal.waitForWake(timeout: 5.0))
+        #expect(state.mipmapped.size == (matchedBoardSide, matchedBoardSide))
+    }
+
+    @Test("video-player: makeSpec and makeApp setup populate state.activeWaker so poll can start filmstrip")
+    func videoPlayerSetupPopulatesWakerBox() throws {
+        let spec = RuneVideoPlayerApp.makeSpec(arguments: [])
+        let specState = spec.makeState()
+        #expect(specState.activeWaker == nil)
+        let waker1 = Waker {}
+        spec.setup?(waker1)
+        #expect(specState.activeWaker != nil)
+
+        let app = RuneVideoPlayerApp.makeApp(arguments: [])
+        let appState = app.makeState()
+        #expect(appState.activeWaker == nil)
+        let waker2 = Waker {}
+        app.setupHook?(waker2)
+        #expect(appState.activeWaker != nil)
     }
 }

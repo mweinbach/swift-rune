@@ -7,6 +7,25 @@ import RuneKit
 /// thumbnail filmstrip (`Thumbnails`, hover preview, click-to-seek), frame stepping
 /// (`Player.step`, `Player.frameDuration`, `Player.presentedTime`), hardware media keys
 /// (`App.mediaKeys`), and macOS output device routing (`Player.setOutputDevice`, `--output-device`).
+public final class VideoWakerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waker: Waker?
+
+    public init() {}
+
+    public func set(_ waker: Waker) {
+        lock.lock()
+        self.waker = waker
+        lock.unlock()
+    }
+
+    public func get() -> Waker? {
+        lock.lock()
+        defer { lock.unlock() }
+        return waker
+    }
+}
+
 public struct VideoPlayerState: @unchecked Sendable {
     public static let width: Float = 480.0
     public static let scrubHeight: Float = 20.0
@@ -20,6 +39,7 @@ public struct VideoPlayerState: @unchecked Sendable {
     public var source: MediaSource
     public var clip: Player
     public var waker: Waker?
+    public var wakerBox: VideoWakerBox?
     public var filmstrip: Thumbnails?
     public var hoverThumb: Int?
     public var hidden: Bool
@@ -31,10 +51,15 @@ public struct VideoPlayerState: @unchecked Sendable {
     public var lastSeeking: Bool
     public var lastThumbsDone: Int
 
+    public var activeWaker: Waker? {
+        waker ?? wakerBox?.get()
+    }
+
     public init(
         clip: Player,
         source: MediaSource? = nil,
         waker: Waker? = nil,
+        wakerBox: VideoWakerBox? = nil,
         filmstrip: Thumbnails? = nil,
         hoverThumb: Int? = nil,
         hidden: Bool = false,
@@ -43,6 +68,7 @@ public struct VideoPlayerState: @unchecked Sendable {
         self.source = source ?? clip.source
         self.clip = clip
         self.waker = waker
+        self.wakerBox = wakerBox
         self.filmstrip = filmstrip
         self.hoverThumb = hoverThumb
         self.hidden = hidden
@@ -201,7 +227,7 @@ public enum RuneVideoPlayerApp {
             .times(times)
             .maxSize(160)
             .precision(.nearestKeyframe)
-        if let waker = s.waker {
+        if let waker = s.activeWaker {
             req = req.waker(waker)
         }
         s.filmstrip = req.start()
@@ -210,7 +236,7 @@ public enum RuneVideoPlayerApp {
 
     public static func poll(_ s: inout VideoPlayerState, _ now: Double, _ tx: inout Tx) -> Bool {
         _ = now
-        let startedStrip = s.waker != nil && ensureFilmstrip(&s)
+        let startedStrip = s.activeWaker != nil && ensureFilmstrip(&s)
         let playing = s.clip.isPlaying
         let seeking = s.clip.isSeeking
         if playing || seeking {
@@ -605,12 +631,14 @@ public enum RuneVideoPlayerApp {
     ) -> AppSpec<VideoPlayerState> {
         let (_, _, preferredOutput) = parseFullOptions(arguments: arguments, overrideSource: overrideSource)
         let clip = makePlayer(arguments: arguments, overrideSource: overrideSource)
+        let wakerBox = VideoWakerBox()
         return AppSpec<VideoPlayerState>(
             title: "Video player",
             size: Vec2(520, 440),
             dark: true,
-            state: VideoPlayerState(clip: clip, preferredOutput: preferredOutput),
+            state: VideoPlayerState(clip: clip, wakerBox: wakerBox, preferredOutput: preferredOutput),
             setup: { waker in
+                wakerBox.set(waker)
                 clip.setWaker { waker.wake() }
             },
             poll: poll,
@@ -637,15 +665,17 @@ public enum RuneVideoPlayerApp {
     ) -> App<VideoPlayerState> {
         let (_, _, preferredOutput) = parseFullOptions(arguments: arguments, overrideSource: overrideSource)
         let clip = makePlayer(arguments: arguments, overrideSource: overrideSource)
+        let wakerBox = VideoWakerBox()
         return App<VideoPlayerState>(
             title: "Video player",
             size: Vec2(520, 440),
             dark: true,
-            state: VideoPlayerState(clip: clip, preferredOutput: preferredOutput),
+            state: VideoPlayerState(clip: clip, wakerBox: wakerBox, preferredOutput: preferredOutput),
             view: videoPlayerView
         )
         .mediaKeys(true)
         .setup { waker in
+            wakerBox.set(waker)
             clip.setWaker { waker.wake() }
         }
         .poll(poll)
