@@ -25,6 +25,13 @@ internal struct ThumbnailDecodedFrame: Sendable {
 
 internal protocol ThumbnailDecoderProtocol: AnyObject, Sendable {
     func decode(at time: Double, maxSize: UInt32, precision: ThumbnailPrecision) -> Result<ThumbnailDecodedFrame, ThumbnailError>
+    func decodeThrowing(at time: Double, maxSize: UInt32, precision: ThumbnailPrecision) throws -> Result<ThumbnailDecodedFrame, ThumbnailError>
+}
+
+extension ThumbnailDecoderProtocol {
+    func decodeThrowing(at time: Double, maxSize: UInt32, precision: ThumbnailPrecision) throws -> Result<ThumbnailDecodedFrame, ThumbnailError> {
+        decode(at: time, maxSize: maxSize, precision: precision)
+    }
 }
 
 internal typealias ThumbnailTestOpener = @Sendable (
@@ -33,6 +40,13 @@ internal typealias ThumbnailTestOpener = @Sendable (
     UInt32,
     ThumbnailPrecision
 ) -> Result<any ThumbnailDecoderProtocol, ThumbnailError>
+
+internal typealias ThumbnailTestThrowingOpener = @Sendable (
+    MediaSource,
+    [(String, String)],
+    UInt32,
+    ThumbnailPrecision
+) throws -> Result<any ThumbnailDecoderProtocol, ThumbnailError>
 
 internal struct ThumbnailDecodeStep: Sendable {
     let at: Double
@@ -52,7 +66,7 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
     let maxSize: UInt32
     let precision: ThumbnailPrecision
     let frames: [Thumbnail]
-    let testOpener: ThumbnailTestOpener?
+    let testOpener: ThumbnailTestThrowingOpener?
     weak var owner: Thumbnails?
 
     private let plan: [ThumbnailDecodeStep]
@@ -64,6 +78,7 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
     private var completedCount: Int = 0
     private var generation: UInt64 = 0
     private var waker: Waker?
+    private var throwingWaker: (@Sendable () throws -> Void)?
     private var lastWokenGeneration: UInt64 = 0
 
     init(
@@ -74,8 +89,9 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
         frames: [Thumbnail],
         plan: [ThumbnailDecodeStep],
         waker: Waker?,
+        throwingWaker: (@Sendable () throws -> Void)? = nil,
         settled: Bool = false,
-        testOpener: ThumbnailTestOpener? = nil
+        testOpener: ThumbnailTestThrowingOpener? = nil
     ) {
         self.source = source
         self.headers = headers
@@ -84,6 +100,7 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
         self.frames = frames
         self.plan = plan
         self.waker = waker
+        self.throwingWaker = throwingWaker
         self.phase = settled ? .done : .queued
         self.isDoneFlag = settled
         self.testOpener = testOpener
@@ -144,12 +161,16 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
     }
 
     private func notifyWaker() {
-        let wake: Waker? = lock.withLock {
-            guard let w = waker, generation != lastWokenGeneration else { return nil }
+        let (wake, throwWake): (Waker?, (@Sendable () throws -> Void)?) = lock.withLock {
+            guard generation != lastWokenGeneration else { return (nil, nil) }
+            guard waker != nil || throwingWaker != nil else { return (nil, nil) }
             lastWokenGeneration = generation
-            return w
+            return (waker, throwingWaker)
         }
         wake?.wake()
+        if let throwWake {
+            try? throwWake()
+        }
     }
 
     func settleError(slot index: Int, message: String) -> Bool {
@@ -230,17 +251,31 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
             return true
         }
         guard started else { return }
+        // `RunGuard` (`video/thumbnails.rs`, `1a3eb449f`): guarantee remaining slots settle and
+        // `wait()` wakes even if an opener or decoder throws mid-batch.
+        defer {
+            let done = lock.withLock { phase == .done }
+            if !done {
+                let msg = isCancelled() ? thumbnailCancelledMessage : "thumbnail decoder panicked"
+                failRemaining(msg)
+            }
+        }
         if isCancelled() {
             failRemaining(thumbnailCancelledMessage)
             return
         }
 
         if let opener = testOpener {
-            switch opener(source, headers, maxSize, precision) {
-            case .success(let decoder):
-                driveDecoder(decoder)
-            case .failure(let err):
-                failRemaining(err.message)
+            do {
+                switch try opener(source, headers, maxSize, precision) {
+                case .success(let decoder):
+                    try driveDecoder(decoder)
+                case .failure(let err):
+                    failRemaining(err.message)
+                }
+            } catch {
+                // Handled by `RunGuard` defer above (`thumbnail decoder panicked`).
+                return
             }
             return
         }
@@ -248,7 +283,7 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
         #if canImport(AVFoundation) && canImport(CoreGraphics) && !os(watchOS)
         switch AppleThumbnailDecoder.open(source: source, headers: headers, maxSize: maxSize, precision: precision) {
         case .success(let decoder):
-            driveDecoder(decoder)
+            try? driveDecoder(decoder)
         case .failure(let err):
             failRemaining(err.message)
         }
@@ -257,13 +292,13 @@ internal final class ThumbnailBatchState: @unchecked Sendable {
         #endif
     }
 
-    private func driveDecoder(_ decoder: any ThumbnailDecoderProtocol) {
+    private func driveDecoder(_ decoder: any ThumbnailDecoderProtocol) throws {
         for step in plan {
             if isCancelled() {
                 failRemaining(thumbnailCancelledMessage)
                 return
             }
-            let decoded = decoder.decode(at: step.at, maxSize: maxSize, precision: precision)
+            let decoded = try decoder.decodeThrowing(at: step.at, maxSize: maxSize, precision: precision)
             if isCancelled() {
                 failRemaining(thumbnailCancelledMessage)
                 return
@@ -331,10 +366,30 @@ private final class ThumbnailWorkerPool: @unchecked Sendable {
     }
 
     private func workerLoop() {
+        var guardActive = true
+        defer {
+            if guardActive {
+                let respawn: Bool = lock.withLock {
+                    if jobs.isEmpty {
+                        activeWorkers = max(0, activeWorkers - 1)
+                        return false
+                    }
+                    return true
+                }
+                if respawn {
+                    let thread = Thread {
+                        Thread.current.name = "rune-thumbnails"
+                        self.workerLoop()
+                    }
+                    thread.start()
+                }
+            }
+        }
         while true {
             let next: ThumbnailBatchState? = lock.withLock {
                 if jobs.isEmpty {
-                    activeWorkers -= 1
+                    activeWorkers = max(0, activeWorkers - 1)
+                    guardActive = false
                     return nil
                 }
                 return jobs.removeFirst()
@@ -675,10 +730,20 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
     }
 
     internal func startWithDecoder(_ opener: @escaping ThumbnailTestOpener) -> Thumbnails {
-        startInner(testOpener: opener)
+        startInner(testOpener: { src, hdrs, px, prec in opener(src, hdrs, px, prec) }, throwingWaker: nil)
     }
 
-    private func startInner(testOpener: ThumbnailTestOpener?) -> Thumbnails {
+    internal func startWithThrowingDecoder(
+        throwingWaker: (@Sendable () throws -> Void)? = nil,
+        _ opener: @escaping ThumbnailTestThrowingOpener
+    ) -> Thumbnails {
+        startInner(testOpener: opener, throwingWaker: throwingWaker)
+    }
+
+    private func startInner(
+        testOpener: ThumbnailTestThrowingOpener?,
+        throwingWaker: (@Sendable () throws -> Void)? = nil
+    ) -> Thumbnails {
         let frames = times.map { Thumbnail(requestedTime: $0) }
         let (plan, invalid) = buildThumbnailPlan(times)
         let clampedMax = min(max(maxSize, 1), THUMBNAIL_MAX_SIDE)
@@ -690,6 +755,7 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
             frames: frames,
             plan: plan,
             waker: waker,
+            throwingWaker: throwingWaker,
             settled: false,
             testOpener: testOpener
         )

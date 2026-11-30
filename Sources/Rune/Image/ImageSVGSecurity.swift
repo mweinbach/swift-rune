@@ -274,10 +274,15 @@ public enum ImageSVGSecurity: Sendable {
         return (ix, iy, iw, ih)
     }
 
-    /// Iterative byte scan for open XML element depth, run before parsing so deeply nested
-    /// input (including markup expanded through reachable DTD `<!ENTITY>` definitions) cannot
-    /// overflow the stack (`crates/rune-image/src/svg.rs` `svg_exceeds_depth`).
-    public static func svgExceedsDepth(_ text: String, maxNested: Int = maxSVGDepth) -> Bool {
+    /// Iterative byte scan for open XML element depth and expanded entity bytes, run before
+    /// parsing so deeply nested or amplified DTD entities (including `%` parameter entities and
+    /// quoted start-tag attribute references) cannot overflow the stack or heap
+    /// (`crates/rune-image/src/svg.rs` `svg_exceeds_depth`).
+    public static func svgExceedsDepth(
+        _ text: String,
+        maxNested: Int = maxSVGDepth,
+        maxBytes: Int = maxSVGBytes
+    ) -> Bool {
         let limit = maxNested + 1
         var entities: [[UInt8]: [UInt8]] = [:]
         var frames: [([UInt8], Int)] = [(Array(text.utf8), 0)]
@@ -310,32 +315,16 @@ public enum ImageSVGSecurity: Sendable {
                         if let val = entities[name] {
                             i = after
                             if frames.count >= 10 || entityRefs >= 255 { return true }
-                            expandedBytes += val.count
-                            if expandedBytes > maxSVGBytes { return true }
+                            let (sum, ov) = expandedBytes.addingReportingOverflow(val.count)
+                            expandedBytes = ov ? Int.max : sum
+                            if expandedBytes > maxBytes { return true }
                             entityRefs += 1
                             frames.append((b, i))
                             frames.append((val, 0))
                             break
                         }
-                    } else {
-                        // A `&` whose name runs past the 256-byte bound with no whitespace, `<`,
-                        // `&`, or `;` before it could expand uncounted inside an XML parser: refuse
-                        // it while keeping numeric character references (`&#...`) valid (`5a228fe80`).
-                        let nextIdx = i + 1
-                        if nextIdx < b.count && b[nextIdx] != UInt8(ascii: "#") {
-                            let boundEnd = min(b.count, nextIdx + 256)
-                            var hasTerminator = false
-                            for k in nextIdx..<boundEnd {
-                                let c = b[k]
-                                if c == UInt8(ascii: ";") || c == UInt8(ascii: "<") || c == UInt8(ascii: "&") || isAsciiWS(c) {
-                                    hasTerminator = true
-                                    break
-                                }
-                            }
-                            if !hasTerminator {
-                                return true
-                            }
-                        }
+                    } else if isLongEntityRef(b, start: i) {
+                        return true
                     }
                     i += 1
                     continue
@@ -381,7 +370,22 @@ public enum ImageSVGSecurity: Sendable {
                         let c = b[i]
                         i += 1
                         if quote != 0 {
-                            if c == quote { quote = 0 }
+                            if c == quote {
+                                quote = 0
+                            } else if c == UInt8(ascii: "&") && !entities.isEmpty {
+                                guard let next = expandAttrEntity(
+                                    b,
+                                    amp: i - 1,
+                                    entities: entities,
+                                    baseDepth: frames.count,
+                                    entityRefs: &entityRefs,
+                                    expandedBytes: &expandedBytes,
+                                    maxBytes: maxBytes
+                                ) else {
+                                    return true
+                                }
+                                i = next
+                            }
                         } else if c == UInt8(ascii: "\"") || c == UInt8(ascii: "'") {
                             quote = c
                             lastNonWS = c
@@ -424,7 +428,7 @@ public enum ImageSVGSecurity: Sendable {
             throw ImageLoadError("SVG is not UTF-8")
         }
         let maxXMLDepth = subDepth == 0 ? maxSVGDepth : maxSubSVGXMLDepth
-        if svgExceedsDepth(utf8, maxNested: maxXMLDepth) {
+        if svgExceedsDepth(utf8, maxNested: maxXMLDepth, maxBytes: maxBytes) {
             throw ImageLoadError("SVG exceeds maximum nesting depth of \(maxXMLDepth)")
         }
         try validateDataURLs(in: utf8, subDepth: subDepth, subCount: &subCount)
@@ -502,6 +506,28 @@ public enum ImageSVGSecurity: Sendable {
         return nil
     }
 
+    private static func isEntityDelim(_ c: UInt8) -> Bool {
+        c == UInt8(ascii: ";")
+            || c == UInt8(ascii: "<")
+            || c == UInt8(ascii: ">")
+            || c == UInt8(ascii: "&")
+            || c == UInt8(ascii: "\"")
+            || c == UInt8(ascii: "'")
+            || isAsciiWS(c)
+    }
+
+    /// A non-numeric `&` whose name runs past 256 bytes without a delimiter could expand uncounted
+    /// inside an XML parser, so the pre-scan refuses it (`svg.rs::is_long_entity_ref`).
+    private static func isLongEntityRef(_ b: [UInt8], start: Int) -> Bool {
+        let restStart = start + 1
+        guard restStart < b.count, b[restStart] != UInt8(ascii: "#") else { return false }
+        let boundEnd = min(b.count, restStart + 256)
+        for k in restStart..<boundEnd {
+            if isEntityDelim(b[k]) { return false }
+        }
+        return true
+    }
+
     private static func parseEntityRef(_ b: [UInt8], start: Int) -> ([UInt8], Int)? {
         let restStart = start + 1
         guard restStart < b.count else { return nil }
@@ -513,7 +539,68 @@ public enum ImageSVGSecurity: Sendable {
             j += 1
         }
         guard let s = semi, s > restStart, b[restStart] != UInt8(ascii: "#") else { return nil }
+        for k in restStart..<s {
+            if isEntityDelim(b[k]) { return nil }
+        }
         return (Array(b[restStart..<s]), s + 1)
+    }
+
+    private static func expandAttrEntity(
+        _ b: [UInt8],
+        amp: Int,
+        entities: [[UInt8]: [UInt8]],
+        baseDepth: Int,
+        entityRefs: inout Int,
+        expandedBytes: inout Int,
+        maxBytes: Int
+    ) -> Int? {
+        guard let (name, after) = parseEntityRef(b, start: amp) else {
+            return isLongEntityRef(b, start: amp) ? nil : (amp + 1)
+        }
+        guard let rootVal = entities[name] else { return after }
+        if baseDepth >= 10 || (baseDepth > 0 && entityRefs >= 255) { return nil }
+        let (sum0, ov0) = expandedBytes.addingReportingOverflow(rootVal.count)
+        expandedBytes = ov0 ? Int.max : sum0
+        if expandedBytes > maxBytes { return nil }
+        var refs: Int
+        if baseDepth == 0 {
+            refs = 0
+        } else {
+            entityRefs += 1
+            refs = entityRefs
+        }
+        var stack: [([UInt8], Int)] = [(rootVal, 0)]
+        while let (eb, startIdx) = stack.popLast() {
+            var ei = startIdx
+            while ei < eb.count {
+                var found: Int?
+                var scan = ei
+                while scan < eb.count {
+                    if eb[scan] == UInt8(ascii: "&") { found = scan; break }
+                    scan += 1
+                }
+                guard let pos = found else { break }
+                ei = pos
+                guard let (ename, eafter) = parseEntityRef(eb, start: ei) else {
+                    if isLongEntityRef(eb, start: ei) { return nil }
+                    ei += 1
+                    continue
+                }
+                if let eval = entities[ename] {
+                    if baseDepth + 1 + stack.count >= 10 || refs >= 255 { return nil }
+                    refs += 1
+                    let (sum1, ov1) = expandedBytes.addingReportingOverflow(eval.count)
+                    expandedBytes = ov1 ? Int.max : sum1
+                    if expandedBytes > maxBytes { return nil }
+                    stack.append((eb, eafter))
+                    stack.append((eval, 0))
+                    break
+                }
+                ei = eafter
+            }
+        }
+        if baseDepth > 0 { entityRefs = refs }
+        return after
     }
 
     private static func skipDecl(_ b: [UInt8], start: Int) -> Int {
@@ -585,7 +672,11 @@ public enum ImageSVGSecurity: Sendable {
     private static func scanEntityDecl(_ b: [UInt8], start: Int, entities: inout [[UInt8]: [UInt8]]) -> Int {
         var i = start
         while i < b.count && isAsciiWS(b[i]) { i += 1 }
-        if i >= b.count || b[i] == UInt8(ascii: "%") {
+        if i < b.count && b[i] == UInt8(ascii: "%") {
+            i += 1
+            while i < b.count && isAsciiWS(b[i]) { i += 1 }
+        }
+        if i >= b.count {
             return skipDecl(b, start: i)
         }
         let nameStart = i

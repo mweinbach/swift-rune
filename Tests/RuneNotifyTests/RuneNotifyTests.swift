@@ -726,6 +726,65 @@ struct RuneNotifyTests {
         #expect(secondDone.withLock { $0 })
         #expect(seen.withLock { $0 } == ["n-reentrant"])
     }
+
+    @Test("throwing_completion_callbacks_are_caught_inside_objc_blocks_and_post_on_dispatches_once")
+    func throwingCompletionCallbacksAreCaughtInsideObjCBlocksAndPostOnDispatchesOnce() {
+        enum CallbackFailure: Error { case boom }
+
+        let centerClass: AnyClass = {
+            if let existing = objc_getClass("RuneMacCatchingCompletionCenter") as? AnyClass {
+                return existing
+            }
+            let cls: AnyClass = objc_allocateClassPair(NSObject.self, "RuneMacCatchingCompletionCenter", 0)!
+            let getSettingsImp: @convention(c) (AnyObject, Selector, @convention(block) (AnyObject?) -> Void) -> Void = { _, _, done in
+                done(nil)
+            }
+            let requestAuthImp: @convention(c) (AnyObject, Selector, UInt, @convention(block) (ObjCBool, AnyObject?) -> Void) -> Void = { _, _, _, done in
+                done(ObjCBool(true), nil)
+                done(ObjCBool(true), nil)
+            }
+            class_addMethod(
+                cls,
+                NSSelectorFromString("getNotificationSettingsWithCompletionHandler:"),
+                unsafeBitCast(getSettingsImp, to: IMP.self),
+                "v@:@?"
+            )
+            class_addMethod(
+                cls,
+                NSSelectorFromString("requestAuthorizationWithOptions:completionHandler:"),
+                unsafeBitCast(requestAuthImp, to: IMP.self),
+                "v@:Q@?"
+            )
+            objc_registerClassPair(cls)
+            return cls
+        }()
+
+        let center = (centerClass as! NSObject.Type).init()
+
+        let readStatus = NotifyLock<NotificationPermission?>(initialState: nil)
+        UserNotificationsBackend.readPermission(on: center) { status in
+            readStatus.withLock { $0 = status }
+            throw CallbackFailure.boom
+        }
+        #expect(readStatus.withLock { $0 } == .unavailable)
+
+        let reqStatus = NotifyLock<NotificationPermission?>(initialState: nil)
+        UserNotificationsBackend.requestPermission(on: center) { status in
+            reqStatus.withLock { $0 = status }
+            throw CallbackFailure.boom
+        }
+        #expect(reqStatus.withLock { $0 } == .allowed)
+
+        let added = NotifyLock<[String]>(initialState: [])
+        UserNotificationsBackend.postOn(
+            center: center,
+            notification: Notification(id: "n-throw", title: "Title")
+        ) { note in
+            added.withLock { $0.append(note.id) }
+            throw CallbackFailure.boom
+        }
+        #expect(added.withLock { $0 } == ["n-throw"], "postOn invokes add once when authorized and catches thrown errors")
+    }
     #endif
 
     @Test("a_handler_that_installs_another_completes_and_installs_it")

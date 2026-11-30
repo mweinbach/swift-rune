@@ -1070,17 +1070,83 @@ public enum MarkdownFind {
     /// Bytes of Mermaid sources `mermaidSupported` remembers per execution context (`SUPPORTED_BYTES`, r547).
     internal static let mermaidSupportedBytes: Int = 64 << 10
 
-    private final class MermaidSupportedStore {
-        var cache = BudgetCache<String, Bool>(
-            limitBytes: MarkdownFind.mermaidSupportedBytes,
-            entryLimit: .max,
-            frameGeneration: { 0 }
-        )
+    private struct SupportedSlot {
+        var draws: Bool
+        var bytes: Int
+        var used: UInt64
+    }
+
+    private struct SupportedMemo {
+        var map: [String: SupportedSlot] = [:]
+        var bytes: Int = 0
+        var clock: UInt64 = 0
+
+        mutating func get(_ src: String) -> Bool? {
+            guard var slot = map[src] else { return nil }
+            clock &+= 1
+            slot.used = clock
+            map[src] = slot
+            return slot.draws
+        }
+
+        mutating func insert(_ src: String, draws: Bool) {
+            let (entryBytes, overflow) = src.utf8.count.addingReportingOverflow(64)
+            guard !overflow, entryBytes <= MarkdownFind.mermaidSupportedBytes else { return }
+            clock &+= 1
+            let used = clock
+            if var slot = map[src] {
+                slot.draws = draws
+                slot.used = used
+                map[src] = slot
+                return
+            }
+            let maxExisting = MarkdownFind.mermaidSupportedBytes - entryBytes
+            if bytes > maxExisting {
+                evict(toMaxBytes: maxExisting)
+            }
+            map[src] = SupportedSlot(draws: draws, bytes: entryBytes, used: used)
+            bytes += entryBytes
+        }
+
+        private mutating func evict(toMaxBytes maxBytes: Int) {
+            if let oldest = map.min(by: { $0.value.used < $1.value.used }),
+               max(0, bytes - oldest.value.bytes) <= maxBytes {
+                map.removeValue(forKey: oldest.key)
+                bytes = max(0, bytes - oldest.value.bytes)
+                return
+            }
+            var order = map.map { ($0.value.used, $0.value.bytes, $0.key) }
+            order.sort { $0.0 < $1.0 }
+            var rem = bytes
+            for (_, b, key) in order {
+                if rem <= maxBytes { break }
+                map.removeValue(forKey: key)
+                rem = max(0, rem - b)
+            }
+            bytes = rem
+        }
+
+        mutating func clear() {
+            map.removeAll(keepingCapacity: false)
+            bytes = 0
+        }
+    }
+
+    private final class MermaidSupportedStore: @unchecked Sendable {
+        var memo = SupportedMemo()
         var parses: Int = 0
+        var restRegistered: Bool = false
     }
 
     private static func mermaidSupportedStore() -> MermaidSupportedStore {
-        runeExecutionLocal(forKey: "rune.kit.markdownFindMermaidSupported", create: MermaidSupportedStore.init)
+        let store = runeExecutionLocal(forKey: "rune.kit.markdownFindMermaidSupported", create: MermaidSupportedStore.init)
+        if !store.restRegistered {
+            store.restRegistered = true
+            RuntimeRestHooks.register {
+                mermaidSupportedStore().memo.clear()
+            }
+        }
+        return store
     }
 
     /// Whether `src` draws as a Mermaid diagram, memoised per execution context within
@@ -1088,15 +1154,12 @@ public enum MarkdownFind {
     /// than the whole memo is asked every time instead of emptying it for every fence that follows.
     internal static func mermaidSupported(_ src: String) -> Bool {
         let store = mermaidSupportedStore()
-        if let draws = store.cache.get(src) {
+        if let draws = store.memo.get(src) {
             return draws
         }
         store.parses += 1
         let draws = KitMermaid.supported(src)
-        let bytes = src.utf8.count + 64
-        if bytes <= mermaidSupportedBytes {
-            store.cache.insert(src, value: draws, bytes: bytes)
-        }
+        store.memo.insert(src, draws: draws)
         return draws
     }
 
@@ -1105,16 +1168,12 @@ public enum MarkdownFind {
     }
 
     internal static func mermaidSupportedBytesUsed() -> Int {
-        mermaidSupportedStore().cache.bytes
+        mermaidSupportedStore().memo.bytes
     }
 
     internal static func resetMermaidSupportedCache() {
         let store = mermaidSupportedStore()
-        store.cache = BudgetCache<String, Bool>(
-            limitBytes: mermaidSupportedBytes,
-            entryLimit: .max,
-            frameGeneration: { 0 }
-        )
+        store.memo.clear()
         store.parses = 0
     }
 

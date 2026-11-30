@@ -786,6 +786,7 @@ public struct Scene: Sendable {
         var cascades: Bool
         var world: MotionRect
         var origin: Vec2
+        var exactShown: MotionRect = .zero
         var last: Presented?
 
         /// A change to `p` shows on its node alone: the fill and corner radius a node draws are
@@ -1009,6 +1010,13 @@ public struct Scene: Sendable {
     public func presented(_ id: NodeId) -> Presented? {
         guard let i = slot(id) else { return nil }
         return nodes[i].last
+    }
+
+    /// The last presented rect in root-space points before 1/64 device-px snapping
+    /// (for subtrees opting out of pixel snapping). Returns `nil` before the first present.
+    public func exactRect(_ id: NodeId) -> MotionRect? {
+        guard let i = slot(id), nodes[i].last != nil else { return nil }
+        return nodes[i].exactShown
     }
 
     public func rest(_ id: NodeId) -> MotionRect? {
@@ -1983,8 +1991,10 @@ public struct Scene: Sendable {
             return store.isSettled(tid)
         }
         let restRect = (!nodes[i].rideTrailing && nodes[i].rideVertical == 0.0 && parentStill && ownStill) ? shown : restOf(i, reduced: reduced, targetOrigin: targetOrigin)
+        // `exactShown` equals unquantized `shown` and backs `Scene.exactRect(_:)`.
         nodes[i].world = world
         nodes[i].origin = Vec2(shown.left, shown.top)
+        nodes[i].exactShown = shown
         rests[i] = SceneRest(rect: restRect, origin: Vec2(restRect.left, restRect.top), moving: restRect != shown)
         return outPresented
     }

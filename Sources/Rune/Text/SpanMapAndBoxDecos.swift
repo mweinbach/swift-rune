@@ -777,3 +777,637 @@ extension TextMeasure {
         ThreadTextMeasurer.current.restFallback()
     }
 }
+
+// MARK: - Anchored Inline-Box / Pill / SpanBox Line Breaking (`crates/rune-text/src/layout/line_break.rs`, r572)
+
+/// Inline-box flow kind mirroring `parley::InlineBoxKind`.
+public enum LineBreakInlineBoxKind: Sendable, Equatable, Hashable {
+    case inFlow
+    case customOutOfFlow
+}
+
+/// Per-line breaking constraint applied by capped multi-pass line breaking (`line_break.rs::LineCap`).
+public enum LineBreakCap: Sendable, Equatable {
+    case width(Float)
+    case chars(UInt32)
+
+    internal var bits: (tag: UInt8, value: UInt32) {
+        switch self {
+        case .width(let w):
+            return (0, w == 0.0 ? Float(0.0).bitPattern : w.bitPattern)
+        case .chars(let n):
+            return (1, n)
+        }
+    }
+}
+
+/// Line start anchor (`line_break.rs::Anchor`, `5907df078`):
+/// `(byteOffset, firstBoxId)` when the line begins with an in-flow inline box
+/// (`boxStart <= textStart`), or `(textStart, nil)` when text precedes any inline box.
+public struct LineBreakAnchor: Sendable, Equatable, Hashable {
+    public var byteOffset: Int
+    public var firstBoxId: UInt64?
+
+    public init(byteOffset: Int, firstBoxId: UInt64?) {
+        self.byteOffset = byteOffset
+        self.firstBoxId = firstBoxId
+    }
+}
+
+/// O(1) per-line cap map backed by `(paraIndex, LineBreakAnchor)` so shifted downstream lines never
+/// inherit stale caps and inline-box-only lines never collide with following text at the same byte
+/// offset (`line_break.rs::CapsMap`, `5907df078`).
+public struct LineBreakCapsMap: Sendable {
+    public struct LineKey: Sendable, Equatable, Hashable {
+        public var para: Int
+        public var line: Int
+
+        public init(para: Int, line: Int) {
+            self.para = para
+            self.line = line
+        }
+    }
+
+    public struct ActiveCap: Sendable, Equatable {
+        public var cap: LineBreakCap
+        /// `Some(anchor)` for a pill/span-box cap; `nil` for an initial `pretty` cap.
+        public var anchor: LineBreakAnchor?
+
+        public init(cap: LineBreakCap, anchor: LineBreakAnchor?) {
+            self.cap = cap
+            self.anchor = anchor
+        }
+    }
+
+    private struct AnchoredKey: Hashable, Sendable {
+        let para: Int
+        let anchor: LineBreakAnchor
+    }
+
+    private struct TriedKey: Hashable, Sendable {
+        let para: Int
+        let anchor: LineBreakAnchor
+        let tag: UInt8
+        let bits: UInt32
+    }
+
+    private var base: [LineKey: LineBreakCap] = [:]
+    private var active: [LineKey: ActiveCap] = [:]
+    private var byAnchor: [AnchoredKey: LineBreakCap] = [:]
+    private var tried: Set<TriedKey> = []
+
+    public init() {}
+
+    public static func fromPretty(_ pretty: [(LineKey, Float)]) -> LineBreakCapsMap {
+        var map = LineBreakCapsMap()
+        for (k, w) in pretty {
+            let cap = LineBreakCap.width(w)
+            map.base[k] = cap
+            map.active[k] = ActiveCap(cap: cap, anchor: nil)
+        }
+        return map
+    }
+
+    public var isEmpty: Bool { active.isEmpty }
+
+    public func get(_ key: LineKey) -> LineBreakCap? {
+        active[key]?.cap
+    }
+
+    public func containsAnchored(para: Int, anchor: LineBreakAnchor, cap: LineBreakCap) -> Bool {
+        let (tag, bits) = cap.bits
+        return tried.contains(TriedKey(para: para, anchor: anchor, tag: tag, bits: bits))
+    }
+
+    @discardableResult
+    public mutating func insertAnchored(key: LineKey, anchor: LineBreakAnchor, cap: LineBreakCap) -> Bool {
+        let (tag, bits) = cap.bits
+        let tk = TriedKey(para: key.para, anchor: anchor, tag: tag, bits: bits)
+        guard tried.insert(tk).inserted else { return false }
+        byAnchor[AnchoredKey(para: key.para, anchor: anchor)] = cap
+        active[key] = ActiveCap(cap: cap, anchor: anchor)
+        return true
+    }
+
+    /// Reconciles active per-line caps against each laid-out line's current `LineBreakAnchor`,
+    /// returning per-line stale flags and whether `active` changed (`line_break.rs::collect_misplaced_pills`).
+    public mutating func reconcile(
+        lines: [(key: LineKey, anchor: LineBreakAnchor)]
+    ) -> (staleLines: [Bool], changed: Bool) {
+        var changed = false
+        var staleLines = [Bool](repeating: false, count: lines.count)
+        guard !byAnchor.isEmpty || !active.isEmpty else {
+            return (staleLines, false)
+        }
+        var liveKeys = Set<LineKey>()
+        liveKeys.reserveCapacity(lines.count)
+        for (li, entry) in lines.enumerated() {
+            liveKeys.insert(entry.key)
+            let prev = active[entry.key]
+            if let prevAnchor = prev?.anchor, prevAnchor != entry.anchor {
+                staleLines[li] = true
+            }
+            let target: ActiveCap?
+            if let anchoredCap = byAnchor[AnchoredKey(para: entry.key.para, anchor: entry.anchor)] {
+                target = ActiveCap(cap: anchoredCap, anchor: entry.anchor)
+            } else if let baseCap = base[entry.key] {
+                target = ActiveCap(cap: baseCap, anchor: nil)
+            } else {
+                target = nil
+            }
+            if prev != target {
+                if let t = target {
+                    active[entry.key] = t
+                } else {
+                    active.removeValue(forKey: entry.key)
+                }
+                changed = true
+            }
+        }
+        let beforeCount = active.count
+        active = active.filter { liveKeys.contains($0.key) }
+        if active.count != beforeCount {
+            changed = true
+        }
+        return (staleLines, changed)
+    }
+}
+
+/// Multi-pass capped line breaker for text containing `InlineBoxRun`s, `PillChip`s, and padded
+/// `SpanBoxRun`s, using `(byteOffset, firstBoxId)` anchors (`crates/rune-text/src/layout/line_break.rs`, `5907df078`).
+public enum InlineLineBreaker {
+    /// Bit flag tagging embedded `InlineBoxRun` items (`rune_text::INLINE_BOX`).
+    public static let inlineBoxFlag: UInt64 = 1 << 60
+    /// Bit flag tagging pill lead/trail inline boxes (`rune_text::PILL_BOX`).
+    public static let pillBoxFlag: UInt64 = 1 << 61
+    /// Bit flag tagging span-box lead/trail spacer boxes (`rune_text::SPAN_BOX`).
+    public static let spanBoxFlag: UInt64 = 1 << 62
+    /// Bit flag tagging bare icon pill boxes (`rune_text::PILL_BARE`).
+    public static let pillBareFlag: UInt64 = 1 << 59
+
+    public struct PositionedBox: Sendable, Equatable {
+        public var id: UInt64
+        public var x: Float
+        public var width: Float
+        public var height: Float
+        public var kind: LineBreakInlineBoxKind
+
+        public init(
+            id: UInt64,
+            x: Float,
+            width: Float,
+            height: Float = 0,
+            kind: LineBreakInlineBoxKind = .inFlow
+        ) {
+            self.id = id
+            self.x = x
+            self.width = width
+            self.height = height
+            self.kind = kind
+        }
+    }
+
+    public struct BoxMeta: Sendable, Equatable {
+        public var index: Int
+        public var ordinal: Int
+
+        public init(index: Int, ordinal: Int) {
+            self.index = index
+            self.ordinal = ordinal
+        }
+    }
+
+    public struct Line: Sendable, Equatable {
+        public var paraIndex: Int
+        public var lineInPara: Int
+        public var textRange: Range<Int>
+        public var boxes: [PositionedBox]
+        public var advance: Float
+        public var hangingAdvance: Float
+        public var anchor: LineBreakAnchor
+
+        public func inlineBoxCount(mask: UInt64) -> Int {
+            boxes.reduce(0) { $0 + (($1.id & mask) != 0 ? 1 : 0) }
+        }
+    }
+
+    public struct Result: Sendable, Equatable {
+        public var lines: [Line]
+        public var passes: Int
+    }
+
+    /// Computes a line's start anchor (`line_break.rs::line_anchor`, `5907df078`).
+    public static func lineAnchor(
+        textRange: Range<Int>,
+        boxes: [PositionedBox],
+        boxMeta: [UInt64: BoxMeta]
+    ) -> LineBreakAnchor {
+        let textStart = textRange.lowerBound <= textRange.upperBound ? textRange.lowerBound : Int.max
+        var firstBox: (index: Int, ordinal: Int, id: UInt64)?
+        for box in boxes where box.kind == .inFlow {
+            guard let meta = boxMeta[box.id] else { continue }
+            if let cur = firstBox {
+                if meta.index < cur.index || (meta.index == cur.index && meta.ordinal < cur.ordinal) {
+                    firstBox = (meta.index, meta.ordinal, box.id)
+                }
+            } else {
+                firstBox = (meta.index, meta.ordinal, box.id)
+            }
+        }
+        if let first = firstBox, first.index <= textStart {
+            return LineBreakAnchor(byteOffset: first.index, firstBoxId: first.id)
+        }
+        return LineBreakAnchor(byteOffset: textStart, firstBoxId: nil)
+    }
+
+    private enum Token {
+        case box(id: UInt64, byteIndex: Int, width: Float, height: Float)
+        case text(range: Range<Int>, width: Float, isWhitespace: Bool)
+    }
+
+    private struct RawLine {
+        var paraIndex: Int
+        var lineInPara: Int
+        var room: Float
+        var textRange: Range<Int>
+        var boxes: [PositionedBox]
+        var advance: Float
+        var hangingAdvance: Float
+        var tokens: [(token: Token, x: Float)]
+    }
+
+    /// Multi-pass capped layout matching `line_break.rs::break_lines_with_blocks_at` for
+    /// single- or multi-paragraph text with `InlineBoxRun`, `PillChip`, and `SpanBoxRun` items.
+    public static func layout(
+        content: String,
+        pills: [PillChip] = [],
+        spanBoxes: [SpanBoxRun] = [],
+        inlineBoxes: [InlineBoxRun] = [],
+        style: TextStyle,
+        scale: Float = 1.0,
+        maxWidth: Float?,
+        wrapAnywhere: Bool = false
+    ) -> Result {
+        let utf8 = Array(content.utf8)
+        let totalBytes = utf8.count
+        let pillMetrics = PillMetrics(size: style.size)
+
+        // Build all inline boxes + their (byteIndex, ordinal) metadata.
+        var allBoxes: [(byteIndex: Int, group: Int, ord: Int, id: UInt64, width: Float, height: Float)] = []
+        var nextOrd = 0
+        for (i, ib) in inlineBoxes.enumerated() {
+            let at = min(max(0, ib.offset), totalBytes)
+            allBoxes.append((at, 1, nextOrd, inlineBoxFlag | UInt64(i), ib.box.width * scale, ib.box.height * scale))
+            nextOrd += 1
+        }
+        for (i, pill) in pills.enumerated() {
+            let lo = min(max(0, pill.range.lowerBound), totalBytes)
+            let hi = min(max(lo, pill.range.upperBound), totalBytes)
+            let leadId = pillBoxFlag | (pill.isBare ? pillBareFlag : 0) | (UInt64(i) << 1)
+            let trailId = leadId | 1
+            let leadW: Float = pill.isBare
+                ? ((pill.icon?.size ?? 14.0) + pill.bareGap) * scale
+                : pillMetrics.lead(icon: pill.icon != nil, style: pill.style) * scale
+            let trailW: Float = pill.isBare ? 0 : pillMetrics.trail(style: pill.style) * scale
+            allBoxes.append((lo, 2, nextOrd, leadId, leadW, style.size * scale))
+            nextOrd += 1
+            if !pill.isBare {
+                allBoxes.append((hi, 0, nextOrd, trailId, trailW, style.size * scale))
+                nextOrd += 1
+            }
+        }
+        for (i, sb) in spanBoxes.enumerated() {
+            let lo = min(max(0, Int(sb.start)), totalBytes)
+            let hi = min(max(lo, Int(sb.end)), totalBytes)
+            let leadId = spanBoxFlag | (UInt64(i) << 1)
+            let trailId = leadId | 1
+            if sb.style.padLeft > 0 {
+                allBoxes.append((lo, 2, nextOrd, leadId, sb.style.padLeft * scale, style.size * scale))
+                nextOrd += 1
+            }
+            if sb.style.padRight > 0 {
+                allBoxes.append((hi, 0, nextOrd, trailId, sb.style.padRight * scale, style.size * scale))
+                nextOrd += 1
+            }
+        }
+
+        // Order boxes deterministically: closing trailers (group 0) before inline boxes (group 1)
+        // before opening pill/span leads (group 2) at the same byte offset.
+        allBoxes.sort { a, b in
+            if a.byteIndex != b.byteIndex { return a.byteIndex < b.byteIndex }
+            if a.group != b.group { return a.group < b.group }
+            return a.ord < b.ord
+        }
+        var boxMeta: [UInt64: BoxMeta] = [:]
+        boxMeta.reserveCapacity(allBoxes.count)
+        for (ord, b) in allBoxes.enumerated() {
+            if boxMeta[b.id] == nil {
+                boxMeta[b.id] = BoxMeta(index: b.byteIndex, ordinal: ord)
+            }
+        }
+
+        // Collect all split byte boundaries (box attachment points + whitespace boundaries).
+        var boundaries = Set<Int>([0, totalBytes])
+        for b in allBoxes { boundaries.insert(b.byteIndex) }
+        var idx = 0
+        while idx < totalBytes {
+            let isWS = utf8[idx] == 0x20 || utf8[idx] == 0x09
+            if isWS {
+                boundaries.insert(idx)
+                while idx < totalBytes && (utf8[idx] == 0x20 || utf8[idx] == 0x09) { idx += 1 }
+                boundaries.insert(idx)
+            } else if utf8[idx] == 0x0A {
+                boundaries.insert(idx)
+                idx += 1
+                boundaries.insert(idx)
+            } else {
+                idx += 1
+            }
+        }
+        let sortedBounds = boundaries.sorted()
+
+        // Pre-measure text tokens once via `TextMeasure.measure` so widths match font metrics.
+        var measureStyle = style
+        measureStyle.wrap = .noWrap
+        var tokens: [Token] = []
+        var boxCursor = 0
+        func emitBoxes(at offset: Int, groups: Set<Int>) {
+            while boxCursor < allBoxes.count && allBoxes[boxCursor].byteIndex == offset && groups.contains(allBoxes[boxCursor].group) {
+                let b = allBoxes[boxCursor]
+                tokens.append(.box(id: b.id, byteIndex: b.byteIndex, width: b.width, height: b.height))
+                boxCursor += 1
+            }
+        }
+        for segIdx in 0..<(sortedBounds.count - 1) {
+            let lo = sortedBounds[segIdx]
+            let hi = sortedBounds[segIdx + 1]
+            emitBoxes(at: lo, groups: [0, 1, 2])
+            if hi > lo {
+                let slice = String(decoding: utf8[lo..<hi], as: UTF8.self)
+                if slice == "\n" { continue }
+                let isWS = utf8[lo..<hi].allSatisfy { $0 == 0x20 || $0 == 0x09 }
+                let w = TextMeasure.measure(slice, style: measureStyle, maxWidth: nil).x * scale
+                tokens.append(.text(range: lo..<hi, width: w, isWhitespace: isWS))
+            }
+        }
+        emitBoxes(at: totalBytes, groups: [0, 1, 2])
+
+        let scaledMax = maxWidth.map { $0 * scale }
+        var caps = LineBreakCapsMap()
+        let pillPairs = pills.count
+        let spanBoxCount = allBoxes.filter { ($0.id & spanBoxFlag) != 0 }.count
+        let maxPasses = 1 + 4 * (pillPairs + spanBoxCount)
+        var passes = 0
+        var lastRaw: [RawLine] = []
+
+        for _ in 0..<maxPasses {
+            passes += 1
+            lastRaw = breakTokensCapped(tokens: tokens, maxWidth: scaledMax, caps: caps)
+            guard scaledMax != nil, pillPairs > 0 || spanBoxCount > 0 else { break }
+            let changed = collectMisplaced(
+                lines: lastRaw,
+                boxMeta: boxMeta,
+                wrapAnywhere: wrapAnywhere,
+                caps: &caps
+            )
+            if !changed { break }
+        }
+
+        let finalLines: [Line] = lastRaw.map { raw in
+            let anchor = lineAnchor(textRange: raw.textRange, boxes: raw.boxes, boxMeta: boxMeta)
+            return Line(
+                paraIndex: raw.paraIndex,
+                lineInPara: raw.lineInPara,
+                textRange: raw.textRange,
+                boxes: raw.boxes,
+                advance: raw.advance,
+                hangingAdvance: raw.hangingAdvance,
+                anchor: anchor
+            )
+        }
+        return Result(lines: finalLines, passes: passes)
+    }
+
+    private static func breakTokensCapped(
+        tokens: [Token],
+        maxWidth: Float?,
+        caps: LineBreakCapsMap
+    ) -> [RawLine] {
+        let baseRoom = maxWidth ?? Float.greatestFiniteMagnitude
+        var out: [RawLine] = []
+        var lineInPara = 0
+        var curTokens: [(token: Token, x: Float)] = []
+        var curBoxes: [PositionedBox] = []
+        var curX: Float = 0
+        var curHanging: Float = 0
+        var textLo: Int? = nil
+        var textHi: Int = 0
+        var fallbackOffset: Int = 0
+
+        func currentCap() -> Float {
+            if let cap = caps.get(LineBreakCapsMap.LineKey(para: 0, line: lineInPara)) {
+                switch cap {
+                case .width(let w): return max(0, w)
+                case .chars: return baseRoom
+                }
+            }
+            return baseRoom
+        }
+
+        func flushLine() {
+            guard !curTokens.isEmpty else { return }
+            let tr: Range<Int>
+            if let lo = textLo {
+                tr = lo..<textHi
+            } else {
+                tr = fallbackOffset..<fallbackOffset
+            }
+            out.append(RawLine(
+                paraIndex: 0,
+                lineInPara: lineInPara,
+                room: baseRoom,
+                textRange: tr,
+                boxes: curBoxes,
+                advance: curX,
+                hangingAdvance: curHanging,
+                tokens: curTokens
+            ))
+            lineInPara += 1
+            curTokens = []
+            curBoxes = []
+            curX = 0
+            curHanging = 0
+            textLo = nil
+            textHi = 0
+        }
+
+        for tok in tokens {
+            let capW = currentCap()
+            switch tok {
+            case .box(let id, let byteIdx, let w, let h):
+                if !curTokens.isEmpty && curX + w > capW + 1e-4 {
+                    flushLine()
+                }
+                if curTokens.isEmpty { fallbackOffset = byteIdx }
+                let x = curX
+                curBoxes.append(PositionedBox(id: id, x: x, width: w, height: h, kind: .inFlow))
+                curTokens.append((tok, x))
+                curX += w
+                curHanging = 0
+            case .text(let range, let w, let isWS):
+                if isWS {
+                    if curTokens.isEmpty { fallbackOffset = range.lowerBound }
+                    let x = curX
+                    curTokens.append((tok, x))
+                    if textLo == nil { textLo = range.lowerBound }
+                    textHi = range.upperBound
+                    curX += w
+                    curHanging += w
+                } else {
+                    if !curTokens.isEmpty && curX + w > capW + 1e-4 {
+                        flushLine()
+                    }
+                    if curTokens.isEmpty { fallbackOffset = range.lowerBound }
+                    let x = curX
+                    curTokens.append((tok, x))
+                    if textLo == nil { textLo = range.lowerBound }
+                    textHi = range.upperBound
+                    curX += w
+                    curHanging = 0
+                }
+            }
+        }
+        flushLine()
+        return out
+    }
+
+    private static func hasLabelOnLine(_ line: RawLine, leadIndex: Int, trailEnd: Int) -> Bool {
+        for (tok, _) in line.tokens {
+            if case .text(let range, _, _) = tok, range.lowerBound < trailEnd && range.upperBound > leadIndex {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func collectMisplaced(
+        lines: [RawLine],
+        boxMeta: [UInt64: BoxMeta],
+        wrapAnywhere _: Bool,
+        caps: inout LineBreakCapsMap
+    ) -> Bool {
+        let lineAnchors: [(key: LineBreakCapsMap.LineKey, anchor: LineBreakAnchor)] = lines.map { raw in
+            (
+                key: LineBreakCapsMap.LineKey(para: raw.paraIndex, line: raw.lineInPara),
+                anchor: lineAnchor(textRange: raw.textRange, boxes: raw.boxes, boxMeta: boxMeta)
+            )
+        }
+        var (staleLines, changed) = caps.reconcile(lines: lineAnchors)
+        var skipLine: LineBreakCapsMap.LineKey? = nil
+
+        for (li, line) in lines.enumerated() {
+            let key = lineAnchors[li].key
+            if staleLines[li] || skipLine == key { continue }
+            let anchor = lineAnchors[li].anchor
+            let pillBoxes = line.boxes.filter { ($0.id & pillBoxFlag) != 0 }
+            var adjusted = false
+
+            for (k, lead) in pillBoxes.enumerated() where (lead.id & 1) == 0 {
+                let trail = pillBoxes.first { $0.id == (lead.id | 1) }
+                if let t = trail, t.x + t.width <= line.room + 0.5 {
+                    continue
+                }
+                guard let leadMeta = boxMeta[lead.id] else { continue }
+                let trailEnd = boxMeta[lead.id | 1]?.index ?? Int.max
+                let isBare = (lead.id & pillBareFlag) != 0
+                let hasLabel = hasLabelOnLine(line, leadIndex: leadMeta.index, trailEnd: trailEnd)
+                if isBare && hasLabel && line.advance - line.hangingAdvance <= line.room + 0.5 {
+                    continue
+                }
+                var first = k
+                while first >= 2
+                    && (pillBoxes[first - 1].id & 1) == 1
+                    && abs(pillBoxes[first - 1].x + pillBoxes[first - 1].width - pillBoxes[first].x) < 0.5
+                    && pillBoxes[first - 2].id == (pillBoxes[first - 1].id & ~UInt64(1)) {
+                    first -= 2
+                }
+                let logicalX = pillBoxes[first].x
+                let fix: LineBreakCap?
+                if logicalX < 0.5 {
+                    if trail != nil {
+                        fix = nil
+                    } else if !hasLabel, li + 1 < lines.count {
+                        let next = lines[li + 1]
+                        var wordW: Float = 0
+                        var trailW: Float = 0
+                        for (tok, _) in next.tokens {
+                            if case .text(_, let w, let isWS) = tok {
+                                if !isWS { wordW = w; break }
+                            }
+                        }
+                        if let t = next.boxes.first(where: { $0.id == (lead.id | 1) }) {
+                            trailW = t.width
+                        }
+                        fix = wordW > 0 ? .width(line.advance + wordW + trailW + 1.0) : nil
+                    } else if li + 1 < lines.count {
+                        let next = lines[li + 1]
+                        if let t = next.boxes.first(where: { $0.id == (lead.id | 1) }), t.x < 0.5 {
+                            fix = .width(line.advance + t.x + t.width + 1.0)
+                        } else {
+                            fix = nil
+                        }
+                    } else {
+                        fix = nil
+                    }
+                } else if pillBoxes[first].width > 0 {
+                    fix = .width(logicalX + pillBoxes[first].width * 0.5)
+                } else {
+                    fix = .width(max(0, logicalX - 0.5))
+                }
+                if let capVal = fix, caps.insertAnchored(key: key, anchor: anchor, cap: capVal) {
+                    changed = true
+                    skipLine = LineBreakCapsMap.LineKey(para: key.para, line: key.line + 1)
+                    adjusted = true
+                    break
+                }
+            }
+            if adjusted { continue }
+
+            // Padded `SpanBoxRun` orphan lead spacer at end of line (keep spacer with first word).
+            let lr = line.textRange
+            if let lead = line.boxes.first(where: { box in
+                guard (box.id & spanBoxFlag) != 0, (box.id & 1) == 0, let meta = boxMeta[box.id] else { return false }
+                let emptyAfter = lr.lowerBound >= lr.upperBound || meta.index >= lr.upperBound
+                return emptyAfter
+            }) {
+                let fix: LineBreakCap?
+                if lead.x < 0.5 {
+                    if li + 1 < lines.count {
+                        let next = lines[li + 1]
+                        var wordW: Float = 0
+                        var trailW: Float = 0
+                        for (tok, _) in next.tokens {
+                            if case .text(_, let w, let isWS) = tok, !isWS {
+                                wordW = w
+                                break
+                            }
+                        }
+                        if let t = next.boxes.first(where: { $0.id == (lead.id | 1) }) {
+                            trailW = t.width
+                        }
+                        fix = wordW > 0 ? .width(line.advance + wordW + trailW + 1.0) : nil
+                    } else {
+                        fix = nil
+                    }
+                } else {
+                    fix = .width(lead.x + lead.width * 0.5)
+                }
+                if let capVal = fix, caps.insertAnchored(key: key, anchor: anchor, cap: capVal) {
+                    changed = true
+                    skipLine = LineBreakCapsMap.LineKey(para: key.para, line: key.line + 1)
+                }
+            }
+        }
+        return changed
+    }
+}

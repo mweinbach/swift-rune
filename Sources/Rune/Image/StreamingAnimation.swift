@@ -447,7 +447,7 @@ public final class StreamAnimationMotion: @unchecked Sendable {
 
     private let lock = NSLock()
     private var slot: StreamAnimationSlotState
-    private var notifyCallback: (@Sendable () -> Void)?
+    private var notifyCallback: (@Sendable () throws -> Void)?
 
     public init(
         format: AnimationScanner.Format,
@@ -474,12 +474,29 @@ public final class StreamAnimationMotion: @unchecked Sendable {
     }
 
     public func attachNotifier(_ callback: @escaping @Sendable () -> Void) {
-        lock.withLock { notifyCallback = callback }
+        let old = lock.withLock { () -> (@Sendable () throws -> Void)? in
+            let prev = notifyCallback
+            notifyCallback = { callback() }
+            return prev
+        }
+        withExtendedLifetime(old) {}
+    }
+
+    /// Test seam allowing a throwing notifier to verify worker/engine isolation (`worker.rs`, r573).
+    internal func attachThrowingNotifier(_ callback: @escaping @Sendable () throws -> Void) {
+        let old = lock.withLock { () -> (@Sendable () throws -> Void)? in
+            let prev = notifyCallback
+            notifyCallback = callback
+            return prev
+        }
+        withExtendedLifetime(old) {}
     }
 
     public func notify() {
         let cb = lock.withLock { notifyCallback }
-        cb?()
+        if let cb {
+            try? cb()
+        }
     }
 
     internal func isGeneration(_ generation: UInt64) -> Bool {
@@ -918,7 +935,79 @@ public enum StreamAnimationWorker: Sendable {
         condition.unlock()
     }
 
+    /// Isolated queue state mirroring `animated/worker.rs::QueueState` + `AnimWorkerGuard` (`1a3eb449f`).
+    internal final class GuardedQueueForTest: @unchecked Sendable {
+        let condition = NSCondition()
+        private var cmds: [AnimationWorkerEngine<RealAnimationSource>.Command] = []
+        var running: Bool = false
+
+        init(running: Bool = true, queuedReleaseIDs: [UInt64] = []) {
+            self.cmds = queuedReleaseIDs.map { .release(id: $0, beforeGeneration: 1) }
+            self.running = running
+        }
+
+        func runWithGuard(spawn: () -> Bool = { false }, body: () throws -> Void) -> Bool {
+            var guardActive = true
+            defer {
+                if guardActive {
+                    condition.lock()
+                    let respawn: Bool
+                    if cmds.isEmpty {
+                        running = false
+                        respawn = false
+                    } else {
+                        respawn = true
+                    }
+                    condition.unlock()
+                    if respawn && !spawn() {
+                        condition.lock()
+                        running = false
+                        let stale = cmds
+                        cmds.removeAll()
+                        condition.unlock()
+                        withExtendedLifetime(stale) {}
+                    }
+                }
+            }
+            do {
+                try body()
+                guardActive = false
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        func state() -> (queued: Int, running: Bool) {
+            condition.lock()
+            defer { condition.unlock() }
+            return (cmds.count, running)
+        }
+    }
+
     private static func workerLoop() {
+        var guardActive = true
+        defer {
+            if guardActive {
+                condition.lock()
+                let respawn: Bool
+                if queue.isEmpty {
+                    running = false
+                    respawn = false
+                } else {
+                    respawn = true
+                }
+                condition.unlock()
+                if respawn {
+                    let thread = Thread {
+                        workerLoop()
+                    }
+                    thread.name = "rune-anim"
+                    thread.stackSize = 8 * 1024 * 1024
+                    thread.start()
+                }
+            }
+        }
         let engine = AnimationWorkerEngine(source: RealAnimationSource())
         while true {
             var nextCmd: AnimationWorkerEngine<RealAnimationSource>.Command?
@@ -936,6 +1025,7 @@ public enum StreamAnimationWorker: Sendable {
                 }
                 if !signaled {
                     running = false
+                    guardActive = false
                     condition.unlock()
                     return
                 }

@@ -91,34 +91,55 @@ internal struct LatestSlot<T: Sendable>: @unchecked Sendable {
         return job
     }
 
+    /// Applies `outcome` for `attempt` if still current; returns `waker` only when a non-nil answer
+    /// landed, plus any superseded answer to drop once unlocked (`latest.rs::Slot::land`, r573).
+    @discardableResult
+    mutating func landWithStale(
+        _ attempt: LatestAttempt,
+        _ outcome: Result<T?, Error>
+    ) -> (waker: (@Sendable () -> Void)?, stale: T?) {
+        guard runs(attempt) else {
+            let stale: T? = (try? outcome.get()) ?? nil
+            return (nil, stale)
+        }
+        let answer: T? = (try? outcome.get()) ?? nil
+        let landed = (answer != nil)
+        request = .settled(answer)
+        return (landed ? waker : nil, nil)
+    }
+
     /// Applies `outcome` for `attempt` if still current; returns `waker` only when a non-nil answer landed.
     @discardableResult
     mutating func land(
         _ attempt: LatestAttempt,
         _ outcome: Result<T?, Error>
     ) -> (@Sendable () -> Void)? {
-        guard runs(attempt) else {
-            return nil
-        }
-        let answer: T? = (try? outcome.get()) ?? nil
-        let landed = (answer != nil)
-        request = .settled(answer)
-        return landed ? waker : nil
+        landWithStale(attempt, outcome).waker
     }
 }
 
 /// Work item driven by `LatestPool` (`rune::latest::pool::Drive`).
 internal protocol LatestDrive: AnyObject, Sendable {
     func drive()
+    func driveThrowing() throws
+}
+
+extension LatestDrive {
+    func driveThrowing() throws {
+        drive()
+    }
 }
 
 /// Shared slot-driving wrapper shared between `Latest<T>` and `LatestPool` (`rune::latest::Inner<T>`).
 internal final class LatestInner<T: Sendable>: LatestDrive, @unchecked Sendable {
     let cond = NSCondition()
     var slot: LatestSlot<T>
+    /// Optional throwing waker test seam (mirrors Rust `catch_unwind` around `wake()` in r573).
+    var throwingWaker: (@Sendable () throws -> Void)?
 
-    init(waker: (@Sendable () -> Void)?) {
+    init(waker: (@Sendable () -> Void)?, throwingWaker: (@Sendable () throws -> Void)? = nil) {
         self.slot = LatestSlot<T>(waker: waker)
+        self.throwingWaker = throwingWaker
     }
 
     func drive() {
@@ -158,9 +179,16 @@ internal final class LatestInner<T: Sendable>: LatestDrive, @unchecked Sendable 
         }
 
         cond.lock()
-        let wake = slot.land(started.attempt, outcome)
+        let (wake, stale) = slot.landWithStale(started.attempt, outcome)
+        let extraWake = (wake != nil) ? throwingWaker : nil
+        cond.broadcast()
         cond.unlock()
+        // Drop any superseded answer outside the slot lock (`1a3eb449f`).
+        withExtendedLifetime(stale) {}
         wake?()
+        if let extraWake {
+            try? extraWake()
+        }
     }
 }
 
@@ -196,11 +224,12 @@ internal final class LatestPool: @unchecked Sendable {
     }
 
     /// Submits `task`; returns `true` when queued on an active or newly started worker, or `false`
-    /// when a worker could not be started and the task was rolled back for the next submit (`2d480018f`).
+    /// when no live worker exists, a new worker could not be started, and the task was rolled back
+    /// (`latest/pool.rs::Pool::submit`, `1a3eb449f`).
     @discardableResult
     func submit(_ task: any LatestDrive) -> Bool {
         #if os(WASI)
-        WASIEventLoop.schedule { task.drive() }
+        WASIEventLoop.schedule { try? task.driveThrowing() }
         return true
         #else
         cond.lock()
@@ -211,14 +240,24 @@ internal final class LatestPool: @unchecked Sendable {
             return true
         }
         if refuseWorkerSpawns {
-            // Undo queueing when no worker can run it so the next submit retries cleanly.
+            if liveThreads > 0 {
+                // At least one live worker will drain the queued task once it finishes.
+                cond.unlock()
+                return true
+            }
+            // No worker is alive to drain the queue: take the task back if not already popped.
+            var removed = false
             var remaining = QueueDeque<any LatestDrive>()
             while let queued = queue.popFront() {
-                if queued !== task { remaining.pushBack(queued) }
+                if !removed && queued === task {
+                    removed = true
+                } else {
+                    remaining.pushBack(queued)
+                }
             }
             queue = remaining
             cond.unlock()
-            return false
+            return !removed
         }
         liveThreads += 1
         startedThreads += 1
@@ -234,11 +273,50 @@ internal final class LatestPool: @unchecked Sendable {
     }
 
     private func work() {
+        var guardActive = true
+        defer {
+            if guardActive {
+                cond.lock()
+                let respawn: Bool
+                if queue.isEmpty || idleThreads >= queue.count {
+                    liveThreads -= 1
+                    if !queue.isEmpty {
+                        cond.signal()
+                    }
+                    respawn = false
+                } else {
+                    startedThreads += 1
+                    respawn = true
+                }
+                let refused = refuseWorkerSpawns
+                cond.unlock()
+
+                if respawn {
+                    if refused {
+                        cond.lock()
+                        liveThreads -= 1
+                        startedThreads -= 1
+                        cond.unlock()
+                    } else {
+                        let thread = Thread { [self] in
+                            self.work()
+                        }
+                        thread.name = "rune-latest"
+                        thread.start()
+                    }
+                }
+            }
+        }
         cond.lock()
         while true {
             if let task = queue.popFront() {
                 cond.unlock()
-                task.drive()
+                do {
+                    try task.driveThrowing()
+                } catch {
+                    // Simulate unwind: leave `guardActive = true` so defer decrements/respawns.
+                    return
+                }
                 cond.lock()
                 continue
             }
@@ -248,6 +326,7 @@ internal final class LatestPool: @unchecked Sendable {
             idleThreads -= 1
             if (!signaled || Date() >= deadline) && queue.isEmpty {
                 liveThreads -= 1
+                guardActive = false
                 cond.unlock()
                 return
             }

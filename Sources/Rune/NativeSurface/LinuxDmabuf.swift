@@ -44,7 +44,7 @@ public final class Dmabuf: @unchecked Sendable {
     private let ownsFd: Bool
     private let lock = NSLock()
     private var released = false
-    private var onRelease: (@Sendable () -> Void)?
+    private var onRelease: (@Sendable () throws -> Void)?
 
     public init(
         width: UInt32,
@@ -87,21 +87,47 @@ public final class Dmabuf: @unchecked Sendable {
         self.modifier = modifier
         self.plane = plane
         self.ownsFd = ownsFd
-        self.onRelease = onRelease
+        self.onRelease = onRelease.map { fn in { @Sendable in fn() } }
     }
 
     public var size: (UInt32, UInt32) { (width, height) }
 
+    /// Replaces the release callback, dropping any previous callback outside the lock (`1a3eb449f`).
+    @discardableResult
+    public func setOnRelease(_ callback: @escaping @Sendable () -> Void) -> Self {
+        let old: (@Sendable () throws -> Void)? = lock.withLock {
+            let prev = onRelease
+            onRelease = { callback() }
+            return prev
+        }
+        withExtendedLifetime(old) {}
+        return self
+    }
+
+    /// Test seam installing a throwing release callback dropped outside the lock (`1a3eb449f`).
+    @discardableResult
+    internal func setThrowingOnRelease(_ callback: @escaping @Sendable () throws -> Void) -> Self {
+        let old: (@Sendable () throws -> Void)? = lock.withLock {
+            let prev = onRelease
+            onRelease = callback
+            return prev
+        }
+        withExtendedLifetime(old) {}
+        return self
+    }
+
     /// Notifies the producer once that Rune is finished reading (or rejected) this dmabuf.
     public func notifyReleased() {
-        let cb: (@Sendable () -> Void)? = lock.withLock {
+        let cb: (@Sendable () throws -> Void)? = lock.withLock {
             guard !released else { return nil }
             released = true
             let fn = onRelease
             onRelease = nil
             return fn
         }
-        cb?()
+        if let cb {
+            try? cb()
+        }
     }
 
     /// Reads tightly packed BGRA8 bytes from a linear CPU-mappable dmabuf fd (fallback / reference).

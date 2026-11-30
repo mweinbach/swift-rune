@@ -103,20 +103,37 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         Self.requestPermission(on: UNUserNotificationCenter.current(), completion: completion)
     }
 
+    /// Runs `body` inside an Objective-C completion block boundary, catching any thrown error so
+    /// failures never escape across an Apple framework callback (`rune_notify::caught`).
+    @discardableResult
+    internal static func caught(_ what: StaticString, _ body: () throws -> Void) -> Bool {
+        do {
+            try body()
+            return true
+        } catch {
+            if let data = "rune-notify: \(what) failed: \(error)\n".data(using: .utf8) {
+                try? FileHandle.standardError.write(contentsOf: data)
+            }
+            return false
+        }
+    }
+
     /// Reads authorization status from `center` (a real `UNUserNotificationCenter` or an ObjC
     /// stand-in implementing `getNotificationSettingsWithCompletionHandler:`).
     internal static func readPermission(
         on center: AnyObject,
-        completion: @escaping @Sendable (NotificationPermission) -> Void
+        completion: @escaping @Sendable (NotificationPermission) throws -> Void
     ) {
-        let callback = NotifyLock<(@Sendable (NotificationPermission) -> Void)?>(initialState: completion)
+        let callback = NotifyLock<(@Sendable (NotificationPermission) throws -> Void)?>(initialState: completion)
         let deliver: @Sendable (NotificationPermission) -> Void = { status in
-            let cb = callback.withLock { slot -> (@Sendable (NotificationPermission) -> Void)? in
-                let taken = slot
-                slot = nil
-                return taken
+            Self.caught("a notification permission callback") {
+                let cb = callback.withLock { slot -> (@Sendable (NotificationPermission) throws -> Void)? in
+                    let taken = slot
+                    slot = nil
+                    return taken
+                }
+                try cb?(status)
             }
-            cb?(status)
         }
 
         if let realCenter = center as? UNUserNotificationCenter {
@@ -139,30 +156,32 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         ) -> Void
         let imp = unsafeBitCast(method_getImplementation(method), to: GetSettingsIMP.self)
         imp(center, sel) { settings in
-            guard let settings else {
-                deliver(.unavailable)
-                return
+            Self.caught("a notification permission callback") {
+                guard let settings else {
+                    deliver(.unavailable)
+                    return
+                }
+                let statusSel = NSSelectorFromString("authorizationStatus")
+                guard let settingsClass: AnyClass = object_getClass(settings),
+                      let statusMethod = class_getInstanceMethod(settingsClass, statusSel) else {
+                    deliver(.unavailable)
+                    return
+                }
+                typealias AuthStatusIMP = @convention(c) (AnyObject, Selector) -> Int
+                let statusImp = unsafeBitCast(method_getImplementation(statusMethod), to: AuthStatusIMP.self)
+                let raw = statusImp(settings, statusSel)
+                deliver(NotificationPermission.fromUNAuthorizationStatus(raw))
             }
-            let statusSel = NSSelectorFromString("authorizationStatus")
-            guard let settingsClass: AnyClass = object_getClass(settings),
-                  let statusMethod = class_getInstanceMethod(settingsClass, statusSel) else {
-                deliver(.unavailable)
-                return
-            }
-            typealias AuthStatusIMP = @convention(c) (AnyObject, Selector) -> Int
-            let statusImp = unsafeBitCast(method_getImplementation(statusMethod), to: AuthStatusIMP.self)
-            let raw = statusImp(settings, statusSel)
-            deliver(NotificationPermission.fromUNAuthorizationStatus(raw))
         }
     }
 
     /// Requests authorization (badge + alert, matching silent default) on `center` without posting.
     internal static func requestPermission(
         on center: AnyObject,
-        completion: @escaping @Sendable (NotificationPermission) -> Void
+        completion: @escaping @Sendable (NotificationPermission) throws -> Void
     ) {
         requestAuthorization(on: center, options: authorizationOptions(sound: false)) { granted, _ in
-            completion(granted ? .allowed : .denied)
+            try completion(granted ? .allowed : .denied)
         }
     }
 
@@ -171,16 +190,18 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
     internal static func requestAuthorization(
         on center: AnyObject,
         options: UNAuthorizationOptions = UserNotificationsBackend.authorizationOptions(sound: false),
-        completion: @escaping @Sendable (Bool, (any Error)?) -> Void
+        completion: @escaping @Sendable (Bool, (any Error)?) throws -> Void
     ) {
-        let callback = NotifyLock<(@Sendable (Bool, (any Error)?) -> Void)?>(initialState: completion)
+        let callback = NotifyLock<(@Sendable (Bool, (any Error)?) throws -> Void)?>(initialState: completion)
         let deliver: @Sendable (Bool, (any Error)?) -> Void = { granted, error in
-            let cb = callback.withLock { slot -> (@Sendable (Bool, (any Error)?) -> Void)? in
-                let taken = slot
-                slot = nil
-                return taken
+            Self.caught("a notification permission callback") {
+                let cb = callback.withLock { slot -> (@Sendable (Bool, (any Error)?) throws -> Void)? in
+                    let taken = slot
+                    slot = nil
+                    return taken
+                }
+                try cb?(granted, error)
             }
-            cb?(granted, error)
         }
 
         if let realCenter = center as? UNUserNotificationCenter {
@@ -208,15 +229,29 @@ public final class UserNotificationsBackend: NSObject, NotificationBackend, UNUs
         }
     }
 
+    /// Testable post seam (`mac.rs::post_on`): requests authorization on `center` and invokes `add`
+    /// only when granted, catching any thrown error inside the completion block boundary.
+    internal static func postOn(
+        center: AnyObject,
+        notification: Notification,
+        add: @escaping @Sendable (Notification) throws -> Void
+    ) {
+        let options = Self.authorizationOptions(sound: notification.sound != .none)
+        Self.requestAuthorization(on: center, options: options) { granted, _ in
+            guard granted else { return }
+            Self.caught("a notification post callback") {
+                try add(notification)
+            }
+        }
+    }
+
     public func post(_ notification: Notification) -> Bool {
         guard isAvailable else { return false }
 
         let center = UNUserNotificationCenter.current()
-        let options = Self.authorizationOptions(sound: notification.sound != .none)
-
-        center.requestAuthorization(options: options) { [weak self] granted, _ in
-            guard granted, let self else { return }
-            self.enqueue(notification, on: UNUserNotificationCenter.current())
+        Self.postOn(center: center, notification: notification) { [weak self] note in
+            guard let self else { return }
+            self.enqueue(note, on: UNUserNotificationCenter.current())
         }
         return true
     }

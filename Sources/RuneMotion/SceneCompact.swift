@@ -16,7 +16,7 @@ extension Scene {
             || index.capacity > nodeFloor
             || order.capacity > nodeFloor
             || orderPos.capacity > nodeFloor
-            || dirtySlots.capacity > 64
+            || dirtySlots.capacity > nodeFloor
             || out.capacity > nodeFloor
             || late.capacity > 64
             || exitingNodes.capacity > 64
@@ -72,7 +72,7 @@ extension Scene {
                 }
             }
             dirtySlots = remappedDirty
-            shrinkArray(&dirtySlots, floor: 16)
+            shrinkArray(&dirtySlots, floor: max(live, 16))
             orderDirty = true
             invalidateSnapshot()
             shrinkArray(&out, floor: max(live, 16))

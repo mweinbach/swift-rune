@@ -303,6 +303,96 @@ struct MarkdownPerfAndFindTests {
         #expect(MarkdownFind.mermaidSupportedParses() == parsed, "the diagram asked about last is still held")
     }
 
+    @Test("memo stays bounded after runtime commit and releases on rest")
+    func memoStaysBoundedAfterRuntimeCommitAndReleasesOnRest() {
+        MarkdownFind.resetMermaidSupportedCache()
+        let rt = Runtime<Void>(
+            state: (),
+            viewport: Vec2(10.0, 10.0),
+            pixelScale: 1.0,
+            systemDark: true
+        ) { _, _ in el() }
+        _ = rt.frame(at: 0.0)
+        #expect(Rune.commitGeneration() > 0, "Runtime.frame advances commitGeneration")
+
+        for i in 0..<64 {
+            _ = MarkdownFind.find(Self.mermaidDoc(i), "x", .sensitive)
+            #expect(
+                MarkdownFind.mermaidSupportedBytesUsed() <= MarkdownFind.mermaidSupportedBytes,
+                "the memo grew past its bound at \(i) (\(MarkdownFind.mermaidSupportedBytesUsed()) > \(MarkdownFind.mermaidSupportedBytes))"
+            )
+        }
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() > 0, "the memo kept nothing")
+
+        let newest = Self.mermaidDoc(63)
+        let parsed = MarkdownFind.mermaidSupportedParses()
+        _ = MarkdownFind.find(newest, "x63", .sensitive)
+        #expect(MarkdownFind.mermaidSupportedParses() == parsed, "newest diagram stays cached after commit")
+
+        rt.rest()
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() == 0, "Runtime.rest() drops supportedBytes to 0")
+        rt.rest()
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() == 0, "repeated Runtime.rest() stays at 0")
+
+        _ = MarkdownFind.find(newest, "x63", .sensitive)
+        #expect(MarkdownFind.mermaidSupportedParses() == parsed + 1, "diagram reparses once after rest cleared the memo")
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() > 0)
+        rt.rest()
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() == 0)
+    }
+
+    @Test("strict LRU keeps touched entry and oversized diagram skips memo")
+    func strictLruKeepsTouchedEntryAndOversizedDiagramSkipsMemo() {
+        MarkdownFind.resetMermaidSupportedCache()
+        let rt = Runtime<Void>(
+            state: (),
+            viewport: Vec2(10.0, 10.0),
+            pixelScale: 1.0,
+            systemDark: true
+        ) { _, _ in el() }
+        _ = rt.frame(at: 0.0)
+
+        for i in 0..<17 {
+            _ = MarkdownFind.find(Self.mermaidDoc(i), "x", .sensitive)
+        }
+        let parsedAfter17 = MarkdownFind.mermaidSupportedParses()
+        #expect(parsedAfter17 == 17)
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() <= MarkdownFind.mermaidSupportedBytes)
+
+        // Touch doc(0) so doc(1) becomes the least-recently-used entry.
+        _ = MarkdownFind.find(Self.mermaidDoc(0), "x0", .sensitive)
+        #expect(MarkdownFind.mermaidSupportedParses() == parsedAfter17, "doc(0) still cached before overflow")
+
+        // Push past 64 KiB so the oldest untouched entry (doc(1)) is evicted while doc(0) stays.
+        _ = MarkdownFind.find(Self.mermaidDoc(17), "x", .sensitive)
+        _ = MarkdownFind.find(Self.mermaidDoc(18), "x", .sensitive)
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() <= MarkdownFind.mermaidSupportedBytes)
+
+        let beforeRecheck = MarkdownFind.mermaidSupportedParses()
+        _ = MarkdownFind.find(Self.mermaidDoc(0), "x0", .sensitive)
+        #expect(MarkdownFind.mermaidSupportedParses() == beforeRecheck, "recently touched doc(0) survived LRU eviction")
+        _ = MarkdownFind.find(Self.mermaidDoc(1), "x1", .sensitive)
+        #expect(MarkdownFind.mermaidSupportedParses() == beforeRecheck + 1, "oldest untouched doc(1) was evicted")
+
+        // A single diagram exceeding SUPPORTED_BYTES is never stored and does not flush resident entries.
+        let bytesBeforeHuge = MarkdownFind.mermaidSupportedBytesUsed()
+        #expect(bytesBeforeHuge > 0 && bytesBeforeHuge <= MarkdownFind.mermaidSupportedBytes)
+        var hugeBody = ""
+        hugeBody.reserveCapacity(5000 * 16)
+        for k in 0..<5000 {
+            hugeBody.append("  N\(k) --> M\(k + 1)\n")
+        }
+        #expect(hugeBody.utf8.count + 64 > MarkdownFind.mermaidSupportedBytes)
+        let hugeDoc = "```mermaid\nflowchart TD\n\(hugeBody)```\n\nxhuge"
+        #expect(MarkdownFind.find(hugeDoc, "xhuge", .sensitive).count == 1)
+        #expect(MarkdownFind.mermaidSupportedBytesUsed() == bytesBeforeHuge, "oversized diagram skipped memo without evicting resident entries")
+
+        let beforeZero = MarkdownFind.mermaidSupportedParses()
+        _ = MarkdownFind.find(Self.mermaidDoc(0), "x0", .sensitive)
+        #expect(MarkdownFind.mermaidSupportedParses() == beforeZero, "resident doc(0) remained cached after oversized diagram")
+        rt.rest()
+    }
+
     // MARK: - `crates/rune-kit/tests/markdown/markdown_find.rs` (r522)
 
     @Test("highlighting fragmented match scales linearly at 35k and 100k tokens")

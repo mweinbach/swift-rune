@@ -215,7 +215,7 @@ final class ImageDecoderPool: @unchecked Sendable {
     }
     #else
     private let lock = NSLock()
-    private var jobs = QueueDeque<@Sendable () -> Void>()
+    private var jobs = QueueDeque<@Sendable () throws -> Void>()
     private var activeWorkers = 0
     /// `DECODERS.min(available_parallelism)`.
     let threadCount: Int
@@ -246,6 +246,12 @@ final class ImageDecoderPool: @unchecked Sendable {
     }
 
     func enqueue(_ work: @escaping @Sendable () -> Void) {
+        enqueueThrowing { work() }
+    }
+
+    /// Enqueues a work closure that may throw; `DecodeGuard` ensures abnormal exit never leaks
+    /// `activeWorkers` slots and respawns a replacement worker when jobs remain (`decode.rs`, r573).
+    func enqueueThrowing(_ work: @escaping @Sendable () throws -> Void) {
         let shouldSpawn: Bool = lock.withLock {
             jobs.pushBack(work)
             if activeWorkers < threadCount {
@@ -269,18 +275,44 @@ final class ImageDecoderPool: @unchecked Sendable {
 
     /// Drains queued decode jobs and exits when the queue empties so idle decoder threads
     /// do not keep their 8 MiB stacks or allocator arenas resident (`#1064`, `#1139`).
+    /// Includes a `DecodeGuard` defer matching `decode.rs` (`1a3eb449f`).
     private func decodeJobs() {
+        var guardActive = true
+        defer {
+            if guardActive {
+                let respawn: Bool = lock.withLock {
+                    if jobs.isEmpty {
+                        activeWorkers = max(0, activeWorkers - 1)
+                        return false
+                    }
+                    return true
+                }
+                if respawn {
+                    spawn { [self] in decodeJobs() }
+                }
+            }
+        }
         while true {
-            let work: (@Sendable () -> Void)? = lock.withLock {
+            let work: (@Sendable () throws -> Void)? = lock.withLock {
                 if let next = jobs.popFront() {
                     return next
                 }
-                activeWorkers -= 1
+                activeWorkers = max(0, activeWorkers - 1)
+                guardActive = false
                 return nil
             }
             guard let work else { return }
-            work()
+            do {
+                try work()
+            } catch {
+                // Leave `guardActive = true` so `defer` decrements or respawns cleanly.
+                return
+            }
         }
+    }
+
+    internal var activeWorkerCountForTest: Int {
+        lock.withLock { activeWorkers }
     }
     #endif
 }

@@ -1817,6 +1817,7 @@ struct UpstreamSyncMotionTests {
             for id in ids {
                 #expect(fast.contains(id) == reference.contains(id), "\(step): contains(\(id))")
                 #expect(fast.presented(id) == reference.presented(id), "\(step): presented(\(id))")
+                #expect(fast.exactRect(id) == reference.exactRect(id), "\(step): exactRect(\(id))")
                 #expect(fast.world(id) == reference.world(id), "\(step): world(\(id))")
                 #expect(fast.rest(id) == reference.rest(id), "\(step): rest(\(id))")
             }
@@ -1955,5 +1956,99 @@ struct UpstreamSyncMotionTests {
         #expect(fast.changed.count == 1)
         #expect(fast.changed[0].node == NodeId(11))
         #expect(fastBuf.contents() == refBuf.contents(), "JSONL motion trace matches bit-for-bit")
+    }
+
+    @Test("shrink_to_live_with_many_live_nodes_preserves_order_and_is_idempotent")
+    func shrinkToLiveWithManyLiveNodesPreservesOrderAndIsIdempotent() {
+        var scene = Scene()
+        scene.insert(NodeId(1), spec(0, 0, 800, 600), .initial)
+        for i: UInt64 in 2...100 {
+            scene.insert(
+                NodeId(i),
+                spec(0, Float(i) * 10.0, 120, 8).parent(NodeId(1)),
+                .initial
+            )
+        }
+        _ = scene.frameAt(0.0)
+        #expect(scene.count == 100)
+        #expect(!scene.orderDirty && scene.order.count == 100)
+        let nodesPtr = scene.nodes.withUnsafeBufferPointer(\.baseAddress)
+        let orderPtr = scene.order.withUnsafeBufferPointer(\.baseAddress)
+        let dirtyCap = scene.dirtySlots.capacity
+        #expect(dirtyCap >= 100)
+
+        // >64 live nodes and 0 dead nodes: shrinkToLive must be a true no-op.
+        scene.shrinkToLive()
+        #expect(scene.nodes.withUnsafeBufferPointer(\.baseAddress) == nodesPtr, "nodes must not reallocate with 0 dead nodes")
+        #expect(scene.order.withUnsafeBufferPointer(\.baseAddress) == orderPtr, "order must not be cleared or reallocated")
+        #expect(scene.order.count == 100)
+        #expect(!scene.orderDirty)
+        #expect(scene.dirtySlots.capacity == dirtyCap)
+
+        // Unmount 50 nodes after growing sparse (500 temporary nodes), then dirty >=33 live nodes
+        // before shrinkToLive: first call compacts, second call allocates and moves nothing.
+        for i: UInt64 in 200..<700 {
+            scene.insert(NodeId(i), spec(0, 0, 10, 10).parent(NodeId(1)), .initial)
+        }
+        _ = scene.frameAt(0.1)
+        for i: UInt64 in 51...100 {
+            scene.unmount(NodeId(i))
+        }
+        for i: UInt64 in 200..<700 {
+            scene.unmount(NodeId(i))
+        }
+        _ = scene.frameAt(0.2)
+        #expect(scene.count == 50)
+        for i: UInt64 in 2...40 {
+            scene.set(NodeId(i), Props.OPACITY, Float(0.75))
+        }
+        #expect(scene.dirtySlots.count >= 33)
+
+        scene.shrinkToLive()
+        let nodesPtr1 = scene.nodes.withUnsafeBufferPointer(\.baseAddress)
+        let restsPtr1 = scene.rests.withUnsafeBufferPointer(\.baseAddress)
+        let dirtyPtr1 = scene.dirtySlots.withUnsafeBufferPointer(\.baseAddress)
+        let dirtyCap1 = scene.dirtySlots.capacity
+
+        scene.shrinkToLive()
+        #expect(scene.nodes.withUnsafeBufferPointer(\.baseAddress) == nodesPtr1, "second shrinkToLive must be idempotent on nodes")
+        #expect(scene.rests.withUnsafeBufferPointer(\.baseAddress) == restsPtr1, "second shrinkToLive must be idempotent on rests")
+        #expect(scene.dirtySlots.withUnsafeBufferPointer(\.baseAddress) == dirtyPtr1, "second shrinkToLive must be idempotent on dirtySlots")
+        #expect(scene.dirtySlots.capacity == dirtyCap1)
+    }
+
+    @Test("exact_rect_preserves_unquantized_shown_rect")
+    func exactRectPreservesUnquantizedShownRect() {
+        for scale: Float in [1.0, 1.5, 2.0] {
+            var scene = Scene()
+            scene.setPixelScale(scale)
+            let parent = NodeId(1)
+            let child = NodeId(2)
+            let pFrame = MotionRect.fromXYWH(1.1111, 2.2222, 200.0, 200.0)
+            let cFrame = MotionRect.fromXYWH(11.2345, 2.5669, 48.0049, 48.0049)
+            scene.insert(parent, NodeSpec(pFrame), .initial)
+            scene.insert(child, NodeSpec(cFrame).parent(parent), .initial)
+
+            #expect(scene.exactRect(child) == nil, "scale \(scale): nil before first present")
+            _ = scene.frameAt(0.0)
+
+            let expected = cFrame.translated(Vec2(pFrame.x, pFrame.y))
+            let exact = scene.exactRect(child)
+            let snapped = scene.presented(child)?.rect
+            #expect(exact == expected, "scale \(scale): exactRect must match unquantized shown rect")
+            #expect(snapped != exact, "scale \(scale): Presented.rect stays 1/64-quantized")
+
+            let off = Vec2(0.0031, -0.0027)
+            scene.set(child, Props.OFFSET, off)
+            _ = scene.frameAt(1.0 / 60.0)
+            let expectedOff = expected.translated(off)
+            #expect(scene.exactRect(child) == expectedOff, "scale \(scale): exactRect includes offset")
+
+            scene.shrinkToLive()
+            #expect(scene.exactRect(child) == expectedOff, "scale \(scale): survives compaction")
+
+            scene.unmount(child)
+            #expect(scene.exactRect(child) == nil, "scale \(scale): nil after unmount")
+        }
     }
 }
