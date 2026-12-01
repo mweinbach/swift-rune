@@ -795,9 +795,6 @@ public struct TreeModel<T: Sendable>: Sendable {
 
     /// Returns the visible row index that type-select jumps to for `prefix`.
     public func typeSelect(prefix: String, label: (T) -> String) -> Int? {
-        guard let first = prefix.unicodeScalars.first else { return nil }
-        let cycle = prefix.unicodeScalars.allSatisfy { $0 == first }
-        let needle = cycle ? String(first) : prefix
         let vis = visibleRows()
         let len = vis.rows.count
         guard len > 0 else { return nil }
@@ -805,18 +802,9 @@ public struct TreeModel<T: Sendable>: Sendable {
             let r = vis.rowOf[c]
             return r == Int.max ? nil : r
         }
-        let start: Int = switch at {
-        case .some(let r) where cycle: r + 1
-        case .some(let r): r
-        case .none: 0
+        return kitTypeSelect(prefix: prefix, at: at, len: len) { r in
+            label(nodes[vis.rows[r]].data)
         }
-        for k in 0..<len {
-            let r = (start + k) % len
-            if label(nodes[vis.rows[r]].data).lowercased().utf8.starts(with: needle.utf8) {
-                return r
-            }
-        }
-        return nil
     }
 
     /// Convenience helper for testing type-ahead directly (mirrors `tree/tests.rs::typed`).
@@ -824,4 +812,64 @@ public struct TreeModel<T: Sendable>: Sendable {
         let prefix = typeAhead.step(text, now: now)
         return typeSelect(prefix: prefix, label: label)
     }
+}
+
+/// Type-ahead row selection without lowercasing whole ASCII labels (`list_nav.rs::type_select`, `7906ba6b5`).
+internal func kitTypeSelect(
+    prefix: String,
+    at: Int?,
+    len: Int,
+    labelAt: (Int) -> String
+) -> Int? {
+    guard len > 0, let first = prefix.unicodeScalars.first else { return nil }
+    let cycle = prefix.unicodeScalars.allSatisfy { $0 == first }
+    let needle: Substring = if cycle {
+        prefix[..<prefix.unicodeScalars.index(after: prefix.unicodeScalars.startIndex)]
+    } else {
+        prefix[...]
+    }
+    let start: Int = switch at {
+    case .some(let r) where cycle: r + 1
+    case .some(let r): r
+    case .none: 0
+    }
+    let needleIsASCII = needle.utf8.allSatisfy { $0 < 0x80 }
+    var needleLower: String? = nil
+    @inline(__always)
+    func foldASCII(_ b: UInt8) -> UInt8 {
+        (b >= 65 && b <= 90) ? (b &+ 32) : b
+    }
+    // ASCII folds byte for byte, so a scan never lowercases a label; only a non-ASCII pair does.
+    for k in 0..<len {
+        let r = (start + k) % len
+        let l = labelAt(r)
+        if needleIsASCII && l.utf8.allSatisfy({ $0 < 0x80 }) {
+            let lUTF8 = l.utf8
+            let nUTF8 = needle.utf8
+            if lUTF8.count >= nUTF8.count {
+                var li = lUTF8.startIndex
+                var ni = nUTF8.startIndex
+                var matched = true
+                while ni < nUTF8.endIndex {
+                    if foldASCII(lUTF8[li]) != foldASCII(nUTF8[ni]) {
+                        matched = false
+                        break
+                    }
+                    lUTF8.formIndex(after: &li)
+                    nUTF8.formIndex(after: &ni)
+                }
+                if matched { return r }
+            }
+        } else {
+            let target = needleLower ?? {
+                let lowered = needle.lowercased()
+                needleLower = lowered
+                return lowered
+            }()
+            if l.lowercased().utf8.starts(with: target.utf8) {
+                return r
+            }
+        }
+    }
+    return nil
 }

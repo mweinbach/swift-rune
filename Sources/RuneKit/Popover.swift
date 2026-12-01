@@ -654,13 +654,10 @@ public struct Popover<State> {
                     }
             }
             dismissScrim = scrimEl
-            content = content.onKey { s, ev, tx in
-                if ev.key == .escape {
+            if k.popoverEscape {
+                content = content.onEscape { s, tx in
                     close(&s, &tx)
-                    tx.focus(returnKey, focusVisible: tx.byKeys || tx.isFocusVisible)
-                    return true
                 }
-                return false
             }
         }
 

@@ -386,7 +386,61 @@ public struct TreeRowItem<State> {
         }
     }
 
-    private static func findCI(_ s: String, _ q: String) -> Range<String.Index>? {
+    internal static func findCI(_ s: String, _ q: String) -> Range<String.Index>? {
+        if q.isEmpty {
+            return s.startIndex..<s.startIndex
+        }
+        // ASCII folds byte for byte, so a search never has to lower a whole row: every mounted row
+        // runs this on every build (`tree/view.rs::find_ci`, `7906ba6b5`).
+        if s.utf8.allSatisfy({ $0 < 0x80 }) && q.utf8.allSatisfy({ $0 < 0x80 }) {
+            let sUTF8 = s.utf8
+            let qUTF8 = q.utf8
+            let qLen = qUTF8.count
+            guard sUTF8.count >= qLen else { return nil }
+            @inline(__always)
+            func foldASCII(_ b: UInt8) -> UInt8 {
+                (b >= 65 && b <= 90) ? (b &+ 32) : b
+            }
+            if let hit = sUTF8.withContiguousStorageIfAvailable({ sBuf -> Int? in
+                qUTF8.withContiguousStorageIfAvailable { qBuf -> Int? in
+                    let limit = sBuf.count - qLen
+                    for start in 0...limit {
+                        var ok = true
+                        for j in 0..<qLen {
+                            if foldASCII(sBuf[start + j]) != foldASCII(qBuf[j]) {
+                                ok = false
+                                break
+                            }
+                        }
+                        if ok { return start }
+                    }
+                    return nil
+                } ?? nil
+            }) {
+                guard let startOff = hit else { return nil }
+                let lo = sUTF8.index(sUTF8.startIndex, offsetBy: startOff)
+                let hi = sUTF8.index(lo, offsetBy: qLen)
+                return lo..<hi
+            }
+            var cur = sUTF8.startIndex
+            let remaining = sUTF8.count - qLen
+            for _ in 0...remaining {
+                var si = cur
+                var qi = qUTF8.startIndex
+                var ok = true
+                while qi < qUTF8.endIndex {
+                    if foldASCII(sUTF8[si]) != foldASCII(qUTF8[qi]) {
+                        ok = false
+                        break
+                    }
+                    sUTF8.formIndex(after: &si)
+                    qUTF8.formIndex(after: &qi)
+                }
+                if ok { return cur..<si }
+                sUTF8.formIndex(after: &cur)
+            }
+            return nil
+        }
         let folded = s.lowercased()
         guard folded.utf8.count == s.utf8.count else { return s.range(of: q, options: .literal) }
         guard let range = folded.range(of: q.lowercased(), options: .literal) else { return nil }

@@ -49,9 +49,12 @@ public struct MarkdownRendered: Sendable, Hashable {
     public func find(_ src: String, _ query: String, _ caseSensitivity: MarkdownCase = .insensitive) -> [[Range<Int>]] {
         guard !src.isEmpty, !query.isEmpty else { return [] }
         let srcBytes = Array(src.utf8)
+        let needle = MarkdownFind.PreparedNeedle(query: query, caseSensitivity: caseSensitivity)
+        // One buffer for every block's lowercased bytes, reused across a search (`7906ba6b5`).
+        var lower: [UInt8] = []
         var out: [[Range<Int>]] = []
         for vis in blocks {
-            MarkdownFind.findInVisible(srcBytes: srcBytes, vis: vis, query: query, caseSensitivity: caseSensitivity, out: &out)
+            MarkdownFind.findInVisible(srcBytes: srcBytes, vis: vis, needle: needle, lower: &lower, out: &out)
         }
         return out
     }

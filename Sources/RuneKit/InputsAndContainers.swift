@@ -857,6 +857,10 @@ private struct InputRichModifiers {
     var pillStyleLookup: ((String) -> PillStyle)?
     var pillColorsPair: (Color, Color?)?
     var pillCopyTextLookup: ((String) -> String?)?
+    var caretColorValue: Color?
+    var caretBlinkEnabled: Bool?
+    var selectionColorValue: Color?
+    var selectionStyleValue: SelectionStyle?
     var inputModeValue: InputMode?
     var autofillHint: Autofill?
 
@@ -871,6 +875,10 @@ private struct InputRichModifiers {
         if let pillStyleLookup { f = f.pillStyle(pillStyleLookup) }
         if let (bg, fg) = pillColorsPair { f = f.pillColors(bg, fg) }
         if let pillCopyTextLookup { f = f.pillCopyText(pillCopyTextLookup) }
+        if let caretColorValue { f = f.caretColor(caretColorValue) }
+        if let caretBlinkEnabled { f = f.caretBlink(caretBlinkEnabled) }
+        if let selectionColorValue { f = f.selectionColor(selectionColorValue) }
+        if let selectionStyleValue { f = f.selectionStyle(selectionStyleValue) }
         if let inputModeValue { f = f.inputMode(inputModeValue) }
         if let autofillHint { f = f.autofill(autofillHint) }
         return f
@@ -1158,6 +1166,27 @@ public struct TextInput<State> {
 
     public func pillCopyText(_ lookup: @escaping (String) -> String?) -> TextInput<State> {
         var copy = self; copy.richModifiers.pillCopyTextLookup = lookup; return copy
+    }
+
+    /// The insertion caret colour, keeping the kit's selection highlight (`El.caretColor`).
+    public func caretColor(_ color: Color) -> TextInput<State> {
+        var copy = self; copy.richModifiers.caretColorValue = color; return copy
+    }
+
+    /// Whether the insertion caret blinks while focused (`El.caretBlink`). On by default.
+    public func caretBlink(_ on: Bool) -> TextInput<State> {
+        var copy = self; copy.richModifiers.caretBlinkEnabled = on; return copy
+    }
+
+    /// The text selection highlight colour, keeping the caret colour (`El.selectionColor`).
+    public func selectionColor(_ color: Color) -> TextInput<State> {
+        var copy = self; copy.richModifiers.selectionColorValue = color; return copy
+    }
+
+    /// Active and inactive selection highlight and glyph ink (`El.selectionStyle`).
+    /// Takes precedence over `selectionColor(_:)`.
+    public func selectionStyle(_ style: SelectionStyle) -> TextInput<State> {
+        var copy = self; copy.richModifiers.selectionStyleValue = style; return copy
     }
 
     public func inputMode(_ mode: InputMode) -> TextInput<State> {
@@ -1575,6 +1604,27 @@ public struct TextArea<State> {
         var copy = self; copy.richModifiers.pillCopyTextLookup = lookup; return copy
     }
 
+    /// The insertion caret colour, keeping the kit's selection highlight (`El.caretColor`).
+    public func caretColor(_ color: Color) -> TextArea<State> {
+        var copy = self; copy.richModifiers.caretColorValue = color; return copy
+    }
+
+    /// Whether the insertion caret blinks while focused (`El.caretBlink`). On by default.
+    public func caretBlink(_ on: Bool) -> TextArea<State> {
+        var copy = self; copy.richModifiers.caretBlinkEnabled = on; return copy
+    }
+
+    /// The text selection highlight colour, keeping the caret colour (`El.selectionColor`).
+    public func selectionColor(_ color: Color) -> TextArea<State> {
+        var copy = self; copy.richModifiers.selectionColorValue = color; return copy
+    }
+
+    /// Active and inactive selection highlight and glyph ink (`El.selectionStyle`).
+    /// Takes precedence over `selectionColor(_:)`.
+    public func selectionStyle(_ style: SelectionStyle) -> TextArea<State> {
+        var copy = self; copy.richModifiers.selectionStyleValue = style; return copy
+    }
+
     public func inputMode(_ mode: InputMode) -> TextArea<State> {
         var copy = self; copy.richModifiers.inputModeValue = mode; return copy
     }
@@ -1895,6 +1945,27 @@ public struct TextField<State> {
 
     public func pillCopyText(_ lookup: @escaping (String) -> String?) -> TextField<State> {
         var copy = self; copy.richModifiers.pillCopyTextLookup = lookup; return copy
+    }
+
+    /// The insertion caret colour, keeping the kit's selection highlight (`El.caretColor`).
+    public func caretColor(_ color: Color) -> TextField<State> {
+        var copy = self; copy.richModifiers.caretColorValue = color; return copy
+    }
+
+    /// Whether the insertion caret blinks while focused (`El.caretBlink`). On by default.
+    public func caretBlink(_ on: Bool) -> TextField<State> {
+        var copy = self; copy.richModifiers.caretBlinkEnabled = on; return copy
+    }
+
+    /// The text selection highlight colour, keeping the caret colour (`El.selectionColor`).
+    public func selectionColor(_ color: Color) -> TextField<State> {
+        var copy = self; copy.richModifiers.selectionColorValue = color; return copy
+    }
+
+    /// Active and inactive selection highlight and glyph ink (`El.selectionStyle`).
+    /// Takes precedence over `selectionColor(_:)`.
+    public func selectionStyle(_ style: SelectionStyle) -> TextField<State> {
+        var copy = self; copy.richModifiers.selectionStyleValue = style; return copy
     }
 
     public func inputMode(_ mode: InputMode) -> TextField<State> {

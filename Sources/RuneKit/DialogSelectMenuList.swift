@@ -557,6 +557,7 @@ public struct Dialog<State> {
     private var fitContent: Bool = false
     private var closeLabelText: String? = nil
     private var isCloseDisabled: Bool = false
+    private var showsCloseButton: Bool = true
     private var closeHandler: ((inout State, inout Tx) -> Void)?
 
     public init(_ key: String, _ title: String) {
@@ -615,6 +616,14 @@ public struct Dialog<State> {
         return copy
     }
 
+    /// Shows the header's close button (the default). `false` leaves it out while Escape and
+    /// outside clicks still request dismissal through `onClose` (`Dialog::close_button`, `#2977`).
+    public func closeButton(_ shown: Bool) -> Dialog<State> {
+        var copy = self
+        copy.showsCloseButton = shown
+        return copy
+    }
+
     public func onClose(_ f: @escaping (inout State) -> Void) -> Dialog<State> {
         var copy = self
         copy.closeHandler = { s, _ in f(&s) }
@@ -642,11 +651,13 @@ public struct Dialog<State> {
             return k.ty.uiMedium.lh(16.0)
         }()
 
+        // The title wraps, as the description does: a long one (a translation, a file's name) takes
+        // a second line instead of running under the close button beside it (`f5c30c557`).
         var titleCol: El<State> = col()
             .grow(1.0)
             .shrink(1.0)
             .gap(4.0)
-            .child(text(titleText).font(titleFont).color(k.c.textBase).a11yHidden())
+            .child(text(titleText).font(titleFont).color(k.c.textBase).wrapText().wFull().a11yHidden())
 
         if let desc = descriptionText {
             titleCol = titleCol.child(
@@ -661,11 +672,9 @@ public struct Dialog<State> {
             .itemsStart()
             .child(titleCol)
 
-        if let closeHandler {
-            let trimmedLabel = closeLabelText?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedCloseLabel = (trimmedLabel?.isEmpty == false)
-                ? closeLabelText!
-                : RuneLabels.shared.label(for: .close)
+        if showsCloseButton, let closeHandler {
+            let resolvedCloseLabel = closeLabelText.flatMap(kitNonblank)
+                ?? RuneLabels.shared.label(for: .close)
             var closeBtn: El<State> = IconButton<State>(key: "close", svg: k.glyph.close)
                 .variant(.ghost)
                 .controlSize(.regular)
@@ -856,14 +865,14 @@ public struct MenuItem<State> {
     /// Explicit element key instead of positional `{menuKey}-item{i}` (`MenuItem::key`, `#1964`).
     public func key(_ k: String) -> MenuItem<State> {
         var copy = self
-        copy.explicitKey = k.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : k
+        copy.explicitKey = kitNonblank(k)
         return copy
     }
 
     /// Accessible name distinct from the drawn text (`MenuItem::a11y_label`, `#1964`).
     public func a11yLabel(_ l: String) -> MenuItem<State> {
         var copy = self
-        copy.a11yLabelText = l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : l
+        copy.a11yLabelText = kitNonblank(l)
         return copy
     }
 
@@ -1226,7 +1235,7 @@ public struct Menu<State> {
     /// Accessible name for the open menu (`role="menu"`, `Menu::label`, `#1964`).
     public func label(_ l: String) -> Menu<State> {
         var copy = self
-        copy.a11yLabelText = l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : l
+        copy.a11yLabelText = kitNonblank(l)
         return copy
     }
 

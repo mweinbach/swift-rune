@@ -126,7 +126,7 @@ public struct HoverCard<State> {
     /// Accessible name for the open card surface (ARIA `aria-label`). Blank values are ignored.
     public func label(_ l: String) -> HoverCard<State> {
         var copy = self
-        copy.labelValue = l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : l
+        copy.labelValue = kitNonblank(l)
         return copy
     }
 

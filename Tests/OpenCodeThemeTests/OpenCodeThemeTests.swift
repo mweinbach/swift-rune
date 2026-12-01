@@ -167,6 +167,8 @@ struct OpenCodeThemeTests {
             #expect(k.motion.press == nil)
             #expect(k.invalidText == true)
             #expect(k.usePaletteRing == false)
+            #expect(k.segmentsFitLabels == false)
+            #expect(k.popoverEscape == false)
         }
     }
 

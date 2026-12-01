@@ -284,7 +284,17 @@ private struct TableColumnWidths: Sendable {
 
 /// Persistent interaction state for `TableView` (`rune_kit::table::TableState`).
 public struct TableState: Sendable {
-    public var key: String = "table"
+    public var key: String = "table" {
+        didSet {
+            viewportKey = "\(key)-viewport"
+            viewportSelector = "\(key)/\(viewportKey)"
+            scrollBarViewportSelector = "\(key)/\(viewportKey)-scroll-area/\(viewportKey)"
+        }
+    }
+    /// `key`'s viewport child, built once so a scrolling build needn't format it every frame (`7906ba6b5`).
+    internal private(set) var viewportKey: String = "table-viewport"
+    internal private(set) var viewportSelector: String = "table/table-viewport"
+    internal private(set) var scrollBarViewportSelector: String = "table/table-viewport-scroll-area/table-viewport"
     public var multi: Bool = false
     public private(set) var sortColumn: String?
     public private(set) var sortDir: SortDir = .ascending
@@ -324,6 +334,10 @@ public struct TableState: Sendable {
 
     public init(key: String = "table", multi: Bool = false) {
         self.key = key
+        let vp = "\(key)-viewport"
+        self.viewportKey = vp
+        self.viewportSelector = "\(key)/\(vp)"
+        self.scrollBarViewportSelector = "\(key)/\(vp)-scroll-area/\(vp)"
         self.multi = multi
     }
 
@@ -999,7 +1013,7 @@ public struct TableView<State> {
         let st = get(s)
         let count = len(s)
         let tableKey = st.key
-        let viewportKey = "\(tableKey)-viewport"
+        let viewportKey = st.viewportKey
 
         let layout = TableRenderLayout(declared: columns, state: st)
         let resolvedWidths = availableWidth.map { st.resolvedColumnWidths(columns: layout.columns, totalWidth: $0) }
@@ -1011,9 +1025,7 @@ public struct TableView<State> {
             case .none: hasScrollBar = false
             case .kit, .styled: hasScrollBar = true
             }
-            let selector = hasScrollBar
-                ? "\(tableKey)/\(viewportKey)-scroll-area/\(viewportKey)"
-                : "\(tableKey)/\(viewportKey)"
+            let selector = hasScrollBar ? st.scrollBarViewportSelector : st.viewportSelector
             let measuredW: Float? = if let cx {
                 cx.layoutWith(selector, token: "RuneKit.Table.viewportWidth") { $0[2] }
             } else {

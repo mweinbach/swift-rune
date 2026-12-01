@@ -704,7 +704,66 @@ public struct SegmentedControl<State> {
         return c
     }
 
+    private static func labelFont(_ k: Kit) -> TextStyle {
+        k.ty.ui.lh(13)
+    }
+
+    /// Whether every label reads whole at this width, in equal or label-sized segments
+    /// (`SegmentedControl::labels_fit`); when not, labels truncate with an ellipsis. Always true
+    /// for `.fit`, for `.fill` (`width(nil)`), and when any segment has a trailing element.
+    public func labelsFit(_ k: Kit) -> Bool {
+        switch widthMode {
+        case .points(let w):
+            guard let need = needs(k) else { return true }
+            let avail = room(k, width: w)
+            if k.segmentsFitLabels {
+                return need.reduce(0.0, +) <= avail + 0.01
+            } else {
+                let share = avail / Float(max(1, labels.count))
+                return need.allSatisfy { $0 <= share + 0.01 }
+            }
+        case .fill, .fit:
+            return true
+        }
+    }
+
+    /// The room a width in points leaves the segments, inside the groove and between the gaps.
+    private func room(_ k: Kit, width w: Float) -> Float {
+        let m = k.segmentedMetrics()
+        return max(0.0, w - 2.0 * m.inset - m.gap * Float(max(1, labels.count) - 1))
+    }
+
+    /// The width each segment needs for its icon and label, or `nil` when one has a trailing element.
+    private func needs(_ k: Kit) -> [Float]? {
+        if extras.contains(where: { $0.trailing != nil }) {
+            return nil
+        }
+        let m = k.segmentedMetrics()
+        let font = Self.labelFont(k)
+        return labels.enumerated().map { i, l in
+            let glyph = i < extras.count && extras[i].icon != nil
+            let labelW: Float = l.isEmpty ? 0.0 : TextMeasure.measure(l, style: font).x
+            return 2.0 * m.paddingX + (glyph ? 14.0 : 0.0) + (glyph && !l.isEmpty ? 6.0 : 0.0) + labelW
+        }
+    }
+
+    /// Label-sized segments for a width in points, when `k.segmentsFitLabels` is on, an equal share
+    /// would cut a label, and the labels together still fit; `nil` for equal segments.
+    private func sized(_ k: Kit, width w: Float) -> [Float]? {
+        guard k.segmentsFitLabels else { return nil }
+        let avail = room(k, width: w)
+        let n = Float(max(1, labels.count))
+        guard let need = needs(k) else { return nil }
+        let total = need.reduce(0.0, +)
+        if need.allSatisfy({ $0 <= avail / n }) || total > avail + 0.01 {
+            return nil
+        }
+        let extra = (avail - total) / n
+        return need.map { $0 + extra }
+    }
+
     public func build(_ k: Kit, key: String = "segmented") -> El<State> {
+        let sized: [Float]? = if case .points(let w) = widthMode { self.sized(k, width: w) } else { nil }
         let c = k.c
         let m = k.segmentedMetrics()
         let (height, radius, paddingX) = (m.height, m.radius, m.paddingX)
@@ -712,7 +771,7 @@ public struct SegmentedControl<State> {
         let innerH = height - 2.0 * inset
         let innerR = max(0.0, radius - inset)
         let n = max(1, labels.count)
-        let font = k.ty.ui.lh(13)
+        let font = Self.labelFont(k)
         var root: El<State> = row()
             .key(key)
             .role(isTabs ? .tabList : .radiogroup)
@@ -749,8 +808,16 @@ public struct SegmentedControl<State> {
         if let sel = selectedIndex {
             switch widthMode {
             case .points(let w):
-                let seg = max(0.0, (w - 2.0 * inset - gap * Float(n - 1)) / Float(n))
-                let x = inset + (seg + gap) * Float(sel)
+                let (x, seg): (Float, Float)
+                if let ws = sized, sel >= 0, sel < ws.count {
+                    let prefix = ws[..<sel].reduce(0.0, +)
+                    x = inset + prefix + gap * Float(sel)
+                    seg = ws[sel]
+                } else {
+                    let s = max(0.0, (w - 2.0 * inset - gap * Float(n - 1)) / Float(n))
+                    x = inset + (s + gap) * Float(sel)
+                    seg = s
+                }
                 root = root.child(indicator.w(seg).absolute(x: x, y: inset))
             case .fit:
                 root = root.child(indicator.gridCell(column: sel))
@@ -783,13 +850,17 @@ public struct SegmentedControl<State> {
                 .focusSelected(on)
                 .positionInSet(i + 1, size: n)
                 .disabled(st == .disabled)
-                .grow(1)
                 .shrink(1)
                 .h(innerH)
                 .px(paddingX)
                 .gap(6.0)
                 .center()
                 .rounded(innerR)
+            if let ws = sized {
+                seg = seg.w(ws[i])
+            } else {
+                seg = seg.grow(1)
+            }
             seg = isTabs ? seg.itemSelected(on) : seg.checked(on)
 
             if let a11yName {
@@ -906,6 +977,7 @@ extension Kit {
         disabled: Bool = false,
         visualState: ControlVisualState = .rest,
         expanded: Bool? = nil,
+        pressed: Bool? = nil,
         omitHelp: Bool = false,
         onClick: ((inout State, inout Tx) -> Void)?
     ) -> El<State> {
@@ -913,10 +985,10 @@ extension Kit {
         var skin = buttonSkin(variant == .primary ? .accent : variant)
         if variant == .primary || variant == .accent {
             skin.icon = c.submitIcon
-        } else if variant == .ghostMuted && (state == .pressed || expanded == true) {
+        } else if variant == .ghostMuted && (state == .pressed || expanded == true || pressed == true) {
             skin.icon = c.iconBase
         }
-        if expanded == true && variant.isGhost {
+        if (expanded == true || pressed == true) && variant.isGhost {
             skin.fill = skin.pressed
         }
 
@@ -945,6 +1017,9 @@ extension Kit {
         }
         if let expanded {
             node = node.expanded(expanded)
+        }
+        if let pressed {
+            node = node.checked(pressed)
         }
         node = node
             .square(side)

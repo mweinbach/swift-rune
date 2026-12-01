@@ -1247,6 +1247,46 @@ public enum MarkdownFind {
         }
     }
 
+    internal struct PreparedNeedle {
+        let caseSensitivity: MarkdownCase
+        let query: String
+        let foldedBytes: [UInt8]
+        let isASCII: Bool
+        let lps: [Int]
+
+        init(query: String, caseSensitivity: MarkdownCase) {
+            self.caseSensitivity = caseSensitivity
+            self.query = query
+            if caseSensitivity == .insensitive {
+                let folded = MarkdownFind.foldQuery(query)
+                let bytes = Array(folded.utf8)
+                self.foldedBytes = bytes
+                self.isASCII = bytes.allSatisfy { $0 < 0x80 }
+                let qLen = bytes.count
+                var table = [Int](repeating: 0, count: qLen)
+                var lpsLen = 0
+                var k = 1
+                while k < qLen {
+                    if bytes[k] == bytes[lpsLen] {
+                        lpsLen += 1
+                        table[k] = lpsLen
+                        k += 1
+                    } else if lpsLen != 0 {
+                        lpsLen = table[lpsLen - 1]
+                    } else {
+                        table[k] = 0
+                        k += 1
+                    }
+                }
+                self.lps = table
+            } else {
+                self.foldedBytes = []
+                self.isASCII = false
+                self.lps = []
+            }
+        }
+    }
+
     private static func findInBlocks(
         srcBytes: [UInt8],
         blocks: [MarkdownDocBlock],
@@ -1256,9 +1296,12 @@ public enum MarkdownFind {
         caseSensitivity: MarkdownCase,
         out: inout [[Range<Int>]]
     ) {
+        let needle = PreparedNeedle(query: query, caseSensitivity: caseSensitivity)
+        // One buffer for every block's lowercased bytes, reused across a search (`7906ba6b5`).
+        var lower: [UInt8] = []
         eachText(blocks: blocks, sources: sources, maps: maps) { text, map in
             if let vis = visible(srcBytes: srcBytes, text: text, map: map) {
-                findInVisible(srcBytes: srcBytes, vis: vis, query: query, caseSensitivity: caseSensitivity, out: &out)
+                findInVisible(srcBytes: srcBytes, vis: vis, needle: needle, lower: &lower, out: &out)
             }
         }
     }
@@ -1315,14 +1358,31 @@ public enum MarkdownFind {
         caseSensitivity: MarkdownCase,
         out: inout [[Range<Int>]]
     ) {
+        var lower: [UInt8] = []
+        findInVisible(
+            srcBytes: srcBytes,
+            vis: visible,
+            needle: PreparedNeedle(query: query, caseSensitivity: caseSensitivity),
+            lower: &lower,
+            out: &out
+        )
+    }
+
+    static func findInVisible(
+        srcBytes: [UInt8],
+        vis visible: Visible,
+        needle: PreparedNeedle,
+        lower: inout [UInt8],
+        out: inout [[Range<Int>]]
+    ) {
         let vis = visible.text
         let visBytes = visible.bytes
         let segs = visible.segs
         var segIdx = 0
-        switch caseSensitivity {
+        switch needle.caseSensitivity {
         case .sensitive:
             var searchStart = vis.startIndex
-            while let r = vis.range(of: query, range: searchStart..<vis.endIndex) {
+            while let r = vis.range(of: needle.query, range: searchStart..<vis.endIndex) {
                 let b0 = vis.utf8.distance(from: vis.startIndex, to: r.lowerBound)
                 let b1 = vis.utf8.distance(from: vis.startIndex, to: r.upperBound)
                 let ranges = mapVisRange(srcBytes: srcBytes, segs: segs, segIdx: &segIdx, vRange: b0..<b1)
@@ -1330,8 +1390,42 @@ public enum MarkdownFind {
                 searchStart = r.upperBound
             }
         case .insensitive:
-            let foldedQ = foldQuery(query)
-            guard !foldedQ.isEmpty else { return }
+            let qBytes = needle.foldedBytes
+            let qLen = qBytes.count
+            guard qLen > 0 else { return }
+            let lps = needle.lps
+
+            // ASCII fast path: reuse one lowercase buffer across blocks without building `fToV`.
+            if needle.isASCII && visBytes.allSatisfy({ $0 < 0x80 }) {
+                guard visBytes.count >= qLen else { return }
+                lower.removeAll(keepingCapacity: true)
+                if lower.capacity < visBytes.count {
+                    lower.reserveCapacity(visBytes.count)
+                }
+                for b in visBytes {
+                    lower.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+                }
+                var i = 0
+                var j = 0
+                while i < lower.count {
+                    if lower[i] == qBytes[j] {
+                        i += 1
+                        j += 1
+                        if j == qLen {
+                            let v0 = i - qLen
+                            let ranges = mapVisRange(srcBytes: srcBytes, segs: segs, segIdx: &segIdx, vRange: v0..<i)
+                            if !ranges.isEmpty { out.append(ranges) }
+                            j = 0
+                        }
+                    } else if j != 0 {
+                        j = lps[j - 1]
+                    } else {
+                        i += 1
+                    }
+                }
+                return
+            }
+
             // Case-fold scalar by scalar keeping byte index mapping (handles sigma 'ς'/'σ' + multi-char lowercase)
             var fBytes: [UInt8] = []
             var fToV: [Int] = []
@@ -1364,25 +1458,7 @@ public enum MarkdownFind {
             }
             fToV.append(visBytes.count)
 
-            let qBytes = Array(foldedQ.utf8)
-            let qLen = qBytes.count
-            guard !qBytes.isEmpty, fBytes.count >= qLen else { return }
-            // KMP prefix table keeps periodic rejected candidates (e.g. #133) strict O(N + M)
-            var lps = [Int](repeating: 0, count: qLen)
-            var lpsLen = 0
-            var k = 1
-            while k < qLen {
-                if qBytes[k] == qBytes[lpsLen] {
-                    lpsLen += 1
-                    lps[k] = lpsLen
-                    k += 1
-                } else if lpsLen != 0 {
-                    lpsLen = lps[lpsLen - 1]
-                } else {
-                    lps[k] = 0
-                    k += 1
-                }
-            }
+            guard fBytes.count >= qLen else { return }
             var j = 0
             var i = 0
             while i < fBytes.count {
@@ -7573,6 +7649,18 @@ public struct Markdown: Sendable {
         MarkdownView<State>(config: self).imageFrame(fn)
     }
 
+    /// Places `child` (such as a chat timestamp or read receipt) at the trailing edge of the
+    /// document's last paragraph line when it fits with at least `gap` points between them, or on
+    /// a trailing-aligned row below otherwise (`Markdown::trailing_on_last_line`, `#3011`).
+    public func trailingOnLastLine<State>(_ gap: Float, _ child: El<State>) -> MarkdownView<State> {
+        MarkdownView<State>(config: self).trailingOnLastLine(gap, child)
+    }
+
+    /// Labeled convenience overload for `trailingOnLastLine(_:_:)`.
+    public func trailingOnLastLine<State>(gap: Float, _ child: El<State>) -> MarkdownView<State> {
+        trailingOnLastLine(gap, child)
+    }
+
     // Pure document operations (no State needed)
     public func document() -> MarkdownParsedDoc {
         isStreaming
@@ -8082,6 +8170,7 @@ public struct MarkdownView<State>: Sendable {
         var diffFrameHandler: (@Sendable (El<State>, MarkdownDiffFrameContext) -> El<State>)?
         var quoteFrameHandler: (@Sendable (El<State>, MarkdownQuoteFrameContext) -> El<State>)?
         var imageFrameHandler: (@Sendable (El<State>, MarkdownImageFrameContext) -> El<State>)?
+        var trailingLastLine: (gap: Float, child: El<State>)?
 
         func copy() -> Handlers {
             let c = Handlers()
@@ -8094,6 +8183,7 @@ public struct MarkdownView<State>: Sendable {
             c.diffFrameHandler = diffFrameHandler
             c.quoteFrameHandler = quoteFrameHandler
             c.imageFrameHandler = imageFrameHandler
+            c.trailingLastLine = trailingLastLine
             return c
         }
     }
@@ -8116,6 +8206,7 @@ public struct MarkdownView<State>: Sendable {
     public var diffFrameHandler: (@Sendable (El<State>, MarkdownDiffFrameContext) -> El<State>)? { get { _h.diffFrameHandler } set { ensureUniqueHandlers(); _h.diffFrameHandler = newValue } }
     public var quoteFrameHandler: (@Sendable (El<State>, MarkdownQuoteFrameContext) -> El<State>)? { get { _h.quoteFrameHandler } set { ensureUniqueHandlers(); _h.quoteFrameHandler = newValue } }
     public var imageFrameHandler: (@Sendable (El<State>, MarkdownImageFrameContext) -> El<State>)? { get { _h.imageFrameHandler } set { ensureUniqueHandlers(); _h.imageFrameHandler = newValue } }
+    internal var trailingLastLine: (gap: Float, child: El<State>)? { get { _h.trailingLastLine } set { ensureUniqueHandlers(); _h.trailingLastLine = newValue } }
 
     public init(_ source: String) {
         self.config = Markdown(source)
@@ -8203,6 +8294,21 @@ public struct MarkdownView<State>: Sendable {
         var c = self; c.imageFrameHandler = fn; return c
     }
 
+    /// Places `child` (such as a chat timestamp or read receipt) at the trailing edge of the
+    /// document's last paragraph line when it fits with at least `gap` points between them, or on
+    /// a trailing-aligned row below otherwise (`Markdown::trailing_on_last_line`, `#3011`).
+    public func trailingOnLastLine(_ gap: Float, _ child: El<State>) -> Self {
+        let safeGap: Float = gap.isFinite ? max(0.0, gap) : 0.0
+        var c = self
+        c.trailingLastLine = (safeGap, child)
+        return c
+    }
+
+    /// Labeled convenience overload for `trailingOnLastLine(_:_:)`.
+    public func trailingOnLastLine(gap: Float, _ child: El<State>) -> Self {
+        trailingOnLastLine(gap, child)
+    }
+
     public func build(_ kit: Kit) -> El<State> {
         render(config.customStyle ?? MarkdownStyle.fromKit(kit))
     }
@@ -8234,6 +8340,7 @@ public struct MarkdownView<State>: Sendable {
             && imageFrameHandler == nil
             && config.linkFaviconFn == nil
             && config.emojiFn == nil
+            && trailingLastLine == nil
             && !config.source.contains("mermaid")
             && !KitMath.mayHaveMath(config.source)
         guard canCache else { return nil }
@@ -8358,6 +8465,7 @@ private final class MarkdownRenderer<State> {
     var nextDiff = 0
     var nextTask = 0
     var currentBlockKey = "b0"
+    var trailingLastLine: (gap: Float, child: El<State>)?
     var flow = FlowState()
     private var localMemoSlots: [MarkdownDigest128: Int] = [:]
 
@@ -8518,6 +8626,7 @@ private final class MarkdownRenderer<State> {
         self.s = style
         self.doc = doc
         self.meta = meta
+        self.trailingLastLine = view.trailingLastLine
         self.baseDigest = Self.computeBaseDigest(view: view, style: style)
     }
 
@@ -9338,7 +9447,16 @@ private final class MarkdownRenderer<State> {
             let map: MarkdownBlockMap = i < frame.maps.count ? frame.maps[i] : .none
             let childOpenTail = frame.openTail && (i + 1 == frame.blocks.count)
             let isDeepTail: Bool = if case .para = b, case .deepTail = map { true } else { false }
-            let canMemoHere = frame.allowMemo && !childOpenTail && !(view.config.isStreaming && isDeepTail)
+            let isPara: Bool = if case .para = b { true } else { false }
+            let attachTrailing = frame.topLevel
+                && (i + 1 == frame.blocks.count)
+                && isPara
+                && !isDeepTail
+                && trailingLastLine != nil
+            let canMemoHere = frame.allowMemo
+                && !childOpenTail
+                && !(view.config.isStreaming && isDeepTail)
+                && !attachTrailing
 
             if canMemoHere {
                 let srcAt = nextSource
@@ -9416,6 +9534,10 @@ private final class MarkdownRenderer<State> {
                 return
             default:
                 var drawn = leafBlock(b, pre: pb, map: map, topLevel: frame.topLevel)
+                if attachTrailing, let trailing = trailingLastLine {
+                    trailingLastLine = nil
+                    drawn = drawn.trailingOnLastLine(trailing.gap, trailing.child)
+                }
                 if prose { drawn.setMarkdownDirection(dir) }
                 drawn = capProseWidth(drawn, width: capProse ? s.proseWidth : nil, center: s.proseCenter)
                 if let own { frame.lastDir = own }
@@ -9426,6 +9548,20 @@ private final class MarkdownRenderer<State> {
         }
 
         stack.removeLast()
+        if frame.topLevel, let trailing = trailingLastLine {
+            trailingLastLine = nil
+            let mt: Float = frame.blocks.isEmpty ? 0.0 : 4.0
+            let cap: Bool = frame.blocks.last.map { lastBlock in
+                let lastIsTable: Bool = if case .table = lastBlock { true } else { false }
+                return isProseBlock(lastBlock) || (s.proseCenter && !lastIsTable)
+            } ?? false
+            let trailingRow: El<State> = capProseWidth(
+                row().wFull().justifyEnd().child(trailing.child),
+                width: cap ? s.proseWidth : nil,
+                center: s.proseCenter
+            ).mt(mt)
+            frame.curCol.children.append(trailingRow)
+        }
         ret = frame.curCol
     }
 

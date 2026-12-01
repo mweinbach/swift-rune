@@ -175,7 +175,10 @@ import Metal
         let moving = try host.renderGPUFrame(at: 0.35, allowCycle: true)
         let movedFill = try #require(host.runtime.element(byKey: "progress-fill")?.rect)
         #expect(moving.instances != start.instances && movedFill[0] > initialFill[0])
-        #expect(moving.instances.contains { $0.params.y == KIND_LAYER && abs($0.border.y) > 0.1 })
+        #expect(moving.instances.contains {
+            ($0.params.y == KIND_GLYPH && abs($0.params.x) > 0.1)
+                || ($0.params.y == KIND_LAYER && abs($0.border.y) > 0.1)
+        })
         host.runtime.setSystemReducedMotion(true)
         let still = try host.renderGPUFrame(at: 0.5)
         #expect(!host.runtime.isAnimating && host.runtime.motionWakeDeadline() == nil)

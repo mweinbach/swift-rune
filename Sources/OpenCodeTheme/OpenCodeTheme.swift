@@ -468,6 +468,8 @@ public enum OpenCodeTheme {
         k.glyph = glyphs
         k.usePaletteRing = false
         k.invalidText = true
+        k.segmentsFitLabels = false
+        k.popoverEscape = false
         k.forced = nil
         k.metrics = Metrics()
         return k

@@ -456,6 +456,10 @@ public struct NumberField<State> {
     public var isPlain: Bool = false
     public var isInvalid: Bool = false
     public var isReadOnly: Bool = false
+    public var caretColorValue: Color?
+    public var caretBlinkEnabled: Bool?
+    public var selectionColorValue: Color?
+    public var selectionStyleValue: SelectionStyle?
     public var visualState: ControlVisualState = .rest
     public var onChangeHandler: ((inout State, Double?, inout Tx) -> Void)?
     public var onCommitHandler: ((inout State, Double?, inout Tx) -> Void)?
@@ -575,6 +579,27 @@ public struct NumberField<State> {
         var copy = self; copy.isReadOnly = readOnly; return copy
     }
 
+    /// Overrides the insertion caret colour, keeping the kit's selection highlight (`El.caretColor`).
+    public func caretColor(_ color: Color) -> NumberField<State> {
+        var copy = self; copy.caretColorValue = color; return copy
+    }
+
+    /// Whether the insertion caret blinks while focused (`El.caretBlink`). On by default.
+    public func caretBlink(_ on: Bool) -> NumberField<State> {
+        var copy = self; copy.caretBlinkEnabled = on; return copy
+    }
+
+    /// Overrides the text selection highlight colour, keeping the caret colour (`El.selectionColor`).
+    public func selectionColor(_ color: Color) -> NumberField<State> {
+        var copy = self; copy.selectionColorValue = color; return copy
+    }
+
+    /// Active and inactive selection highlight and glyph ink (`El.selectionStyle`).
+    /// Takes precedence over `selectionColor(_:)`.
+    public func selectionStyle(_ style: SelectionStyle) -> NumberField<State> {
+        var copy = self; copy.selectionStyleValue = style; return copy
+    }
+
     public func state(_ s: ControlVisualState) -> NumberField<State> {
         var copy = self; copy.visualState = s; return copy
     }
@@ -663,6 +688,18 @@ public struct NumberField<State> {
             .invalid(showInvalid)
             .readOnly(isReadOnly)
             .focusRing(0, offset: 0, .transparent)
+        if let caretColorValue {
+            field = field.caretColor(caretColorValue)
+        }
+        if let caretBlinkEnabled {
+            field = field.caretBlink(caretBlinkEnabled)
+        }
+        if let selectionColorValue {
+            field = field.selectionColor(selectionColorValue)
+        }
+        if let selectionStyleValue {
+            field = field.selectionStyle(selectionStyleValue)
+        }
 
         if let labelText, !labelText.isEmpty {
             field = field.label(labelText)

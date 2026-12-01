@@ -357,7 +357,7 @@ public struct SplitPane<State> {
     /// Accessible name for the `separator` handle (default `"Resize panes"`). Blank strings keep the default.
     public func label(_ label: String) -> Self {
         var copy = self
-        copy.labelValue = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : label
+        copy.labelValue = kitNonblank(label)
         return copy
     }
 

@@ -417,22 +417,216 @@ public enum KitIcons {
     public static let info = SVGIcon(viewBox: 16, paths: ["M8 7.5V11.5", "M8 4.8V5.1"], strokeWidth: 2.0)
 }
 
+/// `s` when it says something after trimming, else `nil`: one rule for every accessible name a
+/// builder takes, where a blank title means "unnamed" (`rune_kit::nonblank`).
+internal func kitNonblank(_ s: String) -> String? {
+    s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : s
+}
+
 /// Themable component kit (`rune_kit::Kit`).
 public struct Kit: Sendable, Equatable {
-    public var dark: Bool
-    public var c: Palette
-    public var elevation: KitElevation
-    public var glyph: Glyphs = .default
-    public var ty: KitTypography
-    public var radius: KitRadius
-    public var motion: KitMotion
-    public var blendOver: Color?
-    public var usePaletteRing: Bool = false
-    public var invalidText: Bool = false
+    private final class Storage: @unchecked Sendable, Equatable {
+        var dark: Bool
+        var c: Palette
+        var elevation: KitElevation
+        var glyph: Glyphs
+        var ty: KitTypography
+        var radius: KitRadius
+        var motion: KitMotion
+        var blendOver: Color?
+        var usePaletteRing: Bool
+        var invalidText: Bool
+        var segmentsFitLabels: Bool
+        var popoverEscape: Bool
+        var forced: Color?
+        var metrics: Metrics
+
+        init(
+            dark: Bool,
+            c: Palette,
+            elevation: KitElevation,
+            glyph: Glyphs,
+            ty: KitTypography,
+            radius: KitRadius,
+            motion: KitMotion,
+            blendOver: Color?,
+            usePaletteRing: Bool,
+            invalidText: Bool,
+            segmentsFitLabels: Bool,
+            popoverEscape: Bool,
+            forced: Color?,
+            metrics: Metrics
+        ) {
+            self.dark = dark
+            self.c = c
+            self.elevation = elevation
+            self.glyph = glyph
+            self.ty = ty
+            self.radius = radius
+            self.motion = motion
+            self.blendOver = blendOver
+            self.usePaletteRing = usePaletteRing
+            self.invalidText = invalidText
+            self.segmentsFitLabels = segmentsFitLabels
+            self.popoverEscape = popoverEscape
+            self.forced = forced
+            self.metrics = metrics
+        }
+
+        func copy() -> Storage {
+            Storage(
+                dark: dark,
+                c: c,
+                elevation: elevation,
+                glyph: glyph,
+                ty: ty,
+                radius: radius,
+                motion: motion,
+                blendOver: blendOver,
+                usePaletteRing: usePaletteRing,
+                invalidText: invalidText,
+                segmentsFitLabels: segmentsFitLabels,
+                popoverEscape: popoverEscape,
+                forced: forced,
+                metrics: metrics
+            )
+        }
+
+        static func == (lhs: Storage, rhs: Storage) -> Bool {
+            if lhs === rhs { return true }
+            return lhs.dark == rhs.dark
+                && lhs.c == rhs.c
+                && lhs.elevation == rhs.elevation
+                && lhs.glyph == rhs.glyph
+                && lhs.ty == rhs.ty
+                && lhs.radius == rhs.radius
+                && lhs.motion == rhs.motion
+                && lhs.blendOver == rhs.blendOver
+                && lhs.usePaletteRing == rhs.usePaletteRing
+                && lhs.invalidText == rhs.invalidText
+                && lhs.segmentsFitLabels == rhs.segmentsFitLabels
+                && lhs.popoverEscape == rhs.popoverEscape
+                && lhs.forced == rhs.forced
+                && lhs.metrics == rhs.metrics
+        }
+    }
+
+    private var _s: Storage
+
+    private mutating func ensureUnique() {
+        if !isKnownUniquelyReferenced(&_s) {
+            _s = _s.copy()
+        }
+    }
+
+    public var dark: Bool {
+        get { _s.dark }
+        set { ensureUnique(); _s.dark = newValue }
+    }
+    public var c: Palette {
+        get { _s.c }
+        set { ensureUnique(); _s.c = newValue }
+        _modify { ensureUnique(); yield &_s.c }
+    }
+    public var elevation: KitElevation {
+        get { _s.elevation }
+        set { ensureUnique(); _s.elevation = newValue }
+        _modify { ensureUnique(); yield &_s.elevation }
+    }
+    public var glyph: Glyphs {
+        get { _s.glyph }
+        set { ensureUnique(); _s.glyph = newValue }
+        _modify { ensureUnique(); yield &_s.glyph }
+    }
+    public var ty: KitTypography {
+        get { _s.ty }
+        set { ensureUnique(); _s.ty = newValue }
+        _modify { ensureUnique(); yield &_s.ty }
+    }
+    public var radius: KitRadius {
+        get { _s.radius }
+        set { ensureUnique(); _s.radius = newValue }
+        _modify { ensureUnique(); yield &_s.radius }
+    }
+    public var motion: KitMotion {
+        get { _s.motion }
+        set { ensureUnique(); _s.motion = newValue }
+        _modify { ensureUnique(); yield &_s.motion }
+    }
+    public var blendOver: Color? {
+        get { _s.blendOver }
+        set { ensureUnique(); _s.blendOver = newValue }
+    }
+    public var usePaletteRing: Bool {
+        get { _s.usePaletteRing }
+        set { ensureUnique(); _s.usePaletteRing = newValue }
+    }
+    public var invalidText: Bool {
+        get { _s.invalidText }
+        set { ensureUnique(); _s.invalidText = newValue }
+    }
+    /// A `SegmentedControl` with a width in points sizes its segments to their labels when an
+    /// equal share would cut one and the labels together fit (`Kit::segments_fit_labels`).
+    /// Off by default: segments share the width equally and overflowing labels truncate with an ellipsis.
+    public var segmentsFitLabels: Bool {
+        get { _s.segmentsFitLabels }
+        set { ensureUnique(); _s.segmentsFitLabels = newValue }
+    }
+    /// A `Popover` with a close callback also closes on Escape, wherever focus is (`El.onEscape`,
+    /// `Kit::popover_escape`). Off by default: closes on its close button and presses outside.
+    public var popoverEscape: Bool {
+        get { _s.popoverEscape }
+        set { ensureUnique(); _s.popoverEscape = newValue }
+    }
     /// System contrast theme highlight (`forced-colors: active`, `Kit::forced`).
-    public var forced: Color? = nil
+    public var forced: Color? {
+        get { _s.forced }
+        set { ensureUnique(); _s.forced = newValue }
+    }
     /// Component metric overrides (`Kit::metrics`); default keeps all built-in metrics.
-    public var metrics: Metrics = Metrics()
+    public var metrics: Metrics {
+        get { _s.metrics }
+        set { ensureUnique(); _s.metrics = newValue }
+        _modify { ensureUnique(); yield &_s.metrics }
+    }
+
+    internal init(
+        dark: Bool,
+        c: Palette,
+        elevation: KitElevation,
+        glyph: Glyphs = .default,
+        ty: KitTypography,
+        radius: KitRadius,
+        motion: KitMotion,
+        blendOver: Color?,
+        usePaletteRing: Bool = false,
+        invalidText: Bool = false,
+        segmentsFitLabels: Bool = false,
+        popoverEscape: Bool = false,
+        forced: Color? = nil,
+        metrics: Metrics = Metrics()
+    ) {
+        self._s = Storage(
+            dark: dark,
+            c: c,
+            elevation: elevation,
+            glyph: glyph,
+            ty: ty,
+            radius: radius,
+            motion: motion,
+            blendOver: blendOver,
+            usePaletteRing: usePaletteRing,
+            invalidText: invalidText,
+            segmentsFitLabels: segmentsFitLabels,
+            popoverEscape: popoverEscape,
+            forced: forced,
+            metrics: metrics
+        )
+    }
+
+    public static func == (lhs: Kit, rhs: Kit) -> Bool {
+        lhs._s == rhs._s
+    }
 
     private static let darkLayers: [Float] = [0.04, 0.07, 0.10, 0.13]
     private static let lightLayers: [Float] = [0.02, 0.045, 0.065, 0.10]

@@ -111,6 +111,7 @@ public struct Button<State> {
     private var showsShortcutInline: Bool = false
     private var visualState: ControlVisualState = .rest
     private var isExpanded: Bool?
+    private var isPressed: Bool?
     private var pressHandler: ((inout State, inout Tx) -> Void)?
 
     public init(key: String = "button", _ title: String) {
@@ -145,6 +146,9 @@ public struct Button<State> {
     public func showShortcut(_ on: Bool = true) -> Self { var c = self; c.showsShortcutInline = on; return c }
     public func disabled(_ on: Bool = true) -> Self { on ? state(.disabled) : self }
     public func expanded(_ on: Bool) -> Self { var c = self; c.isExpanded = on; return c }
+    /// A toggle, on or not (ARIA `aria-pressed`, `Button::pressed`): ghost variants hold the
+    /// pressed fill while on, and assistive technology reads it as pressed, never as expanded.
+    public func pressed(_ on: Bool) -> Self { var c = self; c.isPressed = on; return c }
     public func onPress(_ f: @escaping (inout State) -> Void) -> Self {
         onPress { s, _ in f(&s) }
     }
@@ -163,6 +167,7 @@ public struct Button<State> {
             showShortcut: showsShortcutInline,
             visualState: visualState,
             expanded: isExpanded,
+            pressed: isPressed,
             onClick: pressHandler
         )
     }
@@ -206,6 +211,7 @@ public struct IconButton<State> {
     private var helpText: String?
     private var shortcutText: String?
     private var isExpanded: Bool?
+    private var isPressed: Bool?
     private var pressHandler: ((inout State, inout Tx) -> Void)?
 
     public init(key: String = "icon-button", svg: SVGIcon) {
@@ -222,6 +228,8 @@ public struct IconButton<State> {
     public func shortcut(_ text: String) -> Self { var c = self; c.shortcutText = text; return c }
     public func disabled(_ on: Bool = true) -> Self { on ? state(.disabled) : self }
     public func expanded(_ on: Bool) -> Self { var c = self; c.isExpanded = on; return c }
+    /// A toggle, on or not (ARIA `aria-pressed`, `IconButton::pressed`).
+    public func pressed(_ on: Bool) -> Self { var c = self; c.isPressed = on; return c }
     public func onPress(_ f: @escaping (inout State) -> Void) -> Self {
         onPress { s, _ in f(&s) }
     }
@@ -237,6 +245,7 @@ public struct IconButton<State> {
             variant: variant,
             visualState: visualState,
             expanded: isExpanded,
+            pressed: isPressed,
             omitHelp: true,
             onClick: pressHandler
         )
@@ -351,11 +360,12 @@ extension Kit {
         disabled: Bool = false,
         visualState: ControlVisualState = .rest,
         expanded: Bool? = nil,
+        pressed: Bool? = nil,
         onClick: ((inout State, inout Tx) -> Void)?
     ) -> El<State> {
         let state: ControlVisualState = disabled ? .disabled : visualState
         var skin = buttonSkin(variant)
-        if expanded == true && state != .disabled && variant.isGhost {
+        if (expanded == true || pressed == true) && state != .disabled && variant.isGhost {
             skin.fill = skin.pressed
             if variant == .ghostMuted {
                 skin.ink = c.textBase
@@ -398,6 +408,9 @@ extension Kit {
         }
         if let expanded {
             node = node.expanded(expanded)
+        }
+        if let pressed {
+            node = node.checked(pressed)
         }
 
         let isRolling: Bool = if case .rolling = labelSpec { true } else { false }
