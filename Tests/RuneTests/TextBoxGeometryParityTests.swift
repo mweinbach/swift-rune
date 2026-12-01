@@ -375,7 +375,7 @@ struct TextBoxGeometryParityTests {
             let runtime = Runtime(state: State(), viewport: Vec2(160, 40), pixelScale: 1, systemDark: false) { _, cx in
                 if let foreground { cx.foreground(foreground) }
                 return textInput(key: "field", \State.edit, spec: InputSpec(placeholder: "Rune"))
-                    .size(140, 34).color(.black)
+                    .size(140, 34)
             }
             runtime.srgbBlend = false
             _ = runtime.frame(at: 0)
@@ -400,6 +400,34 @@ struct TextBoxGeometryParityTests {
             #expect(referenceRects.count == 1)
             #expect(referenceRects.map(\.rect) == nativeRects.map(\.rect))
         }
+
+        // Explicit `.color(.black)` on a text field drives uninked placeholder, caret, and selection together (`4e821938f`).
+        let inkedRuntime = Runtime(state: State(), viewport: Vec2(160, 40), pixelScale: 1, systemDark: false) { _, cx in
+            cx.foreground(Color(r: 0, g: 1, b: 0))
+            return textInput(key: "field", \State.edit, spec: InputSpec(placeholder: "Rune"))
+                .size(140, 34).color(.black)
+        }
+        inkedRuntime.srgbBlend = false
+        _ = inkedRuntime.frame(at: 0)
+        inkedRuntime.update { _, tx in tx.focus("field") }
+        let blackRgb = SIMD4<Float>(0, 0, 0, 1)
+        let blackPlaceholder = SIMD4<Float>(0, 0, 0, 0.4)
+        let inkedRef = inkedRuntime.frame(at: 0.02).primitives
+        let inkedNative = inkedRuntime.renderFrame(at: 0.02).instances
+        #expect(inkedRef.contains { $0.params.y == glyph && $0.fill == blackPlaceholder })
+        #expect(inkedNative.contains { $0.params.y == glyph && $0.fill == blackRgb * 0.4 })
+        #expect(inkedRef.contains { $0.params.y == box && $0.fill == blackRgb })
+        #expect(inkedNative.contains { $0.params.y == box && $0.fill == blackRgb })
+
+        inkedRuntime.update { state, _ in
+            state.edit = TextEdit("Rune")
+            state.edit.selectAll()
+        }
+        let blackSelection = SIMD4<Float>(0, 0, 0, 0.2)
+        let inkedRefSel = inkedRuntime.frame(at: 0.04).primitives.filter { $0.params.y == box && $0.fill == blackSelection }
+        let inkedNativeSel = inkedRuntime.renderFrame(at: 0.04).instances.filter { $0.params.y == box && $0.fill == blackRgb * 0.2 }
+        #expect(inkedRefSel.count == 1)
+        #expect(inkedRefSel.map(\.rect) == inkedNativeSel.map(\.rect))
     }
 
     @Test("a text's ink moves a device pixel per device pixel of travel, never back (X, #935)")

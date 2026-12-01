@@ -614,17 +614,18 @@ public extension Runtime {
     }
 
     /// What a native window reads of the system as it opens: contrast theme, Increase Contrast,
-    /// Reduce Transparency, and system text scale (`window.rs`).
+    /// Reduce Transparency, system text scale, and system caret blink (`window.rs`).
     func readSystemContrastSettings() {
         setSystemContrast(SystemPreferences.current().contrast)
         setSystemIncreasedContrast(SystemPreferences.increasedContrast())
         setSystemReducedTransparency(SystemPreferences.reducedTransparency())
         setSystemTextScale(SystemTextScale.current())
+        _ = refreshSystemCaretBlink()
     }
 
     /// The system's accessibility settings changed (the a11y inbox's `settings`, macOS's
     /// `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`): reduced motion, contrast,
-    /// Increase Contrast, Reduce Transparency, and system text scale are read again at once.
+    /// Increase Contrast, Reduce Transparency, system text scale, and caret blink are read again at once.
     /// `forceReducedMotion`: the launch's `--reduced-motion` flag, which the system can't turn off.
     @discardableResult
     func readSystemAccessibilitySettings(forceReducedMotion: Bool = false) -> Bool {
@@ -635,7 +636,8 @@ public extension Runtime {
         setSystemIncreasedContrast(SystemPreferences.increasedContrast())
         setSystemReducedTransparency(SystemPreferences.reducedTransparency())
         setSystemTextScale(SystemTextScale.current())
-        return !wasDirty && needsCommit
+        let blinkChanged = refreshSystemCaretBlink()
+        return (!wasDirty && needsCommit) || blinkChanged
     }
 }
 

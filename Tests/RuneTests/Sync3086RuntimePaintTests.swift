@@ -1066,4 +1066,26 @@ struct Sync3086RuntimePaintTests {
         #expect(KeyPlatform.fromBrowserPlatform(userAgentDataPlatform: "Windows", navigatorPlatform: "Win32") == .windows)
         #expect(KeyPlatform.fromBrowserPlatform(userAgentDataPlatform: "Linux", navigatorPlatform: "Linux x86_64") == .linux)
     }
+
+    @Test("Host system preference sync paths refresh systemCaretBlink on Runtime")
+    func hostSystemPreferenceSyncRefreshesCaretBlink() {
+        let rt = Runtime<Int>(state: 0, viewport: Vec2(200, 80)) { _, _ in el().size(200, 80) }
+        let expected = Rune.systemCaretBlink()?.secondsPair
+
+        rt.setSystemCaretBlink((9.5, 9.5))
+        #expect(rt.systemCaretBlinkPeriod()?.0 == 9.5)
+        _ = rt.syncHostSystemPreferences()
+        #expect(rt.systemCaretBlinkPeriod()?.0 == expected?.0)
+        #expect(rt.systemCaretBlinkPeriod()?.1 == expected?.1)
+
+        rt.setSystemCaretBlink((8.25, 8.25))
+        _ = rt.readSystemAccessibilitySettings()
+        #expect(rt.systemCaretBlinkPeriod()?.0 == expected?.0)
+        #expect(rt.systemCaretBlinkPeriod()?.1 == expected?.1)
+
+        rt.setSystemCaretBlink((7.75, 7.75))
+        rt.readSystemContrastSettings()
+        #expect(rt.systemCaretBlinkPeriod()?.0 == expected?.0)
+        #expect(rt.systemCaretBlinkPeriod()?.1 == expected?.1)
+    }
 }

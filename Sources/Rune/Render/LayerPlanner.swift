@@ -233,8 +233,8 @@ public enum LayerPlannerConstants {
         let largestBucket = Double(UInt32.max - (Self.bucket - 1))
         let w = UInt32(min(Double(max(0, bounds.z)), largestBucket))
         let h = UInt32(min(Double(max(0, bounds.w)), largestBucket))
-        let bw = ((w + Self.bucket - 1) / Self.bucket) * Self.bucket
-        let bh = ((h + Self.bucket - 1) / Self.bucket) * Self.bucket
+        let bw = ((w + (Self.bucket - 1)) / Self.bucket) * Self.bucket
+        let bh = ((h + (Self.bucket - 1)) / Self.bucket) * Self.bucket
         return (SIMD2<UInt32>(bw, bh), w, h)
     }
 

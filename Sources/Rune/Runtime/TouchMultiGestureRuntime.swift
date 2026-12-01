@@ -71,6 +71,10 @@ extension Runtime {
         case .started:
             sync2921.activeTouches[id] = TouchPoint(id: id, pos: pos, startPos: pos, time: time)
             if sync2921.activeTouches.count == 1 {
+                // Cancel any prior edge drag (e.g. mouse or lost touch) before arming the new touch candidate.
+                if sync2921.activeEdgeDrag != nil {
+                    cancelActiveEdgeDrag(at: time)
+                }
                 // Arm edge-drag candidate passively without blocking single-finger tap/scroll
                 // until inward slop is actually crossed (`edge_drag.rs` + `touch_machine.rs`).
                 _ = beginEdgeDragIfMatched(at: pos, touchId: id, mods: .none, at: time)

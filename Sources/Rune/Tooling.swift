@@ -1730,6 +1730,8 @@ public enum HeadlessRunner {
                 if let info = app.displayRenderingInfoValue {
                     _ = runtime.setDisplayRenderingInfo(info)
                 }
+                runtime.onKeyCapture = app.onKeyCaptureHook
+                runtime.onPopupMenu = app.onPopupMenuHook
                 runtime.onFocus = app.onFocusHook
                 runtime.onModifiers = app.onModifiersHook
                 runtime.onVisibility = app.onVisibilityHook

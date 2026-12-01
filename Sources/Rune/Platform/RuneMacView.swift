@@ -101,6 +101,8 @@ public final class RuneMacView<State>: NSView {
             _ = rt.setDisplayRenderingInfo(DesktopDisplays.renderingInfo(forScreen: initialScreen))
         }
         rt.poll = appBuilder.pollHook
+        rt.onKeyCapture = appBuilder.onKeyCaptureHook
+        rt.onPopupMenu = appBuilder.onPopupMenuHook
         rt.onFocus = appBuilder.onFocusHook
         rt.onModifiers = appBuilder.onModifiersHook
         rt.onVisibility = appBuilder.onVisibilityHook

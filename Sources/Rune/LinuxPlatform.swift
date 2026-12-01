@@ -390,6 +390,7 @@ private final class LinuxAppearanceObserver {
         } else {
             runtime.setSystemAccent(.default)
         }
+        _ = runtime.refreshSystemCaretBlink()
         return true
     }
 }
@@ -480,7 +481,8 @@ final class LinuxWindowSession<State> {
         let opts = app.windowOptionsValue
         let appMin = app.minSize.map { ($0.x, $0.y) }
         let limits = opts.sizeLimits(appMin: app.isFitContentHeight ? opts.fitMinSize(appMin: appMin) : appMin)
-        windowFrame = DesktopWindowFrame(limits: limits)
+        let frame = DesktopWindowFrame(limits: limits)
+        windowFrame = frame
         let visible = opts.visible && !app.isWindowless
         let options = RuneLinuxWindowOptions(
             width: nativeDimension(size.x), height: nativeDimension(size.y),
@@ -501,7 +503,17 @@ final class LinuxWindowSession<State> {
             rune_linux_close(window)
             throw error
         }
-        if let (x, y) = opts.position { rune_linux_set_position(window, x, y) }
+        if let (x, y) = opts.position {
+            rune_linux_set_position(window, x, y)
+        } else if WindowPlacementPolicy.shouldCenterOnCreate(
+            centered: app.creationPlacement == .centered,
+            optionsPosition: opts.position,
+            logicalPosition: app.placementConfig.logicalPosition,
+            hasPlaceRequest: false,
+            reopenPosition: nil
+        ) {
+            frame.centerBeforeShow(window: window)
+        }
         timeScale = parsed.timeScale.isFinite && parsed.timeScale > 0 ? parsed.timeScale : 1
         self.app = app
         self.title = app.title
@@ -550,6 +562,7 @@ final class LinuxWindowSession<State> {
         runtime.recordEvents = false
         runtime.urlOpener.headless = false
         runtime.readSystemContrastSettings()
+        _ = runtime.refreshSystemCaretBlink()
         let queue = app.sharedHandle
         handle = passedHandle ?? WindowHandle(title: app.title, isVisible: visible, onClose: { queue.close() },
                               onMinimize: { queue.minimize() }, onFocus: { queue.focus() },

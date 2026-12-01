@@ -97,6 +97,8 @@ public enum MacOSApp {
             _ = runtime.setDisplayRenderingInfo(explicitDisplay)
         }
         runtime.poll = appBuilder.pollHook
+        runtime.onKeyCapture = appBuilder.onKeyCaptureHook
+        runtime.onPopupMenu = appBuilder.onPopupMenuHook
         runtime.onFocus = appBuilder.onFocusHook
         runtime.onModifiers = appBuilder.onModifiersHook
         runtime.onVisibility = appBuilder.onVisibilityHook

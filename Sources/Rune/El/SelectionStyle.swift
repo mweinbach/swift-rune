@@ -75,6 +75,10 @@ extension El {
     internal func fieldCaretColor(foreground: Color) -> Color {
         caretColor ?? textColor ?? foreground
     }
+
+    internal func fieldPlaceholderColor(foreground: Color) -> Color {
+        placeholderColor ?? (textColor ?? foreground).alpha(0.4)
+    }
 }
 
 private final class SelectionChangeBox<State> {

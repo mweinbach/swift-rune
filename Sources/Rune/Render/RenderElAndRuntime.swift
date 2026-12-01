@@ -1780,263 +1780,90 @@ extension Runtime {
                 parentClip.fadeOrigin[slot] = parentClip.withoutScrollOrigin[slot]
                 parentClip.fade = packFade(width: parentClip.fadeWidth, origin: parentClip.fadeOrigin, clip: parentClip.clipPx)
             }
-            let subtreeDynamic = loop != nil || !el.liveBindings.isEmpty
-                || el.surfacePayload != nil
-                || el.runtimeExtra(RenderExtrasKey.effectSpec) != nil
-                || el.runtimeExtra("systemMaterial") != nil
-                || el.backdropBlur > 0
-                || hasLiveAnimatedIconOnNode(node)
-
-            var liveOpacity: Float? = nil
-            var liveScale: Vec2? = nil
-            var liveBlur: Float? = nil
-            var liveOffset: Vec2? = nil
-            var liveFill: Color?
-            var liveTextColor: Color?
-            var liveBorderColor: Color?
-            var liveShadowColor: Color?
-            var liveGradientTop: Color?
-            var liveGradientBottom: Color?
-            var liveRect: MotionRect? = nil
-            var liveTrim: Vec2? = nil
-            let snapDisabled = snap.off || !el.isPixelSnapEnabled
-            for b in el.liveBindings {
-                let lnid = NodeId.hash("live:\(node.path):\(b.target)")
-                if b.target == .opacity, let v = paintLiveStore.get(lnid, Props.OPACITY) { liveOpacity = v }
-                else if b.target == .scale, let v = paintLiveStore.get(lnid, Props.SCALE) { liveScale = v }
-                else if b.target == .blur, let bl = paintLiveStore.get(lnid, Props.BLUR) { liveBlur = bl.radius }
-                else if b.target == .offset, let o = paintLiveStore.get(lnid, Props.OFFSET) { liveOffset = o }
-                else if b.target == .trim, let tr = paintLiveStore.get(lnid, Props.OFFSET) { liveTrim = tr }
-                else if b.target == .fill { liveFill = presentedLiveColor(lnid) }
-                else if b.target == .textColor { liveTextColor = presentedLiveColor(lnid) }
-                else if b.target == .borderColor { liveBorderColor = presentedLiveColor(lnid) }
-                else if b.target == .shadowColor { liveShadowColor = presentedLiveColor(lnid) }
-                else if b.target == .gradientTop { liveGradientTop = presentedLiveColor(lnid) }
-                else if b.target == .gradientBottom { liveGradientBottom = presentedLiveColor(lnid) }
-                else if b.target == .rect, let r = paintLiveStore.get(lnid, Props.RECT) {
-                    // `El::live_rect` is in parent points (`el.rs:359`); offset into world space by parent's origin.
-                    let parentOrigin = presented?.parent.flatMap {
-                        (snapDisabled ? paintScene.exactRect($0)?.origin : nil) ?? presentedById[$0]?.rect.origin
-                    } ?? node.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].targetRect.origin : nil }
-                        ?? .zero
-                    liveRect = MotionRect(
-                        left: parentOrigin.x + r.left,
-                        top: parentOrigin.y + r.top,
-                        right: parentOrigin.x + r.right,
-                        bottom: parentOrigin.y + r.bottom
-                    )
-                }
-            }
-
-            let presentedBorder = presented?.border.map(Color.init)
-            let presentedRect = (snapDisabled ? paintScene.exactRect(nid) : nil) ?? presented?.rect
-            let baseRect = liveRect ?? presentedRect ?? node.targetRect
-            let pinh: PresentedTransform
-            var inheritedSnap = snap
-            inheritedSnap.grow(growthSnapOffsetY(for: node))
-            var anchorScaleMotion: PaintScaleMotion = .still
-            if let a = el.anchor,
-               let anchorNode = renderNodes.first(where: { $0.key == a.key }) ?? flatNodes.first(where: { $0.key == a.key }) {
-                inheritedSnap.placeAtAnchor()
-                let anchorRect = newPresentedRects[anchorNode.path]
-                    ?? presentedRectByPath[anchorNode.path]
-                    ?? anchorNode.zoomedTargetRect
-                let anchorParentId = presentedById[anchorNode.nodeId]?.parent
-                    ?? anchorNode.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].nodeId : nil }
-                let anchorParentPath: String? = anchorParentId.flatMap { (mountedNode($0) ?? exitingSnapshots[$0])?.path }
-                let anchorZoom: Float = anchorParentPath.flatMap {
-                    newPresentedScales[$0]?.x
-                        ?? presentedScales[$0]?.x
-                        ?? anchorNode.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].inheritedScale : nil }
-                } ?? 1.0
-                pinh = AnchorLayoutHelper.anchoredPaintTransform(
-                    anchor: a,
-                    baseRect: liveRect ?? paintScene.world(nid) ?? baseRect,
-                    ownElScale: el.scale,
-                    hasScaleTrack: anchoredOverlayHasScaleTrack(el, nodeId: nid),
-                    anchorDrawnRect: anchorRect,
-                    anchorInheritedZoom: anchorZoom,
-                    viewport: viewport
-                )
-                if (abs(pinh.scale.x - 1.0) > 1e-5 || abs(pinh.scale.y - 1.0) > 1e-5),
-                   let aid = anchorParentId {
-                    if let cached = newPresentedScales.motion(for: aid) {
-                        anchorScaleMotion = cached
-                    } else if let prev = presentedScales.motion(for: aid) {
-                        anchorScaleMotion = prev
-                    } else if paintStore.isAnimating(aid, Props.SCALE)
-                        || paintStore.isAnimating(aid, Props.UNIFORM_SCALE)
-                        || paintStore.isAnimating(aid, Props.PRESENCE)
-                        || paintStore.isAnimating(aid, Props.PRESS_SCALE) {
-                        anchorScaleMotion = .moving
-                    }
-                }
-            } else {
-                pinh = (el.anchor == nil ? inheritedTransform : .identity)
-            }
-            let loopOffset = loop?.offset ?? .zero
-            let pressOff = el._cold?.pressOffset != nil ? pressOffsetValue(for: nid) : .zero
-            let lo = Vec2((liveOffset?.x ?? 0) + loopOffset.x + pressOff.x, (liveOffset?.y ?? 0) + loopOffset.y + pressOff.y)
-            let baseScale = presented?.scale ?? el.scale
-            let baseScNoPress = Vec2(baseScale.x * (loop?.scale ?? 1), baseScale.y * (loop?.scale ?? 1))
-            let ownScNoPress = liveScale.map { Vec2(baseScNoPress.x * max(0, $0.x), baseScNoPress.y * max(0, $0.y)) } ?? baseScNoPress
-            let pressSc = el.pressScaleFactor == nil ? 1 : pressScaleValue(for: nid)
-            let ownSc = Vec2(ownScNoPress.x * pressSc, ownScNoPress.y * pressSc)
-            let sc = Vec2(pinh.scale.x * ownSc.x, pinh.scale.y * ownSc.y)
-            let scNoPress = Vec2(pinh.scale.x * ownScNoPress.x, pinh.scale.y * ownScNoPress.y)
-            let norm = node.anchorAttachNorm ?? el.origin
-            let pivot = Vec2(baseRect.x + baseRect.width * norm.x, baseRect.y + baseRect.height * norm.y)
-            let ownDx = pinh.dx + lo.x
-            let ownDy = pinh.dy + lo.y
-            let centre = Vec2(pivot.x + ownDx, pivot.y + ownDy)
-            let centreTo = Vec2(
-                pinh.anchorTo.x + (centre.x - pinh.anchor.x) * pinh.scale.x,
-                pinh.anchorTo.y + (centre.y - pinh.anchor.y) * pinh.scale.y
+            let geom = paintHeaderResolveGeometryAndStyle(
+                nodePtr: nodePtr,
+                el: el,
+                presented: presented,
+                loop: loop,
+                parentClipRectPt: parentClip.rectPt,
+                snap: snap,
+                stickyShift: &stickyShift,
+                inheritedInert: inheritedInert,
+                groupHover: &groupHover,
+                parentOpacity: parentOpacity,
+                inheritedTransform: inheritedTransform,
+                parentScaleMotion: parentScaleMotion,
+                scale: scale,
+                now: now,
+                hasSticky: hasSticky,
+                hasHolds: hasHolds,
+                hasAnimatedTracks: hasAnimatedTracks,
+                hasGroupFades: hasGroupFades,
+                hasGroupOpacity: hasGroupOpacity,
+                needsInteractionPrepass: needsInteractionPrepass,
+                canPress: canPress,
+                publishHitGeometry: publishHitGeometry,
+                isExitingSlot: !topology.exitingSlot.isEmpty && topology.exitingSlot[nid] != nil,
+                paintLiveStore: paintLiveStore,
+                paintStore: paintStore,
+                paintScene: paintScene,
+                presentedById: presentedById,
+                paintMotion: paintMotion,
+                exitingIds: exitingIds,
+                nodeHoverFracById: nodeHoverFracById,
+                nodeOwnOpacityById: nodeOwnOpacityById,
+                nodePressById: nodePressById,
+                hasLiveAnimatedIcon: { hasLiveAnimatedIconOnNode(node) },
+                anchorLookup: { key in renderNodes.first(where: { $0.key == key }) ?? flatNodes.first(where: { $0.key == key }) },
+                resolveNodeHoverFrac: { nPtr, elPtr, inertFlag in
+                    resolveNodeHoverFrac(nPtr, el: elPtr, inert: inertFlag)
+                },
+                beforeSticky: &beforeSticky,
+                newPresentedRects: &newPresentedRects,
+                newPresentedScales: &newPresentedScales,
+                newRectSpringingById: &newRectSpringingById,
+                newSeenMatched: &newSeenMatched
             )
-            let hasOwnScaleNoPress = abs(ownScNoPress.x - 1.0) > 1e-5 || abs(ownScNoPress.y - 1.0) > 1e-5
-            let hasOwnScale = hasOwnScaleNoPress || abs(ownSc.x - 1.0) > 1e-5 || abs(ownSc.y - 1.0) > 1e-5
-            let (anchor, anchorTo) = hasOwnScale ? (centre, centreTo) : (pinh.anchor, pinh.anchorTo)
-            let (anchorRest, anchorRestTo) = hasOwnScaleNoPress ? (centre, centreTo) : (pinh.anchor, pinh.anchorTo)
-            let extraScrollY = el.layout.scrollAxes.contains(.vertical) ? slice2State.scrollExtraYByPath[node.path] ?? 0 : 0
-            var nextChildTransform = PresentedTransform(
-                dx: ownDx,
-                dy: ownDy - extraScrollY,
-                anchor: anchor,
-                anchorTo: anchorTo,
-                scale: sc
-            )
-            let staticOffset = (presented?.rect == nil || liveRect != nil) ? el.offset : .zero
-            let shifted = baseRect.offsetBy(Vec2(ownDx + staticOffset.x, ownDy + staticOffset.y))
-            let restingRect: MotionRect
-            if abs(scNoPress.x - 1.0) > 1e-5 || abs(scNoPress.y - 1.0) > 1e-5 || anchorRest != anchorRestTo {
-                restingRect = MotionRect(
-                    left: anchorRestTo.x + (shifted.left - anchorRest.x) * scNoPress.x,
-                    top: anchorRestTo.y + (shifted.top - anchorRest.y) * scNoPress.y,
-                    right: anchorRestTo.x + (shifted.right - anchorRest.x) * scNoPress.x,
-                    bottom: anchorRestTo.y + (shifted.bottom - anchorRest.y) * scNoPress.y
-                )
-            } else {
-                restingRect = shifted
-            }
-            var effRect: MotionRect
-            if abs(sc.x - 1.0) > 1e-5 || abs(sc.y - 1.0) > 1e-5 || anchor != anchorTo {
-                effRect = MotionRect(
-                    left: anchorTo.x + (shifted.left - anchor.x) * sc.x,
-                    top: anchorTo.y + (shifted.top - anchor.y) * sc.y,
-                    right: anchorTo.x + (shifted.right - anchor.x) * sc.x,
-                    bottom: anchorTo.y + (shifted.bottom - anchor.y) * sc.y
-                )
-            } else {
-                effRect = shifted
-            }
-            let parentShift = stickyShift
-            if hasSticky {
-                if topology.exitingSlot.isEmpty || topology.exitingSlot[nid] == nil {
-                    beforeSticky[node.index] = effRect
-                }
-                if el.anchor != nil && !node.isSticky {
-                    stickyShift = .zero
-                } else if (node.isSticky || hasHolds) && nodeIndexById[nid] != nil {
-                    stickyShift = stickyShiftAtPresentation(nodePtr, rect: effRect, parent: parentShift,
-                                                           localOffset: lo, inheritedScale: pinh.scale)
-                }
-                if stickyShift != .zero {
-                    effRect = effRect.offsetBy(stickyShift)
-                    stuckShiftsByPath[node.path] = stickyShift
-                }
-            }
-            if el.pressScaleFactor != nil {
-                recordPressRestingHit(path: node.path, rect: restingRect.offsetBy(stickyShift), clip: parentClip.rectPt, turn: el.rotate)
-            }
-            let ownScaleSpringMoving = paintMotion.unheldScale.contains(nid)
-            let ownLiveScaleMoving = el.liveBindings.contains { b in
-                b.target == .scale
-                    && (paintLiveStore.isMoving(NodeId.hash("live:\(node.path):\(b.target)"), Props.SCALE) || isLinearTweenActive(b.source))
-            }
-            let effectiveParentScaleMotion = max(parentScaleMotion, anchorScaleMotion)
-            let nodeScaleMotion = textScaleMotion(
-                node: nid, local: ownSc.x, world: sc.x, inherited: effectiveParentScaleMotion,
-                live: el.liveBindings.contains(where: { $0.target == .scale }), anchored: el.anchor != nil,
-                animating: ownScaleSpringMoving || ownLiveScaleMoving, at: now)
-            let restScale = el.anchor != nil && effectiveParentScaleMotion == .still ? pinh.scale.x : pinh.stillScale
-            nextChildTransform.stillScale = nodeScaleMotion == .still ? sc.x : restScale
-            let rasterScale = nodeScaleMotion.raster(sc: sc.x, rest: restScale)
-            let effInert = inheritedInert || el.isInert
-            let hoverFrac = needsInteractionPrepass ? (nodeHoverFracById[nid] ?? 0) : withUnsafePointer(to: el) { elPtr in
-                resolveNodeHoverFrac(nodePtr, el: elPtr, inert: effInert)
-            }
-            let ownOpacity: Float
-            if needsInteractionPrepass {
-                ownOpacity = nodeOwnOpacityById[nid] ?? 1
-            } else {
-                let groupFactor = hasGroupFades || node.paintTraits.contains(.groupOpacity)
-                    ? resolveGroupOpacityFactor(nodeId: nid, group: el.groupOpacity, nodePath: node.path,
-                                                inheritedGroupFrac: groupHover, sampledRest: paintScene.get(nid, Props.GROUP_REST))
-                    : 1
-                ownOpacity = ((liveOpacity ?? presented?.opacity ?? el.opacity) * groupFactor).clamped(to: 0...1)
-                if hasGroupOpacity && (el.isHoverGroup || el.hoverBg != nil || el.hoverGroupShare != nil) {
-                    groupHover = hoverFrac
-                }
-            }
-            let effOpacity = (parentOpacity * ownOpacity).clamped(to: 0...1)
-            let effBlur = max(0, liveBlur ?? presented?.blur ?? el.blur)
-            let isContinuousCorners = (el.runtimeExtra(RenderExtrasKey.continuousCorners) as? Bool) ?? false
-            let baseRadii = SIMD4<Float>(
-                el.corners.topLeft,
-                el.corners.topRight,
-                el.corners.bottomRight,
-                el.corners.bottomLeft
-            )
-            let animR = presented?.corners
-            let radiiPt = (animR.map { r in
-                SIMD4<Float>(r.topLeft, r.topRight, r.bottomRight, r.bottomLeft)
-            } ?? baseRadii).withContinuousCorners(isContinuousCorners)
-            let radiiPx = radiiPt * scale
-
-            let visibleClipPt = intersectRects(parentClip.rectPt, effRect)
-            newPresentedRects.record(effRect, at: node.index, path: node.path)
-            newPresentedScales.record(at: node.index, path: node.path, id: nid, scale: sc, motion: nodeScaleMotion)
-
-            let isExiting = exitingIds.contains(nid)
-            let parentSpringing = !newRectSpringingById.isEmpty && presented?.parent.flatMap { newRectSpringingById[$0] } == true
-            let ownSpatialMoving =
-                paintMotion.spatial.contains(nid) ||
-                (!el.layout.scrollAxes.isEmpty && scrollStore.isMoving(NodeId.hash("scroll:" + node.path), Props.SCROLL))
-            if !isExiting {
-                if parentSpringing || ownSpatialMoving { newRectSpringingById[nid] = true }
-            }
-            let flatFocusWithin = el.focusWithinFlat && !effInert && !isExiting && isFocusWithin(node.path)
-            let hovered = !flatFocusWithin && !isExiting && (hoverFrac > 0.0005 || (!effInert && matchesAuthoredKey(hoveredKey, node.key)))
-            let pressed = canPress && (isNodePressedVisually(path: node.path, effectiveInert: effInert || isExiting)
-                || (!effInert && !isExiting && pressedPath != node.path && pressedPointerInside && matchesAuthoredKey(pressedKey, node.key)))
-            let pressTint = nodePressById[nid] ?? (nil, 0.0)
-            let focused = (focusedPath == node.path) && !isExiting
-            let highlightActive = focused && (focusVisible || (el.focusHighlightColor != nil && hoveredHighlightActive))
-
-            // At rest the authored fill preserves exact saturated channel endpoints.
-            let animatedFill = presented?.fill.flatMap { fill in
-                (presented?.isExiting == true || (hasAnimatedTracks && paintStore.isAnimating(nid, Props.FILL))) ? Color(fill) : nil
-            }
-            var effBg = liveFill ?? animatedFill ?? el.background
-            if pressed, let pbg = el.pressBg {
-                effBg = blendColorOver(bottom: effBg, top: pbg, srgb: srgbBlend)
-            } else if !flatFocusWithin, let hbg = el.hoverBg {
-                let effectiveHover = hoverFrac > 0.0005 ? hoverFrac : (hovered ? 1.0 : 0.0)
-                if effectiveHover > 0.0005 {
-                    effBg = blendColorOver(bottom: effBg, top: hbg.scaleAlpha(effectiveHover), srgb: srgbBlend)
-                }
-            }
-            if highlightActive, let activeFocusFill = el.focusFillColor ?? el.focusHighlightColor {
-                effBg = activeFocusFill
-            }
-
-            if publishHitGeometry, !isExiting, let fid = el.flightId {
-                newSeenMatched[fid] = MatchedSeenSnapshot(
-                    id: nid, path: node.path, rect: effRect,
-                    corners: animR ?? el.corners, fill: effBg.motionColor, opacity: effOpacity
-                )
-                matchedFlightRegistry.recordPrevious(flightId: fid, rect: effRect)
-            }
+            let subtreeDynamic = geom.subtreeDynamic
+            let liveOpacity = geom.liveOpacity
+            let liveTextColor = geom.liveTextColor
+            let liveBorderColor = geom.liveBorderColor
+            let liveShadowColor = geom.liveShadowColor
+            let liveGradientTop = geom.liveGradientTop
+            let liveGradientBottom = geom.liveGradientBottom
+            let liveTrim = geom.liveTrim
+            let snapDisabled = geom.snapDisabled
+            let presentedBorder = geom.presentedBorder
+            let pinh = geom.pinh
+            var inheritedSnap = geom.inheritedSnap
+            let loopOffset = geom.loopOffset
+            let sc = geom.sc
+            let anchor = geom.anchor
+            let anchorTo = geom.anchorTo
+            let hasOwnScale = geom.hasOwnScale
+            let extraScrollY = geom.extraScrollY
+            let nextChildTransform = geom.nextChildTransform
+            let shifted = geom.shifted
+            let effRect = geom.effRect
+            let parentShift = geom.parentShift
+            let nodeScaleMotion = geom.nodeScaleMotion
+            let rasterScale = geom.rasterScale
+            let effInert = geom.effInert
+            let hoverFrac = geom.hoverFrac
+            let ownOpacity = geom.ownOpacity
+            let effOpacity = geom.effOpacity
+            let effBlur = geom.effBlur
+            let isContinuousCorners = geom.isContinuousCorners
+            let baseRadii = geom.baseRadii
+            let radiiPt = geom.radiiPt
+            let radiiPx = geom.radiiPx
+            let visibleClipPt = geom.visibleClipPt
+            let isExiting = geom.isExiting
+            let hovered = geom.hovered
+            let pressed = geom.pressed
+            let pressTint = geom.pressTint
+            let focused = geom.focused
+            let effBg = geom.effBg
 
             let myElementIndex = publishHitGeometry ? newElements.count : rasterNodeCount
             if !publishHitGeometry { rasterNodeCount += 1 }
@@ -2055,10 +1882,7 @@ extension Runtime {
             if !isExiting && (!exitingIds.isEmpty || infoRect != effRect) {
                 drawnOverrides[node.path] = infoRect
             }
-            var infoVisible = visibleClipPt
-            var presenceScreenClip = initialClipPt
             var infoOpacity = effOpacity
-            var infoBlur = effBlur
             let infoExiting = isExiting || parentScope?.exiting == true
             var loopVisible = false
             if liveVisible, !reducedMotion, !isExiting, let track = loopRuntime.tracks[nid] {
@@ -2075,45 +1899,6 @@ extension Runtime {
                     world.bottom > screen.top - margin && world.top < screen.bottom + margin
                 if loopVisible { schedulePaintedLoop(track, id: nid) }
             }
-            if publishHitGeometry {
-                var scope = parentScope ?? RenderHitScope()
-                let parentScreenClip = Self.screenClipOfParent(
-                    inheritedClip: scope.localClip, ancestorTurn: scope.turn,
-                    outerTurnClip: scope.outerClip, localTurnClip: scope.localClip
-                )
-                if hasOwnTurn {
-                    scope.turn = turn
-                    scope.outerClip = parentScreenClip
-                    scope.localClip = nil
-                }
-                scope.opacity *= ownOpacity
-                scope.blur += effBlur * max(sc.x, sc.y)
-                infoBlur = (parentScope?.reportedBlur ?? 0) + effBlur * sc.x
-                scope.reportedBlur = infoBlur
-                if let parentScreenClip { presenceScreenClip = intersectRects(parentScreenClip, initialClipPt) }
-                scope.exiting = infoExiting
-                newHitGeometries.record(HitGeometry(
-                    paintOrder: myElementIndex,
-                    rect: effRect, clipRect: scope.localClip ?? effRect,
-                    outerClip: scope.outerClip.map { intersectRects($0, initialClipPt) } ?? initialClipPt,
-                    turn: scope.turn, opacity: scope.opacity, isExiting: scope.exiting,
-                    hasVisualBlocker: el.blocksHits(fill: effBg, border: liveBorderColor ?? presentedBorder ?? el.borderColor),
-                    isInteractiveBlocker: el.blocksInteractiveHits,
-                    parentScreenClip: parentScreenClip
-                ), at: node.index, path: node.path)
-                // A turned box is reported in window coordinates. Only its ancestors' clips
-                // cut that box. Picking and presence still use the viewport above.
-                let reportClip = parentScreenClip ?? (turn == nil ? initialClipPt : nil)
-                infoVisible = reportClip.map { intersectRects(infoRect, $0) } ?? infoRect
-                infoOpacity = scope.opacity
-                if hitDepth == hitScopesByDepth.count {
-                    hitScopesByDepth.append(scope)
-                } else {
-                    hitScopesByDepth[hitDepth] = scope
-                }
-            } else if let turn {
-                rasterTurns[myElementIndex] = turn
-            }
             let shadows = resolvedShadows(for: nid, authored: el.shadows)
             let editLens = el.hasEditLens ? el.handlers.editLens : nil
             let edit = isExiting ? nil : editLens?.get(state)
@@ -2121,77 +1906,67 @@ extension Runtime {
             let growing = !movingGrowthPaths.isEmpty && movingGrowthPaths.contains(node.path)
             let flightTarget = !flightTargets.isEmpty && flightTargets.contains(nid)
             let inFlight = flightTarget || (!flightSources.isEmpty && flightSources.contains(nid))
-            var pose: RawPoseNodeData?
-            if publishHitGeometry && needsPaintPose(node, el: el, rotation: el.rotate, shadows: shadows, growing: growing, inFlight: inFlight) {
-                let liveSpatialMoving = el.liveBindings.contains { binding in
-                    let id = NodeId.hash("live:\(node.path):\(binding.target)")
-                    switch binding.target {
-                    case .scale: return paintLiveStore.isMoving(id, Props.SCALE) || isLinearTweenActive(binding.source)
-                    case .offset: return paintLiveStore.isMoving(id, Props.OFFSET) || isLinearTweenActive(binding.source)
-                    case .rect: return paintLiveStore.isMoving(id, Props.RECT) || isLinearTweenActive(binding.source)
-                    default: return false
-                    }
-                }
-                pose = inspectPaintedNode(
-                    node, el: el, rotation: el.rotate, scale: sc.x, shadows: shadows, liveShadowColor: liveShadowColor,
-                    spatialMoving: moving || liveSpatialMoving, flightTarget: flightTarget, inFlight: inFlight, growthMoving: growing
-                )
-                rawPoseByPath[node.path] = pose
-                if let pose, pose.ownMoving || pose.ownScrolling || pose.ownGrowingRow || pose.ownMotionLive
-                    || pose.ownLiveIntent != 0 || pose.instantHoverGroupRule {
-                    hasInheritedFlags = true
-                }
-            }
-            if moving { hasInheritedFlags = true }
+            let effectSpec = el.runtimeExtra(RenderExtrasKey.effectSpec) as? RenderEffectSpec
             if publishHitGeometry {
                 let carried = paintCarriedScroll(nodePtr)
-                let reportedScroll: Vec2
-                if el.layout.scrollAxes.isEmpty {
-                    reportedScroll = carried
-                } else {
-                    let offset = scrollOffsets[node.path] ?? .zero
-                    reportedScroll = Vec2(offset.x, offset.y + (slice2State.scrollExtraYByPath[node.path] ?? 0))
-                }
-                let element = PaintedElement(
-                    slot: slot, parentIndex: parentElementIndex,
-                    rect: infoRect, visible: infoVisible,
-                    opacity: infoOpacity, scale: sc.x, blur: infoBlur, radius: abs(radiiPt.x), fill: effBg,
-                    liveTextColor: liveTextColor, hover: isExiting ? 0 : (hoverFrac > 0 ? hoverFrac : (hovered ? 1 : 0)),
-                    press: pressed ? 1 : 0, scrolled: reportedScroll, carried: carried,
-                    stuck: abs(stickyShift.y) >= abs(stickyShift.x) ? stickyShift.y : stickyShift.x,
-                    focusAllowed: !effInert, focused: focused, focusVisible: focused && focusVisible,
-                    inert: effInert || infoExiting, moving: moving, exiting: infoExiting
+                let hitOut = paintHeaderPublishHitAndElement(
+                    slot: slot,
+                    nodePtr: nodePtr,
+                    el: el,
+                    presented: presented,
+                    nid: nid,
+                    myElementIndex: myElementIndex,
+                    parentElementIndex: parentElementIndex,
+                    hitDepth: hitDepth,
+                    parentScope: parentScope,
+                    hasOwnTurn: hasOwnTurn,
+                    turn: turn,
+                    ownOpacity: ownOpacity,
+                    effBlur: effBlur,
+                    sc: sc,
+                    scale: scale,
+                    radiiPt: radiiPt,
+                    effBg: effBg,
+                    liveBorderColor: liveBorderColor,
+                    presentedBorder: presentedBorder,
+                    liveTextColor: liveTextColor,
+                    liveShadowColor: liveShadowColor,
+                    effRect: effRect,
+                    infoRect: infoRect,
+                    initialClipPt: initialClipPt,
+                    visibleClipPt: visibleClipPt,
+                    infoExiting: infoExiting,
+                    isExiting: isExiting,
+                    effInert: effInert,
+                    hoverFrac: hoverFrac,
+                    hovered: hovered,
+                    pressed: pressed,
+                    focused: focused,
+                    stickyShift: stickyShift,
+                    parentShift: parentShift,
+                    carried: carried,
+                    shadows: shadows,
+                    edit: edit,
+                    moving: moving,
+                    growing: growing,
+                    flightTarget: flightTarget,
+                    inFlight: inFlight,
+                    hasPresenceFlights: hasPresenceFlights,
+                    effectSpec: effectSpec,
+                    paintLiveStore: paintLiveStore,
+                    paintScene: paintScene,
+                    hitScopesByDepth: &hitScopesByDepth,
+                    newHitGeometries: &newHitGeometries,
+                    rawPoseByPath: &rawPoseByPath,
+                    hasInheritedFlags: &hasInheritedFlags,
+                    newElements: &newElements,
+                    newCaptured: &newCaptured
                 )
-                newElements.append(element)
-                if edit != nil || el.a11yRange != nil {
-                    newCaptured[myElementIndex] = CapturedElementReport(element.report(node: nodePtr.pointee, pose: pose, edit: edit))
-                }
-                if el.textHighlights != nil {
-                    let owner = newCaptured[myElementIndex]?.info ?? element.report(node: nodePtr.pointee, pose: rawPoseByPath[node.path])
-                    let marks = highlightElementInfos(node: node, owner: owner, ownerIndex: myElementIndex,
-                                                      rect: effRect, scaleVec: sc, visibleRect: visibleClipPt)
-                    for mark in marks {
-                        let markIndex = newElements.count
-                        newElements.append(PaintedElement.placeholder(parentIndex: mark.parentIndex))
-                        newCaptured[markIndex] = CapturedElementReport(mark)
-                    }
-                }
+                infoOpacity = hitOut.infoOpacity
+            } else if let turn {
+                rasterTurns[myElementIndex] = turn
             }
-
-            let effectSpec = el.runtimeExtra(RenderExtrasKey.effectSpec) as? RenderEffectSpec
-            if publishHitGeometry, let presented {
-                let scope = hitScopesByDepth[hitDepth]
-                let flight = (hasPresenceFlights && (activeFlightIds.contains(nid) || launchedFlightIds.contains(nid)
-                    || unclippedMatchedFlightIds.contains(nid))) || (el.flightId != nil && paintScene.isEdgeAnimating(nid))
-                let margin = 2 / scale + 3 * scope.blur + (effectSpec?.bleed ?? 0) * max(sc.x, sc.y)
-                let sticky = (el.anchor != nil && !node.isSticky) ? Vec2.zero
-                    : Vec2(stickyShift.x - parentShift.x, stickyShift.y - parentShift.y)
-                kitHooks.unseenPresence.recordNativeFrameNode(
-                    presented, rect: effRect, drawn: infoRect, scale: sc, turn: scope.turn,
-                    localClip: scope.localClip, screenClip: presenceScreenClip, margin: margin,
-                    bypassClip: el.isolatedLayer || flight, opacity: infoOpacity, sticky: sticky
-                )
-            }
+            if moving { hasInheritedFlags = true }
 
             let isDissolveScope = dissolveParentIds.contains(nid)
             // A retained table cell can be mounted far beyond its scroll viewport. Keep its
@@ -2205,47 +1980,19 @@ extension Runtime {
                 && el.rotate == 0 && effBlur == 0 && !el.isolatedLayer && effectSpec == nil
             // Ordinary box ink and icons can reject distant overscan before
             // snapping, resolving materials, or touching an atlas. Keep geometry above.
-            var clippedBox = false
             let isLeaf = topology.children(of: node).isEmpty
-            if canCullToViewport,
-               effRect.bottom * scale < max(0, clip.y) - 2 || effRect.top * scale > min(Float(heightPx), clip.w) + 2 {
-                let iconHeight = el.iconPayload.map { max(1, ($0.1 * scale).rounded()) } ?? 0
-                let overhang = max(0, (iconHeight - effRect.height * scale) * 0.5)
-                clippedBox = (effRect.bottom * scale < max(0, clip.y) - overhang - 2
-                    || effRect.top * scale > min(Float(heightPx), clip.w) + overhang + 2)
-                    && el.plainText == nil && el.richSpans == nil && el.advanceInRun == nil
-                    && el.terminalGridPayload == nil && el.shapes.isEmpty && shadows.isEmpty
-                    && (el.hasOnlyCulledPaintExtras)
-                    && el.backdropBlur == 0 && el.elOutline == nil
-                    && !focused && !el.focusable && el.focusWithinRing == nil && el.anchor == nil
-            }
-            let clippedSingleLine: Bool
-            if !clipMisses, canCullToViewport, sc.y > 0,
-               effRect.bottom * scale < max(0, clip.y) || effRect.top * scale > min(Float(heightPx), clip.w),
-               el.plainText != nil || el.richSpans != nil,
-               el.isTruncateFadeEnabled || (el.textStyle.wrap != .wrap && el.textStyle.maxLines == 0),
-               el.liveText == nil, el.advanceInRun == nil, el.pillChips.isEmpty,
-               el.iconPayload == nil, el.imagePayload == nil, el.terminalGridPayload == nil, el.shapes.isEmpty, shadows.isEmpty,
-               el.backdropBlur == 0, el.focusRingColor == nil, el.focusWithinRing == nil, el.elOutline == nil,
-               !focused, !el.focusable, el.textHighlights == nil, el.spanRingsSpec.isEmpty, el.elStrikes.isEmpty,
-               el.hasOnlyCulledPaintExtras {
-                // A no-wrap label may still contain hard breaks. Keep the shaper's overhang
-                // allowance and account for the text offset from vertical padding.
-                let yScale = max(abs(sc.y) * scale, 0.0625)
-                let spans = el.richSpans
-                let band = TextRasterWindow(lowerY: max(0, clip.y) / yScale,
-                                            upperY: min(Float(heightPx), clip.w) / yScale)
-                    .expanded(for: el.textStyle, spans: nil, scale: yScale)
-                let padding = el.layout.padding.top * yScale
-                let outside = effRect.bottom * scale + max(0, padding) < band.lowerY * yScale
-                    || effRect.top * scale + min(0, padding) > band.upperY * yScale
-                // A larger span can move the baseline by the font's line-height multiplier.
-                // Use the measured line boxes for those labels.
-                clippedSingleLine = outside && el.plainText.map(hasTextLineBreak) != true
-                    && spans?.contains(where: { $0.pad > 0 || ($0.size ?? 0) > el.textStyle.size || hasTextLineBreak($0.text) }) != true
-            } else {
-                clippedSingleLine = false
-            }
+            let (clippedBox, clippedSingleLine) = paintHeaderCheckCull(
+                el: el,
+                clip: clip,
+                clipMisses: clipMisses,
+                canCullToViewport: canCullToViewport,
+                effRect: effRect,
+                sc: sc,
+                scale: scale,
+                heightPx: heightPx,
+                shadowsEmpty: shadows.isEmpty,
+                focused: focused
+            )
             if clipMisses || clippedSingleLine || clippedBox, isLeaf, !parentInCache, !parentIsRotated,
                el.surfacePayload == nil, el.pixelsPayload == nil, el.role != .textInput,
                editLens == nil, !hasActiveTextLinks(el), !el.isSecure,
@@ -2356,170 +2103,54 @@ extension Runtime {
                         nextChildTransform, false, false, [], false, myElementIndex, 0, 0, 0, 0,
                         nodeScaleMotion, nextClip.clipPx, .zero, sc.x * scale, 0, nil)
             }
-            let clipSpec = el.runtimeExtra(RenderExtrasKey.clipSpec) as? RenderClipSpec
-            let linearGradSpec = el.runtimeExtra(RenderExtrasKey.linearGradient) as? RenderLinearGradientSpec
-            let radialGradSpec = el.runtimeExtra(RenderExtrasKey.radialGradient) as? RenderRadialGradientSpec
-            let borderGradSpec = el.runtimeExtra(RenderExtrasKey.borderGradient) as? RenderBorderGradientSpec
-            let shapeTrim = el.runtimeExtra(RenderExtrasKey.shapeTrim) as? Vec2 ?? liveTrim
-
             let boundsClipPx = SIMD4<Float>(rectPx.x, rectPx.y, rectPx.x + rectPx.z, rectPx.y + rectPx.w)
-            // Precedence (`paint/build.rs:618-633`): explicit `clipCorners` beats `clipRadius`;
-            // `clipRadius` follows element's own `corners` when non-zero, otherwise uses `clipRadius`.
-            let rawClipRadiiPt: SIMD4<Float>? = clipSpec?.radii
-                ?? el.clipCorners.map { SIMD4<Float>($0.topLeft, $0.topRight, $0.bottomRight, $0.bottomLeft) }
-                ?? el.clipRadius.map { r in
-                    baseRadii != .zero ? radiiPt : SIMD4<Float>(repeating: r)
-                }
-                ?? ((el.layout.clipOverflow && radiiPt != .zero) ? radiiPt : nil)
-            var ownRound: (rect: SIMD4<Float>, radii: SIMD4<Float>)? = rawClipRadiiPt.map { rawR in
-                let half = max(0, min(rectPx.z, rectPx.w) * 0.5)
-                func resolveCorner(_ r: Float) -> Float {
-                    let mag = min(max(0, abs(r)) * scale, half)
-                    return ((isContinuousCorners || r < 0) && mag > 0) ? -mag : mag
-                }
-                return (boundsClipPx, SIMD4<Float>(resolveCorner(rawR.x), resolveCorner(rawR.y), resolveCorner(rawR.z), resolveCorner(rawR.w)))
-            }
-            let growthMaskPt: Float? = {
-                guard !growthRows.isEmpty, !slice2State.joinedRowsWithoutRevealMask.contains(nid) else { return nil }
-                let key = el.foldGlideSpec != nil ? "fold:\(node.path)" : "growth:\(node.path)"
-                guard let gEntry = growthRows[key] else { return nil }
-                let t = gEntry.track
-                let overflows = gEntry.edge.overflow && (t.streaming || t.isPaced)
-                guard gEntry.edge.clip && !overflows else { return nil }
-                guard t.h < t.target - 0.01 || t.mask > 0.01 || gEntry.withheld > 0.01 || t.isShuttingFold || (el.foldGlideSpec != nil && abs(t.h - t.target) > 0.25) else {
-                    return nil
-                }
-                let withheldMask: Float = gEntry.withheld > 0.01 ? min(gEntry.withheld, gEntry.edge.floor) : 0
-                let combinedMask = max(t.mask, withheldMask)
-                let featherH: Float
-                if combinedMask > 0.01 {
-                    featherH = combinedMask
-                } else if let fg = el.foldGlideSpec?.feather, abs(t.h - t.target) > 0.25 {
-                    featherH = fg
-                } else {
-                    return nil
-                }
-                let clamped = min(featherH, max(1, t.h))
-                return clamped > 0.01 ? (t.linearEdge ? -clamped : clamped) : nil
-            }()
-            let clipFadeLTRB: SIMD4<Float>? = clipSpec?.fadeLTRB
-                ?? growthMaskPt.map { SIMD4<Float>(0, 0, 0, $0) }
-                ?? el.clipFade
-            let ownFadePx: SIMD4<Float>
-            if let ltrb = clipFadeLTRB {
-                ownFadePx = SIMD4<Float>(ltrb.x * scale, ltrb.y * scale, ltrb.z * scale, ltrb.w * scale)
-            } else if let lin = clipSpec?.fadeLinear {
-                let softDist = -max(0.5, (lin.to - lin.from) * scale)
-                if abs(lin.dir.x) >= abs(lin.dir.y) {
-                    ownFadePx = lin.dir.x >= 0 ? SIMD4<Float>(softDist, 0, 0, 0) : SIMD4<Float>(0, 0, softDist, 0)
-                } else {
-                    ownFadePx = lin.dir.y >= 0 ? SIMD4<Float>(0, softDist, 0, 0) : SIMD4<Float>(0, 0, 0, softDist)
-                }
-            } else {
-                ownFadePx = .zero
-            }
-
-            let cutoutCirclesList = el._cold?.cutoutCircles ?? []
-            let hasCutout = clipSpec?.cutoutCircle != nil || !cutoutCirclesList.isEmpty
             let hasChildren = hasRaised ? topology.children(at: slot).contains { !renderNode($0).el.isRaised } : !isLeaf
-            let hasOverlappingShape = el.shapes.count > 1 || (el.shapes.first?.ops.count ?? 0) > 1 || el._cold?.shapeBuilder != nil
-            let opacityNeedsLayer = effOpacity > 0.001 && ownOpacity > 0.001 && ownOpacity < 1.0 && (hasChildren || hasOverlappingShape || (el.iconPayload != nil && effBg.a > 0.001))
-            let cacheRequested = (el.runtimeExtra(RenderExtrasKey.cacheEnabled) as? Bool) ?? false
-            var cacheEligible = cacheRequested
-                && !hasCutout
-                && el.backdropBlur <= 0
-                && el.runtimeExtra(RenderExtrasKey.effectSpec) == nil
-                && el.runtimeExtra("systemMaterial") == nil
-                && !hasDynamicInSubtree(node)
-            let effScale = sc.x * scale
-            var nodePaintHash: UInt64 = 0xCBF2_9CE4_8422_2325
-            if cacheEligible {
-                fnvMixFloat(&nodePaintHash, inheritedSnap.rigid.x)
-                fnvMixFloat(&nodePaintHash, inheritedSnap.rigid.y)
-                fnvMixFloat(&nodePaintHash, inheritedSnap.snapPhasePx)
-                fnvMixFloat(&nodePaintHash, inheritedSnap.steady.x)
-                fnvMixFloat(&nodePaintHash, inheritedSnap.steady.y)
-                fnvMixFloat(&nodePaintHash, inheritedSnap.contain.x)
-                fnvMixFloat(&nodePaintHash, inheritedSnap.contain.y)
-                fnvMixFloat(&nodePaintHash, effBlur)
-                fnvMixFloat(&nodePaintHash, effOpacity)
-                fnvMixFloat(&nodePaintHash, scale)
-                fnvMix(&nodePaintHash, srgbBlend ? 1 : 0)
-                fnvMix(&nodePaintHash, focusVisible ? 1 : 0)
-                fnvMix(&nodePaintHash, inputMachines.focusMachine.enteredByKeys ? 1 : 0)
-                fnvMix(&nodePaintHash, hovered ? 1 : 0)
-                fnvMix(&nodePaintHash, pressed ? 1 : 0)
-                fnvMix(&nodePaintHash, focused ? 1 : 0)
-                if displayCtx.geometryHash != 0 {
-                    fnvMix(&nodePaintHash, UInt64(displayCtx.geometryHash))
-                }
-            }
-            var elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)? = nil
-            if cacheEligible, var entry = elSliceRenderState.nodeCaches[nid], entry.commitGen != commitGen {
-                if abs(effScale - entry.rasterScale) > 1e-4 {
-                    let anotherFrame = ElNodeCacheEntry.stepScaleSettle(
-                        seenScale: &entry.scale,
-                        since: &entry.since,
-                        to: effScale,
-                        now: now,
-                        reset: false,
-                        poll: true
-                    )
-                    if anotherFrame {
-                        entry.isLivePhase = true
-                        elSliceRenderState.nodeCaches[nid] = entry
-                        elSliceRenderState.cacheScaleFramePending = true
-                        cacheEligible = false
-                    } else {
-                        elSliceRenderState.nodeCaches[nid] = entry
-                    }
-                }
-            }
-            // Keep the last reusable entry while the projected raster is too large to open.
-            if cacheEligible {
-                var width = rectPx.z
-                var height = rectPx.w
-                if let entry = elSliceRenderState.nodeCaches[nid] {
-                    let ratio = effScale / max(1e-4, entry.rasterScale)
-                    width = (entry.relBounds.z - entry.relBounds.x) * ratio
-                    height = (entry.relBounds.w - entry.relBounds.y) * ratio
-                }
-                cacheEligible = effScale.isFinite && width > 0 && height > 0
-                    && ceilf(width) <= 4096 && ceilf(height) <= 4096
-            }
-            if cacheEligible, var entry = elSliceRenderState.nodeCaches[nid] {
-                let sameCommit = (commitGen == entry.commitGen)
-                let envSame = abs(scale - entry.envScale) <= 1e-4 && !lastWasSettled
-                let scaleDiff = abs(effScale - entry.rasterScale) > 1e-4
-                let isResident = residentCacheTracker.isResident(nodeId: nid.rawValue, signature: entry.signature)
-                let eligible = sameCommit && scaleDiff && envSame && isResident && !entry.isLivePhase
-                let pending = ElNodeCacheEntry.stepScaleSettle(
-                    seenScale: &entry.scale,
-                    since: &entry.since,
-                    to: effScale,
-                    now: now,
-                    reset: !envSame,
-                    poll: eligible
-                )
-                let scaleSettling = eligible && (pending || nodeScaleMotion == .moving)
-                if scaleSettling { elSliceRenderState.cacheScaleFramePending = true }
-                // A plain shape has no mutable atlas input or descendant paint to re-hash.
-                // Text, images and nested content continue through content-signature validation.
-                let plainLeaf = !hasChildren && el.role == .group && el.plainText == nil && el.richSpans == nil
-                    && el.iconPayload == nil && el.imagePayload == nil && el.terminalGridPayload == nil
-                    && editLens == nil && el.runtimeExtraCount == 1
-                let sameRaster = sameCommit && !scaleDiff && isResident && !entry.isLivePhase && plainLeaf
-                if (sameRaster || scaleSettling) && entry.paintHash == nodePaintHash && !hasLiveTextInSubtree(node) {
-                    elideCache = (
-                        entry.signature,
-                        entry.relBounds,
-                        effScale / max(1e-4, entry.rasterScale)
-                    )
-                }
-                elSliceRenderState.nodeCaches[nid] = entry
-            }
+            let cacheAndFade = paintHeaderResolveCacheAndFade(
+                el: el,
+                node: node,
+                nid: nid,
+                hasChildren: hasChildren,
+                editLensNil: editLens == nil,
+                liveTrim: liveTrim,
+                baseRadii: baseRadii,
+                radiiPt: radiiPt,
+                rectPx: rectPx,
+                boundsClipPx: boundsClipPx,
+                isContinuousCorners: isContinuousCorners,
+                sc: sc,
+                scale: scale,
+                effOpacity: effOpacity,
+                ownOpacity: ownOpacity,
+                effBg: effBg,
+                effBlur: effBlur,
+                inheritedSnap: inheritedSnap,
+                hovered: hovered,
+                pressed: pressed,
+                focused: focused,
+                nodeScaleMotion: nodeScaleMotion,
+                commitGen: commitGen,
+                displayGeometryHash: displayCtx.geometryHash,
+                now: now,
+                hasDynamicInSubtree: { hasDynamicInSubtree(node) },
+                hasLiveTextInSubtree: { hasLiveTextInSubtree(node) }
+            )
+            let clipSpec = cacheAndFade.clipSpec
+            let linearGradSpec = cacheAndFade.linearGradSpec
+            let radialGradSpec = cacheAndFade.radialGradSpec
+            let borderGradSpec = cacheAndFade.borderGradSpec
+            let shapeTrim = cacheAndFade.shapeTrim
+            let ownRound = cacheAndFade.ownRound
+            let clipFadeLTRB = cacheAndFade.clipFadeLTRB
+            let ownFadePx = cacheAndFade.ownFadePx
+            let cutoutCirclesList = cacheAndFade.cutoutCirclesList
+            let hasCutout = cacheAndFade.hasCutout
+            let opacityNeedsLayer = cacheAndFade.opacityNeedsLayer
+            let cacheEligible = cacheAndFade.cacheEligible
+            let effScale = cacheAndFade.effScale
+            let nodePaintHash = cacheAndFade.nodePaintHash
+            let elideCache = cacheAndFade.elideCache
 
-            var rectClip = (ownRound == nil && (el.layout.clipOverflow || (clipSpec?.clipRect ?? false) || clipFadeLTRB != nil || clipSpec?.fadeLinear != nil))
+            let rectClip = (ownRound == nil && (el.layout.clipOverflow || (clipSpec?.clipRect ?? false) || clipFadeLTRB != nil || clipSpec?.fadeLinear != nil))
                 ? intersectClipRects(parentClip.clipPx, boundsClipPx)
                 : parentClip.clipPx
             var mergedFadeWidth = parentClip.fadeWidth
@@ -2534,922 +2165,159 @@ extension Runtime {
                 inheritFade(width: &mergedFadeWidth, origin: &mergedFadeOrigin, rect: boundsClipPx, own: ownFadePx)
             }
 
-            let savedUnclippedClip = hasClipScope || !el.layout.scrollAxes.isEmpty
-                ? intersectClipRects(rectClip, boundsClipPx) : rectClip
-
-            var activeRounded = parentClip.roundedMask
-            trimCentralStrip(&activeRounded, clip: &rectClip)
-            if !cacheEligible {
-                trimCentralStrip(&ownRound, clip: &rectClip)
-            }
-
-            // 1. Backdrop blur (`KIND_BACKDROP_BLUR = 13`): emitted ahead of element's layer & shadows (`slots.rs` + `build.rs:654`).
-            // Follows `reducedTransparency` (`#2576`) and lifts the legacy 4-slot cap (`#1800`).
-            var blurHole: Float? = nil
-            if el.backdropBlur > 0, !reducedTransparency,
-               visibleClipPt.width > 0, visibleClipPt.height > 0,
-               effOpacity * el.elLayerOpacity * el.elPaintAlpha > 0.001 {
-                backdropBlurCount += 1
-                var blurClip = parentClip.clipPx
-                var roundRadii: SIMD4<Float>? = nil
-                if let (mask, roundR) = parentClip.roundedMask {
-                    let cut = intersectClipRects(blurClip, mask)
-                    if cut == mask {
-                        blurClip = mask
-                        roundRadii = roundR
-                    } else {
-                        blurClip = cut
-                    }
-                }
-                var blurInst = RenderInstance(
-                    rect: rectPx,
-                    radii: radiiPx,
-                    fill: SIMD4<Float>(0, 0, 0, effOpacity * el.elLayerOpacity * el.elPaintAlpha),
-                    border: .zero,
-                    params: SIMD4<Float>(el.backdropBlur * sc.x * scale, KIND_BACKDROP_BLUR, 0, sc.x * scale),
-                    uv: .zero,
-                    clip: blurClip,
-                    fade: parentClip.fade
-                )
-                if let roundR = roundRadii {
-                    blurInst.roundClipCorners(roundR)
-                }
-                instances.append(blurInst)
-                marks.append(0)
-                blurHole = clampSignedCornerRadius(radiiPx, width: rectPx.z, height: rectPx.w)
-            }
-
-            let layerStartIdx = instances.count
-            var innerLayerStartIdx = layerStartIdx
             let surfaceStartIdx = newSurfaces.count
             let glyphFixupStartIdx = glyphFixups.count
             let imageFixupStartIdx = imageFixups.count
             let markStartIdx = marks.count
-            var outerLayerStarts: [Int] = []
+            let layerSetup = paintHeaderSetupLayersAndClips(
+                el: el,
+                node: node,
+                nid: nid,
+                myElementIndex: myElementIndex,
+                parentClip: parentClip,
+                effRect: effRect,
+                rectPx: rectPx,
+                radiiPx: radiiPx,
+                boundsClipPx: boundsClipPx,
+                visibleClipPt: visibleClipPt,
+                sc: sc,
+                scale: scale,
+                effOpacity: effOpacity,
+                enclosingLayerOpacity: enclosingLayerOpacity,
+                effBlur: effBlur,
+                effInert: effInert,
+                hairlineAlpha: hairlineAlpha,
+                clipMisses: clipMisses,
+                isLeaf: isLeaf,
+                hasChildren: hasChildren,
+                hasRaised: hasRaised,
+                isDissolveScope: isDissolveScope,
+                parentIsDissolve: parentIsDissolve,
+                parentIsRotated: parentIsRotated,
+                reducedTransparency: reducedTransparency,
+                nodeScaleMotion: nodeScaleMotion,
+                nextChildTransform: nextChildTransform,
+                snap: snap,
+                stickyShift: stickyShift,
+                clipSpec: clipSpec,
+                effectSpec: effectSpec,
+                linearGradSpec: linearGradSpec,
+                radialGradSpec: radialGradSpec,
+                borderGradSpec: borderGradSpec,
+                ownRound: ownRound,
+                ownFadePx: ownFadePx,
+                cutoutCirclesList: cutoutCirclesList,
+                hasCutout: hasCutout,
+                opacityNeedsLayer: opacityNeedsLayer,
+                cacheEligible: cacheEligible,
+                hasClipScope: hasClipScope,
+                effBg: effBg,
+                liveBorderColor: liveBorderColor,
+                presentedBorder: presentedBorder,
+                editSingleLine: edit?.multiline == false,
+                initialRectClip: rectClip,
+                initialMergedFadeWidth: mergedFadeWidth,
+                initialMergedFadeOrigin: mergedFadeOrigin,
+                backdropBlurCount: &backdropBlurCount,
+                frameFadeStops: &frameFadeStops,
+                savedNodeStates: &savedNodeStates,
+                instances: &instances,
+                marks: &marks
+            )
+            let blurHole = layerSetup.blurHole
+            let layerStartIdx = layerSetup.layerStartIdx
+            let innerLayerStartIdx = layerSetup.innerLayerStartIdx
+            let outerLayerStarts = layerSetup.outerLayerStarts
+            let needsLayer = layerSetup.needsLayer
+            let paintEffOpacity = layerSetup.paintEffOpacity
+            let localOpacity = layerSetup.localOpacity
+            let activeClip = layerSetup.activeClip
+            let activeFade = layerSetup.activeFade
+            let activeGlyphBaseFade = layerSetup.activeGlyphBaseFade
+            let nextChildClip = layerSetup.nextChildClip
+            let effectEmitted = layerSetup.effectEmitted
 
-            var scopeFadeWidth = mergedFadeWidth
-            var scopeFadeOrigin = mergedFadeOrigin
-            var scopeBaseFade: SIMD4<UInt32> = (scopeFadeWidth != .zero || parentClip.fade != .zero)
-                ? packFade(width: scopeFadeWidth, origin: scopeFadeOrigin, clip: rectClip)
-                : .zero
-
-            // Outer split 1: preserve a rectangular cut through a rounded corner without recentering corners (`build.rs:661-670`).
-            if let (mask, _) = activeRounded ?? ownRound, intersectClipRects(rectClip, mask) != mask {
-                outerLayerStarts.append(instances.count)
-                var marker = RenderInstance.beginLayer(
-                    bounds: rectPx,
-                    clip: rectClip,
-                    spec: LayerSpec(opacity: 1.0, blend: .sourceOver, blur: 0, clipRadius: 0)
-                )
-                marker.fade = scopeBaseFade
-                instances.append(marker)
-                marks.append(0)
-                rectClip = NO_CLIP
-                scopeFadeWidth = .zero
-                scopeFadeOrigin = NO_CLIP
-                scopeBaseFade = .zero
-            }
-
-            // Outer split 2: nested distinct rounded masks consume ancestor on an outer layer (`build.rs:671-681`).
-            if let anc = activeRounded, let own = ownRound, (anc.rect != own.rect || anc.radii != own.radii) {
-                outerLayerStarts.append(instances.count)
-                var marker = RenderInstance.beginLayer(
-                    bounds: rectPx,
-                    clip: anc.rect,
-                    spec: LayerSpec(opacity: 1.0, blend: .sourceOver, blur: 0, clipRadius: 0)
-                )
-                marker.fade = packFade(width: scopeFadeWidth, origin: scopeFadeOrigin, clip: anc.rect)
-                marker.roundClipCorners(anc.radii)
-                instances.append(marker)
-                marks.append(0)
-                activeRounded = nil
-                rectClip = NO_CLIP
-                scopeFadeWidth = .zero
-                scopeFadeOrigin = NO_CLIP
-                scopeBaseFade = .zero
-            }
-
-            if let own = ownRound {
-                activeRounded = own
-            }
-            if let (mask, _) = activeRounded {
-                rectClip = intersectClipRects(rectClip, mask)
-                scopeBaseFade = scopeFadeWidth != .zero
-                    ? packFade(width: scopeFadeWidth, origin: scopeFadeOrigin, clip: rectClip)
-                    : .zero
-            }
-
-            // Live/truncated text clear of rounded corners can skip isolation and the rounded corner SDF (`build.rs:701-705`).
-            var glyphsClear = false
-            if let (mask, roundR) = activeRounded,
-               ((el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.advanceInRun != nil),
-               (el.liveText != nil || el.isTruncateFadeEnabled)
-            {
-                let textLeft = effRect.x + el.layout.padding.left * sc.x
-                let textTop = effRect.y + el.layout.padding.top * sc.y
-                let boxW = max(0, effRect.width - (el.layout.padding.left + el.layout.padding.right) * sc.x) * scale
-                let boxH = max(0, effRect.height - (el.layout.padding.top + el.layout.padding.bottom) * sc.y) * scale
-                let textClipRect = intersectClipRects(rectClip, SIMD4<Float>(textLeft * scale, textTop * scale, textLeft * scale + boxW, textTop * scale + boxH))
-                glyphsClear = insideRounded(textClipRect, mask: mask, radii: roundR)
-            }
-
-            let ownPaintsCount: Int = {
-                let effBorder = liveBorderColor ?? presentedBorder ?? (borderGradSpec?.top ?? el.borderColor)
-                let hasGrad = radialGradSpec != nil || linearGradSpec != nil || el.gradient != nil
-                var c = 0
-                if !hasGrad && effBg.a > 0.001 { c += 1 }
-                if el.borderWidth > 0 && (effBorder.a > 0.001 || borderGradSpec != nil) { c += 1 }
-                if hasGrad || el.surfacePayload != nil { c += 1 }
-                if !el.shapes.isEmpty || el._cold?.shapeBuilder != nil { c += 1 }
-                if el.imagePayload != nil || el.pixelsPayload != nil { c += 1 }
-                if !el.shadows.isEmpty { c += 1 }
-                if (el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.iconPayload != nil { c += 1 }
-                return c
-            }()
-            let fadeNeedsLayer = effOpacity > 0.001
-                && scopeFadeWidth != .zero
-                && inFade(boundsClipPx, clip: rectClip, width: scopeFadeWidth, origin: scopeFadeOrigin)
-                && (ownPaintsCount >= 2 || (ownPaintsCount == 1 && hasChildren))
-            let roundedTextNeedsLayer = activeRounded != nil && (
-                (edit?.multiline == false)
-                || (((el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.advanceInRun != nil)
-                    && (el.liveText != nil || el.isTruncateFadeEnabled)
-                    && !glyphsClear)
+            // 2-6. System material, outer drop shadows, background fill, gradients, borders, inset shadows, effect slot
+            paintHeaderBoxDecorationsAndEffect(
+                el: el,
+                node: node,
+                nid: nid,
+                myElementIndex: myElementIndex,
+                effRect: effRect,
+                rectPx: rectPx,
+                radiiPt: radiiPt,
+                radiiPx: radiiPx,
+                boundsClipPx: boundsClipPx,
+                visibleClipPt: visibleClipPt,
+                activeClip: activeClip,
+                activeFade: activeFade,
+                sc: sc,
+                scale: scale,
+                widthPx: widthPx,
+                heightPx: heightPx,
+                isContinuousCorners: isContinuousCorners,
+                enclosingLayerOpacity: enclosingLayerOpacity,
+                paintEffOpacity: paintEffOpacity,
+                localOpacity: localOpacity,
+                infoOpacity: infoOpacity,
+                effBg: effBg,
+                liveBorderColor: liveBorderColor,
+                presentedBorder: presentedBorder,
+                liveShadowColor: liveShadowColor,
+                liveGradientTop: liveGradientTop,
+                liveGradientBottom: liveGradientBottom,
+                shadows: shadows,
+                clipSpec: clipSpec,
+                linearGradSpec: linearGradSpec,
+                radialGradSpec: radialGradSpec,
+                borderGradSpec: borderGradSpec,
+                effectSpec: effectSpec,
+                effectEmitted: effectEmitted,
+                blurHole: blurHole,
+                effInert: effInert,
+                isExiting: isExiting,
+                canCullToViewport: canCullToViewport,
+                needsLayer: needsLayer,
+                outerLayerStartsEmpty: outerLayerStarts.isEmpty,
+                cacheEligible: cacheEligible,
+                publishHitGeometry: publishHitGeometry,
+                parentInCache: parentInCache,
+                parentIsRotated: parentIsRotated,
+                hasChildren: hasChildren,
+                parentScopeTurnPresent: parentScope?.turn != nil,
+                loopVisible: loopVisible,
+                loopOpacity: loop?.opacity,
+                layerStartIdx: layerStartIdx,
+                useNativeMaterials: useNativeMaterials,
+                now: now,
+                paintStore: paintStore,
+                surfaceVideo: &surfaceVideo,
+                newSurfaces: &newSurfaces,
+                materials: &materials,
+                instances: &instances,
+                marks: &marks
             )
 
-            let layerOp = el.elLayerOpacity
-            let paintEffOpacity = (effOpacity * layerOp).clamped(to: 0...1)
-            let layerOpacityNeedsLayer = paintEffOpacity > 0.001 && paintEffOpacity < 0.999 && layerOp < 0.999 && (hasChildren || ownPaintsCount >= 2)
-            let needsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer
-
-            var nextChildClip: RenderClipState
-            if needsLayer {
-                // Inner draws clip tightly to boundsPx inside layer; layer composite applies rounded/feathered mask!
-                nextChildClip = RenderClipState(rectPt: visibleClipPt, clipPx: NO_CLIP, fadeWidth: .zero, fadeOrigin: NO_CLIP, fade: .zero, roundedMask: nil)
-            } else if hasClipScope {
-                var childClip = rectClip
-                if ownRound != nil && (el.layout.clipOverflow || (clipSpec?.clipRect ?? false)) {
-                    childClip = intersectClipRects(childClip, boundsClipPx)
-                }
-                nextChildClip = RenderClipState(
-                    rectPt: visibleClipPt,
-                    clipPx: childClip,
-                    fadeWidth: scopeFadeWidth,
-                    fadeOrigin: scopeFadeOrigin,
-                    fade: scopeBaseFade,
-                    roundedMask: activeRounded
-                )
-            } else {
-                nextChildClip = RenderClipState(
-                    rectPt: visibleClipPt,
-                    clipPx: rectClip,
-                    fadeWidth: scopeFadeWidth,
-                    fadeOrigin: scopeFadeOrigin,
-                    fade: scopeBaseFade,
-                    roundedMask: activeRounded
-                )
-            }
-
-            var withoutScrollWidth = parentClip.withoutScrollWidth
-            var withoutScrollOrigin = parentClip.withoutScrollOrigin
-            if needsLayer || !outerLayerStarts.isEmpty {
-                withoutScrollWidth = .zero
-                withoutScrollOrigin = NO_CLIP
-            } else if ownFadePx != .zero {
-                inheritFade(width: &withoutScrollWidth, origin: &withoutScrollOrigin, rect: boundsClipPx, own: ownFadePx)
-            }
-            nextChildClip.viewportApplies = parentClip.viewportApplies && !needsLayer
-
-            // Keep the outer fade on a sticky edge, including explicit clips between the
-            // viewport and its header. Scroll ramps apply to content inside the viewport.
-            let axes = el.layout.scrollAxes
-            if !axes.isEmpty {
-                nextChildClip.clipPx = intersectClipRects(nextChildClip.clipPx, boundsClipPx)
-                for slot in 0..<4 where axes.contains(slot == 0 || slot == 2 ? .horizontal : .vertical) {
-                    withoutScrollWidth[slot] = nextChildClip.fadeWidth[slot]
-                    withoutScrollOrigin[slot] = nextChildClip.fadeOrigin[slot]
-                }
-                if let ramp = node.ownScrollFade {
-                    var widths = ramp.widths * SIMD4<Float>(sc.x, sc.y, sc.x, sc.y) * scale
-                    let offset = ramp.packedOffsets ?? .zero
-                    let origin = boundsClipPx + SIMD4<Float>(-abs(widths.x), -abs(widths.y), abs(widths.z), abs(widths.w)) * offset
-                    let startStops = el.scrollFadeStyle.stops
-                    let endStops = el.scrollFadeStyle.end?.stops ?? startStops
-                    if let s = startStops, !s.isEmpty {
-                        if frameFadeStops == .zero { frameFadeStops = packFadeStops(s) }
-                        if abs(widths.x) > 0 { widths.x = STOP_FADE_BIAS + abs(widths.x) }
-                        if abs(widths.y) > 0 { widths.y = STOP_FADE_BIAS + abs(widths.y) }
-                    }
-                    if let s = endStops, !s.isEmpty {
-                        if frameFadeStops == .zero { frameFadeStops = packFadeStops(s) }
-                        if abs(widths.z) > 0 { widths.z = STOP_FADE_BIAS + abs(widths.z) }
-                        if abs(widths.w) > 0 { widths.w = STOP_FADE_BIAS + abs(widths.w) }
-                    }
-                    inheritFade(width: &nextChildClip.fadeWidth, origin: &nextChildClip.fadeOrigin, rect: origin, own: widths)
-                    inheritFade(width: &mergedFadeWidth, origin: &mergedFadeOrigin, rect: origin, own: widths)
-                }
-                nextChildClip.fade = packFade(width: nextChildClip.fadeWidth, origin: nextChildClip.fadeOrigin, clip: nextChildClip.clipPx)
-            }
-            nextChildClip.withoutScrollWidth = withoutScrollWidth
-            nextChildClip.withoutScrollOrigin = withoutScrollOrigin
-
-            let scopeRoundFade: SIMD4<UInt32>
-            if !needsLayer, let (mask, roundR) = activeRounded {
-                scopeRoundFade = SIMD4<UInt32>(scopeBaseFade.x, scopeBaseFade.y, scopeBaseFade.z, packClipRadii(clip: mask, radii: roundR))
-            } else {
-                scopeRoundFade = scopeBaseFade
-            }
-            let activeClip = needsLayer ? NO_CLIP : rectClip
-            let activeFade = needsLayer ? SIMD4<UInt32>.zero : scopeRoundFade
-            let activeGlyphBaseFade = (needsLayer || glyphsClear) ? (needsLayer ? SIMD4<UInt32>.zero : scopeBaseFade) : scopeRoundFade
-            let rawLocalOpacity = needsLayer ? 1.0 : paintEffOpacity
-            let localOpacity = (rawLocalOpacity * el.elPaintAlpha * hairlineAlpha).clamped(to: 0...1)
-
-            let turnPivot = SIMD2(rectPx.x + rectPx.z * el.origin.x, rectPx.y + rectPx.w * el.origin.y)
-            if hasRaised && !isLeaf {
-                savedNodeStates[node.nodeId] = SavedRaisedNodeState(
-                    childSnap: snap,
-                    stickyShift: stickyShift,
-                    elementIndex: myElementIndex,
-                    visibleClipPt: visibleClipPt,
-                    unclippedClipPx: savedUnclippedClip,
-                    unclippedFadeWidth: mergedFadeWidth,
-                    unclippedFadeOrigin: mergedFadeOrigin,
-                    unclippedFade: packFade(width: mergedFadeWidth, origin: mergedFadeOrigin, clip: savedUnclippedClip),
-                    withoutScrollWidth: withoutScrollWidth,
-                    withoutScrollOrigin: withoutScrollOrigin,
-                    effOpacity: effOpacity,
-                    enclosingLayerOpacity: enclosingLayerOpacity,
-                    nextInert: effInert,
-                    nextChildTransform: nextChildTransform,
-                    childIsRotated: parentIsRotated || abs(el.rotate) > 1e-4,
-                    isDissolveScope: isDissolveScope,
-                    scaleMotionRaw: nodeScaleMotion.rawValue,
-                    rectPx: rectPx,
-                    boundsClipPx: boundsClipPx,
-                    ownClipRadiiPx: ownRound?.radii,
-                    rotate: el.rotate,
-                    turnPivot: turnPivot,
-                    outerTurnClip: parentClip.clipPx
-                )
-            }
-
-            // 1b. Self-fading backdrop effect slot (`b171244f2`, `layers.rs:419-442` + `slots.rs::push_backdrop_effect`):
-            // A backdrop effect slot whose compositor applies `EffectSite.opacity` emits ahead of
-            // this element's own opacity-only layer (and ahead of its fill, border, and shadows),
-            // matching `El.backdropBlur`: self-fades keep seeing the real backdrop, while fading
-            // ancestors still isolate as Backdrop Roots.
-            let ownLayerIsNonOpacity = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4
-                || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer
-            var effectEmitted = false
-            if !ownLayerIsNonOpacity,
-               let eff = effectSpec,
-               eff.wantsBackdrop,
-               el._cold?.effectAppliesOpacity == true {
-                effectEmitted = true
-                let slotOpacity = (paintEffOpacity * el.elPaintAlpha * hairlineAlpha).clamped(to: 0...1)
-                let effectBleedPt = eff.bleed * max(sc.x, sc.y)
-                let effectVisible = !clipMisses && (
-                    (visibleClipPt.width > 0 && visibleClipPt.height > 0)
-                    || (effectBleedPt > 0
-                        && effRect.right + effectBleedPt >= parentClip.rectPt.x
-                        && effRect.x - effectBleedPt <= parentClip.rectPt.right
-                        && effRect.bottom + effectBleedPt >= parentClip.rectPt.y
-                        && effRect.y - effectBleedPt <= parentClip.rectPt.bottom)
-                )
-                if effectVisible && effOpacity > 0.001 && slotOpacity > 0.001 {
-                    let mark32 = UInt32(truncatingIfNeeded: eff.id)
-                    let packedMark = SIMD4<Float>(
-                        Float(mark32 & 0xFFFF),
-                        Float((mark32 >> 16) & 0xFFFF),
-                        0,
-                        0
-                    )
-                    let effScale = scale * sc.x
-                    var slotInst = RenderInstance(
-                        rect: rectPx,
-                        radii: radiiPx,
-                        fill: SIMD4<Float>(0, 0, 0, slotOpacity),
-                        border: packedMark,
-                        params: SIMD4<Float>(1.0, KIND_EFFECT, eff.bleed * effScale, effScale),
-                        uv: eff.data,
-                        clip: rectClip,
-                        fade: scopeBaseFade
-                    )
-                    if let (_, roundR) = activeRounded {
-                        slotInst.roundClipCorners(roundR)
-                    }
-                    instances.append(slotInst)
-                    marks.append(mark32)
-                    if blurHole == nil {
-                        blurHole = clampSignedCornerRadius(radiiPx, width: rectPx.z, height: rectPx.w)
-                    }
-                }
-            }
-
-            if needsLayer {
-                var layerFade = scopeBaseFade
-                if let (_, roundR) = activeRounded {
-                    layerFade = SIMD4<UInt32>(layerFade.x, layerFade.y, layerFade.z, packClipRadii(clip: rectClip, radii: roundR))
-                }
-                var allHoles: [(cx: Float, cy: Float, inner: Float, outer: Float)] = []
-                if let hole = clipSpec?.cutoutCircle {
-                    let f = max(1.0, hole.feather * scale)
-                    let r = max(0, hole.radius * scale)
-                    allHoles.append(((effRect.x + hole.cx) * scale, (effRect.y + hole.cy) * scale, r, r + f))
-                }
-                for hole in cutoutCirclesList {
-                    let innerPx = max(0, hole.inner * scale)
-                    let outerPx = max(innerPx + 1.0, hole.outer * scale)
-                    allHoles.append(((effRect.x + hole.center.x) * scale, (effRect.y + hole.center.y) * scale, innerPx, outerPx))
-                }
-                // Extra cutout circles nest outside `scopeInst` so each circular hole cuts the composited subtree.
-                if allHoles.count > 1 {
-                    for extraHole in allHoles.dropFirst() {
-                        outerLayerStarts.append(instances.count)
-                        var holeInst = RenderInstance.beginLayer(
-                            bounds: rectPx,
-                            clip: rectClip,
-                            spec: LayerSpec(opacity: 1.0, blend: .sourceOver, blur: 0, clipRadius: 0)
-                        )
-                        holeInst.radii = SIMD4<Float>(extraHole.cx, extraHole.cy, extraHole.inner, extraHole.outer)
-                        instances.append(holeInst)
-                        marks.append(0)
-                    }
-                }
-                var scopeInst = RenderInstance.beginLayer(
-                    bounds: rectPx,
-                    clip: allHoles.count > 1 ? NO_CLIP : rectClip,
-                    spec: LayerSpec(opacity: paintEffOpacity, blend: isDissolveScope ? .plusLighter : .sourceOver, blur: effBlur * scale, clipRadius: 0)
-                )
-                scopeInst.fade = layerFade
-                if let firstHole = allHoles.first {
-                    scopeInst.radii = SIMD4<Float>(firstHole.cx, firstHole.cy, firstHole.inner, firstHole.outer)
-                }
-                if abs(el.rotate) > 1e-4 {
-                    scopeInst = scopeInst.turned(
-                        angle: el.rotate,
-                        pivot: turnPivot
-                    )
-                }
-                innerLayerStartIdx = instances.count
-                instances.append(scopeInst)
-                marks.append(0)
-            }
-
-            // 2. System material slot registration (ahead of outer shadows so `nativeMaterialHole` clears shadow interior)
-            var nativeMaterialHole: Float? = nil
-            var paintBg: Color = effBg
-            let shapeRadiiPx = radiiPx
-            if let mat = el.runtimeExtra("systemMaterial") as? SystemMaterial {
-                let blending = (el.runtimeExtra("systemMaterialBlending") as? MaterialBlendingMode) ?? .behindWindow
-                let isContinuous = isContinuousCorners || radiiPt.x < 0 || radiiPt.y < 0 || radiiPt.z < 0 || radiiPt.w < 0
-                let rPx = MaterialMath.clampRadius(
-                    [radiiPx.x, radiiPx.y, radiiPx.z, radiiPx.w],
-                    width: rectPx.z,
-                    height: rectPx.w
-                )
-                // Native views sit outside GPU layers, so apply the opacity the GPU would composite.
-                let materialOpacity = enclosingLayerOpacity * paintEffOpacity * el.elPaintAlpha
-                if materials.count < MAX_NATIVE_MATERIALS, visibleClipPt.width > 0, visibleClipPt.height > 0,
-                   materialOpacity > 0.001 {
-                    let matDraw = MaterialDraw(
-                        id: nid.rawValue,
-                        material: mat,
-                        blending: blending,
-                        rect: MotionRect(
-                            left: rectPx.x,
-                            top: rectPx.y,
-                            right: rectPx.x + rectPx.z,
-                            bottom: rectPx.y + rectPx.w
-                        ),
-                        radius: rPx,
-                        continuous: isContinuous,
-                        opacity: materialOpacity,
-                        params: el._cold?.systemMaterialParams ?? .default
-                    )
-                    materials.append(matDraw)
-                    if useNativeMaterials {
-                        nativeMaterialHole = isContinuous ? -rPx : rPx
-                        paintBg = .transparent
-                    }
-                }
-                if nativeMaterialHole == nil && effBg.a <= 0 {
-                    let tint = MaterialMath.fallbackFill(material: mat, dark: systemDark)
-                    paintBg = Color(r: tint.x, g: tint.y, b: tint.z, a: tint.w)
-                }
-            }
-
-            // 3. Outer drop shadows (`runtime/paint/shadow.rs`)
-            let flatFocusWithinShadows = el.focusWithinFlat && !effInert && !isExiting && isFocusWithin(node.path)
-            let castsShadow = !flatFocusWithinShadows && !shadows.isEmpty && blurHole == nil && el.attachedSystemMaterial == nil
-            let fillA = castsShadow ? paintBg.a : 0.0
-            let solidFill = castsShadow && fillA >= 1.0
-            let opaqueForBands = solidFill && localOpacity >= 1.0 && linearGradSpec == nil && radialGradSpec == nil && el.gradient == nil && el.surfacePayload == nil
-            let seeThroughFill = castsShadow && fillA > 0.0 && fillA < 1.0
-            let dimHole: Float? = ((solidFill && localOpacity < 1.0) || seeThroughFill)
-                ? clampSignedCornerRadius(shapeRadiiPx, width: rectPx.z, height: rectPx.w)
-                : nil
-            let shadowHole = nativeMaterialHole ?? blurHole ?? dimHole
-            let circularRadiiPx = SIMD4<Float>(abs(shapeRadiiPx.x), abs(shapeRadiiPx.y), abs(shapeRadiiPx.z), abs(shapeRadiiPx.w))
-
-            if !flatFocusWithinShadows {
-                for (sIdx, sh) in shadows.enumerated() where !sh.inset {
-                let sp = PixelSnap.quantizePx(sh.spread * scale)
-                let dx = PixelSnap.quantizePx(sh.x * scale - sp)
-                let dy = PixelSnap.quantizePx(sh.y * scale - sp)
-                let sr = SIMD4<Float>(
-                    rectPx.x + dx,
-                    rectPx.y + dy,
-                    max(0, rectPx.z + 2 * sp),
-                    max(0, rectPx.w + 2 * sp)
-                )
-                let sradii = SIMD4<Float>(
-                    circularRadiiPx.x > 0 ? max(0, circularRadiiPx.x + sp) : 0,
-                    circularRadiiPx.y > 0 ? max(0, circularRadiiPx.y + sp) : 0,
-                    circularRadiiPx.z > 0 ? max(0, circularRadiiPx.z + sp) : 0,
-                    circularRadiiPx.w > 0 ? max(0, circularRadiiPx.w + sp) : 0
-                )
-                let shColor = (sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color
-                let fill = premulSIMD4(shColor, opacity: localOpacity, srgb: srgbBlend)
-                let ring = (sh.x == 0 && sh.y == 0)
-                if sh.blur <= 0.0 && (ring || shadowHole == nil) {
-                    if ring && sp <= 0.0 { continue }
-                    instances.append(RenderInstance(
-                        rect: sr,
-                        radii: sradii,
-                        fill: ring ? .zero : fill,
-                        border: ring ? fill : .zero,
-                        params: SIMD4<Float>(ring ? sp : 0.0, KIND_RECT, 0.0, 1.0),
-                        uv: .zero,
-                        clip: activeClip,
-                        fade: activeFade
-                    ))
-                    marks.append(0)
-                    continue
-                }
-                // Compute hole/band offset relatively from `(-dx, -dy)` rather than `rectPx - sr`
-                // so `uv` stays position-invariant across float binades (`59471bc8e`).
-                let casterRel = SIMD4<Float>(0.0 - dx, 0.0 - dy, rectPx.z, rectPx.w)
-                let finalRadii: SIMD4<Float>
-                let finalUV: SIMD4<Float>
-                if let hole = shadowHole {
-                    finalRadii = SIMD4<Float>(sradii.x, sradii.y, sradii.z, hole)
-                    finalUV = casterRel
-                } else {
-                    finalRadii = sradii
-                    finalUV = .zero
-                }
-                let shadowInst = RenderInstance(
-                    rect: sr,
-                    radii: finalRadii,
-                    fill: fill,
-                    border: .zero,
-                    params: SIMD4<Float>(0, KIND_SHADOW, max(0.5, sh.blur * scale * 0.5), 1.0),
-                    uv: finalUV,
-                    clip: activeClip,
-                    fade: activeFade
-                )
-                if opaqueForBands {
-                    PaintBands.pushShadowRel(into: &instances, marks: &marks, inst: shadowInst, casterRel: casterRel, radii: radiiPx)
-                } else {
-                    instances.append(shadowInst)
-                    marks.append(0)
-                }
-                }
-            }
-
-            // 4. Background fill, multi-stop gradients, and borders
-            let bwPx = borderGradSpec.map { snapBorderWidthPx($0.width, scale: scale) }
-                ?? snapBorderWidthPx(el.borderWidth, scale: scale)
-            // The fragment shader supplies the half-pixel antialiasing floor. Encoding
-            // that floor here enlarges the vertex quad and invalidates neighboring tiles.
-            let softEdge = max(0, (clipSpec?.soft ?? 0) * scale)
-            // A container's children may legitimately extend outside its own box. Cull
-            // only its fill here and retain all child transforms, layers, hit and clip state.
-            let hasSolidBg = paintBg.a > 0.001 && (!canCullToViewport || needsLayer
-                || !outerLayerStarts.isEmpty || cacheEligible
-                || (boundsClipPx.w >= max(0, activeClip.y) - 2 - 3 * softEdge
-                    && boundsClipPx.y <= min(Float(heightPx), activeClip.w) + 2 + 3 * softEdge
-                    && boundsClipPx.z >= max(0, activeClip.x) - 2 - 3 * softEdge
-                    && boundsClipPx.x <= min(Float(widthPx), activeClip.z) + 2 + 3 * softEdge))
-            // Dimmed, an opaque fill and its linear gradient draw as one opaque gradient (`paint/build.rs:926`).
-            let flatDimLinearGradient: Bool = {
-                guard hasSolidBg && paintBg.a >= 0.999 && localOpacity < 0.999 else { return false }
-                if case .linear = el.gradient, radialGradSpec == nil, linearGradSpec == nil {
-                    return true
-                }
-                return false
-            }()
-            let hasAnyGradient = radialGradSpec != nil || linearGradSpec != nil || el.gradient != nil
-            if hasSolidBg && hasAnyGradient && !flatDimLinearGradient {
-                instances.append(RenderInstance(
-                    rect: rectPx,
-                    radii: shapeRadiiPx,
-                    fill: premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend),
-                    border: .zero,
-                    params: SIMD4<Float>(0, KIND_RECT, softEdge, 1.0),
-                    uv: .zero,
-                    clip: activeClip,
-                    fade: activeFade
-                ))
-                marks.append(0)
-            }
-
-            if let rGrad = radialGradSpec, !rGrad.stops.isEmpty {
-                let centerLocal = Vec2(rGrad.center.x * effRect.width, rGrad.center.y * effRect.height)
-                if let (rxPt, ryPt) = resolveRadialRadii(rGrad.radius, centerLocal: centerLocal, size: Vec2(effRect.width, effRect.height)) {
-                    let animatedStops: [GradientStop] = rGrad.stops.prefix(16).enumerated().map { idx, stop in
-                        let c = paintStore.get(nid, radialStopProps[idx]).map(Color.init) ?? stop.color
-                        return GradientStop(c, at: stop.offset)
-                    }
-                    let uv = SIMD4<Float>(centerLocal.x * scale, centerLocal.y * scale, rxPt * scale, ryPt * scale)
-                    emitStopSpans(
-                        stops: animatedStops,
-                        rect: rectPx,
-                        radii: shapeRadiiPx,
-                        uv: uv,
-                        clip: activeClip,
-                        fade: activeFade,
-                        soft: softEdge,
-                        blurPx: (clipSpec?.soft ?? 0) * scale,
-                        opacity: localOpacity,
-                        srgb: srgbBlend,
-                        into: &instances,
-                        marks: &marks
-                    )
-                }
-            } else if let lGrad = linearGradSpec, !lGrad.stops.isEmpty {
-                let ux = sinf(lGrad.angleRadians)
-                let uy = -cosf(lGrad.angleRadians)
-                let span = max(1e-3, abs(ux) * rectPx.z + abs(uy) * rectPx.w)
-                let uv = SIMD4<Float>(ux / span, uy / span, 0, 0)
-                emitStopSpans(
-                    stops: Array(lGrad.stops.prefix(16)),
-                    rect: rectPx,
-                    radii: shapeRadiiPx,
-                    uv: uv,
-                    clip: activeClip,
-                    fade: activeFade,
-                    soft: softEdge,
-                    opacity: localOpacity,
-                    srgb: srgbBlend,
-                    into: &instances,
-                    marks: &marks
-                )
-            } else if let grad = el.gradient {
-                switch grad {
-                case let .linear(authoredTop, authoredBottom, angle):
-                    let top = liveGradientTop ?? authoredTop
-                    let bottom = liveGradientBottom ?? authoredBottom
-                    if abs(cosf(angle)) < 0.05 && borderGradSpec == nil {
-                        let tRaw = angle >= 0 ? top : bottom
-                        let bRaw = angle >= 0 ? bottom : top
-                        let tCol = flatDimLinearGradient ? blendColorOver(bottom: paintBg, top: tRaw, srgb: srgbBlend) : tRaw
-                        let bCol = flatDimLinearGradient ? blendColorOver(bottom: paintBg, top: bRaw, srgb: srgbBlend) : bRaw
-                        instances.append(RenderInstance(
-                            rect: rectPx,
-                            radii: radiiPx,
-                            fill: premulSIMD4(tCol, opacity: localOpacity, srgb: srgbBlend),
-                            border: .zero,
-                            params: SIMD4<Float>(0, KIND_GRADIENT, softEdge, 1.0),
-                            uv: premulSIMD4(bCol, opacity: localOpacity, srgb: srgbBlend),
-                            clip: activeClip,
-                            fade: activeFade
-                        ))
-                        marks.append(0)
-                    } else {
-                        let ux = cosf(angle)
-                        let uy = sinf(angle)
-                        let span = max(1e-3, abs(ux) * rectPx.z + abs(uy) * rectPx.w)
-                        emitStopSpans(
-                            stops: [GradientStop(top, at: 0), GradientStop(bottom, at: 1)],
-                            rect: rectPx,
-                            radii: radiiPx,
-                            uv: SIMD4<Float>(ux / span, uy / span, 0, 0),
-                            clip: activeClip,
-                            fade: activeFade,
-                            soft: softEdge,
-                            opacity: localOpacity,
-                            srgb: srgbBlend,
-                            into: &instances,
-                            marks: &marks
-                        )
-                    }
-                case let .radial(authoredInner, authoredOuter):
-                    let inner = liveGradientTop ?? authoredInner
-                    let outer = liveGradientBottom ?? authoredOuter
-                    let uv = SIMD4<Float>(rectPx.z * 0.5, rectPx.w * 0.5, max(1e-3, rectPx.z * 0.5), max(1e-3, rectPx.w * 0.5))
-                    emitStopSpans(
-                        stops: [GradientStop(inner, at: 0), GradientStop(outer, at: 1)],
-                        rect: rectPx,
-                        radii: radiiPx,
-                        uv: uv,
-                        clip: activeClip,
-                        fade: activeFade,
-                        soft: softEdge,
-                        opacity: localOpacity,
-                        srgb: srgbBlend,
-                        into: &instances,
-                        marks: &marks
-                    )
-                }
-            }
-
-            let effBorderColor = liveBorderColor ?? presentedBorder ?? (borderGradSpec?.top ?? el.borderColor)
-            let springingBottom = paintStore.has(nid, Props.BORDER_BOTTOM)
-                && (paintStore.isAnimating(nid, Props.BORDER_BOTTOM) || paintStore.isAnimating(nid, Props.BORDER))
-            let topPremul = premulSIMD4(effBorderColor, opacity: localOpacity, srgb: srgbBlend)
-            let borderBottomColor: Color? = (bwPx > 0 && (borderGradSpec != nil || springingBottom))
-                ? (paintStore.get(nid, Props.BORDER_BOTTOM).map(Color.init) ?? borderGradSpec?.bottom ?? effBorderColor)
-                : nil
-            let borderBottomPremul: SIMD4<Float>? = borderBottomColor.flatMap { c in
-                let p = premulSIMD4(c, opacity: localOpacity, srgb: srgbBlend)
-                return (borderGradSpec != nil || p != topPremul) ? p : nil
-            }
-
-            // Border & solid fill handling
-            let fillPaintedByGrad = radialGradSpec != nil || linearGradSpec != nil || el.gradient != nil
-            // Video and other native pictures sit above the box fill but below its border,
-            // inset shadows, effect slots and children (runtime/paint/build.rs).
-            let hasSurface = el.surfacePayload != nil
-            let fillDrawnSeparately = fillPaintedByGrad || hasSurface
-            if let (surface, fit) = el.surfacePayload {
-                if hasSolidBg && !fillPaintedByGrad {
-                    instances.append(RenderInstance(
-                        rect: rectPx, radii: shapeRadiiPx,
-                        fill: premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend), border: .zero,
-                        params: SIMD4<Float>(0, KIND_RECT, softEdge, 1), uv: .zero, clip: activeClip, fade: activeFade
-                    ))
-                    marks.append(0)
-                }
-                surfaceVideo.snapshot(surface, path: node.path)
-                let visible = rectPx.x < activeClip.z && rectPx.y < activeClip.w
-                    && rectPx.x + rectPx.z > activeClip.x && rectPx.y + rectPx.w > activeClip.y
-                if visible {
-                    surfaceVideo.pull(surface, at: now, wallTime: currentTime, waker: waker)
-                    newSurfaces.append(SurfaceDraw(
-                        surface: surface.placed(el.surfacePlace), fit: fit, beforeInstance: UInt32(instances.count),
-                        rect: rectPx, radii: radiiPx, clip: activeClip, clipFade: activeFade, opacity: localOpacity
-                    ))
-                } else {
-                    surfaceVideo.unpulled(surface)
-                }
-            }
-            if let dash = el.dashedBorder, bwPx > 0 && (effBorderColor.a > 0.001 || (borderBottomColor?.a ?? 0) > 0.001) {
-                if hasSolidBg && !fillPaintedByGrad && !hasSurface {
-                    instances.append(RenderInstance(
-                        rect: rectPx,
-                        radii: shapeRadiiPx,
-                        fill: premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend),
-                        border: .zero,
-                        params: SIMD4<Float>(0, KIND_RECT, softEdge, 1.0),
-                        uv: .zero,
-                        clip: activeClip,
-                        fade: activeFade
-                    ))
-                    marks.append(0)
-                }
-                instances.append(RenderInstance(
-                    rect: rectPx,
-                    radii: shapeRadiiPx,
-                    fill: topPremul,
-                    border: borderBottomPremul ?? topPremul,
-                    params: SIMD4<Float>(bwPx, KIND_DASHED, softEdge, 1.0),
-                    uv: SIMD4<Float>(max(1, dash.dash * scale), max(1, dash.gap * scale), dash.phase * scale, 0),
-                    clip: activeClip,
-                    fade: activeFade
-                ))
-                marks.append(0)
-            } else if let bottomPremul = borderBottomPremul, bwPx > 0 {
-                let bgPremul = fillPaintedByGrad || hasSurface ? .zero : premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend)
-                instances.append(RenderInstance(
-                    rect: rectPx,
-                    radii: shapeRadiiPx,
-                    fill: bgPremul,
-                    border: topPremul,
-                    params: SIMD4<Float>(bwPx, KIND_GRADIENT, softEdge, 1.0),
-                    uv: bottomPremul,
-                    clip: activeClip,
-                    fade: activeFade
-                ))
-                marks.append(0)
-            } else if (hasSolidBg && !fillDrawnSeparately) || (bwPx > 0 && effBorderColor.a > 0.001) {
-                let sidesVec: SIMD4<Float>
-                if let s = el.borderSides {
-                    sidesVec = SIMD4<Float>(
-                        snapBorderWidthPx(s.top, scale: scale),
-                        snapBorderWidthPx(s.right, scale: scale),
-                        snapBorderWidthPx(s.bottom, scale: scale),
-                        snapBorderWidthPx(s.left, scale: scale)
-                    )
-                } else {
-                    sidesVec = .zero
-                }
-                let fill: SIMD4<Float>
-                if fillDrawnSeparately {
-                    fill = .zero
-                } else if el.borderWidth == 0 && bwPx == 0 && sidesVec == .zero {
-                    fill = plainFill(paintBg, opacity: localOpacity, srgb: srgbBlend)
-                } else {
-                    fill = premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend)
-                }
-                var rectInst = RenderInstance(
-                    rect: rectPx,
-                    radii: shapeRadiiPx,
-                    fill: fill,
-                    border: bwPx > 0 ? topPremul : .zero,
-                    params: SIMD4<Float>(bwPx, KIND_RECT, softEdge, 1.0),
-                    uv: sidesVec,
-                    clip: activeClip,
-                    fade: activeFade
-                )
-                if (!hasSolidBg || fillDrawnSeparately) && bwPx > 0 && effBorderColor.a > 0.001 && sidesVec == .zero {
-                    PaintBands.pushRing(into: &instances, marks: &marks, inst: rectInst)
-                } else {
-                    if loopVisible, let spec = el.loopingSpec, case let .opacityCycle(curve) = spec.kind,
-                       spec.mode == .wrap, loopRuntime.tracks[nid]?.isActive(at: paintStore.nodeTime(nid)) == true,
-                       publishHitGeometry, instances.count == layerStartIdx,
-                       !parentInCache, !parentIsRotated, !needsLayer, !hasChildren,
-                       parentScope?.turn == nil,
-                       let loopVal = loop?.opacity, loopVal > 1e-6,
-                       bwPx == 0, sidesVec == .zero,
-                       el.isPlainCycleDecoration, let dt = curve.frameInterval(), dt.isFinite,
-                       curve.stops.allSatisfy({ $0.fraction.isFinite && $0.opacity.isFinite &&
-                           $0.opacity > 0.001 && $0.opacity <= 1 && paintBg.a * $0.opacity > 0.0005 }) {
-                        var ink = paintBg.simd4(srgb: srgbBlend)
-                        if srgbBlend {
-                            if paintBg.r == 1 { ink.x = 1 }
-                            if paintBg.g == 1 { ink.y = 1 }
-                            if paintBg.b == 1 { ink.z = 1 }
-                        }
-                        let cycleScale = localOpacity / loopVal
-                        let cycleOpacityScale = infoOpacity / loopVal
-                        rectInst.fill = SIMD4(ink.x * fill.w, ink.y * fill.w, ink.z * fill.w, fill.w)
-                        rectInst.params.w = localOpacity
-                        cyclePaint.record(node: nid, element: myElementIndex, path: node.path, index: instances.count,
-                                          rect: rectPx, ink: ink, scale: cycleScale, opacityScale: cycleOpacityScale,
-                                          curve: curve, interval: dt)
-                    }
-                    instances.append(rectInst)
-                    marks.append(0)
-                }
-            }
-
-            // 5. Inset shadows
-            if !flatFocusWithinShadows {
-                for (sIdx, sh) in shadows.enumerated() where sh.inset {
-                    let sp = sh.spread * scale
-                    let shColor = (sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color
-                    instances.append(RenderInstance(
-                        rect: rectPx,
-                        radii: radiiPx,
-                        fill: premulSIMD4(shColor, opacity: localOpacity, srgb: srgbBlend),
-                        border: .zero,
-                        params: SIMD4<Float>(sp, KIND_INSET, max(0, sh.blur * scale), 1.0),
-                        uv: SIMD4<Float>(sh.x * scale, sh.y * scale, 0, 0),
-                        clip: activeClip,
-                        fade: activeFade
-                    ))
-                    marks.append(0)
-                }
-            }
-
-            // 6. Effect slot (`El.effect`, `runtime/paint/slots.rs`)
-            if !effectEmitted, let eff = effectSpec {
-                let appliesOpacity = el._cold?.effectAppliesOpacity ?? false
-                let slotOpacity = localOpacity.clamped(to: 0...1)
-                if !appliesOpacity || slotOpacity > 0.001 {
-                    let mark32 = UInt32(truncatingIfNeeded: eff.id)
-                    let packedMark = SIMD4<Float>(
-                        Float(mark32 & 0xFFFF),
-                        Float((mark32 >> 16) & 0xFFFF),
-                        0,
-                        0
-                    )
-                    let effScale = scale * sc.x
-                    let slotInst = RenderInstance(
-                        rect: rectPx,
-                        radii: radiiPx,
-                        fill: SIMD4<Float>(0, 0, 0, appliesOpacity ? slotOpacity : 1.0),
-                        border: packedMark,
-                        params: SIMD4<Float>(eff.wantsBackdrop ? 1.0 : 0.0, KIND_EFFECT, eff.bleed * effScale, effScale),
-                        uv: eff.data,
-                        clip: activeClip,
-                        fade: activeFade
-                    )
-                    if appliesOpacity || slotOpacity >= 1.0 {
-                        instances.append(slotInst)
-                        marks.append(mark32)
-                    } else {
-                        var layerBegin = RenderInstance.beginLayer(
-                            bounds: rectPx,
-                            clip: activeClip,
-                            spec: LayerSpec(opacity: slotOpacity, blend: .sourceOver, blur: 0, clipRadius: 0)
-                        )
-                        layerBegin.fade = activeFade
-                        instances.append(layerBegin)
-                        marks.append(0)
-                        var innerSlot = slotInst
-                        innerSlot.clip = NO_CLIP
-                        innerSlot.fade = .zero
-                        instances.append(innerSlot)
-                        marks.append(mark32)
-                        instances.append(RenderInstance.endLayer())
-                        marks.append(0)
-                    }
-                }
-            }
-
             // 8. Image (`RGBA8Atlas` / `Pixels` + optional `SurfaceFit`, `pixelsTint`, `imageFilter`, `pixelsWrap`)
-            let imageFilterMode = el._cold?.imageFilter ?? .linear
-            let pixelsTintColor = el._cold?.pixelsTint
-            let pixelsWrapSpec = el._cold?.pixelsWrap
-            let imageFlagsBase: UInt32 = (imageFilterMode == .nearest ? IMAGE_FLAG_NEAREST : 0)
-                | (pixelsTintColor != nil ? IMAGE_FLAG_TINT : 0)
-            let imageFillColor: SIMD4<Float> = pixelsTintColor.map {
-                premulSIMD4($0, opacity: localOpacity, srgb: srgbBlend)
-            } ?? SIMD4<Float>(localOpacity, localOpacity, localOpacity, localOpacity)
-
-            if let img = el.imagePayload, img.width > 0 && img.height > 0 {
-                let region = imagePacker.insert(img)
-                let imageEdges = region.edges
-                let idx = instances.count
-                instances.append(RenderInstance(
-                    rect: rectPx,
-                    radii: radiiPx,
-                    fill: imageFillColor,
-                    border: .zero,
-                    params: SIMD4<Float>(Float(region.page), KIND_IMAGE, Float(imageFlagsBase), 1.0),
-                    uv: imageEdges,
-                    clip: activeClip,
-                    fade: activeFade
-                ))
-                marks.append(0)
-                imageFixups.append((idx, imageEdges, Float(img.width), Float(img.height)))
-            } else if let px = el.pixelsPayload {
-                let visible = paintEffOpacity * el.elPaintAlpha > 0.001 && visibleClipPt.width > 0 && visibleClipPt.height > 0
-                if let (region, sz) = placedPixels(px, at: now, visible: visible, box: rectPx,
-                                                       fit: el.pixelsFitMode, place: el.surfacePlace) {
-                    let imageEdges = region.edges
-                    let drawRect: SIMD4<Float>
-                    let drawUV: SIMD4<Float>
-                    let drawBorder: SIMD4<Float>
-                    let drawWrap: Float
-                    let drawRadii: SIMD4<Float>
-                    if let wrap = pixelsWrapSpec, wrap.rect.count >= 4 {
-                        drawRect = rectPx
-                        drawUV = imageEdges
-                        drawBorder = SIMD4<Float>(
-                            rectPx.x + wrap.rect[0] * sc.x * scale,
-                            rectPx.y + wrap.rect[1] * sc.y * scale,
-                            wrap.rect[2] * sc.x * scale,
-                            wrap.rect[3] * sc.y * scale
-                        )
-                        switch wrap.mode {
-                        case .extend: drawWrap = Float(IMAGE_WRAP_EXTEND)
-                        case .repeat: drawWrap = Float(IMAGE_WRAP_REPEAT)
-                        case .mirror: drawWrap = Float(IMAGE_WRAP_MIRROR)
-                        }
-                        drawRadii = radiiPx
-                    } else {
-                        let avgSc = (sc.x + sc.y) * 0.5
-                        let pixelsSnapU: Float = (canSnap && !inFlight)
-                            ? (1.0 - abs(avgSc - 1.0) * 32.0).clamped(to: 0.0...1.0)
-                            : 0.0
-                        let fitted = Runtime.fittedPixelsGeometry(
-                            box: rectPx,
-                            uv: imageEdges,
-                            imageWidth: Float(sz.width),
-                            imageHeight: Float(sz.height),
-                            fit: el.pixelsFitMode,
-                            place: el.surfacePlace,
-                            pixelScale: scale,
-                            snapWeight: pixelsSnapU
-                        )
-                        drawRect = fitted.rect
-                        drawUV = fitted.uv
-                        drawBorder = drawUV == imageEdges ? .zero : imageEdges
-                        drawWrap = 1.0
-                        let maxR = min(drawRect.z, drawRect.w) * 0.5
-                        drawRadii = el.pixelsFitMode != nil
-                            ? SIMD4<Float>(min(radiiPx.x, maxR), min(radiiPx.y, maxR), min(radiiPx.z, maxR), min(radiiPx.w, maxR))
-                            : radiiPx
-                    }
-                    let idx = instances.count
-                    instances.append(RenderInstance(
-                        rect: drawRect,
-                        radii: drawRadii,
-                        fill: imageFillColor,
-                        border: drawBorder,
-                        params: SIMD4<Float>(Float(region.page), KIND_IMAGE, Float(imageFlagsBase), drawWrap),
-                        uv: drawUV,
-                        clip: activeClip,
-                        fade: activeFade
-                    ))
-                    marks.append(0)
-                    imageFixups.append((idx, drawUV, Float(sz.width), Float(sz.height)))
-                }
+            if el.imagePayload != nil || el.pixelsPayload != nil {
+                paintHeaderImageAndPixels(
+                    el: el,
+                    rectPx: rectPx,
+                    radiiPx: radiiPx,
+                    activeClip: activeClip,
+                    activeFade: activeFade,
+                    visibleClipPt: visibleClipPt,
+                    sc: sc,
+                    scale: scale,
+                    paintEffOpacity: paintEffOpacity,
+                    localOpacity: localOpacity,
+                    canSnap: canSnap,
+                    inFlight: inFlight,
+                    now: now,
+                    instances: &instances,
+                    marks: &marks,
+                    imageFixups: &imageFixups
+                )
             }
 
             // 9. Vector shapes (`Shape` with `trimmed`/`drawn`, `strokeWidth`, `LineCap`)
@@ -3690,162 +2558,49 @@ extension Runtime {
                 }
             }
 
-            // 10. Icon (`SVGIcon`)
-            if let (svg, iconSizePt) = el.iconPayload {
-                let iconPx = max(1, Int((iconSizePt * scale).rounded()))
-                let iconColor = applyPressColor(pressTint.color, to: liveTextColor ?? paintStore.get(nid, Props.TEXT_COLOR).map(Color.init) ?? el.textColor ?? defaultForeground, frac: pressTint.frac)
-                let iconKind = textSystem.iconKind(svg)
-                let hasRotLoop: Bool = {
-                    guard let spec = el.loopingSpec else { return false }
-                    switch spec.kind {
-                    case .rotation, .rotationPaced: return true
-                    default: return false
-                    }
-                }()
-                if iconKind == .animatedMono, !reducedMotion {
-                    let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
-                    let rotated = parentIsRotated || abs(el.rotate) > 1e-4
-                    let exactSide = min(effRect.width, effRect.height) * scale
-                    let restingExact = canSnap && !rotated && nodeScaleMotion == .still && unscaled && !boxGliding && !inFlight
-                        && abs(exactSide - iconSizePt * scale) < 1.0 / 512.0
-                        && abs(paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation) < 1e-6
-                    let canvas = restingExact && exactSide > 1e-4 ? max(1, Int(ceil(exactSide - 1.0 / 64.0))) : iconPx
-                    let drawnSide: Float? = restingExact && exactSide > 1e-4 ? exactSide : nil
-                    let pw = Float(canvas)
-                    let ph = Float(canvas)
-                    let ix: Float
-                    let iy: Float
-                    if restingExact && exactSide > 1e-4 {
-                        let rigidPx = inheritedSnap.rigidPixels(scale: scale)
-                        ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
-                        iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
-                    } else {
-                        ix = rectPx.x + (rectPx.z - pw) * 0.5
-                        iy = rectPx.y + (rectPx.w - ph) * 0.5
-                    }
-                    if let anim = sampleAnimatedIcon(
-                        svg,
-                        nodeId: nid,
-                        pixelSize: canvas,
-                        drawnSize: drawnSide,
-                        origin: SIMD2<Float>(ix, iy),
-                        mirrored: node.mirroredInRtl,
-                        color: iconColor,
-                        opacity: localOpacity,
-                        at: now
-                    ) {
-                        appendIcon(
-                            anim.entry,
-                            rect: SIMD4(ix, iy, Float(anim.entry.pixelSize.x), Float(anim.entry.pixelSize.y)),
-                            ink: col,
-                            clip: activeClip,
-                            fade: activeFade,
-                            rotated: rotated,
-                            animatedRecord: anim.state == .finished ? nil : (nid, svg, canvas, drawnSide, node.mirroredInRtl)
-                        )
-                    } else {
-                        let placed = textSystem.glyphAtlas.rasterizeIcon(
-                            svg,
-                            pixelSize: canvas,
-                            drawnSize: drawnSide,
-                            mirrored: node.mirroredInRtl
-                        )
-                        appendIcon(
-                            placed,
-                            rect: SIMD4(ix, iy, Float(placed.pixelSize.x), Float(placed.pixelSize.y)),
-                            ink: col,
-                            clip: activeClip,
-                            fade: activeFade,
-                            rotated: rotated
-                        )
-                    }
-                } else if iconKind == .color,
-                   let colorDecoded = textSystem.colorIcons.rasterize(
-                    svg,
-                    pixelSize: iconPx,
-                    currentColor: iconColor,
-                    oneColor: el.isIconOneColor ? iconColor : nil,
-                    mirrored: node.mirroredInRtl
-                ), let baseMip = colorDecoded.mips.first {
-                    if hasRotLoop && !reducedMotion {
-                        cyclePaint.noteMissed("a rotation on a colour icon")
-                    }
-                    let atlas = RGBA8Atlas(width: Int(baseMip.width), height: Int(baseMip.height), texels: [UInt8](baseMip.rgba))
-                    let region = imagePacker.insert(atlas)
-                    let imageEdges = region.edges
-                    let pw = Float(baseMip.width)
-                    let ph = Float(baseMip.height)
-                    let ix = rectPx.x + (rectPx.z - pw) * 0.5
-                    let iy = rectPx.y + (rectPx.w - ph) * 0.5
-                    let idx = instances.count
-                    instances.append(RenderInstance(
-                        rect: SIMD4<Float>(ix, iy, pw, ph),
-                        radii: .zero,
-                        fill: SIMD4<Float>(localOpacity, localOpacity, localOpacity, localOpacity),
-                        border: .zero,
-                        params: SIMD4<Float>(Float(region.page), KIND_IMAGE, 0, 1.0),
-                        uv: imageEdges,
-                        clip: activeClip,
-                        fade: activeFade
-                    ))
-                    marks.append(0)
-                    imageFixups.append((idx, imageEdges, pw, ph))
-                } else {
-                    let placed = textSystem.glyphAtlas.rasterizeIcon(
-                        svg,
-                        pixelSize: iconPx,
-                        mirrored: node.mirroredInRtl
-                    )
-                    let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
-                    let pw = Float(placed.pixelSize.x)
-                    let ph = Float(placed.pixelSize.y)
-                    let rotated = parentIsRotated || abs(el.rotate) > 1e-4
-                    let baseTurn = paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation
-                    let rotating = hasRotLoop && !reducedMotion
-                        && loopRuntime.tracks[nid]?.isActive(at: paintStore.nodeTime(nid)) == true
-                    let loopedTurn: Float = hasRotLoop ? (loop?.rotation ?? 0) : 0
-                    let iconTurn = baseTurn + loopedTurn
-                    let exactSide = min(effRect.width, effRect.height) * scale
-                    let ix: Float, iy: Float
-                    // A resting 1:1 mask snaps its own origin, as in Rust's content.rs.
-                    // Centering in an already snapped box can shift it by half a texel.
-                    if canSnap, !rotated, !rotating, nodeScaleMotion == .still, unscaled, !boxGliding, !inFlight,
-                       abs(exactSide - iconSizePt * scale) < 1.0 / 512.0,
-                       abs(exactSide - pw) < 1.0 / 512.0, pw == ph,
-                       abs(iconTurn) < 1e-6 {
-                        let rigidPx = inheritedSnap.rigidPixels(scale: scale)
-                        ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
-                        iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
-                    } else {
-                        ix = rectPx.x + (rectPx.z - pw) * 0.5
-                        iy = rectPx.y + (rectPx.w - ph) * 0.5
-                    }
-                    let rotInLayer = !hasChildren && (el.isolatedLayer || parentInCache || rotated || effBlur > 0.05 || el.backdropBlur > 0)
-                    let rotEligible = publishHitGeometry && loopVisible && !hasChildren && !rotInLayer
-                        && !el.hasAuthoredHandlers && !el.isHit && !el.focusable && el.a11yHelp == nil
-                        && !paintStore.isAnimating(nid, Props.ICON_TURN)
-                    var rotRecord: (node: NodeId, element: Int, path: String, baseTurn: Float)? = nil
-                    if rotating {
-                        if rotEligible {
-                            rotRecord = (nid, myElementIndex, node.path, baseTurn)
-                        } else if rotInLayer {
-                            cyclePaint.noteMissed("a rotation in a layer")
-                        }
-                    }
-                    appendIcon(placed, rect: SIMD4(ix, iy, pw, ph), ink: col, clip: activeClip, fade: activeFade,
-                               rotated: rotated, turn: iconTurn, forceFiltered: rotating,
-                               rotationRecord: rotRecord)
-                }
-            }
-
-            if let grid = el.terminalGridPayload {
-                let ink = liveTextColor ?? paintStore.get(nid, Props.TEXT_COLOR).map(Color.init) ?? el.textColor ?? defaultForeground
-                let padding = SIMD4<Float>(el.layout.padding.left * sc.x * scale, el.layout.padding.top * sc.y * scale, 0, 0)
-                paintTerminalGridInstances(grid, snappedRect: paintedEdges + padding, exactRect: exactEdgesPx + padding,
-                                           clip: activeClip, fade: activeFade,
-                                           opacity: localOpacity, defaultColor: ink,
-                                           into: &instances, marks: &marks, glyphFixups: &glyphFixups, imageFixups: &imageFixups,
-                                           lcdAvailable: supportsLCDMasks, usedLCD: &usedLCD)
+            // 10. Icon (`SVGIcon`) & TerminalGrid
+            if el.iconPayload != nil || el.terminalGridPayload != nil {
+                paintHeaderIconAndTerminalGrid(
+                    el: el,
+                    node: node,
+                    nid: nid,
+                    myElementIndex: myElementIndex,
+                    effRect: effRect,
+                    rectPx: rectPx,
+                    exactEdgesPx: exactEdgesPx,
+                    paintedEdges: paintedEdges,
+                    activeClip: activeClip,
+                    activeFade: activeFade,
+                    sc: sc,
+                    scale: scale,
+                    effBlur: effBlur,
+                    localOpacity: localOpacity,
+                    pressTint: pressTint,
+                    liveTextColor: liveTextColor,
+                    defaultForeground: defaultForeground,
+                    inheritedSnap: inheritedSnap,
+                    canSnap: canSnap,
+                    unscaled: unscaled,
+                    boxGliding: boxGliding,
+                    inFlight: inFlight,
+                    nodeScaleMotion: nodeScaleMotion,
+                    parentIsRotated: parentIsRotated,
+                    parentInCache: parentInCache,
+                    hasChildren: hasChildren,
+                    publishHitGeometry: publishHitGeometry,
+                    loopVisible: loopVisible,
+                    loopRotation: loop?.rotation,
+                    lcdAvailable: el.terminalGridPayload != nil ? supportsLCDMasks() : false,
+                    now: now,
+                    paintStore: paintStore,
+                    motionRasterActive: motionRasterGlyphs != nil,
+                    motionGlyphMasks: &motionGlyphMasks,
+                    instances: &instances,
+                    marks: &marks,
+                    glyphFixups: &glyphFixups,
+                    imageFixups: &imageFixups,
+                    usedLCD: &usedLCD
+                )
             }
 
             // 11. Text (`editLens` textInput / `plainText` / `richSpans` / `advanceIn`)
@@ -3874,7 +2629,7 @@ extension Runtime {
                 )
                 let defaultTextColor = liveTextColor ?? el.textColor ?? defaultForeground
                 let textCol = resolvedInput.showingPlaceholder
-                    ? (el.placeholderColor ?? defaultForeground.alpha(0.4))
+                    ? el.fieldPlaceholderColor(foreground: defaultForeground)
                     : defaultTextColor
                 let inputClipEdges = intersectClipRects(activeClip, boundsClipPx)
                 let inputWindow = rasterWindow(clip: inputClipEdges, originY: textTop * scale)
@@ -4490,48 +3245,26 @@ extension Runtime {
                     }
                 }
             }
+            @inline(never)
             func finishPaint() {
-                let outline = el.elOutline
-                let focusOverlay = outline != nil && !hasActiveTextLinks(el) ? resolvedFocusRingOverlay(
+                paintHeaderFinishOutlineAndMarks(
                     el: el,
-                    snapIndex: node.index,
-                    snapPath: node.path,
+                    nodeIndex: node.index,
+                    nodePath: node.path,
                     isExiting: isExiting,
-                    effectiveInert: effInert,
-                    isFocused: focusedPath == node.path && !isExiting,
-                    forceFocusRings: cxSettings.viewDefaults.forceFocusRings,
-                    defaultRingOutline: cxSettings.viewDefaults.focusRing ?? Outline(width: 2.0, offset: el.focusRingOffset, color: Tok.accent(0, dark: systemDark)),
-                    devRect: rectPx,
-                    devRadii: radiiPx,
-                    pxScale: scale
-                ) : nil
-                if let ol = outline, focusOverlay == nil, localOpacity > 0.0005 {
-                    let avgScale = effRect.width > 0.001 ? (rectPx.z / (effRect.width * scale)) : 1.0
-                    if let og = ShellSliceRenderHelpers.resolvedOutlineGeometry(
-                        outline: ol,
-                        devRect: rectPx,
-                        devRadii: radiiPx,
-                        pxScale: scale,
-                        avgScale: avgScale
-                    ) {
-                        instances.append(RenderInstance(
-                            rect: og.rect,
-                            radii: og.radii,
-                            fill: .zero,
-                            border: premulSIMD4(ol.color, opacity: localOpacity, srgb: srgbBlend),
-                            params: SIMD4<Float>(og.widthPx, KIND_RECT, 0, 1.0),
-                            uv: .zero,
-                            clip: activeClip,
-                            fade: activeFade
-                        ))
-                        marks.append(0)
-                    }
-                }
-                if currentInheritedMark != 0, markStartIdx < marks.count {
-                    for mIdx in markStartIdx..<marks.count where marks[mIdx] == 0 {
-                        marks[mIdx] = currentInheritedMark
-                    }
-                }
+                    effInert: effInert,
+                    effRect: effRect,
+                    rectPx: rectPx,
+                    radiiPx: radiiPx,
+                    activeClip: activeClip,
+                    activeFade: activeFade,
+                    scale: scale,
+                    localOpacity: localOpacity,
+                    currentInheritedMark: currentInheritedMark,
+                    markStartIdx: markStartIdx,
+                    instances: &instances,
+                    marks: &marks
+                )
             }
 
             if let editLens {
@@ -5240,5 +3973,2258 @@ extension Runtime {
     /// Returns the packed piecewise-linear `ScrollFade::stops` uniform for `frame` (`#1329`).
     public func fadeStops(in frame: RenderFrame) -> SIMD2<Float> {
         frame.fadeStops
+    }
+
+    private struct PaintHeaderHitOutput {
+        var infoVisible: MotionRect
+        var presenceScreenClip: MotionRect
+        var infoOpacity: Float
+        var infoBlur: Float
+    }
+
+    private struct PaintHeaderCacheAndFade {
+        var clipSpec: RenderClipSpec?
+        var linearGradSpec: RenderLinearGradientSpec?
+        var radialGradSpec: RenderRadialGradientSpec?
+        var borderGradSpec: RenderBorderGradientSpec?
+        var shapeTrim: Vec2?
+        var ownRound: (rect: SIMD4<Float>, radii: SIMD4<Float>)?
+        var clipFadeLTRB: SIMD4<Float>?
+        var ownFadePx: SIMD4<Float>
+        var cutoutCirclesList: [(center: Vec2, inner: Float, outer: Float)]
+        var hasCutout: Bool
+        var opacityNeedsLayer: Bool
+        var cacheEligible: Bool
+        var effScale: Float
+        var nodePaintHash: UInt64
+        var elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)?
+    }
+
+    @inline(never)
+    private func paintHeaderPublishHitAndElement(
+        slot: Int,
+        nodePtr: UnsafePointer<FlatNode>,
+        el: El<State>,
+        presented: Presented?,
+        nid: NodeId,
+        myElementIndex: Int,
+        parentElementIndex: Int?,
+        hitDepth: Int,
+        parentScope: RenderHitScope?,
+        hasOwnTurn: Bool,
+        turn: Turn?,
+        ownOpacity: Float,
+        effBlur: Float,
+        sc: Vec2,
+        scale: Float,
+        radiiPt: SIMD4<Float>,
+        effBg: Color,
+        liveBorderColor: Color?,
+        presentedBorder: Color?,
+        liveTextColor: Color?,
+        liveShadowColor: Color?,
+        effRect: MotionRect,
+        infoRect: MotionRect,
+        initialClipPt: MotionRect,
+        visibleClipPt: MotionRect,
+        infoExiting: Bool,
+        isExiting: Bool,
+        effInert: Bool,
+        hoverFrac: Float,
+        hovered: Bool,
+        pressed: Bool,
+        focused: Bool,
+        stickyShift: Vec2,
+        parentShift: Vec2,
+        carried: Vec2,
+        shadows: [Shadow],
+        edit: TextEdit?,
+        moving: Bool,
+        growing: Bool,
+        flightTarget: Bool,
+        inFlight: Bool,
+        hasPresenceFlights: Bool,
+        effectSpec: RenderEffectSpec?,
+        paintLiveStore: AnimationStore,
+        paintScene: Scene,
+        hitScopesByDepth: inout [RenderHitScope],
+        newHitGeometries: inout FrameGeometry<HitGeometry>,
+        rawPoseByPath: inout [String: RawPoseNodeData],
+        hasInheritedFlags: inout Bool,
+        newElements: inout [PaintedElement],
+        newCaptured: inout [Int: CapturedElementReport]
+    ) -> PaintHeaderHitOutput {
+        let node = nodePtr.pointee
+        var scope = parentScope ?? RenderHitScope()
+        let parentScreenClip = Self.screenClipOfParent(
+            inheritedClip: scope.localClip, ancestorTurn: scope.turn,
+            outerTurnClip: scope.outerClip, localTurnClip: scope.localClip
+        )
+        if hasOwnTurn {
+            scope.turn = turn
+            scope.outerClip = parentScreenClip
+            scope.localClip = nil
+        }
+        scope.opacity *= ownOpacity
+        scope.blur += effBlur * max(sc.x, sc.y)
+        let infoBlur = (parentScope?.reportedBlur ?? 0) + effBlur * sc.x
+        scope.reportedBlur = infoBlur
+        let presenceScreenClip = parentScreenClip.map { intersectRects($0, initialClipPt) } ?? initialClipPt
+        scope.exiting = infoExiting
+        newHitGeometries.record(HitGeometry(
+            paintOrder: myElementIndex,
+            rect: effRect, clipRect: scope.localClip ?? effRect,
+            outerClip: scope.outerClip.map { intersectRects($0, initialClipPt) } ?? initialClipPt,
+            turn: scope.turn, opacity: scope.opacity, isExiting: scope.exiting,
+            hasVisualBlocker: el.blocksHits(fill: effBg, border: liveBorderColor ?? presentedBorder ?? el.borderColor),
+            isInteractiveBlocker: el.blocksInteractiveHits,
+            parentScreenClip: parentScreenClip
+        ), at: node.index, path: node.path)
+        let reportClip = parentScreenClip ?? (turn == nil ? initialClipPt : nil)
+        let infoVisible = reportClip.map { intersectRects(infoRect, $0) } ?? infoRect
+        let infoOpacity = scope.opacity
+        if hitDepth == hitScopesByDepth.count {
+            hitScopesByDepth.append(scope)
+        } else {
+            hitScopesByDepth[hitDepth] = scope
+        }
+
+        var pose: RawPoseNodeData?
+        if needsPaintPose(node, el: el, rotation: el.rotate, shadows: shadows, growing: growing, inFlight: inFlight) {
+            let liveSpatialMoving = el.liveBindings.contains { binding in
+                let id = NodeId.hash("live:\(node.path):\(binding.target)")
+                switch binding.target {
+                case .scale: return paintLiveStore.isMoving(id, Props.SCALE) || isLinearTweenActive(binding.source)
+                case .offset: return paintLiveStore.isMoving(id, Props.OFFSET) || isLinearTweenActive(binding.source)
+                case .rect: return paintLiveStore.isMoving(id, Props.RECT) || isLinearTweenActive(binding.source)
+                default: return false
+                }
+            }
+            pose = inspectPaintedNode(
+                node, el: el, rotation: el.rotate, scale: sc.x, shadows: shadows, liveShadowColor: liveShadowColor,
+                spatialMoving: moving || liveSpatialMoving, flightTarget: flightTarget, inFlight: inFlight, growthMoving: growing
+            )
+            rawPoseByPath[node.path] = pose
+            if let pose, pose.ownMoving || pose.ownScrolling || pose.ownGrowingRow || pose.ownMotionLive
+                || pose.ownLiveIntent != 0 || pose.instantHoverGroupRule {
+                hasInheritedFlags = true
+            }
+        }
+
+        let reportedScroll: Vec2
+        if el.layout.scrollAxes.isEmpty {
+            reportedScroll = carried
+        } else {
+            let offset = scrollOffsets[node.path] ?? .zero
+            reportedScroll = Vec2(offset.x, offset.y + (slice2State.scrollExtraYByPath[node.path] ?? 0))
+        }
+        let element = PaintedElement(
+            slot: slot, parentIndex: parentElementIndex,
+            rect: infoRect, visible: infoVisible,
+            opacity: infoOpacity, scale: sc.x, blur: infoBlur, radius: abs(radiiPt.x), fill: effBg,
+            liveTextColor: liveTextColor, hover: isExiting ? 0 : (hoverFrac > 0 ? hoverFrac : (hovered ? 1 : 0)),
+            press: pressed ? 1 : 0, scrolled: reportedScroll, carried: carried,
+            stuck: abs(stickyShift.y) >= abs(stickyShift.x) ? stickyShift.y : stickyShift.x,
+            focusAllowed: !effInert, focused: focused, focusVisible: focused && focusVisible,
+            inert: effInert || infoExiting, moving: moving, exiting: infoExiting
+        )
+        newElements.append(element)
+        if edit != nil || el.a11yRange != nil {
+            newCaptured[myElementIndex] = CapturedElementReport(element.report(node: nodePtr.pointee, pose: pose, edit: edit))
+        }
+        if el.textHighlights != nil {
+            let owner = newCaptured[myElementIndex]?.info ?? element.report(node: nodePtr.pointee, pose: rawPoseByPath[node.path])
+            let marks = highlightElementInfos(node: node, owner: owner, ownerIndex: myElementIndex,
+                                              rect: effRect, scaleVec: sc, visibleRect: visibleClipPt)
+            for mark in marks {
+                let markIndex = newElements.count
+                newElements.append(PaintedElement.placeholder(parentIndex: mark.parentIndex))
+                newCaptured[markIndex] = CapturedElementReport(mark)
+            }
+        }
+
+        if let presented {
+            let flight = (hasPresenceFlights && (activeFlightIds.contains(nid) || launchedFlightIds.contains(nid)
+                || unclippedMatchedFlightIds.contains(nid))) || (el.flightId != nil && paintScene.isEdgeAnimating(nid))
+            let margin = 2 / scale + 3 * scope.blur + (effectSpec?.bleed ?? 0) * max(sc.x, sc.y)
+            let sticky = (el.anchor != nil && !node.isSticky) ? Vec2.zero
+                : Vec2(stickyShift.x - parentShift.x, stickyShift.y - parentShift.y)
+            kitHooks.unseenPresence.recordNativeFrameNode(
+                presented, rect: effRect, drawn: infoRect, scale: sc, turn: scope.turn,
+                localClip: scope.localClip, screenClip: presenceScreenClip, margin: margin,
+                bypassClip: el.isolatedLayer || flight, opacity: infoOpacity, sticky: sticky
+            )
+        }
+        return PaintHeaderHitOutput(
+            infoVisible: infoVisible,
+            presenceScreenClip: presenceScreenClip,
+            infoOpacity: infoOpacity,
+            infoBlur: infoBlur
+        )
+    }
+
+    @inline(never)
+    private func paintHeaderCheckCull(
+        el: El<State>,
+        clip: SIMD4<Float>,
+        clipMisses: Bool,
+        canCullToViewport: Bool,
+        effRect: MotionRect,
+        sc: Vec2,
+        scale: Float,
+        heightPx: Int,
+        shadowsEmpty: Bool,
+        focused: Bool
+    ) -> (clippedBox: Bool, clippedSingleLine: Bool) {
+        var clippedBox = false
+        if canCullToViewport,
+           effRect.bottom * scale < max(0, clip.y) - 2 || effRect.top * scale > min(Float(heightPx), clip.w) + 2 {
+            let iconHeight = el.iconPayload.map { max(1, ($0.1 * scale).rounded()) } ?? 0
+            let overhang = max(0, (iconHeight - effRect.height * scale) * 0.5)
+            clippedBox = (effRect.bottom * scale < max(0, clip.y) - overhang - 2
+                || effRect.top * scale > min(Float(heightPx), clip.w) + overhang + 2)
+                && el.plainText == nil && el.richSpans == nil && el.advanceInRun == nil
+                && el.terminalGridPayload == nil && el.shapes.isEmpty && shadowsEmpty
+                && (el.hasOnlyCulledPaintExtras)
+                && el.backdropBlur == 0 && el.elOutline == nil
+                && !focused && !el.focusable && el.focusWithinRing == nil && el.anchor == nil
+        }
+        let clippedSingleLine: Bool
+        if !clipMisses, canCullToViewport, sc.y > 0,
+           effRect.bottom * scale < max(0, clip.y) || effRect.top * scale > min(Float(heightPx), clip.w),
+           el.plainText != nil || el.richSpans != nil,
+           el.isTruncateFadeEnabled || (el.textStyle.wrap != .wrap && el.textStyle.maxLines == 0),
+           el.liveText == nil, el.advanceInRun == nil, el.pillChips.isEmpty,
+           el.iconPayload == nil, el.imagePayload == nil, el.terminalGridPayload == nil, el.shapes.isEmpty, shadowsEmpty,
+           el.backdropBlur == 0, el.focusRingColor == nil, el.focusWithinRing == nil, el.elOutline == nil,
+           !focused, !el.focusable, el.textHighlights == nil, el.spanRingsSpec.isEmpty, el.elStrikes.isEmpty,
+           el.hasOnlyCulledPaintExtras {
+            let yScale = max(abs(sc.y) * scale, 0.0625)
+            let spans = el.richSpans
+            let band = TextRasterWindow(lowerY: max(0, clip.y) / yScale,
+                                        upperY: min(Float(heightPx), clip.w) / yScale)
+                .expanded(for: el.textStyle, spans: nil, scale: yScale)
+            let padding = el.layout.padding.top * yScale
+            let outside = effRect.bottom * scale + max(0, padding) < band.lowerY * yScale
+                || effRect.top * scale + min(0, padding) > band.upperY * yScale
+            clippedSingleLine = outside && el.plainText.map(hasTextLineBreak) != true
+                && spans?.contains(where: { $0.pad > 0 || ($0.size ?? 0) > el.textStyle.size || hasTextLineBreak($0.text) }) != true
+        } else {
+            clippedSingleLine = false
+        }
+        return (clippedBox, clippedSingleLine)
+    }
+
+    @inline(never)
+    private func paintHeaderResolveCacheAndFade(
+        el: El<State>,
+        node: FlatNode,
+        nid: NodeId,
+        hasChildren: Bool,
+        editLensNil: Bool,
+        liveTrim: Vec2?,
+        baseRadii: SIMD4<Float>,
+        radiiPt: SIMD4<Float>,
+        rectPx: SIMD4<Float>,
+        boundsClipPx: SIMD4<Float>,
+        isContinuousCorners: Bool,
+        sc: Vec2,
+        scale: Float,
+        effOpacity: Float,
+        ownOpacity: Float,
+        effBg: Color,
+        effBlur: Float,
+        inheritedSnap: PixelSnap.Inherit,
+        hovered: Bool,
+        pressed: Bool,
+        focused: Bool,
+        nodeScaleMotion: PaintScaleMotion,
+        commitGen: UInt64,
+        displayGeometryHash: UInt32,
+        now: Double,
+        hasDynamicInSubtree: () -> Bool,
+        hasLiveTextInSubtree: () -> Bool
+    ) -> PaintHeaderCacheAndFade {
+        let clipSpec = el.runtimeExtra(RenderExtrasKey.clipSpec) as? RenderClipSpec
+        let linearGradSpec = el.runtimeExtra(RenderExtrasKey.linearGradient) as? RenderLinearGradientSpec
+        let radialGradSpec = el.runtimeExtra(RenderExtrasKey.radialGradient) as? RenderRadialGradientSpec
+        let borderGradSpec = el.runtimeExtra(RenderExtrasKey.borderGradient) as? RenderBorderGradientSpec
+        let shapeTrim = el.runtimeExtra(RenderExtrasKey.shapeTrim) as? Vec2 ?? liveTrim
+
+        let rawClipRadiiPt: SIMD4<Float>? = clipSpec?.radii
+            ?? el.clipCorners.map { SIMD4<Float>($0.topLeft, $0.topRight, $0.bottomRight, $0.bottomLeft) }
+            ?? el.clipRadius.map { r in
+                baseRadii != .zero ? radiiPt : SIMD4<Float>(repeating: r)
+            }
+            ?? ((el.layout.clipOverflow && radiiPt != .zero) ? radiiPt : nil)
+        let ownRound: (rect: SIMD4<Float>, radii: SIMD4<Float>)? = rawClipRadiiPt.map { rawR in
+            let half = max(0, min(rectPx.z, rectPx.w) * 0.5)
+            func resolveCorner(_ r: Float) -> Float {
+                let mag = min(max(0, abs(r)) * scale, half)
+                return ((isContinuousCorners || r < 0) && mag > 0) ? -mag : mag
+            }
+            return (boundsClipPx, SIMD4<Float>(resolveCorner(rawR.x), resolveCorner(rawR.y), resolveCorner(rawR.z), resolveCorner(rawR.w)))
+        }
+        let growthMaskPt: Float? = {
+            guard !growthRows.isEmpty, !slice2State.joinedRowsWithoutRevealMask.contains(nid) else { return nil }
+            let key = el.foldGlideSpec != nil ? "fold:\(node.path)" : "growth:\(node.path)"
+            guard let gEntry = growthRows[key] else { return nil }
+            let t = gEntry.track
+            let overflows = gEntry.edge.overflow && (t.streaming || t.isPaced)
+            guard gEntry.edge.clip && !overflows else { return nil }
+            guard t.h < t.target - 0.01 || t.mask > 0.01 || gEntry.withheld > 0.01 || t.isShuttingFold || (el.foldGlideSpec != nil && abs(t.h - t.target) > 0.25) else {
+                return nil
+            }
+            let withheldMask: Float = gEntry.withheld > 0.01 ? min(gEntry.withheld, gEntry.edge.floor) : 0
+            let combinedMask = max(t.mask, withheldMask)
+            let featherH: Float
+            if combinedMask > 0.01 {
+                featherH = combinedMask
+            } else if let fg = el.foldGlideSpec?.feather, abs(t.h - t.target) > 0.25 {
+                featherH = fg
+            } else {
+                return nil
+            }
+            let clamped = min(featherH, max(1, t.h))
+            return clamped > 0.01 ? (t.linearEdge ? -clamped : clamped) : nil
+        }()
+        let clipFadeLTRB: SIMD4<Float>? = clipSpec?.fadeLTRB
+            ?? growthMaskPt.map { SIMD4<Float>(0, 0, 0, $0) }
+            ?? el.clipFade
+        let ownFadePx: SIMD4<Float>
+        if let ltrb = clipFadeLTRB {
+            ownFadePx = SIMD4<Float>(ltrb.x * scale, ltrb.y * scale, ltrb.z * scale, ltrb.w * scale)
+        } else if let lin = clipSpec?.fadeLinear {
+            let softDist = -max(0.5, (lin.to - lin.from) * scale)
+            if abs(lin.dir.x) >= abs(lin.dir.y) {
+                ownFadePx = lin.dir.x >= 0 ? SIMD4<Float>(softDist, 0, 0, 0) : SIMD4<Float>(0, 0, softDist, 0)
+            } else {
+                ownFadePx = lin.dir.y >= 0 ? SIMD4<Float>(0, softDist, 0, 0) : SIMD4<Float>(0, 0, 0, softDist)
+            }
+        } else {
+            ownFadePx = .zero
+        }
+
+        let cutoutCirclesList = el._cold?.cutoutCircles ?? []
+        let hasCutout = clipSpec?.cutoutCircle != nil || !cutoutCirclesList.isEmpty
+        let hasOverlappingShape = el.shapes.count > 1 || (el.shapes.first?.ops.count ?? 0) > 1 || el._cold?.shapeBuilder != nil
+        let opacityNeedsLayer = effOpacity > 0.001 && ownOpacity > 0.001 && ownOpacity < 1.0 && (hasChildren || hasOverlappingShape || (el.iconPayload != nil && effBg.a > 0.001))
+        let cacheRequested = (el.runtimeExtra(RenderExtrasKey.cacheEnabled) as? Bool) ?? false
+        var cacheEligible = cacheRequested
+            && !hasCutout
+            && el.backdropBlur <= 0
+            && el.runtimeExtra(RenderExtrasKey.effectSpec) == nil
+            && el.runtimeExtra("systemMaterial") == nil
+            && !hasDynamicInSubtree()
+        let effScale = sc.x * scale
+        var nodePaintHash: UInt64 = 0xCBF2_9CE4_8422_2325
+        if cacheEligible {
+            fnvMixFloat(&nodePaintHash, inheritedSnap.rigid.x)
+            fnvMixFloat(&nodePaintHash, inheritedSnap.rigid.y)
+            fnvMixFloat(&nodePaintHash, inheritedSnap.snapPhasePx)
+            fnvMixFloat(&nodePaintHash, inheritedSnap.steady.x)
+            fnvMixFloat(&nodePaintHash, inheritedSnap.steady.y)
+            fnvMixFloat(&nodePaintHash, inheritedSnap.contain.x)
+            fnvMixFloat(&nodePaintHash, inheritedSnap.contain.y)
+            fnvMixFloat(&nodePaintHash, effBlur)
+            fnvMixFloat(&nodePaintHash, effOpacity)
+            fnvMixFloat(&nodePaintHash, scale)
+            fnvMix(&nodePaintHash, srgbBlend ? 1 : 0)
+            fnvMix(&nodePaintHash, focusVisible ? 1 : 0)
+            fnvMix(&nodePaintHash, inputMachines.focusMachine.enteredByKeys ? 1 : 0)
+            fnvMix(&nodePaintHash, hovered ? 1 : 0)
+            fnvMix(&nodePaintHash, pressed ? 1 : 0)
+            fnvMix(&nodePaintHash, focused ? 1 : 0)
+            if displayGeometryHash != 0 {
+                fnvMix(&nodePaintHash, UInt64(displayGeometryHash))
+            }
+        }
+        var elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)? = nil
+        if cacheEligible, var entry = elSliceRenderState.nodeCaches[nid], entry.commitGen != commitGen {
+            if abs(effScale - entry.rasterScale) > 1e-4 {
+                let anotherFrame = ElNodeCacheEntry.stepScaleSettle(
+                    seenScale: &entry.scale,
+                    since: &entry.since,
+                    to: effScale,
+                    now: now,
+                    reset: false,
+                    poll: true
+                )
+                if anotherFrame {
+                    entry.isLivePhase = true
+                    elSliceRenderState.nodeCaches[nid] = entry
+                    elSliceRenderState.cacheScaleFramePending = true
+                    cacheEligible = false
+                } else {
+                    elSliceRenderState.nodeCaches[nid] = entry
+                }
+            }
+        }
+        if cacheEligible {
+            var width = rectPx.z
+            var height = rectPx.w
+            if let entry = elSliceRenderState.nodeCaches[nid] {
+                let ratio = effScale / max(1e-4, entry.rasterScale)
+                width = (entry.relBounds.z - entry.relBounds.x) * ratio
+                height = (entry.relBounds.w - entry.relBounds.y) * ratio
+            }
+            cacheEligible = effScale.isFinite && width > 0 && height > 0
+                && ceilf(width) <= 4096 && ceilf(height) <= 4096
+        }
+        if cacheEligible, var entry = elSliceRenderState.nodeCaches[nid] {
+            let sameCommit = (commitGen == entry.commitGen)
+            let envSame = abs(scale - entry.envScale) <= 1e-4 && !lastWasSettled
+            let scaleDiff = abs(effScale - entry.rasterScale) > 1e-4
+            let isResident = residentCacheTracker.isResident(nodeId: nid.rawValue, signature: entry.signature)
+            let eligible = sameCommit && scaleDiff && envSame && isResident && !entry.isLivePhase
+            let pending = ElNodeCacheEntry.stepScaleSettle(
+                seenScale: &entry.scale,
+                since: &entry.since,
+                to: effScale,
+                now: now,
+                reset: !envSame,
+                poll: eligible
+            )
+            let scaleSettling = eligible && (pending || nodeScaleMotion == .moving)
+            if scaleSettling { elSliceRenderState.cacheScaleFramePending = true }
+            let plainLeaf = !hasChildren && el.role == .group && el.plainText == nil && el.richSpans == nil
+                && el.iconPayload == nil && el.imagePayload == nil && el.terminalGridPayload == nil
+                && editLensNil && el.runtimeExtraCount == 1
+            let sameRaster = sameCommit && !scaleDiff && isResident && !entry.isLivePhase && plainLeaf
+            if (sameRaster || scaleSettling) && entry.paintHash == nodePaintHash && !hasLiveTextInSubtree() {
+                elideCache = (
+                    entry.signature,
+                    entry.relBounds,
+                    effScale / max(1e-4, entry.rasterScale)
+                )
+            }
+            elSliceRenderState.nodeCaches[nid] = entry
+        }
+        return PaintHeaderCacheAndFade(
+            clipSpec: clipSpec,
+            linearGradSpec: linearGradSpec,
+            radialGradSpec: radialGradSpec,
+            borderGradSpec: borderGradSpec,
+            shapeTrim: shapeTrim,
+            ownRound: ownRound,
+            clipFadeLTRB: clipFadeLTRB,
+            ownFadePx: ownFadePx,
+            cutoutCirclesList: cutoutCirclesList,
+            hasCutout: hasCutout,
+            opacityNeedsLayer: opacityNeedsLayer,
+            cacheEligible: cacheEligible,
+            effScale: effScale,
+            nodePaintHash: nodePaintHash,
+            elideCache: elideCache
+        )
+    }
+
+    @inline(never)
+    private func paintHeaderOwnPaintsCount(
+        el: El<State>,
+        effBg: Color,
+        liveBorderColor: Color?,
+        presentedBorder: Color?,
+        borderGradSpec: RenderBorderGradientSpec?,
+        radialGradSpec: RenderRadialGradientSpec?,
+        linearGradSpec: RenderLinearGradientSpec?
+    ) -> Int {
+        let effBorder = liveBorderColor ?? presentedBorder ?? (borderGradSpec?.top ?? el.borderColor)
+        let hasGrad = radialGradSpec != nil || linearGradSpec != nil || el.gradient != nil
+        var c = 0
+        if !hasGrad && effBg.a > 0.001 { c += 1 }
+        if el.borderWidth > 0 && (effBorder.a > 0.001 || borderGradSpec != nil) { c += 1 }
+        if hasGrad || el.surfacePayload != nil { c += 1 }
+        if !el.shapes.isEmpty || el._cold?.shapeBuilder != nil { c += 1 }
+        if el.imagePayload != nil || el.pixelsPayload != nil { c += 1 }
+        if !el.shadows.isEmpty { c += 1 }
+        if (el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.iconPayload != nil { c += 1 }
+        return c
+    }
+
+    @inline(never)
+    private func paintHeaderBoxDecorationsAndEffect(
+        el: El<State>,
+        node: FlatNode,
+        nid: NodeId,
+        myElementIndex: Int,
+        effRect: MotionRect,
+        rectPx: SIMD4<Float>,
+        radiiPt: SIMD4<Float>,
+        radiiPx: SIMD4<Float>,
+        boundsClipPx: SIMD4<Float>,
+        visibleClipPt: MotionRect,
+        activeClip: SIMD4<Float>,
+        activeFade: SIMD4<UInt32>,
+        sc: Vec2,
+        scale: Float,
+        widthPx: Int,
+        heightPx: Int,
+        isContinuousCorners: Bool,
+        enclosingLayerOpacity: Float,
+        paintEffOpacity: Float,
+        localOpacity: Float,
+        infoOpacity: Float,
+        effBg: Color,
+        liveBorderColor: Color?,
+        presentedBorder: Color?,
+        liveShadowColor: Color?,
+        liveGradientTop: Color?,
+        liveGradientBottom: Color?,
+        shadows: [Shadow],
+        clipSpec: RenderClipSpec?,
+        linearGradSpec: RenderLinearGradientSpec?,
+        radialGradSpec: RenderRadialGradientSpec?,
+        borderGradSpec: RenderBorderGradientSpec?,
+        effectSpec: RenderEffectSpec?,
+        effectEmitted: Bool,
+        blurHole: Float?,
+        effInert: Bool,
+        isExiting: Bool,
+        canCullToViewport: Bool,
+        needsLayer: Bool,
+        outerLayerStartsEmpty: Bool,
+        cacheEligible: Bool,
+        publishHitGeometry: Bool,
+        parentInCache: Bool,
+        parentIsRotated: Bool,
+        hasChildren: Bool,
+        parentScopeTurnPresent: Bool,
+        loopVisible: Bool,
+        loopOpacity: Float?,
+        layerStartIdx: Int,
+        useNativeMaterials: Bool,
+        now: Double,
+        paintStore: AnimationStore,
+        surfaceVideo: inout SurfaceVideoPaint,
+        newSurfaces: inout [SurfaceDraw],
+        materials: inout [MaterialDraw],
+        instances: inout [RenderInstance],
+        marks: inout [UInt32]
+    ) {
+        // 2. System material slot registration (ahead of outer shadows so `nativeMaterialHole` clears shadow interior)
+        var nativeMaterialHole: Float? = nil
+        var paintBg: Color = effBg
+        let shapeRadiiPx = radiiPx
+        if let mat = el.runtimeExtra("systemMaterial") as? SystemMaterial {
+            let blending = (el.runtimeExtra("systemMaterialBlending") as? MaterialBlendingMode) ?? .behindWindow
+            let isContinuous = isContinuousCorners || radiiPt.x < 0 || radiiPt.y < 0 || radiiPt.z < 0 || radiiPt.w < 0
+            let rPx = MaterialMath.clampRadius(
+                [radiiPx.x, radiiPx.y, radiiPx.z, radiiPx.w],
+                width: rectPx.z,
+                height: rectPx.w
+            )
+            let materialOpacity = enclosingLayerOpacity * paintEffOpacity * el.elPaintAlpha
+            if materials.count < MAX_NATIVE_MATERIALS, visibleClipPt.width > 0, visibleClipPt.height > 0,
+               materialOpacity > 0.001 {
+                let matDraw = MaterialDraw(
+                    id: nid.rawValue,
+                    material: mat,
+                    blending: blending,
+                    rect: MotionRect(
+                        left: rectPx.x,
+                        top: rectPx.y,
+                        right: rectPx.x + rectPx.z,
+                        bottom: rectPx.y + rectPx.w
+                    ),
+                    radius: rPx,
+                    continuous: isContinuous,
+                    opacity: materialOpacity,
+                    params: el._cold?.systemMaterialParams ?? .default
+                )
+                materials.append(matDraw)
+                if useNativeMaterials {
+                    nativeMaterialHole = isContinuous ? -rPx : rPx
+                    paintBg = .transparent
+                }
+            }
+            if nativeMaterialHole == nil && effBg.a <= 0 {
+                let tint = MaterialMath.fallbackFill(material: mat, dark: systemDark)
+                paintBg = Color(r: tint.x, g: tint.y, b: tint.z, a: tint.w)
+            }
+        }
+
+        // 3. Outer drop shadows (`runtime/paint/shadow.rs`)
+        let flatFocusWithinShadows = el.focusWithinFlat && !effInert && !isExiting && isFocusWithin(node.path)
+        let castsShadow = !flatFocusWithinShadows && !shadows.isEmpty && blurHole == nil && el.attachedSystemMaterial == nil
+        let fillA = castsShadow ? paintBg.a : 0.0
+        let solidFill = castsShadow && fillA >= 1.0
+        let opaqueForBands = solidFill && localOpacity >= 1.0 && linearGradSpec == nil && radialGradSpec == nil && el.gradient == nil && el.surfacePayload == nil
+        let seeThroughFill = castsShadow && fillA > 0.0 && fillA < 1.0
+        let dimHole: Float? = ((solidFill && localOpacity < 1.0) || seeThroughFill)
+            ? clampSignedCornerRadius(shapeRadiiPx, width: rectPx.z, height: rectPx.w)
+            : nil
+        let shadowHole = nativeMaterialHole ?? blurHole ?? dimHole
+        let circularRadiiPx = SIMD4<Float>(abs(shapeRadiiPx.x), abs(shapeRadiiPx.y), abs(shapeRadiiPx.z), abs(shapeRadiiPx.w))
+
+        if !flatFocusWithinShadows {
+            for (sIdx, sh) in shadows.enumerated() where !sh.inset {
+                let sp = PixelSnap.quantizePx(sh.spread * scale)
+                let dx = PixelSnap.quantizePx(sh.x * scale - sp)
+                let dy = PixelSnap.quantizePx(sh.y * scale - sp)
+                let sr = SIMD4<Float>(
+                    rectPx.x + dx,
+                    rectPx.y + dy,
+                    max(0, rectPx.z + 2 * sp),
+                    max(0, rectPx.w + 2 * sp)
+                )
+                let sradii = SIMD4<Float>(
+                    circularRadiiPx.x > 0 ? max(0, circularRadiiPx.x + sp) : 0,
+                    circularRadiiPx.y > 0 ? max(0, circularRadiiPx.y + sp) : 0,
+                    circularRadiiPx.z > 0 ? max(0, circularRadiiPx.z + sp) : 0,
+                    circularRadiiPx.w > 0 ? max(0, circularRadiiPx.w + sp) : 0
+                )
+                let shColor = (sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color
+                let fill = premulSIMD4(shColor, opacity: localOpacity, srgb: srgbBlend)
+                let ring = (sh.x == 0 && sh.y == 0)
+                if sh.blur <= 0.0 && (ring || shadowHole == nil) {
+                    if ring && sp <= 0.0 { continue }
+                    instances.append(RenderInstance(
+                        rect: sr,
+                        radii: sradii,
+                        fill: ring ? .zero : fill,
+                        border: ring ? fill : .zero,
+                        params: SIMD4<Float>(ring ? sp : 0.0, KIND_RECT, 0.0, 1.0),
+                        uv: .zero,
+                        clip: activeClip,
+                        fade: activeFade
+                    ))
+                    marks.append(0)
+                    continue
+                }
+                let casterRel = SIMD4<Float>(0.0 - dx, 0.0 - dy, rectPx.z, rectPx.w)
+                let finalRadii: SIMD4<Float>
+                let finalUV: SIMD4<Float>
+                if let hole = shadowHole {
+                    finalRadii = SIMD4<Float>(sradii.x, sradii.y, sradii.z, hole)
+                    finalUV = casterRel
+                } else {
+                    finalRadii = sradii
+                    finalUV = .zero
+                }
+                let shadowInst = RenderInstance(
+                    rect: sr,
+                    radii: finalRadii,
+                    fill: fill,
+                    border: .zero,
+                    params: SIMD4<Float>(0, KIND_SHADOW, max(0.5, sh.blur * scale * 0.5), 1.0),
+                    uv: finalUV,
+                    clip: activeClip,
+                    fade: activeFade
+                )
+                if opaqueForBands {
+                    PaintBands.pushShadowRel(into: &instances, marks: &marks, inst: shadowInst, casterRel: casterRel, radii: radiiPx)
+                } else {
+                    instances.append(shadowInst)
+                    marks.append(0)
+                }
+            }
+        }
+
+        // 4. Background fill, multi-stop gradients, and borders
+        let bwPx = borderGradSpec.map { snapBorderWidthPx($0.width, scale: scale) }
+            ?? snapBorderWidthPx(el.borderWidth, scale: scale)
+        let softEdge = max(0, (clipSpec?.soft ?? 0) * scale)
+        let hasSolidBg = paintBg.a > 0.001 && (!canCullToViewport || needsLayer
+            || !outerLayerStartsEmpty || cacheEligible
+            || (boundsClipPx.w >= max(0, activeClip.y) - 2 - 3 * softEdge
+                && boundsClipPx.y <= min(Float(heightPx), activeClip.w) + 2 + 3 * softEdge
+                && boundsClipPx.z >= max(0, activeClip.x) - 2 - 3 * softEdge
+                && boundsClipPx.x <= min(Float(widthPx), activeClip.z) + 2 + 3 * softEdge))
+        let flatDimLinearGradient: Bool = {
+            guard hasSolidBg && paintBg.a >= 0.999 && localOpacity < 0.999 else { return false }
+            if case .linear = el.gradient, radialGradSpec == nil, linearGradSpec == nil {
+                return true
+            }
+            return false
+        }()
+        let hasAnyGradient = radialGradSpec != nil || linearGradSpec != nil || el.gradient != nil
+        if hasSolidBg && hasAnyGradient && !flatDimLinearGradient {
+            instances.append(RenderInstance(
+                rect: rectPx,
+                radii: shapeRadiiPx,
+                fill: premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend),
+                border: .zero,
+                params: SIMD4<Float>(0, KIND_RECT, softEdge, 1.0),
+                uv: .zero,
+                clip: activeClip,
+                fade: activeFade
+            ))
+            marks.append(0)
+        }
+
+        if let rGrad = radialGradSpec, !rGrad.stops.isEmpty {
+            let centerLocal = Vec2(rGrad.center.x * effRect.width, rGrad.center.y * effRect.height)
+            if let (rxPt, ryPt) = resolveRadialRadii(rGrad.radius, centerLocal: centerLocal, size: Vec2(effRect.width, effRect.height)) {
+                let animatedStops: [GradientStop] = rGrad.stops.prefix(16).enumerated().map { idx, stop in
+                    let c = paintStore.get(nid, radialStopProps[idx]).map(Color.init) ?? stop.color
+                    return GradientStop(c, at: stop.offset)
+                }
+                let uv = SIMD4<Float>(centerLocal.x * scale, centerLocal.y * scale, rxPt * scale, ryPt * scale)
+                emitStopSpans(
+                    stops: animatedStops,
+                    rect: rectPx,
+                    radii: shapeRadiiPx,
+                    uv: uv,
+                    clip: activeClip,
+                    fade: activeFade,
+                    soft: softEdge,
+                    blurPx: (clipSpec?.soft ?? 0) * scale,
+                    opacity: localOpacity,
+                    srgb: srgbBlend,
+                    into: &instances,
+                    marks: &marks
+                )
+            }
+        } else if let lGrad = linearGradSpec, !lGrad.stops.isEmpty {
+            let ux = sinf(lGrad.angleRadians)
+            let uy = -cosf(lGrad.angleRadians)
+            let span = max(1e-3, abs(ux) * rectPx.z + abs(uy) * rectPx.w)
+            let uv = SIMD4<Float>(ux / span, uy / span, 0, 0)
+            emitStopSpans(
+                stops: Array(lGrad.stops.prefix(16)),
+                rect: rectPx,
+                radii: shapeRadiiPx,
+                uv: uv,
+                clip: activeClip,
+                fade: activeFade,
+                soft: softEdge,
+                opacity: localOpacity,
+                srgb: srgbBlend,
+                into: &instances,
+                marks: &marks
+            )
+        } else if let grad = el.gradient {
+            switch grad {
+            case let .linear(authoredTop, authoredBottom, angle):
+                let top = liveGradientTop ?? authoredTop
+                let bottom = liveGradientBottom ?? authoredBottom
+                if abs(cosf(angle)) < 0.05 && borderGradSpec == nil {
+                    let tRaw = angle >= 0 ? top : bottom
+                    let bRaw = angle >= 0 ? bottom : top
+                    let tCol = flatDimLinearGradient ? blendColorOver(bottom: paintBg, top: tRaw, srgb: srgbBlend) : tRaw
+                    let bCol = flatDimLinearGradient ? blendColorOver(bottom: paintBg, top: bRaw, srgb: srgbBlend) : bRaw
+                    instances.append(RenderInstance(
+                        rect: rectPx,
+                        radii: radiiPx,
+                        fill: premulSIMD4(tCol, opacity: localOpacity, srgb: srgbBlend),
+                        border: .zero,
+                        params: SIMD4<Float>(0, KIND_GRADIENT, softEdge, 1.0),
+                        uv: premulSIMD4(bCol, opacity: localOpacity, srgb: srgbBlend),
+                        clip: activeClip,
+                        fade: activeFade
+                    ))
+                    marks.append(0)
+                } else {
+                    let ux = cosf(angle)
+                    let uy = sinf(angle)
+                    let span = max(1e-3, abs(ux) * rectPx.z + abs(uy) * rectPx.w)
+                    emitStopSpans(
+                        stops: [GradientStop(top, at: 0), GradientStop(bottom, at: 1)],
+                        rect: rectPx,
+                        radii: radiiPx,
+                        uv: SIMD4<Float>(ux / span, uy / span, 0, 0),
+                        clip: activeClip,
+                        fade: activeFade,
+                        soft: softEdge,
+                        opacity: localOpacity,
+                        srgb: srgbBlend,
+                        into: &instances,
+                        marks: &marks
+                    )
+                }
+            case let .radial(authoredInner, authoredOuter):
+                let inner = liveGradientTop ?? authoredInner
+                let outer = liveGradientBottom ?? authoredOuter
+                let uv = SIMD4<Float>(rectPx.z * 0.5, rectPx.w * 0.5, max(1e-3, rectPx.z * 0.5), max(1e-3, rectPx.w * 0.5))
+                emitStopSpans(
+                    stops: [GradientStop(inner, at: 0), GradientStop(outer, at: 1)],
+                    rect: rectPx,
+                    radii: radiiPx,
+                    uv: uv,
+                    clip: activeClip,
+                    fade: activeFade,
+                    soft: softEdge,
+                    opacity: localOpacity,
+                    srgb: srgbBlend,
+                    into: &instances,
+                    marks: &marks
+                )
+            }
+        }
+
+        let effBorderColor = liveBorderColor ?? presentedBorder ?? (borderGradSpec?.top ?? el.borderColor)
+        let springingBottom = paintStore.has(nid, Props.BORDER_BOTTOM)
+            && (paintStore.isAnimating(nid, Props.BORDER_BOTTOM) || paintStore.isAnimating(nid, Props.BORDER))
+        let topPremul = premulSIMD4(effBorderColor, opacity: localOpacity, srgb: srgbBlend)
+        let borderBottomColor: Color? = (bwPx > 0 && (borderGradSpec != nil || springingBottom))
+            ? (paintStore.get(nid, Props.BORDER_BOTTOM).map(Color.init) ?? borderGradSpec?.bottom ?? effBorderColor)
+            : nil
+        let borderBottomPremul: SIMD4<Float>? = borderBottomColor.flatMap { c in
+            let p = premulSIMD4(c, opacity: localOpacity, srgb: srgbBlend)
+            return (borderGradSpec != nil || p != topPremul) ? p : nil
+        }
+
+        let fillPaintedByGrad = radialGradSpec != nil || linearGradSpec != nil || el.gradient != nil
+        let hasSurface = el.surfacePayload != nil
+        let fillDrawnSeparately = fillPaintedByGrad || hasSurface
+        if let (surface, fit) = el.surfacePayload {
+            if hasSolidBg && !fillPaintedByGrad {
+                instances.append(RenderInstance(
+                    rect: rectPx, radii: shapeRadiiPx,
+                    fill: premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend), border: .zero,
+                    params: SIMD4<Float>(0, KIND_RECT, softEdge, 1), uv: .zero, clip: activeClip, fade: activeFade
+                ))
+                marks.append(0)
+            }
+            surfaceVideo.snapshot(surface, path: node.path)
+            let visible = rectPx.x < activeClip.z && rectPx.y < activeClip.w
+                && rectPx.x + rectPx.z > activeClip.x && rectPx.y + rectPx.w > activeClip.y
+            if visible {
+                surfaceVideo.pull(surface, at: now, wallTime: currentTime, waker: waker)
+                newSurfaces.append(SurfaceDraw(
+                    surface: surface.placed(el.surfacePlace), fit: fit, beforeInstance: UInt32(instances.count),
+                    rect: rectPx, radii: radiiPx, clip: activeClip, clipFade: activeFade, opacity: localOpacity
+                ))
+            } else {
+                surfaceVideo.unpulled(surface)
+            }
+        }
+        if let dash = el.dashedBorder, bwPx > 0 && (effBorderColor.a > 0.001 || (borderBottomColor?.a ?? 0) > 0.001) {
+            if hasSolidBg && !fillPaintedByGrad && !hasSurface {
+                instances.append(RenderInstance(
+                    rect: rectPx,
+                    radii: shapeRadiiPx,
+                    fill: premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend),
+                    border: .zero,
+                    params: SIMD4<Float>(0, KIND_RECT, softEdge, 1.0),
+                    uv: .zero,
+                    clip: activeClip,
+                    fade: activeFade
+                ))
+                marks.append(0)
+            }
+            instances.append(RenderInstance(
+                rect: rectPx,
+                radii: shapeRadiiPx,
+                fill: topPremul,
+                border: borderBottomPremul ?? topPremul,
+                params: SIMD4<Float>(bwPx, KIND_DASHED, softEdge, 1.0),
+                uv: SIMD4<Float>(max(1, dash.dash * scale), max(1, dash.gap * scale), dash.phase * scale, 0),
+                clip: activeClip,
+                fade: activeFade
+            ))
+            marks.append(0)
+        } else if let bottomPremul = borderBottomPremul, bwPx > 0 {
+            let bgPremul = fillPaintedByGrad || hasSurface ? .zero : premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend)
+            instances.append(RenderInstance(
+                rect: rectPx,
+                radii: shapeRadiiPx,
+                fill: bgPremul,
+                border: topPremul,
+                params: SIMD4<Float>(bwPx, KIND_GRADIENT, softEdge, 1.0),
+                uv: bottomPremul,
+                clip: activeClip,
+                fade: activeFade
+            ))
+            marks.append(0)
+        } else if (hasSolidBg && !fillDrawnSeparately) || (bwPx > 0 && effBorderColor.a > 0.001) {
+            let sidesVec: SIMD4<Float>
+            if let s = el.borderSides {
+                sidesVec = SIMD4<Float>(
+                    snapBorderWidthPx(s.top, scale: scale),
+                    snapBorderWidthPx(s.right, scale: scale),
+                    snapBorderWidthPx(s.bottom, scale: scale),
+                    snapBorderWidthPx(s.left, scale: scale)
+                )
+            } else {
+                sidesVec = .zero
+            }
+            let fill: SIMD4<Float>
+            if fillDrawnSeparately {
+                fill = .zero
+            } else if el.borderWidth == 0 && bwPx == 0 && sidesVec == .zero {
+                fill = plainFill(paintBg, opacity: localOpacity, srgb: srgbBlend)
+            } else {
+                fill = premulSIMD4(paintBg, opacity: localOpacity, srgb: srgbBlend)
+            }
+            var rectInst = RenderInstance(
+                rect: rectPx,
+                radii: shapeRadiiPx,
+                fill: fill,
+                border: bwPx > 0 ? topPremul : .zero,
+                params: SIMD4<Float>(bwPx, KIND_RECT, softEdge, 1.0),
+                uv: sidesVec,
+                clip: activeClip,
+                fade: activeFade
+            )
+            if (!hasSolidBg || fillDrawnSeparately) && bwPx > 0 && effBorderColor.a > 0.001 && sidesVec == .zero {
+                PaintBands.pushRing(into: &instances, marks: &marks, inst: rectInst)
+            } else {
+                if loopVisible, let spec = el.loopingSpec, case let .opacityCycle(curve) = spec.kind,
+                   spec.mode == .wrap, loopRuntime.tracks[nid]?.isActive(at: paintStore.nodeTime(nid)) == true,
+                   publishHitGeometry, instances.count == layerStartIdx,
+                   !parentInCache, !parentIsRotated, !needsLayer, !hasChildren,
+                   !parentScopeTurnPresent,
+                   let loopVal = loopOpacity, loopVal > 1e-6,
+                   bwPx == 0, sidesVec == .zero,
+                   el.isPlainCycleDecoration, let dt = curve.frameInterval(), dt.isFinite,
+                   curve.stops.allSatisfy({ $0.fraction.isFinite && $0.opacity.isFinite &&
+                       $0.opacity > 0.001 && $0.opacity <= 1 && paintBg.a * $0.opacity > 0.0005 }) {
+                    var ink = paintBg.simd4(srgb: srgbBlend)
+                    if srgbBlend {
+                        if paintBg.r == 1 { ink.x = 1 }
+                        if paintBg.g == 1 { ink.y = 1 }
+                        if paintBg.b == 1 { ink.z = 1 }
+                    }
+                    let cycleScale = localOpacity / loopVal
+                    let cycleOpacityScale = infoOpacity / loopVal
+                    rectInst.fill = SIMD4(ink.x * fill.w, ink.y * fill.w, ink.z * fill.w, fill.w)
+                    rectInst.params.w = localOpacity
+                    cyclePaint.record(node: nid, element: myElementIndex, path: node.path, index: instances.count,
+                                      rect: rectPx, ink: ink, scale: cycleScale, opacityScale: cycleOpacityScale,
+                                      curve: curve, interval: dt)
+                }
+                instances.append(rectInst)
+                marks.append(0)
+            }
+        }
+
+        // 5. Inset shadows
+        if !flatFocusWithinShadows {
+            for (sIdx, sh) in shadows.enumerated() where sh.inset {
+                let sp = sh.spread * scale
+                let shColor = (sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color
+                instances.append(RenderInstance(
+                    rect: rectPx,
+                    radii: radiiPx,
+                    fill: premulSIMD4(shColor, opacity: localOpacity, srgb: srgbBlend),
+                    border: .zero,
+                    params: SIMD4<Float>(sp, KIND_INSET, max(0, sh.blur * scale), 1.0),
+                    uv: SIMD4<Float>(sh.x * scale, sh.y * scale, 0, 0),
+                    clip: activeClip,
+                    fade: activeFade
+                ))
+                marks.append(0)
+            }
+        }
+
+        // 6. Effect slot (`El.effect`, `runtime/paint/slots.rs`)
+        if !effectEmitted, let eff = effectSpec {
+            let appliesOpacity = el._cold?.effectAppliesOpacity ?? false
+            let slotOpacity = localOpacity.clamped(to: 0...1)
+            if !appliesOpacity || slotOpacity > 0.001 {
+                let mark32 = UInt32(truncatingIfNeeded: eff.id)
+                let packedMark = SIMD4<Float>(
+                    Float(mark32 & 0xFFFF),
+                    Float((mark32 >> 16) & 0xFFFF),
+                    0,
+                    0
+                )
+                let effScale = scale * sc.x
+                let slotInst = RenderInstance(
+                    rect: rectPx,
+                    radii: radiiPx,
+                    fill: SIMD4<Float>(0, 0, 0, appliesOpacity ? slotOpacity : 1.0),
+                    border: packedMark,
+                    params: SIMD4<Float>(eff.wantsBackdrop ? 1.0 : 0.0, KIND_EFFECT, eff.bleed * effScale, effScale),
+                    uv: eff.data,
+                    clip: activeClip,
+                    fade: activeFade
+                )
+                if appliesOpacity || slotOpacity >= 1.0 {
+                    instances.append(slotInst)
+                    marks.append(mark32)
+                } else {
+                    var layerBegin = RenderInstance.beginLayer(
+                        bounds: rectPx,
+                        clip: activeClip,
+                        spec: LayerSpec(opacity: slotOpacity, blend: .sourceOver, blur: 0, clipRadius: 0)
+                    )
+                    layerBegin.fade = activeFade
+                    instances.append(layerBegin)
+                    marks.append(0)
+                    var innerSlot = slotInst
+                    innerSlot.clip = NO_CLIP
+                    innerSlot.fade = .zero
+                    instances.append(innerSlot)
+                    marks.append(mark32)
+                    instances.append(RenderInstance.endLayer())
+                    marks.append(0)
+                }
+            }
+        }
+    }
+
+    @inline(never)
+    private func paintHeaderImageAndPixels(
+        el: El<State>,
+        rectPx: SIMD4<Float>,
+        radiiPx: SIMD4<Float>,
+        activeClip: SIMD4<Float>,
+        activeFade: SIMD4<UInt32>,
+        visibleClipPt: MotionRect,
+        sc: Vec2,
+        scale: Float,
+        paintEffOpacity: Float,
+        localOpacity: Float,
+        canSnap: Bool,
+        inFlight: Bool,
+        now: Double,
+        instances: inout [RenderInstance],
+        marks: inout [UInt32],
+        imageFixups: inout [(index: Int, texelEdges: SIMD4<Float>, imgW: Float, imgH: Float)]
+    ) {
+        let imageFilterMode = el._cold?.imageFilter ?? .linear
+        let pixelsTintColor = el._cold?.pixelsTint
+        let pixelsWrapSpec = el._cold?.pixelsWrap
+        let imageFlagsBase: UInt32 = (imageFilterMode == .nearest ? IMAGE_FLAG_NEAREST : 0)
+            | (pixelsTintColor != nil ? IMAGE_FLAG_TINT : 0)
+        let imageFillColor: SIMD4<Float> = pixelsTintColor.map {
+            premulSIMD4($0, opacity: localOpacity, srgb: srgbBlend)
+        } ?? SIMD4<Float>(localOpacity, localOpacity, localOpacity, localOpacity)
+
+        if let img = el.imagePayload, img.width > 0 && img.height > 0 {
+            let region = imagePacker.insert(img)
+            let imageEdges = region.edges
+            let idx = instances.count
+            instances.append(RenderInstance(
+                rect: rectPx,
+                radii: radiiPx,
+                fill: imageFillColor,
+                border: .zero,
+                params: SIMD4<Float>(Float(region.page), KIND_IMAGE, Float(imageFlagsBase), 1.0),
+                uv: imageEdges,
+                clip: activeClip,
+                fade: activeFade
+            ))
+            marks.append(0)
+            imageFixups.append((idx, imageEdges, Float(img.width), Float(img.height)))
+        } else if let px = el.pixelsPayload {
+            let visible = paintEffOpacity * el.elPaintAlpha > 0.001 && visibleClipPt.width > 0 && visibleClipPt.height > 0
+            if let (region, sz) = placedPixels(px, at: now, visible: visible, box: rectPx,
+                                               fit: el.pixelsFitMode, place: el.surfacePlace) {
+                let imageEdges = region.edges
+                let drawRect: SIMD4<Float>
+                let drawUV: SIMD4<Float>
+                let drawBorder: SIMD4<Float>
+                let drawWrap: Float
+                let drawRadii: SIMD4<Float>
+                if let wrap = pixelsWrapSpec, wrap.rect.count >= 4 {
+                    drawRect = rectPx
+                    drawUV = imageEdges
+                    drawBorder = SIMD4<Float>(
+                        rectPx.x + wrap.rect[0] * sc.x * scale,
+                        rectPx.y + wrap.rect[1] * sc.y * scale,
+                        wrap.rect[2] * sc.x * scale,
+                        wrap.rect[3] * sc.y * scale
+                    )
+                    switch wrap.mode {
+                    case .extend: drawWrap = Float(IMAGE_WRAP_EXTEND)
+                    case .repeat: drawWrap = Float(IMAGE_WRAP_REPEAT)
+                    case .mirror: drawWrap = Float(IMAGE_WRAP_MIRROR)
+                    }
+                    drawRadii = radiiPx
+                } else {
+                    let avgSc = (sc.x + sc.y) * 0.5
+                    let pixelsSnapU: Float = (canSnap && !inFlight)
+                        ? (1.0 - abs(avgSc - 1.0) * 32.0).clamped(to: 0.0...1.0)
+                        : 0.0
+                    let fitted = Runtime.fittedPixelsGeometry(
+                        box: rectPx,
+                        uv: imageEdges,
+                        imageWidth: Float(sz.width),
+                        imageHeight: Float(sz.height),
+                        fit: el.pixelsFitMode,
+                        place: el.surfacePlace,
+                        pixelScale: scale,
+                        snapWeight: pixelsSnapU
+                    )
+                    drawRect = fitted.rect
+                    drawUV = fitted.uv
+                    drawBorder = drawUV == imageEdges ? .zero : imageEdges
+                    drawWrap = 1.0
+                    let maxR = min(drawRect.z, drawRect.w) * 0.5
+                    drawRadii = el.pixelsFitMode != nil
+                        ? SIMD4<Float>(min(radiiPx.x, maxR), min(radiiPx.y, maxR), min(radiiPx.z, maxR), min(radiiPx.w, maxR))
+                        : radiiPx
+                }
+                let idx = instances.count
+                instances.append(RenderInstance(
+                    rect: drawRect,
+                    radii: drawRadii,
+                    fill: imageFillColor,
+                    border: drawBorder,
+                    params: SIMD4<Float>(Float(region.page), KIND_IMAGE, Float(imageFlagsBase), drawWrap),
+                    uv: drawUV,
+                    clip: activeClip,
+                    fade: activeFade
+                ))
+                marks.append(0)
+                imageFixups.append((idx, drawUV, Float(sz.width), Float(sz.height)))
+            }
+        }
+    }
+
+    @inline(never)
+    private func paintHeaderIconAndTerminalGrid(
+        el: El<State>,
+        node: FlatNode,
+        nid: NodeId,
+        myElementIndex: Int,
+        effRect: MotionRect,
+        rectPx: SIMD4<Float>,
+        exactEdgesPx: SIMD4<Float>,
+        paintedEdges: SIMD4<Float>,
+        activeClip: SIMD4<Float>,
+        activeFade: SIMD4<UInt32>,
+        sc: Vec2,
+        scale: Float,
+        effBlur: Float,
+        localOpacity: Float,
+        pressTint: (color: Color?, frac: Float),
+        liveTextColor: Color?,
+        defaultForeground: Color,
+        inheritedSnap: PixelSnap.Inherit,
+        canSnap: Bool,
+        unscaled: Bool,
+        boxGliding: Bool,
+        inFlight: Bool,
+        nodeScaleMotion: PaintScaleMotion,
+        parentIsRotated: Bool,
+        parentInCache: Bool,
+        hasChildren: Bool,
+        publishHitGeometry: Bool,
+        loopVisible: Bool,
+        loopRotation: Float?,
+        lcdAvailable: Bool,
+        now: Double,
+        paintStore: AnimationStore,
+        motionRasterActive: Bool,
+        motionGlyphMasks: inout [SIMD3<Float>: Float],
+        instances: inout [RenderInstance],
+        marks: inout [UInt32],
+        glyphFixups: inout [GlyphUVFixup],
+        imageFixups: inout [(index: Int, texelEdges: SIMD4<Float>, imgW: Float, imgH: Float)],
+        usedLCD: inout Bool
+    ) {
+        func appendIcon(
+            _ entry: GlyphAtlas.Entry,
+            _ rect: SIMD4<Float>,
+            _ ink: SIMD4<Float>,
+            _ clip: SIMD4<Float>,
+            _ fade: SIMD4<UInt32>,
+            _ rotated: Bool,
+            _ turn: Float,
+            _ forceFiltered: Bool,
+            _ animatedRecord: (node: NodeId, icon: SVGIcon, pixelSize: Int, drawnSize: Float?, mirrored: Bool)?,
+            _ rotationRecord: (node: NodeId, element: Int, path: String, baseTurn: Float)?
+        ) {
+            guard entry.uv != .zero else { return }
+            let pixels = SIMD2(Float(entry.pixelSize.x), Float(entry.pixelSize.y))
+            let near: (Float) -> Bool = { abs($0 - $0.rounded()) < 1.0 / 512 }
+            let aligned = !rotated && !forceFiltered && abs(turn) < 1e-6 && near(rect.x) && near(rect.y)
+                && abs(rect.z - pixels.x) < 1.0 / 512 && abs(rect.w - pixels.y) < 1.0 / 512
+            var box = SIMD4(rect.x.rounded(), rect.y.rounded(), pixels.x, pixels.y)
+            var uv = entry.uv
+            if !aligned {
+                let texel = SIMD2(rect.z, rect.w) / pixels
+                let du = (uv.z - uv.x) / pixels.x, dv = (uv.w - uv.y) / pixels.y
+                box = rect + SIMD4(-texel.x, -texel.y, 2 * texel.x, 2 * texel.y)
+                uv += SIMD4(-du, -dv, du, dv)
+                if motionRasterActive { motionGlyphMasks[SIMD3(uv.x, uv.y, Float(entry.page))] = 0 }
+            }
+            let slotIndex = instances.count
+            glyphFixups.append((slotIndex, uv, box.z, box.w, entry.page, !aligned))
+            instances.append(RenderInstance(rect: box, radii: .zero, fill: ink, border: .zero,
+                                            params: SIMD4(turn, KIND_GLYPH, 0, 1), uv: uv, clip: clip, fade: fade))
+            marks.append(0)
+            if let rec = animatedRecord {
+                cyclePaint.recordIcon(
+                    node: rec.node,
+                    index: slotIndex,
+                    icon: rec.icon,
+                    pixelSize: rec.pixelSize,
+                    drawnSize: rec.drawnSize,
+                    origin: SIMD2<Float>(rect.x, rect.y),
+                    mirrored: rec.mirrored,
+                    aligned: aligned,
+                    rect: box
+                )
+            }
+            if let rot = rotationRecord {
+                cyclePaint.recordRotation(
+                    node: rot.node,
+                    element: rot.element,
+                    path: rot.path,
+                    index: slotIndex,
+                    baseTurn: rot.baseTurn,
+                    rect: box,
+                    uv: uv
+                )
+            }
+        }
+
+        if let (svg, iconSizePt) = el.iconPayload {
+            let iconPx = max(1, Int((iconSizePt * scale).rounded()))
+            let iconColor = applyPressColor(pressTint.color, to: liveTextColor ?? paintStore.get(nid, Props.TEXT_COLOR).map(Color.init) ?? el.textColor ?? defaultForeground, frac: pressTint.frac)
+            let iconKind = textSystem.iconKind(svg)
+            let hasRotLoop: Bool = {
+                guard let spec = el.loopingSpec else { return false }
+                switch spec.kind {
+                case .rotation, .rotationPaced: return true
+                default: return false
+                }
+            }()
+            if iconKind == .animatedMono, !reducedMotion {
+                let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
+                let rotated = parentIsRotated || abs(el.rotate) > 1e-4
+                let exactSide = min(effRect.width, effRect.height) * scale
+                let restingExact = canSnap && !rotated && nodeScaleMotion == .still && unscaled && !boxGliding && !inFlight
+                    && abs(exactSide - iconSizePt * scale) < 1.0 / 512.0
+                    && abs(paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation) < 1e-6
+                let canvas = restingExact && exactSide > 1e-4 ? max(1, Int(ceil(exactSide - 1.0 / 64.0))) : iconPx
+                let drawnSide: Float? = restingExact && exactSide > 1e-4 ? exactSide : nil
+                let pw = Float(canvas)
+                let ph = Float(canvas)
+                let ix: Float
+                let iy: Float
+                if restingExact && exactSide > 1e-4 {
+                    let rigidPx = inheritedSnap.rigidPixels(scale: scale)
+                    ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
+                    iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
+                } else {
+                    ix = rectPx.x + (rectPx.z - pw) * 0.5
+                    iy = rectPx.y + (rectPx.w - ph) * 0.5
+                }
+                if let anim = sampleAnimatedIcon(
+                    svg,
+                    nodeId: nid,
+                    pixelSize: canvas,
+                    drawnSize: drawnSide,
+                    origin: SIMD2<Float>(ix, iy),
+                    mirrored: node.mirroredInRtl,
+                    color: iconColor,
+                    opacity: localOpacity,
+                    at: now
+                ) {
+                    appendIcon(
+                        anim.entry,
+                        SIMD4(ix, iy, Float(anim.entry.pixelSize.x), Float(anim.entry.pixelSize.y)),
+                        col,
+                        activeClip,
+                        activeFade,
+                        rotated,
+                        0,
+                        false,
+                        anim.state == .finished ? nil : (nid, svg, canvas, drawnSide, node.mirroredInRtl),
+                        nil
+                    )
+                } else {
+                    let placed = textSystem.glyphAtlas.rasterizeIcon(
+                        svg,
+                        pixelSize: canvas,
+                        drawnSize: drawnSide,
+                        mirrored: node.mirroredInRtl
+                    )
+                    appendIcon(
+                        placed,
+                        SIMD4(ix, iy, Float(placed.pixelSize.x), Float(placed.pixelSize.y)),
+                        col,
+                        activeClip,
+                        activeFade,
+                        rotated,
+                        0,
+                        false,
+                        nil,
+                        nil
+                    )
+                }
+            } else if iconKind == .color,
+               let colorDecoded = textSystem.colorIcons.rasterize(
+                svg,
+                pixelSize: iconPx,
+                currentColor: iconColor,
+                oneColor: el.isIconOneColor ? iconColor : nil,
+                mirrored: node.mirroredInRtl
+            ), let baseMip = colorDecoded.mips.first {
+                if hasRotLoop && !reducedMotion {
+                    cyclePaint.noteMissed("a rotation on a colour icon")
+                }
+                let atlas = RGBA8Atlas(width: Int(baseMip.width), height: Int(baseMip.height), texels: [UInt8](baseMip.rgba))
+                let region = imagePacker.insert(atlas)
+                let imageEdges = region.edges
+                let pw = Float(baseMip.width)
+                let ph = Float(baseMip.height)
+                let ix = rectPx.x + (rectPx.z - pw) * 0.5
+                let iy = rectPx.y + (rectPx.w - ph) * 0.5
+                let idx = instances.count
+                instances.append(RenderInstance(
+                    rect: SIMD4<Float>(ix, iy, pw, ph),
+                    radii: .zero,
+                    fill: SIMD4<Float>(localOpacity, localOpacity, localOpacity, localOpacity),
+                    border: .zero,
+                    params: SIMD4<Float>(Float(region.page), KIND_IMAGE, 0, 1.0),
+                    uv: imageEdges,
+                    clip: activeClip,
+                    fade: activeFade
+                ))
+                marks.append(0)
+                imageFixups.append((idx, imageEdges, pw, ph))
+            } else {
+                let placed = textSystem.glyphAtlas.rasterizeIcon(
+                    svg,
+                    pixelSize: iconPx,
+                    mirrored: node.mirroredInRtl
+                )
+                let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
+                let pw = Float(placed.pixelSize.x)
+                let ph = Float(placed.pixelSize.y)
+                let rotated = parentIsRotated || abs(el.rotate) > 1e-4
+                let baseTurn = paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation
+                let rotating = hasRotLoop && !reducedMotion
+                    && loopRuntime.tracks[nid]?.isActive(at: paintStore.nodeTime(nid)) == true
+                let loopedTurn: Float = hasRotLoop ? (loopRotation ?? 0) : 0
+                let iconTurn = baseTurn + loopedTurn
+                let exactSide = min(effRect.width, effRect.height) * scale
+                let ix: Float, iy: Float
+                if canSnap, !rotated, !rotating, nodeScaleMotion == .still, unscaled, !boxGliding, !inFlight,
+                   abs(exactSide - iconSizePt * scale) < 1.0 / 512.0,
+                   abs(exactSide - pw) < 1.0 / 512.0, pw == ph,
+                   abs(iconTurn) < 1e-6 {
+                    let rigidPx = inheritedSnap.rigidPixels(scale: scale)
+                    ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
+                    iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
+                } else {
+                    ix = rectPx.x + (rectPx.z - pw) * 0.5
+                    iy = rectPx.y + (rectPx.w - ph) * 0.5
+                }
+                let rotInLayer = !hasChildren && (el.isolatedLayer || parentInCache || rotated || effBlur > 0.05 || el.backdropBlur > 0)
+                let rotEligible = publishHitGeometry && loopVisible && !hasChildren && !rotInLayer
+                    && !el.hasAuthoredHandlers && !el.isHit && !el.focusable && el.a11yHelp == nil
+                    && !paintStore.isAnimating(nid, Props.ICON_TURN)
+                var rotRecord: (node: NodeId, element: Int, path: String, baseTurn: Float)? = nil
+                if rotating {
+                    if rotEligible {
+                        rotRecord = (nid, myElementIndex, node.path, baseTurn)
+                    } else if rotInLayer {
+                        cyclePaint.noteMissed("a rotation in a layer")
+                    }
+                }
+                appendIcon(placed, SIMD4(ix, iy, pw, ph), col, activeClip, activeFade,
+                           rotated, iconTurn, rotating, nil, rotRecord)
+            }
+        }
+
+        if let grid = el.terminalGridPayload {
+            let ink = liveTextColor ?? paintStore.get(nid, Props.TEXT_COLOR).map(Color.init) ?? el.textColor ?? defaultForeground
+            let padding = SIMD4<Float>(el.layout.padding.left * sc.x * scale, el.layout.padding.top * sc.y * scale, 0, 0)
+            paintTerminalGridInstances(grid, snappedRect: paintedEdges + padding, exactRect: exactEdgesPx + padding,
+                                       clip: activeClip, fade: activeFade,
+                                       opacity: localOpacity, defaultColor: ink,
+                                       into: &instances, marks: &marks, glyphFixups: &glyphFixups, imageFixups: &imageFixups,
+                                       lcdAvailable: { lcdAvailable }, usedLCD: &usedLCD)
+        }
+    }
+
+    @inline(never)
+    private func paintHeaderFinishOutlineAndMarks(
+        el: El<State>,
+        nodeIndex: Int,
+        nodePath: String,
+        isExiting: Bool,
+        effInert: Bool,
+        effRect: MotionRect,
+        rectPx: SIMD4<Float>,
+        radiiPx: SIMD4<Float>,
+        activeClip: SIMD4<Float>,
+        activeFade: SIMD4<UInt32>,
+        scale: Float,
+        localOpacity: Float,
+        currentInheritedMark: UInt32,
+        markStartIdx: Int,
+        instances: inout [RenderInstance],
+        marks: inout [UInt32]
+    ) {
+        let outline = el.elOutline
+        let focusOverlay = outline != nil && !hasActiveTextLinks(el) ? resolvedFocusRingOverlay(
+            el: el,
+            snapIndex: nodeIndex,
+            snapPath: nodePath,
+            isExiting: isExiting,
+            effectiveInert: effInert,
+            isFocused: focusedPath == nodePath && !isExiting,
+            forceFocusRings: cxSettings.viewDefaults.forceFocusRings,
+            defaultRingOutline: cxSettings.viewDefaults.focusRing ?? Outline(width: 2.0, offset: el.focusRingOffset, color: Tok.accent(0, dark: systemDark)),
+            devRect: rectPx,
+            devRadii: radiiPx,
+            pxScale: scale
+        ) : nil
+        if let ol = outline, focusOverlay == nil, localOpacity > 0.0005 {
+            let avgScale = effRect.width > 0.001 ? (rectPx.z / (effRect.width * scale)) : 1.0
+            if let og = ShellSliceRenderHelpers.resolvedOutlineGeometry(
+                outline: ol,
+                devRect: rectPx,
+                devRadii: radiiPx,
+                pxScale: scale,
+                avgScale: avgScale
+            ) {
+                instances.append(RenderInstance(
+                    rect: og.rect,
+                    radii: og.radii,
+                    fill: .zero,
+                    border: premulSIMD4(ol.color, opacity: localOpacity, srgb: srgbBlend),
+                    params: SIMD4<Float>(og.widthPx, KIND_RECT, 0, 1.0),
+                    uv: .zero,
+                    clip: activeClip,
+                    fade: activeFade
+                ))
+                marks.append(0)
+            }
+        }
+        if currentInheritedMark != 0, markStartIdx < marks.count {
+            for mIdx in markStartIdx..<marks.count where marks[mIdx] == 0 {
+                marks[mIdx] = currentInheritedMark
+            }
+        }
+    }
+
+    private struct PaintHeaderGeomStyle {
+        var subtreeDynamic: Bool
+        var liveOpacity: Float?
+        var liveTextColor: Color?
+        var liveBorderColor: Color?
+        var liveShadowColor: Color?
+        var liveGradientTop: Color?
+        var liveGradientBottom: Color?
+        var liveTrim: Vec2?
+        var snapDisabled: Bool
+        var presentedBorder: Color?
+        var pinh: PresentedTransform
+        var inheritedSnap: PixelSnap.Inherit
+        var loopOffset: Vec2
+        var sc: Vec2
+        var anchor: Vec2
+        var anchorTo: Vec2
+        var hasOwnScale: Bool
+        var extraScrollY: Float
+        var nextChildTransform: PresentedTransform
+        var shifted: MotionRect
+        var effRect: MotionRect
+        var parentShift: Vec2
+        var nodeScaleMotion: PaintScaleMotion
+        var rasterScale: Float
+        var effInert: Bool
+        var hoverFrac: Float
+        var ownOpacity: Float
+        var effOpacity: Float
+        var effBlur: Float
+        var isContinuousCorners: Bool
+        var baseRadii: SIMD4<Float>
+        var radiiPt: SIMD4<Float>
+        var radiiPx: SIMD4<Float>
+        var visibleClipPt: MotionRect
+        var isExiting: Bool
+        var hovered: Bool
+        var pressed: Bool
+        var pressTint: (color: Color?, frac: Float)
+        var focused: Bool
+        var effBg: Color
+    }
+
+    private struct PaintHeaderLayerSetup {
+        var blurHole: Float?
+        var layerStartIdx: Int
+        var innerLayerStartIdx: Int
+        var outerLayerStarts: [Int]
+        var needsLayer: Bool
+        var paintEffOpacity: Float
+        var localOpacity: Float
+        var activeClip: SIMD4<Float>
+        var activeFade: SIMD4<UInt32>
+        var activeGlyphBaseFade: SIMD4<UInt32>
+        var nextChildClip: RenderClipState
+        var effectEmitted: Bool
+    }
+
+    @inline(never)
+    private func paintHeaderResolveGeometryAndStyle(
+        nodePtr: UnsafePointer<FlatNode>,
+        el: El<State>,
+        presented: Presented?,
+        loop: LoopSampleResult?,
+        parentClipRectPt: MotionRect,
+        snap: PixelSnap.Inherit,
+        stickyShift: inout Vec2,
+        inheritedInert: Bool,
+        groupHover: inout Float,
+        parentOpacity: Float,
+        inheritedTransform: PresentedTransform,
+        parentScaleMotion: PaintScaleMotion,
+        scale: Float,
+        now: Double,
+        hasSticky: Bool,
+        hasHolds: Bool,
+        hasAnimatedTracks: Bool,
+        hasGroupFades: Bool,
+        hasGroupOpacity: Bool,
+        needsInteractionPrepass: Bool,
+        canPress: Bool,
+        publishHitGeometry: Bool,
+        isExitingSlot: Bool,
+        paintLiveStore: AnimationStore,
+        paintStore: AnimationStore,
+        paintScene: Scene,
+        presentedById: FramePoseIndex,
+        paintMotion: PaintMotionTracks,
+        exitingIds: Set<NodeId>,
+        nodeHoverFracById: [NodeId: Float],
+        nodeOwnOpacityById: [NodeId: Float],
+        nodePressById: [NodeId: (color: Color?, frac: Float)],
+        hasLiveAnimatedIcon: () -> Bool,
+        anchorLookup: (String) -> FlatNode?,
+        resolveNodeHoverFrac: (UnsafePointer<FlatNode>, UnsafePointer<El<State>>, Bool) -> Float,
+        beforeSticky: inout [MotionRect?],
+        newPresentedRects: inout FrameGeometry<MotionRect>,
+        newPresentedScales: inout PresentedScales,
+        newRectSpringingById: inout [NodeId: Bool],
+        newSeenMatched: inout [String: MatchedSeenSnapshot]
+    ) -> PaintHeaderGeomStyle {
+        let node = nodePtr.pointee
+        let nid = node.nodeId
+        let subtreeDynamic = loop != nil || !el.liveBindings.isEmpty
+            || el.surfacePayload != nil
+            || el.runtimeExtra(RenderExtrasKey.effectSpec) != nil
+            || el.runtimeExtra("systemMaterial") != nil
+            || el.backdropBlur > 0
+            || hasLiveAnimatedIcon()
+
+        var liveOpacity: Float? = nil
+        var liveScale: Vec2? = nil
+        var liveBlur: Float? = nil
+        var liveOffset: Vec2? = nil
+        var liveFill: Color?
+        var liveTextColor: Color?
+        var liveBorderColor: Color?
+        var liveShadowColor: Color?
+        var liveGradientTop: Color?
+        var liveGradientBottom: Color?
+        var liveRect: MotionRect? = nil
+        var liveTrim: Vec2? = nil
+        let snapDisabled = snap.off || !el.isPixelSnapEnabled
+        for b in el.liveBindings {
+            let lnid = NodeId.hash("live:\(node.path):\(b.target)")
+            if b.target == .opacity, let v = paintLiveStore.get(lnid, Props.OPACITY) { liveOpacity = v }
+            else if b.target == .scale, let v = paintLiveStore.get(lnid, Props.SCALE) { liveScale = v }
+            else if b.target == .blur, let bl = paintLiveStore.get(lnid, Props.BLUR) { liveBlur = bl.radius }
+            else if b.target == .offset, let o = paintLiveStore.get(lnid, Props.OFFSET) { liveOffset = o }
+            else if b.target == .trim, let tr = paintLiveStore.get(lnid, Props.OFFSET) { liveTrim = tr }
+            else if b.target == .fill { liveFill = presentedLiveColor(lnid) }
+            else if b.target == .textColor { liveTextColor = presentedLiveColor(lnid) }
+            else if b.target == .borderColor { liveBorderColor = presentedLiveColor(lnid) }
+            else if b.target == .shadowColor { liveShadowColor = presentedLiveColor(lnid) }
+            else if b.target == .gradientTop { liveGradientTop = presentedLiveColor(lnid) }
+            else if b.target == .gradientBottom { liveGradientBottom = presentedLiveColor(lnid) }
+            else if b.target == .rect, let r = paintLiveStore.get(lnid, Props.RECT) {
+                // `El::live_rect` is in parent points (`el.rs:359`); offset into world space by parent's origin.
+                let parentOrigin = presented?.parent.flatMap {
+                    (snapDisabled ? paintScene.exactRect($0)?.origin : nil) ?? presentedById[$0]?.rect.origin
+                } ?? node.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].targetRect.origin : nil }
+                    ?? .zero
+                liveRect = MotionRect(
+                    left: parentOrigin.x + r.left,
+                    top: parentOrigin.y + r.top,
+                    right: parentOrigin.x + r.right,
+                    bottom: parentOrigin.y + r.bottom
+                )
+            }
+        }
+
+        let presentedBorder = presented?.border.map(Color.init)
+        let presentedRect = (snapDisabled ? paintScene.exactRect(nid) : nil) ?? presented?.rect
+        let baseRect = liveRect ?? presentedRect ?? node.targetRect
+        let pinh: PresentedTransform
+        var inheritedSnap = snap
+        inheritedSnap.grow(growthSnapOffsetY(for: node))
+        var anchorScaleMotion: PaintScaleMotion = .still
+        if let a = el.anchor, let anchorNode = anchorLookup(a.key) {
+            inheritedSnap.placeAtAnchor()
+            let anchorRect = newPresentedRects[anchorNode.path]
+                ?? presentedRectByPath[anchorNode.path]
+                ?? anchorNode.zoomedTargetRect
+            let anchorParentId = presentedById[anchorNode.nodeId]?.parent
+                ?? anchorNode.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].nodeId : nil }
+            let anchorParentPath: String? = anchorParentId.flatMap { (mountedNode($0) ?? exitingSnapshots[$0])?.path }
+            let anchorZoom: Float = anchorParentPath.flatMap {
+                newPresentedScales[$0]?.x
+                    ?? presentedScales[$0]?.x
+                    ?? anchorNode.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].inheritedScale : nil }
+            } ?? 1.0
+            pinh = AnchorLayoutHelper.anchoredPaintTransform(
+                anchor: a,
+                baseRect: liveRect ?? paintScene.world(nid) ?? baseRect,
+                ownElScale: el.scale,
+                hasScaleTrack: anchoredOverlayHasScaleTrack(el, nodeId: nid),
+                anchorDrawnRect: anchorRect,
+                anchorInheritedZoom: anchorZoom,
+                viewport: viewport
+            )
+            if (abs(pinh.scale.x - 1.0) > 1e-5 || abs(pinh.scale.y - 1.0) > 1e-5),
+               let aid = anchorParentId {
+                if let cached = newPresentedScales.motion(for: aid) {
+                    anchorScaleMotion = cached
+                } else if let prev = presentedScales.motion(for: aid) {
+                    anchorScaleMotion = prev
+                } else if paintStore.isAnimating(aid, Props.SCALE)
+                    || paintStore.isAnimating(aid, Props.UNIFORM_SCALE)
+                    || paintStore.isAnimating(aid, Props.PRESENCE)
+                    || paintStore.isAnimating(aid, Props.PRESS_SCALE) {
+                    anchorScaleMotion = .moving
+                }
+            }
+        } else {
+            pinh = (el.anchor == nil ? inheritedTransform : .identity)
+        }
+        let loopOffset = loop?.offset ?? .zero
+        let pressOff = el._cold?.pressOffset != nil ? pressOffsetValue(for: nid) : .zero
+        let lo = Vec2((liveOffset?.x ?? 0) + loopOffset.x + pressOff.x, (liveOffset?.y ?? 0) + loopOffset.y + pressOff.y)
+        let baseScale = presented?.scale ?? el.scale
+        let baseScNoPress = Vec2(baseScale.x * (loop?.scale ?? 1), baseScale.y * (loop?.scale ?? 1))
+        let ownScNoPress = liveScale.map { Vec2(baseScNoPress.x * max(0, $0.x), baseScNoPress.y * max(0, $0.y)) } ?? baseScNoPress
+        let pressSc = el.pressScaleFactor == nil ? 1 : pressScaleValue(for: nid)
+        let ownSc = Vec2(ownScNoPress.x * pressSc, ownScNoPress.y * pressSc)
+        let sc = Vec2(pinh.scale.x * ownSc.x, pinh.scale.y * ownSc.y)
+        let scNoPress = Vec2(pinh.scale.x * ownScNoPress.x, pinh.scale.y * ownScNoPress.y)
+        let norm = node.anchorAttachNorm ?? el.origin
+        let pivot = Vec2(baseRect.x + baseRect.width * norm.x, baseRect.y + baseRect.height * norm.y)
+        let ownDx = pinh.dx + lo.x
+        let ownDy = pinh.dy + lo.y
+        let centre = Vec2(pivot.x + ownDx, pivot.y + ownDy)
+        let centreTo = Vec2(
+            pinh.anchorTo.x + (centre.x - pinh.anchor.x) * pinh.scale.x,
+            pinh.anchorTo.y + (centre.y - pinh.anchor.y) * pinh.scale.y
+        )
+        let hasOwnScaleNoPress = abs(ownScNoPress.x - 1.0) > 1e-5 || abs(ownScNoPress.y - 1.0) > 1e-5
+        let hasOwnScale = hasOwnScaleNoPress || abs(ownSc.x - 1.0) > 1e-5 || abs(ownSc.y - 1.0) > 1e-5
+        let (anchor, anchorTo) = hasOwnScale ? (centre, centreTo) : (pinh.anchor, pinh.anchorTo)
+        let (anchorRest, anchorRestTo) = hasOwnScaleNoPress ? (centre, centreTo) : (pinh.anchor, pinh.anchorTo)
+        let extraScrollY = el.layout.scrollAxes.contains(.vertical) ? slice2State.scrollExtraYByPath[node.path] ?? 0 : 0
+        var nextChildTransform = PresentedTransform(
+            dx: ownDx,
+            dy: ownDy - extraScrollY,
+            anchor: anchor,
+            anchorTo: anchorTo,
+            scale: sc
+        )
+        let staticOffset = (presented?.rect == nil || liveRect != nil) ? el.offset : .zero
+        let shifted = baseRect.offsetBy(Vec2(ownDx + staticOffset.x, ownDy + staticOffset.y))
+        let restingRect: MotionRect
+        if abs(scNoPress.x - 1.0) > 1e-5 || abs(scNoPress.y - 1.0) > 1e-5 || anchorRest != anchorRestTo {
+            restingRect = MotionRect(
+                left: anchorRestTo.x + (shifted.left - anchorRest.x) * scNoPress.x,
+                top: anchorRestTo.y + (shifted.top - anchorRest.y) * scNoPress.y,
+                right: anchorRestTo.x + (shifted.right - anchorRest.x) * scNoPress.x,
+                bottom: anchorRestTo.y + (shifted.bottom - anchorRest.y) * scNoPress.y
+            )
+        } else {
+            restingRect = shifted
+        }
+        var effRect: MotionRect
+        if abs(sc.x - 1.0) > 1e-5 || abs(sc.y - 1.0) > 1e-5 || anchor != anchorTo {
+            effRect = MotionRect(
+                left: anchorTo.x + (shifted.left - anchor.x) * sc.x,
+                top: anchorTo.y + (shifted.top - anchor.y) * sc.y,
+                right: anchorTo.x + (shifted.right - anchor.x) * sc.x,
+                bottom: anchorTo.y + (shifted.bottom - anchor.y) * sc.y
+            )
+        } else {
+            effRect = shifted
+        }
+        let parentShift = stickyShift
+        if hasSticky {
+            if !isExitingSlot {
+                beforeSticky[node.index] = effRect
+            }
+            if el.anchor != nil && !node.isSticky {
+                stickyShift = .zero
+            } else if (node.isSticky || hasHolds) && nodeIndexById[nid] != nil {
+                let offset: Vec2 = paintStore.get(nid, Props.OFFSET) ?? .zero
+                let undo = Vec2(-(offset.x + lo.x) * pinh.scale.x, -(offset.y + lo.y) * pinh.scale.y)
+                let constraint = effRect.offsetBy(undo)
+                stickyShift = computeStickyShift(
+                    nodeIndex: node.index,
+                    parentStickyShift: parentShift,
+                    nodes: flatNodes,
+                    rectOf: { $0.nodeId == nid ? constraint : beforeSticky[$0.index] ?? $0.targetRect }
+                ).shift
+            }
+            if stickyShift != .zero {
+                effRect = effRect.offsetBy(stickyShift)
+                stuckShiftsByPath[node.path] = stickyShift
+            }
+        }
+        if el.pressScaleFactor != nil {
+            recordPressRestingHit(path: node.path, rect: restingRect.offsetBy(stickyShift), clip: parentClipRectPt, turn: el.rotate)
+        }
+        let ownScaleSpringMoving = paintMotion.unheldScale.contains(nid)
+        let ownLiveScaleMoving = el.liveBindings.contains { b in
+            b.target == .scale
+                && (paintLiveStore.isMoving(NodeId.hash("live:\(node.path):\(b.target)"), Props.SCALE) || isLinearTweenActive(b.source))
+        }
+        let effectiveParentScaleMotion = max(parentScaleMotion, anchorScaleMotion)
+        let nodeScaleMotion = textScaleMotion(
+            node: nid, local: ownSc.x, world: sc.x, inherited: effectiveParentScaleMotion,
+            live: el.liveBindings.contains(where: { $0.target == .scale }), anchored: el.anchor != nil,
+            animating: ownScaleSpringMoving || ownLiveScaleMoving, at: now)
+        let restScale = el.anchor != nil && effectiveParentScaleMotion == .still ? pinh.scale.x : pinh.stillScale
+        nextChildTransform.stillScale = nodeScaleMotion == .still ? sc.x : restScale
+        let rasterScale = nodeScaleMotion.raster(sc: sc.x, rest: restScale)
+        let effInert = inheritedInert || el.isInert
+        let hoverFrac = needsInteractionPrepass ? (nodeHoverFracById[nid] ?? 0) : withUnsafePointer(to: el) { elPtr in
+            resolveNodeHoverFrac(nodePtr, elPtr, effInert)
+        }
+        let ownOpacity: Float
+        if needsInteractionPrepass {
+            ownOpacity = nodeOwnOpacityById[nid] ?? 1
+        } else {
+            let groupFactor = hasGroupFades || node.paintTraits.contains(.groupOpacity)
+                ? resolveGroupOpacityFactor(nodeId: nid, group: el.groupOpacity, nodePath: node.path,
+                                            inheritedGroupFrac: groupHover, sampledRest: paintScene.get(nid, Props.GROUP_REST))
+                : 1
+            ownOpacity = ((liveOpacity ?? presented?.opacity ?? el.opacity) * groupFactor).clamped(to: 0...1)
+            if hasGroupOpacity && (el.isHoverGroup || el.hoverBg != nil || el.hoverGroupShare != nil) {
+                groupHover = hoverFrac
+            }
+        }
+        let effOpacity = (parentOpacity * ownOpacity).clamped(to: 0...1)
+        let effBlur = max(0, liveBlur ?? presented?.blur ?? el.blur)
+        let isContinuousCorners = (el.runtimeExtra(RenderExtrasKey.continuousCorners) as? Bool) ?? false
+        let baseRadii = SIMD4<Float>(
+            el.corners.topLeft,
+            el.corners.topRight,
+            el.corners.bottomRight,
+            el.corners.bottomLeft
+        )
+        let animR = presented?.corners
+        let radiiPt = (animR.map { r in
+            SIMD4<Float>(r.topLeft, r.topRight, r.bottomRight, r.bottomLeft)
+        } ?? baseRadii).withContinuousCorners(isContinuousCorners)
+        let radiiPx = radiiPt * scale
+
+        let visibleClipPt = intersectRects(parentClipRectPt, effRect)
+        newPresentedRects.record(effRect, at: node.index, path: node.path)
+        newPresentedScales.record(at: node.index, path: node.path, id: nid, scale: sc, motion: nodeScaleMotion)
+
+        let isExiting = exitingIds.contains(nid)
+        let parentSpringing = !newRectSpringingById.isEmpty && presented?.parent.flatMap { newRectSpringingById[$0] } == true
+        let ownSpatialMoving =
+            paintMotion.spatial.contains(nid) ||
+            (!el.layout.scrollAxes.isEmpty && scrollStore.isMoving(NodeId.hash("scroll:" + node.path), Props.SCROLL))
+        if !isExiting {
+            if parentSpringing || ownSpatialMoving { newRectSpringingById[nid] = true }
+        }
+        let flatFocusWithin = el.focusWithinFlat && !effInert && !isExiting && isFocusWithin(node.path)
+        let hovered = !flatFocusWithin && !isExiting && (hoverFrac > 0.0005 || (!effInert && matchesAuthoredKey(hoveredKey, node.key)))
+        let pressed = canPress && (isNodePressedVisually(path: node.path, effectiveInert: effInert || isExiting)
+            || (!effInert && !isExiting && pressedPath != node.path && pressedPointerInside && matchesAuthoredKey(pressedKey, node.key)))
+        let pressTint = nodePressById[nid] ?? (nil, 0.0)
+        let focused = (focusedPath == node.path) && !isExiting
+        let highlightActive = focused && (focusVisible || (el.focusHighlightColor != nil && hoveredHighlightActive))
+
+        // At rest the authored fill preserves exact saturated channel endpoints.
+        let animatedFill = presented?.fill.flatMap { fill in
+            (presented?.isExiting == true || (hasAnimatedTracks && paintStore.isAnimating(nid, Props.FILL))) ? Color(fill) : nil
+        }
+        var effBg = liveFill ?? animatedFill ?? el.background
+        if pressed, let pbg = el.pressBg {
+            effBg = blendColorOver(bottom: effBg, top: pbg, srgb: srgbBlend)
+        } else if !flatFocusWithin, let hbg = el.hoverBg {
+            let effectiveHover = hoverFrac > 0.0005 ? hoverFrac : (hovered ? 1.0 : 0.0)
+            if effectiveHover > 0.0005 {
+                effBg = blendColorOver(bottom: effBg, top: hbg.scaleAlpha(effectiveHover), srgb: srgbBlend)
+            }
+        }
+        if highlightActive, let activeFocusFill = el.focusFillColor ?? el.focusHighlightColor {
+            effBg = activeFocusFill
+        }
+
+        if publishHitGeometry, !isExiting, let fid = el.flightId {
+            newSeenMatched[fid] = MatchedSeenSnapshot(
+                id: nid, path: node.path, rect: effRect,
+                corners: animR ?? el.corners, fill: effBg.motionColor, opacity: effOpacity
+            )
+            matchedFlightRegistry.recordPrevious(flightId: fid, rect: effRect)
+        }
+
+        return PaintHeaderGeomStyle(
+            subtreeDynamic: subtreeDynamic,
+            liveOpacity: liveOpacity,
+            liveTextColor: liveTextColor,
+            liveBorderColor: liveBorderColor,
+            liveShadowColor: liveShadowColor,
+            liveGradientTop: liveGradientTop,
+            liveGradientBottom: liveGradientBottom,
+            liveTrim: liveTrim,
+            snapDisabled: snapDisabled,
+            presentedBorder: presentedBorder,
+            pinh: pinh,
+            inheritedSnap: inheritedSnap,
+            loopOffset: loopOffset,
+            sc: sc,
+            anchor: anchor,
+            anchorTo: anchorTo,
+            hasOwnScale: hasOwnScale,
+            extraScrollY: extraScrollY,
+            nextChildTransform: nextChildTransform,
+            shifted: shifted,
+            effRect: effRect,
+            parentShift: parentShift,
+            nodeScaleMotion: nodeScaleMotion,
+            rasterScale: rasterScale,
+            effInert: effInert,
+            hoverFrac: hoverFrac,
+            ownOpacity: ownOpacity,
+            effOpacity: effOpacity,
+            effBlur: effBlur,
+            isContinuousCorners: isContinuousCorners,
+            baseRadii: baseRadii,
+            radiiPt: radiiPt,
+            radiiPx: radiiPx,
+            visibleClipPt: visibleClipPt,
+            isExiting: isExiting,
+            hovered: hovered,
+            pressed: pressed,
+            pressTint: pressTint,
+            focused: focused,
+            effBg: effBg
+        )
+    }
+
+    @inline(never)
+    private func paintHeaderSetupLayersAndClips(
+        el: El<State>,
+        node: FlatNode,
+        nid: NodeId,
+        myElementIndex: Int,
+        parentClip: RenderClipState,
+        effRect: MotionRect,
+        rectPx: SIMD4<Float>,
+        radiiPx: SIMD4<Float>,
+        boundsClipPx: SIMD4<Float>,
+        visibleClipPt: MotionRect,
+        sc: Vec2,
+        scale: Float,
+        effOpacity: Float,
+        enclosingLayerOpacity: Float,
+        effBlur: Float,
+        effInert: Bool,
+        hairlineAlpha: Float,
+        clipMisses: Bool,
+        isLeaf: Bool,
+        hasChildren: Bool,
+        hasRaised: Bool,
+        isDissolveScope: Bool,
+        parentIsDissolve: Bool,
+        parentIsRotated: Bool,
+        reducedTransparency: Bool,
+        nodeScaleMotion: PaintScaleMotion,
+        nextChildTransform: PresentedTransform,
+        snap: PixelSnap.Inherit,
+        stickyShift: Vec2,
+        clipSpec: RenderClipSpec?,
+        effectSpec: RenderEffectSpec?,
+        linearGradSpec: RenderLinearGradientSpec?,
+        radialGradSpec: RenderRadialGradientSpec?,
+        borderGradSpec: RenderBorderGradientSpec?,
+        ownRound initialOwnRound: (rect: SIMD4<Float>, radii: SIMD4<Float>)?,
+        ownFadePx: SIMD4<Float>,
+        cutoutCirclesList: [(center: Vec2, inner: Float, outer: Float)],
+        hasCutout: Bool,
+        opacityNeedsLayer: Bool,
+        cacheEligible: Bool,
+        hasClipScope: Bool,
+        effBg: Color,
+        liveBorderColor: Color?,
+        presentedBorder: Color?,
+        editSingleLine: Bool,
+        initialRectClip: SIMD4<Float>,
+        initialMergedFadeWidth: SIMD4<Float>,
+        initialMergedFadeOrigin: SIMD4<Float>,
+        backdropBlurCount: inout Int,
+        frameFadeStops: inout SIMD2<Float>,
+        savedNodeStates: inout [NodeId: SavedRaisedNodeState],
+        instances: inout [RenderInstance],
+        marks: inout [UInt32]
+    ) -> PaintHeaderLayerSetup {
+        var rectClip = initialRectClip
+        var mergedFadeWidth = initialMergedFadeWidth
+        var mergedFadeOrigin = initialMergedFadeOrigin
+        var ownRound = initialOwnRound
+
+        let savedUnclippedClip = hasClipScope || !el.layout.scrollAxes.isEmpty
+            ? intersectClipRects(rectClip, boundsClipPx) : rectClip
+
+        var activeRounded = parentClip.roundedMask
+        trimCentralStrip(&activeRounded, clip: &rectClip)
+        if !cacheEligible {
+            trimCentralStrip(&ownRound, clip: &rectClip)
+        }
+
+        // 1. Backdrop blur (`KIND_BACKDROP_BLUR = 13`): emitted ahead of element's layer & shadows (`slots.rs` + `build.rs:654`).
+        // Follows `reducedTransparency` (`#2576`) and lifts the legacy 4-slot cap (`#1800`).
+        var blurHole: Float? = nil
+        if el.backdropBlur > 0, !reducedTransparency,
+           visibleClipPt.width > 0, visibleClipPt.height > 0,
+           effOpacity * el.elLayerOpacity * el.elPaintAlpha > 0.001 {
+            backdropBlurCount += 1
+            var blurClip = parentClip.clipPx
+            var roundRadii: SIMD4<Float>? = nil
+            if let (mask, roundR) = parentClip.roundedMask {
+                let cut = intersectClipRects(blurClip, mask)
+                if cut == mask {
+                    blurClip = mask
+                    roundRadii = roundR
+                } else {
+                    blurClip = cut
+                }
+            }
+            var blurInst = RenderInstance(
+                rect: rectPx,
+                radii: radiiPx,
+                fill: SIMD4<Float>(0, 0, 0, effOpacity * el.elLayerOpacity * el.elPaintAlpha),
+                border: .zero,
+                params: SIMD4<Float>(el.backdropBlur * sc.x * scale, KIND_BACKDROP_BLUR, 0, sc.x * scale),
+                uv: .zero,
+                clip: blurClip,
+                fade: parentClip.fade
+            )
+            if let roundR = roundRadii {
+                blurInst.roundClipCorners(roundR)
+            }
+            instances.append(blurInst)
+            marks.append(0)
+            blurHole = clampSignedCornerRadius(radiiPx, width: rectPx.z, height: rectPx.w)
+        }
+
+        let layerStartIdx = instances.count
+        var innerLayerStartIdx = layerStartIdx
+        var outerLayerStarts: [Int] = []
+
+        var scopeFadeWidth = mergedFadeWidth
+        var scopeFadeOrigin = mergedFadeOrigin
+        var scopeBaseFade: SIMD4<UInt32> = (scopeFadeWidth != .zero || parentClip.fade != .zero)
+            ? packFade(width: scopeFadeWidth, origin: scopeFadeOrigin, clip: rectClip)
+            : .zero
+
+        // Outer split 1: preserve a rectangular cut through a rounded corner without recentering corners (`build.rs:661-670`).
+        if let (mask, _) = activeRounded ?? ownRound, intersectClipRects(rectClip, mask) != mask {
+            outerLayerStarts.append(instances.count)
+            var marker = RenderInstance.beginLayer(
+                bounds: rectPx,
+                clip: rectClip,
+                spec: LayerSpec(opacity: 1.0, blend: .sourceOver, blur: 0, clipRadius: 0)
+            )
+            marker.fade = scopeBaseFade
+            instances.append(marker)
+            marks.append(0)
+            rectClip = NO_CLIP
+            scopeFadeWidth = .zero
+            scopeFadeOrigin = NO_CLIP
+            scopeBaseFade = .zero
+        }
+
+        // Outer split 2: nested distinct rounded masks consume ancestor on an outer layer (`build.rs:671-681`).
+        if let anc = activeRounded, let own = ownRound, (anc.rect != own.rect || anc.radii != own.radii) {
+            outerLayerStarts.append(instances.count)
+            var marker = RenderInstance.beginLayer(
+                bounds: rectPx,
+                clip: anc.rect,
+                spec: LayerSpec(opacity: 1.0, blend: .sourceOver, blur: 0, clipRadius: 0)
+            )
+            marker.fade = packFade(width: scopeFadeWidth, origin: scopeFadeOrigin, clip: anc.rect)
+            marker.roundClipCorners(anc.radii)
+            instances.append(marker)
+            marks.append(0)
+            activeRounded = nil
+            rectClip = NO_CLIP
+            scopeFadeWidth = .zero
+            scopeFadeOrigin = NO_CLIP
+            scopeBaseFade = .zero
+        }
+
+        if let own = ownRound {
+            activeRounded = own
+        }
+        if let (mask, _) = activeRounded {
+            rectClip = intersectClipRects(rectClip, mask)
+            scopeBaseFade = scopeFadeWidth != .zero
+                ? packFade(width: scopeFadeWidth, origin: scopeFadeOrigin, clip: rectClip)
+                : .zero
+        }
+
+        // Live/truncated text clear of rounded corners can skip isolation and the rounded corner SDF (`build.rs:701-705`).
+        var glyphsClear = false
+        if let (mask, roundR) = activeRounded,
+           ((el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.advanceInRun != nil),
+           (el.liveText != nil || el.isTruncateFadeEnabled)
+        {
+            let textLeft = effRect.x + el.layout.padding.left * sc.x
+            let textTop = effRect.y + el.layout.padding.top * sc.y
+            let boxW = max(0, effRect.width - (el.layout.padding.left + el.layout.padding.right) * sc.x) * scale
+            let boxH = max(0, effRect.height - (el.layout.padding.top + el.layout.padding.bottom) * sc.y) * scale
+            let textClipRect = intersectClipRects(rectClip, SIMD4<Float>(textLeft * scale, textTop * scale, textLeft * scale + boxW, textTop * scale + boxH))
+            glyphsClear = insideRounded(textClipRect, mask: mask, radii: roundR)
+        }
+
+        let ownPaintsCount = paintHeaderOwnPaintsCount(
+            el: el,
+            effBg: effBg,
+            liveBorderColor: liveBorderColor,
+            presentedBorder: presentedBorder,
+            borderGradSpec: borderGradSpec,
+            radialGradSpec: radialGradSpec,
+            linearGradSpec: linearGradSpec
+        )
+        let fadeNeedsLayer = effOpacity > 0.001
+            && scopeFadeWidth != .zero
+            && inFade(boundsClipPx, clip: rectClip, width: scopeFadeWidth, origin: scopeFadeOrigin)
+            && (ownPaintsCount >= 2 || (ownPaintsCount == 1 && hasChildren))
+        let roundedTextNeedsLayer = activeRounded != nil && (
+            editSingleLine
+            || (((el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.advanceInRun != nil)
+                && (el.liveText != nil || el.isTruncateFadeEnabled)
+                && !glyphsClear)
+        )
+
+        let layerOp = el.elLayerOpacity
+        let paintEffOpacity = (effOpacity * layerOp).clamped(to: 0...1)
+        let layerOpacityNeedsLayer = paintEffOpacity > 0.001 && paintEffOpacity < 0.999 && layerOp < 0.999 && (hasChildren || ownPaintsCount >= 2)
+        let needsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer
+
+        var nextChildClip: RenderClipState
+        if needsLayer {
+            // Inner draws clip tightly to boundsPx inside layer; layer composite applies rounded/feathered mask!
+            nextChildClip = RenderClipState(rectPt: visibleClipPt, clipPx: NO_CLIP, fadeWidth: .zero, fadeOrigin: NO_CLIP, fade: .zero, roundedMask: nil)
+        } else if hasClipScope {
+            var childClip = rectClip
+            if ownRound != nil && (el.layout.clipOverflow || (clipSpec?.clipRect ?? false)) {
+                childClip = intersectClipRects(childClip, boundsClipPx)
+            }
+            nextChildClip = RenderClipState(
+                rectPt: visibleClipPt,
+                clipPx: childClip,
+                fadeWidth: scopeFadeWidth,
+                fadeOrigin: scopeFadeOrigin,
+                fade: scopeBaseFade,
+                roundedMask: activeRounded
+            )
+        } else {
+            nextChildClip = RenderClipState(
+                rectPt: visibleClipPt,
+                clipPx: rectClip,
+                fadeWidth: scopeFadeWidth,
+                fadeOrigin: scopeFadeOrigin,
+                fade: scopeBaseFade,
+                roundedMask: activeRounded
+            )
+        }
+
+        var withoutScrollWidth = parentClip.withoutScrollWidth
+        var withoutScrollOrigin = parentClip.withoutScrollOrigin
+        if needsLayer || !outerLayerStarts.isEmpty {
+            withoutScrollWidth = .zero
+            withoutScrollOrigin = NO_CLIP
+        } else if ownFadePx != .zero {
+            inheritFade(width: &withoutScrollWidth, origin: &withoutScrollOrigin, rect: boundsClipPx, own: ownFadePx)
+        }
+        nextChildClip.viewportApplies = parentClip.viewportApplies && !needsLayer
+
+        // Keep the outer fade on a sticky edge, including explicit clips between the
+        // viewport and its header. Scroll ramps apply to content inside the viewport.
+        let axes = el.layout.scrollAxes
+        if !axes.isEmpty {
+            nextChildClip.clipPx = intersectClipRects(nextChildClip.clipPx, boundsClipPx)
+            for slot in 0..<4 where axes.contains(slot == 0 || slot == 2 ? .horizontal : .vertical) {
+                withoutScrollWidth[slot] = nextChildClip.fadeWidth[slot]
+                withoutScrollOrigin[slot] = nextChildClip.fadeOrigin[slot]
+            }
+            if let ramp = node.ownScrollFade {
+                var widths = ramp.widths * SIMD4<Float>(sc.x, sc.y, sc.x, sc.y) * scale
+                let offset = ramp.packedOffsets ?? .zero
+                let origin = boundsClipPx + SIMD4<Float>(-abs(widths.x), -abs(widths.y), abs(widths.z), abs(widths.w)) * offset
+                let startStops = el.scrollFadeStyle.stops
+                let endStops = el.scrollFadeStyle.end?.stops ?? startStops
+                if let s = startStops, !s.isEmpty {
+                    if frameFadeStops == .zero { frameFadeStops = packFadeStops(s) }
+                    if abs(widths.x) > 0 { widths.x = STOP_FADE_BIAS + abs(widths.x) }
+                    if abs(widths.y) > 0 { widths.y = STOP_FADE_BIAS + abs(widths.y) }
+                }
+                if let s = endStops, !s.isEmpty {
+                    if frameFadeStops == .zero { frameFadeStops = packFadeStops(s) }
+                    if abs(widths.z) > 0 { widths.z = STOP_FADE_BIAS + abs(widths.z) }
+                    if abs(widths.w) > 0 { widths.w = STOP_FADE_BIAS + abs(widths.w) }
+                }
+                inheritFade(width: &nextChildClip.fadeWidth, origin: &nextChildClip.fadeOrigin, rect: origin, own: widths)
+                inheritFade(width: &mergedFadeWidth, origin: &mergedFadeOrigin, rect: origin, own: widths)
+            }
+            nextChildClip.fade = packFade(width: nextChildClip.fadeWidth, origin: nextChildClip.fadeOrigin, clip: nextChildClip.clipPx)
+        }
+        nextChildClip.withoutScrollWidth = withoutScrollWidth
+        nextChildClip.withoutScrollOrigin = withoutScrollOrigin
+
+        let scopeRoundFade: SIMD4<UInt32>
+        if !needsLayer, let (mask, roundR) = activeRounded {
+            scopeRoundFade = SIMD4<UInt32>(scopeBaseFade.x, scopeBaseFade.y, scopeBaseFade.z, packClipRadii(clip: mask, radii: roundR))
+        } else {
+            scopeRoundFade = scopeBaseFade
+        }
+        let activeClip = needsLayer ? NO_CLIP : rectClip
+        let activeFade = needsLayer ? SIMD4<UInt32>.zero : scopeRoundFade
+        let activeGlyphBaseFade = (needsLayer || glyphsClear) ? (needsLayer ? SIMD4<UInt32>.zero : scopeBaseFade) : scopeRoundFade
+        let rawLocalOpacity = needsLayer ? 1.0 : paintEffOpacity
+        let localOpacity = (rawLocalOpacity * el.elPaintAlpha * hairlineAlpha).clamped(to: 0...1)
+
+        let turnPivot = SIMD2(rectPx.x + rectPx.z * el.origin.x, rectPx.y + rectPx.w * el.origin.y)
+        if hasRaised && !isLeaf {
+            savedNodeStates[node.nodeId] = SavedRaisedNodeState(
+                childSnap: snap,
+                stickyShift: stickyShift,
+                elementIndex: myElementIndex,
+                visibleClipPt: visibleClipPt,
+                unclippedClipPx: savedUnclippedClip,
+                unclippedFadeWidth: mergedFadeWidth,
+                unclippedFadeOrigin: mergedFadeOrigin,
+                unclippedFade: packFade(width: mergedFadeWidth, origin: mergedFadeOrigin, clip: savedUnclippedClip),
+                withoutScrollWidth: withoutScrollWidth,
+                withoutScrollOrigin: withoutScrollOrigin,
+                effOpacity: effOpacity,
+                enclosingLayerOpacity: enclosingLayerOpacity,
+                nextInert: effInert,
+                nextChildTransform: nextChildTransform,
+                childIsRotated: parentIsRotated || abs(el.rotate) > 1e-4,
+                isDissolveScope: isDissolveScope,
+                scaleMotionRaw: nodeScaleMotion.rawValue,
+                rectPx: rectPx,
+                boundsClipPx: boundsClipPx,
+                ownClipRadiiPx: ownRound?.radii,
+                rotate: el.rotate,
+                turnPivot: turnPivot,
+                outerTurnClip: parentClip.clipPx
+            )
+        }
+
+        // 1b. Self-fading backdrop effect slot (`b171244f2`, `layers.rs:419-442` + `slots.rs::push_backdrop_effect`):
+        let ownLayerIsNonOpacity = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4
+            || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer
+        var effectEmitted = false
+        if !ownLayerIsNonOpacity,
+           let eff = effectSpec,
+           eff.wantsBackdrop,
+           el._cold?.effectAppliesOpacity == true {
+            effectEmitted = true
+            let slotOpacity = (paintEffOpacity * el.elPaintAlpha * hairlineAlpha).clamped(to: 0...1)
+            let effectBleedPt = eff.bleed * max(sc.x, sc.y)
+            let effectVisible = !clipMisses && (
+                (visibleClipPt.width > 0 && visibleClipPt.height > 0)
+                || (effectBleedPt > 0
+                    && effRect.right + effectBleedPt >= parentClip.rectPt.x
+                    && effRect.x - effectBleedPt <= parentClip.rectPt.right
+                    && effRect.bottom + effectBleedPt >= parentClip.rectPt.y
+                    && effRect.y - effectBleedPt <= parentClip.rectPt.bottom)
+            )
+            if effectVisible && effOpacity > 0.001 && slotOpacity > 0.001 {
+                let mark32 = UInt32(truncatingIfNeeded: eff.id)
+                let packedMark = SIMD4<Float>(
+                    Float(mark32 & 0xFFFF),
+                    Float((mark32 >> 16) & 0xFFFF),
+                    0,
+                    0
+                )
+                let effScale = scale * sc.x
+                var slotInst = RenderInstance(
+                    rect: rectPx,
+                    radii: radiiPx,
+                    fill: SIMD4<Float>(0, 0, 0, slotOpacity),
+                    border: packedMark,
+                    params: SIMD4<Float>(1.0, KIND_EFFECT, eff.bleed * effScale, effScale),
+                    uv: eff.data,
+                    clip: rectClip,
+                    fade: scopeBaseFade
+                )
+                if let (_, roundR) = activeRounded {
+                    slotInst.roundClipCorners(roundR)
+                }
+                instances.append(slotInst)
+                marks.append(mark32)
+                if blurHole == nil {
+                    blurHole = clampSignedCornerRadius(radiiPx, width: rectPx.z, height: rectPx.w)
+                }
+            }
+        }
+
+        if needsLayer {
+            var layerFade = scopeBaseFade
+            if let (_, roundR) = activeRounded {
+                layerFade = SIMD4<UInt32>(layerFade.x, layerFade.y, layerFade.z, packClipRadii(clip: rectClip, radii: roundR))
+            }
+            var allHoles: [(cx: Float, cy: Float, inner: Float, outer: Float)] = []
+            if let hole = clipSpec?.cutoutCircle {
+                let f = max(1.0, hole.feather * scale)
+                let r = max(0, hole.radius * scale)
+                allHoles.append(((effRect.x + hole.cx) * scale, (effRect.y + hole.cy) * scale, r, r + f))
+            }
+            for hole in cutoutCirclesList {
+                let innerPx = max(0, hole.inner * scale)
+                let outerPx = max(innerPx + 1.0, hole.outer * scale)
+                allHoles.append(((effRect.x + hole.center.x) * scale, (effRect.y + hole.center.y) * scale, innerPx, outerPx))
+            }
+            // Extra cutout circles nest outside `scopeInst` so each circular hole cuts the composited subtree.
+            if allHoles.count > 1 {
+                for extraHole in allHoles.dropFirst() {
+                    outerLayerStarts.append(instances.count)
+                    var holeInst = RenderInstance.beginLayer(
+                        bounds: rectPx,
+                        clip: rectClip,
+                        spec: LayerSpec(opacity: 1.0, blend: .sourceOver, blur: 0, clipRadius: 0)
+                    )
+                    holeInst.radii = SIMD4<Float>(extraHole.cx, extraHole.cy, extraHole.inner, extraHole.outer)
+                    instances.append(holeInst)
+                    marks.append(0)
+                }
+            }
+            var scopeInst = RenderInstance.beginLayer(
+                bounds: rectPx,
+                clip: allHoles.count > 1 ? NO_CLIP : rectClip,
+                spec: LayerSpec(opacity: paintEffOpacity, blend: isDissolveScope ? .plusLighter : .sourceOver, blur: effBlur * scale, clipRadius: 0)
+            )
+            scopeInst.fade = layerFade
+            if let firstHole = allHoles.first {
+                scopeInst.radii = SIMD4<Float>(firstHole.cx, firstHole.cy, firstHole.inner, firstHole.outer)
+            }
+            if abs(el.rotate) > 1e-4 {
+                scopeInst = scopeInst.turned(
+                    angle: el.rotate,
+                    pivot: turnPivot
+                )
+            }
+            innerLayerStartIdx = instances.count
+            instances.append(scopeInst)
+            marks.append(0)
+        }
+
+        return PaintHeaderLayerSetup(
+            blurHole: blurHole,
+            layerStartIdx: layerStartIdx,
+            innerLayerStartIdx: innerLayerStartIdx,
+            outerLayerStarts: outerLayerStarts,
+            needsLayer: needsLayer,
+            paintEffOpacity: paintEffOpacity,
+            localOpacity: localOpacity,
+            activeClip: activeClip,
+            activeFade: activeFade,
+            activeGlyphBaseFade: activeGlyphBaseFade,
+            nextChildClip: nextChildClip,
+            effectEmitted: effectEmitted
+        )
     }
 }

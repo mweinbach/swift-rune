@@ -981,7 +981,9 @@ extension Runtime {
         setSystemReducedTransparency(Rune.systemReducedTransparency())
         setSystemLanguages(Rune.systemLanguages())
         setSystemTextScale(Rune.systemTextScale())
+        let blinkChanged = refreshSystemCaretBlink()
         return a11yChanged
+            || blinkChanged
             || prevRT != cxSettings.systemReducedTransparency
             || prevLang != cxSettings.systemLanguages
             || prevScale != cxSettings.systemTextScale

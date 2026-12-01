@@ -1246,9 +1246,10 @@ final class RetainedLayoutCoordinator {
                     content.include(childBox, style: child.contentStyle, content: placed.layout.contentSize)
                 }
                 let localRect = trailingOverrideRects[index] ?? MotionRect.fromXYWH(box.location.x, box.location.y, box.size.width, box.size.height)
+                let localSize = trailingOverrideRects[index].map { Vec2($0.width, $0.height) } ?? Vec2(box.size.width, box.size.height)
                 let layout = ComputedLayout(
                     localRect: localRect,
-                    localSize: Vec2(localRect.width, localRect.height), contentSize: content.size
+                    localSize: localSize, contentSize: content.size
                 )
                 let result = LayoutEngine.ResultNode(layout: layout, children: children)
                 if let cache = capture {

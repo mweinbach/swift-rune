@@ -60,6 +60,8 @@ internal enum AppRuntimeConfigurer {
             _ = runtime.setDisplayRenderingInfo(info)
         }
         runtime.poll = app.pollHook
+        runtime.onKeyCapture = app.onKeyCaptureHook
+        runtime.onPopupMenu = app.onPopupMenuHook
         runtime.onFocus = app.onFocusHook
         runtime.onModifiers = app.onModifiersHook
         runtime.onVisibility = app.onVisibilityHook

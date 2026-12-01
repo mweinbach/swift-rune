@@ -418,7 +418,17 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
     init(window: OpaquePointer, runtime: Runtime<State>, renderer: PortableGLRenderer?, cpuBoot: WindowsCPUWindow?,
          app: App<State>, handle: WindowHandle, wake: Win32Wake, parsed: ToolingArgs,
          limits: ((Float, Float), (Float, Float)?)) throws {
-        windowFrame = DesktopWindowFrame(limits: limits)
+        let frame = DesktopWindowFrame(limits: limits)
+        windowFrame = frame
+        if WindowPlacementPolicy.shouldCenterOnCreate(
+            centered: app.creationPlacement == .centered,
+            optionsPosition: app.windowOptionsValue.position,
+            logicalPosition: app.placementConfig.logicalPosition,
+            hasPlaceRequest: false,
+            reopenPosition: nil
+        ) {
+            frame.centerBeforeShow(window: window)
+        }
         nativeTrace = try NativeWindowTrace(args: parsed, recordsDrawables: false)
         followAppearance = parsed.darkOverride == nil && app.dark == nil
         forceReducedMotion = parsed.reducedMotion
@@ -1198,6 +1208,7 @@ public enum Win32App {
             rt.recordEvents = false
             rt.urlOpener.headless = false
             rt.readSystemContrastSettings()
+            _ = rt.refreshSystemCaretBlink()
             rt.setSystemAccent(preferences.accent)
             rt.doubleClickInterval = preferences.doubleClickInterval
             rt.playgroundHost = app.playgroundHost

@@ -238,6 +238,61 @@ struct Sync3086AppCenteredAndGpuComputeTests {
         )
     }
 
+    @Test("AppRuntimeConfigurer and HeadlessRunner wire onKeyCapture and onPopupMenu from App into Runtime")
+    func hostWiringPropagatesKeyCaptureAndPopupMenu() throws {
+        struct S {
+            var capturedKey = false
+            var sawPopup = false
+        }
+        let app = App<S>(title: "host-wiring", size: Vec2(200, 100), state: S()) { s, _ in
+            el().size(200, 100).children([
+                text(s.capturedKey ? "captured" : "idle").key("status"),
+            ])
+        }
+        .onKeyCapture { s, ev, _ in
+            if ev.key == .escape {
+                s.capturedKey = true
+                return true
+            }
+            return false
+        }
+        .onPopupMenu { s, _, _ in
+            s.sawPopup = true
+        }
+
+        // AppRuntimeConfigurer.configure (multi-window AppWindowSpec path) copies both hooks.
+        let rt = Runtime<S>(state: S(), viewport: Vec2(200, 100), pixelScale: 1) { _, _ in el() }
+        #expect(rt.onKeyCapture == nil)
+        #expect(rt.onPopupMenu == nil)
+        AppRuntimeConfigurer.configure(app: app, into: rt)
+        #expect(rt.onKeyCapture != nil)
+        #expect(rt.onPopupMenu != nil)
+        var s = S()
+        var tx = Tx()
+        #expect(rt.onKeyCapture?(&s, KeyEvent(key: .escape), &tx) == true)
+        #expect(s.capturedKey)
+        rt.onPopupMenu?(
+            &s,
+            PopupMenuRequest(
+                menu: PopupMenu(entries: []),
+                anchor: .point(0, 0),
+                point: PointerPress(window: .zero, local: .zero, elementSize: .zero)
+            ),
+            &tx
+        )
+        #expect(s.sawPopup)
+
+        // HeadlessRunner.run wires onKeyCapture so scripted keys reach the capture hook.
+        var args = ToolingArgs()
+        args.forceCPU = true
+        args.scriptArg = #"[{"type":"key","name":"Escape"}]"#
+        let output = try HeadlessRunner.run(app, args: args)
+        let tree = try JSONSerialization.jsonObject(with: output.treeJSON) as? [String: Any]
+        let els = tree?["elements"] as? [[String: Any]] ?? []
+        let status = els.first(where: { ($0["key"] as? String) == "status" })?["text"] as? String
+        #expect(status == "captured")
+    }
+
     // MARK: - 2. GPU Compute Uniform Alignment & Metal Indirect Compute + Blit Pipeline (#2995, #2990, #2991)
 
     private struct ComputeParams {
