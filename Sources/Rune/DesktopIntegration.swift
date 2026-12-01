@@ -4444,6 +4444,190 @@ public enum OverlayPlacement: Sendable, Equatable {
     }
 }
 
+/// Logical or physical size specification for initial window placement calculations (`window/placement.rs`, `#3055`).
+public enum WindowSizeSpec: Sendable, Equatable {
+    case logical(Double, Double)
+    case physical(UInt32, UInt32)
+
+    public func toPhysical(scale: Double) -> (UInt32, UInt32) {
+        let s = (scale > 0 && scale.isFinite) ? scale : 1.0
+        switch self {
+        case let .logical(w, h):
+            let pw = UInt32(max(0.0, (w * s).rounded()))
+            let ph = UInt32(max(0.0, (h * s).rounded()))
+            return (pw, ph)
+        case let .physical(w, h):
+            return (w, h)
+        }
+    }
+}
+
+/// Declarative initial window placement mode (`window/placement.rs`, `#3055`).
+///
+/// Named `WindowCreationPlacement` (not top-level `Placement`) to avoid conflicting with
+/// `RuneKit.Placement` when targets import both `Rune` and `RuneKit`.
+public enum WindowCreationPlacement: Sendable, Equatable {
+    case automatic
+    /// Center the window on its display's usable work area at creation without a post-show jump
+    /// (`App::centered`, `WindowSpec::centered`, `#3055`).
+    case centered
+    case physical(Int32, Int32)
+    case logical(Double, Double)
+    case restored(WindowPlacement)
+}
+
+/// Per-app initial placement / logical-position / centering configuration matching
+/// `crates/rune/src/window/placement.rs::AppPlacement` (`#3055`).
+public struct AppWindowPlacementConfig: Sendable, Equatable {
+    public var physicalPosition: (Int32, Int32)?
+    public var logicalPosition: (Double, Double)?
+    public var initialPlacement: WindowPlacement?
+    public var centered: Bool
+
+    public init(
+        physicalPosition: (Int32, Int32)? = nil,
+        logicalPosition: (Double, Double)? = nil,
+        initialPlacement: WindowPlacement? = nil,
+        centered: Bool = false
+    ) {
+        self.physicalPosition = physicalPosition
+        self.logicalPosition = logicalPosition
+        self.initialPlacement = initialPlacement
+        self.centered = centered
+    }
+
+    public static func == (lhs: AppWindowPlacementConfig, rhs: AppWindowPlacementConfig) -> Bool {
+        lhs.physicalPosition?.0 == rhs.physicalPosition?.0
+            && lhs.physicalPosition?.1 == rhs.physicalPosition?.1
+            && lhs.logicalPosition?.0 == rhs.logicalPosition?.0
+            && lhs.logicalPosition?.1 == rhs.logicalPosition?.1
+            && lhs.initialPlacement == rhs.initialPlacement
+            && lhs.centered == rhs.centered
+    }
+
+    /// Requests jump-free centered window creation, clearing prior explicit positions (`App::centered`).
+    public mutating func setCentered() {
+        physicalPosition = nil
+        logicalPosition = nil
+        centered = true
+    }
+
+    /// Sets an explicit logical position, superseding physical position and `centered` (`App::logical_position`).
+    public mutating func setLogicalPosition(_ position: (Double, Double)) {
+        physicalPosition = nil
+        logicalPosition = position
+        centered = false
+    }
+
+    /// Sets a restored `WindowPlacement`, superseding logical position and `centered` (`App::window_placement`).
+    public mutating func setWindowPlacement(_ placement: WindowPlacement) {
+        logicalPosition = nil
+        initialPlacement = placement
+        centered = false
+    }
+
+    /// Applies a `WindowOptions` position override: only an explicit physical position clears
+    /// prior `logicalPosition` and `centered` (`AppPlacement::override_from_options`).
+    public mutating func overrideFromOptions(position: (Int32, Int32)?) {
+        if let position {
+            physicalPosition = position
+            logicalPosition = nil
+            centered = false
+        }
+    }
+
+    /// Active declarative creation placement derived from this configuration.
+    public var creationPlacement: WindowCreationPlacement {
+        if centered { return .centered }
+        if let pos = physicalPosition { return .physical(pos.0, pos.1) }
+        if let pos = logicalPosition { return .logical(pos.0, pos.1) }
+        if let restored = initialPlacement { return .restored(restored) }
+        return .automatic
+    }
+}
+
+/// Shared initial window centering policy (`crates/rune/src/window/placement.rs`, `#3055`).
+public enum WindowPlacementPolicy {
+    /// Whether native window creation should center the window on its screen before first show
+    /// (`window/placement.rs::should_center_on_create`, `#3055`).
+    public static func shouldCenterOnCreate(
+        centered: Bool,
+        optionsPosition: (Int32, Int32)?,
+        logicalPosition: (Double, Double)?,
+        hasPlaceRequest: Bool,
+        reopenPosition: (Int32, Int32)?
+    ) -> Bool {
+        centered
+            && optionsPosition == nil
+            && logicalPosition == nil
+            && !hasPlaceRequest
+            && reopenPosition == nil
+    }
+
+    /// Computes the centered physical position `(x, y)` for a window's requested `innerSize` and
+    /// min/max bounds inside `(workOrigin, workSize)` at `scale`, using Rune's shared
+    /// `WindowFrame.target` centering rule (horizontally centered, a quarter of the spare height
+    /// above, clamped to the work area) (`window/placement.rs::centered_physical_position`, `#3055`).
+    public static func centeredPhysicalPosition(
+        innerSize: WindowSizeSpec?,
+        minInnerSize: WindowSizeSpec? = nil,
+        maxInnerSize: WindowSizeSpec? = nil,
+        workOrigin: (Int32, Int32),
+        workSize: (UInt32, UInt32),
+        scale: Double
+    ) -> (Int32, Int32) {
+        let s = (scale > 0 && scale.isFinite) ? scale : 1.0
+        var size: (UInt32, UInt32) = innerSize?.toPhysical(scale: s) ?? (800, 600)
+        if let maxSpec = maxInnerSize {
+            let maxPx = maxSpec.toPhysical(scale: s)
+            size.0 = min(size.0, maxPx.0)
+            size.1 = min(size.1, maxPx.1)
+        }
+        if let minSpec = minInnerSize {
+            let minPx = minSpec.toPhysical(scale: s)
+            size.0 = max(size.0, minPx.0)
+            size.1 = max(size.1, minPx.1)
+        }
+        let visible: [Float] = [
+            Float(workOrigin.0),
+            Float(workOrigin.1),
+            Float(workSize.0),
+            Float(workSize.1),
+        ]
+        let current: [Float] = [visible[0], visible[1], Float(size.0), Float(size.1)]
+        let rect = WindowFrame.target(
+            current: current,
+            outer: nil,
+            center: true,
+            visible: visible,
+            anchor: .topLeft
+        )
+        return (Int32(rect[0].rounded()), Int32(rect[1].rounded()))
+    }
+}
+
+/// Tracks one-shot first-fit centering when `fitContentHeight` is paired with `centered()`
+/// (`runtime/window_requests.rs::FitWindow`, `#3055`).
+public struct FirstFitCenteringState: Sendable, Equatable {
+    private var centerOnFirstFit: Bool = false
+
+    public init(centerOnFirstFit: Bool = false) {
+        self.centerOnFirstFit = centerOnFirstFit
+    }
+
+    public mutating func setCenterOnFirstFit(_ on: Bool) {
+        centerOnFirstFit = on
+    }
+
+    /// Consumes and returns the pending first-fit centering flag so at most the first content-fit
+    /// commit carries `center: true` and later resizes follow `ResizeAnchor`.
+    public mutating func takeCenterOnFirstFit() -> Bool {
+        let value = centerOnFirstFit
+        centerOnFirstFit = false
+        return value
+    }
+}
+
 public enum OverlayKeyPolicy: Sendable, Equatable {
     case nonActivating
     case activating

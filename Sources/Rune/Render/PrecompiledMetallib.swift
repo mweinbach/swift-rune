@@ -107,6 +107,8 @@ public enum PrecompiledMetallib {
             ShaderEntry(name: "layer_blur", source: RenderShaders.layerBlurMSL, requiredFunction: "layer_blur_vs"),
             ShaderEntry(name: "backdrop_blur", source: RenderShaders.backdropBlurMSL, requiredFunction: "backdrop_blur_vs"),
             ShaderEntry(name: "backdrop_composite", source: RenderShaders.backdropCompositeMSL, requiredFunction: "backdrop_composite_vs"),
+            ShaderEntry(name: "damage_clear", source: RenderShaders.damageClearMSL, requiredFunction: "damage_clear_vs"),
+            ShaderEntry(name: "damage_blit", source: RenderShaders.damageBlitMSL, requiredFunction: "damage_blit_vs"),
             ShaderEntry(name: "video", source: SurfaceRenderer.mslSource, requiredFunction: "video_vs"),
             ShaderEntry(name: "legacy_rune", source: MetalRenderer.mslSource, requiredFunction: "rune_vertex"),
         ]

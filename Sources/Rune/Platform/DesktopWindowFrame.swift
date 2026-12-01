@@ -33,6 +33,17 @@ final class DesktopWindowFrame {
         #endif
     }
 
+    /// Positions a hidden/unmapped native window centered in its display's work area before first
+    /// reveal so both GPU and CPU-first windows open centered without a jump (`#3055`).
+    func centerBeforeShow(window: OpaquePointer) {
+        guard let origin = targetOrigin(for: nil, center: true, of: window) else { return }
+        #if os(Windows)
+        rune_win_place_frame(window, 1, origin.0, origin.1, 0, 0, 0)
+        #else
+        rune_linux_set_position(window, origin.0, origin.1)
+        #endif
+    }
+
     func resized<State>(_ viewport: Vec2, scale: Float, runtime: Runtime<State>) {
         guard viewport.x > 0, viewport.y > 0 else { return }
         let previous = runtime.cxSettings.zoomState

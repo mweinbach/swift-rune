@@ -166,6 +166,8 @@ public final class RuneOverlayMetalView<State>: NSView {
     var onNeedsResyncGeometry: ((_ width: Float, _ height: Float, _ scale: Float) -> Void)?
     var onWindowOrigin: ((MacOSWindowOrigin?) -> Void)?
     private var originWatch: MacOSWindowOriginWatch?
+    public private(set) var presentedOnce: Bool = false
+    internal var frameDamage = FrameDamage()
     var onFailure: ((_ message: String) -> Void)?
     weak var pointerState: OverlayPointerState?
     var onRegionsUpdated: (([MotionRect]) -> Void)?
@@ -263,6 +265,7 @@ public final class RuneOverlayMetalView<State>: NSView {
         let h = Float(max(1, bounds.height))
         metalLayer.contentsScale = CGFloat(scale)
         metalLayer.drawableSize = CGSize(width: CGFloat(w * scale), height: CGFloat(h * scale))
+        frameDamage.reset()
         onNeedsResyncGeometry?(w, h, scale)
     }
 
@@ -292,9 +295,19 @@ public final class RuneOverlayMetalView<State>: NSView {
         }
     }
 
-    /// Shrinks `CAMetalLayer.drawableSize` to 1×1 while hidden so Core Animation frees full-size drawables (`#2687`).
+    /// Shrinks `CAMetalLayer.drawableSize` to 1×1 while hidden so Core Animation frees full-size drawables (`#2687`),
+    /// and resets retained loop-only damage state (`#3081`).
     public func shrinkDrawableForHide() {
         metalLayer.drawableSize = CGSize(width: 1, height: 1)
+        presentedOnce = false
+        frameDamage.reset()
+        renderer?.releaseDamageRetained()
+    }
+
+    /// Resets surface damage & first-surface-frame tracking when the overlay is hidden or occluded (`#3081`).
+    public func resetDamageForSurfaceChange() {
+        presentedOnce = false
+        frameDamage.reset()
     }
 
     public func nowSeconds() -> Double {
@@ -363,8 +376,10 @@ public final class RuneOverlayMetalView<State>: NSView {
             }
             if submitted {
                 submittedFrames &+= 1
+                presentedOnce = true
                 if saveFrame { settledFrame = candidate }
             }
+            _ = renderer.damageDrawn()
         }
         if visible {
             onAfterFrame?(self)
@@ -767,6 +782,7 @@ public final class RuneOverlayMacOSHost<State> {
         carryOut(presence.step(.hide(fadeSeconds: fadeSeconds)))
         if !presence.isOrdered {
             stopFrameLoop()
+            metalView?.resetDamageForSurfaceChange()
             if releaseWhenHidden {
                 releasePanel()
             } else if HiddenDrawableState.shouldShrinkOverlay(drawing: false, releaseNow: false),

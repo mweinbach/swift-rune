@@ -249,7 +249,8 @@ public enum GpuFallbackChain {
         }
     }
 
-    private static func samePci(_ a: String, _ b: String) -> Bool {
+    /// Case-insensitive non-empty PCI bus-ID comparison shared across adapter selection & fallback (`same_pci`, `#29ffe62bb`).
+    public static func samePci(_ a: String, _ b: String) -> Bool {
         !a.isEmpty && a.caseInsensitiveCompare(b) == .orderedSame
     }
 

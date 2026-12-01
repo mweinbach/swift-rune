@@ -75,7 +75,7 @@ public final class OffscreenGPURenderer {
         } catch MetalRenderer.RendererError.metalUnavailable {
             throw OffscreenRenderError.unavailable("No Metal device is available for frame capture")
         }
-        deviceKey = DeviceKey(rawValue: metal.device.registryID)
+        deviceKey = metal.deviceKey
         adapter = DisplayGpuAdapter(backend: .metal, device: metal.device.name)
         adapter.reportIfRequested()
         #elseif canImport(CRuneOffscreenGL)

@@ -228,6 +228,18 @@ public struct WindowPlacement: Equatable, Sendable {
         )
     }
 
+    /// Computes a centered frame rect `[x, y, width, height]` inside `workArea` (falling back to
+    /// `display`) using Rune's shared `WindowFrame.target` centering rule (`#3055`).
+    public func centeredFrame(
+        outerSize: (Float, Float),
+        anchor: ResizeAnchor = .topLeft
+    ) -> [Float]? {
+        guard let area = workArea ?? display, area.1.0 > 0, area.1.1 > 0 else { return nil }
+        let visible: [Float] = [Float(area.0.0), Float(area.0.1), Float(area.1.0), Float(area.1.1)]
+        let current: [Float] = [visible[0], visible[1], outerSize.0, outerSize.1]
+        return WindowFrame.target(current: current, outer: nil, center: true, visible: visible, anchor: anchor)
+    }
+
     public static func == (lhs: WindowPlacement, rhs: WindowPlacement) -> Bool {
         lhs.position == rhs.position &&
             lhs.contentPosition == rhs.contentPosition &&
@@ -774,15 +786,31 @@ internal final class WindowHandleExtensionStore: @unchecked Sendable {
     }
 
     func unbind(handle: WindowHandle) {
-        lock.withLock {
-            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return }
+        let dropped: (
+            (@Sendable () -> DisplayInfo?)?,
+            (@Sendable () -> Double?)?,
+            (@Sendable () -> Void)?,
+            (@Sendable (WindowHandleExtendedRequest) -> Void)?,
+            [WindowHandleExtendedRequest]
+        )? = lock.withLock {
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return nil }
+            let old = (
+                entry.displayProvider,
+                entry.scaleProvider,
+                entry.hideNowHandler,
+                entry.extendedDispatch,
+                entry.queuedExtended
+            )
             entry.displayProvider = nil
             entry.scaleProvider = nil
             entry.hideNowHandler = nil
             entry.extendedDispatch = nil
             entry.startupActivationToken = nil
             entry.queuedExtended.removeAll()
+            return old
         }
+        // Drop callbacks/requests strictly outside the lock (`window/handle.rs`, `#c341bcab6`).
+        _ = dropped
     }
 
     func takeStartupToken(for handle: WindowHandle) -> String? {
@@ -830,6 +858,103 @@ internal final class WindowHandleExtensionStore: @unchecked Sendable {
         }
         handler?()
         handle.hide()
+    }
+}
+
+/// Shared parser for `RUNE_KEYBOARD_DISPATCH` and `RUNE_POINTER_DISPATCH` environment overrides
+/// (`window/keyboard_dispatch.rs::parse_immediate_or_batched`, `#c341bcab6`).
+public enum DispatchPolicyParser {
+    /// Returns `true` for immediate overrides (`immediate`/`1`/`true`/`yes`/`on`),
+    /// `false` for batched overrides (`batched`/`0`/`false`/`no`/`off`), or `nil` if unrecognized.
+    public static func parseImmediateOrBatched(_ raw: String) -> Bool? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch trimmed {
+        case "immediate", "1", "true", "yes", "on":
+            return true
+        case "batched", "0", "false", "no", "off":
+            return false
+        default:
+            return nil
+        }
+    }
+}
+
+extension KeyboardDispatch {
+    public static func parseEnv(_ raw: String) -> KeyboardDispatch? {
+        DispatchPolicyParser.parseImmediateOrBatched(raw).map { $0 ? .immediate : .batched }
+    }
+}
+
+extension PointerDispatch {
+    public static func parseEnv(_ raw: String) -> PointerDispatch? {
+        DispatchPolicyParser.parseImmediateOrBatched(raw).map { $0 ? .immediate : .batched }
+    }
+}
+
+/// Generic overlay request queue deduplicating `UpdateQueue`, `AfterHiddenQueue`, and `TokenQueue`
+/// (`overlay/requests.rs::Queue<F>`, `#c341bcab6`).
+///
+/// Once `.closed`, `push(_:)` returns the rejected item to the caller so closures are dropped or
+/// answered strictly outside the mutex.
+public enum OverlayRequestQueue<Element> {
+    case open([Element])
+    case closed
+
+    public init() {
+        self = .open([])
+    }
+
+    /// Queues `item` while open, or returns it back when closed so the caller drops it outside the lock.
+    @discardableResult
+    public mutating func push(_ item: Element) -> Element? {
+        switch self {
+        case .open(var pending):
+            pending.append(item)
+            self = .open(pending)
+            return nil
+        case .closed:
+            return item
+        }
+    }
+
+    /// Takes every queued item while keeping the queue open (or empty when closed).
+    public mutating func take() -> [Element] {
+        switch self {
+        case .open(let pending):
+            self = .open([])
+            return pending
+        case .closed:
+            return []
+        }
+    }
+
+    /// Transitions to `.closed` and returns every previously queued item to drop outside the lock.
+    public mutating func close() -> [Element] {
+        let old = self
+        self = .closed
+        switch old {
+        case .open(let pending): return pending
+        case .closed: return []
+        }
+    }
+
+    public var isEmpty: Bool {
+        switch self {
+        case .open(let pending): return pending.isEmpty
+        case .closed: return true
+        }
+    }
+
+    public var isClosed: Bool {
+        if case .closed = self { return true }
+        return false
+    }
+
+    public var count: Int {
+        switch self {
+        case .open(let pending): return pending.count
+        case .closed: return 0
+        }
     }
 }
 

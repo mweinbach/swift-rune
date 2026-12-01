@@ -228,6 +228,8 @@ public final class MacOSDisplayLinkDriver: NSObject {
     // Keep one real target available without drawing, then stop on the next unused pulse.
     private var awaitingInput = false
     private var idleTarget: Double?
+    private var idleFiredAt: Double?
+    private var hwPeriodSeconds: Double = 1.0 / 60.0
     private var fallbackTimer: Timer?
     private var deadlineTimer: Timer?
     private var screenObserver: NSObjectProtocol?
@@ -325,11 +327,29 @@ public final class MacOSDisplayLinkDriver: NSObject {
         if awaitingInput {
             awaitingInput = false
             if paced, let idleTarget {
-                pacer.enqueueTick(target: idleTarget)
-                deadline = Self.retryTime(for: idleTarget, lastPresent: pacer.lastPresent, lastTarget: pacer.lastTarget,
-                                          now: now, period: pacer.framePeriod)
+                let fresh = idleFiredAt.map { firedAt in
+                    DisplayLinkConstants.tickIsFresh(
+                        tickAge: max(0.0, now - firedAt),
+                        hwPeriod: hwPeriodSeconds,
+                        wasCoasting: true
+                    )
+                } ?? true
+                if fresh {
+                    pacer.enqueueTick(target: idleTarget)
+                    if !DisplayLinkPacer.permits(
+                        lastPresent: pacer.lastPresent,
+                        lastTarget: pacer.lastTarget,
+                        target: idleTarget,
+                        now: now,
+                        period: pacer.framePeriod
+                    ) {
+                        deadline = Self.retryTime(for: idleTarget, lastPresent: pacer.lastPresent, lastTarget: pacer.lastTarget,
+                                                  now: now, period: pacer.framePeriod)
+                    }
+                }
             }
             idleTarget = nil
+            idleFiredAt = nil
             cancelDeadline()
         }
         earlyTickDeadline = nil
@@ -464,6 +484,7 @@ public final class MacOSDisplayLinkDriver: NSObject {
             ProcessInfo.processInfo.isLowPowerModeEnabled
         let advertised = screen?.maximumFramesPerSecond ?? 0
         let nativeRate = advertised > 0 ? Double(advertised) : 60.0
+        hwPeriodSeconds = 1.0 / max(1.0, nativeRate)
         var cap = lowPowerCap ? min(60.0, nativeRate) : nativeRate
         switch thermalState {
         case .serious: cap = min(cap, 60.0)
@@ -498,6 +519,7 @@ public final class MacOSDisplayLinkDriver: NSObject {
     private func stopDisplayLink() {
         awaitingInput = false
         idleTarget = nil
+        idleFiredAt = nil
         cancelPreparedFrame()
         tickRetry?.cancel()
         tickRetry = nil
@@ -518,6 +540,7 @@ public final class MacOSDisplayLinkDriver: NSObject {
         if afterPacedFrame && displayLink != nil {
             awaitingInput = true
             idleTarget = nil
+            idleFiredAt = nil
         } else {
             stopDisplayLink()
         }
@@ -538,10 +561,14 @@ public final class MacOSDisplayLinkDriver: NSObject {
     }
 
     /// Saves a fresh pulse for the next input and retires the link if it goes unused.
-    func handleIdleTick(target: Double) -> Bool {
+    func handleIdleTick(target: Double, firedAt: Double = CACurrentMediaTime()) -> Bool {
         guard awaitingInput else { return false }
-        if idleTarget == nil { idleTarget = target }
-        else { stopDisplayLink() }
+        if idleTarget == nil {
+            idleTarget = target
+            idleFiredAt = firedAt
+        } else {
+            stopDisplayLink()
+        }
         return true
     }
 
@@ -554,14 +581,17 @@ public final class MacOSDisplayLinkDriver: NSObject {
         }
         let period = sender.targetTimestamp - sender.timestamp
         if period.isFinite && period > 0 {
+            hwPeriodSeconds = period
             pacer.framePeriod = lowPowerCap ? max(period, 1.0 / 60) : period
         }
         tickRetry?.cancel()
         tickRetry = nil
         let target = sender.targetTimestamp
-        if handleIdleTick(target: target) { return }
+        if handleIdleTick(target: target, firedAt: nowForEnv) { return }
         let now = CACurrentMediaTime()
-        if let retryAt = Self.retryTime(for: target, lastPresent: pacer.lastPresent, lastTarget: pacer.lastTarget,
+        if !DisplayLinkPacer.permits(lastPresent: pacer.lastPresent, lastTarget: pacer.lastTarget,
+                                     target: target, now: now, period: pacer.framePeriod),
+           let retryAt = Self.retryTime(for: target, lastPresent: pacer.lastPresent, lastTarget: pacer.lastTarget,
                                         now: now, period: pacer.framePeriod) {
             if preparation.canStart(at: now, submissionAfter: retryAt) {
                 earlyTickDeadline = retryAt

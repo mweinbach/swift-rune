@@ -190,6 +190,8 @@ public enum LayerPoolSource: Sendable, Equatable {
 
 public enum LayerPlannerConstants {
     public static let warmCapacity: Int = 64
+    /// Layer target dimensions are rounded up to whole 64-pixel buckets (`render/layers/plan.rs::BUCKET`, `#3072`).
+    public static let bucket: UInt32 = 64
     public static let bpp: UInt64 = 8
     public static let spareBytes: UInt64 = UInt64(LayerPoolLimits.spareBudgetBytes)
 
@@ -228,12 +230,27 @@ public enum LayerPlannerConstants {
     public static func bucketOf(_ bounds: SIMD4<Float>) -> (bucket: SIMD2<UInt32>, width: UInt32, height: UInt32) {
         // A huge world-space cache can be clipped to a small visible layer. Saturate
         // at the largest representable 64-pixel bucket until the planner clips it.
-        let largestBucket = Double(UInt32.max - 63)
+        let largestBucket = Double(UInt32.max - (Self.bucket - 1))
         let w = UInt32(min(Double(max(0, bounds.z)), largestBucket))
         let h = UInt32(min(Double(max(0, bounds.w)), largestBucket))
-        let bw = ((w + 63) / 64) * 64
-        let bh = ((h + 63) / 64) * 64
+        let bw = ((w + Self.bucket - 1) / Self.bucket) * Self.bucket
+        let bh = ((h + Self.bucket - 1) / Self.bucket) * Self.bucket
         return (SIMD2<UInt32>(bw, bh), w, h)
+    }
+
+    /// Whether a target of `size` fits a layer drawing `width`×`height` (`bucket`), used alike
+    /// when keeping a slot's target, handing one to a later layer, and claiming a parked spare
+    /// (`render/layers/plan.rs::size_fits`, `#3072`).
+    public static func sizeFits(
+        size: SIMD2<UInt32>,
+        width: UInt32,
+        height: UInt32,
+        bucket: SIMD2<UInt32>
+    ) -> Bool {
+        size.x >= width && size.y >= height && (
+            size == bucket ||
+            UInt64(size.x) * UInt64(size.y) <= 2 * UInt64(max(width, Self.bucket)) * UInt64(max(height, Self.bucket))
+        )
     }
 
     /// Hides the layers `open` still holds when a frame's instances end, and every layer opened after
@@ -537,13 +554,12 @@ public struct LayerPlanner: @unchecked Sendable {
 
             dispositions[index] = .render(rect: bounds, cache: cache)
             let fits: Bool = if let source = slots[index] {
-                {
-                    let size = pools.held(source).size
-                    return size.x >= b.width && size.y >= b.height && (
-                        size == b.bucket ||
-                        UInt64(size.x) * UInt64(size.y) <= 2 * UInt64(b.width) * UInt64(b.height)
-                    )
-                }()
+                LayerPlannerConstants.sizeFits(
+                    size: pools.held(source).size,
+                    width: b.width,
+                    height: b.height,
+                    bucket: b.bucket
+                )
             } else {
                 false
             }
@@ -551,9 +567,12 @@ public struct LayerPlanner: @unchecked Sendable {
             if !fits {
                 parkSlot(index, pools: pools)
                 let spareAt = parked.position(pools: pools) { t in
-                    let size = t.size
-                    return size.x >= b.width && size.y >= b.height &&
-                        UInt64(size.x) * UInt64(size.y) <= 2 * UInt64(max(b.width, 64)) * UInt64(max(b.height, 64))
+                    LayerPlannerConstants.sizeFits(
+                        size: t.size,
+                        width: b.width,
+                        height: b.height,
+                        bucket: b.bucket
+                    )
                 }
                 if let at = spareAt {
                     slots[index] = parked.swapRemove(at)

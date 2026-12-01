@@ -17,12 +17,138 @@ public enum PrewarmSlotState: Sendable, Equatable {
     case done
 }
 
+/// Generation-tracked queue of `prewarmGpuWith` callbacks (`crates/rune/src/render/prewarm.rs::Prepared`, `#2991`).
+///
+/// Each waiting closure runs on its own thread once the current prewarm generation produces a
+/// `GpuHandle`. Starting a new prewarm (`begin`) forgets any previous handle while keeping waiting
+/// closures queued; a superseded thread's `made` call is ignored; `failed` or `forget(dropWaiting: true)`
+/// drops waiting closures outside the lock without running them.
+public final class PrewarmPrepared: @unchecked Sendable {
+    public static let shared = PrewarmPrepared()
+
+    public typealias Prepare = @Sendable (GpuHandle) -> Void
+
+    private enum HandleState {
+        case unmade([Prepare])
+        case made(GpuHandle)
+    }
+
+    private let lock = NSLock()
+    private var state: HandleState = .unmade([])
+    private var generation: UInt64 = 0
+
+    public init() {}
+
+    /// Runs `prepare` on a dedicated thread with the current prewarmed `GpuHandle`,
+    /// or queues it until the active prewarm finishes.
+    public func add(_ prepare: @escaping Prepare) {
+        let ready: GpuHandle?
+        lock.lock()
+        switch state {
+        case .made(let gpu):
+            ready = gpu
+        case .unmade(var waiting):
+            waiting.append(prepare)
+            state = .unmade(waiting)
+            ready = nil
+        }
+        lock.unlock()
+        if let ready {
+            Self.run(prepare, gpu: ready)
+        }
+    }
+
+    /// Starts a new prewarm generation: forgets the last made handle (keeping waiting closures)
+    /// and returns the new generation token.
+    @discardableResult
+    public func begin() -> UInt64 {
+        forget(dropWaiting: false)
+    }
+
+    /// Discards the current prewarm generation. When `dropWaiting` is true (cancel/shutdown),
+    /// queued callbacks are dropped outside the lock without running.
+    @discardableResult
+    public func forget(dropWaiting: Bool) -> UInt64 {
+        let dropped: HandleState
+        let gen: UInt64
+        lock.lock()
+        generation &+= 1
+        gen = generation
+        switch state {
+        case .made:
+            dropped = state
+            state = .unmade([])
+        case .unmade:
+            if dropWaiting {
+                dropped = state
+                state = .unmade([])
+            } else {
+                dropped = .unmade([])
+            }
+        }
+        lock.unlock()
+        _ = dropped
+        return gen
+    }
+
+    /// Delivers the handle made by prewarm `generation`. Superseded generations are ignored.
+    public func made(generation target: UInt64, gpu: GpuHandle) {
+        let waiting: [Prepare]
+        lock.lock()
+        guard generation == target else {
+            lock.unlock()
+            return
+        }
+        switch state {
+        case .unmade(let queued):
+            waiting = queued
+        case .made:
+            waiting = []
+        }
+        state = .made(gpu)
+        lock.unlock()
+        for prepare in waiting {
+            Self.run(prepare, gpu: gpu)
+        }
+    }
+
+    /// Marks prewarm `generation` as failed: waiting callbacks are dropped outside the lock unrun.
+    public func failed(generation target: UInt64) {
+        let dropped: [Prepare]
+        lock.lock()
+        guard generation == target else {
+            lock.unlock()
+            return
+        }
+        switch state {
+        case .unmade(let queued):
+            dropped = queued
+            state = .unmade([])
+        case .made:
+            dropped = []
+        }
+        lock.unlock()
+        _ = dropped
+    }
+
+    private static func run(_ prepare: @escaping Prepare, gpu: GpuHandle) {
+        let thread = Thread {
+            prepare(gpu)
+        }
+        thread.name = "rune-gpu-prepare"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+}
+
 #if canImport(Metal)
-/// Warmed Metal device + queue + health tracker ready for window surfacing (`warm.rs` + `warmup.rs`).
+/// Warmed Metal device + queue + health tracker + weak-lendable lease ready for window surfacing (`warm.rs` + `warmup.rs`).
 public final class WarmedGpuHandle: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     public let tracker: GpuDeviceTracker
+    public let deviceKey: DeviceKey
+    public let lease: GpuLease
     public let pixelFormat: MTLPixelFormat
     public let warmedAt: Date
     public let librariesWarmed: Int
@@ -31,6 +157,7 @@ public final class WarmedGpuHandle: @unchecked Sendable {
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
         tracker: GpuDeviceTracker,
+        deviceKey: DeviceKey = DeviceKey.next(),
         pixelFormat: MTLPixelFormat = .bgra8Unorm,
         warmedAt: Date = Date(),
         librariesWarmed: Int = 0
@@ -38,6 +165,8 @@ public final class WarmedGpuHandle: @unchecked Sendable {
         self.device = device
         self.commandQueue = commandQueue
         self.tracker = tracker
+        self.deviceKey = deviceKey
+        self.lease = GpuLease(device: device, commandQueue: commandQueue, tracker: tracker)
         self.pixelFormat = pixelFormat
         self.warmedAt = warmedAt
         self.librariesWarmed = librariesWarmed
@@ -45,6 +174,11 @@ public final class WarmedGpuHandle: @unchecked Sendable {
 
     public var isAlive: Bool {
         !tracker.isLost
+    }
+
+    /// Returns a weak `GpuHandle` lending this GPU's device and queue (`Gpu::handle`, `#2991`).
+    public func gpuHandle() -> GpuHandle {
+        GpuHandle(lease: lease, tracker: tracker, key: deviceKey)
     }
 }
 
@@ -61,8 +195,11 @@ public final class PrewarmSlot: @unchecked Sendable {
     private var currentState: PrewarmSlotState = .idle
     private var slotGeneration: UInt64 = 0
     private var result: WarmedGpuHandle?
+    private let prepared: PrewarmPrepared?
 
-    public init() {}
+    public init(prepared: PrewarmPrepared? = nil) {
+        self.prepared = prepared
+    }
 
     public var state: PrewarmSlotState {
         cond.lock()
@@ -81,6 +218,7 @@ public final class PrewarmSlot: @unchecked Sendable {
             cond.unlock()
             return
         }
+        let prepGen = prepared?.begin() ?? 0
         slotGeneration &+= 1
         let myGen = slotGeneration
         currentState = .running
@@ -94,13 +232,23 @@ public final class PrewarmSlot: @unchecked Sendable {
                 emitEvents: emitEvents
             )
             guard let self else { return }
+            if let warmed {
+                self.prepared?.made(generation: prepGen, gpu: warmed.gpuHandle())
+            } else {
+                self.prepared?.failed(generation: prepGen)
+            }
+            let discarded: WarmedGpuHandle?
             self.cond.lock()
             if self.slotGeneration == myGen && self.currentState == .running {
                 self.result = warmed
                 self.currentState = warmed != nil ? .done : .idle
+                discarded = nil
+            } else {
+                discarded = warmed
             }
             self.cond.broadcast()
             self.cond.unlock()
+            _ = discarded
         }
     }
 
@@ -135,14 +283,32 @@ public final class PrewarmSlot: @unchecked Sendable {
         start(device: device, pixelFormat: pixelFormat, emitEvents: emitEvents)
     }
 
-    /// Invalidates any in-flight or completed handle and returns to `.idle`.
+    /// Invalidates any in-flight or completed handle and returns to `.idle` (forgetting last made handle).
     public func discard() {
+        let dropped: WarmedGpuHandle?
         cond.lock()
         slotGeneration &+= 1
+        dropped = result
         result = nil
         currentState = .idle
         cond.broadcast()
         cond.unlock()
+        prepared?.forget(dropWaiting: false)
+        _ = dropped
+    }
+
+    /// Cancels prewarming and drops any waiting `prewarmGpuWith` callbacks without running them.
+    public func cancel() {
+        let dropped: WarmedGpuHandle?
+        cond.lock()
+        slotGeneration &+= 1
+        dropped = result
+        result = nil
+        currentState = .idle
+        cond.broadcast()
+        cond.unlock()
+        prepared?.forget(dropWaiting: true)
+        _ = dropped
     }
 
     /// Waits up to `timeout` seconds for an active `.running` warm-up to settle (for deterministic tests).
@@ -163,7 +329,7 @@ public final class PrewarmSlot: @unchecked Sendable {
 
 /// Manages parked/lingering GPU warm state (`warm_gpu`, `warm_gpu_with`, `surface_gpu`, `park_gpu`).
 public final class WarmGpuCoordinator: @unchecked Sendable {
-    public static let shared = WarmGpuCoordinator()
+    public static let shared = WarmGpuCoordinator(prepared: PrewarmPrepared.shared)
 
     private struct ParkedEntry {
         let handle: WarmedGpuHandle
@@ -176,9 +342,11 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
     private var parkGeneration: UInt64 = 0
     private var makingUntil: Date?
     private var pendingCompletions: [@Sendable (WarmedGpuHandle?) -> Void] = []
-    private let prewarmSlot = PrewarmSlot()
+    private let prewarmSlot: PrewarmSlot
 
-    public init() {}
+    public init(prepared: PrewarmPrepared? = nil) {
+        self.prewarmSlot = PrewarmSlot(prepared: prepared)
+    }
 
     /// Synchronously warms `device` (precompiled metallib load + 8x8 offscreen clear pass).
     @discardableResult
@@ -407,7 +575,7 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
         for cb in callbacks {
             cb(nil)
         }
-        prewarmSlot.discard()
+        prewarmSlot.cancel()
     }
 }
 #endif

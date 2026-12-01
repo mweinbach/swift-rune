@@ -167,19 +167,75 @@ public enum CpuBootBin {
         i.pixelBounds(width: w, height: h)
     }
 
+    public struct OpenLayer: Sendable {
+        var at: Int
+        var edges: SIMD4<Float>
+        var clip: SIMD4<Float>
+        var limit: SIMD4<Float>
+        var cache: Bool
+        var turn: (cs: SIMD2<Float>, pivot: SIMD2<Float>)?
+    }
+
+    /// Reusable scratch allocations for `Bins.refill(for:scratch:)` (`cpu_boot/bin.rs::BinsScratch`, `#29ffe62bb`).
+    public struct BinsScratch: Sendable {
+        var first: [UInt32] = []
+        var at: [UInt32] = []
+        var stack: [(SIMD4<Int32>, UInt32)] = []
+        var open: [OpenLayer] = []
+
+        public init() {}
+
+        public mutating func clear() {
+            first.removeAll(keepingCapacity: true)
+            at.removeAll(keepingCapacity: true)
+            stack.removeAll(keepingCapacity: true)
+            open.removeAll(keepingCapacity: true)
+        }
+    }
+
     public struct Bins: Sendable {
-        public let cols: UInt32
-        public let rows: UInt32
-        public let start: [UInt32]
-        public let index: [UInt32]
-        public let bounds: [SIMD4<Int32>]
-        public let covered: [Bool]
-        public let within: [UInt32]
-        public let blurs: [(UInt32, CpuBootBackdrop.Record)]
-        public let quiet: [Bool]
-        public let culled: Int
-        public let layers: [PlannedLayer]
-        public let scope: [UInt32: UInt32]
+        public var cols: UInt32 = 0
+        public var rows: UInt32 = 0
+        public var start: [UInt32] = []
+        public var index: [UInt32] = []
+        public var bounds: [SIMD4<Int32>] = []
+        public var covered: [Bool] = []
+        public var within: [UInt32] = []
+        public var blurs: [(UInt32, CpuBootBackdrop.Record)] = []
+        public var quiet: [Bool] = []
+        public var culled: Int = 0
+        public var layers: [PlannedLayer] = []
+        public var scope: [UInt32: UInt32] = [:]
+
+        public init() {}
+
+        public init(
+            cols: UInt32,
+            rows: UInt32,
+            start: [UInt32],
+            index: [UInt32],
+            bounds: [SIMD4<Int32>],
+            covered: [Bool],
+            within: [UInt32],
+            blurs: [(UInt32, CpuBootBackdrop.Record)],
+            quiet: [Bool],
+            culled: Int,
+            layers: [PlannedLayer],
+            scope: [UInt32: UInt32]
+        ) {
+            self.cols = cols
+            self.rows = rows
+            self.start = start
+            self.index = index
+            self.bounds = bounds
+            self.covered = covered
+            self.within = within
+            self.blurs = blurs
+            self.quiet = quiet
+            self.culled = culled
+            self.layers = layers
+            self.scope = scope
+        }
 
         public var tileCount: Int { Int(cols * rows) }
         public var totalBinned: Int { index.count }
@@ -190,27 +246,58 @@ public enum CpuBootBin {
             return index[a..<b]
         }
 
+        /// Clears all binned data while preserving backing array capacities for subsequent frames (`Bins::clear`).
+        public mutating func clear() {
+            cols = 0
+            rows = 0
+            start.removeAll(keepingCapacity: true)
+            index.removeAll(keepingCapacity: true)
+            bounds.removeAll(keepingCapacity: true)
+            covered.removeAll(keepingCapacity: true)
+            within.removeAll(keepingCapacity: true)
+            blurs.removeAll(keepingCapacity: true)
+            quiet.removeAll(keepingCapacity: true)
+            culled = 0
+            layers.removeAll(keepingCapacity: true)
+            scope.removeAll(keepingCapacity: true)
+        }
+
         public static func build(for scene: CpuBootScene) -> Bins {
+            var bins = Bins()
+            var scratch = BinsScratch()
+            bins.refill(for: scene, scratch: &scratch)
+            return bins
+        }
+
+        /// Rebuilds tile bins in place using reusable `scratch` buffers (`Bins::refill`, `#29ffe62bb`).
+        public mutating func refill(for scene: CpuBootScene, scratch: inout BinsScratch) {
             let w = UInt32(max(0, scene.size.0))
             let h = UInt32(max(0, scene.size.1))
             let cols = (w + tileW - 1) / tileW
             let rows = (h + tileH - 1) / tileH
             let tiles = Int(cols * rows)
 
-            var bounds = scene.instances.map { pixelBounds($0, width: Int32(w), height: Int32(h)) }
-            let (layers, scope) = planLayers(scene.instances, viewport: (w, h))
+            self.cols = cols
+            self.rows = rows
+            bounds.removeAll(keepingCapacity: true)
+            bounds.reserveCapacity(scene.instances.count)
+            for inst in scene.instances {
+                bounds.append(pixelBounds(inst, width: Int32(w), height: Int32(h)))
+            }
+            Self.planLayersInto(scene.instances, viewport: (w, h), plans: &layers, scope: &scope, open: &scratch.open)
 
             func cut(_ a: SIMD4<Int32>, _ b: SIMD4<Int32>) -> SIMD4<Int32> {
                 let r = SIMD4<Int32>(max(a.x, b.x), max(a.y, b.y), min(a.z, b.z), min(a.w, b.w))
                 return (r.z > r.x && r.w > r.y) ? r : .zero
             }
 
-            var within = [UInt32](repeating: topLayer, count: scene.instances.count)
-            var stack: [(SIMD4<Int32>, UInt32)] = []
+            within.removeAll(keepingCapacity: true)
+            within.append(contentsOf: repeatElement(topLayer, count: scene.instances.count))
+            scratch.stack.removeAll(keepingCapacity: true)
             var n = 0
             while n < scene.instances.count {
-                let inside = stack.last?.0
-                within[n] = stack.last?.1 ?? topLayer
+                let inside = scratch.stack.last?.0
+                within[n] = scratch.stack.last?.1 ?? topLayer
                 if let p = scope[UInt32(n)] {
                     let l = layers[Int(p)]
                     if scene.instances[n].params.y == KIND_LAYER {
@@ -234,7 +321,7 @@ public enum CpuBootBin {
                                 let s = (sx1 > sx0 && sy1 > sy0) ? SIMD4<Int32>(sx0, sy0, sx1, sy1) : .zero
                                 scissor = inside.map { cut(s, $0) } ?? s
                             }
-                            stack.append((scissor, within[n]))
+                            scratch.stack.append((scissor, within[n]))
                         case .render:
                             if l.turn != nil {
                                 // Turned layers prerender their upright subtree into a standalone buffer;
@@ -247,12 +334,12 @@ public enum CpuBootBin {
                                 continue
                             }
                             bounds[n] = inside.map { cut(l.bounds, $0) } ?? l.bounds
-                            stack.append((bounds[n], p))
+                            scratch.stack.append((bounds[n], p))
                         }
                     } else {
-                        let popped = stack.popLast()
+                        let popped = scratch.stack.popLast()
                         bounds[n] = (l.show == .render) ? (popped?.0 ?? .zero) : .zero
-                        within[n] = stack.last?.1 ?? topLayer
+                        within[n] = scratch.stack.last?.1 ?? topLayer
                     }
                 } else if let inside {
                     bounds[n] = cut(bounds[n], inside)
@@ -260,19 +347,32 @@ public enum CpuBootBin {
                 n += 1
             }
 
-            var blurs: [(UInt32, CpuBootBackdrop.Record)] = []
-            var quiet = [Bool](repeating: false, count: tiles)
-            for (idx, inst) in scene.instances.enumerated() where inst.params.y == KIND_BACKDROP_BLUR {
-                bounds[idx] = CpuBootBackdrop.bounds(inst, viewport: (w, h))
-                if let rec = CpuBootBackdrop.plan(inst, viewport: (w, h)) {
-                    for t in regionTiles(rec.region, cols: cols, rows: rows) {
-                        quiet[t] = true
+            blurs.removeAll(keepingCapacity: true)
+            quiet.removeAll(keepingCapacity: true)
+            quiet.append(contentsOf: repeatElement(false, count: tiles))
+            var layerDepth = 0
+            for (idx, inst) in scene.instances.enumerated() {
+                if inst.params.y == KIND_LAYER {
+                    layerDepth += 1
+                } else if inst.params.y == KIND_LAYER_END {
+                    layerDepth = max(0, layerDepth - 1)
+                } else if inst.params.y == KIND_BACKDROP_BLUR {
+                    if layerDepth > 0 {
+                        bounds[idx] = .zero
+                        continue
                     }
-                    blurs.append((UInt32(idx), rec))
+                    bounds[idx] = CpuBootBackdrop.bounds(inst, viewport: (w, h))
+                    if let rec = CpuBootBackdrop.plan(inst, viewport: (w, h)) {
+                        for t in regionTiles(rec.region, cols: cols, rows: rows) {
+                            quiet[t] = true
+                        }
+                        blurs.append((UInt32(idx), rec))
+                    }
                 }
             }
 
-            var first = [UInt32](repeating: 0, count: tiles)
+            scratch.first.removeAll(keepingCapacity: true)
+            scratch.first.append(contentsOf: repeatElement(0, count: tiles))
             for (idx, inst) in scene.instances.enumerated() {
                 let b = bounds[idx]
                 if b.z <= b.x || b.w <= b.y || within[idx] != topLayer { continue }
@@ -294,68 +394,67 @@ public enum CpuBootBin {
                         let x0 = Float(tx * tileW) + 0.5
                         let x1 = Float(min((tx + 1) * tileW, w)) - 0.5
                         if topSpan.0 <= x0 && topSpan.1 >= x1 && botSpan.0 <= x0 && botSpan.1 >= x1 {
-                            first[tIdx] = UInt32(idx) + 1
+                            scratch.first[tIdx] = UInt32(idx) + 1
                         }
                     }
                 }
             }
 
-            var count = [UInt32](repeating: 0, count: tiles + 1)
-            var culled = 0
-            func visitTiles(of idx: Int, _ fn: (Int) -> Void) {
+            start.removeAll(keepingCapacity: true)
+            start.append(contentsOf: repeatElement(0, count: tiles + 1))
+            var culledCount = 0
+            for idx in 0..<scene.instances.count {
                 let b = bounds[idx]
-                if b.z <= b.x || b.w <= b.y { return }
+                if b.z <= b.x || b.w <= b.y { continue }
+                let idPlusOne = UInt32(idx) + 1
                 let txStart = UInt32(b.x) / tileW
                 let txEnd = (UInt32(b.z) + tileW - 1) / tileW
                 let tyStart = UInt32(b.y) / tileH
                 let tyEnd = (UInt32(b.w) + tileH - 1) / tileH
                 for ty in tyStart..<tyEnd {
                     for tx in txStart..<txEnd {
-                        fn(Int(ty * cols + tx))
-                    }
-                }
-            }
-
-            for idx in 0..<scene.instances.count {
-                let idPlusOne = UInt32(idx) + 1
-                visitTiles(of: idx) { t in
-                    if idPlusOne >= first[t] {
-                        count[t + 1] += 1
-                    } else {
-                        culled += 1
+                        let t = Int(ty * cols + tx)
+                        if idPlusOne >= scratch.first[t] {
+                            start[t + 1] += 1
+                        } else {
+                            culledCount += 1
+                        }
                     }
                 }
             }
             for t in 0..<tiles {
-                count[t + 1] += count[t]
+                start[t + 1] += start[t]
             }
+            self.culled = culledCount
 
-            var index = [UInt32](repeating: 0, count: Int(count[tiles]))
-            var cursor = count
+            index.removeAll(keepingCapacity: true)
+            index.append(contentsOf: repeatElement(0, count: Int(start[tiles])))
+            scratch.at.removeAll(keepingCapacity: true)
+            scratch.at.append(contentsOf: start)
             for idx in 0..<scene.instances.count {
+                let b = bounds[idx]
+                if b.z <= b.x || b.w <= b.y { continue }
                 let idPlusOne = UInt32(idx) + 1
-                visitTiles(of: idx) { t in
-                    if idPlusOne >= first[t] {
-                        index[Int(cursor[t])] = UInt32(idx)
-                        cursor[t] += 1
+                let txStart = UInt32(b.x) / tileW
+                let txEnd = (UInt32(b.z) + tileW - 1) / tileW
+                let tyStart = UInt32(b.y) / tileH
+                let tyEnd = (UInt32(b.w) + tileH - 1) / tileH
+                for ty in tyStart..<tyEnd {
+                    for tx in txStart..<txEnd {
+                        let t = Int(ty * cols + tx)
+                        if idPlusOne >= scratch.first[t] {
+                            index[Int(scratch.at[t])] = UInt32(idx)
+                            scratch.at[t] += 1
+                        }
                     }
                 }
             }
 
-            return Bins(
-                cols: cols,
-                rows: rows,
-                start: count,
-                index: index,
-                bounds: bounds,
-                covered: first.map { $0 > 0 },
-                within: within,
-                blurs: blurs,
-                quiet: quiet,
-                culled: culled,
-                layers: layers,
-                scope: scope
-            )
+            covered.removeAll(keepingCapacity: true)
+            covered.reserveCapacity(tiles)
+            for f in scratch.first {
+                covered.append(f > 0)
+            }
         }
 
         /// Whether a layer's clip can be applied as a hardware scissor without isolating into an
@@ -369,18 +468,24 @@ public enum CpuBootBin {
                 && abs(clip.w - clip.w.rounded()) < 1e-3
         }
 
-        private static func planLayers(_ instances: [RenderInstance], viewport: (UInt32, UInt32)) -> ([PlannedLayer], [UInt32: UInt32]) {
-            struct Open {
-                var at: Int
-                var edges: SIMD4<Float>
-                var clip: SIMD4<Float>
-                var limit: SIMD4<Float>
-                var cache: Bool
-                var turn: (cs: SIMD2<Float>, pivot: SIMD2<Float>)?
-            }
+        public static func planLayers(_ instances: [RenderInstance], viewport: (UInt32, UInt32)) -> ([PlannedLayer], [UInt32: UInt32]) {
             var plans: [PlannedLayer] = []
             var scope: [UInt32: UInt32] = [:]
-            var open: [Open] = []
+            var open: [OpenLayer] = []
+            planLayersInto(instances, viewport: viewport, plans: &plans, scope: &scope, open: &open)
+            return (plans, scope)
+        }
+
+        public static func planLayersInto(
+            _ instances: [RenderInstance],
+            viewport: (UInt32, UInt32),
+            plans: inout [PlannedLayer],
+            scope: inout [UInt32: UInt32],
+            open: inout [OpenLayer]
+        ) {
+            plans.removeAll(keepingCapacity: true)
+            scope.removeAll(keepingCapacity: true)
+            open.removeAll(keepingCapacity: true)
 
             for (idx, i) in instances.enumerated() {
                 if i.params.y == KIND_LAYER {
@@ -402,7 +507,7 @@ public enum CpuBootBin {
                         && isScissorClip(i.clip, fade: i.fade) && hole.w == 0.0
                     let show: LayerShow = hidden ? .hidden : (flat ? .flat : .render)
                     scope[UInt32(idx)] = UInt32(plans.count)
-                    open.append(Open(
+                    open.append(OpenLayer(
                         at: plans.count,
                         edges: SIMD4<Float>(i.rect.x, i.rect.y, i.rect.x + i.rect.z, i.rect.y + i.rect.w),
                         clip: i.clip,
@@ -509,7 +614,7 @@ public enum CpuBootBin {
                     plans[idx].show = .hidden
                 }
             }
-            return (plans, scope)
+            open.removeAll(keepingCapacity: true)
         }
     }
 

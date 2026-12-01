@@ -61,15 +61,58 @@ internal final class RenderFrameEngine {
     var extraFormats: [MTLPixelFormat] = []
     var lastViewportSize: (Int, Int) = (0, 0)
 
+    // Retained-frame partial damage state (`render/damaged.rs`, `#3040`, `#3081`, `#29ffe62bb`).
+    struct RetainedDamageTarget {
+        let texture: MTLTexture
+        let format: MTLPixelFormat
+        var current: Bool
+    }
+    struct DamageClearPipeline {
+        let pipeline: MTLRenderPipelineState
+        let format: MTLPixelFormat
+    }
+    struct DamageBlitPipeline {
+        let pipeline: MTLRenderPipelineState
+        let sampler: MTLSamplerState
+        let format: MTLPixelFormat
+    }
+    struct DamageState {
+        var retained: RetainedDamageTarget?
+        var clearPipeline: DamageClearPipeline?
+        var blitPipeline: DamageBlitPipeline?
+        var armed: [SIMD4<UInt32>] = []
+        var runs: SharedDamageRuns?
+        var clear: SIMD4<Float> = .zero
+        var copyDst: Bool = true
+        var drawn: Result<KeptDraw, LoopDamageDecline>?
+        var cycleCacheKey: (paint: UInt64, width: UInt32, height: UInt32, indices: [UInt32])?
+        var cycleCacheValue: (rects: [SIMD4<UInt32>], runs: SharedDamageRuns)?
+        var heldPaint: UInt64?
+        var heldInstances: [RenderInstance] = []
+        var looped: Bool = false
+
+        mutating func clearRetained() {
+            retained = nil
+            armed.removeAll(keepingCapacity: true)
+            runs = nil
+            drawn = nil
+            looped = false
+            cycleCacheKey = nil
+            cycleCacheValue = nil
+        }
+    }
+    let damageLock = NSLock()
+    var damage = DamageState()
+
     var hasCompiledShaders: Bool {
         _ = (pipelineSRGB, pipelineSpringsSRGB, backdropBlur)
         return true
     }
 
-    init(device: MTLDevice) throws {
+    init(device: MTLDevice, gpuLoss: GpuDeviceTracker? = nil) throws {
         self.device = device
         self.outlineText = MetalOutlineText(device: device)
-        self.gpuLoss = GpuDeviceTracker(device: device)
+        self.gpuLoss = gpuLoss ?? GpuDeviceTracker(device: device)
         let lib: MTLLibrary
         do {
             lib = try ShaderLibraryCache.load(
@@ -444,7 +487,9 @@ internal final class RenderFrameEngine {
         hook: EffectHook?,
         backdropHook: EffectBackdropHook?,
         range: Range<Int>? = nil,
-        defaultUI: Bool = false
+        defaultUI: Bool = false,
+        rootScissor: MTLScissorRect? = nil,
+        loadExisting: Bool = false
     ) -> Result<Void, Error> {
         let targetW = max(1, target.width)
         let targetH = max(1, target.height)
@@ -560,7 +605,7 @@ internal final class RenderFrameEngine {
                 origin: .zero,
                 contentSize: SIMD2<Float>(Float(targetW), Float(targetH)),
                 clearColor: clear,
-                cleared: sliceRange.lowerBound > 0,
+                cleared: loadExisting || sliceRange.lowerBound > 0,
                 scopeInstance: nil,
                 blurSigma: 0,
                 additive: false,
@@ -583,7 +628,7 @@ internal final class RenderFrameEngine {
             case inline(pushedScissor: Bool)
         }
         var layerScopeStack: [LayerScopeKind] = []
-        var scissorStack: [MTLScissorRect?] = [nil]
+        var scissorStack: [MTLScissorRect?] = [rootScissor]
         var outlineError: Error?
 
         // Each scope takes the next range in painter order. Start at the first run that
@@ -1008,10 +1053,17 @@ internal final class RenderFrameEngine {
                 let sy0 = max(floorf(inst.clip.y), floorf(inst.rect.y - bleed))
                 let sx1 = min(ceilf(inst.clip.z), ceilf(inst.rect.x + inst.rect.z + bleed))
                 let sy1 = min(ceilf(inst.clip.w), ceilf(inst.rect.y + inst.rect.w + bleed))
-                let x0 = edge(sx0, cur.origin.x, cur.texture.width)
-                let y0 = edge(sy0, cur.origin.y, cur.texture.height)
-                let x1 = edge(sx1, cur.origin.x, cur.texture.width)
-                let y1 = edge(sy1, cur.origin.y, cur.texture.height)
+                var x0 = edge(sx0, cur.origin.x, cur.texture.width)
+                var y0 = edge(sy0, cur.origin.y, cur.texture.height)
+                var x1 = edge(sx1, cur.origin.x, cur.texture.width)
+                var y1 = edge(sy1, cur.origin.y, cur.texture.height)
+                // Inside an inline scope, intersect the slot's scissor with the scope's scissor (`#2972`).
+                if let outer = scissorStack.last ?? nil {
+                    x0 = max(x0, outer.x)
+                    y0 = max(y0, outer.y)
+                    x1 = min(x1, outer.x + outer.width)
+                    y1 = min(y1, outer.y + outer.height)
+                }
                 if x1 <= x0 || y1 <= y0 {
                     i += 1
                     continue
@@ -1269,7 +1321,12 @@ extension MetalRenderer {
         hook: EffectHook? = nil,
         backdropHook: EffectBackdropHook? = nil
     ) -> Result<Void, Error> {
-        renderEngine.draw(
+        if hook == nil && backdropHook == nil && renderEngine.isDamageArmed {
+            if drawArmed(frame: frame, into: target, commandBuffer: commandBuffer) {
+                return .success(())
+            }
+        }
+        return renderEngine.draw(
             frame: frame, into: target, commandBuffer: commandBuffer,
             surfaceRenderer: acquireSurfaceRenderer(pixelFormat: target.pixelFormat),
             hook: hook, backdropHook: backdropHook, defaultUI: true
@@ -1395,6 +1452,7 @@ extension MetalRenderer {
             renderEngine.backdrops.removeAll()
         }
         if all {
+            renderEngine.releaseDamageRetained()
             if let completion = commandQueue.makeCommandBuffer() {
                 completion.commit()
                 completion.waitUntilCompleted()
@@ -1413,6 +1471,7 @@ extension MetalRenderer {
         renderEngine.backdrops.removeAll()
         renderEngine.extraFormats.removeAll()
         if all {
+            renderEngine.releaseDamageRetained()
             renderEngine.uploader.trimUploads()
             renderEngine.maskFill.forget()
             renderEngine.outlineText.giveBack()
@@ -1445,6 +1504,676 @@ extension MetalRenderer {
 
     public var uploader: AtlasUploader {
         renderEngine.uploader
+    }
+
+    /// Adopts the prewarmed `WarmedGpuHandle` when its Metal device matches `preferredDevice`
+    /// (or when `preferredDevice == nil`); otherwise drops the prewarmed handle (so any
+    /// `prewarmGpuWith` handle reports `isLost`) and creates a fresh `MetalRenderer`.
+    public static func adoptPrewarmedOrCreate(for preferredDevice: MTLDevice? = nil) throws -> MetalRenderer {
+        if let warmed = WarmGpuCoordinator.shared.slot.take() {
+            if preferredDevice == nil || warmed.device.registryID == preferredDevice?.registryID {
+                return try MetalRenderer(warmed: warmed)
+            }
+            // Mismatched display GPU: drop `warmed` so prewarmed handles observe `isLost == true`.
+        }
+        return try MetalRenderer(device: preferredDevice)
+    }
+
+    // MARK: - Retained-Frame Partial Damage & Transparent Scissor Clear (`render/damaged.rs`, `#3040`, `#3081`, `#29ffe62bb`)
+
+    /// Records the instances held for `paint` so subsequent `armLoop` / `armCycle` calls can
+    /// bound previous-frame instance positions alongside new ones.
+    public func recordHeldInstances(paint: UInt64, instances: [RenderInstance]) {
+        renderEngine.recordHeldInstances(paint: paint, instances: instances)
+    }
+
+    /// Whether partial damage rectangles are currently armed for the next `drawArmed`.
+    public var isDamageArmed: Bool {
+        renderEngine.isDamageArmed
+    }
+
+    /// Current shared damage runs reference (if armed by `armLoop` / `armCycle`), exposed for tests.
+    internal var armedDamageRuns: SharedDamageRuns? {
+        renderEngine.armedDamageRuns
+    }
+
+    /// Inspection snapshot of internal damage state (for unit tests verifying `invalidateDamage` / `clearRetained`).
+    internal var hasRetainedDamageState: Bool {
+        renderEngine.hasRetainedDamageState
+    }
+
+    /// Arms `rects` (`[x, y, width, height]`) for partial redraw into the retained frame (`Renderer::arm_damage`).
+    public func armDamage(
+        rects: [SIMD4<UInt32>],
+        clear: SIMD4<Float>,
+        size: (UInt32, UInt32),
+        format: MTLPixelFormat,
+        copyDst: Bool = true
+    ) {
+        renderEngine.armDamage(rects: rects, clear: clear, size: size, format: format, copyDst: copyDst)
+    }
+
+    /// Arms a loop-only partial redraw for `patched` instance indices (`Renderer::arm_loop`, `#3040`, `#3081`).
+    public func armLoop(
+        paint: UInt64,
+        instances: [RenderInstance],
+        patched: [UInt32],
+        clear: SIMD4<Float>,
+        size: (UInt32, UInt32),
+        format: MTLPixelFormat,
+        copyDst: Bool = true
+    ) -> Result<[SIMD4<Int32>], LoopDamageDecline> {
+        renderEngine.armLoop(
+            paint: paint,
+            instances: instances,
+            patched: patched,
+            clear: clear,
+            size: size,
+            format: format,
+            copyDst: copyDst
+        )
+    }
+
+    /// Arms a cycle-only partial redraw caching and sharing `SharedDamageRuns` across identical paints (`29ffe62bb`).
+    public func armCycle(
+        paint: UInt64,
+        instances: [RenderInstance],
+        indices: [UInt32],
+        clear: SIMD4<Float>,
+        size: (UInt32, UInt32),
+        format: MTLPixelFormat,
+        copyDst: Bool = true
+    ) -> Result<[SIMD4<Int32>], LoopDamageDecline> {
+        renderEngine.armCycle(
+            paint: paint,
+            instances: instances,
+            indices: indices,
+            clear: clear,
+            size: size,
+            format: format,
+            copyDst: copyDst
+        )
+    }
+
+    /// Draws the armed damage rectangles into the retained texture and copies or fullscreen-blits
+    /// the full kept image into `target` (`Renderer::draw_armed`, `#3040`, `#3081`).
+    @discardableResult
+    public func drawArmed(
+        frame: RenderFrame,
+        into target: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        renderEngine.drawArmed(
+            frame: frame,
+            into: target,
+            commandBuffer: commandBuffer,
+            surfaceRenderer: acquireSurfaceRenderer(pixelFormat: target.pixelFormat)
+        )
+    }
+
+    /// Returns how the preceding frame updated the retained damage target and clears armed state (`Renderer::damage_drawn`).
+    @discardableResult
+    public func damageDrawn() -> Result<KeptDraw, LoopDamageDecline> {
+        renderEngine.damageDrawn()
+    }
+
+    /// Drops retained damage textures and cached pipelines (`Renderer::invalidate_damage`).
+    public func invalidateDamage() {
+        renderEngine.invalidateDamage()
+    }
+
+    /// Releases the retained damage texture while resting/occluded (`Renderer::release_damage_retained`).
+    public func releaseDamageRetained() {
+        renderEngine.releaseDamageRetained()
+    }
+}
+
+internal extension RenderFrameEngine {
+    func recordHeldInstances(paint: UInt64, instances: [RenderInstance]) {
+        damageLock.lock()
+        damage.heldPaint = paint
+        damage.heldInstances = instances
+        damageLock.unlock()
+    }
+
+    var isDamageArmed: Bool {
+        damageLock.lock()
+        defer { damageLock.unlock() }
+        return !damage.armed.isEmpty
+    }
+
+    var armedDamageRuns: SharedDamageRuns? {
+        damageLock.lock()
+        defer { damageLock.unlock() }
+        return damage.runs
+    }
+
+    var hasRetainedDamageState: Bool {
+        damageLock.lock()
+        defer { damageLock.unlock() }
+        return damage.retained != nil || damage.blitPipeline != nil || damage.clearPipeline != nil
+            || !damage.armed.isEmpty || damage.runs != nil || damage.drawn != nil
+    }
+
+    func invalidateDamage() {
+        let oldRetained: RetainedDamageTarget?
+        let oldClear: DamageClearPipeline?
+        let oldBlit: DamageBlitPipeline?
+        let oldRuns: SharedDamageRuns?
+        damageLock.lock()
+        oldRetained = damage.retained
+        oldClear = damage.clearPipeline
+        oldBlit = damage.blitPipeline
+        oldRuns = damage.runs
+        damage.clearRetained()
+        damage.clearPipeline = nil
+        damage.blitPipeline = nil
+        damageLock.unlock()
+        _ = (oldRetained, oldClear, oldBlit, oldRuns)
+    }
+
+    func releaseDamageRetained() {
+        let oldRetained: RetainedDamageTarget?
+        let oldRuns: SharedDamageRuns?
+        damageLock.lock()
+        oldRetained = damage.retained
+        oldRuns = damage.runs
+        damage.clearRetained()
+        damageLock.unlock()
+        _ = (oldRetained, oldRuns)
+    }
+
+    private func makeDamageClearPipeline(format: MTLPixelFormat) -> DamageClearPipeline? {
+        guard let lib = try? ShaderLibraryCache.load(
+            named: "damage_clear",
+            source: RenderShaders.damageClearMSL,
+            requiredFunction: "damage_clear_vs",
+            on: device
+        ),
+        let vs = lib.makeFunction(name: "damage_clear_vs"),
+        let fs = lib.makeFunction(name: "damage_clear_fs") else {
+            return nil
+        }
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vs
+        desc.fragmentFunction = fs
+        desc.colorAttachments[0].pixelFormat = format
+        desc.colorAttachments[0].isBlendingEnabled = false
+        guard let pso = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
+        return DamageClearPipeline(pipeline: pso, format: format)
+    }
+
+    private func makeDamageBlitPipeline(format: MTLPixelFormat) -> DamageBlitPipeline? {
+        guard let lib = try? ShaderLibraryCache.load(
+            named: "damage_blit",
+            source: RenderShaders.damageBlitMSL,
+            requiredFunction: "damage_blit_vs",
+            on: device
+        ),
+        let vs = lib.makeFunction(name: "damage_blit_vs"),
+        let fs = lib.makeFunction(name: "damage_blit_fs") else {
+            return nil
+        }
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vs
+        desc.fragmentFunction = fs
+        desc.colorAttachments[0].pixelFormat = format
+        desc.colorAttachments[0].isBlendingEnabled = false
+        let sampDesc = MTLSamplerDescriptor()
+        sampDesc.minFilter = .nearest
+        sampDesc.magFilter = .nearest
+        sampDesc.sAddressMode = .clampToEdge
+        sampDesc.tAddressMode = .clampToEdge
+        guard let pso = try? device.makeRenderPipelineState(descriptor: desc),
+              let samp = device.makeSamplerState(descriptor: sampDesc) else {
+            return nil
+        }
+        return DamageBlitPipeline(pipeline: pso, sampler: samp, format: format)
+    }
+
+    func armDamage(
+        rects: [SIMD4<UInt32>],
+        clear: SIMD4<Float>,
+        size: (UInt32, UInt32),
+        format: MTLPixelFormat,
+        copyDst: Bool
+    ) {
+        if !supportsDamageClear(clear) {
+            damageLock.lock()
+            damage.armed.removeAll(keepingCapacity: true)
+            damage.runs = nil
+            damage.drawn = .failure(LoopDamageDecline("clear"))
+            damageLock.unlock()
+            return
+        }
+        if size.0 == 0 || size.1 == 0 {
+            damageLock.lock()
+            damage.armed.removeAll(keepingCapacity: true)
+            damage.runs = nil
+            damage.drawn = .failure(LoopDamageDecline("size"))
+            damageLock.unlock()
+            return
+        }
+
+        // Check outside-lock resource needs so pipeline/texture allocation never holds `damageLock`.
+        damageLock.lock()
+        let needClear = damage.clearPipeline?.format != format
+        let needBlit = !copyDst && damage.blitPipeline?.format != format
+        let needRetained = damage.retained.map {
+            $0.texture.width != Int(size.0) || $0.texture.height != Int(size.1) || $0.format != format
+        } ?? true
+        damageLock.unlock()
+
+        let builtClear = needClear ? makeDamageClearPipeline(format: format) : nil
+        let builtBlit = needBlit ? makeDamageBlitPipeline(format: format) : nil
+        var builtRetained: RetainedDamageTarget?
+        if needRetained {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format,
+                width: Int(size.0),
+                height: Int(size.1),
+                mipmapped: false
+            )
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            if let tex = device.makeTexture(descriptor: desc) {
+                tex.label = "rune.damage.retained"
+                builtRetained = RetainedDamageTarget(texture: tex, format: format, current: false)
+            }
+        }
+
+        let droppedRetained: RetainedDamageTarget?
+        damageLock.lock()
+        if let builtClear { damage.clearPipeline = builtClear }
+        if let builtBlit { damage.blitPipeline = builtBlit }
+        if needRetained {
+            droppedRetained = damage.retained
+            damage.retained = builtRetained
+        } else {
+            droppedRetained = nil
+        }
+
+        guard damage.clearPipeline?.format == format,
+              (copyDst || damage.blitPipeline?.format == format),
+              damage.retained != nil else {
+            damage.armed.removeAll(keepingCapacity: true)
+            damage.runs = nil
+            damage.drawn = .failure(LoopDamageDecline("alloc"))
+            damageLock.unlock()
+            _ = droppedRetained
+            return
+        }
+
+        var clamped: [SIMD4<UInt32>] = []
+        clamped.reserveCapacity(min(rects.count, FrameDamage.maxRects))
+        for r in rects.prefix(FrameDamage.maxRects) {
+            let x = min(r.x, size.0)
+            let y = min(r.y, size.1)
+            let w = min(r.z, size.0 &- x)
+            let h = min(r.w, size.1 &- y)
+            if w > 0 && h > 0 {
+                clamped.append(SIMD4<UInt32>(x, y, w, h))
+            }
+        }
+        damage.armed = clamped
+        damage.runs = nil
+        damage.clear = clear
+        damage.copyDst = copyDst
+        damage.drawn = nil
+        damage.looped = false
+        damageLock.unlock()
+        _ = droppedRetained
+    }
+
+    private static func buildCulledRuns(
+        instances: [RenderInstance],
+        rects: [SIMD4<UInt32>],
+        size: (UInt32, UInt32)
+    ) -> SharedDamageRuns {
+        var perRect: [[Range<Int>]] = Array(repeating: [], count: rects.count)
+        var layersReached = false
+        var depth = 0
+        for (idx, inst) in instances.enumerated() {
+            let k = inst.params.y
+            if k == KIND_LAYER {
+                depth += 1
+                layersReached = true
+                continue
+            }
+            if k == KIND_LAYER_END {
+                depth = max(0, depth - 1)
+                layersReached = true
+                continue
+            }
+            if depth > 0 || k == KIND_BACKDROP_BLUR || k == KIND_EFFECT {
+                layersReached = true
+                continue
+            }
+            guard let b = FrameDamage.instanceBounds(inst, size: size) else { continue }
+            for (rIdx, rect) in rects.enumerated() {
+                let rx1 = rect.x &+ rect.z
+                let ry1 = rect.y &+ rect.w
+                if b.x < rx1 && b.z > rect.x && b.y < ry1 && b.w > rect.y {
+                    if let last = perRect[rIdx].last, last.upperBound == idx {
+                        perRect[rIdx][perRect[rIdx].count - 1] = last.lowerBound..<(idx + 1)
+                    } else {
+                        perRect[rIdx].append(idx..<(idx + 1))
+                    }
+                }
+            }
+        }
+        return SharedDamageRuns(runs: perRect, layersReached: layersReached)
+    }
+
+    func armLoop(
+        paint: UInt64,
+        instances: [RenderInstance],
+        patched: [UInt32],
+        clear: SIMD4<Float>,
+        size: (UInt32, UInt32),
+        format: MTLPixelFormat,
+        copyDst: Bool
+    ) -> Result<[SIMD4<Int32>], LoopDamageDecline> {
+        guard supportsDamageClear(clear) else { return .failure(LoopDamageDecline("clear")) }
+        guard size.0 > 0 && size.1 > 0 else { return .failure(LoopDamageDecline("size")) }
+        guard !patched.isEmpty else { return .failure(LoopDamageDecline("empty")) }
+
+        damageLock.lock()
+        let held = (damage.heldPaint == paint && damage.heldInstances.count == instances.count)
+            ? damage.heldInstances
+            : nil
+        damageLock.unlock()
+
+        var rawRects: [SIMD4<UInt32>] = []
+        rawRects.reserveCapacity(patched.count * 2)
+        for rawIdx in patched {
+            let idx = Int(rawIdx)
+            guard idx < instances.count else { return .failure(LoopDamageDecline("index")) }
+            if let old = held, let ob = FrameDamage.instanceBounds(old[idx], size: size) {
+                rawRects.append(ob)
+            }
+            if let nb = FrameDamage.instanceBounds(instances[idx], size: size) {
+                rawRects.append(nb)
+            }
+        }
+        let gathered = FrameDamage.gatherRects(rawRects)
+        guard !gathered.isEmpty else { return .failure(LoopDamageDecline("empty")) }
+        let covered = gathered.reduce(UInt64(0)) { $0 + UInt64(FrameDamage.rectArea($1)) }
+        if Float(covered) > FrameDamage.mostShare * Float(UInt64(size.0) * UInt64(size.1)) {
+            return .failure(LoopDamageDecline("most"))
+        }
+
+        let drawRects = gathered.map { SIMD4<UInt32>($0.x, $0.y, $0.z &- $0.x, $0.w &- $0.y) }
+        let presentRects = gathered.map { SIMD4<Int32>(Int32($0.x), Int32($0.y), Int32($0.z), Int32($0.w)) }
+        let runs = Self.buildCulledRuns(instances: instances, rects: drawRects, size: size)
+
+        armDamage(rects: drawRects, clear: clear, size: size, format: format, copyDst: copyDst)
+        damageLock.lock()
+        let armedOk = !damage.armed.isEmpty
+        if armedOk {
+            damage.runs = runs
+            damage.looped = true
+            damage.heldPaint = paint
+            damage.heldInstances = instances
+        }
+        damageLock.unlock()
+        guard armedOk else { return .failure(LoopDamageDecline("alloc")) }
+        return .success(presentRects)
+    }
+
+    func armCycle(
+        paint: UInt64,
+        instances: [RenderInstance],
+        indices: [UInt32],
+        clear: SIMD4<Float>,
+        size: (UInt32, UInt32),
+        format: MTLPixelFormat,
+        copyDst: Bool
+    ) -> Result<[SIMD4<Int32>], LoopDamageDecline> {
+        guard supportsDamageClear(clear) else { return .failure(LoopDamageDecline("clear")) }
+        guard size.0 > 0 && size.1 > 0 else { return .failure(LoopDamageDecline("size")) }
+        guard !indices.isEmpty else { return .failure(LoopDamageDecline("empty")) }
+
+        let drawRects: [SIMD4<UInt32>]
+        let runs: SharedDamageRuns
+
+        damageLock.lock()
+        let cached: (rects: [SIMD4<UInt32>], runs: SharedDamageRuns)?
+        if let key = damage.cycleCacheKey,
+           key.paint == paint && key.width == size.0 && key.height == size.1 && key.indices == indices {
+            cached = damage.cycleCacheValue
+        } else {
+            cached = nil
+        }
+        damageLock.unlock()
+
+        if let cached {
+            drawRects = cached.rects
+            runs = cached.runs
+        } else {
+            var rawRects: [SIMD4<UInt32>] = []
+            rawRects.reserveCapacity(indices.count)
+            for rawIdx in indices {
+                let idx = Int(rawIdx)
+                guard idx < instances.count else { return .failure(LoopDamageDecline("index")) }
+                if let b = FrameDamage.instanceBounds(instances[idx], size: size) {
+                    rawRects.append(b)
+                }
+            }
+            let gathered = FrameDamage.gatherRects(rawRects)
+            guard !gathered.isEmpty else { return .failure(LoopDamageDecline("empty")) }
+            let covered = gathered.reduce(UInt64(0)) { $0 + UInt64(FrameDamage.rectArea($1)) }
+            if Float(covered) > FrameDamage.mostShare * Float(UInt64(size.0) * UInt64(size.1)) {
+                return .failure(LoopDamageDecline("most"))
+            }
+            drawRects = gathered.map { SIMD4<UInt32>($0.x, $0.y, $0.z &- $0.x, $0.w &- $0.y) }
+            runs = Self.buildCulledRuns(instances: instances, rects: drawRects, size: size)
+            damageLock.lock()
+            damage.cycleCacheKey = (paint, size.0, size.1, indices)
+            damage.cycleCacheValue = (drawRects, runs)
+            damageLock.unlock()
+        }
+
+        let presentRects = drawRects.map { SIMD4<Int32>(Int32($0.x), Int32($0.y), Int32($0.x &+ $0.z), Int32($0.y &+ $0.w)) }
+        armDamage(rects: drawRects, clear: clear, size: size, format: format, copyDst: copyDst)
+        damageLock.lock()
+        let armedOk = !damage.armed.isEmpty
+        if armedOk {
+            damage.runs = runs
+            damage.heldPaint = paint
+            damage.heldInstances = instances
+        }
+        damageLock.unlock()
+        guard armedOk else { return .failure(LoopDamageDecline("alloc")) }
+        return .success(presentRects)
+    }
+
+    func drawArmed(
+        frame: RenderFrame,
+        into dst: MTLTexture,
+        commandBuffer: MTLCommandBuffer,
+        surfaceRenderer: SurfaceRenderer?
+    ) -> Bool {
+        damageLock.lock()
+        let rects = damage.armed
+        damage.armed.removeAll(keepingCapacity: true)
+        damage.looped = false
+        guard !rects.isEmpty else {
+            damageLock.unlock()
+            return false
+        }
+        let clear = damage.clear
+        guard supportsDamageClear(clear) else {
+            damage.runs = nil
+            damage.drawn = .failure(LoopDamageDecline("clear"))
+            damageLock.unlock()
+            return false
+        }
+        let runs = damage.runs
+        damage.runs = nil
+        let copyDst = damage.copyDst
+        guard let kept = damage.retained,
+              kept.texture.width == dst.width,
+              kept.texture.height == dst.height,
+              kept.format == dst.pixelFormat,
+              let clearPso = damage.clearPipeline, clearPso.format == dst.pixelFormat else {
+            damage.drawn = .failure(LoopDamageDecline("size"))
+            damageLock.unlock()
+            return false
+        }
+        let blitPso = copyDst ? nil : damage.blitPipeline
+        if !copyDst && blitPso?.format != dst.pixelFormat {
+            damage.drawn = .failure(LoopDamageDecline("blit"))
+            damageLock.unlock()
+            return false
+        }
+        let wasCurrent = kept.current
+        damageLock.unlock()
+
+        let outcome: Result<KeptDraw, LoopDamageDecline>
+        if !wasCurrent {
+            switch draw(
+                frame: frame,
+                into: kept.texture,
+                commandBuffer: commandBuffer,
+                surfaceRenderer: surfaceRenderer,
+                hook: nil,
+                backdropHook: nil,
+                range: nil,
+                defaultUI: true,
+                rootScissor: nil,
+                loadExisting: false
+            ) {
+            case .success:
+                outcome = .success(.whole)
+            case .failure(let err):
+                outcome = .failure(LoopDamageDecline("\(err)"))
+            }
+        } else {
+            var drawFailure: Error?
+            for (rectIdx, rect) in rects.enumerated() {
+                let scissor = MTLScissorRect(
+                    x: Int(rect.x),
+                    y: Int(rect.y),
+                    width: Int(rect.z),
+                    height: Int(rect.w)
+                )
+                // Non-blending scissored clear (`CLEAR_WGSL` / opaque clear).
+                let clearPass = MTLRenderPassDescriptor()
+                clearPass.colorAttachments[0].texture = kept.texture
+                clearPass.colorAttachments[0].loadAction = .load
+                clearPass.colorAttachments[0].storeAction = .store
+                if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: clearPass) {
+                    enc.setScissorRect(scissor)
+                    enc.setRenderPipelineState(clearPso.pipeline)
+                    var color = clear
+                    enc.setFragmentBytes(&color, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    enc.endEncoding()
+                }
+
+                if let runs, !runs.layersReached, rectIdx < runs.runs.count {
+                    for run in runs.runs[rectIdx] {
+                        if case .failure(let err) = draw(
+                            frame: frame,
+                            into: kept.texture,
+                            commandBuffer: commandBuffer,
+                            surfaceRenderer: surfaceRenderer,
+                            hook: nil,
+                            backdropHook: nil,
+                            range: run,
+                            defaultUI: true,
+                            rootScissor: scissor,
+                            loadExisting: true
+                        ) {
+                            drawFailure = err
+                            break
+                        }
+                    }
+                } else {
+                    if case .failure(let err) = draw(
+                        frame: frame,
+                        into: kept.texture,
+                        commandBuffer: commandBuffer,
+                        surfaceRenderer: surfaceRenderer,
+                        hook: nil,
+                        backdropHook: nil,
+                        range: nil,
+                        defaultUI: true,
+                        rootScissor: scissor,
+                        loadExisting: true
+                    ) {
+                        drawFailure = err
+                    }
+                }
+                if drawFailure != nil { break }
+            }
+            if let drawFailure {
+                outcome = .failure(LoopDamageDecline("\(drawFailure)"))
+            } else {
+                outcome = .success(.partial)
+            }
+        }
+
+        if case .success = outcome {
+            if copyDst {
+                if let blit = commandBuffer.makeBlitCommandEncoder() {
+                    blit.copy(
+                        from: kept.texture,
+                        sourceSlice: 0,
+                        sourceLevel: 0,
+                        sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                        sourceSize: MTLSize(width: dst.width, height: dst.height, depth: 1),
+                        to: dst,
+                        destinationSlice: 0,
+                        destinationLevel: 0,
+                        destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+                    )
+                    blit.endEncoding()
+                }
+            } else if let blitPso {
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = dst
+                pass.colorAttachments[0].loadAction = .dontCare
+                pass.colorAttachments[0].storeAction = .store
+                if let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+                    enc.setRenderPipelineState(blitPso.pipeline)
+                    enc.setFragmentTexture(kept.texture, index: 0)
+                    enc.setFragmentSamplerState(blitPso.sampler, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    enc.endEncoding()
+                }
+            }
+        }
+
+        damageLock.lock()
+        if case .success = outcome {
+            damage.retained?.current = true
+            damage.heldInstances = frame.instances
+        } else {
+            damage.retained?.current = false
+        }
+        damage.drawn = outcome
+        damageLock.unlock()
+
+        if case .success = outcome {
+            return true
+        }
+        return false
+    }
+
+    func damageDrawn() -> Result<KeptDraw, LoopDamageDecline> {
+        damageLock.lock()
+        damage.armed.removeAll(keepingCapacity: true)
+        damage.runs = nil
+        damage.looped = false
+        let result = damage.drawn ?? .failure(LoopDamageDecline("not armed"))
+        damage.drawn = nil
+        if case .failure = result {
+            damage.retained?.current = false
+        }
+        damageLock.unlock()
+        return result
     }
 }
 #endif

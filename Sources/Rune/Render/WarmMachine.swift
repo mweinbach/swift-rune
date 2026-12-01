@@ -62,6 +62,60 @@ public enum WarmMachine {
         case notifyWaiters
     }
 
+    /// Aggregated payload & notification outcome produced by `applyEffects` (`warm_machine.rs::Settle`, `#29ffe62bb`),
+    /// allowing the caller to drop any evicted/expired payload strictly outside the lock.
+    public struct Settle<T> {
+        public var stored: Bool = false
+        public var taken: T? = nil
+        public var dropped: T? = nil
+        public var spawn: Bool = false
+        public var notifyDone: Bool = false
+        public var notifyWaiters: Bool = false
+
+        public init() {}
+    }
+
+    /// Applies `effects` to `stored` / `incoming` inside a lock and returns `Settle<T>` so
+    /// `settle.dropped` can be dropped after releasing the lock (`WarmSlot::apply_effects`, `#29ffe62bb`).
+    public static func applyEffects<T>(
+        _ effects: [Effect],
+        stored: inout T?,
+        incoming: inout T?
+    ) -> Settle<T> {
+        var settle = Settle<T>()
+        for effect in effects {
+            switch effect {
+            case .storePayload:
+                if let val = incoming {
+                    incoming = nil
+                    settle.dropped = stored
+                    stored = val
+                    settle.stored = true
+                }
+            case .takePayload:
+                settle.taken = stored
+                stored = nil
+            case .dropPayload:
+                if let inc = incoming {
+                    incoming = nil
+                    settle.dropped = inc
+                } else {
+                    settle.dropped = stored
+                    stored = nil
+                }
+            case .spawnWorker:
+                settle.spawn = true
+            case .notifyWaiters:
+                settle.notifyWaiters = true
+            case .notifyDone:
+                settle.notifyDone = true
+            case .workerAttached:
+                break
+            }
+        }
+        return settle
+    }
+
     /// Pure state transition matching `warm_machine::step`.
     public static func step(state: inout State, event: Event) -> [Effect] {
         var fx: [Effect] = []

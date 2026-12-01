@@ -1134,11 +1134,17 @@ public final class LayersPool {
         let h = bucketed ? min(((rawH + 63) / 64) * 64, LayerPoolLimits.maxDimension) : rawH
         let spareMatch: (LayerTextureSlot) -> Bool
         if bucketed {
-            let maxArea = 2 * max(rawW, 64) * max(rawH, 64)
+            let bucket = SIMD2<UInt32>(UInt32(w), UInt32(h))
+            let reqW = UInt32(rawW)
+            let reqH = UInt32(rawH)
             spareMatch = { slot in
                 slot.texture.pixelFormat == format &&
-                slot.width >= rawW && slot.height >= rawH &&
-                slot.width * slot.height <= maxArea
+                LayerPlannerConstants.sizeFits(
+                    size: SIMD2<UInt32>(UInt32(slot.width), UInt32(slot.height)),
+                    width: reqW,
+                    height: reqH,
+                    bucket: bucket
+                )
             }
         } else {
             spareMatch = { slot in
@@ -1183,11 +1189,17 @@ public final class LayersPool {
         let h = bucketed ? min(((rawH + 63) / 64) * 64, LayerPoolLimits.maxDimension) : rawH
         let spareMatch: (LayerTextureSlot) -> Bool
         if bucketed {
-            let maxArea = 2 * max(rawW, 64) * max(rawH, 64)
+            let bucket = SIMD2<UInt32>(UInt32(w), UInt32(h))
+            let reqW = UInt32(rawW)
+            let reqH = UInt32(rawH)
             spareMatch = { slot in
                 slot.texture.pixelFormat == format &&
-                slot.width >= rawW && slot.height >= rawH &&
-                slot.width * slot.height <= maxArea
+                LayerPlannerConstants.sizeFits(
+                    size: SIMD2<UInt32>(UInt32(slot.width), UInt32(slot.height)),
+                    width: reqW,
+                    height: reqH,
+                    bucket: bucket
+                )
             }
         } else {
             spareMatch = { slot in

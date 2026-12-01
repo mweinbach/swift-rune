@@ -55,6 +55,11 @@ public enum MacOSApp {
         // `RUNE_OPEN_INACTIVE`: a tool's launch (an accessibility probe, a capture) leaves the
         // user's focus and keyboard where they are, as `App::open_inactive` does (#962).
         let openInactive = OpenInactiveLaunch.openInactive(app: appBuilder.isOpenInactive) || appBuilder.macosWindowValue.nonactivatingPanel
+        // Keep bare executables on the plain main-thread launch path so pre-AppKit threads never
+        // race Dock icon registration (`platform/macos/launch.rs`, `#3052`).
+        if MacOSLaunchPolicy.shouldParallelLaunchCurrentProcess(hasAppIcon: AppIconRegistry.hasCustomIcon) {
+            prewarmSystemFonts()
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(appBuilder.isAccessory ? .accessory : .regular)
         if !appBuilder.isAccessory {
@@ -161,7 +166,7 @@ public enum MacOSApp {
             let appliedBackdrop = MacOSBackdropBridge.apply(appBuilder.windowBackdropValue, to: window)
             runtime.setWindowBackdrop(appliedBackdrop)
         }
-        let renderer = try MetalRenderer(device: MetalAdapterPicker.forScreen(window.screen))
+        let renderer = try MetalRenderer.adoptPrewarmedOrCreate(for: MetalAdapterPicker.forScreen(window.screen))
         DisplayGpuAdapter(backend: .metal, device: renderer.device.name).reportIfRequested()
         let contentSize = window.contentRect(forFrameRect: window.frame).size
         let viewport = Vec2(Float(contentSize.width), Float(contentSize.height))
@@ -484,6 +489,7 @@ public enum MacOSApp {
             }
         )
         app.delegate = delegate
+        AppIconRegistry.observeLaunch()
         JumpListStore.installDockMenuIfReady()
         MacOSQuitHook.install()
         window.delegate = delegate
@@ -585,6 +591,10 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         self.onOpenUrl = onOpenUrl
         self.onOpenFiles = onOpenFiles
         self.onZoom = onZoom
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = AppIconRegistry.finishLaunch()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -808,6 +818,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     private var resizeAnchor: ResizeAnchor
     private let acceptsFirstMouseFlag: Bool
     private var hiddenDrawableState: HiddenDrawableState = .full
+    private var loopFrame = LoopFrame()
     private var zoomPressGuard = MacOSZoomPressGuard()
     private var placementWatch = PlacementWatch()
     private var geometryWatch = GeometryWatch()
@@ -1143,6 +1154,8 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     fileprivate func attachChromeSync() {
         guard let w = window else { return }
         chromeWatch = WindowChromeWatch(window: w) { [weak self] _ in
+            self?.settledFrame = nil
+            self?.loopFrame.touched()
             self?.syncWindowChrome()
             self?.reportPlacementAndGeometryIfChanged()
             self?.requestRender()
@@ -1355,8 +1368,14 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         }
         let needsNext = needsFrame()
         let wakeAt = needsNext ? nil : runtime.windowWakeDeadline(covered: false)
-        let timerWantsFrame = paced && timeScale > 0 && wakeAt.map { $0 <= t + timeScale / displayLinkDriver.refreshHz } == true
+        let timerWantsFrame = paced && timeScale > 0 && WindowPacingConstants.timerWantsFrame(
+            wakeDue: wakeAt,
+            nextFrame: t + timeScale / displayLinkDriver.refreshHz,
+            timeScale: timeScale
+        )
         let continuous = needsNext || timerWantsFrame
+        _ = loopFrame.onlyLoops()
+        _ = AppIconRegistry.settle(isLaunching: false)
         let canRest = wakeAt != nil && !continuous && paced && !runtime.nativeMaterials && nativeTrace == nil &&
             compositor?.drawsOwnContent != true
         let restingFrame = canRest ? SettledWindowFrame(renderFrame, scale: runtime.pixelScale) : nil

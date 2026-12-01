@@ -375,6 +375,22 @@ public enum WindowPacingConstants {
     public static let timerFrame: Double = 0.016_667
     public static let timerFrameStall: Double = occludedRetry
     public static let readyFallback: Double = 1.0
+
+    /// Sub-millisecond tolerance (500 µs) so display-rate timers (such as 60 fps loops computed in
+    /// Float as `1.0 / 60.0 = 16.666668 ms` against a `16.666666 ms` display period, or 59.94 Hz
+    /// panels) stay locked to the display link instead of coasting into coalesced OS timers.
+    public static let timerTickSlack: Double = 0.000_500
+
+    /// Returns `true` when `wakeDue` falls on or within `timerTickSlack` of `nextFrame`
+    /// (`window/surface/pacing.rs::timer_wants_frame_core`, `#3002`).
+    public static func timerWantsFrame(
+        wakeDue: Double?,
+        nextFrame: Double?,
+        timeScale: Double = 1.0
+    ) -> Bool {
+        guard let due = wakeDue, let next = nextFrame else { return false }
+        return due <= next + timerTickSlack * max(0.0, timeScale)
+    }
 }
 
 public enum WindowMissed: Error, Equatable, Sendable {

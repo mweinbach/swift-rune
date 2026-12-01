@@ -408,6 +408,34 @@ public enum AppIconRegistry {
         #endif
     }
 
+    /// Whether a custom icon (`.image` or `.pair`) has been configured rather than the default
+    /// bundle/executable icon (`platform/app_icon.rs::has_custom_icon`, `#3052`).
+    public static var hasCustomIcon: Bool {
+        lock.withLock {
+            guard let choice = currentChoice?.1 else { return false }
+            if case .bundle = choice { return false }
+            return true
+        }
+    }
+
+    /// Registers the one-shot macOS `NSApplicationDidFinishLaunchingNotification` observer so any
+    /// pre-`run` icon waits until AppKit finishes launching (`platform/app_icon.rs::launched`, `#3052`).
+    public static func observeLaunch() {
+        MacOSDeferredAppIconGate.shared.observeLaunch()
+    }
+
+    /// Marks macOS launch complete and dispatches any queued pre-`run` icon (`#3052`).
+    @discardableResult
+    public static func finishLaunch() -> Bool {
+        MacOSDeferredAppIconGate.shared.finishLaunch()
+    }
+
+    /// Event-loop fallback settling a deferred pre-`run` icon if AppKit already finished launching (`#3052`).
+    @discardableResult
+    public static func settle(isLaunching: Bool = false) -> Bool {
+        MacOSDeferredAppIconGate.shared.settle(isLaunching: isLaunching)
+    }
+
     /// Sets the process-wide application icon choice (`rune::set_app_icon_choice`).
     public static func setChoice(_ icon: AppIconChoice, applyNative: Bool = true) throws {
         for bytes in icon.images() {
@@ -421,12 +449,22 @@ public enum AppIconRegistry {
             currentChoice = (g, icon)
             return g
         }
+        let isCustom: Bool
+        if case .bundle = icon {
+            isCustom = false
+        } else {
+            isCustom = true
+        }
         #if os(macOS)
         if applyNative {
-            applyMacOSChoice(generation: gen)
+            MacOSDeferredAppIconGate.shared.recordIconRequest(isCustom: isCustom) {
+                Self.applyMacOSChoice(generation: gen)
+            }
+        } else {
+            MacOSDeferredAppIconGate.shared.recordIconRequest(isCustom: isCustom, apply: {})
         }
         #else
-        let _ = (gen, applyNative)
+        let _ = (gen, applyNative, isCustom)
         #endif
     }
 
@@ -625,11 +663,13 @@ public struct DisplayLinkPacer: Sendable, Equatable {
         now: Double,
         period: Double
     ) -> Bool {
-        let half = period * 0.5
+        // Require `> period / 4` since the previous present (`#3002`), letting frames inside 75%
+        // of their budget admit the next on-time vsync while still rejecting bursts.
+        let minPresentGap = period * 0.25
         let eps = 1e-12
         let ahead = now < target
         let targetSpacingOK = lastTarget.map { target + eps >= $0 + period * 0.75 } ?? true
-        let submitSpacingOK = lastPresent.map { max(0.0, now - $0) + eps >= half } ?? true
+        let submitSpacingOK = lastPresent.map { max(0.0, now - $0) > minPresentGap + eps } ?? true
         return ahead && targetSpacingOK && submitSpacingOK
     }
 
@@ -1090,6 +1130,9 @@ public struct DisplayLinkCore: Equatable, Sendable {
         now + framePeriod(at: now)
     }
 
+    /// Hardware display refresh period before low-power/thermal/steering caps (`DisplayLinkCore::hw_period`, `#3002`).
+    public var hwPeriod: Double { period }
+
     public mutating func presented(at timestamp: Double) {
         lastPresent = timestamp
         stepDisplayLinkSteering(state: &steering, event: .presented(at: timestamp))
@@ -1104,13 +1147,13 @@ public struct DisplayLinkCore: Equatable, Sendable {
         hwPeriod: Double
     ) -> Bool {
         let eps = 1e-12
-        let half = period * 0.5
+        let minPresentGap = period * 0.25
         let minGap = abs(period - hwPeriod) <= eps
             ? (period * 0.75)
             : max(0.0, period - min(hwPeriod, period) * 0.25)
         let ahead = now < target
         let targetSpacingOK = lastTarget.map { target + eps >= $0 + minGap } ?? true
-        let submitSpacingOK = lastPresent.map { max(0.0, now - $0) + eps >= half } ?? true
+        let submitSpacingOK = lastPresent.map { max(0.0, now - $0) > minPresentGap + eps } ?? true
         return ahead && targetSpacingOK && submitSpacingOK
     }
 
@@ -1137,6 +1180,116 @@ public struct DisplayLinkCore: Equatable, Sendable {
             return .now
         }
         return .wait
+    }
+}
+
+extension DisplayLinkConstants {
+    /// Whether a display-link tick that fired `tickAge` seconds ago is still fresh enough to drive
+    /// a frame right now (`platform/display_link_machine.rs::tick_is_fresh`, `#3002`).
+    ///
+    /// Resuming from coasting rejects ticks older than `hwPeriod / 4`; active ticks tolerate up to
+    /// `hwPeriod / 2`.
+    public static func tickIsFresh(tickAge: Double, hwPeriod: Double, wasCoasting: Bool) -> Bool {
+        let limit = wasCoasting ? (hwPeriod * 0.25) : (hwPeriod * 0.5)
+        return tickAge <= limit + 1e-12
+    }
+}
+
+/// Coherent `(target, firedAt)` snapshot & coasting state for display-link callbacks
+/// (`platform/display_link.rs::Callback`, `#3002`).
+///
+/// Guarantees a single writer (`onTick`) and reader (`takeTarget`) never observe a torn
+/// `(target, firedAt)` pair, coalesces active wakes until `takeTarget()`, and refreshes
+/// `(target, firedAt)` silently during coasting until the final coast tick wakes once to stop.
+public final class DisplayLinkCallbackSeqlock: @unchecked Sendable {
+    private static let modeActive: UInt8 = 0
+    private static let modeExpired: UInt8 = 1
+
+    private let lock = NSLock()
+    private var seq: UInt64 = 0
+    private var consumedSeq: UInt64 = 0
+    private var target: UInt64 = 0
+    private var firedAt: UInt64 = 0
+    private var coast: UInt8 = modeActive
+    private var wakePending: Bool = false
+
+    public init() {}
+
+    /// Arms coasting for `ticksLeft` ticks: ticks refresh `(target, firedAt)` silently until
+    /// `ticksLeft` ticks elapse, at which point one wake is returned to stop the link.
+    public func armCoast(_ ticksLeft: UInt8) {
+        lock.lock()
+        coast = ticksLeft.addingReportingOverflow(Self.modeExpired).overflow ? UInt8.max : (ticksLeft + Self.modeExpired)
+        wakePending = false
+        lock.unlock()
+    }
+
+    /// Resumes active wake mode without discarding the latest unread `(target, firedAt)`.
+    public func armActive() {
+        lock.lock()
+        coast = Self.modeActive
+        wakePending = false
+        lock.unlock()
+    }
+
+    /// True once coasting has exhausted its ticks and the link should stop.
+    public var isCoastExpired: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return coast == Self.modeExpired
+    }
+
+    /// Handles one display-link callback tick; returns whether to wake the main thread.
+    @discardableResult
+    public func onTick(target newTarget: UInt64, firedAt newFiredAt: UInt64) -> Bool {
+        lock.lock()
+        seq &+= 1
+        target = newTarget
+        firedAt = newFiredAt
+        seq &+= 1
+
+        let shouldWake: Bool
+        if coast == Self.modeActive {
+            if !wakePending {
+                wakePending = true
+                shouldWake = true
+            } else {
+                shouldWake = false
+            }
+        } else if coast > Self.modeExpired {
+            coast -= 1
+            shouldWake = (coast == Self.modeExpired)
+        } else {
+            shouldWake = false
+        }
+        lock.unlock()
+        return shouldWake
+    }
+
+    /// Clears `wakePending` and returns the latest unread `(target, firedAt)` pair,
+    /// or `(0, 0)` if no new tick arrived since the previous read or `reset()`.
+    public func takeTarget() -> (target: UInt64, firedAt: UInt64) {
+        lock.lock()
+        wakePending = false
+        guard seq != consumedSeq else {
+            lock.unlock()
+            return (0, 0)
+        }
+        consumedSeq = seq
+        let out = (target, firedAt)
+        lock.unlock()
+        return out
+    }
+
+    /// Resets coasting, pending wake, and unread target state.
+    public func reset() {
+        lock.lock()
+        coast = Self.modeActive
+        wakePending = false
+        consumedSeq = seq
+        target = 0
+        firedAt = 0
+        lock.unlock()
     }
 }
 

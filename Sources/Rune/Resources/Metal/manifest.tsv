@@ -5,5 +5,7 @@ shader_windfoil_rgb	e296d88de35b9e06
 layer_blur	1de55b8be9ca2f09
 backdrop_blur	d9827e07ba3302c7
 backdrop_composite	60bdaffea342da14
+damage_clear	0da147810623e05c
+damage_blit	707aea46581b6a1f
 video	932a25937d4132fb
 legacy_rune	43af4f18f83f74d0

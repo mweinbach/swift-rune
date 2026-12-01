@@ -1315,8 +1315,13 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
         }
         let needsNext = needsFrame()
         let wakeAt = needsNext ? nil : entry.wakeDeadline(runtimeObj: runtime, covered: false)
-        let timerWantsFrame = paced && timeScale > 0 && wakeAt.map { $0 <= t + timeScale / displayLinkDriver.refreshHz } == true
+        let timerWantsFrame = paced && timeScale > 0 && WindowPacingConstants.timerWantsFrame(
+            wakeDue: wakeAt,
+            nextFrame: t + timeScale / displayLinkDriver.refreshHz,
+            timeScale: timeScale
+        )
         let isAnimating = needsNext || timerWantsFrame
+        _ = AppIconRegistry.settle(isLaunching: false)
         let canRest = wakeAt != nil && !isAnimating && paced && !nativeMaterials && nativeTrace == nil && !entry.compositorDrawsOwnContent
         let restingFrame = canRest ? SettledWindowFrame(renderFrame, scale: Float(metalLayer.contentsScale)) : nil
         surfaceMeter.redraw(paced: targetTimestamp != nil || displayLinkDriver.isDeadlineTick)
@@ -1882,6 +1887,9 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
     ) throws {
         ReadySignal.runStarts()
         RelaunchController.waitForPrevious()
+        if MacOSLaunchPolicy.shouldParallelLaunchCurrentProcess(hasAppIcon: AppIconRegistry.hasCustomIcon) {
+            prewarmSystemFonts()
+        }
 
         let app = NSApplication.shared
         app.setActivationPolicy(options.accessory ? .accessory : .regular)
@@ -1892,6 +1900,7 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
 
         let host = RuneMultiWindowHost(runOptions: options, parsed: parsed)
         app.delegate = host
+        AppIconRegistry.observeLaunch()
         JumpListStore.installDockMenuIfReady()
         MacOSQuitHook.install()
         defer {
@@ -1916,6 +1925,10 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
         }
         for slot in host.slots { try slot.view.finishTrace() }
         QuitLifecycle.finishOrderlyExit()
+    }
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = AppIconRegistry.finishLaunch()
     }
 
     private func openEntry(_ specEntry: NativeHostedWindowEntry, traced: Bool = false) throws {
@@ -1949,7 +1962,7 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
             macos: specEntry.macosWindow,
             openAs: specEntry.openAs
         )
-        let renderer = try MetalRenderer(device: MetalAdapterPicker.forScreen(window.screen))
+        let renderer = try MetalRenderer.adoptPrewarmedOrCreate(for: MetalAdapterPicker.forScreen(window.screen))
         let respectSysDark = parsed.darkOverride == nil && specEntry.darkOverride == nil
         let contentRect = window.contentRect(forFrameRect: window.frame)
         let viewport = Vec2(Float(contentRect.width), Float(contentRect.height))

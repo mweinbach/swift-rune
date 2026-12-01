@@ -11,15 +11,24 @@ public final class CpuBootPool: @unchecked Sendable {
     public var threads: Int { 1 }
     public func run(extra: Int, _ job: @Sendable () -> Void) { job() }
     #else
-    private final class SharedState: @unchecked Sendable {
+    fileprivate final class SharedState: @unchecked Sendable {
         let cond = NSCondition()
         var leaving = false
         var round: UInt64 = 0
         var wanted: Int = 0
         var running: Int = 0
+        var liveWorkers: Int = 0
         var currentJobPtr: UnsafePointer<@Sendable () -> Void>?
 
         func work(index k: Int) {
+            defer {
+                cond.lock()
+                liveWorkers = max(0, liveWorkers - 1)
+                if liveWorkers == 0 {
+                    cond.broadcast()
+                }
+                cond.unlock()
+            }
             var lastRound: UInt64 = 0
             while true {
                 var jobPtr: UnsafePointer<@Sendable () -> Void>?
@@ -50,19 +59,48 @@ public final class CpuBootPool: @unchecked Sendable {
         }
     }
 
+    /// Runnable worker handle passed to custom spawn closures (`cpu_boot/pool.rs::Worker`, `#29ffe62bb`).
+    public struct WorkerHandle: Sendable {
+        fileprivate let shared: SharedState
+        public let index: Int
+
+        public func run() {
+            shared.work(index: index)
+        }
+    }
+
     private let state = SharedState()
     private var workers: [Thread] = []
 
-    public init(threads: Int) {
+    public convenience init(threads: Int) {
+        self.init(threads: threads) { name, worker in
+            let thread = Thread {
+                worker.run()
+            }
+            thread.name = name
+            thread.start()
+            return thread
+        }
+    }
+
+    /// Creates a pool spawning up to `max(1, threads) - 1` workers via `spawn`. Stops at the first
+    /// `nil` spawn result so live worker indices stay contiguous (`Pool::new_with`, `#29ffe62bb`).
+    public init(threads: Int, spawn: (String, WorkerHandle) -> Thread?) {
         let count = max(1, threads)
         let shared = self.state
         for k in 1..<count {
-            let thread = Thread {
-                shared.work(index: k)
+            let worker = WorkerHandle(shared: shared, index: k)
+            shared.cond.lock()
+            shared.liveWorkers += 1
+            shared.cond.unlock()
+            guard let thread = spawn("rune-cpu-paint-\(k)", worker) else {
+                shared.cond.lock()
+                shared.liveWorkers = max(0, shared.liveWorkers - 1)
+                shared.cond.broadcast()
+                shared.cond.unlock()
+                break
             }
-            thread.name = "rune-cpu-paint-\(k)"
             workers.append(thread)
-            thread.start()
         }
     }
 
@@ -73,6 +111,9 @@ public final class CpuBootPool: @unchecked Sendable {
         }
         state.leaving = true
         state.cond.broadcast()
+        while state.liveWorkers > 0 {
+            state.cond.wait()
+        }
         state.cond.unlock()
     }
 
@@ -127,8 +168,8 @@ private struct PoolThreadsExec: CpuBootExec {
 
 public enum CpuBootScroll {
     public struct Prev: Sendable {
-        public let instances: [RenderInstance]
-        public let bins: CpuBootBin.Bins
+        public var instances: [RenderInstance]
+        public var bins: CpuBootBin.Bins
     }
 
     public struct Shift: Sendable {
@@ -564,6 +605,9 @@ public final class CpuPainter {
     private var stride: Int = 0
     private var dirty: [UInt32] = []
     private var prev: CpuBootScroll.Prev? = nil
+    private var spareBins = CpuBootBin.Bins()
+    private var binsScratch = CpuBootBin.BinsScratch()
+    private var redo: [Bool] = []
     private var resets: Int = 0
     private var flags: SceneFlags? = nil
     private var clear: SIMD4<Float>?
@@ -578,7 +622,15 @@ public final class CpuPainter {
     func attachMasks(to atlas: GlyphAtlas) { atlas.fillMasks(on: pool) }
 
     public func forget() {
-        hashes.removeAll()
+        hashes.removeAll(keepingCapacity: true)
+        if let oldPrev = prev {
+            spareBins = oldPrev.bins
+            spareBins.clear()
+        } else {
+            spareBins.clear()
+        }
+        binsScratch.clear()
+        redo.removeAll(keepingCapacity: true)
         prev = nil
         flags = nil
         clear = nil
@@ -617,7 +669,9 @@ public final class CpuPainter {
         flags = currentFlags
         clear = scene.clear
 
-        let bins = CpuBootBin.Bins.build(for: scene)
+        var bins = spareBins
+        spareBins = CpuBootBin.Bins()
+        bins.refill(for: scene, scratch: &binsScratch)
         let binned = RuneExecutionContext.uptimeNanoseconds
 
         each.removeAll(keepingCapacity: true)
@@ -653,7 +707,8 @@ public final class CpuPainter {
         }
         func hashChanged(_ t: Int) -> Bool { before(t) != nextHashes[t] }
 
-        var redo = [Bool](repeating: false, count: nextHashes.count)
+        redo.removeAll(keepingCapacity: true)
+        redo.append(contentsOf: repeatElement(false, count: nextHashes.count))
         for (_, rec) in bins.blurs {
             let regTiles = CpuBootBin.regionTiles(rec.region, cols: bins.cols, rows: bins.rows)
             if all || regTiles.contains(where: hashChanged) {
@@ -744,7 +799,15 @@ public final class CpuPainter {
             CpuBootDamage.add(shift.rect, to: &rects, maxRects: Self.maxRects)
         }
         let scrolled: (Int32, Int)? = shift.map { ($0.dy, Int($0.rect[1])) }
-        prev = CpuBootScroll.Prev(instances: scene.instances, bins: bins)
+        if var previous = prev {
+            spareBins = previous.bins
+            previous.instances.removeAll(keepingCapacity: true)
+            previous.instances.append(contentsOf: scene.instances)
+            previous.bins = bins
+            prev = previous
+        } else {
+            prev = CpuBootScroll.Prev(instances: scene.instances, bins: bins)
+        }
 
         return CpuBootPainted(
             dirtyTiles: dirty.count,
@@ -824,7 +887,8 @@ public final class CpuPainter {
 
         let bins = prev.bins
         let tiles = bins.tileCount
-        marked = [Bool](repeating: false, count: tiles)
+        marked.removeAll(keepingCapacity: true)
+        marked.append(contentsOf: repeatElement(false, count: tiles))
         for n in changed {
             let b = bins.bounds[Int(n)]
             if b.z <= b.x || b.w <= b.y { continue }

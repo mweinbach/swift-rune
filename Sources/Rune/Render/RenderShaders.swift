@@ -1759,4 +1759,50 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
         return (c.x + c.y + c.z) / 3.0;
     }
     """
+
+    /// Fullscreen non-blending scissor-clipped clear shader (`crates/rune/src/render/damaged.rs::CLEAR_WGSL`, `#3081`)
+    /// so transparent surfaces (`clear == [0, 0, 0, 0]`, e.g. overlays) and opaque surfaces can clear
+    /// damaged rectangles in the retained frame without blending over prior pixels.
+    public static let damageClearMSL = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    vertex float4 damage_clear_vs(uint vid [[vertex_id]]) {
+        constexpr float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+        return float4(pts[vid], 0.0, 1.0);
+    }
+
+    fragment float4 damage_clear_fs(constant float4 &color [[buffer(0)]]) {
+        return color;
+    }
+    """
+
+    /// Fullscreen blit shader copying the retained damage texture into swapchain drawables that
+    /// lack `COPY_DST` / blit usage (`crates/rune/src/render/damaged.rs::BLIT_WGSL`).
+    public static let damageBlitMSL = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct DamageBlitOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex DamageBlitOut damage_blit_vs(uint vid [[vertex_id]]) {
+        constexpr float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+        float2 p = pts[vid];
+        DamageBlitOut out;
+        out.position = float4(p, 0.0, 1.0);
+        out.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+        return out;
+    }
+
+    fragment float4 damage_blit_fs(
+        DamageBlitOut in [[stage_in]],
+        texture2d<float> src [[texture(0)]],
+        sampler samp [[sampler(0)]]
+    ) {
+        return src.sample(samp, in.uv);
+    }
+    """
 }

@@ -59,8 +59,36 @@ public final class MetalRenderer {
     private var referenceImagePages: [AtlasTexture] = []
     private var surfaceRenderer: SurfaceRenderer?
     internal let renderEngine: RenderFrameEngine
+    public private(set) var deviceKey: DeviceKey
+    private var ownedGpuLease: GpuLease?
+    private weak var attachedGpuLease: GpuLease?
+    private var attachedGpuTracker: GpuDeviceTracker?
 
     public var activeSurfaceRenderer: SurfaceRenderer? { surfaceRenderer }
+
+    /// Returns a weak `GpuHandle` lending this renderer's Metal device and command queue
+    /// (`Renderer::gpu_handle`, `#2990`), or `nil` when detached.
+    public func gpuHandle() -> GpuHandle? {
+        guard let tracker = attachedGpuTracker else { return nil }
+        return GpuHandle(lease: attachedGpuLease, tracker: tracker, key: deviceKey)
+    }
+
+    /// Attaches an externally owned `WarmedGpuHandle` weakly (`Renderer::attach_gpu`, `#2990`):
+    /// dropping `warmed` releases its lease so existing and future `GpuHandle`s report `isLost`.
+    public func attachGpu(_ warmed: WarmedGpuHandle) {
+        ownedGpuLease = nil
+        attachedGpuLease = warmed.lease
+        attachedGpuTracker = warmed.tracker
+        deviceKey = warmed.deviceKey
+    }
+
+    /// Detaches any host GPU lease so `gpuHandle()` returns `nil` and previously lent handles
+    /// backed by this renderer's owned lease report `isLost`.
+    public func detachGpu() {
+        ownedGpuLease = nil
+        attachedGpuLease = nil
+        attachedGpuTracker = nil
+    }
 
     internal func acquireSurfaceRenderer(pixelFormat: MTLPixelFormat) -> SurfaceRenderer? {
         if surfaceRenderer == nil {
@@ -89,13 +117,45 @@ public final class MetalRenderer {
         renderEngine.layersPool.registerTracker(nil)
     }
 
-    public init(device: MTLDevice? = nil) throws {
+    public convenience init(warmed: WarmedGpuHandle) throws {
+        try self.init(
+            device: warmed.device,
+            commandQueue: warmed.commandQueue,
+            tracker: warmed.tracker,
+            ownedLease: warmed.lease,
+            deviceKey: warmed.deviceKey
+        )
+    }
+
+    public convenience init(device: MTLDevice? = nil) throws {
         guard let dev = device ?? MetalAdapterPicker.select(),
               let queue = dev.makeCommandQueue() else {
             throw RendererError.metalUnavailable
         }
+        let tracker = GpuDeviceTracker(device: dev)
+        let lease = GpuLease(device: dev, commandQueue: queue, tracker: tracker)
+        try self.init(
+            device: dev,
+            commandQueue: queue,
+            tracker: tracker,
+            ownedLease: lease,
+            deviceKey: DeviceKey.next()
+        )
+    }
+
+    private init(
+        device dev: MTLDevice,
+        commandQueue queue: MTLCommandQueue,
+        tracker: GpuDeviceTracker,
+        ownedLease: GpuLease,
+        deviceKey: DeviceKey
+    ) throws {
         self.device = dev
         self.commandQueue = queue
+        self.deviceKey = deviceKey
+        self.ownedGpuLease = ownedLease
+        self.attachedGpuLease = ownedLease
+        self.attachedGpuTracker = tracker
 
         let library: MTLLibrary
         do {
@@ -164,7 +224,7 @@ public final class MetalRenderer {
         sampDesc.sAddressMode = .clampToEdge
         sampDesc.tAddressMode = .clampToEdge
         self.samplerLinear = dev.makeSamplerState(descriptor: sampDesc)!
-        self.renderEngine = try RenderFrameEngine(device: dev)
+        self.renderEngine = try RenderFrameEngine(device: dev, gpuLoss: tracker)
         self.renderEngine.layersPool.drawingQueue = queue
     }
 

@@ -56,7 +56,7 @@ extension MetalRenderer {
             }
         }
         let context = CompositorFrame(
-            deviceKey: DeviceKey(rawValue: device.registryID), pixelSize: (texture.width, texture.height),
+            deviceKey: self.deviceKey, pixelSize: (texture.width, texture.height),
             dt: dt, updateMilliseconds: updateMilliseconds, srgbBlend: frame.srgbBlend, runtime: runtime,
             device: device, commandQueue: commandQueue, commandBuffer: commandBuffer, targetTexture: texture,
             pixelFormat: texture.pixelFormat, renderer: self,
