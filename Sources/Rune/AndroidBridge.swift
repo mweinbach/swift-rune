@@ -186,6 +186,7 @@ public enum AndroidBridgeContracts {
         .init(className: runeViewClass, methodName: "openDocumentFd", signature: "(Ljava/lang/String;Ljava/lang/String;)I"),
         .init(className: runeViewClass, methodName: "updateSelectionUi", signature: AndroidSelection.updateSelectionUiSignature),
         .init(className: runeViewClass, methodName: "getClipboard", signature: "()Ldev/rune/RuneClipboard;"),
+        .init(className: runeViewClass, methodName: "setSurfaceTranslucent", signature: "(Z)V"),
     ]
 
     /// Java/Kotlin callback methods invoked from native code on `dev.rune.RuneClipboard`.
@@ -219,10 +220,34 @@ public final class AndroidHostCoordinator {
     public private(set) var lastImeState: (editor: AndroidEditorConfig?, restart: Bool)? = nil
     public private(set) var performedHaptics: [Int32] = []
     public private(set) var lastSelectionPresentation: AndroidSelectionPresentation = AndroidSelectionPresentation()
+    public private(set) var surfaceTranslucent: Bool = false
+    public private(set) var surfaceTranslucentUpdates: [Bool] = []
     public private(set) var didShutdown: Bool = false
 
     /// Optional surface configuration hook invoked by `.attachSurface` (for testing attach failure recovery, `r574`).
     public var attachConfigure: ((AndroidSurfaceConfiguration) -> Result<Void, AndroidSurfaceError>)? = nil
+
+    /// Returns the new translucent state when `pages.topTransparent` differs from what was last
+    /// pushed to `RuneView.setSurfaceTranslucent(boolean)` (`Host::take_surface_translucent_sync`, #3036).
+    public func takeSurfaceTranslucentSync() -> Bool? {
+        let want = pages.topTransparent
+        if want == surfaceTranslucent {
+            return nil
+        }
+        surfaceTranslucent = want
+        return want
+    }
+
+    /// Synchronizes `RuneView.setSurfaceTranslucent` if the top page's transparency changed.
+    @discardableResult
+    public func syncSurfaceTranslucent() -> Bool? {
+        guard !didShutdown, let translucent = takeSurfaceTranslucentSync() else { return nil }
+        surfaceTranslucentUpdates.append(translucent)
+        #if os(Android)
+        rune_android_set_surface_translucent(translucent ? 1 : 0)
+        #endif
+        return translucent
+    }
 
     public init(
         pages: AndroidPageStack = AndroidPageStack(),
@@ -246,6 +271,9 @@ public final class AndroidHostCoordinator {
         for effect in effects {
             apply(effect)
         }
+        if !didShutdown {
+            _ = syncSurfaceTranslucent()
+        }
         return effects
     }
 
@@ -267,8 +295,16 @@ public final class AndroidHostCoordinator {
             // fails, roll `machineState` back via `.surfaceDestroyed` and detach cleanly so
             // subsequent `.scheduleFrame` effects do not target an unattached surface.
             let configure = attachConfigure ?? { _ in .success(()) }
-            switch surface.attach(viewport: viewport, scale: scale, srgbBlend: pages.topSrgbBlend, configure: configure) {
+            let wantTransparent = pages.topTransparent
+            switch surface.attach(
+                viewport: viewport,
+                scale: scale,
+                srgbBlend: pages.topSrgbBlend,
+                transparent: wantTransparent,
+                configure: configure
+            ) {
             case .success(let applied):
+                pages.topPage?.setEffectiveTransparent(surface.effectiveTransparent)
                 pages.setViewport(applied.viewport, scale: applied.scale)
                 let selEffects = AndroidSelection.step(&selectionState, event: .resume).array
                 applySelectionEffects(selEffects)
@@ -339,6 +375,8 @@ public final class AndroidHostCoordinator {
             lastWakeDelayMs = Int64((clamped * 1000.0).rounded(.up))
 
         case .drawFrame:
+            let effectiveTransparent = surface.syncTransparent(pages.topTransparent, srgbBlend: pages.topSrgbBlend)
+            pages.topPage?.setEffectiveTransparent(effectiveTransparent)
             let animating = pages.stepTopFrame(dt: 1.0 / 60.0)
             let (editorSnap, _) = pages.sampleEditor(fieldTapped: false)
             let selWake = selectionState.wakeAfterSeconds(now: nowSeconds)

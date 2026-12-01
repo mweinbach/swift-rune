@@ -22,6 +22,8 @@ const char *rune_overlay_error(void);
 RuneOverlayBackend rune_overlay_backend(RuneLinuxOverlay *);
 uint32_t rune_overlay_xid(RuneLinuxOverlay *);
 int rune_overlay_has_keys(RuneLinuxOverlay *);
+int rune_overlay_supports_idle_inhibit(RuneLinuxOverlay *);
+int rune_overlay_set_inhibit_idle(RuneLinuxOverlay *, int inhibit);
 int rune_overlay_make_current(RuneLinuxOverlay *);
 int rune_overlay_uses_gles(RuneLinuxOverlay *);
 int rune_overlay_scale(RuneLinuxOverlay *);

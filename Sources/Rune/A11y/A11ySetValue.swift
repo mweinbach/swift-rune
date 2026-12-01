@@ -98,6 +98,8 @@ private final class ElementA11yWave1BExtra: @unchecked Sendable, Equatable {
     var columnCount: Int?
     var rowIndex: Int?
     var columnIndex: Int?
+    var rowSpan: Int?
+    var columnSpan: Int?
     var inputMode: InputMode?
     var autofill: Autofill?
     var liveRegion: LiveRegionPoliteness?
@@ -113,6 +115,7 @@ private final class ElementA11yWave1BExtra: @unchecked Sendable, Equatable {
         !ariaDisabled && !multiselectable && !required && hasPopup == nil && orientation == nil &&
         autoComplete == nil && current == nil && controls == nil && owns == nil && listStart == nil &&
         rowCount == nil && columnCount == nil && rowIndex == nil && columnIndex == nil &&
+        rowSpan == nil && columnSpan == nil &&
         inputMode == nil && autofill == nil && liveRegion == nil && !liveRegionOff && !readOnly &&
         !helpWhenTruncated && customActions.isEmpty && !hasSecondaryPress && !hasActionDelegate
     }
@@ -138,6 +141,8 @@ private final class ElementA11yWave1BExtra: @unchecked Sendable, Equatable {
             lhs.columnCount == rhs.columnCount &&
             lhs.rowIndex == rhs.rowIndex &&
             lhs.columnIndex == rhs.columnIndex &&
+            lhs.rowSpan == rhs.rowSpan &&
+            lhs.columnSpan == rhs.columnSpan &&
             lhs.inputMode == rhs.inputMode &&
             lhs.autofill == rhs.autofill &&
             lhs.liveRegion == rhs.liveRegion &&
@@ -177,6 +182,8 @@ private final class ElementA11yWave1BExtra: @unchecked Sendable, Equatable {
         let columnCount = cold?.a11yColumnCount
         let rowIndex = cold?.a11yRowIndex.map { max(1, $0) - 1 }
         let columnIndex = cold?.a11yColumnIndex.map { max(1, $0) - 1 }
+        let rowSpan = el.a11yRowSpanValue
+        let columnSpan = el.a11yColumnSpanValue
         let inputMode = cold?.inputMode
         let autofill = cold?.autofill
         let helpWhenTruncated = el.isHelpWhenTruncated
@@ -200,6 +207,8 @@ private final class ElementA11yWave1BExtra: @unchecked Sendable, Equatable {
         box.columnCount = columnCount
         box.rowIndex = rowIndex
         box.columnIndex = columnIndex
+        box.rowSpan = rowSpan
+        box.columnSpan = columnSpan
         box.inputMode = inputMode
         box.autofill = autofill
         box.liveRegion = effLive?.politeness
@@ -263,6 +272,8 @@ public struct ElementA11yInput: Sendable, Equatable {
     internal var columnCount: Int? { _extra?.columnCount }
     internal var rowIndex: Int? { _extra?.rowIndex }
     internal var columnIndex: Int? { _extra?.columnIndex }
+    internal var rowSpan: Int? { _extra?.rowSpan }
+    internal var columnSpan: Int? { _extra?.columnSpan }
     internal var inputMode: InputMode? { _extra?.inputMode }
     internal var autofill: Autofill? { _extra?.autofill }
     internal var liveRegion: LiveRegionPoliteness? { _extra?.liveRegion }

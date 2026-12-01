@@ -1,9 +1,69 @@
 import Foundation
 
 // =============================================================================
-// X11 Support (`platform/x11/{activation,aspect_ratio,query,window_menu,
-//   wm_state,xwayland}.rs`)
+// X11 Support (`platform/x11.rs`, `platform/x11/{activation,aspect_ratio,query,
+//   window_menu,wm_state,xwayland}.rs`)
 // =============================================================================
+
+// MARK: - Shared X11 Window ID & Screen Extraction (`platform/x11.rs::window_ids`, `7ab486a43`)
+
+/// Shared X11 window ID and screen index extractor deduped across `x11/overlay.rs`,
+/// `x11/window_menu.rs`, and `x11/wm_state.rs` (`7ab486a43`).
+public enum X11WindowIds {
+    /// Native window handle variants inspected for an X11 window ID.
+    public enum RawWindowHandle: Sendable, Equatable, Hashable {
+        case xlib(window: UInt)
+        case xcb(window: UInt32)
+        case wayland
+        case other
+    }
+
+    /// Native display handle variants inspected for an X11 screen index.
+    public enum RawDisplayHandle: Sendable, Equatable, Hashable {
+        case xlib(screen: Int32)
+        case xcb(screen: Int32)
+        case wayland
+        case other
+    }
+
+    /// Extracted X11 window ID and optional screen index.
+    public struct Resolved: Sendable, Equatable, Hashable {
+        public var windowId: UInt32
+        public var screen: Int?
+
+        public init(windowId: UInt32, screen: Int?) {
+            self.windowId = windowId
+            self.screen = screen
+        }
+    }
+
+    /// Extracts `(windowId, screen)` from raw window/display handles, returning `nil` off X11
+    /// or if an Xlib window ID overflows `UInt32` (or an XCB window ID is 0).
+    public static func resolve(
+        window: RawWindowHandle,
+        display: RawDisplayHandle?
+    ) -> Resolved? {
+        let xwindow: UInt32
+        switch window {
+        case .xlib(let raw):
+            guard let id = UInt32(exactly: raw) else { return nil }
+            xwindow = id
+        case .xcb(let raw):
+            guard raw != 0 else { return nil }
+            xwindow = raw
+        case .wayland, .other:
+            return nil
+        }
+        let screen: Int?
+        switch display {
+        case .xlib(let s), .xcb(let s):
+            screen = s >= 0 ? Int(s) : nil
+        case .wayland, .other, nil:
+            screen = nil
+        }
+        return Resolved(windowId: xwindow, screen: screen)
+    }
+}
 
 // MARK: - X11 Startup-Notification Activation (`x11/activation.rs`)
 

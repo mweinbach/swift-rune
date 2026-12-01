@@ -27,6 +27,9 @@ typedef struct RuneUiaNode {
     int8_t toggle; /* -1 if unavailable, otherwise UIA ToggleState */
     int8_t selected, expanded; /* -1 if unspecified */
     int32_t level, position, size_of_set; /* one-based, zero if unspecified */
+    int32_t row_count, column_count; /* -1 if unspecified */
+    int32_t row_index, column_index; /* zero-based, -1 if unspecified */
+    int32_t row_span, column_span;   /* one-based, <= 0 defaults to 1 */
     int8_t live;   /* 0 = off, 1 = polite, 2 = assertive */
     uint8_t scroll_item;
     uint8_t modal;

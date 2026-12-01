@@ -964,4 +964,137 @@ public enum WaylandBackdropPolicy {
             return true
         }
     }
+
+    /// Per-surface Wayland blur holder backed by `LayerShellSharedGlobals` instead of a separate
+    /// thread-local display controller, supporting draining capability updates while an overlay is
+    /// hidden (`platform/wayland/backdrop/wire.rs::SurfaceBlur`, `9fd4eb80a`).
+    public struct SharedSurfaceBlur: Sendable {
+        public let globals: LayerShellSharedGlobals
+        public private(set) var tracker = SurfaceBlurTracker()
+        public private(set) var lastCapabilityGen: UInt64
+        public private(set) var isClosed: Bool = false
+
+        public init(
+            globals: LayerShellSharedGlobals,
+            initialExtCapabilities: UInt32 = 0
+        ) {
+            self.globals = globals
+            self.lastCapabilityGen = globals.ensureBlurBound(initialExtCapabilities: initialExtCapabilities)
+        }
+
+        /// Returns a lightweight handle that keeps this display's shared Wayland globals alive
+        /// across overlay hide/show cycles without retaining per-surface proxies.
+        public func globalsHandle() -> LayerShellSharedGlobalsHandle {
+            globals.handle()
+        }
+
+        /// Dispatches queued events on `globals` and returns `true` if blur capability changed
+        /// since this surface last synced (`SurfaceBlur::poll_capability_change`, `9fd4eb80a`).
+        @discardableResult
+        public mutating func pollCapabilityChange() -> Bool {
+            let (_, capabilityGen) = globals.dispatchBlur()
+            return capabilityGen != lastCapabilityGen
+        }
+
+        /// Drains blur capability updates while an overlay or window is hidden (`overlay/draw/mod.rs`
+        /// calling `poll_wayland_backdrop` while hidden, `9fd4eb80a`), returning `true` if capability
+        /// changed and advancing `lastCapabilityGen` when `acknowledge` is true.
+        @discardableResult
+        public mutating func drainWhileHidden(acknowledge: Bool = true) -> Bool {
+            let (_, capabilityGen) = globals.dispatchBlur()
+            let changed = capabilityGen != lastCapabilityGen
+            if acknowledge {
+                lastCapabilityGen = capabilityGen
+            }
+            return changed
+        }
+
+        public var needsWakeOnRead: Bool {
+            !isClosed && globals.blurNeedsWakeOnRead()
+        }
+
+        public var hasPendingEvents: Bool {
+            !isClosed && globals.blurHasPendingEvents(lastCapabilityGen: lastCapabilityGen)
+        }
+
+        /// Synchronizes blur state against `globals` and `seam`, flushing `globals` when needed.
+        public mutating func sync<S: WaylandBlurSeam>(
+            requested: WindowBackdrop,
+            transparent: Bool,
+            alphaMode: SurfaceCompositeAlphaMode?,
+            cpuPainter: Bool,
+            regionSpec: WaylandBlurRegionMath.RegionSpec,
+            materialRegion: WaylandBlurRegionMath.BlurRegion = .empty,
+            envMode: MaterialMode = .auto,
+            isOverlay: Bool = false,
+            forceReapply: Bool = false,
+            presentingFrame: Bool = false,
+            seam: inout S
+        ) -> BlurSync {
+            if isClosed {
+                return BlurSync(
+                    active: .none,
+                    supportedMask: 0,
+                    materialBlurEnabled: false,
+                    opaqueFallback: WaylandBackdropPolicy.needsOpaqueFallback(
+                        isOverlay: isOverlay,
+                        transparent: transparent,
+                        requested: requested,
+                        active: .none
+                    ),
+                    needsCommit: false
+                )
+            }
+            let (proto, capabilityGen) = globals.dispatchBlur()
+            lastCapabilityGen = capabilityGen
+            let inputs = Inputs(
+                requested: requested,
+                isWayland: true,
+                transparent: transparent,
+                alphaMode: alphaMode,
+                cpuPainter: cpuPainter,
+                protocol: proto
+            )
+            let effectiveMaterials: WaylandBlurRegionMath.BlurRegion =
+                (presentingFrame || tracker.acceptsBackdropMaterials) ? materialRegion : .empty
+            let outcome: BlurSync
+            if presentingFrame {
+                outcome = tracker.syncFrameMaterials(
+                    inputs: inputs,
+                    wholeSurfaceSpec: regionSpec,
+                    materialRegion: effectiveMaterials,
+                    envMode: envMode,
+                    isOverlay: isOverlay,
+                    seam: &seam
+                )
+            } else {
+                outcome = tracker.syncBackdrop(
+                    inputs: inputs,
+                    wholeSurfaceSpec: regionSpec,
+                    materialRegion: effectiveMaterials,
+                    envMode: envMode,
+                    isOverlay: isOverlay,
+                    forceReapply: forceReapply,
+                    seam: &seam
+                )
+            }
+            if outcome.needsCommit {
+                globals.flushBlur()
+            }
+            return outcome
+        }
+
+        /// Destroys any active blur proxies before `wl_surface.destroy()` and flushes `globals`.
+        public mutating func markClosed<S: WaylandBlurSeam>(seam: inout S) {
+            guard !isClosed else { return }
+            isClosed = true
+            if tracker.close(seam: &seam) {
+                globals.flushBlur()
+            }
+        }
+
+        /// Kept for teardown call sites; blur managers live on `LayerShellSharedGlobals` and tear
+        /// down automatically when the last holder drops (`backdrop/wire.rs::shutdown`, `9fd4eb80a`).
+        public static func shutdown() {}
+    }
 }

@@ -452,12 +452,17 @@ public extension AccessibilityTreeBuilder {
                 return [elements[targetIdx].key ?? elements[targetIdx].path]
             }
             let givenName = AccessibilityNameSource.nonblank(info.label) ?? relatedWords(input?.labelledBy)
+            let isFocusableNode = focusAllowed && info.focusable
             let controlName = AccessibilityRoleRules.controlName(
                 given: givenName, role: resolvedRole, isDefaultButton: input?.isDefaultButton == true, secure: isSecure,
+                focusable: isFocusableNode, selected: info.itemSelected,
                 words: words(idx)
             )
             let spokenNonBlank = isSecure ? nil : AccessibilityNameSource.nonblank(info.text)
-            let contentNameForHelp: String? = (givenName == nil && spokenNonBlank == nil && AccessibilityRoleRules.isNamedByAccessKit(resolvedRole) && !isSecure)
+            let contentNameForHelp: String? = (givenName == nil && spokenNonBlank == nil
+                && (AccessibilityRoleRules.isNamedByAccessKit(resolvedRole)
+                    || AccessibilityRoleRules.isReadThroughListItem(role: resolvedRole, focusable: isFocusableNode, selected: info.itemSelected))
+                && !isSecure)
                 ? contentWords(idx)
                 : nil
             let existingName = controlName ?? spokenNonBlank ?? contentNameForHelp
@@ -513,7 +518,7 @@ public extension AccessibilityTreeBuilder {
                 range: input?.range,
                 frame: rect,
                 isFocused: focusAllowed && (focusedPath.map { info.path == $0 } ?? info.focused),
-                isFocusable: focusAllowed && info.focusable,
+                isFocusable: isFocusableNode,
                 isSelected: info.itemSelected,
                 isExpanded: info.expanded,
                 level: info.level.map { max(0, $0 - 1) },
@@ -525,6 +530,8 @@ public extension AccessibilityTreeBuilder {
                 columnCount: input?.columnCount,
                 rowIndex: input?.rowIndex,
                 columnIndex: input?.columnIndex,
+                rowSpan: input?.rowSpan,
+                columnSpan: input?.columnSpan,
                 controls: relatedTarget(input?.controls),
                 owns: relatedTarget(input?.owns),
                 hasPopup: isSecure ? nil : input?.hasPopup,
@@ -1189,13 +1196,20 @@ public extension Runtime {
             let resolvedValue = isSecure ? nil : value
             let labelledByText = el.a11yLabelledBy.flatMap { a11yKeyed(from: idx, key: $0) }.flatMap(a11yWords)
             let describedByText = el.a11yDescribedBy.flatMap { a11yKeyed(from: idx, key: $0) }.flatMap(a11yWords)
+            let hasLinks = !isSecure && el.a11yRawRole != "list-marker" && hasActiveTextLinks(el)
+            let isFocusableNode = !hasLinks && focusAllowed && el.focusable
+            let focusSelected = el.itemSelected || el.isFocusSelected
             let givenName = AccessibilityNameSource.nonblank(el.a11yLabel) ?? labelledByText
             let controlName = AccessibilityRoleRules.controlName(
                 given: givenName, role: resolvedRole, isDefaultButton: el.isDefaultButton, secure: isSecure,
+                focusable: isFocusableNode, selected: focusSelected,
                 words: a11yWords(idx)
             )
             let spokenNonBlank = isSecure ? nil : AccessibilityNameSource.nonblank(spokenPlain)
-            let contentNameForHelp: String? = (givenName == nil && spokenNonBlank == nil && AccessibilityRoleRules.isNamedByAccessKit(resolvedRole) && !isSecure)
+            let contentNameForHelp: String? = (givenName == nil && spokenNonBlank == nil
+                && (AccessibilityRoleRules.isNamedByAccessKit(resolvedRole)
+                    || AccessibilityRoleRules.isReadThroughListItem(role: resolvedRole, focusable: isFocusableNode, selected: focusSelected))
+                && !isSecure)
                 ? a11yContentWords(idx)
                 : nil
             let existingName = controlName ?? spokenNonBlank ?? contentNameForHelp
@@ -1224,12 +1238,27 @@ public extension Runtime {
                 authoredDescription: el.a11yRoleDescription
             )
             let inFocusGroup = findFocusGroupAncestor(of: idx).map { $0 != idx } ?? false
-            let selectedState: Bool? = (el.itemSelected || (selectableRoles.contains(el.role) && inFocusGroup)) ? el.itemSelected : nil
+            let rawChecked: A11yChecked? = el.a11yChecked
+                ?? (resolvedRole == .radio ? (focusSelected ? .trueState : .falseState) : nil)
+            var selectedState: Bool? = (selectableRoles.contains(resolvedRole) && (focusSelected || inFocusGroup))
+                ? focusSelected
+                : (el.itemSelected ? true : nil)
+            let resolvedToggled: A11yChecked?
+            if let checked = rawChecked {
+                if AccessibilityRoleRules.checkedAsSelected(resolvedRole) {
+                    selectedState = (checked == .trueState)
+                    resolvedToggled = nil
+                } else {
+                    resolvedToggled = checked
+                }
+            } else {
+                resolvedToggled = nil
+            }
+            let resolvedIsSelected = selectedState ?? false
 
             let sOff = hasScroll ? (scrollOffsets[node.path] ?? .zero) : nil
             let sMax = hasScroll ? scrollMaxExtents[node.path] : nil
 
-            let hasLinks = !isSecure && el.a11yRawRole != "list-marker" && hasActiveTextLinks(el)
             var builtChildren: [AccessibilityNode] = initialChildren
             if !isSecure, el.a11yRawRole != "list-marker", let grid = el.terminalGridPayload {
                 let projected = AccessibilityTreeBuilder.projectTerminalGrid(grid, nodeId: nodeId, bounds: rect)
@@ -1397,8 +1426,8 @@ public extension Runtime {
                 range: effectiveRange,
                 frame: rect,
                 isFocused: !hasLinks && focusAllowed && node.path == focusedPath,
-                isFocusable: !hasLinks && focusAllowed && el.focusable,
-                isSelected: el.itemSelected,
+                isFocusable: isFocusableNode,
+                isSelected: resolvedIsSelected,
                 selectedState: selectedState,
                 isExpanded: el.a11yExpanded,
                 level: el.a11yLevel.map { max(0, $0 - 1) },
@@ -1410,6 +1439,8 @@ public extension Runtime {
                 columnCount: el._cold?.a11yColumnCount,
                 rowIndex: resolvedRowIndex,
                 columnIndex: el._cold?.a11yColumnIndex.map { max(1, $0) - 1 },
+                rowSpan: el.a11yRowSpanValue,
+                columnSpan: el.a11yColumnSpanValue,
                 keyboardShortcut: el.a11yShortcutHint,
                 url: el.a11yHref,
                 activeDescendant: isSecure ? nil : el.a11yActiveDescendant,
@@ -1429,7 +1460,7 @@ public extension Runtime {
                 isMultiselectable: el._cold?.a11yMultiselectable ?? false,
                 isInvalid: el.a11yInvalid,
                 isBusy: el.a11yBusy,
-                toggled: el.a11yChecked,
+                toggled: resolvedToggled,
                 liveRegion: effLive?.politeness,
                 liveRegionOff: effLive == .off,
                 clipsChildren: el.layout.clipOverflow,
@@ -1668,11 +1699,13 @@ private extension AccessibilityNode {
         hasPopup == old.hasPopup && orientation == old.orientation &&
         autoComplete == old.autoComplete && current == old.current &&
         isFocused == old.isFocused && isSelected == old.isSelected &&
+        selectedState == old.selectedState &&
         isExpanded == old.isExpanded && level == old.level &&
         actions == old.actions && customActions == old.customActions &&
         range == old.range && listStyle == old.listStyle &&
         rowCount == old.rowCount && columnCount == old.columnCount &&
         rowIndex == old.rowIndex && columnIndex == old.columnIndex &&
+        rowSpan == old.rowSpan && columnSpan == old.columnSpan &&
         controls == old.controls && owns == old.owns &&
         Self.sameBytes(id, old.id) && Self.sameBytes(label, old.label) &&
         Self.sameBytes(value, old.value) && Self.sameBytes(help, old.help)

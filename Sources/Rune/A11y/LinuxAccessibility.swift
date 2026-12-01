@@ -24,6 +24,8 @@ final class LinuxAccessibilityHost {
         let state, actions: UInt32
         let selection: SIMD2<Int32>
         let range: A11yRange?
+        let level: Int32
+        let tableCell: SIMD4<Int32>
     }
     private struct Published {
         let parent: TextUTF8Key?
@@ -216,7 +218,7 @@ final class LinuxAccessibilityHost {
         if node.isFocusable { state |= RUNE_AX_FOCUSABLE }
         if node.isFocused && lastWindowFocused { state |= RUNE_AX_FOCUSED }
         if node.selectedState != nil { state |= RUNE_AX_SELECTABLE }
-        if node.isSelected { state |= RUNE_AX_SELECTED }
+        if node.selectedState == true || (node.selectedState == nil && node.isSelected) { state |= RUNE_AX_SELECTED }
         if node.isExpanded != nil { state |= RUNE_AX_EXPANDABLE }
         if node.isExpanded == true { state |= RUNE_AX_EXPANDED }
         if node.isReadOnly { state |= RUNE_AX_READ_ONLY }
@@ -268,15 +270,22 @@ final class LinuxAccessibilityHost {
             properties.value = range.value
             properties.step = range.step ?? 0
         }
+        properties.level = node.level.map { Int32(clamping: $0) } ?? -1
+        properties.row_index = node.rowIndex.map { Int32(clamping: $0) } ?? -1
+        properties.column_index = node.columnIndex.map { Int32(clamping: $0) } ?? -1
+        properties.row_span = Int32(clamping: max(1, node.rowSpan ?? 1))
+        properties.column_span = Int32(clamping: max(1, node.columnSpan ?? 1))
         let text: String?
         switch node.role {
         case .text, .heading, .mark, .code: text = node.value ?? node.label
         default: text = node.value
         }
+        let tableCell = SIMD4(properties.row_index, properties.column_index, properties.row_span, properties.column_span)
         let semantics = Semantics(role: node.role, name: TextUTF8Key(AccessibilityDump.resolvedName(for: node) ?? ""),
                                   help: node.help.map(TextUTF8Key.init), value: node.isSecure ? nil : text.map(TextUTF8Key.init),
                                   shortcut: node.keyboardShortcut.map(TextUTF8Key.init), state: UInt32(state), actions: UInt32(actions),
-                                  selection: SIMD2(properties.anchor, properties.caret), range: node.range)
+                                  selection: SIMD2(properties.anchor, properties.caret), range: node.range,
+                                  level: properties.level, tableCell: tableCell)
         let box = SIMD4(properties.x, properties.y, properties.width, properties.height)
         let old = published[key]
         if place || old?.semantics != semantics || old?.parent != parent || old?.index != index {
@@ -290,7 +299,9 @@ final class LinuxAccessibilityHost {
         if !node.isSecure && (node.liveRegion != nil || node.isModal || node.role == .dialog || node.role == .alertDialog) {
             hasAnnouncements = true
         }
-        let mayReplace = old?.semantics.role != semantics.role || old?.semantics.actions != semantics.actions
+        let wasTableCell = old.map { $0.semantics.tableCell.x >= 0 && $0.semantics.tableCell.y >= 0 } ?? false
+        let isTableCell = tableCell.x >= 0 && tableCell.y >= 0
+        let mayReplace = old?.semantics.role != semantics.role || old?.semantics.actions != semantics.actions || wasTableCell != isTableCell
         if !node.isSecure, node.role == .textInput || node.role == .multilineTextInput || node.role == .searchbox, let path = node.runtimePath {
             nextFields[key] = Field(key: key.source, target: path, clip: visible, geometry: mayReplace ? nil : fields[key]?.geometry)
         }

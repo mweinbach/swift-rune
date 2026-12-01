@@ -464,6 +464,8 @@ public final class AccessibilityTreeState {
         h.combine(node.columnCount)
         h.combine(node.rowIndex)
         h.combine(node.columnIndex)
+        h.combine(node.rowSpan)
+        h.combine(node.columnSpan)
         h.combine(node.keyboardShortcut)
         h.combine(node.url)
         h.combine(node.activeDescendantKey)
@@ -508,7 +510,7 @@ public final class AccessibilityTreeState {
 
 enum AccessibilityDumpField: String, CodingKey {
     case key, role, roleDescription, bounds, path, name, value, description, placeholder, actions, customActions, states, busy, focusable
-    case range, level, position, setSize, listStyle, rowCount, columnCount, rowIndex, columnIndex
+    case range, level, position, setSize, listStyle, rowCount, columnCount, rowIndex, columnIndex, rowSpan, columnSpan
     case shortcut, url, activeDescendant, controls, owns, hasPopup, orientation, autoComplete, current
     case sort, scroll, selection, chars
     case anchor, selectable, documentText, inlineStart, inlineEnd, pageScrollX, pageContentWidth, font
@@ -639,6 +641,8 @@ public enum AccessibilityDump {
         if let cc = node.columnCount { try fields.set(.columnCount, cc) }
         if let ri = node.rowIndex { try fields.set(.rowIndex, ri + 1) }
         if let ci = node.columnIndex { try fields.set(.columnIndex, ci + 1) }
+        if let rs = node.rowSpan { try fields.set(.rowSpan, rs) }
+        if let cs = node.columnSpan { try fields.set(.columnSpan, cs) }
         if let shortcut = node.keyboardShortcut { try fields.set(.shortcut, shortcut) }
         if let url = node.url { try fields.set(.url, url) }
         if !node.isSecure, let active = node.activeDescendant { try fields.set(.activeDescendant, active) }
@@ -706,6 +710,13 @@ public enum AccessibilityDump {
             return node.isSecure ? nil : node.value
         }
         if namedByContainerContent(node.role) {
+            if AccessibilityRoleRules.isReadThroughListItem(
+                role: node.role,
+                focusable: node.isFocusable,
+                selected: node.isSelected || node.selectedState == true
+            ) {
+                return nil
+            }
             var parts: [String] = []
             collectDescendantLabels(in: node.children, out: &parts)
             return parts.isEmpty ? nil : parts.joined(separator: " ")

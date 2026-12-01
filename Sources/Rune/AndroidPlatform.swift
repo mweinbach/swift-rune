@@ -446,6 +446,9 @@ public final class AndroidSurfaceHost<State> {
             sceneName: config.sceneName
         )
         runtime.recordEvents = false
+        if app.windowOptionsValue.transparent || config.transparentBackground {
+            runtime.clearColor = Color(r: 0, g: 0, b: 0, a: 0)
+        }
         configure(runtime)
         runtime.readSystemContrastSettings()
         if config.configuration.safeAreaInsets != .zero {
@@ -854,6 +857,9 @@ private final class AndroidSession {
         let runtime = app.makeRuntime(viewport: app.size, pixelScale: 1, systemDark: appearanceOverride,
                                       reducedMotion: parsed.reducedMotion, waker: waker, sceneName: parsed.sceneName)
         runtime.recordEvents = false
+        if app.windowOptionsValue.transparent {
+            runtime.clearColor = Color(r: 0, g: 0, b: 0, a: 0)
+        }
         configure(runtime)
         textIdle = { run in
             guard !runtime.hasPendingCommit else { return false }

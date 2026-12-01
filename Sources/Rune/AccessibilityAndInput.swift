@@ -90,6 +90,8 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
     var columnCount: Int?
     var rowIndex: Int?
     var columnIndex: Int?
+    var rowSpan: Int?
+    var columnSpan: Int?
     var controls: [String] = []
     var owns: [String] = []
     var hasPopup: HasPopup?
@@ -116,6 +118,8 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
         c.columnCount = columnCount
         c.rowIndex = rowIndex
         c.columnIndex = columnIndex
+        c.rowSpan = rowSpan
+        c.columnSpan = columnSpan
         c.controls = controls
         c.owns = owns
         c.hasPopup = hasPopup
@@ -137,6 +141,7 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
     var isDefault: Bool {
         roleNameOverride == nil && roleDescription == nil && listStyle == nil && listStart == nil &&
         rowCount == nil && columnCount == nil && rowIndex == nil && columnIndex == nil &&
+        rowSpan == nil && columnSpan == nil &&
         controls.isEmpty && owns.isEmpty && hasPopup == nil && orientation == nil &&
         autoComplete == nil && current == nil && inputMode == nil && autofill == nil &&
         !isAriaDisabled && !isRequired && !isMultiselectable && !liveRegionOff &&
@@ -153,6 +158,8 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
             lhs.columnCount == rhs.columnCount &&
             lhs.rowIndex == rhs.rowIndex &&
             lhs.columnIndex == rhs.columnIndex &&
+            lhs.rowSpan == rhs.rowSpan &&
+            lhs.columnSpan == rhs.columnSpan &&
             lhs.controls == rhs.controls &&
             lhs.owns == rhs.owns &&
             lhs.hasPopup == rhs.hasPopup &&
@@ -283,6 +290,16 @@ public struct AccessibilityNode: Sendable, Equatable {
     public var columnIndex: Int? {
         get { _w1b?.columnIndex }
         set { if _w1b != nil || newValue != nil { ensureW1B().columnIndex = newValue } }
+    }
+    /// Number of rows a merged table cell covers (`El.rowSpan`, ARIA `aria-rowspan`, #2988).
+    public var rowSpan: Int? {
+        get { _w1b?.rowSpan }
+        set { if _w1b != nil || newValue != nil { ensureW1B().rowSpan = newValue } }
+    }
+    /// Number of columns a merged table cell covers (`El.columnSpan`, ARIA `aria-colspan`, #2988).
+    public var columnSpan: Int? {
+        get { _w1b?.columnSpan }
+        set { if _w1b != nil || newValue != nil { ensureW1B().columnSpan = newValue } }
     }
     /// Resolved target IDs for ARIA `aria-controls` (`El.controls`, commit 23493b069).
     public var controls: [String] {
@@ -449,6 +466,8 @@ public struct AccessibilityNode: Sendable, Equatable {
         columnCount: Int? = nil,
         rowIndex: Int? = nil,
         columnIndex: Int? = nil,
+        rowSpan: Int? = nil,
+        columnSpan: Int? = nil,
         keyboardShortcut: String? = nil,
         url: String? = nil,
         activeDescendant: String? = nil,
@@ -530,6 +549,7 @@ public struct AccessibilityNode: Sendable, Equatable {
         self.children = children
         if roleNameOverride != nil || roleDescription != nil || listStyle != nil || listStart != nil ||
             rowCount != nil || columnCount != nil || rowIndex != nil || columnIndex != nil ||
+            rowSpan != nil || columnSpan != nil ||
             !controls.isEmpty || !owns.isEmpty || hasPopup != nil || orientation != nil ||
             autoComplete != nil || current != nil || inputMode != nil || autofill != nil ||
             isAriaDisabled || isRequired || isMultiselectable || liveRegionOff ||
@@ -543,6 +563,8 @@ public struct AccessibilityNode: Sendable, Equatable {
             box.columnCount = columnCount
             box.rowIndex = rowIndex
             box.columnIndex = columnIndex
+            box.rowSpan = rowSpan
+            box.columnSpan = columnSpan
             box.controls = controls
             box.owns = owns
             box.hasPopup = hasPopup
@@ -896,11 +918,17 @@ public enum AccessibilityTreeBuilder {
         let givenName = AccessibilityNameSource.nonblank(element.a11yLabel) ?? labelledByText
         let spokenOwnText = isSecure ? nil : A11ySpokenText.spokenText(for: element)
         let spokenNonBlank = AccessibilityNameSource.nonblank(spokenOwnText)
+        let isFocusableNode = focusAllowed && element.focusable
+        let focusSelected = element.itemSelected || element.isFocusSelected
         let controlName = AccessibilityRoleRules.controlName(
             given: givenName, role: resolvedRole, isDefaultButton: element.isDefaultButton, secure: isSecure,
+            focusable: isFocusableNode, selected: focusSelected,
             words: words(of: element)
         )
-        let contentNameForHelp: String? = (givenName == nil && spokenNonBlank == nil && AccessibilityRoleRules.isNamedByAccessKit(resolvedRole) && !isSecure)
+        let contentNameForHelp: String? = (givenName == nil && spokenNonBlank == nil
+            && (AccessibilityRoleRules.isNamedByAccessKit(resolvedRole)
+                || AccessibilityRoleRules.isReadThroughListItem(role: resolvedRole, focusable: isFocusableNode, selected: focusSelected))
+            && !isSecure)
             ? contentWords(of: element)
             : nil
         let existingName = controlName ?? spokenNonBlank ?? contentNameForHelp
@@ -928,7 +956,24 @@ public enum AccessibilityTreeBuilder {
         )
         let isFocused = focusAllowed && matchesAuthoredKey(element.keyId, focusedKey)
         let selectableRole = [.listItem, .option, .tab, .treeItem, .gridCell, .row].contains(resolvedRole)
-        let selectedState: Bool? = (selectableRole || element.itemSelected) ? element.itemSelected : nil
+        let inFocusGroup = ancestors.contains(where: { $0.focusGroup })
+        let rawChecked: A11yChecked? = element.a11yChecked
+            ?? (resolvedRole == .radio ? (focusSelected ? .trueState : .falseState) : nil)
+        var selectedState: Bool? = (selectableRole && (focusSelected || inFocusGroup))
+            ? focusSelected
+            : (element.itemSelected ? true : nil)
+        let resolvedToggled: A11yChecked?
+        if let checked = rawChecked {
+            if AccessibilityRoleRules.checkedAsSelected(resolvedRole) {
+                selectedState = (checked == .trueState)
+                resolvedToggled = nil
+            } else {
+                resolvedToggled = checked
+            }
+        } else {
+            resolvedToggled = nil
+        }
+        let resolvedIsSelected = selectedState ?? false
 
         var projectedSelection = isSecure ? nil : fieldSelection
         if !isSecure, let grid = element.terminalGridPayload {
@@ -977,8 +1022,8 @@ public enum AccessibilityTreeBuilder {
             range: effectiveRange,
             frame: absRect,
             isFocused: isFocused,
-            isFocusable: focusAllowed && element.focusable,
-            isSelected: element.itemSelected,
+            isFocusable: isFocusableNode,
+            isSelected: resolvedIsSelected,
             selectedState: selectedState,
             isExpanded: element.a11yExpanded,
             level: element.a11yLevel.map { max(0, $0 - 1) },
@@ -990,6 +1035,8 @@ public enum AccessibilityTreeBuilder {
             columnCount: element._cold?.a11yColumnCount,
             rowIndex: element._cold?.a11yRowIndex.map { max(1, $0) - 1 },
             columnIndex: element._cold?.a11yColumnIndex.map { max(1, $0) - 1 },
+            rowSpan: element.a11yRowSpanValue,
+            columnSpan: element.a11yColumnSpanValue,
             keyboardShortcut: element.a11yShortcutHint,
             url: element.a11yHref,
             activeDescendant: isSecure ? nil : element.a11yActiveDescendant,
@@ -1009,7 +1056,7 @@ public enum AccessibilityTreeBuilder {
             isMultiselectable: element._cold?.a11yMultiselectable ?? false,
             isInvalid: element.a11yInvalid,
             isBusy: element.a11yBusy,
-            toggled: element.a11yChecked,
+            toggled: resolvedToggled,
             liveRegion: effLive?.politeness,
             liveRegionOff: effLive == .off,
             clipsChildren: element.layout.clipOverflow,
@@ -1236,6 +1283,11 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
         let ariaCurrent: String?
         let hasPopup: String?
         let autoComplete: String?
+        let role: ElementRole
+        let rowIndex: Int?
+        let columnIndex: Int?
+        let rowSpan: Int?
+        let columnSpan: Int?
     }
 
     /// The native host resolves direct children on the first AppKit query. A client can
@@ -1310,7 +1362,12 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
             isAriaDisabled: node.isAriaDisabled,
             ariaCurrent: node.current?.rawValue,
             hasPopup: node.isSecure ? nil : node.hasPopup?.rawValue,
-            autoComplete: node.isSecure ? nil : node.autoComplete?.rawValue
+            autoComplete: node.isSecure ? nil : node.autoComplete?.rawValue,
+            role: node.role,
+            rowIndex: node.rowIndex,
+            columnIndex: node.columnIndex,
+            rowSpan: node.rowSpan,
+            columnSpan: node.columnSpan
         )
         super.init()
         update(node: node, parent: parent, onAction: onAction, onSetValue: onSetValue, onCustomAction: onCustomAction)
@@ -1334,7 +1391,12 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
                 isAriaDisabled: node.isAriaDisabled,
                 ariaCurrent: node.current?.rawValue,
                 hasPopup: node.isSecure ? nil : node.hasPopup?.rawValue,
-                autoComplete: node.isSecure ? nil : node.autoComplete?.rawValue
+                autoComplete: node.isSecure ? nil : node.autoComplete?.rawValue,
+                role: node.role,
+                rowIndex: node.rowIndex,
+                columnIndex: node.columnIndex,
+                rowSpan: node.rowSpan,
+                columnSpan: node.columnSpan
             )
         }
 
@@ -1427,8 +1489,38 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
         if action == Self.scrollToVisible { _ = perform(.scrollIntoView) }
     }
 
+    private func cellRange(row: Bool) -> NSRange? {
+        let current = actions
+        let parentElem = accessibilityParent() as? RuneNSAccessibilityElement
+        let parentActions = parentElem?.actions
+        guard let range = AccessibilityTableCell.macIndexRange(
+            role: current.role,
+            rowIndex: current.rowIndex,
+            parentRole: parentActions?.role,
+            parentRowIndex: parentActions?.rowIndex,
+            columnIndex: current.columnIndex,
+            rowSpan: current.rowSpan,
+            columnSpan: current.columnSpan,
+            row: row
+        ) else {
+            return nil
+        }
+        return NSRange(location: range.location, length: range.length)
+    }
+
+    /// Table cell row place and span (`AXRowIndexRange`, `vendor/accesskit_macos.patch`, #2988).
+    public override func accessibilityRowIndexRange() -> NSRange {
+        cellRange(row: true) ?? NSRange(location: 0, length: 0)
+    }
+
+    /// Table cell column place and span (`AXColumnIndexRange`, `vendor/accesskit_macos.patch`, #2988).
+    public override func accessibilityColumnIndexRange() -> NSRange {
+        cellRange(row: false) ?? NSRange(location: 0, length: 0)
+    }
+
     /// VoiceOver may set the value only where the node offers `SetValue` and is not read-only;
-    /// `accessibilityCustomActions` is allowed only when custom actions are present.
+    /// `accessibilityCustomActions` is allowed only when custom actions are present;
+    /// `accessibilityRowIndexRange` / `accessibilityColumnIndexRange` are allowed only on table cells with indices.
     public override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
         if selector == #selector(NSAccessibilityElement.setAccessibilityValue(_:)) {
             let current = actions
@@ -1436,6 +1528,12 @@ public class RuneNSAccessibilityElement: NSAccessibilityElement {
         }
         if selector == #selector(NSAccessibilityElement.accessibilityCustomActions) {
             return !actions.customActions.isEmpty
+        }
+        if selector == #selector(NSAccessibilityElement.accessibilityRowIndexRange) {
+            return cellRange(row: true) != nil
+        }
+        if selector == #selector(NSAccessibilityElement.accessibilityColumnIndexRange) {
+            return cellRange(row: false) != nil
         }
         return super.isAccessibilitySelectorAllowed(selector)
     }

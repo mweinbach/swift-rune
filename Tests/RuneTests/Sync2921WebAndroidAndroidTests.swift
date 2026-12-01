@@ -1177,7 +1177,7 @@ struct Sync2921WebAndroidAndroidTests {
         // Bridge contract table covers all RuneView & RuneClipboard native methods and callbacks.
         #expect(AndroidBridgeContracts.runeViewNativeMethods.count == 40)
         #expect(AndroidBridgeContracts.runeClipboardNativeMethods.count == 1)
-        #expect(AndroidBridgeContracts.runeViewCallbacks.count == 12)
+        #expect(AndroidBridgeContracts.runeViewCallbacks.count == 13)
         #expect(AndroidBridgeContracts.runeClipboardCallbacks.count == 6)
 
         // HostCoordinator drives surface + page stack + Back end-to-end.

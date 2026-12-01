@@ -32,7 +32,7 @@ const presentShader = `
 }`;
 
 export class RuneWebGPU {
-    static async create(canvas, { drawGPUEffect, surfaceTiming, onLost, rejectSoftware = false, terminalLoss = false } = {}) {
+    static async create(canvas, { drawGPUEffect, surfaceTiming, onLost, rejectSoftware = false, terminalLoss = false, transparent = false } = {}) {
         const api = navigator.gpu;
         if (!api) throw Error('WebGPU is unavailable');
         // Leave powerPreference unset so the browser picks the GPU (upstream #1742).
@@ -71,7 +71,7 @@ export class RuneWebGPU {
             await scopedGPU(device, () => {
                 driver.context.configure({device, format: driver.format, viewFormats: [driver.srgbFormat],
                     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
-                    alphaMode: 'premultiplied'});
+                    alphaMode: transparent ? 'premultiplied' : 'opaque'});
             });
             driver.unwatch = watchGPU(device, driver.info.renderer, reason => {
                 driver.lostReason = reason;

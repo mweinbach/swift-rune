@@ -82,6 +82,7 @@ public protocol AndroidPage: AnyObject {
     var key: String { get }
     var keepRunning: Bool { get }
     var startVisible: Bool { get }
+    var transparent: Bool { get }
     var handle: WindowHandle { get }
     var srgbBlend: Bool { get }
     var mediaKeys: Bool { get }
@@ -92,6 +93,10 @@ public protocol AndroidPage: AnyObject {
     var runtimeSystemDark: Bool? { get }
     var runtimeSafeArea: SIMD4<Float>? { get }
     var runtimeKeyboardInset: Float? { get }
+    var runtimeTransparent: Bool? { get }
+    var runtimeClearColor: Color? { get }
+
+    func setEffectiveTransparent(_ transparent: Bool)
 
     func connectShared(wake: Waker)
     func ensureRuntime(env: AndroidStackEnv, wake: Waker)
@@ -117,6 +122,13 @@ public protocol AndroidPage: AnyObject {
     func stepHeadlessFrame(dt: Double, env: AndroidStackEnv, wake: Waker) -> Bool
     func tapKey(_ elementKey: String, env: AndroidStackEnv, wake: Waker) -> Bool
     func sendKey(_ event: KeyEvent, env: AndroidStackEnv, wake: Waker)
+}
+
+public extension AndroidPage {
+    var transparent: Bool { false }
+    var runtimeTransparent: Bool? { nil }
+    var runtimeClearColor: Color? { nil }
+    func setEffectiveTransparent(_ transparent: Bool) {}
 }
 
 /// Type-erased wrapper for an `AndroidPage` created from an `AppWindowSpec` or `AnyWindowSpec`.
@@ -154,12 +166,14 @@ public final class AndroidTypedPage<State>: AndroidPage {
     public let key: String
     public let keepRunning: Bool
     public let startVisible: Bool
+    public let transparent: Bool
     public let handle: WindowHandle
 
     private let spec: AppWindowSpec<State>
     private var colorScheme: ColorScheme
     private let shared: AppShared<State>
     private var runtime: Runtime<State>?
+    private var effectiveTransparent: Bool
     private var onCreatedOnce: ((WindowHandle) -> Void)?
     private var onWindowHook: ((WindowHandle) -> Void)?
     private var onWindowReleasedHook: ((WindowHandle) -> Void)?
@@ -175,6 +189,8 @@ public final class AndroidTypedPage<State>: AndroidPage {
         self.keepRunning = spec.keepRunning || secondary
         // Secondary windows attached via App.window(_:) start hidden until opened via WindowHandle/AppHandle.
         self.startVisible = !secondary && spec.options.visible && !spec.windowless
+        self.transparent = spec.options.transparent
+        self.effectiveTransparent = spec.options.transparent
         self.colorScheme = spec.colorScheme
         self.shared = spec.appShared ?? AppShared<State>()
         self.onCreatedOnce = spec.onCreated
@@ -203,6 +219,15 @@ public final class AndroidTypedPage<State>: AndroidPage {
     public var runtimeSystemDark: Bool? { runtime?.systemDark }
     public var runtimeSafeArea: SIMD4<Float>? { runtime?.cxSettings.safeAreaInsets }
     public var runtimeKeyboardInset: Float? { runtime?.keyboardInset() }
+    public var runtimeTransparent: Bool? { runtime != nil ? effectiveTransparent : nil }
+    public var runtimeClearColor: Color? { runtime?.clearColor }
+
+    public func setEffectiveTransparent(_ transparent: Bool) {
+        effectiveTransparent = transparent
+        if let rt = runtime {
+            rt.clearColor = transparent ? Color(r: 0, g: 0, b: 0, a: 0) : Color(r: 0, g: 0, b: 0, a: 1)
+        }
+    }
 
     /// Direct typed access to the lazily constructed `Runtime<State>`, if instantiated.
     public var underlyingRuntime: Runtime<State>? { runtime }
@@ -227,6 +252,7 @@ public final class AndroidTypedPage<State>: AndroidPage {
         rt.windowTitle = spec.appSpec.title
         rt.recordEvents = false
         rt.srgbBlend = spec.appSpec.srgbBlend
+        rt.clearColor = effectiveTransparent ? Color(r: 0, g: 0, b: 0, a: 0) : Color(r: 0, g: 0, b: 0, a: 1)
         rt.poll = spec.appSpec.poll
         rt.onAppFileDrop = spec.appSpec.onFileDrop
         rt.onFileDrop = spec.appSpec.onFileDropPhase
@@ -581,6 +607,10 @@ public final class AndroidPageStack {
 
     public var topSrgbBlend: Bool {
         topPage?.srgbBlend ?? true
+    }
+
+    public var topTransparent: Bool {
+        topPage?.transparent ?? false
     }
 
     public var topMediaKeys: Bool {

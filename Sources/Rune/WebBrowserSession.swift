@@ -467,7 +467,7 @@ final class WebBrowserSession {
         }
         paintCPU = { now, previous, force in
             let atlas = host.runtime.textSystem.glyphAtlas
-            let canvas = previous ?? WebCPUCanvas(glyphAtlas: atlas)
+            let canvas = previous ?? WebCPUCanvas(glyphAtlas: atlas, transparent: host.config.transparent)
             let start = atlas.outlineFillStats.elapsedNs
             let frame = try host.renderGPUFrame(at: now)
             try canvas.paint(

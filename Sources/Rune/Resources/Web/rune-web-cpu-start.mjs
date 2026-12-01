@@ -3,11 +3,37 @@
 
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
+// Swizzles one little-endian premultiplied BGRA word into straight RGBA for HTML Canvas 2D
+// `ImageData` (WHATWG Canvas 2D stores straight sRGB RGBA; `CpuPainter` writes premultiplied sRGB
+// BGRA). Fully opaque and fully transparent pixels avoid division (#3026).
+function swizzlePremulWord(v) {
+    const a = v >>> 24;
+    if (a === 255) {
+        return (v & 0xff00ff00) | ((v >>> 16) & 0xff) | ((v & 0xff) << 16);
+    }
+    if (a === 0) {
+        return 0;
+    }
+    const half = a >>> 1;
+    let r = ((((v >>> 16) & 0xff) * 255 + half) / a) | 0;
+    let g = ((((v >>> 8) & 0xff) * 255 + half) / a) | 0;
+    let b = (((v & 0xff) * 255 + half) / a) | 0;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
 // Swizzles dirty rectangle `[x0, x0 + rw) x [y0, y0 + rh)` from BGRA rows in WASM memory
 // (`bgraRows`, covering rows `[y0, y0 + rh)` at `canvasWidth` pixels per row) into a reusable
 // JS-heap `ImageData` and uploads only that rectangle in one `putImageData` call.
+//
+// When `transparent` is true, unpremultiplies translucent pixels (`0 < a < 255`) from
+// `CpuPainter`'s premultiplied sRGB BGRA into `ImageData`'s straight sRGB RGBA so the browser does
+// not double-premultiply translucent regions when compositing over the page (#3026).
+//
 // Returns the swizzle duration in milliseconds when `measure` is true, or `0` otherwise.
-export function putCpuRect(ctx, imageData, bgraRows, canvasWidth, x0, y0, rw, rh, measure = false) {
+export function putCpuRect(ctx, imageData, bgraRows, canvasWidth, x0, y0, rw, rh, measure = false, transparent = false) {
     if (!ctx || !imageData || !bgraRows) return 0;
     if (rw <= 0 || rh <= 0 || canvasWidth <= 0) return 0;
     const dst = imageData.data;
@@ -28,9 +54,24 @@ export function putCpuRect(ctx, imageData, bgraRows, canvasWidth, x0, y0, rw, rh
         if (x0 === 0 && rw === canvasWidth && canvasWidth === imgW) {
             const count = rw * rh;
             const dstBase = y0 * imgW;
-            for (let i = 0; i < count; i++) {
-                const v = src32[i];
-                dst32[dstBase + i] = (v & 0xff00ff00) | ((v >>> 16) & 0xff) | ((v & 0xff) << 16);
+            if (transparent) {
+                for (let i = 0; i < count; i++) {
+                    dst32[dstBase + i] = swizzlePremulWord(src32[i]);
+                }
+            } else {
+                for (let i = 0; i < count; i++) {
+                    const v = src32[i];
+                    dst32[dstBase + i] = (v & 0xff00ff00) | ((v >>> 16) & 0xff) | ((v & 0xff) << 16);
+                }
+            }
+        } else if (transparent) {
+            for (let row = 0; row < rh; row++) {
+                let s = row * canvasWidth + x0;
+                let d = (y0 + row) * imgW + x0;
+                const end = s + rw;
+                while (s < end) {
+                    dst32[d++] = swizzlePremulWord(src32[s++]);
+                }
             }
         } else {
             for (let row = 0; row < rh; row++) {
@@ -41,6 +82,37 @@ export function putCpuRect(ctx, imageData, bgraRows, canvasWidth, x0, y0, rw, rh
                     const v = src32[s++];
                     dst32[d++] = (v & 0xff00ff00) | ((v >>> 16) & 0xff) | ((v & 0xff) << 16);
                 }
+            }
+        }
+    } else if (transparent) {
+        for (let row = 0; row < rh; row++) {
+            let s = (row * canvasWidth + x0) * 4;
+            let d = ((y0 + row) * imgW + x0) * 4;
+            const end = s + rw * 4;
+            while (s < end) {
+                const a = bgraRows[s + 3];
+                if (a === 255) {
+                    dst[d] = bgraRows[s + 2];
+                    dst[d + 1] = bgraRows[s + 1];
+                    dst[d + 2] = bgraRows[s];
+                    dst[d + 3] = 255;
+                } else if (a === 0) {
+                    dst[d] = 0;
+                    dst[d + 1] = 0;
+                    dst[d + 2] = 0;
+                    dst[d + 3] = 0;
+                } else {
+                    const half = a >>> 1;
+                    let r = ((bgraRows[s + 2] * 255 + half) / a) | 0;
+                    let g = ((bgraRows[s + 1] * 255 + half) / a) | 0;
+                    let b = ((bgraRows[s] * 255 + half) / a) | 0;
+                    dst[d] = r > 255 ? 255 : r;
+                    dst[d + 1] = g > 255 ? 255 : g;
+                    dst[d + 2] = b > 255 ? 255 : b;
+                    dst[d + 3] = a;
+                }
+                s += 4;
+                d += 4;
             }
         }
     } else {
@@ -117,14 +189,15 @@ export function waitForQuiet({ quietMs = 120, maxWaitMs = 600, signal, isBusy } 
 
 // A canvas cannot switch context types. Present CPU frames underneath the input canvas
 // while its GPU pipelines compile. The owner can style, size and focus the original canvas.
-export function mountCPUUnderlay(canvas) {
+export function mountCPUUnderlay(canvas, transparent = false) {
     const parent = canvas.parentNode;
     if (!parent) return null;
     const doc = canvas.ownerDocument;
     const win = doc.defaultView ?? window;
     const surface = doc.createElement('canvas');
-    const context = surface.getContext('2d', {alpha: false});
+    const context = surface.getContext('2d', {alpha: Boolean(transparent)});
     if (!context) return null;
+    context.imageSmoothingEnabled = false;
     surface.setAttribute('data-rune-cpu', '');
     surface.setAttribute('aria-hidden', 'true');
     surface.style.cssText = 'position:fixed;pointer-events:none;display:block;margin:0;border:0;padding:0;';
@@ -171,7 +244,7 @@ export function mountCPUUnderlay(canvas) {
 // copying an entire WebAssembly memory buffer; only the current strip crosses that boundary.
 // Reuses a single canvas-sized ImageData for batched dirty-rect uploads (#2611) and supports
 // optional scroll shifts (#1631). Returns whether it presented any pixels.
-export function makeCPUFrameTransfer(wasm) {
+export function makeCPUFrameTransfer(wasm, transparent = false) {
     let frameImage = null;
     let staged = new Uint8ClampedArray(0);
     const rects = new Uint32Array(8 * 4);
@@ -199,8 +272,9 @@ export function makeCPUFrameTransfer(wasm) {
             if (timed) stats.push([fillUs, paintUs, rasterUs, 0, 0, 0]);
             return false;
         }
-        // Optional scroll-shift optimization before dirty-tile upload if exported by reactor.
-        if (typeof wasm.rune_web_cpu_scroll === 'function') {
+        // Optional scroll-shift optimization before dirty-tile upload if exported by reactor;
+        // skipped on transparent canvases where self-blitting would composite over prior pixels (#3026).
+        if (!transparent && typeof wasm.rune_web_cpu_scroll === 'function') {
             const shiftLen = wasm.rune_web_cpu_scroll();
             if (shiftLen === 24) {
                 const shiftView = new DataView(wasm.memory.buffer, wasm.rune_web_buffer(0), 24);

@@ -4,6 +4,7 @@ import Foundation
 final class WebCPUCanvas {
     private let painter = CpuPainter(threads: 1)
     private var target = CpuBootTarget(width: 0, height: 0)
+    let transparent: Bool
     private(set) var rects: [[UInt32]] = []
     private var rasterUs: Double = 0
     private var paintUs: Double = 0
@@ -14,8 +15,26 @@ final class WebCPUCanvas {
     private(set) var lastNeedsGPU: NeedsGpu? = nil
     private var logMask = WebNeedsGpuLogMask()
 
-    init(glyphAtlas: GlyphAtlas? = nil) {
+    init(glyphAtlas: GlyphAtlas? = nil, transparent: Bool = false) {
+        self.transparent = transparent
         if let glyphAtlas { painter.attachMasks(to: glyphAtlas) }
+    }
+
+    /// Swizzles one little-endian premultiplied BGRA word into straight RGBA for HTML Canvas 2D
+    /// `ImageData` (`cpu_canvas.js::swizzlePremulWord`, #3026).
+    static func swizzlePremultipliedBGRAWord(_ v: UInt32) -> UInt32 {
+        let a = v >> 24
+        if a == 255 {
+            return (v & 0xff00_ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)
+        }
+        if a == 0 {
+            return 0
+        }
+        let half = a >> 1
+        let r = min(255, (((v >> 16) & 0xff) * 255 + half) / a)
+        let g = min(255, (((v >> 8) & 0xff) * 255 + half) / a)
+        let b = min(255, ((v & 0xff) * 255 + half) / a)
+        return r | (g << 8) | (b << 16) | (a << 24)
     }
 
     /// An unsupported frame leaves the displayed pixels intact until the GPU is ready, or when
@@ -43,7 +62,10 @@ final class WebCPUCanvas {
         degraded = false
         blockedOnGPU = false
         lastNeedsGPU = nil
-        let scene = CpuBootScene(frame: frame, compositor: compositor, smoothing: smoothing)
+        var scene = CpuBootScene(frame: frame, compositor: compositor, smoothing: smoothing)
+        if transparent {
+            scene.lcd = false
+        }
         do {
             let result = try painter.paint(scene, into: &target)
             rects = result.rects
@@ -60,7 +82,10 @@ final class WebCPUCanvas {
                     fallback.srgbBlend = true
                     fallback.surfaces = []
                     fallback.instances = Self.degradeInstances(frame.instances)
-                    let degradedScene = CpuBootScene(frame: fallback, compositor: false, smoothing: smoothing)
+                    var degradedScene = CpuBootScene(frame: fallback, compositor: false, smoothing: smoothing)
+                    if transparent {
+                        degradedScene.lcd = false
+                    }
                     if let result = try? painter.paint(degradedScene, into: &target) {
                         rects = result.rects
                         rasterUs = Double(result.report.rasterNs) / 1_000
@@ -136,12 +161,20 @@ final class WebCPUCanvas {
         let out = output.assumingMemoryBound(to: UInt32.self)
         let stride = target.stride / 4
         let offset = (Int(rect[1]) + row) * stride + Int(rect[0])
+        let unpremul = transparent
         target.pixels.withUnsafeBytes { source in
             for y in 0..<count {
                 let line = (offset + y * stride) * 4
-                for x in 0..<w {
-                    let bgra = UInt32(littleEndian: source.loadUnaligned(fromByteOffset: line + x * 4, as: UInt32.self))
-                    out[y * w + x] = ((bgra & 0xff00_ff00) | ((bgra >> 16) & 0xff) | ((bgra & 0xff) << 16)).littleEndian
+                if unpremul {
+                    for x in 0..<w {
+                        let bgra = UInt32(littleEndian: source.loadUnaligned(fromByteOffset: line + x * 4, as: UInt32.self))
+                        out[y * w + x] = Self.swizzlePremultipliedBGRAWord(bgra).littleEndian
+                    }
+                } else {
+                    for x in 0..<w {
+                        let bgra = UInt32(littleEndian: source.loadUnaligned(fromByteOffset: line + x * 4, as: UInt32.self))
+                        out[y * w + x] = ((bgra & 0xff00_ff00) | ((bgra >> 16) & 0xff) | ((bgra & 0xff) << 16)).littleEndian
+                    }
                 }
             }
         }

@@ -627,9 +627,13 @@ struct Sync2921RuntimeA11yA11yTests {
         let rt = Runtime(state: 0, viewport: Vec2(400, 300), systemDark: true) { _, _ in
             col().wFull().children([
                 col().key("ol").role(.list).listStart(3).children([
-                    row().key("li-1").role(.listItem).children([
+                    row().key("li-1").role(.listItem).focusable(true).children([
                         text("3.").role("list-marker"),
                         text("Third item"),
+                    ]),
+                    row().key("li-doc").role(.listItem).children([
+                        text("4.").role("list-marker"),
+                        text("Fourth item"),
                     ]),
                 ]),
                 col().key("grid").role(.grid).label("Sheet").rowCount(10).columnCount(4).children([
@@ -653,6 +657,8 @@ struct Sync2921RuntimeA11yA11yTests {
         #expect(li.listStyle == .numeric)
         #expect(findJSON(json, "li-1")?["listStyle"] as? String == "numeric")
         #expect(findJSON(json, "li-1")?["name"] as? String == "Third item")
+        // Unfocused, unselected document list items read through their children (#2980).
+        #expect(findJSON(json, "li-doc")?["name"] == nil)
 
         let grid = try #require(findNode(snap, "grid"))
         #expect(grid.rowCount == 10 && grid.columnCount == 4)

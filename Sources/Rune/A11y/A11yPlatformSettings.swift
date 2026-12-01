@@ -20,6 +20,142 @@ public enum AccessibilityHeading {
     public static func macLevelValue(level: Int?) -> Int {
         min(max(level.map { $0 + 1 } ?? 2, 1), 9)
     }
+
+    /// A heading's AT-SPI `"level"` object attribute (`"1"`..`"9"`, ARIA default `"2"`),
+    /// matching Chromium/Firefox and `vendor/accesskit_atspi_common.patch` (`#3009`).
+    /// Returns `nil` for non-heading roles.
+    public static func atspiLevelAttribute(role: ElementRole, level: Int?) -> String? {
+        guard role == .heading else { return nil }
+        return String(macLevelValue(level: level))
+    }
+}
+
+// MARK: - Table Cell Place & Span (`#2988`, `#2989`)
+
+/// Cross-platform table-cell span and position helpers mirroring `vendor/accesskit_macos.patch`,
+/// `vendor/accesskit_windows.patch`, and `vendor/accesskit_atspi_common.patch` (`#2988`, `#2989`).
+public enum AccessibilityTableCell {
+    /// Table cell roles that expose row/column index ranges, UIA GridItem, and AT-SPI TableCell.
+    public static func isCellRole(_ role: ElementRole) -> Bool {
+        switch role {
+        case .cell, .gridCell, .columnHeader, .rowHeader: return true
+        default: return false
+        }
+    }
+
+    /// Table container roles (`table`, `grid`, `treegrid`).
+    public static func isTableRole(_ role: ElementRole) -> Bool {
+        switch role {
+        case .table, .grid, .treeGrid: return true
+        default: return false
+        }
+    }
+
+    /// A cell's 0-based row index, inheriting from a `.row` parent when unset on the cell itself.
+    public static func resolvedRowIndex(
+        rowIndex: Int?,
+        parentRole: ElementRole?,
+        parentRowIndex: Int?
+    ) -> Int? {
+        rowIndex ?? (parentRole == .row ? parentRowIndex : nil)
+    }
+
+    /// macOS `NSAccessibilityCell` `AXRowIndexRange` / `AXColumnIndexRange` (`vendor/accesskit_macos.patch`, #2988).
+    public static func macIndexRange(
+        role: ElementRole,
+        rowIndex: Int?,
+        parentRole: ElementRole?,
+        parentRowIndex: Int?,
+        columnIndex: Int?,
+        rowSpan: Int?,
+        columnSpan: Int?,
+        row: Bool
+    ) -> (location: Int, length: Int)? {
+        guard isCellRole(role) else { return nil }
+        let index: Int?
+        let span: Int?
+        if row {
+            index = resolvedRowIndex(rowIndex: rowIndex, parentRole: parentRole, parentRowIndex: parentRowIndex)
+            span = rowSpan
+        } else {
+            index = columnIndex
+            span = columnSpan
+        }
+        guard let index, index >= 0 else { return nil }
+        return (index, max(1, span ?? 1))
+    }
+
+    /// Whether AT-SPI exposes `org.a11y.atspi.TableCell` for a node (`vendor/accesskit_atspi_common.patch`, #2989).
+    public static func atspiSupportsTableCell(
+        role: ElementRole,
+        rowIndex: Int?,
+        columnIndex: Int?
+    ) -> Bool {
+        guard isCellRole(role), let r = rowIndex, let c = columnIndex else { return false }
+        return r >= 0 && c >= 0
+    }
+
+    /// AT-SPI `TableCell.Position` (0-based `(row, column)` clamped to `Int32`).
+    public static func atspiPosition(rowIndex: Int?, columnIndex: Int?) -> (row: Int32, column: Int32) {
+        let r = Int32(clamping: max(0, rowIndex ?? 0))
+        let c = Int32(clamping: max(0, columnIndex ?? 0))
+        return (r, c)
+    }
+
+    /// AT-SPI `TableCell.RowSpan` / `ColumnSpan` (1-based `(rowSpan, columnSpan)` clamped to `Int32`).
+    public static func atspiSpan(rowSpan: Int?, columnSpan: Int?) -> (rowSpan: Int32, columnSpan: Int32) {
+        let r = Int32(clamping: max(1, rowSpan ?? 1))
+        let c = Int32(clamping: max(1, columnSpan ?? 1))
+        return (r, c)
+    }
+
+    /// AT-SPI `TableCell.GetRowColumnSpan` `(row, column, rowSpan, columnSpan)`.
+    public static func atspiRowColumnSpan(
+        rowIndex: Int?,
+        columnIndex: Int?,
+        rowSpan: Int?,
+        columnSpan: Int?
+    ) -> (row: Int32, column: Int32, rowSpan: Int32, columnSpan: Int32) {
+        let pos = atspiPosition(rowIndex: rowIndex, columnIndex: columnIndex)
+        let span = atspiSpan(rowSpan: rowSpan, columnSpan: columnSpan)
+        return (pos.row, pos.column, span.rowSpan, span.columnSpan)
+    }
+
+    /// Nearest enclosing table/grid/treegrid ancestor index (`table_cell_table`).
+    public static func containingTableIndex<Index>(
+        from start: Index,
+        parent: (Index) -> Index?,
+        role: (Index) -> ElementRole
+    ) -> Index? {
+        var up = parent(start)
+        while let current = up {
+            if isTableRole(role(current)) { return current }
+            up = parent(current)
+        }
+        return nil
+    }
+
+    /// Whether UIA `IGridProvider` is supported (`vendor/accesskit_windows.patch`, #2988).
+    public static func uiaSupportsGrid(role: ElementRole, rowCount: Int?, columnCount: Int?) -> Bool {
+        isTableRole(role) && rowCount != nil && columnCount != nil
+    }
+
+    /// Whether UIA `IGridItemProvider` is supported (`vendor/accesskit_windows.patch`, #2988).
+    public static func uiaSupportsGridItem(
+        role: ElementRole,
+        rowIndex: Int?,
+        parentRole: ElementRole?,
+        parentRowIndex: Int?,
+        columnIndex: Int?,
+        hasContainingGrid: Bool
+    ) -> Bool {
+        guard isCellRole(role), hasContainingGrid else { return false }
+        guard let r = resolvedRowIndex(rowIndex: rowIndex, parentRole: parentRole, parentRowIndex: parentRowIndex),
+              let c = columnIndex else {
+            return false
+        }
+        return r >= 0 && c >= 0
+    }
 }
 
 // MARK: - Key-owning groups (`a11y/node.rs`, upstream #980)
@@ -37,12 +173,30 @@ public enum AccessibilityRoleRules {
         }
     }
 
+    /// Whether a list item is read through its children rather than named from them (`#2980`):
+    /// a document list item nothing focuses or selects omits a synthesized label so VoiceOver
+    /// does not speak it twice, while a focusable or selected row keeps its content name.
+    internal static func isReadThroughListItem(role: ElementRole, focusable: Bool, selected: Bool) -> Bool {
+        role == .listItem && !focusable && !selected
+    }
+
+    /// Roles where `El.checked` maps to selection (AccessKit `selected`, ARIA `aria-selected`)
+    /// rather than toggle state (`toggled` / `aria-checked`), matching the web mirror (`#3035`).
+    public static func checkedAsSelected(_ role: ElementRole) -> Bool {
+        role == .option || role == .tab
+    }
+
     /// Roles Rune names from descendant text when the app supplies no label (`roles::named_from_content`).
     internal static func controlName(
-        given: String?, role: ElementRole, isDefaultButton: Bool, secure: Bool, words: @autoclosure () -> String?
+        given: String?, role: ElementRole, isDefaultButton: Bool, secure: Bool,
+        focusable: Bool = true, selected: Bool = false,
+        words: @autoclosure () -> String?
     ) -> String? {
         if let given { return given }
         guard !secure else { return nil }
+        if isReadThroughListItem(role: role, focusable: focusable, selected: selected) {
+            return nil
+        }
         switch role {
         case .button where isDefaultButton, .listItem, .option, .treeItem, .tab, .switchControl,
              .row, .cell, .gridCell, .columnHeader, .rowHeader, .tooltip, .status, .heading, .alert,

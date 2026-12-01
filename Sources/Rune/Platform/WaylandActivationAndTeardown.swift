@@ -192,12 +192,84 @@ public protocol WaylandActivationWire {
     mutating func flush()
 }
 
+// MARK: - Shared Wayland Queue Drain Helper (`platform/wayland.rs::drain_queue`, `7ab486a43`)
+
+/// Shared non-blocking event-queue drain helper deduped across Wayland wire subsystems
+/// (`platform/wayland.rs::drain_queue`, `7ab486a43`).
+public enum WaylandQueueDrain {
+    /// Result of one `dispatch_pending` call on a Wayland `EventQueue`.
+    public enum DispatchResult: Sendable, Equatable {
+        case events(Int)
+        case badMessage
+        case backendError
+    }
+
+    /// Detailed outcome matching `layer_shell/globals.rs::DrainResult` (`9fd4eb80a`).
+    public struct DrainResult: Sendable, Equatable {
+        public var any: Bool
+        public var fatal: Bool
+
+        public init(any: Bool, fatal: Bool) {
+            self.any = any
+            self.fatal = fatal
+        }
+    }
+
+    /// Dispatches all already-queued events without reading the socket, ignoring unknown-opcode
+    /// `.badMessage`s and returning `false` on a backend error (`platform/wayland.rs::drain_queue`).
+    @discardableResult
+    public static func drainQueue(_ dispatchPending: () -> DispatchResult) -> Bool {
+        !drainQueueDetailed(dispatchPending).fatal
+    }
+
+    /// Detailed variant returning both whether any events/messages were drained and whether a
+    /// fatal backend error occurred (`layer_shell/globals.rs::drain_queue`, `9fd4eb80a`).
+    public static func drainQueueDetailed(_ dispatchPending: () -> DispatchResult) -> DrainResult {
+        var any = false
+        while true {
+            switch dispatchPending() {
+            case .events(0):
+                return DrainResult(any: any, fatal: false)
+            case .events, .badMessage:
+                any = true
+            case .backendError:
+                return DrainResult(any: any, fatal: true)
+            }
+        }
+    }
+}
+
 // MARK: - Wayland Teardown (`platform/wayland/teardown.rs`)
 
-/// Graceful Wayland teardown constants and bounded `wl_display.sync` roundtrip outcome.
+/// Graceful Wayland teardown constants, subsystem order, and bounded `wl_display.sync` outcome.
 public enum WaylandTeardown {
     /// Maximum time teardown waits for the compositor to acknowledge `wl_display.sync` (250 ms).
     public static let syncTimeout: TimeInterval = 0.250
+
+    /// Wayland global subsystems torn down strictly before `wl_display` closes
+    /// (`platform/wayland/teardown.rs::shutdown_globals`, `71add23e5` & `9fd4eb80a`).
+    public enum Subsystem: String, Sendable, Equatable, Hashable {
+        case primarySelection
+        case foreign
+        case drop
+        case backdrop
+        case presentation
+        case output
+        case serial
+        case activation
+    }
+
+    /// Ordered Wayland teardown sequence (`71add23e5` added `.foreign` after `.primarySelection`).
+    public static let subsystemShutdownOrder: [Subsystem] = [
+        .primarySelection,
+        .foreign,
+        .drop,
+        .backdrop,
+        .presentation,
+        .output,
+        .serial,
+        .activation,
+    ]
 
     /// Result of a bounded Wayland teardown sync roundtrip.
     public enum SyncOutcome: Sendable, Equatable {

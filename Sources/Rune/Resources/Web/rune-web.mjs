@@ -786,8 +786,9 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         throw error;
     }
     const page = layout.page;
+    const transparent = Boolean(config.transparent);
     if (!page && (layout.full || config.canvasId || config.fitContentHeight) && resizeTo === undefined) resizeTo = canvas;
-    let cpu = backend === 'cpu' ? canvas.getContext('2d') : null;
+    let cpu = backend === 'cpu' ? canvas.getContext('2d', { alpha: transparent }) : null;
     if (backend === 'cpu' && !cpu) {
         layout.dispose();
         wasm.rune_web_dispose?.();
@@ -1856,10 +1857,10 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             observer.observe(page?.container ?? resizeTo);
         }
         function startCPU() {
-            if (!underlay) underlay = mountCPUUnderlay(canvas);
+            if (!underlay) underlay = mountCPUUnderlay(canvas, transparent);
             if (!underlay) return false;
             cpu = underlay.context;
-            transferCPU = wasm.rune_web_cpu_frame && wasm.rune_web_cpu_rect ? makeCPUFrameTransfer(wasm) : null;
+            transferCPU = wasm.rune_web_cpu_frame && wasm.rune_web_cpu_rect ? makeCPUFrameTransfer(wasm, transparent) : null;
             wasm.rune_web_reset_renderer?.();
             force = true;
             frames.pause();
@@ -1942,7 +1943,7 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
                 if (!sources) return;
                 const pending = restoredBeforeFirstDraw;
                 restoredBeforeFirstDraw = null;
-                RuneWebGL.create(canvas, sources, { drawEffect, surfaceTiming, isAborted: () => disposed })
+                RuneWebGL.create(canvas, sources, { drawEffect, surfaceTiming, transparent, isAborted: () => disposed })
                     .then(renderer => presentGPU(renderer))
                     .then(pending?.resolve, error => {
                         dispose();
@@ -1959,7 +1960,7 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
                 if (disposed) return;
                 sources = loaded;
                 if (glLost) return new Promise((resolve, reject) => { restoredBeforeFirstDraw = { resolve, reject }; });
-                const renderer = await RuneWebGL.create(canvas, sources, { drawEffect, surfaceTiming, isAborted: () => disposed });
+                const renderer = await RuneWebGL.create(canvas, sources, { drawEffect, surfaceTiming, transparent, isAborted: () => disposed });
                 if (disposed || !renderer) return;
                 return presentGPU(renderer);
             });
@@ -1968,7 +1969,7 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
             const { RuneWebGPU } = await import('./rune-webgpu.mjs');
             if (disposed) return;
             const create = () => RuneWebGPU.create(canvas, {
-                drawGPUEffect, surfaceTiming, onLost,
+                drawGPUEffect, surfaceTiming, onLost, transparent,
                 rejectSoftware: cpuFirst && automatic
             });
             let renderer = await create();

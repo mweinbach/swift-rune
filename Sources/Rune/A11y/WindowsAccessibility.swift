@@ -146,13 +146,19 @@ internal final class WindowsAccessibilityHost {
             native.toggle = Self.toggleState(node)
             native.selected = -1
             switch node.role {
-            case .radio, .listItem, .option, .tab, .treeItem, .gridCell, .row:
+            case .radio:
                 if let path = node.runtimePath, let index = runtime.nodeByPath[path] {
                     let item = runtime.flatNodes[index]
                     let selected = item.el.itemSelected || item.el.isFocusSelected
-                    if node.role == .radio {
-                        if native.toggle < 0 { native.toggle = selected ? 1 : 0 }
-                    } else if selected {
+                    if native.toggle < 0 { native.toggle = selected ? 1 : 0 }
+                }
+            case .listItem, .option, .tab, .treeItem, .gridCell, .row:
+                if let sel = node.selectedState {
+                    native.selected = sel ? 1 : 0
+                } else if let path = node.runtimePath, let index = runtime.nodeByPath[path] {
+                    let item = runtime.flatNodes[index]
+                    let selected = item.el.itemSelected || item.el.isFocusSelected
+                    if selected {
                         native.selected = 1
                     } else if runtime.findFocusGroupAncestor(of: index) != nil {
                         native.selected = 0
@@ -164,6 +170,12 @@ internal final class WindowsAccessibilityHost {
             native.level = oneBased(node.level)
             native.position = oneBased(node.positionInSet)
             native.size_of_set = node.sizeOfSet.map { Int32(clamping: $0) } ?? 0
+            native.row_count = node.rowCount.map { Int32(clamping: $0) } ?? -1
+            native.column_count = node.columnCount.map { Int32(clamping: $0) } ?? -1
+            native.row_index = node.rowIndex.map { Int32(clamping: $0) } ?? -1
+            native.column_index = node.columnIndex.map { Int32(clamping: $0) } ?? -1
+            native.row_span = Int32(clamping: max(1, node.rowSpan ?? 1))
+            native.column_span = Int32(clamping: max(1, node.columnSpan ?? 1))
             switch node.liveRegion {
             case .polite: native.live = 1
             case .assertive: native.live = 2

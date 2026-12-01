@@ -78,9 +78,9 @@ function nextFrameTurn() {
     return new Promise(resolve => setTimeout(resolve, 4));
 }
 
-function createWebGLContext(canvas) {
+function createWebGLContext(canvas, transparent = false) {
     const gl = canvas.getContext('webgl2', {
-        alpha: true, premultipliedAlpha: false, depth: false, stencil: false, antialias: false
+        alpha: Boolean(transparent), premultipliedAlpha: false, depth: false, stencil: false, antialias: false
     });
     if (!gl) throw new Error('WebGL 2 is unavailable for this canvas');
     return gl;
@@ -97,7 +97,7 @@ export class RuneWebGL {
     // Asynchronous constructor that uses KHR_parallel_shader_compile when available to poll
     // shader links across browser turns (upstream #1843 / #2607) without blocking CPU frames.
     static async create(canvas, sources, options = {}) {
-        const gl = createWebGLContext(canvas);
+        const gl = createWebGLContext(canvas, Boolean(options.transparent));
         const parallel = gl.getExtension('KHR_parallel_shader_compile');
         if (!parallel) {
             return new RuneWebGL(canvas, sources, { ...options, gl });
@@ -145,8 +145,8 @@ export class RuneWebGL {
         }
     }
 
-    constructor(canvas, sources, { drawEffect, surfaceTiming, gl: providedGL, programs } = {}) {
-        const gl = providedGL ?? createWebGLContext(canvas);
+    constructor(canvas, sources, { drawEffect, surfaceTiming, gl: providedGL, programs, transparent = false } = {}) {
+        const gl = providedGL ?? createWebGLContext(canvas, Boolean(transparent));
         this.gl = gl;
         this.drawEffect = drawEffect;
         this.surfaceTiming = surfaceTiming;

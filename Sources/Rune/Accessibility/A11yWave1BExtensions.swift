@@ -331,6 +331,32 @@ public extension El {
     internal static var explicitGroupExtraKey: String { "a11yExplicitGroup" }
     internal static var liveOffExtraKey: String { "a11yLiveOff" }
     internal static var a11yDelegateExtraKey: String { "a11yActionDelegate" }
+    internal static var rowSpanExtraKey: String { "a11yRowSpan" }
+    internal static var columnSpanExtraKey: String { "a11yColumnSpan" }
+
+    /// Fallback storage hook for merged table-cell `rowSpan` (`#2988`) prior to Wave 2 `El.rowSpan`.
+    internal var a11yRowSpanValue: Int? {
+        (runtimeExtras[Self.rowSpanExtraKey] as? Int).map { max(1, $0) }
+    }
+
+    /// Fallback storage hook for merged table-cell `columnSpan` (`#2988`) prior to Wave 2 `El.columnSpan`.
+    internal var a11yColumnSpanValue: Int? {
+        (runtimeExtras[Self.columnSpanExtraKey] as? Int).map { max(1, $0) }
+    }
+
+    /// Internal builder hook for merged table-cell `rowSpan` (`#2988`) so Wave 2 can expose `public func rowSpan(_:)`.
+    internal func a11yRowSpan(_ rows: Int) -> Self {
+        var copy = self
+        copy.runtimeExtras[Self.rowSpanExtraKey] = max(1, rows)
+        return copy
+    }
+
+    /// Internal builder hook for merged table-cell `columnSpan` (`#2988`) so Wave 2 can expose `public func columnSpan(_:)`.
+    internal func a11yColumnSpan(_ columns: Int) -> Self {
+        var copy = self
+        copy.runtimeExtras[Self.columnSpanExtraKey] = max(1, columns)
+        return copy
+    }
 
     /// Sets a role by canonical string name (`El::role(&str)`), including Wave 1B roles such as
     /// `"feed"`, `"scrollbar"`, `"log"`, `"list-marker"`, and explicit `"group"`.

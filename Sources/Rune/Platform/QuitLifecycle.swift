@@ -488,12 +488,12 @@ public enum RelaunchController {
 
     #if os(macOS)
     public static func bundleURL(forExecutable executableURL: URL) -> URL? {
-        let macosDir = executableURL.deletingLastPathComponent()
-        guard macosDir.lastPathComponent == "MacOS" else { return nil }
-        let contentsDir = macosDir.deletingLastPathComponent()
-        guard contentsDir.lastPathComponent == "Contents" else { return nil }
-        let bundle = contentsDir.deletingLastPathComponent()
-        return bundle.pathExtension == "app" ? bundle : nil
+        MacOSLaunchPolicy.bundleURL(forExecutable: executableURL)
+    }
+
+    /// Whether this process runs from an app bundle (`<name>.app/Contents/MacOS`, `5bcecda42`).
+    public static var isBundled: Bool {
+        MacOSLaunchPolicy.isCurrentProcessBundled()
     }
     #endif
 

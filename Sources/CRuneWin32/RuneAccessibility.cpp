@@ -30,13 +30,25 @@ struct Node {
     bool pressable = false, settable = false, hasRange = false, scrollItem = false;
     int toggle = -1, live = 0, selected = -1, expanded = -1;
     int level = 0, position = 0, size = 0;
+    int rowCount = -1, columnCount = -1;
+    int rowIndex = -1, columnIndex = -1;
+    int rowSpan = 1, columnSpan = 1;
     double minimum = 0, maximum = 0, number = 0, step = 0;
     int selectionContainer = -1;
+    int containingGrid = -1;
+    int effectiveRowIndex = -1;
     std::vector<int> children;
     int anchor = 0, caret = 0;
     std::shared_ptr<RuneUiaTextContent> field;
     const std::wstring &valueText() const { return field ? field->text : value; }
     bool isDialog() const { return role == L"dialog" || role == L"alertdialog"; }
+    bool isTableRole() const { return role == L"table" || role == L"grid" || role == L"treegrid"; }
+    bool isTable() const { return isTableRole() && rowCount >= 0 && columnCount >= 0; }
+    bool isTableCellRole() const {
+        return role == L"cell" || role == L"gridcell" || role == L"columnheader" || role == L"rowheader";
+    }
+    bool isTableCell() const { return isTableCellRole() && effectiveRowIndex >= 0 && columnIndex >= 0; }
+    bool supportsGridItem() const { return isTableCell() && containingGrid >= 0; }
     bool isSelector() const {
         return role == L"combobox" || role == L"grid" || role == L"listbox" ||
                role == L"menu" || role == L"menubar" || role == L"radiogroup" ||
@@ -187,6 +199,8 @@ HRESULT intProperty(VARIANT *out, int value) {
 }
 bool supports(const Node &n, PATTERNID pattern) {
     if (pattern == UIA_WindowPatternId) return n.isDialog();
+    if (pattern == UIA_GridPatternId) return n.isTable();
+    if (pattern == UIA_GridItemPatternId) return n.supportsGridItem();
     if (pattern == UIA_ScrollItemPatternId) return n.scrollItem;
     if (pattern == UIA_InvokePatternId) return n.pressable && n.toggle < 0 && n.selected < 0 && n.expanded < 0 &&
         n.control != UIA_EditControlTypeId && n.role != L"treeitem" && n.role != L"combobox";
@@ -200,11 +214,30 @@ bool supports(const Node &n, PATTERNID pattern) {
     return false;
 }
 
+int findGridItem(const Tree &tree, const Node &container, int row, int column) {
+    for (int childId : container.children) {
+        const auto found = tree.nodes.find(childId);
+        if (found == tree.nodes.end()) continue;
+        const Node &child = found->second;
+        if (child.isTableCell()) {
+            const int r = child.effectiveRowIndex;
+            const int c = child.columnIndex;
+            const int h = std::max(1, child.rowSpan);
+            const int w = std::max(1, child.columnSpan);
+            if (row >= r && row - r < h && column >= c && column - c < w) return child.id;
+        } else if (!child.isTable()) {
+            const int nested = findGridItem(tree, child, row, column);
+            if (nested >= 0) return nested;
+        }
+    }
+    return -1;
+}
+
 class Provider final : public IRawElementProviderSimple, public IRawElementProviderFragment,
     public IRawElementProviderFragmentRoot, public IInvokeProvider, public IToggleProvider,
     public IValueProvider, public IRangeValueProvider, public IExpandCollapseProvider,
     public ISelectionProvider, public ISelectionItemProvider, public IScrollItemProvider,
-    public IWindowProvider, public RuneUiaTextSource {
+    public IWindowProvider, public IGridProvider, public IGridItemProvider, public RuneUiaTextSource {
     std::atomic<ULONG> refs{1};
     std::shared_ptr<Window> window;
     int id;
@@ -252,6 +285,8 @@ public:
         else if (iid == __uuidof(ISelectionItemProvider)) *out = static_cast<ISelectionItemProvider *>(this);
         else if (iid == __uuidof(IScrollItemProvider)) *out = static_cast<IScrollItemProvider *>(this);
         else if (iid == __uuidof(IWindowProvider)) *out = static_cast<IWindowProvider *>(this);
+        else if (iid == __uuidof(IGridProvider)) *out = static_cast<IGridProvider *>(this);
+        else if (iid == __uuidof(IGridItemProvider)) *out = static_cast<IGridItemProvider *>(this);
         else return E_NOINTERFACE;
         AddRef();
         return S_OK;
@@ -277,6 +312,8 @@ public:
         if (pattern == UIA_SelectionItemPatternId) *out = static_cast<ISelectionItemProvider *>(this);
         if (pattern == UIA_ScrollItemPatternId) *out = static_cast<IScrollItemProvider *>(this);
         if (pattern == UIA_WindowPatternId) *out = static_cast<IWindowProvider *>(this);
+        if (pattern == UIA_GridPatternId) *out = static_cast<IGridProvider *>(this);
+        if (pattern == UIA_GridItemPatternId) *out = static_cast<IGridItemProvider *>(this);
         AddRef();
         return S_OK;
     }
@@ -341,6 +378,12 @@ public:
         case UIA_IsContentElementPropertyId:
         case UIA_IsControlElementPropertyId: return boolProperty(out, true);
         case UIA_LiveSettingPropertyId: return intProperty(out, n.live);
+        case UIA_GridRowCountPropertyId: return n.isTable() ? intProperty(out, n.rowCount) : S_OK;
+        case UIA_GridColumnCountPropertyId: return n.isTable() ? intProperty(out, n.columnCount) : S_OK;
+        case UIA_GridItemRowPropertyId: return n.supportsGridItem() ? intProperty(out, n.effectiveRowIndex) : S_OK;
+        case UIA_GridItemColumnPropertyId: return n.supportsGridItem() ? intProperty(out, n.columnIndex) : S_OK;
+        case UIA_GridItemRowSpanPropertyId: return n.supportsGridItem() ? intProperty(out, std::max(1, n.rowSpan)) : S_OK;
+        case UIA_GridItemColumnSpanPropertyId: return n.supportsGridItem() ? intProperty(out, std::max(1, n.columnSpan)) : S_OK;
         default: return S_OK;
         }
     }
@@ -635,6 +678,76 @@ public:
     HRESULT STDMETHODCALLTYPE get_Maximum(double *out) override { return range(out, &Node::maximum); }
     HRESULT STDMETHODCALLTYPE get_SmallChange(double *out) override { return range(out, &Node::step); }
     HRESULT STDMETHODCALLTYPE get_LargeChange(double *out) override { return range(out, &Node::step); }
+    // UIA IGridProvider & IGridItemProvider (#2988)
+    HRESULT STDMETHODCALLTYPE GetItem(int row, int column, IRawElementProviderSimple **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (row < 0 || column < 0) return E_INVALIDARG;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->isTable()) return UIA_E_NOTSUPPORTED;
+        const int cellId = findGridItem(*s.tree, *s.node, row, column);
+        if (cellId < 0) return E_INVALIDARG;
+        *out = new Provider(window, cellId);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_RowCount(int *out) override {
+        if (!out) return E_POINTER;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->isTable()) return UIA_E_NOTSUPPORTED;
+        *out = s.node->rowCount;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_ColumnCount(int *out) override {
+        if (!out) return E_POINTER;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->isTable()) return UIA_E_NOTSUPPORTED;
+        *out = s.node->columnCount;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Row(int *out) override {
+        if (!out) return E_POINTER;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->supportsGridItem()) return UIA_E_NOTSUPPORTED;
+        *out = s.node->effectiveRowIndex;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Column(int *out) override {
+        if (!out) return E_POINTER;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->supportsGridItem()) return UIA_E_NOTSUPPORTED;
+        *out = s.node->columnIndex;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_RowSpan(int *out) override {
+        if (!out) return E_POINTER;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->supportsGridItem()) return UIA_E_NOTSUPPORTED;
+        *out = std::max(1, s.node->rowSpan);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_ColumnSpan(int *out) override {
+        if (!out) return E_POINTER;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->supportsGridItem()) return UIA_E_NOTSUPPORTED;
+        *out = std::max(1, s.node->columnSpan);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_ContainingGrid(IRawElementProviderSimple **out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        Snapshot s(*window, id);
+        if (!s.node) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!s.node->supportsGridItem()) return E_FAIL;
+        *out = new Provider(window, s.node->containingGrid);
+        return S_OK;
+    }
 };
 } // namespace
 
@@ -805,9 +918,17 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
         }
         const bool changedExpansion = node.expanded >= 0 && old.expanded != node.expanded;
         const bool changedEnabled = node.disabled != old.disabled;
+        const bool changedGrid = old.isTable() != node.isTable() ||
+            (node.isTable() && (old.rowCount != node.rowCount || old.columnCount != node.columnCount));
+        const bool changedGridItem = old.supportsGridItem() != node.supportsGridItem() ||
+            (node.supportsGridItem() && (old.effectiveRowIndex != node.effectiveRowIndex ||
+                                         old.columnIndex != node.columnIndex ||
+                                         old.rowSpan != node.rowSpan ||
+                                         old.columnSpan != node.columnSpan));
         if (!(changedName || changedValue || changedRange || changedToggle || changedExpansion ||
               changedEnabled || changedTextSelection || changedProtection || changedTextPattern ||
-              changedHeading || changedLandmark || changedLandmarkName || changedDialog || changedModal)) continue;
+              changedHeading || changedLandmark || changedLandmarkName || changedDialog || changedModal ||
+              changedGrid || changedGridItem)) continue;
         Provider *p = new Provider(window, node.id);
         if (changedDialog) {
             VARIANT a{}, b{};
@@ -882,6 +1003,56 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
             intProperty(&a, old.expanded ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed);
             intProperty(&b, node.expanded ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed);
             raiseProperty(p, UIA_ExpandCollapseExpandCollapseStatePropertyId, a, b);
+        }
+        if (changedGrid) {
+            if (old.isTable() != node.isTable()) {
+                VARIANT a{}, b{};
+                boolProperty(&a, old.isTable()); boolProperty(&b, node.isTable());
+                raiseProperty(p, UIA_IsGridPatternAvailablePropertyId, a, b);
+            }
+            if (node.isTable() && old.rowCount != node.rowCount) {
+                VARIANT a{}, b{};
+                if (old.isTable()) intProperty(&a, old.rowCount);
+                intProperty(&b, node.rowCount);
+                raiseProperty(p, UIA_GridRowCountPropertyId, a, b);
+            }
+            if (node.isTable() && old.columnCount != node.columnCount) {
+                VARIANT a{}, b{};
+                if (old.isTable()) intProperty(&a, old.columnCount);
+                intProperty(&b, node.columnCount);
+                raiseProperty(p, UIA_GridColumnCountPropertyId, a, b);
+            }
+        }
+        if (changedGridItem) {
+            if (old.supportsGridItem() != node.supportsGridItem()) {
+                VARIANT a{}, b{};
+                boolProperty(&a, old.supportsGridItem()); boolProperty(&b, node.supportsGridItem());
+                raiseProperty(p, UIA_IsGridItemPatternAvailablePropertyId, a, b);
+            }
+            if (node.supportsGridItem() && old.effectiveRowIndex != node.effectiveRowIndex) {
+                VARIANT a{}, b{};
+                if (old.supportsGridItem()) intProperty(&a, old.effectiveRowIndex);
+                intProperty(&b, node.effectiveRowIndex);
+                raiseProperty(p, UIA_GridItemRowPropertyId, a, b);
+            }
+            if (node.supportsGridItem() && old.columnIndex != node.columnIndex) {
+                VARIANT a{}, b{};
+                if (old.supportsGridItem()) intProperty(&a, old.columnIndex);
+                intProperty(&b, node.columnIndex);
+                raiseProperty(p, UIA_GridItemColumnPropertyId, a, b);
+            }
+            if (node.supportsGridItem() && old.rowSpan != node.rowSpan) {
+                VARIANT a{}, b{};
+                if (old.supportsGridItem()) intProperty(&a, std::max(1, old.rowSpan));
+                intProperty(&b, std::max(1, node.rowSpan));
+                raiseProperty(p, UIA_GridItemRowSpanPropertyId, a, b);
+            }
+            if (node.supportsGridItem() && old.columnSpan != node.columnSpan) {
+                VARIANT a{}, b{};
+                if (old.supportsGridItem()) intProperty(&a, std::max(1, old.columnSpan));
+                intProperty(&b, std::max(1, node.columnSpan));
+                raiseProperty(p, UIA_GridItemColumnSpanPropertyId, a, b);
+            }
         }
         if (node.live && (changedName || changedValue)) UiaRaiseAutomationEvent(p, UIA_LiveRegionChangedEventId);
         p->Release();
@@ -1006,6 +1177,14 @@ void rune_uia_add(RuneUiaHost *host, RuneUiaNode info, const char *key, const ch
     n.selected = info.selected; n.expanded = info.expanded; n.scrollItem = info.scroll_item;
     n.modal = info.modal;
     n.level = info.level; n.position = info.position; n.size = info.size_of_set;
+    n.rowCount = info.row_count; n.columnCount = info.column_count;
+    n.rowIndex = info.row_index; n.columnIndex = info.column_index;
+    n.rowSpan = std::max(1, info.row_span); n.columnSpan = std::max(1, info.column_span);
+    n.effectiveRowIndex = n.rowIndex >= 0 ? n.rowIndex
+        : (parent->second.role == L"row" ? parent->second.rowIndex : -1);
+    n.containingGrid = parent->second.isTableRole()
+        ? (parent->second.isTable() ? parent->first : -1)
+        : parent->second.containingGrid;
     n.hasRange = info.has_range; n.minimum = info.minimum; n.maximum = info.maximum;
     n.step = info.step; n.number = info.number;
     n.rect = {info.x, info.y, info.width, info.height};

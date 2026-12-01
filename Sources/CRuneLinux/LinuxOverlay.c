@@ -63,7 +63,98 @@ struct RuneLinuxOverlay {
     GdkEventSequence *touch;
     int level;
     cairo_region_t *input;
+    /* Wayland zwp_idle_inhibit_manager_v1 / zwp_idle_inhibitor_v1 (`1f3a96306`). */
+    struct wl_registry *idle_registry;
+    struct wl_proxy *idle_manager;
+    struct wl_proxy *idle_inhibitor;
+    uint32_t idle_manager_name;
+    int idle_inhibit_requested;
 };
+
+/* Minimal zwp_idle_inhibit_manager_v1 / zwp_idle_inhibitor_v1 protocol metadata
+ * matching wayland-protocols unstable/idle-inhibit/idle-inhibit-unstable-v1.xml. */
+static const struct wl_interface rune_idle_inhibitor_interface;
+static const struct wl_interface *const rune_idle_inhibit_types[] = {
+    &rune_idle_inhibitor_interface,
+    &wl_surface_interface,
+};
+static const struct wl_message rune_idle_inhibit_manager_requests[] = {
+    { "destroy", "", rune_idle_inhibit_types + 0 },
+    { "create_inhibitor", "no", rune_idle_inhibit_types + 0 },
+};
+static const struct wl_interface rune_idle_inhibit_manager_interface = {
+    "zwp_idle_inhibit_manager_v1", 1,
+    2, rune_idle_inhibit_manager_requests,
+    0, NULL,
+};
+static const struct wl_message rune_idle_inhibitor_requests[] = {
+    { "destroy", "", rune_idle_inhibit_types + 0 },
+};
+static const struct wl_interface rune_idle_inhibitor_interface = {
+    "zwp_idle_inhibitor_v1", 1,
+    1, rune_idle_inhibitor_requests,
+    0, NULL,
+};
+
+enum { RUNE_IDLE_MGR_DESTROY = 0, RUNE_IDLE_MGR_CREATE_INHIBITOR = 1 };
+enum { RUNE_IDLE_INHIBITOR_DESTROY = 0 };
+
+static void idle_destroy_inhibitor(RuneLinuxOverlay *s) {
+    if (!s->idle_inhibitor) return;
+    wl_proxy_marshal_flags(s->idle_inhibitor, RUNE_IDLE_INHIBITOR_DESTROY, NULL,
+                           wl_proxy_get_version(s->idle_inhibitor), WL_MARSHAL_FLAG_DESTROY);
+    s->idle_inhibitor = NULL;
+}
+
+static void idle_destroy_manager(RuneLinuxOverlay *s) {
+    if (!s->idle_manager) return;
+    wl_proxy_marshal_flags(s->idle_manager, RUNE_IDLE_MGR_DESTROY, NULL,
+                           wl_proxy_get_version(s->idle_manager), WL_MARSHAL_FLAG_DESTROY);
+    s->idle_manager = NULL;
+}
+
+static void idle_registry_global(void *data, struct wl_registry *registry, uint32_t name,
+                                 const char *interface, uint32_t version) {
+    (void)registry;
+    RuneLinuxOverlay *s = data;
+    if (version >= 1 && strcmp(interface, "zwp_idle_inhibit_manager_v1") == 0) {
+        s->idle_manager_name = name;
+    }
+}
+
+static void idle_registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
+    (void)registry;
+    RuneLinuxOverlay *s = data;
+    if (s->idle_manager_name == name) {
+        s->idle_manager_name = 0;
+        idle_destroy_manager(s);
+    }
+}
+
+static const struct wl_registry_listener idle_registry_listener = {
+    .global = idle_registry_global,
+    .global_remove = idle_registry_global_remove,
+};
+
+static void idle_ensure_registry(RuneLinuxOverlay *s) {
+    if (s->backend != RuneOverlayLayer || s->idle_registry || !GDK_IS_WAYLAND_DISPLAY(s->display)) return;
+    struct wl_display *wl_dpy = gdk_wayland_display_get_wl_display(s->display);
+    if (!wl_dpy) return;
+    s->idle_registry = wl_display_get_registry(wl_dpy);
+    if (!s->idle_registry) return;
+    wl_registry_add_listener(s->idle_registry, &idle_registry_listener, s);
+    wl_display_roundtrip(wl_dpy);
+}
+
+static void idle_teardown(RuneLinuxOverlay *s) {
+    idle_destroy_inhibitor(s);
+    idle_destroy_manager(s);
+    if (s->idle_registry) {
+        wl_registry_destroy(s->idle_registry);
+        s->idle_registry = NULL;
+    }
+    s->idle_manager_name = 0;
+}
 /* GDK and SDL keep independent TLS caches. Clear both before returning from
  * the GTK context to a regular SDL window on the same event-loop thread. */
 static void clear_gl_context(void) {
@@ -391,6 +482,39 @@ uint32_t rune_overlay_xid(RuneLinuxOverlay *s) {
 }
 int rune_overlay_has_keys(RuneLinuxOverlay *s) { return s->backend == RuneOverlayX11 ||
     (s->backend == RuneOverlayLayer && layer.version && layer.version() >= 4); }
+int rune_overlay_supports_idle_inhibit(RuneLinuxOverlay *s) {
+    if (!s || s->backend != RuneOverlayLayer) return 0;
+    idle_ensure_registry(s);
+    return s->idle_manager_name != 0 ? 1 : 0;
+}
+int rune_overlay_set_inhibit_idle(RuneLinuxOverlay *s, int inhibit) {
+    if (!s || s->backend != RuneOverlayLayer) return 0;
+    s->idle_inhibit_requested = inhibit ? 1 : 0;
+    idle_ensure_registry(s);
+    int supported = s->idle_manager_name != 0 ? 1 : 0;
+    if (s->closing || !inhibit) {
+        if (s->idle_inhibitor) {
+            idle_destroy_inhibitor(s);
+            gdk_display_flush(s->display);
+        }
+        return supported;
+    }
+    if (s->idle_inhibitor) return supported;
+    if (!s->mapped || !supported) return supported;
+    if (!s->idle_manager && s->idle_registry && s->idle_manager_name) {
+        s->idle_manager = wl_registry_bind(s->idle_registry, s->idle_manager_name,
+                                           &rune_idle_inhibit_manager_interface, 1);
+    }
+    if (!s->idle_manager) return supported;
+    GdkWindow *w = gtk_widget_get_window(s->window);
+    struct wl_surface *surface = w ? gdk_wayland_window_get_wl_surface(w) : NULL;
+    if (!surface) return supported;
+    s->idle_inhibitor = wl_proxy_marshal_flags(s->idle_manager, RUNE_IDLE_MGR_CREATE_INHIBITOR,
+                                               &rune_idle_inhibitor_interface,
+                                               wl_proxy_get_version(s->idle_manager), 0, NULL, surface);
+    if (s->idle_inhibitor) gdk_display_flush(s->display);
+    return supported;
+}
 void rune_overlay_park(RuneLinuxOverlay *s) {
     if (gtk_widget_get_realized(s->area)) gtk_widget_unrealize(s->area);
     clear_gl_context();
@@ -529,6 +653,7 @@ static void unmap(RuneLinuxOverlay *s) {
     s->touch = NULL;
     shown_x11 = g_list_remove(shown_x11, s);
     watch_pointer(s);
+    if (s->idle_inhibitor) idle_destroy_inhibitor(s);
     gtk_widget_hide(s->window);
     gtk_window_set_accept_focus(GTK_WINDOW(s->window), FALSE);
     if (s->backend == RuneOverlayLayer) layer.set_keyboard(GTK_WINDOW(s->window), 0);
@@ -553,6 +678,7 @@ void rune_overlay_show(RuneLinuxOverlay *s, int show, double seconds) {
         gtk_widget_show(s->window);
         restack(s);
         watch_pointer(s);
+        if (s->idle_inhibit_requested) rune_overlay_set_inhibit_idle(s, 1);
         rune_overlay_redraw(s);
     }
     if (seconds > 0 && s->mapped && s->opacity_from != s->opacity_to) {
@@ -592,6 +718,7 @@ void rune_overlay_free(RuneLinuxOverlay *s) {
     if (s->monitor) { g_signal_handler_disconnect(s->monitor, s->geometry_signal); g_object_unref(s->monitor); }
     g_signal_handler_disconnect(s->display, s->monitors_signal);
     g_signal_handler_disconnect(s->display, s->removed_signal);
+    idle_teardown(s);
     gtk_widget_destroy(s->window);
     gdk_display_flush(s->display);
     if (s->backend == RuneOverlayXWayland && s->display == owned_xdisplay && --fallback_users == 0) {

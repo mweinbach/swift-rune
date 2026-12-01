@@ -421,6 +421,17 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
         rune_overlay_cursor(window, name)
     }
 
+    func supportsIdleInhibit() -> Bool {
+        guard let window else { return false }
+        return rune_overlay_supports_idle_inhibit(window) != 0
+    }
+
+    @discardableResult
+    func setInhibitIdle(_ inhibit: Bool) -> Bool {
+        guard let window else { return false }
+        return rune_overlay_set_inhibit_idle(window, inhibit ? 1 : 0) != 0
+    }
+
     func releaseGPUOnHide() -> Bool {
         guard let window, backend == RuneOverlayX11 else { return false }
         releaseRenderer(window)

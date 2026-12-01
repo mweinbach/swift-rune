@@ -185,6 +185,7 @@ public struct WebAppConfig: Sendable, Equatable, Encodable {
     public var fullViewport: Bool
     public var webDocument: Bool
     public var fitContentHeight: Bool
+    public var transparent: Bool
     public var fontUrls: [String]
     public var lateFontUrls: [String]
 
@@ -193,6 +194,7 @@ public struct WebAppConfig: Sendable, Equatable, Encodable {
         fullViewport: Bool = false,
         webDocument: Bool = false,
         fitContentHeight: Bool = false,
+        transparent: Bool = false,
         fontUrls: [String] = [],
         lateFontUrls: [String] = []
     ) {
@@ -200,6 +202,7 @@ public struct WebAppConfig: Sendable, Equatable, Encodable {
         self.fullViewport = fullViewport
         self.webDocument = webDocument
         self.fitContentHeight = fitContentHeight || webDocument
+        self.transparent = transparent
         self.fontUrls = fontUrls
         self.lateFontUrls = lateFontUrls
     }
@@ -495,10 +498,14 @@ public final class WebAppHost<State> {
         HeadlessRunner.registerFonts(app.fontData)
         let runtime = app.makeRuntime(viewport: viewport, pixelScale: max(0.5, devicePixelRatio),
                                       systemDark: dark, reducedMotion: forceReducedMotion, sceneName: sceneName)
+        var webConfig = app.webAppConfig
+        if app.windowOptionsValue.transparent {
+            webConfig.transparent = true
+        }
         self.init(
             runtime: runtime,
             compositor: app.compositorValue,
-            config: app.webAppConfig,
+            config: webConfig,
             requestedSize: app.size,
             followsSystemAppearance: dark == nil && app.dark == nil,
             forceReducedMotion: forceReducedMotion,
@@ -526,6 +533,9 @@ public final class WebAppHost<State> {
     ) {
         self.runtime = runtime
         runtime.recordEvents = false
+        if config.transparent {
+            runtime.clearColor = Color(r: 0, g: 0, b: 0, a: 0)
+        }
         self.compositor = compositor
         self.trackMarks = compositor != nil
         self.followsSystemAppearance = followsSystemAppearance

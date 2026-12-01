@@ -31,6 +31,10 @@ typedef struct {
     int anchor, caret;
     uint32_t state, actions;
     double value, minimum, maximum, step;
+    /* 0-based heading/outline level, -1 if unspecified. */
+    int32_t level;
+    /* 0-based table cell position (-1 if unspecified) and 1-based spans (<= 0 defaults to 1). */
+    int32_t row_index, column_index, row_span, column_span;
 } RuneA11yProperties;
 
 /* Scalar indices refer to the original UTF-8 string. Coordinates are logical pixels in

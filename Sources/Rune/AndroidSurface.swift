@@ -85,22 +85,52 @@ public enum AndroidEmbedSurfaceHealth: Equatable, Sendable {
     }
 }
 
+/// Swapchain composite alpha modes mirrored from `wgpu::CompositeAlphaMode` (`platform/android/surface.rs`, #3036).
+public enum AndroidSurfaceCompositeAlphaMode: Equatable, Sendable {
+    case auto
+    case opaque
+    case preMultiplied
+    case postMultiplied
+    case inherit
+}
+
+/// GPU backend for Android surface alpha selection (`platform/android/surface.rs`, #3036).
+public enum AndroidSurfaceBackend: Equatable, Sendable {
+    case vulkan
+    case gles
+}
+
+/// The swapchain composite alpha mode and resulting runtime transparency for an Android surface
+/// (`platform::android::surface::SurfaceAlpha`, #3036).
+public struct AndroidSurfaceAlpha: Equatable, Sendable {
+    public var mode: AndroidSurfaceCompositeAlphaMode
+    public var transparent: Bool
+
+    public init(mode: AndroidSurfaceCompositeAlphaMode, transparent: Bool) {
+        self.mode = mode
+        self.transparent = transparent
+    }
+}
+
 /// Portable representation of the attached Android swapchain configuration.
 public struct AndroidSurfaceConfiguration: Equatable, Sendable {
     public var width: UInt32
     public var height: UInt32
     public var srgbBlend: Bool
+    public var alphaMode: AndroidSurfaceCompositeAlphaMode
     public var maxTextureDimension2D: UInt32
 
     public init(
         width: UInt32,
         height: UInt32,
         srgbBlend: Bool = true,
+        alphaMode: AndroidSurfaceCompositeAlphaMode = .auto,
         maxTextureDimension2D: UInt32 = 8192
     ) {
         self.width = width
         self.height = height
         self.srgbBlend = srgbBlend
+        self.alphaMode = alphaMode
         self.maxTextureDimension2D = max(1, maxTextureDimension2D)
     }
 }
@@ -171,6 +201,55 @@ public enum AndroidSurfaceGuard {
             return .failure(error)
         }
     }
+
+    /// Chooses the swapchain `AndroidSurfaceCompositeAlphaMode` and effective runtime transparency
+    /// for an Android `ANativeWindow` surface requesting `transparent`
+    /// (`platform::android::surface::select_surface_alpha`, #3036).
+    ///
+    /// - Opaque pages keep `defaultMode` (`.auto`).
+    /// - Transparent Vulkan surfaces take the offered translucent mode (`.preMultiplied`,
+    ///   `.postMultiplied`, or `.inherit`), falling back to opaque when none is advertised.
+    /// - Transparent GLES surfaces keep `defaultMode` while enabling runtime transparency because
+    ///   GLES adapters advertise only opaque even when EGL configures 8-bit alpha + `PixelFormat.TRANSLUCENT`.
+    public static func selectSurfaceAlpha(
+        defaultMode: AndroidSurfaceCompositeAlphaMode,
+        translucent: AndroidSurfaceCompositeAlphaMode?,
+        backend: AndroidSurfaceBackend,
+        transparent: Bool
+    ) -> AndroidSurfaceAlpha {
+        guard transparent else {
+            return AndroidSurfaceAlpha(mode: defaultMode, transparent: false)
+        }
+        if let mode = translucent {
+            return AndroidSurfaceAlpha(mode: mode, transparent: true)
+        }
+        if backend == .gles {
+            return AndroidSurfaceAlpha(mode: defaultMode, transparent: true)
+        }
+        return AndroidSurfaceAlpha(mode: defaultMode, transparent: false)
+    }
+
+    /// Configures a candidate `alphaMode` before committing it into `config`, preserving the prior
+    /// alpha mode if the swapchain refuses reconfiguration
+    /// (`platform::android::surface::apply_alpha_config`, #3036).
+    public static func applyAlphaConfig(
+        _ config: inout AndroidSurfaceConfiguration,
+        alpha: AndroidSurfaceAlpha,
+        configure: (AndroidSurfaceConfiguration) -> Result<Void, AndroidSurfaceError>
+    ) -> Result<Void, AndroidSurfaceError> {
+        if config.alphaMode == alpha.mode {
+            return .success(())
+        }
+        var candidate = config
+        candidate.alphaMode = alpha.mode
+        switch configure(candidate) {
+        case .success:
+            config = candidate
+            return .success(())
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
 }
 
 /// Shared Android swapchain state reused across every page in an activity's `AndroidPageStack`,
@@ -178,20 +257,33 @@ public enum AndroidSurfaceGuard {
 public final class AndroidSharedSurface {
     public private(set) var config: AndroidSurfaceConfiguration?
     public private(set) var srgbBlend: Bool
+    public private(set) var requestedTransparent: Bool
+    public private(set) var effectiveTransparent: Bool
     public private(set) var generation: UInt64
     public private(set) var isSuspended: Bool
     public private(set) var surfaceHealth: AndroidEmbedSurfaceHealth
     public let maxTextureDimension2D: UInt32
+    public var backend: AndroidSurfaceBackend
+    public var supportedTranslucentAlpha: AndroidSurfaceCompositeAlphaMode?
 
     public var isAttached: Bool { config != nil }
 
-    public init(srgbBlend: Bool = true, maxTextureDimension2D: UInt32 = 8192) {
+    public init(
+        srgbBlend: Bool = true,
+        maxTextureDimension2D: UInt32 = 8192,
+        backend: AndroidSurfaceBackend = .vulkan,
+        supportedTranslucentAlpha: AndroidSurfaceCompositeAlphaMode? = .preMultiplied
+    ) {
         self.config = nil
         self.srgbBlend = srgbBlend
+        self.requestedTransparent = false
+        self.effectiveTransparent = false
         self.generation = 0
         self.isSuspended = true
         self.surfaceHealth = .ready
         self.maxTextureDimension2D = max(1, maxTextureDimension2D)
+        self.backend = backend
+        self.supportedTranslucentAlpha = supportedTranslucentAlpha
     }
 
     internal func setConfigForTesting(_ config: AndroidSurfaceConfiguration?) {
@@ -205,16 +297,24 @@ public final class AndroidSharedSurface {
         viewport: Vec2,
         scale rawScale: Float,
         srgbBlend: Bool,
+        transparent: Bool = false,
         configure: (AndroidSurfaceConfiguration) -> Result<Void, AndroidSurfaceError> = { _ in .success(()) }
     ) -> Result<(viewport: Vec2, scale: Float), AndroidSurfaceError> {
         config = nil
         let scale: Float = max(Float(1.0), rawScale.isFinite ? rawScale : Float(1.0))
         let pxW = min(max(1, UInt32((max(Float(1.0), viewport.x) * scale).rounded())), maxTextureDimension2D)
         let pxH = min(max(1, UInt32((max(Float(1.0), viewport.y) * scale).rounded())), maxTextureDimension2D)
+        let alpha = AndroidSurfaceGuard.selectSurfaceAlpha(
+            defaultMode: .auto,
+            translucent: supportedTranslucentAlpha,
+            backend: backend,
+            transparent: transparent
+        )
         let candidate = AndroidSurfaceConfiguration(
             width: pxW,
             height: pxH,
             srgbBlend: srgbBlend,
+            alphaMode: alpha.mode,
             maxTextureDimension2D: maxTextureDimension2D
         )
         if case .failure(let error) = configure(candidate) {
@@ -223,11 +323,46 @@ public final class AndroidSharedSurface {
         }
         config = candidate
         self.srgbBlend = srgbBlend
+        self.requestedTransparent = transparent
+        self.effectiveTransparent = alpha.transparent
         generation = max(1, generation &+ 1)
         surfaceHealth.step(.resized)
         isSuspended = viewport.x <= 0 || viewport.y <= 0
         let logical = Vec2(Float(pxW) / scale, Float(pxH) / scale)
         return .success((logical, scale))
+    }
+
+    /// Syncs the attached surface's `alphaMode` when switching between opaque and transparent
+    /// pages on the shared swapchain, returning the effective runtime transparency (#3036).
+    @discardableResult
+    public func syncTransparent(
+        _ wantTransparent: Bool,
+        srgbBlend: Bool,
+        configure: (AndroidSurfaceConfiguration) -> Result<Void, AndroidSurfaceError> = { _ in .success(()) }
+    ) -> Bool {
+        if requestedTransparent == wantTransparent {
+            return effectiveTransparent
+        }
+        guard var attached = config else {
+            requestedTransparent = wantTransparent
+            effectiveTransparent = wantTransparent
+            return effectiveTransparent
+        }
+        let alpha = AndroidSurfaceGuard.selectSurfaceAlpha(
+            defaultMode: .auto,
+            translucent: supportedTranslucentAlpha,
+            backend: backend,
+            transparent: wantTransparent
+        )
+        attached.srgbBlend = srgbBlend
+        if case .failure = AndroidSurfaceGuard.applyAlphaConfig(&attached, alpha: alpha, configure: configure) {
+            return effectiveTransparent
+        }
+        config = attached
+        self.srgbBlend = srgbBlend
+        requestedTransparent = wantTransparent
+        effectiveTransparent = alpha.transparent
+        return effectiveTransparent
     }
 
     /// Detaches the current surface and suspends drawing without losing `generation`.

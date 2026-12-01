@@ -1091,6 +1091,27 @@ public struct WebPlatformSnapshot: Sendable, Equatable {
 
 // MARK: - WebMath Static Functions
 
+/// Canvas composite alpha modes mirrored from `wgpu::CompositeAlphaMode` (`web_math.rs`, #3026).
+public enum WebCompositeAlphaMode: Equatable, Sendable {
+    case auto
+    case opaque
+    case preMultiplied
+    case postMultiplied
+    case inherit
+}
+
+/// The canvas composite alpha mode and resulting runtime transparency for a web surface
+/// (`web_math::SurfaceAlpha`, #3026).
+public struct WebSurfaceAlpha: Equatable, Sendable {
+    public var mode: WebCompositeAlphaMode
+    public var transparent: Bool
+
+    public init(mode: WebCompositeAlphaMode, transparent: Bool) {
+        self.mode = mode
+        self.transparent = transparent
+    }
+}
+
 public extension WebMath {
     static let timerFrameSeconds: Double = 1.0 / 60.0
 
@@ -1121,6 +1142,30 @@ public extension WebMath {
             return WebSurfaceFormats(surface: preferred, viewFormat: wanted, render: wanted)
         }
         return WebSurfaceFormats(surface: preferred, viewFormat: nil, render: preferred)
+    }
+
+    /// Chooses the canvas `WebCompositeAlphaMode` and effective runtime transparency for a web
+    /// surface requesting `transparent` (`web_math::select_surface_alpha`, #3026).
+    ///
+    /// - Opaque apps keep `defaultMode` (`.opaque`) so the browser avoids compositing over the page.
+    /// - Transparent WebGPU canvases pick `.preMultiplied` when offered, falling back to opaque otherwise.
+    /// - Transparent WebGL2 canvases keep `defaultMode` while enabling runtime transparency.
+    static func selectSurfaceAlpha(
+        defaultMode: WebCompositeAlphaMode,
+        supported: [WebCompositeAlphaMode],
+        backend: WebBackend,
+        transparent: Bool
+    ) -> WebSurfaceAlpha {
+        guard transparent else {
+            return WebSurfaceAlpha(mode: defaultMode, transparent: false)
+        }
+        if supported.contains(.preMultiplied) {
+            return WebSurfaceAlpha(mode: .preMultiplied, transparent: true)
+        }
+        if backend == .webGL2 {
+            return WebSurfaceAlpha(mode: defaultMode, transparent: true)
+        }
+        return WebSurfaceAlpha(mode: defaultMode, transparent: false)
     }
 
     /// Surface texture usages for a web canvas (`web_math::surface_usage`).

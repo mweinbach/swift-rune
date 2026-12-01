@@ -139,6 +139,9 @@ void rune_android_update_selection_ui(
 // Returns an owned POSIX fd >= 0 on success, or -1 on failure.
 int32_t rune_android_open_document_fd(const char *uri, const char *mode);
 
+// Updates RuneView's SurfaceHolder pixel format between PixelFormat.TRANSLUCENT and PixelFormat.OPAQUE (#3036).
+void rune_android_set_surface_translucent(int32_t translucent);
+
 // Writes a sanitized log message directly to Android logcat.
 void rune_android_logcat_write(int32_t priority, const char *tag, const char *message);
 #endif

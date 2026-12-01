@@ -285,6 +285,9 @@ static void rune_window_accessible_class_init(RuneWindowAccessibleClass *cls) { 
 static void text_iface(AtkTextIface *);
 static void edit_iface(AtkEditableTextIface *);
 static void value_iface(AtkValueIface *);
+#if ATK_CHECK_VERSION(2, 12, 0)
+static void table_cell_iface(AtkTableCellIface *);
+#endif
 typedef RuneAccessible RuneText;
 typedef RuneAccessibleClass RuneTextClass;
 G_DEFINE_TYPE_WITH_CODE(RuneText, rune_text, rune_accessible_get_type(),
@@ -297,6 +300,14 @@ typedef RuneAccessible RuneRange;
 typedef RuneAccessibleClass RuneRangeClass;
 G_DEFINE_TYPE_WITH_CODE(RuneRange, rune_range, rune_accessible_get_type(),
     G_IMPLEMENT_INTERFACE(ATK_TYPE_VALUE, value_iface))
+#if ATK_CHECK_VERSION(2, 12, 0)
+typedef RuneAccessible RuneTableCell;
+typedef RuneAccessibleClass RuneTableCellClass;
+G_DEFINE_TYPE_WITH_CODE(RuneTableCell, rune_table_cell, rune_accessible_get_type(),
+    G_IMPLEMENT_INTERFACE(ATK_TYPE_TABLE_CELL, table_cell_iface))
+static void rune_table_cell_init(RuneTableCell *node) { (void)node; }
+static void rune_table_cell_class_init(RuneTableCellClass *cls) { (void)cls; }
+#endif
 static void rune_text_init(RuneText *node) { (void)node; }
 static void rune_text_class_init(RuneTextClass *cls) { (void)cls; }
 static void rune_field_init(RuneField *node) { (void)node; }
@@ -390,14 +401,34 @@ static AtkRole at_role(const char *role) {
     return ATK_ROLE_UNKNOWN;
 }
 
-static GType type_for(AtkRole role, unsigned actions) {
+static GType type_for(AtkRole role, RuneA11yProperties properties) {
     switch (role) {
     case ATK_ROLE_ENTRY: case ATK_ROLE_TEXT: case ATK_ROLE_PASSWORD_TEXT: case ATK_ROLE_TERMINAL:
-        return actions & RUNE_AX_SET_TEXT ? rune_field_get_type() : rune_text_get_type();
+        return properties.actions & RUNE_AX_SET_TEXT ? rune_field_get_type() : rune_text_get_type();
     case ATK_ROLE_STATIC: case ATK_ROLE_HEADING: return rune_text_get_type();
     case ATK_ROLE_SLIDER: case ATK_ROLE_PROGRESS_BAR: case ATK_ROLE_SPIN_BUTTON: return rune_range_get_type();
+#if ATK_CHECK_VERSION(2, 12, 0)
+    case ATK_ROLE_TABLE_CELL: case ATK_ROLE_COLUMN_HEADER: case ATK_ROLE_ROW_HEADER:
+        return (properties.row_index >= 0 && properties.column_index >= 0)
+            ? rune_table_cell_get_type() : rune_accessible_get_type();
+#endif
     default: return rune_accessible_get_type();
     }
+}
+
+static AtkAttributeSet *get_attributes(AtkObject *obj) {
+    RuneAccessible *node = (RuneAccessible *)obj;
+    AtkAttributeSet *attrs = NULL;
+    /* Headings report their 1..9 level to AT-SPI (ARIA default 2, #3009). */
+    if (atk_object_get_role(obj) == ATK_ROLE_HEADING) {
+        int level = node->properties.level >= 0 ? node->properties.level + 1 : 2;
+        level = CLAMP(level, 1, 9);
+        AtkAttribute *attr = g_new(AtkAttribute, 1);
+        attr->name = g_strdup("level");
+        attr->value = g_strdup_printf("%d", level);
+        attrs = g_slist_prepend(attrs, attr);
+    }
+    return attrs;
 }
 
 static void finalize(GObject *obj) {
@@ -416,9 +447,15 @@ static void rune_accessible_class_init(RuneAccessibleClass *cls) {
     cls->ref_child = ref_child;
     cls->get_index_in_parent = index_in_parent;
     cls->ref_state_set = ref_states;
+    cls->get_attributes = get_attributes;
 }
 static void rune_accessible_init(RuneAccessible *node) {
     node->children = g_ptr_array_new_with_free_func(g_object_unref);
+    node->properties.level = -1;
+    node->properties.row_index = -1;
+    node->properties.column_index = -1;
+    node->properties.row_span = 1;
+    node->properties.column_span = 1;
     node->states = states_for((RuneA11yProperties){0}, ATK_ROLE_UNKNOWN);
 }
 
@@ -746,6 +783,56 @@ static void value_iface(AtkValueIface *iface) {
     iface->get_increment = get_increment; iface->set_value = set_number;
 }
 
+#if ATK_CHECK_VERSION(2, 12, 0)
+/* Expose table cells via AT-SPI's TableCell interface (#2989). */
+static gint cell_column_span(AtkTableCell *cell) {
+    RuneA11yProperties p = ((RuneAccessible *)cell)->properties;
+    return p.column_span > 0 ? p.column_span : 1;
+}
+static gint cell_row_span(AtkTableCell *cell) {
+    RuneA11yProperties p = ((RuneAccessible *)cell)->properties;
+    return p.row_span > 0 ? p.row_span : 1;
+}
+static gboolean cell_position(AtkTableCell *cell, gint *row, gint *column) {
+    RuneA11yProperties p = ((RuneAccessible *)cell)->properties;
+    if (p.row_index < 0 || p.column_index < 0) return FALSE;
+    if (row) *row = p.row_index;
+    if (column) *column = p.column_index;
+    return TRUE;
+}
+static gboolean cell_row_column_span(AtkTableCell *cell, gint *row, gint *column, gint *row_span, gint *column_span) {
+    RuneA11yProperties p = ((RuneAccessible *)cell)->properties;
+    if (p.row_index < 0 || p.column_index < 0) return FALSE;
+    if (row) *row = p.row_index;
+    if (column) *column = p.column_index;
+    if (row_span) *row_span = p.row_span > 0 ? p.row_span : 1;
+    if (column_span) *column_span = p.column_span > 0 ? p.column_span : 1;
+    return TRUE;
+}
+static AtkObject *cell_table(AtkTableCell *cell) {
+    AtkObject *up = atk_object_get_parent(ATK_OBJECT(cell));
+    while (up) {
+        AtkRole r = atk_object_get_role(up);
+        if (r == ATK_ROLE_TABLE || r == ATK_ROLE_TREE_TABLE) return g_object_ref(up);
+        up = atk_object_get_parent(up);
+    }
+    return NULL;
+}
+static GPtrArray *cell_empty_headers(AtkTableCell *cell) {
+    (void)cell;
+    return g_ptr_array_new_with_free_func(g_object_unref);
+}
+static void table_cell_iface(AtkTableCellIface *iface) {
+    iface->get_column_span = cell_column_span;
+    iface->get_column_header_cells = cell_empty_headers;
+    iface->get_position = cell_position;
+    iface->get_row_span = cell_row_span;
+    iface->get_row_header_cells = cell_empty_headers;
+    iface->get_row_column_span = cell_row_column_span;
+    iface->get_table = cell_table;
+}
+#endif
+
 static AtkObject *get_root(void) { return ATK_OBJECT(application); }
 static const char *get_toolkit(void) { return "Rune"; }
 static const char *get_version(void) { return "1"; }
@@ -934,7 +1021,7 @@ void rune_ax_node(RuneA11yWindow *w, const char *key, const char *parent_key, in
     RuneAccessible *parent = parent_key ? g_hash_table_lookup(w->nodes, parent_key) : w->frame;
     if (!parent) return;
     AtkRole role = at_role(role_name);
-    GType type = type_for(role, properties.actions);
+    GType type = type_for(role, properties);
     RuneAccessible *node = g_hash_table_lookup(w->nodes, key);
     if (node && G_OBJECT_TYPE(node) != type) {
         retire_node(node); g_hash_table_remove(w->nodes, key); node = NULL;

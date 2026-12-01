@@ -15,6 +15,7 @@ typedef struct {
     jmethodID update_ime_selection;
     jmethodID update_selection_ui;
     jmethodID open_document_fd;
+    jmethodID set_surface_translucent;
     int32_t cached_sdk_int;
 } RuneAndroidBridgeState;
 
@@ -94,6 +95,7 @@ int32_t rune_android_bind_view_bridge(void *jni_env, void *view_obj) {
     jmethodID update_ime_selection = bridge_lookup_method(env, cls, "updateImeSelection", "(IIII)V");
     jmethodID update_selection_ui = bridge_lookup_method(env, cls, "updateSelectionUi", "(ZFFFZFFFZFFFZFFIFFFF)V");
     jmethodID open_document_fd = bridge_lookup_method(env, cls, "openDocumentFd", "(Ljava/lang/String;Ljava/lang/String;)I");
+    jmethodID set_surface_translucent = bridge_lookup_method(env, cls, "setSurfaceTranslucent", "(Z)V");
     int32_t sdk_int = bridge_read_sdk_int(env);
     (*env)->DeleteLocalRef(env, cls);
 
@@ -108,6 +110,7 @@ int32_t rune_android_bind_view_bridge(void *jni_env, void *view_obj) {
     g_bridge.update_ime_selection = update_ime_selection;
     g_bridge.update_selection_ui = update_selection_ui;
     g_bridge.open_document_fd = open_document_fd;
+    g_bridge.set_surface_translucent = set_surface_translucent;
     if (sdk_int > 0) g_bridge.cached_sdk_int = sdk_int;
     pthread_mutex_unlock(&g_bridge_lock);
 
@@ -131,6 +134,7 @@ void rune_android_unbind_view_bridge(void *jni_env) {
     g_bridge.update_ime_selection = NULL;
     g_bridge.update_selection_ui = NULL;
     g_bridge.open_document_fd = NULL;
+    g_bridge.set_surface_translucent = NULL;
     pthread_mutex_unlock(&g_bridge_lock);
 
     if (!old_ref) return;
@@ -339,6 +343,30 @@ int32_t rune_android_open_document_fd(const char *uri, const char *mode) {
     }
     bridge_detach_env(vm, did_attach);
     return fd;
+}
+
+void rune_android_set_surface_translucent(int32_t translucent) {
+    pthread_mutex_lock(&g_bridge_lock);
+    JavaVM *vm = g_bridge.vm;
+    jobject view_ref = g_bridge.view_ref;
+    jmethodID method = g_bridge.set_surface_translucent;
+    if (!vm || !view_ref || !method) {
+        pthread_mutex_unlock(&g_bridge_lock);
+        return;
+    }
+    int did_attach = 0;
+    JNIEnv *env = bridge_attach_env(vm, &did_attach);
+    jobject local = env ? (*env)->NewLocalRef(env, view_ref) : NULL;
+    if (env && bridge_clear_exception(env)) local = NULL;
+    pthread_mutex_unlock(&g_bridge_lock);
+
+    /* Invoke outside g_bridge_lock because SurfaceHolder.setFormat can re-enter synchronously. */
+    if (env && local) {
+        (*env)->CallVoidMethod(env, local, method, (jboolean)(translucent != 0 ? JNI_TRUE : JNI_FALSE));
+        bridge_clear_exception(env);
+        (*env)->DeleteLocalRef(env, local);
+    }
+    bridge_detach_env(vm, did_attach);
 }
 
 void rune_android_logcat_write(int32_t priority, const char *tag, const char *message) {

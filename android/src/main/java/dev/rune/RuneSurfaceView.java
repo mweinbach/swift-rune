@@ -197,8 +197,17 @@ public class RuneSurfaceView extends SurfaceView
 
     /** Configures whether the backing SurfaceHolder requests a translucent pixel format. */
     public void setTransparent(boolean transparent) {
-        this.transparent = transparent;
-        getHolder().setFormat(transparent ? PixelFormat.TRANSLUCENT : PixelFormat.RGBA_8888);
+        setSurfaceTranslucent(transparent);
+    }
+
+    /**
+     * Called by native code (UI thread) when the active window requests a translucent surface
+     * ({@code WindowOptions { transparent: true }}) or returns to an opaque one (#3036).
+     */
+    public void setSurfaceTranslucent(boolean translucent) {
+        if (this.transparent == translucent) return;
+        this.transparent = translucent;
+        getHolder().setFormat(translucent ? PixelFormat.TRANSLUCENT : PixelFormat.OPAQUE);
     }
 
     /** When true, detaching this view from a window immediately disposes the native Rune runtime instead of pausing it. */

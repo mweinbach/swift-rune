@@ -1570,17 +1570,28 @@ public enum WaylandPrimarySelection {
         var selectionOrder: UInt64 = 0
     }
 
+    /// What our owned source holds (`primary_selection/machine.rs::Content`, `e3e98b7d7`).
+    private enum Content: Sendable, Equatable {
+        /// Its text, handed over when claimed or since provided.
+        case ready(text: String, bytes: [UInt8])
+        /// Nothing yet: the text is built only when a peer (or a middle click of our own) asks
+        /// for it. `fds` are the peers' `send` pipes waiting for it, `read` is our own paste
+        /// target, and `asked` tracks whether `.wantText` was emitted for them.
+        case lazy(fds: [WriteFdId], read: String?, asked: Bool)
+    }
+
     private struct OwnedSource: Sendable, Equatable {
         var id: SourceId
         var seat: SeatId
-        var text: String
-        var bytes: [UInt8]
+        var content: Content
     }
 
     private struct RetiredSource: Sendable, Equatable {
         var id: SourceId
         var seat: SeatId
-        var bytes: [UInt8]
+        /// `nil` for a source retired before its text was built: the selection it stood for is
+        /// gone, so its late `send`s are closed.
+        var bytes: [UInt8]?
     }
 
     private struct ActiveRead: Sendable, Equatable {
@@ -1589,13 +1600,30 @@ public enum WaylandPrimarySelection {
         var encoding: TextEncoding
     }
 
+    /// Result of claiming the primary selection without its text (`wire/lazy.rs::ClaimDispatch`, `e3e98b7d7`).
+    public enum ClaimDispatch: Sendable, Equatable {
+        /// Our source; its text is asked for (`takeWanted`) when a peer wants it.
+        case claimed(SourceId)
+        /// Handled without a source (no input serial yet, or the display is gone).
+        case skipped
+        /// No `zwp_primary_selection_v1` here: the caller writes the text through its fallback.
+        case fallback
+    }
+
     public enum Event: Sendable, Equatable {
         case seatAdded(seat: SeatId)
         case seatRemoved(seat: SeatId)
         case dataOffer(seat: SeatId, offerId: OfferId)
         case offerMime(offerId: OfferId, mimeType: String)
         case selection(seat: SeatId, offerId: OfferId?)
+        /// Take ownership immediately with eager text (backwards-compatible shorthand for
+        /// `requestClaim` + `provide`).
         case requestWrite(text: String, serial: (SeatId, UInt32)?)
+        /// Take ownership without the text, which a peer's `send` (or our own read) asks for later
+        /// (`Effect.wantText`) and `provide` hands over (`e3e98b7d7`).
+        case requestClaim(serial: (SeatId, UInt32)?)
+        /// The text `wantText` asked for; `nil` when there was none to give (`e3e98b7d7`).
+        case provide(sourceId: SourceId, text: String?)
         case sourceSend(sourceId: SourceId, mimeType: String, fdId: WriteFdId)
         case writerFinished
         case sourceCancelled(sourceId: SourceId)
@@ -1613,6 +1641,10 @@ public enum WaylandPrimarySelection {
             case (.selection(let s1, let o1), .selection(let s2, let o2)): return s1 == s2 && o1 == o2
             case (.requestWrite(let t1, let s1), .requestWrite(let t2, let s2)):
                 return t1 == t2 && s1?.0 == s2?.0 && s1?.1 == s2?.1
+            case (.requestClaim(let s1), .requestClaim(let s2)):
+                return s1?.0 == s2?.0 && s1?.1 == s2?.1
+            case (.provide(let id1, let t1), .provide(let id2, let t2)):
+                return id1 == id2 && t1 == t2
             case (.sourceSend(let a1, let b1, let c1), .sourceSend(let a2, let b2, let c2)):
                 return a1 == a2 && b1 == b2 && c1 == c2
             case (.writerFinished, .writerFinished): return true
@@ -1638,6 +1670,25 @@ public enum WaylandPrimarySelection {
         case startRead(attempt: AttemptToken, offerId: OfferId, mime: String)
         case cancelRead(attempt: AttemptToken)
         case deliverText(attempt: AttemptToken?, target: String, text: String)
+        /// Build the lazy source's text and `provide` it (`e3e98b7d7`).
+        case wantText(sourceId: SourceId)
+    }
+
+    private static func closeFds(_ fds: [WriteFdId], into effects: inout [Effect]) {
+        for fdId in fds {
+            effects.append(.closeFd(fdId: fdId))
+        }
+    }
+
+    private static func wantText(
+        sourceId: SourceId,
+        asked: inout Bool,
+        into effects: inout [Effect]
+    ) {
+        if !asked {
+            asked = true
+            effects.append(.wantText(sourceId: sourceId))
+        }
     }
 
     public struct State: Sendable {
@@ -1660,6 +1711,14 @@ public enum WaylandPrimarySelection {
         }
 
         public var activeSourceId: SourceId? { activeSource?.id }
+
+        /// True while a middle click of our own waits for the active lazy source's text (`e3e98b7d7`).
+        public var hasParkedRead: Bool {
+            if case .lazy(_, read: .some, _) = activeSource?.content {
+                return true
+            }
+            return false
+        }
 
         /// Returns the MIME list currently kept for `seat`'s active selection offer.
         public func selectionMimes(forSeat seat: SeatId) -> [String] {
@@ -1690,11 +1749,27 @@ public enum WaylandPrimarySelection {
             return best.map { ($0.1, $0.2, $0.3) }
         }
 
-        private func sourceBytes(_ sourceId: SourceId) -> [UInt8]? {
-            if let active = activeSource, active.id == sourceId {
-                return active.bytes
+        private func retiredBytes(_ sourceId: SourceId) -> [UInt8]? {
+            retiredSources.first(where: { $0.id == sourceId })?.bytes
+        }
+
+        /// Retires the active source (if any) for a new claim, closing a lazy one's waiting pipes.
+        private mutating func retireActive(into effects: inout [Effect]) {
+            guard let prev = activeSource else { return }
+            activeSource = nil
+            if retiredSources.count >= maxRetiredSources {
+                let evicted = retiredSources.removeFirst()
+                effects.append(.destroySource(sourceId: evicted.id))
             }
-            return retiredSources.first(where: { $0.id == sourceId })?.bytes
+            let bytes: [UInt8]?
+            switch prev.content {
+            case .ready(_, let readyBytes):
+                bytes = readyBytes
+            case .lazy(let fds, _, _):
+                WaylandPrimarySelection.closeFds(fds, into: &effects)
+                bytes = nil
+            }
+            retiredSources.append(RetiredSource(id: prev.id, seat: prev.seat, bytes: bytes))
         }
 
         fileprivate mutating func apply(_ event: Event) -> [Effect] {
@@ -1717,6 +1792,9 @@ public enum WaylandPrimarySelection {
                 }
                 if let owned = activeSource, owned.seat == seat {
                     activeSource = nil
+                    if case .lazy(let fds, _, _) = owned.content {
+                        WaylandPrimarySelection.closeFds(fds, into: &effects)
+                    }
                     effects.append(.destroySource(sourceId: owned.id))
                     effects.append(.selectionLost)
                 }
@@ -1792,28 +1870,82 @@ public enum WaylandPrimarySelection {
                     return effects
                 }
                 let sourceId = allocSourceId()
-                if let prev = activeSource {
-                    activeSource = nil
-                    if retiredSources.count >= maxRetiredSources {
-                        let evicted = retiredSources.removeFirst()
-                        effects.append(.destroySource(sourceId: evicted.id))
-                    }
-                    retiredSources.append(RetiredSource(id: prev.id, seat: prev.seat, bytes: prev.bytes))
-                }
+                retireActive(into: &effects)
                 activeSource = OwnedSource(
                     id: sourceId,
                     seat: seat,
-                    text: text,
-                    bytes: Array(text.utf8)
+                    content: .ready(text: text, bytes: Array(text.utf8))
                 )
                 effects.append(.setSelection(seat: seat, sourceId: sourceId, serial: serialVal))
+
+            case .requestClaim(let serial):
+                guard availability == .available,
+                      let (seat, serialVal) = serial,
+                      seats[seat] != nil
+                else {
+                    return effects
+                }
+                let sourceId = allocSourceId()
+                retireActive(into: &effects)
+                activeSource = OwnedSource(
+                    id: sourceId,
+                    seat: seat,
+                    content: .lazy(fds: [], read: nil, asked: false)
+                )
+                effects.append(.setSelection(seat: seat, sourceId: sourceId, serial: serialVal))
+
+            case .provide(let sourceId, let providedText):
+                guard var owned = activeSource, owned.id == sourceId,
+                      case .lazy(let fds, let readTarget, _) = owned.content
+                else {
+                    return effects
+                }
+                guard let text = providedText, !text.isEmpty, text.utf8.count <= maxPrimaryBytes else {
+                    // Nothing to give: waiting peers hear EOF, and a later request asks again.
+                    WaylandPrimarySelection.closeFds(fds, into: &effects)
+                    owned.content = .lazy(fds: [], read: nil, asked: false)
+                    activeSource = owned
+                    return effects
+                }
+                let bytes = Array(text.utf8)
+                owned.content = .ready(text: text, bytes: bytes)
+                activeSource = owned
+                for fdId in fds {
+                    if activeWriters >= maxConcurrentWriters {
+                        effects.append(.closeFd(fdId: fdId))
+                    } else {
+                        activeWriters += 1
+                        effects.append(.spawnWriter(fdId: fdId, bytes: bytes))
+                    }
+                }
+                if let target = readTarget {
+                    effects.append(.deliverText(attempt: nil, target: target, text: text))
+                }
 
             case .sourceSend(let sourceId, let mimeType, let fdId):
                 guard availability == .available,
                       isOfferedMime(mimeType),
-                      activeWriters < maxConcurrentWriters,
-                      let bytes = sourceBytes(sourceId)
+                      activeWriters < maxConcurrentWriters
                 else {
+                    effects.append(.closeFd(fdId: fdId))
+                    return effects
+                }
+                if var owned = activeSource, owned.id == sourceId {
+                    switch owned.content {
+                    case .ready(_, let bytes):
+                        activeWriters += 1
+                        effects.append(.spawnWriter(fdId: fdId, bytes: bytes))
+                    case .lazy(let fds, _, _) where fds.count >= maxConcurrentWriters:
+                        effects.append(.closeFd(fdId: fdId))
+                    case .lazy(var fds, let readTarget, var asked):
+                        fds.append(fdId)
+                        WaylandPrimarySelection.wantText(sourceId: sourceId, asked: &asked, into: &effects)
+                        owned.content = .lazy(fds: fds, read: readTarget, asked: asked)
+                        activeSource = owned
+                    }
+                    return effects
+                }
+                guard let bytes = retiredBytes(sourceId) else {
                     effects.append(.closeFd(fdId: fdId))
                     return effects
                 }
@@ -1826,6 +1958,9 @@ public enum WaylandPrimarySelection {
             case .sourceCancelled(let sourceId):
                 if let active = activeSource, active.id == sourceId {
                     activeSource = nil
+                    if case .lazy(let fds, _, _) = active.content {
+                        WaylandPrimarySelection.closeFds(fds, into: &effects)
+                    }
                     effects.append(.destroySource(sourceId: sourceId))
                     effects.append(.selectionLost)
                     return effects
@@ -1841,8 +1976,15 @@ public enum WaylandPrimarySelection {
                     activeRead = nil
                     effects.append(.cancelRead(attempt: prev.attempt))
                 }
-                if let owned = activeSource {
-                    effects.append(.deliverText(attempt: nil, target: target, text: owned.text))
+                if var owned = activeSource {
+                    switch owned.content {
+                    case .ready(let text, _):
+                        effects.append(.deliverText(attempt: nil, target: target, text: text))
+                    case .lazy(let fds, _, var asked):
+                        WaylandPrimarySelection.wantText(sourceId: owned.id, asked: &asked, into: &effects)
+                        owned.content = .lazy(fds: fds, read: target, asked: asked)
+                        activeSource = owned
+                    }
                     return effects
                 }
                 guard let (offerId, mime, encoding) = pickSelectionOffer(preferredSeat: preferredSeat) else {
@@ -1880,6 +2022,9 @@ public enum WaylandPrimarySelection {
                 }
                 if let owned = activeSource {
                     activeSource = nil
+                    if case .lazy(let fds, _, _) = owned.content {
+                        WaylandPrimarySelection.closeFds(fds, into: &effects)
+                    }
                     effects.append(.destroySource(sourceId: owned.id))
                 }
                 for retired in retiredSources {
@@ -1888,6 +2033,83 @@ public enum WaylandPrimarySelection {
                 retiredSources.removeAll()
             }
             return effects
+        }
+    }
+
+    /// Stateful lazy primary-selection wire coordinator mirroring `primary_selection/wire/lazy.rs`
+    /// (`try_claim`, `provide`, `take_wanted`, `has_parked_read`, `e3e98b7d7`).
+    public struct LazyWireController: Sendable {
+        public private(set) var machine: State
+        public private(set) var selectionLost: Bool = false
+        private var wantedSourceId: SourceId?
+
+        public init(availability: Availability = .available) {
+            self.machine = State(availability: availability)
+        }
+
+        public var hasParkedRead: Bool { machine.hasParkedRead }
+        public var needsWakeOnRead: Bool { machine.needsWakeOnRead }
+
+        /// Takes primary selection without building its text yet; returns `.claimed(sourceId)`,
+        /// `.skipped` (dead display or no valid serial), or `.fallback` when unavailable.
+        public mutating func tryClaim(
+            serial: (SeatId, UInt32)?
+        ) -> (dispatch: ClaimDispatch, effects: [Effect]) {
+            if machine.availability == .unavailable {
+                return (.fallback, [])
+            }
+            if machine.availability == .dead {
+                return (.skipped, [])
+            }
+            let effects = WaylandPrimarySelection.step(state: &machine, event: .requestClaim(serial: serial))
+            observe(effects)
+            for effect in effects {
+                if case .setSelection(_, let sourceId, _) = effect {
+                    selectionLost = false
+                    return (.claimed(sourceId), effects)
+                }
+            }
+            return (.skipped, effects)
+        }
+
+        /// Feeds any wire event (`seatAdded`, `sourceSend`, `requestRead`, `sourceCancelled`, etc.)
+        /// and records any emitted `.wantText(sourceId:)` for `takeWanted()`.
+        @discardableResult
+        public mutating func step(_ event: Event) -> [Effect] {
+            let effects = WaylandPrimarySelection.step(state: &machine, event: event)
+            observe(effects)
+            return effects
+        }
+
+        /// Hands the text `takeWanted()` asked for to all waiting peers and any parked self-read.
+        @discardableResult
+        public mutating func provide(sourceId: SourceId, text: String?) -> [Effect] {
+            let effects = WaylandPrimarySelection.step(
+                state: &machine,
+                event: .provide(sourceId: sourceId, text: text)
+            )
+            observe(effects)
+            return effects
+        }
+
+        /// Returns and clears the lazy source ID whose text a peer or self-read asked for.
+        public mutating func takeWanted() -> SourceId? {
+            let id = wantedSourceId
+            wantedSourceId = nil
+            return id
+        }
+
+        private mutating func observe(_ effects: [Effect]) {
+            for effect in effects {
+                switch effect {
+                case .wantText(let sourceId):
+                    wantedSourceId = sourceId
+                case .selectionLost:
+                    selectionLost = true
+                default:
+                    break
+                }
+            }
         }
     }
 

@@ -207,6 +207,10 @@ enum DesktopServices {
         }
     }
 
+    static func portalParentWindow(xid: UInt32, waylandHandle: String?) -> String {
+        WaylandForeign.portalParentWindow(xid: xid, waylandHandle: waylandHandle)
+    }
+
     static func choose(kind: FileDialogKind, options: FileDialogOptions) throws -> [URL]? {
         guard let picker = rune_picker_create() else { throw FileDialogError("could not create file chooser") }
         defer { rune_picker_free(picker) }

@@ -1503,6 +1503,214 @@ public struct LayerShellComposeTableCache<T: Sendable>: Sendable {
     }
 }
 
+/// Thread-scoped XKB compose compilation counter shared strictly between one calling thread and
+/// the off-thread warm workers it spawns (`platform/layer_shell/compose.rs::CompileCounter`,
+/// `ae6332a67`).
+public final class LayerShellComposeCompileCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int = 0
+
+    public init() {}
+
+    public func record() {
+        lock.withLock { value += 1 }
+    }
+
+    public var count: Int {
+        lock.withLock { value }
+    }
+}
+
+/// Per-thread XKB compose pool whose `tableCompilations` counter tracks only compilations started
+/// on the calling thread and its own background warm workers, never sibling threads (`ae6332a67`).
+public final class LayerShellComposeThreadPool: @unchecked Sendable {
+    private final class PendingJob: @unchecked Sendable {
+        let condition = NSCondition()
+        var finished = false
+        var compiled: LayerShellComposeTableCache<String>.Compiled = .miss
+    }
+
+    private let lock = NSLock()
+    private var cache: LayerShellComposeTableCache<String>
+    private var pending: [String: PendingJob] = [:]
+    private var compiles = LayerShellComposeCompileCounter()
+
+    public init(cap: Int = LayerShellComposeTableCache<String>.maxLocales) {
+        self.cache = LayerShellComposeTableCache<String>(cap: cap)
+    }
+
+    private static let threadLocalKey = "dev.rune.LayerShellComposeThreadPool.current"
+
+    /// Returns the calling thread's dedicated compose pool, creating one lazily on first use.
+    public static func current() -> LayerShellComposeThreadPool {
+        let locals = RuneExecutionContext.locals
+        if let existing = locals[threadLocalKey] as? LayerShellComposeThreadPool {
+            return existing
+        }
+        let created = LayerShellComposeThreadPool()
+        locals[threadLocalKey] = created
+        return created
+    }
+
+    /// Number of table compilations performed on this thread or by warm workers it spawned.
+    public var tableCompilations: Int {
+        lock.withLock { compiles.count }
+    }
+
+    /// Clears cached locales and replaces this thread's counter so prior in-flight workers cannot
+    /// pollute a subsequent measurement (`compose.rs::clear_cache_for_test`, `ae6332a67`).
+    public func clearCache() {
+        lock.withLock {
+            cache.clear()
+            pending.removeAll()
+            compiles = LayerShellComposeCompileCounter()
+        }
+    }
+
+    /// Starts warming `locale` off-thread using a clone of this thread's `CompileCounter`.
+    public func warm(
+        locale: String,
+        compile: @escaping @Sendable (String) -> String? = LayerShellComposeThreadPool.defaultCompile
+    ) {
+        let (job, counter, tryC): (PendingJob?, LayerShellComposeCompileCounter, Bool) = lock.withLock {
+            if cache.contains(locale) || pending[locale] != nil {
+                return (nil, compiles, false)
+            }
+            let job = PendingJob()
+            pending[locale] = job
+            let shouldTryC = (locale != "C") && !cache.contains("C")
+            return (job, compiles, shouldTryC)
+        }
+        guard let job else { return }
+
+        let work: @Sendable () -> Void = {
+            let compiled = Self.compileForLocale(locale, tryC: tryC, counter: counter, compile: compile)
+            job.condition.lock()
+            job.compiled = compiled
+            job.finished = true
+            job.condition.broadcast()
+            job.condition.unlock()
+        }
+
+        #if os(WASI)
+        work()
+        #else
+        Thread.detachNewThread {
+            work()
+        }
+        #endif
+    }
+
+    /// Resolves `locale`, waiting for an in-flight warm worker if one was launched on this thread,
+    /// otherwise compiling synchronously into this thread's counter.
+    public func waitTable(
+        forLocale locale: String,
+        compile: @escaping @Sendable (String) -> String? = LayerShellComposeThreadPool.defaultCompile
+    ) -> String? {
+        let job: PendingJob? = lock.withLock {
+            if cache.get(locale) != nil {
+                return nil
+            }
+            return pending[locale]
+        }
+
+        if let job {
+            job.condition.lock()
+            while !job.finished {
+                job.condition.wait()
+            }
+            let compiled = job.compiled
+            job.condition.unlock()
+
+            return lock.withLock {
+                pending.removeValue(forKey: locale)
+                return absorb(locale: locale, compiled: compiled, compile: compile)
+            }
+        }
+
+        return lock.withLock {
+            if let cached = cache.get(locale) {
+                return cached
+            }
+            let counter = compiles
+            return cache.resolve(locale) { loc in
+                counter.record()
+                return compile(loc)
+            }
+        }
+    }
+
+    /// Default deterministic compose table compiler for portable testing (`"C"` & UTF-8 locales).
+    public static func defaultCompile(_ locale: String) -> String? {
+        locale.isEmpty ? nil : "compose-table:\(locale)"
+    }
+
+    private static func compileForLocale(
+        _ locale: String,
+        tryC: Bool,
+        counter: LayerShellComposeCompileCounter,
+        compile: (String) -> String?
+    ) -> LayerShellComposeTableCache<String>.Compiled {
+        counter.record()
+        if let table = compile(locale) {
+            return .primary(table)
+        }
+        if tryC {
+            counter.record()
+            return .fallbackC(compile("C"))
+        }
+        return .miss
+    }
+
+    private func absorb(
+        locale: String,
+        compiled: LayerShellComposeTableCache<String>.Compiled,
+        compile: (String) -> String?
+    ) -> String? {
+        switch compiled {
+        case .primary(let table):
+            cache.insert(locale, table: table)
+            return table
+        case .fallbackC(let maybeC):
+            cache.insert("C", table: maybeC)
+            if locale != "C" { cache.insert(locale, table: maybeC) }
+            return maybeC
+        case .miss where locale == "C":
+            cache.insert("C", table: nil)
+            return nil
+        case .miss:
+            let fallback: String?
+            if let cachedC = cache.get("C") {
+                fallback = cachedC
+            } else {
+                compiles.record()
+                let c = compile("C")
+                cache.insert("C", table: c)
+                fallback = c
+            }
+            cache.insert(locale, table: fallback)
+            return fallback
+        }
+    }
+}
+
+/// Phase of one in-flight `wl_display.sync` callback (`platform/layer_shell/sync.rs::Phase`, `7ab486a43`).
+public enum LayerShellHideSyncPhase: Sendable, Equatable {
+    case pending(callbackId: UInt64)
+    case answered
+    case failed
+
+    public var isLive: Bool {
+        if case .pending = self { return true }
+        return false
+    }
+
+    public var callbackId: UInt64? {
+        if case .pending(let id) = self { return id }
+        return nil
+    }
+}
+
 /// Tracks `wl_surface.frame` callback across presentations (`frame_callback.rs`).
 public enum LayerShellFrameCallback {
     public enum State: Sendable, Equatable {
@@ -1685,6 +1893,294 @@ public final class LayerShellDrainTracker: @unchecked Sendable {
 
     public func hasPending(seenGen: UInt64, cQueuePending: Bool) -> Bool {
         cQueuePending || seenGen != generation
+    }
+}
+
+/// Keeps a display connection's `LayerShellSharedGlobals` alive across overlay hide/show cycles
+/// without retaining per-surface Wayland objects (`platform/layer_shell/globals.rs`, `9fd4eb80a`).
+public struct LayerShellSharedGlobalsHandle: Sendable {
+    public let globals: LayerShellSharedGlobals
+
+    public init(_ globals: LayerShellSharedGlobals) {
+        self.globals = globals
+    }
+}
+
+/// Shared per-display Wayland registry, lazy singleton bindings (`zwlr_layer_shell_v1`,
+/// `wp_cursor_shape_manager_v1`, `zwp_idle_inhibit_manager_v1`, `zwp_text_input_manager_v3`,
+/// `xdg_activation_v1`), behind-window blur managers (`ext_background_effect_manager_v1` /
+/// `org_kde_kwin_blur_manager`), and output release history (`9fd4eb80a` & `1f3a96306`).
+public final class LayerShellSharedGlobals: @unchecked Sendable {
+    /// Advertised Wayland global descriptor `(name, interface, version)`.
+    public struct AdvertisedGlobal: Sendable, Equatable, Hashable {
+        public var name: UInt32
+        public var interface: String
+        public var version: UInt32
+
+        public init(name: UInt32, interface: String, version: UInt32) {
+            self.name = name
+            self.interface = interface
+            self.version = version
+        }
+    }
+
+    public let displayKey: UInt
+    public let drainTracker = LayerShellDrainTracker()
+    public let releasedOutputs = LayerShellReleasedOutputs()
+
+    private let lock = NSLock()
+    private var advertised: [AdvertisedGlobal]
+    private var boundSingletons: [String: (name: UInt32, version: UInt32)] = [:]
+    private var blurInitialized: Bool = false
+    private var extBlurGlobalName: UInt32?
+    private var extBlurCapable: Bool = false
+    private var kdeBlurGlobalName: UInt32?
+    private var blurCapabilityGen: UInt64 = 0
+    private var globalsDirty: Bool = true
+    private var fatal: Bool = false
+    private var pendingQueueEvents: Int = 0
+    private var blurBindCount: Int = 0
+    private var idleInhibitBindCount: Int = 0
+    private var flushCount: Int = 0
+
+    public init(displayKey: UInt, advertisedGlobals: [AdvertisedGlobal] = []) {
+        self.displayKey = displayKey
+        self.advertised = advertisedGlobals
+    }
+
+    /// Acquires (or reuses) the shared globals for `displayKey` from `pool` without requiring
+    /// `zwlr_layer_shell_v1` (`SharedGlobals::acquire_display`, `9fd4eb80a`).
+    public static func acquireDisplay(
+        displayKey: UInt,
+        pool: LayerShellDisplayPool<LayerShellSharedGlobals>,
+        advertisedGlobals: [AdvertisedGlobal] = []
+    ) -> LayerShellSharedGlobals? {
+        pool.acquire(key: displayKey, isAlive: { !$0.isDead }) {
+            LayerShellSharedGlobals(displayKey: displayKey, advertisedGlobals: advertisedGlobals)
+        }
+    }
+
+    /// Acquires (or reuses) the shared globals for `displayKey` and lazily binds
+    /// `zwlr_layer_shell_v1` (max v4), returning `nil` if unadvertised or dead (`9fd4eb80a`).
+    public static func acquireLayerShell(
+        displayKey: UInt,
+        pool: LayerShellDisplayPool<LayerShellSharedGlobals>,
+        advertisedGlobals: [AdvertisedGlobal] = []
+    ) -> (globals: LayerShellSharedGlobals, shellVersion: UInt32)? {
+        guard let shared = acquireDisplay(
+            displayKey: displayKey,
+            pool: pool,
+            advertisedGlobals: advertisedGlobals
+        ), let version = shared.bindLayerShell() else {
+            return nil
+        }
+        return (shared, version)
+    }
+
+    public func handle() -> LayerShellSharedGlobalsHandle {
+        LayerShellSharedGlobalsHandle(self)
+    }
+
+    public var isDead: Bool {
+        lock.withLock { fatal }
+    }
+
+    /// Number of times a blur manager (`ext` or `kde`) was bound on this display.
+    public var totalBlurBinds: Int {
+        lock.withLock { blurBindCount }
+    }
+
+    /// Number of times `zwp_idle_inhibit_manager_v1` was bound on this display.
+    public var totalIdleInhibitBinds: Int {
+        lock.withLock { idleInhibitBindCount }
+    }
+
+    /// Number of flushes issued by blur updates on this display.
+    public var totalBlurFlushes: Int {
+        lock.withLock { flushCount }
+    }
+
+    /// Lazily binds `zwlr_layer_shell_v1` (at most once while advertised).
+    public func bindLayerShell() -> UInt32? {
+        bindSingleton(interface: "zwlr_layer_shell_v1", maxVersion: 4)
+    }
+
+    /// True while `zwp_idle_inhibit_manager_v1` (version >= 1) is advertised in the shared
+    /// registry, without binding the manager (`1f3a96306`).
+    public func hasIdleInhibitManager() -> Bool {
+        lock.withLock {
+            guard !fatal else { return false }
+            return advertised.contains { $0.interface == "zwp_idle_inhibit_manager_v1" && $0.version >= 1 }
+        }
+    }
+
+    /// Lazily binds `zwp_idle_inhibit_manager_v1` (at most once while advertised, `1f3a96306`).
+    public func bindIdleInhibitManager() -> UInt32? {
+        lock.withLock {
+            guard !fatal else { return nil }
+            if let existing = boundSingletons["zwp_idle_inhibit_manager_v1"] {
+                return existing.version
+            }
+            guard let found = advertised.first(where: { $0.interface == "zwp_idle_inhibit_manager_v1" && $0.version >= 1 }) else {
+                return nil
+            }
+            let ver = min(found.version, 1)
+            boundSingletons["zwp_idle_inhibit_manager_v1"] = (found.name, ver)
+            idleInhibitBindCount += 1
+            return ver
+        }
+    }
+
+    /// Generic lazy singleton bind matching `SharedGlobals::bind_singleton` (`9fd4eb80a`).
+    public func bindSingleton(interface: String, maxVersion: UInt32) -> UInt32? {
+        lock.withLock {
+            guard !fatal else { return nil }
+            if let existing = boundSingletons[interface] {
+                return existing.version
+            }
+            guard let found = advertised.first(where: { $0.interface == interface && $0.version >= 1 }) else {
+                return nil
+            }
+            let ver = min(found.version, maxVersion)
+            boundSingletons[interface] = (found.name, ver)
+            return ver
+        }
+    }
+
+    /// Binds `ext_background_effect_manager_v1` (preferred, strictly v1, bumping `drainTracker` for
+    /// its initial `capabilities` roundtrip) or `org_kde_kwin_blur_manager` at most once per
+    /// display, returning the current blur capability generation (`9fd4eb80a`).
+    @discardableResult
+    public func ensureBlurBound(initialExtCapabilities: UInt32 = 0) -> UInt64 {
+        var didExtRoundtrip = false
+        let gen: UInt64 = lock.withLock {
+            if blurInitialized || fatal {
+                return blurCapabilityGen
+            }
+            blurInitialized = true
+            if let ext = advertised.first(where: { $0.interface == "ext_background_effect_manager_v1" && $0.version >= 1 }) {
+                extBlurGlobalName = ext.name
+                blurBindCount += 1
+                let nextCapable = WaylandBackdropPolicy.extCapabilitiesHasBlur(initialExtCapabilities)
+                if extBlurCapable != nextCapable {
+                    extBlurCapable = nextCapable
+                    blurCapabilityGen &+= 1
+                }
+                globalsDirty = false
+                didExtRoundtrip = true
+            } else if let kde = advertised.first(where: { $0.interface == "org_kde_kwin_blur_manager" && $0.version >= 1 }) {
+                kdeBlurGlobalName = kde.name
+                blurBindCount += 1
+            }
+            return blurCapabilityGen
+        }
+        if didExtRoundtrip {
+            drainTracker.noteInnerDrain(moved: 1)
+        }
+        return gen
+    }
+
+    /// Delivers a runtime `ext_background_effect_manager_v1.capabilities` event on the shared queue.
+    public func onExtBlurCapabilities(_ rawBits: UInt32) {
+        lock.withLock {
+            guard !fatal, extBlurGlobalName != nil else { return }
+            let next = WaylandBackdropPolicy.extCapabilitiesHasBlur(rawBits)
+            if extBlurCapable != next {
+                extBlurCapable = next
+                blurCapabilityGen &+= 1
+            }
+            globalsDirty = true
+            pendingQueueEvents += 1
+        }
+    }
+
+    /// Advertises a hot-plugged global on the shared registry.
+    public func onGlobalAdded(_ global: AdvertisedGlobal) {
+        lock.withLock {
+            advertised.removeAll { $0.name == global.name }
+            advertised.append(global)
+            globalsDirty = true
+            pendingQueueEvents += 1
+        }
+    }
+
+    /// Handles `wl_registry.global_remove` for any bound singleton or blur manager.
+    public func onGlobalRemoved(name: UInt32) {
+        lock.withLock {
+            advertised.removeAll { $0.name == name }
+            for (iface, entry) in boundSingletons where entry.name == name {
+                boundSingletons.removeValue(forKey: iface)
+            }
+            if extBlurGlobalName == name {
+                extBlurGlobalName = nil
+                if extBlurCapable {
+                    extBlurCapable = false
+                    blurCapabilityGen &+= 1
+                }
+            }
+            if kdeBlurGlobalName == name {
+                kdeBlurGlobalName = nil
+                blurCapabilityGen &+= 1
+            }
+            globalsDirty = true
+            pendingQueueEvents += 1
+        }
+    }
+
+    /// Marks the shared display connection dead and clears blur capability (`mark_blur_dead`, `9fd4eb80a`).
+    public func markBlurDead() {
+        lock.withLock {
+            fatal = true
+            if extBlurCapable || kdeBlurGlobalName != nil {
+                extBlurCapable = false
+                kdeBlurGlobalName = nil
+                blurCapabilityGen &+= 1
+            }
+            globalsDirty = false
+            pendingQueueEvents = 0
+        }
+    }
+
+    /// Drains any pending blur/registry events on the shared globals queue and returns the
+    /// active blur protocol together with the current capability generation (`dispatch_blur`).
+    public func dispatchBlur() -> (protocol: WaylandBackdropPolicy.CompositorProtocol, capabilityGen: UInt64) {
+        lock.withLock {
+            if !fatal {
+                globalsDirty = false
+                pendingQueueEvents = 0
+            }
+            let proto: WaylandBackdropPolicy.CompositorProtocol
+            if fatal {
+                proto = .none
+            } else {
+                proto = WaylandBackdropPolicy.chooseProtocol(
+                    hasExt: extBlurGlobalName != nil,
+                    extBlurCapable: extBlurCapable,
+                    hasKde: kdeBlurGlobalName != nil
+                )
+            }
+            return (proto, blurCapabilityGen)
+        }
+    }
+
+    public func blurNeedsWakeOnRead() -> Bool {
+        lock.withLock {
+            !fatal && extBlurGlobalName != nil
+        }
+    }
+
+    public func blurHasPendingEvents(lastCapabilityGen: UInt64) -> Bool {
+        lock.withLock {
+            guard !fatal else { return false }
+            return globalsDirty || blurCapabilityGen != lastCapabilityGen || pendingQueueEvents > 0
+        }
+    }
+
+    public func flushBlur() {
+        lock.withLock {
+            guard !fatal else { return }
+            flushCount += 1
+        }
     }
 }
 
