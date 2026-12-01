@@ -48,19 +48,34 @@ public struct TextRasterWindow: Hashable, Sendable {
         return Self(lowerY: lowerY - pad, upperY: upperY + pad)
     }
 
-    /// Search the measured line boxes; glyph masks are requested only for candidate lines.
-    internal func lines(in layout: ShapedText) -> Range<Int> {
-        func first(_ matches: (Int) -> Bool) -> Int {
-            var lo = 0, hi = layout.lineCount
+    /// First line index whose bottom reaches or passes `bandStart` (in points)
+    /// (`atlas/glyph_emit.rs::first_line_in_band`, `b765b9ad2`).
+    internal static func firstLineInBand(in layout: ShapedText, bandStart: Float) -> Int {
+        var lo = 0
+        if bandStart > 0 {
+            var hi = layout.lineCount
             while lo < hi {
                 let mid = lo + (hi - lo) / 2
-                if matches(mid) { hi = mid } else { lo = mid + 1 }
+                if layout.lineTopPt(mid) + layout.lineBoxHeightPt(mid) < bandStart {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
             }
-            return lo
         }
-        let start = first { layout.lineTopPt($0) + layout.lineBoxHeightPt($0) >= lowerY }
-        let end = first { layout.lineTopPt($0) > upperY }
-        return start..<max(start, end)
+        return lo
+    }
+
+    /// Search the measured line boxes; glyph masks are requested only for candidate lines.
+    internal func lines(in layout: ShapedText) -> Range<Int> {
+        let start = Self.firstLineInBand(in: layout, bandStart: lowerY)
+        var lo = start
+        var hi = layout.lineCount
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if layout.lineTopPt(mid) > upperY { hi = mid } else { lo = mid + 1 }
+        }
+        return start..<max(start, lo)
     }
 
     /// Clips and origins are device coordinates. Captured or turned layers paint in their own space.
@@ -260,6 +275,145 @@ extension TextElision {
         var out: [InlineBoxRun] = []
         inlineBoxesInto(boxes, contentLength: contentLength, into: &out)
         return out
+    }
+
+    /// Remaps `spanBoxes` onto the drawn string into `out`, clearing `out` first
+    /// (`text_layout.rs::Elision::span_boxes_into`, upstream `99e3b6c4a`).
+    public func spanBoxesInto(_ boxes: [SpanBoxRun], into out: inout [SpanBoxRun]) {
+        out.removeAll(keepingCapacity: true)
+        guard !boxes.isEmpty else { return }
+        out.reserveCapacity(boxes.count)
+        for b in boxes {
+            let mapped = mark(Int(b.start), Int(b.end), isLink: false)
+            if mapped.lowerBound < mapped.upperBound {
+                out.append(SpanBoxRun(
+                    start: UInt32(mapped.lowerBound),
+                    end: UInt32(mapped.upperBound),
+                    style: b.style
+                ))
+            }
+        }
+    }
+
+    /// Convenience returning remapped `SpanBoxRun`s (`Elision::span_boxes`).
+    public func spanBoxes(_ boxes: [SpanBoxRun]) -> [SpanBoxRun] {
+        var out: [SpanBoxRun] = []
+        spanBoxesInto(boxes, into: &out)
+        return out
+    }
+
+    /// Remaps `noWrapRanges` onto the drawn string into `out`, clearing `out` first
+    /// (`text_layout.rs::Elision::no_wrap_ranges_into`, upstream `27807fd84`).
+    public func noWrapRangesInto(_ ranges: [Range<Int>], into out: inout [Range<Int>]) {
+        out.removeAll(keepingCapacity: true)
+        guard !ranges.isEmpty else { return }
+        out.reserveCapacity(ranges.count)
+        for r in ranges {
+            let mapped = mark(r.lowerBound, r.upperBound, isLink: false)
+            if mapped.lowerBound < mapped.upperBound {
+                out.append(mapped)
+            }
+        }
+    }
+
+    /// Convenience returning remapped no-wrap ranges (`Elision::no_wrap_ranges`).
+    public func noWrapRanges(_ ranges: [Range<Int>]) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        noWrapRangesInto(ranges, into: &out)
+        return out
+    }
+
+    /// Drawn byte range of a pill covering `start..<end` when it lies wholly before or after the
+    /// cut; `nil` when it falls inside or straddles the cut (`Elision::pill_range`, `99e3b6c4a`).
+    public func pillRange(start: Int, end: Int) -> Range<Int>? {
+        if start >= end {
+            return nil
+        } else if end <= head {
+            return start..<end
+        } else if start >= tail {
+            let a = afterEllipsis
+            return (a + start - tail)..<(a + end - tail)
+        } else {
+            return nil
+        }
+    }
+
+    /// Keeps and remaps whole pills onto the drawn string into `out`, dropping any pill inside
+    /// or straddling the cut (`Elision::pills_into`, upstream `99e3b6c4a`).
+    public func pillsInto(_ pills: [PillChip], into out: inout [PillChip]) {
+        out.removeAll(keepingCapacity: true)
+        guard !pills.isEmpty else { return }
+        out.reserveCapacity(pills.count)
+        for p in pills {
+            if let mapped = pillRange(start: p.range.lowerBound, end: p.range.upperBound) {
+                var copy = p
+                copy.range = mapped
+                out.append(copy)
+            }
+        }
+    }
+
+    /// Convenience returning whole remapped pills (`Elision::pills`, upstream `99e3b6c4a`).
+    public func pills(_ pills: [PillChip]) -> [PillChip] {
+        var out: [PillChip] = []
+        pillsInto(pills, into: &out)
+        return out
+    }
+
+    /// Grapheme boundaries in `content[start..<end]`, omitting interior offsets of any pill so
+    /// truncation and clamping keep or drop every pill (including replaced inline images) whole
+    /// (`text_layout.rs::cut_bounds`, upstream `99e3b6c4a`).
+    public static func cutBounds(in content: String, start: Int, end: Int, pills: [PillChip]) -> [Int] {
+        let utf8 = content.utf8
+        let lo = min(max(0, start), utf8.count)
+        let hi = min(max(lo, end), utf8.count)
+        let sIdx = utf8.index(utf8.startIndex, offsetBy: lo)
+        let eIdx = utf8.index(utf8.startIndex, offsetBy: hi)
+        let raw = graphemeByteBounds(in: content[sIdx..<eIdx], baseOffset: lo)
+        guard !pills.isEmpty else { return raw }
+        let sorted = pills.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        var out: [Int] = []
+        out.reserveCapacity(raw.count)
+        var pi = 0
+        for b in raw {
+            while pi < sorted.count && sorted[pi].range.upperBound <= b { pi += 1 }
+            if !(pi < sorted.count && sorted[pi].range.lowerBound < b && b < sorted[pi].range.upperBound) {
+                out.append(b)
+            }
+        }
+        return out
+    }
+
+    /// True if any pill in `pills` overlaps the byte interval `a..<b` (`has_pill_overlap`, `99e3b6c4a`).
+    public static func hasPillOverlap(_ pills: [PillChip], _ a: Int, _ b: Int) -> Bool {
+        guard !pills.isEmpty, a < b else { return false }
+        let sorted = pills.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        let i = partitionPoint(sorted) { $0.range.upperBound <= a }
+        return i < sorted.count && sorted[i].range.lowerBound < b
+    }
+
+    /// If `at` lies strictly inside a pill, returns that pill's start byte; otherwise `at`
+    /// (`pill_start_before`, upstream `99e3b6c4a`).
+    public static func pillStartBefore(_ pills: [PillChip], at: Int) -> Int {
+        guard !pills.isEmpty else { return at }
+        let sorted = pills.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        let i = partitionPoint(sorted) { $0.range.upperBound <= at }
+        if i < sorted.count && sorted[i].range.lowerBound < at {
+            return sorted[i].range.lowerBound
+        }
+        return at
+    }
+
+    /// If `at` lies strictly inside a pill, returns `min(pill.end, len)`; otherwise `at`
+    /// (`pill_end_after`, upstream `99e3b6c4a`).
+    public static func pillEndAfter(_ pills: [PillChip], at: Int, len: Int) -> Int {
+        guard !pills.isEmpty else { return at }
+        let sorted = pills.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        let i = partitionPoint(sorted) { $0.range.upperBound <= at }
+        if i < sorted.count && sorted[i].range.lowerBound < at {
+            return min(sorted[i].range.upperBound, len)
+        }
+        return at
     }
 }
 
@@ -548,6 +702,10 @@ internal final class TextPreparedShape: @unchecked Sendable {
     let decoratedRanges: [TextSystem.DecoratedRange]
     /// Inline code runs whose boxes may grow their lines (`#983`).
     let spanBoxes: [TextSystem.InlineSpanBox]
+    /// Sanitized no-wrap ranges in shaped UTF-16 coordinates (`27807fd84`).
+    let noWrapU16: [Range<Int>]
+    /// Total horizontal spacer padding (device px) reserved by padded `SpanBoxRun`s (`99e3b6c4a`).
+    let spanBoxPaddingWidthPx: Float
     #if canImport(CoreText) && canImport(CoreGraphics)
     var utf8AtUTF16: [Int]?
     let baseFont: CTFont
@@ -583,9 +741,13 @@ internal final class TextPreparedShape: @unchecked Sendable {
         attrStr: CFAttributedString,
         hasRunDelegates: Bool,
         lineSource: LineSource,
-        spanBoxes: [TextSystem.InlineSpanBox] = []
+        spanBoxes: [TextSystem.InlineSpanBox] = [],
+        noWrapU16: [Range<Int>] = [],
+        spanBoxPaddingWidthPx: Float = 0
     ) {
         self.spanBoxes = spanBoxes
+        self.noWrapU16 = noWrapU16
+        self.spanBoxPaddingWidthPx = spanBoxPaddingWidthPx
         self.authText = authText
         self.shapedText = shapedText
         self.style = style
@@ -614,9 +776,13 @@ internal final class TextPreparedShape: @unchecked Sendable {
         markerMap: ShapedText.MarkerMap,
         preparedPills: [TextSystem.PreparedPill],
         decoratedRanges: [TextSystem.DecoratedRange],
-        spanBoxes: [TextSystem.InlineSpanBox] = []
+        spanBoxes: [TextSystem.InlineSpanBox] = [],
+        noWrapU16: [Range<Int>] = [],
+        spanBoxPaddingWidthPx: Float = 0
     ) {
         self.spanBoxes = spanBoxes
+        self.noWrapU16 = noWrapU16
+        self.spanBoxPaddingWidthPx = spanBoxPaddingWidthPx
         self.authText = authText
         self.shapedText = shapedText
         self.style = style

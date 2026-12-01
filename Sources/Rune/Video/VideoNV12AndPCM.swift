@@ -8,24 +8,13 @@ import Foundation
 public enum VideoNV12Converter {
     private static let lutSteps: Int = 4096
 
-    /// Precomputed 4097-entry BT.709 optical transfer -> sRGB 8-bit encoding LUT (matches `video.wgsl`).
+    /// Precomputed 4097-entry BT.709 optical transfer -> sRGB 8-bit encoding LUT (matches `video.wgsl`,
+    /// delegating to `ByteFrame.bt709ToSRGB` per `video/nv12.rs`, `f73a2eaa6`).
     private static let bt709ToSRGB: [UInt8] = {
         var lut = [UInt8](repeating: 0, count: lutSteps + 1)
         for i in 0...lutSteps {
             let x = Float(i) / Float(lutSteps)
-            let linear: Float
-            if x < 0.081 {
-                linear = x / 4.5
-            } else {
-                linear = powf((x + 0.099) / 1.099, 1.0 / 0.45)
-            }
-            let v = min(max(linear, 0.0), 1.0)
-            let srgb: Float
-            if v <= 0.003_130_8 {
-                srgb = v * 12.92
-            } else {
-                srgb = 1.055 * powf(v, 1.0 / 2.4) - 0.055
-            }
+            let srgb = ByteFrame.bt709ToSRGB(x)
             lut[i] = UInt8((min(max(srgb, 0.0), 1.0) * 255.0).rounded())
         }
         return lut

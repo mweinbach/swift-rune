@@ -63,6 +63,7 @@ public enum PrettyLineBreaker {
         scale: Float,
         maxWidthPx: Float,
         boxU16: Set<Int> = [],
+        noWrapU16: [Range<Int>] = [],
         advanceAtUTF16: ((Int) -> Float)? = nil
     ) -> [Int: CGFloat]? {
         let n = lines.count
@@ -98,7 +99,10 @@ public enum PrettyLineBreaker {
         guard spanEnd > spanStart else { return nil }
 
         let lastWordsEnd = trimmedU16End(in: shapedNS, start: last.u16Start, end: last.u16End)
-        let breaks = lineBreakOpportunities(in: shapedNS, from: spanStart, to: spanEnd, boxU16: boxU16)
+        let rawBreaks = lineBreakOpportunities(in: shapedNS, from: spanStart, to: spanEnd, boxU16: boxU16)
+        let breaks = noWrapU16.isEmpty
+            ? rawBreaks
+            : rawBreaks.filter { !TextNoWrap.isBreakSuppressed(at: $0, in: noWrapU16) }
         // Only optimize when the last line has no internal break opportunity (a single word/unit).
         if breaks.contains(where: { $0 > last.u16Start && $0 < lastWordsEnd }) {
             return nil
@@ -180,7 +184,7 @@ public enum PrettyLineBreaker {
     /// boxes are in logical points. Emergency breaks may only fall between graphemes.
     internal static func wrap(
         _ text: String, width: Float, fontSize: Float, wrapAnywhere: Bool, pretty: Bool,
-        utf8Start: Int = 0, pillRanges: [Range<Int>] = [],
+        utf8Start: Int = 0, pillRanges: [Range<Int>] = [], noWrapRanges: [Range<Int>] = [],
         measure: (Character, Int) -> (advance: Float, leadingBox: Float, trailingBox: Float)
     ) -> [(start: Int, text: String, width: Float)] {
         struct Edge {
@@ -214,8 +218,23 @@ public enum PrettyLineBreaker {
         }
 
         let end = edges.count - 1
+        let localNoWrap = TextNoWrap.sanitize(
+            TextNoWrap.inSubrange(noWrapRanges, start: utf8Start, end: utf8Start + text.utf8.count),
+            in: text
+        )
+        let localNoWrapU16: [Range<Int>] = localNoWrap.compactMap { r in
+            let sIdx = partitionPoint(edges) { $0.utf8 < r.lowerBound }
+            let eIdx = partitionPoint(edges) { $0.utf8 < r.upperBound }
+            guard sIdx < edges.count, eIdx < edges.count else { return nil }
+            let s16 = edges[sIdx].utf16
+            let e16 = edges[eIdx].utf16
+            return s16 < e16 ? (s16..<e16) : nil
+        }
+        func isSuppressed(_ boundary: Int) -> Bool {
+            boundary > 0 && boundary < end && TextNoWrap.isBreakSuppressed(at: edges[boundary].utf8, in: localNoWrap)
+        }
         func canBreak(_ boundary: Int) -> Bool {
-            boundary == end || natural.contains(edges[boundary].utf16)
+            boundary == end || (!isSuppressed(boundary) && natural.contains(edges[boundary].utf16))
         }
         func wrapLines(caps: [Int: CGFloat] = [:]) -> [Range<Int>] {
             var ranges: [Range<Int>] = []
@@ -228,7 +247,7 @@ public enum PrettyLineBreaker {
                 while hi < end {
                     // Parley records a break before this grapheme only after some
                     // advance. A zero-width prefix stays with the following text.
-                    if edges[hi].x != edges[lo].x {
+                    if edges[hi].x != edges[lo].x, !isSuppressed(hi) {
                         if canBreak(hi) { regularBreak = hi }
                         else if wrapAnywhere { emergencyBreak = hi }
                     }
@@ -247,7 +266,10 @@ public enum PrettyLineBreaker {
                 if index < pillRanges.count {
                     let start = pillRanges[index].lowerBound - utf8Start
                     if edges[lo].utf8 < start && start < edges[hi].utf8 {
-                        hi = partitionPoint(edges) { $0.utf8 < start }
+                        let pillEdge = partitionPoint(edges) { $0.utf8 < start }
+                        if !isSuppressed(pillEdge) {
+                            hi = pillEdge
+                        }
                     }
                 }
                 ranges.append(lo..<hi)
@@ -266,7 +288,8 @@ public enum PrettyLineBreaker {
             }
             let offsets = Dictionary(uniqueKeysWithValues: edges.map { ($0.utf16, $0.x) })
             if let caps = prettyLineCaps(lines: info, in: ns, fontSizePt: fontSize, scale: 1,
-                                         maxWidthPx: width, advanceAtUTF16: { offsets[$0] ?? 0 }) {
+                                         maxWidthPx: width, noWrapU16: localNoWrapU16,
+                                         advanceAtUTF16: { offsets[$0] ?? 0 }) {
                 let revised = wrapLines(caps: caps)
                 if revised.count == ranges.count { ranges = revised }
             }

@@ -921,6 +921,186 @@ public enum SystemFontFallbackRules: Sendable {
         }
         return bestIdx
     }
+
+    /// Extracts distinct non-Common/Inherited/Unknown ISO 15924 4-letter script tags for `scalars`
+    /// (`fonts/system_fonts/coverage.rs::script_tags`, deduped from `android.rs` and `fontconfig.rs`
+    /// in upstream `b765b9ad2`).
+    public static func scriptTags(for scalars: [Unicode.Scalar]) -> [String] {
+        var scripts: [String] = []
+        for s in scalars {
+            guard let tag = scriptTag(for: s) else { continue }
+            if !scripts.contains(tag) {
+                scripts.append(tag)
+            }
+        }
+        return scripts
+    }
+
+    /// Maps a Unicode scalar to its ISO 15924 script tag, returning `nil` for Common, Inherited,
+    /// or Unknown scalars.
+    public static func scriptTag(for scalar: Unicode.Scalar) -> String? {
+        let v = scalar.value
+        switch v {
+        case 0x0041...0x005A, 0x0061...0x007A, 0x00C0...0x00D6, 0x00D8...0x00F6, 0x00F8...0x024F, 0x1E00...0x1EFF:
+            return "Latn"
+        case 0x0370...0x03FF, 0x1F00...0x1FFF:
+            return "Grek"
+        case 0x0400...0x052F, 0x2DE0...0x2DFF, 0xA640...0xA69F:
+            return "Cyrl"
+        case 0x0531...0x058F:
+            return "Armn"
+        case 0x0590...0x05FF:
+            return "Hebr"
+        case 0x0600...0x06FF, 0x0750...0x077F, 0x08A0...0x08FF, 0xFB50...0xFDFF, 0xFE70...0xFEFF:
+            return "Arab"
+        case 0x0900...0x097F:
+            return "Deva"
+        case 0x0980...0x09FF:
+            return "Beng"
+        case 0x0A00...0x0A7F:
+            return "Guru"
+        case 0x0A80...0x0AFF:
+            return "Gujr"
+        case 0x0B00...0x0B7F:
+            return "Orya"
+        case 0x0B80...0x0BFF:
+            return "Taml"
+        case 0x0C00...0x0C7F:
+            return "Telu"
+        case 0x0C80...0x0CFF:
+            return "Knda"
+        case 0x0D00...0x0D7F:
+            return "Mlym"
+        case 0x0D80...0x0DFF:
+            return "Sinh"
+        case 0x0E00...0x0E7F:
+            return "Thai"
+        case 0x0E80...0x0EFF:
+            return "Laoo"
+        case 0x0F00...0x0FFF:
+            return "Tibt"
+        case 0x1000...0x109F:
+            return "Mymr"
+        case 0x10A0...0x10FF, 0x2D00...0x2D2F:
+            return "Geor"
+        case 0x1100...0x11FF, 0x3130...0x318F, 0xAC00...0xD7AF:
+            return "Hang"
+        case 0x1200...0x137F:
+            return "Ethi"
+        case 0x1780...0x17FF:
+            return "Khmr"
+        case 0x3040...0x309F:
+            return "Hira"
+        case 0x30A0...0x30FF, 0x31F0...0x31FF, 0xFF66...0xFF9F:
+            return "Kana"
+        case 0x2E80...0x2FDF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0x20000...0x323AF:
+            return "Hani"
+        default:
+            return nil
+        }
+    }
+
+    /// True when `scalar` is a CJK ideograph, kana, hangul, or CJK symbol/punctuation
+    /// (`fonts/system_fonts/coverage.rs::is_cjk`).
+    public static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        switch v {
+        case 0x1100...0x11FF,
+             0x2E80...0x303F,
+             0x3040...0x30FF,
+             0x3130...0x31FF,
+             0x3400...0x4DBF,
+             0x4E00...0x9FFF,
+             0xAC00...0xD7AF,
+             0xF900...0xFAFF,
+             0xFE30...0xFE4F,
+             0xFF00...0xFFEF,
+             0x20000...0x323AF:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Tracks loaded system CJK fonts and their character coverage so CJK characters already covered
+/// by loaded system CJK fonts skip redundant platform fallback lookups while uncovered characters
+/// (e.g. Simplified Chinese absent from a loaded Japanese font) are still looked up once
+/// (`crates/rune-text/src/fonts/system_fonts/coverage.rs`, upstream `60ee12143` / `#3017`).
+public struct CJKFallbackCoverageState: Sendable {
+    /// Loaded system CJK family IDs -> set of Unicode scalars covered by each loaded font.
+    private var familyCoverage: [UInt64: Set<Unicode.Scalar>] = [:]
+    /// Ordered list of loaded system CJK family IDs (`fallbacks.system_cjk`).
+    public private(set) var systemCJKFamilies: [UInt64] = []
+    /// Locales whose system CJK fonts have already been loaded (`fallbacks.cjk`).
+    public private(set) var loadedLocales: [String?] = []
+    /// Scalars for which a platform fallback lookup has been requested (`fallbacks.asked`).
+    public private(set) var asked: Set<Unicode.Scalar> = []
+
+    public init() {}
+
+    /// Registers a system CJK family's glyph coverage and appends it to `systemCJKFamilies`.
+    public mutating func registerLoadedSystemCJK(familyID: UInt64, coveredScalars: Set<Unicode.Scalar>) {
+        familyCoverage[familyID, default: []].formUnion(coveredScalars)
+        if !systemCJKFamilies.contains(familyID) {
+            systemCJKFamilies.append(familyID)
+        }
+    }
+
+    /// Marks `locale` as having had its system CJK fonts loaded.
+    public mutating func markLocaleLoaded(_ locale: String?) {
+        if !loadedLocales.contains(locale) {
+            loadedLocales.append(locale)
+        }
+    }
+
+    /// True if any loaded system CJK family covers `scalar`.
+    public func isCoveredByLoadedSystemCJK(_ scalar: Unicode.Scalar) -> Bool {
+        for id in systemCJKFamilies {
+            if familyCoverage[id]?.contains(scalar) == true {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Scans `text` for CJK characters absent from `primaryCovered` (when provided).
+    /// When `locale` already has its system CJK fonts loaded, skips characters covered by
+    /// `systemCJKFamilies` (upstream `60ee12143`) and records only truly uncovered characters in
+    /// `asked` (at most once per scalar), returning the newly requested scalars.
+    @discardableResult
+    public mutating func collectCJKFallbackRequests(
+        in text: String,
+        locale: String?,
+        primaryCovered: ((Unicode.Scalar) -> Bool)? = nil
+    ) -> [Unicode.Scalar] {
+        var cjkMore: [Unicode.Scalar] = []
+        let localeLoaded = loadedLocales.contains(locale)
+        for scalar in text.unicodeScalars {
+            guard SystemFontFallbackRules.isCJK(scalar) else { continue }
+            if let primaryCovered, primaryCovered(scalar) { continue }
+            if !localeLoaded {
+                continue
+            }
+            if !asked.contains(scalar) && !cjkMore.contains(scalar) {
+                if !isCoveredByLoadedSystemCJK(scalar) {
+                    cjkMore.append(scalar)
+                }
+            }
+        }
+        for scalar in cjkMore {
+            asked.insert(scalar)
+        }
+        return cjkMore
+    }
+
+    /// Resets per-epoch fallback coverage tracking.
+    public mutating func reset() {
+        familyCoverage.removeAll(keepingCapacity: false)
+        systemCJKFamilies.removeAll(keepingCapacity: false)
+        loadedLocales.removeAll(keepingCapacity: false)
+        asked.removeAll(keepingCapacity: false)
+    }
 }
 
 /// Flattened O(log N) / O(1) per-line synthetic-bold lookup (`raster/synthetic_bold.rs`, upstream #1621).

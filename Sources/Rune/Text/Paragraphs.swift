@@ -631,7 +631,9 @@ internal final class ParagraphState: @unchecked Sendable {
         lastDiff = nil
         lineScan = nil
         lastBytes = nil
-        ascii.removeAll(keepingCapacity: false)
+        if ascii.count > 64 {
+            ascii.removeAll(keepingCapacity: false)
+        }
     }
 
     /// `evict_to`: drops what `cache` hasn't used in the last two commits once it outgrows
@@ -928,7 +930,9 @@ extension TextSystem {
         let startFlow = request.forced ?? request.startFlow
         let maxPx = maxWidth.map { $0 * scale }
         // A plain text's edit keys only the paragraphs it touched (`reuse_keys`).
-        let reused = prev.flatMap { reuseKeys($0, content: content, styleKey: styleKey, startFlow: startFlow) }
+        let reused = style.noWrapRanges.isEmpty
+            ? prev.flatMap { reuseKeys($0, content: content, styleKey: styleKey, startFlow: startFlow) }
+            : nil
         var found = reused?.head ?? []
         let tail = reused?.tail ?? []
         let entering = reused?.entering ?? startFlow
@@ -939,20 +943,20 @@ extension TextSystem {
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too.
         let line = style.resolvedLineHeight * scale
         let measuring = (prev?.waiting ?? false) && (maxPx.map { $0 < line } ?? false)
-        let wantsAscii = measuring || (edited > ParagraphConstants.lazyMin * 8 && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin)
+        let wantsAscii = style.noWrapRanges.isEmpty && (measuring || (edited > ParagraphConstants.lazyMin * 8 && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin))
         let ascii = wantsAscii ? asciiLine(style: style, scale: scale) : nil
         let runs = ascii.map { ParagraphRuns(ascii: $0, maxWidth: maxPx, edit: true) }
         if let t = tail.first?.start {
-            keyParagraphs(content, styleKey: styleKey, a: at, z: t - 1, startFlow: startFlow, forced: forced, runs: runs, found: &found)
+            keyParagraphs(content, styleKey: styleKey, a: at, z: t - 1, startFlow: startFlow, forced: forced, runs: runs, noWrapRanges: style.noWrapRanges, found: &found)
             // The paragraphs after the edit keep their keys if they start from the direction
             // they were keyed in (a neutral one takes the one before it).
             if found.last?.flow == entering {
                 found.append(contentsOf: tail)
             } else {
-                keyParagraphs(content, styleKey: styleKey, a: t, z: content.count, startFlow: startFlow, forced: forced, runs: nil, found: &found)
+                keyParagraphs(content, styleKey: styleKey, a: t, z: content.count, startFlow: startFlow, forced: forced, runs: nil, noWrapRanges: style.noWrapRanges, found: &found)
             }
         } else {
-            keyParagraphs(content, styleKey: styleKey, a: at, z: content.count, startFlow: startFlow, forced: forced, runs: runs, found: &found)
+            keyParagraphs(content, styleKey: styleKey, a: at, z: content.count, startFlow: startFlow, forced: forced, runs: runs, noWrapRanges: style.noWrapRanges, found: &found)
         }
         // What the edit left alone: the paragraphs before it, and those after it.
         let old = prev?.paragraphs ?? []
@@ -991,7 +995,7 @@ extension TextSystem {
             // A waiting record kept at the same width stays as it was; a run found here waits.
             // First paragraph with non-zero textIndent is shaped eagerly (`3592b1e33`).
             var wait: (Float, Float, UInt32, TextLayoutBox, Bool)? = nil
-            let skipDefer = (k == 0 && style.textIndent != 0)
+            let skipDefer = (k == 0 && style.textIndent != 0) || !style.noWrapRanges.isEmpty
             if !skipDefer, let o = kept, !o.shaped {
                 wait = (o.height, o.widths.x, o.lines, o.layout, o.run)
             } else if !skipDefer, kept == nil, let r = f.run, let m = ascii ?? asciiLine(style: style, scale: scale) {
@@ -1014,6 +1018,7 @@ extension TextSystem {
             var pstyle = Self.styled(style, f.flow)
             pstyle.textIndent = (k == 0) ? style.textIndent : 0
             let textEnd = paragraphTextEnd(content, f.start, f.end)
+            pstyle.noWrapRanges = TextNoWrap.inSubrange(style.noWrapRanges, start: f.start, end: textEnd)
             let layout: TextLayoutBox
             if let o = again {
                 fresh += f.end - f.start
@@ -1080,7 +1085,7 @@ extension TextSystem {
     /// `runs`, more than `lazyMin` lines of an edit (or any number of a run keyed again) put the
     /// plain ASCII lines that fit on one line, away from the edit's ends, in runs: one record per
     /// run, keyed by its bytes, its height the sum of its lines'.
-    internal func keyParagraphs(_ content: [UInt8], styleKey: UInt64, a: Int, z: Int, startFlow: TextFlow, forced: TextFlow?, runs runsIn: ParagraphRuns?, found: inout [FoundParagraph]) {
+    internal func keyParagraphs(_ content: [UInt8], styleKey: UInt64, a: Int, z: Int, startFlow: TextFlow, forced: TextFlow?, runs runsIn: ParagraphRuns?, noWrapRanges: [Range<Int>] = [], found: inout [FoundParagraph]) {
         let st = paragraphState
         // The other width's keying of these bytes, this layout pass, read them already.
         let scanKey = [content.count, a, z]
@@ -1178,6 +1183,13 @@ extension TextSystem {
             h.combine(styleKey)
             h.combine(flow == .rtl)
             h.combine("p")
+            if !noWrapRanges.isEmpty {
+                for r in TextNoWrap.inSubrange(noWrapRanges, start: s, end: b) {
+                    h.combine(TextNoWrap.hashTag)
+                    h.combine(r.lowerBound)
+                    h.combine(r.upperBound)
+                }
+            }
             found.append(FoundParagraph(start: s, end: b, flow: flow, key: UInt64(bitPattern: Int64(h.finalize())), run: nil))
             j += 1
             if cache == nil && b >= z { break }

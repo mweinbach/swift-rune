@@ -627,6 +627,57 @@ extension TextEdit {
             merged.append((p, r, s))
         }
 
+        if let maxCount = maxLen {
+            let limit = max(0, maxCount)
+            let utf8 = text.utf8
+            var keptScalars = 0
+            var cursorByte = 0
+            for (_, (a, b), _) in merged {
+                if a > cursorByte {
+                    let sIdx = utf8.index(utf8.startIndex, offsetBy: cursorByte)
+                    let eIdx = utf8.index(utf8.startIndex, offsetBy: a)
+                    keptScalars += text[sIdx..<eIdx].unicodeScalars.count
+                }
+                cursorByte = b
+            }
+            if cursorByte < utf8.count {
+                let sIdx = utf8.index(utf8.startIndex, offsetBy: cursorByte)
+                keptScalars += text[sIdx...].unicodeScalars.count
+            }
+            var room = max(0, limit - keptScalars)
+            var anyApplied = false
+            for idx in merged.indices {
+                let (_, (a, b), s) = merged[idx]
+                if s.isEmpty {
+                    if a < b { anyApplied = true }
+                    continue
+                }
+                var used = 0
+                var endIdx = s.startIndex
+                for cIdx in s.indices {
+                    let next = s.index(after: cIdx)
+                    let cnt = s[cIdx..<next].unicodeScalars.count
+                    if used + cnt > room { break }
+                    used += cnt
+                    endIdx = next
+                }
+                let cut = String(s[..<endIdx])
+                if cut.isEmpty {
+                    // Selection stays intact when nothing fits at this caret.
+                    let sIdx = utf8.index(utf8.startIndex, offsetBy: a)
+                    let eIdx = utf8.index(utf8.startIndex, offsetBy: b)
+                    merged[idx].text = String(text[sIdx..<eIdx])
+                } else {
+                    room -= used
+                    merged[idx].text = cut
+                    anyApplied = true
+                }
+            }
+            if !anyApplied {
+                return
+            }
+        }
+
         let before = captureUndoBaseline()
         typingStyle = .inherited
 

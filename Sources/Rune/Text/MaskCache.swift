@@ -17,7 +17,7 @@ public struct MaskCache: Sendable, Equatable {
     public static let iconFont: UInt64 = 0x6e6f_6369_656e_7572
 
     internal static let keyBytes = 40
-    internal static let entryBytes = 56
+    public static let entryBytes = 56
 
     /// Stable cross-launch mask key (`rune::text::mask_cache::StableKey`).
     public struct StableKey: Hashable, Sendable, Equatable {
@@ -440,7 +440,7 @@ public struct MaskCache: Sendable, Equatable {
         ) {
             guard !(verticalLcd && !lcd), !(lcd && color) else { return }
             guard width <= UInt32(GlyphAtlas.atlasSize), height <= UInt32(GlyphAtlas.atlasSize) else { return }
-            guard data.count + bytes.count <= budget else { return }
+            guard table.count + Self.entryBytes + data.count + bytes.count <= budget else { return }
             guard seen.insert(key).inserted else { return }
             key.encode(into: &table)
             let wFlags = (width & 0x3FFF_FFFF)

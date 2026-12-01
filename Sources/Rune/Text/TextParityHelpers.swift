@@ -29,6 +29,22 @@ public enum TextLineMetrics {
         ((lineAdvancePx - hangingAdvancePx) / max(widthPx, 1.0)).clamped01()
     }
 
+    /// Height held back while one line fills, rounded to 1/64 pt (`line_metrics::line_height_lag`, `b765b9ad2`).
+    public static func lineHeightLag(
+        lineHeightPx: Float,
+        lineAdvancePx: Float,
+        hangingAdvancePx: Float,
+        widthPx: Float,
+        scale: Float,
+        multi: Bool
+    ) -> Float {
+        guard scale > 0 else { return 0 }
+        let cap: Float = multi ? 0.82 : 0.52
+        let fill = lastLineFill(lineAdvancePx: lineAdvancePx, hangingAdvancePx: hangingAdvancePx, widthPx: widthPx)
+        let lag = (lineHeightPx / scale) * cap * (1.0 - fill)
+        return (lag * 64.0).rounded() / 64.0
+    }
+
     /// Height held back while the final line streams in, rounded to 1/64 pt (`stream_height_lag`).
     public static func streamHeightLag(
         lineCount: Int,
@@ -38,11 +54,15 @@ public enum TextLineMetrics {
         widthPx: Float,
         scale: Float
     ) -> Float {
-        guard lineCount > 0, scale > 0 else { return 0 }
-        let cap: Float = (lineCount == 1) ? 0.52 : 0.82
-        let fill = lastLineFill(lineAdvancePx: lineAdvancePx, hangingAdvancePx: hangingAdvancePx, widthPx: widthPx)
-        let lag = (lineHeightPx / scale) * cap * (1.0 - fill)
-        return (lag * 64.0).rounded() / 64.0
+        guard lineCount > 0 else { return 0 }
+        return lineHeightLag(
+            lineHeightPx: lineHeightPx,
+            lineAdvancePx: lineAdvancePx,
+            hangingAdvancePx: hangingAdvancePx,
+            widthPx: widthPx,
+            scale: scale,
+            multi: lineCount > 1
+        )
     }
 }
 

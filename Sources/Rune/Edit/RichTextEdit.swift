@@ -584,22 +584,24 @@ extension TextEdit {
             } else if kindIdx == 5 || kindIdx == 7 {
                 // Links / Colors: later entry overwrites overlapping slice of earlier entries, adjacent equal values merge.
                 var resolved: [RichMarkRange] = []
+                var scratch: [RichMarkRange] = []
                 for entry in list {
-                    var nextResolved: [RichMarkRange] = []
+                    scratch.removeAll(keepingCapacity: true)
+                    scratch.reserveCapacity(resolved.count + 1)
                     for old in resolved {
                         if old.end <= entry.start || old.start >= entry.end {
-                            nextResolved.append(old)
+                            scratch.append(old)
                         } else {
                             if old.start < entry.start {
-                                nextResolved.append(RichMarkRange(start: old.start, end: entry.start, mark: old.mark))
+                                scratch.append(RichMarkRange(start: old.start, end: entry.start, mark: old.mark))
                             }
                             if old.end > entry.end {
-                                nextResolved.append(RichMarkRange(start: entry.end, end: old.end, mark: old.mark))
+                                scratch.append(RichMarkRange(start: entry.end, end: old.end, mark: old.mark))
                             }
                         }
                     }
-                    nextResolved.append(entry)
-                    resolved = nextResolved
+                    scratch.append(entry)
+                    swap(&resolved, &scratch)
                 }
                 resolved.sort { ($0.start, $0.end) < ($1.start, $1.end) }
                 if var cur = resolved.first {
@@ -2081,7 +2083,8 @@ extension TextEdit {
     }
 
     private mutating func pasteRich(html: String, plain: String, keepPills: Bool) {
-        if isSecure || html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // A field with a limit takes the plain text, cut to fit (`input.rs`, upstream `ff7554370`).
+        if isSecure || html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxLen != nil {
             paste(plain)
             return
         }

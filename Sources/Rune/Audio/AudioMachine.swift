@@ -460,9 +460,7 @@ internal enum AudioMachine {
             case .playing(let heard, let written, let segmentBase, _, _, _, let started, let underrun, let pending):
                 guard pending == nil else { return [] }
                 let nextWritten = written &+ frames
-                let total = segmentBase &+ nextWritten
-                let estimated = total > latency ? (total - latency) : 0
-                let nextHeard = min(total, max(heard, estimated))
+                let (_, nextHeard) = Self.advanceHeard(heard: heard, written: nextWritten, segmentBase: segmentBase, latency: latency)
                 phase = .playing(
                     heard: nextHeard,
                     written: nextWritten,
@@ -478,9 +476,7 @@ internal enum AudioMachine {
             case .draining(let heard, let written, let segmentBase, _, _, _, _, _, let pending):
                 guard pending == nil else { return [] }
                 let nextWritten = written &+ frames
-                let total = segmentBase &+ nextWritten
-                let estimated = total > latency ? (total - latency) : 0
-                let nextHeard = min(total, max(heard, estimated))
+                let (_, nextHeard) = Self.advanceHeard(heard: heard, written: nextWritten, segmentBase: segmentBase, latency: latency)
                 phase = .draining(
                     heard: nextHeard,
                     written: nextWritten,
@@ -502,9 +498,7 @@ internal enum AudioMachine {
                   pending == nil else {
                 return []
             }
-            let total = segmentBase &+ written
-            let estimated = total > latency ? (total - latency) : 0
-            let nextHeard = min(total, max(heard, estimated))
+            let (_, nextHeard) = Self.advanceHeard(heard: heard, written: written, segmentBase: segmentBase, latency: latency)
             let emitUnderrun = started && latency == 0 && !underrun
             phase = .playing(
                 heard: nextHeard,
@@ -551,9 +545,7 @@ internal enum AudioMachine {
                   pending == nil else {
                 return []
             }
-            let total = segmentBase &+ written
-            let estimated = total > latency ? (total - latency) : 0
-            let nextHeard = min(total, max(heard, estimated))
+            let (total, nextHeard) = Self.advanceHeard(heard: heard, written: written, segmentBase: segmentBase, latency: latency)
             var nextDpLat = dpLat
             var nextDpSince = dpSince
             let stalled: Bool
@@ -609,6 +601,18 @@ internal enum AudioMachine {
             )
         }
         return existing
+    }
+
+    /// Computes monotonic `(total, nextHeard)` from device `latency` (`audio/machine.rs::advance_heard`, `f73a2eaa6`).
+    private static func advanceHeard(
+        heard: UInt64,
+        written: UInt64,
+        segmentBase: UInt64,
+        latency: UInt64
+    ) -> (total: UInt64, nextHeard: UInt64) {
+        let total = segmentBase &+ written
+        let estimated = total > latency ? (total - latency) : 0
+        return (total, min(total, max(heard, estimated)))
     }
 
     /// Converts frames at `sampleRate` Hz into seconds.

@@ -219,6 +219,13 @@ public struct TextStyle: Sendable, Hashable, Codable {
     /// A placeholder starts inside its field's first block using the field font size.
     internal var placeholderIndent: Float = 0
     internal var hasBlockInsets: Bool { !paragraphBlocks.isEmpty || placeholderIndent > 0 }
+    /// Authored UTF-8 byte ranges kept on one line (CSS `white-space: nowrap`, upstream `27807fd84` / `#3050`).
+    /// Not encoded so existing `TextStyle` JSON snapshots stay backward compatible.
+    public var noWrapRanges: [Range<Int>] = []
+    /// Padded `SpanBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
+    internal var spanBoxSpacers: [SpanBoxRun] = []
+    /// Embedded `InlineBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
+    internal var inlineBoxSpacers: [InlineBoxRun] = []
 
     fileprivate func blockInsetsPx(at paragraph: Int, scale: Float, rtl: Bool) -> SIMD2<Float> {
         if placeholderIndent > 0 {
@@ -435,6 +442,20 @@ public struct TextStyle: Sendable, Hashable, Codable {
     public func textIndent(_ points: Float) -> TextStyle {
         var copy = self
         copy.textIndent = points.isFinite ? points : 0.0
+        return copy
+    }
+
+    /// Appends a UTF-8 byte range kept on one line (`El::no_wrap_range`, upstream `27807fd84` / `#3050`).
+    public func noWrapRange(_ range: Range<Int>) -> TextStyle {
+        var copy = self
+        copy.noWrapRanges.append(range)
+        return copy
+    }
+
+    /// Appends UTF-8 byte ranges kept on one line (`El::no_wrap_ranges`, upstream `27807fd84` / `#3050`).
+    public func noWrapRanges(_ ranges: [Range<Int>]) -> TextStyle {
+        var copy = self
+        copy.noWrapRanges.append(contentsOf: ranges)
         return copy
     }
 
@@ -784,6 +805,8 @@ public struct ShapedText: @unchecked Sendable {
     public var backgrounds: [(SIMD4<Float>, Color)]
     public var pillChips: [PillChipQuad] = []
     public var inlineIcons: [InlineIconQuad] = []
+    /// Total horizontal spacer width (device px) reserved by padded `SpanBoxRun`s (`99e3b6c4a`).
+    public var spanBoxPaddingWidthPx: Float = 0
     #if canImport(CoreText) && canImport(CoreGraphics)
     internal var lineStrings: [(utf8Start: Int, text: String, originY: Float, originX: Float, ctLine: CTLine?)] = []
     /// Per glyph in `glyphs`, its face and exact pen, so paint can choose its subpixel phase
@@ -911,6 +934,42 @@ public struct ShapedText: @unchecked Sendable {
         guard index >= 0, index < lineAdvancesPx.count else { return 0 }
         let rec = lineAdvancesPx[index]
         return max(0, rec.widthPx - rec.trailingWsPx)
+    }
+
+    internal func lineInkAdvancePx(at index: Int, scale: Float) -> Float {
+        if index >= 0 && index < lineAdvancesPx.count {
+            let rec = lineAdvancesPx[index]
+            return max(0, rec.widthPx - rec.trailingWsPx)
+        }
+        if index >= 0 && index < portableLines.count {
+            let line = portableLines[index]
+            let trimmed = line.text.reversed().drop(while: { $0 == " " || $0 == "\t" })
+            let trimCount = line.text.count - trimmed.count
+            let idx = max(0, min(line.charOffsets.count - 1, line.text.count - trimCount))
+            if idx < line.charOffsets.count {
+                return max(0, line.charOffsets[idx] * scale)
+            }
+        }
+        return 0
+    }
+
+    internal func lineOriginXPt(at index: Int) -> Float {
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        if index >= 0 && index < lineStrings.count {
+            return lineStrings[index].originX
+        }
+        #endif
+        if index >= 0 && index < portableLines.count {
+            return portableLines[index].originX
+        }
+        return 0
+    }
+
+    internal func lineIsRTL(at index: Int) -> Bool {
+        if index >= 0 && index < lineIsRTL.count {
+            return lineIsRTL[index]
+        }
+        return primaryIsRTL
     }
 
     internal func lineUTF8Range(at index: Int) -> Range<Int> {
@@ -3884,14 +3943,25 @@ public final class TextSystem: @unchecked Sendable {
         return out
     }
 
+    internal struct PreparedSpacer: Sendable {
+        var shapedU16: Int
+        var widthPt: Float
+        var heightPt: Float?
+        var isSpanBoxPad: Bool
+    }
+
     private static func preparePills(
         _ pills: [PillChip],
+        spanBoxes: [SpanBoxRun] = [],
+        inlineBoxes: [InlineBoxRun] = [],
         in authText: String,
         fontSize: Float,
         isolate: Bool = false
-    ) -> (shapedText: String, map: ShapedText.MarkerMap, prepared: [PreparedPill]) {
-        guard !pills.isEmpty, !authText.isEmpty else {
-            return (authText, ShapedText.MarkerMap(entries: [], authText: authText, lines: []), [])
+    ) -> (shapedText: String, map: ShapedText.MarkerMap, prepared: [PreparedPill], spacers: [PreparedSpacer]) {
+        let hasPaddedSpanBoxes = spanBoxes.contains { $0.style.padLeft > 0 || $0.style.padRight > 0 }
+        let hasInlineBoxes = !inlineBoxes.isEmpty
+        guard (!pills.isEmpty || hasPaddedSpanBoxes || hasInlineBoxes), !authText.isEmpty else {
+            return (authText, ShapedText.MarkerMap(entries: [], authText: authText, lines: []), [], [])
         }
         let utf8Count = authText.utf8.count
         let indexed = pills.enumerated().sorted { $0.element.range.lowerBound < $1.element.range.lowerBound }
@@ -3906,88 +3976,190 @@ public final class TextSystem: @unchecked Sendable {
             valid.append((origIdx, p))
             prevEnd = e
         }
-        guard !valid.isEmpty else {
-            return (authText, ShapedText.MarkerMap(entries: [], authText: authText, lines: []), [])
+
+        // Collect all marker insertions (pills + padded span box leads/trails + inline boxes) at valid
+        // UTF-8 boundaries in deterministic order: closing trailers (group 0) before inline boxes
+        // (group 1) before opening leads (group 2).
+        enum EventKind {
+            case pillLead(validIdx: Int)
+            case pillTrail(validIdx: Int)
+            case spanPad(widthPt: Float, isTrail: Bool)
+            case inlineBox(widthPt: Float, heightPt: Float)
+        }
+        struct InsertEvent {
+            var byteOffset: Int
+            var group: Int
+            var order: Int
+            var kind: EventKind
+        }
+        var events: [InsertEvent] = []
+        var order = 0
+        for (vIdx, item) in valid.enumerated() {
+            let p = item.pill
+            events.append(InsertEvent(byteOffset: p.range.lowerBound, group: 2, order: order, kind: .pillLead(validIdx: vIdx)))
+            order += 1
+            if !p.isBare && p.inlineImage == nil {
+                events.append(InsertEvent(byteOffset: p.range.upperBound, group: 0, order: order, kind: .pillTrail(validIdx: vIdx)))
+                order += 1
+            } else if isolate {
+                // Closing isolate PDI at the end of a bare/replaced pill when isolate mode is active.
+                events.append(InsertEvent(byteOffset: p.range.upperBound, group: 0, order: order, kind: .pillTrail(validIdx: vIdx)))
+                order += 1
+            }
+        }
+        if hasPaddedSpanBoxes {
+            for sb in spanBoxes {
+                let lo = min(max(0, Int(sb.start)), utf8Count)
+                let hi = min(max(lo, Int(sb.end)), utf8Count)
+                guard lo < hi,
+                      InlineIconLayout.isUTF8Boundary(lo, in: authText),
+                      InlineIconLayout.isUTF8Boundary(hi, in: authText) else { continue }
+                if sb.style.padLeft > 0 {
+                    events.append(InsertEvent(byteOffset: lo, group: 2, order: order, kind: .spanPad(widthPt: sb.style.padLeft, isTrail: false)))
+                    order += 1
+                }
+                if sb.style.padRight > 0 {
+                    events.append(InsertEvent(byteOffset: hi, group: 0, order: order, kind: .spanPad(widthPt: sb.style.padRight, isTrail: true)))
+                    order += 1
+                }
+            }
+        }
+        if hasInlineBoxes {
+            for ib in inlineBoxes {
+                let at = min(max(0, ib.offset), utf8Count)
+                guard InlineIconLayout.isUTF8Boundary(at, in: authText) else { continue }
+                events.append(InsertEvent(byteOffset: at, group: 1, order: order, kind: .inlineBox(widthPt: ib.box.width, heightPt: ib.box.height)))
+                order += 1
+            }
+        }
+        guard !events.isEmpty else {
+            return (authText, ShapedText.MarkerMap(entries: [], authText: authText, lines: []), [], [])
+        }
+        events.sort { a, b in
+            if a.byteOffset != b.byteOffset { return a.byteOffset < b.byteOffset }
+            if a.group != b.group { return a.group < b.group }
+            return a.order < b.order
         }
 
         let pm = PillMetrics(size: fontSize)
         var shaped = ""
-        shaped.reserveCapacity(authText.utf8.count + valid.count * 6)
+        shaped.reserveCapacity(authText.utf8.count + events.count * 6)
         var entries: [ShapedText.MarkerMap.Entry] = []
-        var prepared: [PreparedPill] = []
-        prepared.reserveCapacity(valid.count)
+        var spacers: [PreparedSpacer] = []
+
+        struct PartialPill {
+            var pillIndex: Int
+            var pill: PillChip
+            var authU16Lo: Int = 0
+            var authU16Hi: Int = 0
+            var leadShapedU16: Int = 0
+            var labelShapedU16Lo: Int = 0
+            var labelShapedU16Hi: Int = 0
+            var trailShapedU16: Int? = nil
+            var leadWidthPt: Float = 0
+            var trailWidthPt: Float = 0
+        }
+        var partials: [PartialPill] = valid.map { PartialPill(pillIndex: $0.idx, pill: $0.pill) }
 
         let utf8View = authText.utf8
         var prevAuthIndex = authText.startIndex
+        var prevAuthByte = 0
         var prevAuthU16 = 0
         var shapedU16 = 0
 
-        for (origIdx, pill) in valid {
-            let loIdx = String.Index(utf8View.index(utf8View.startIndex, offsetBy: pill.range.lowerBound), within: authText)!
-            let hiIdx = String.Index(utf8View.index(utf8View.startIndex, offsetBy: pill.range.upperBound), within: authText)!
-            let gapStr = authText[prevAuthIndex..<loIdx]
-            let gapU16 = gapStr.utf16.count
-            shaped.append(contentsOf: gapStr)
-            shapedU16 += gapU16
-            let authU16Lo = prevAuthU16 + gapU16
+        func advanceTo(byteOffset: Int) {
+            guard byteOffset > prevAuthByte else { return }
+            let nextIdx = String.Index(utf8View.index(utf8View.startIndex, offsetBy: byteOffset), within: authText)!
+            let slice = authText[prevAuthIndex..<nextIdx]
+            let u16 = slice.utf16.count
+            shaped.append(contentsOf: slice)
+            shapedU16 += u16
+            prevAuthU16 += u16
+            prevAuthIndex = nextIdx
+            prevAuthByte = byteOffset
+        }
 
-            let leadW: Float = pill.isBare
-                ? ((pill.icon?.size ?? 14.0) + pill.bareGap)
-                : pm.lead(icon: pill.icon != nil, style: pill.style)
-            let leadU16 = shapedU16
-            entries.append(.init(shapedU16: leadU16, authU16: authU16Lo, isTrail: false))
-            shaped.append("\u{FFFC}")
-            shapedU16 += 1
-            // A by-paragraph field shapes the label between FSI and PDI, as a `dir="auto"` span
-            // with `unicode-bidi: isolate` (`paragraphs.rs` `with_isolates`): it keeps its own
-            // direction, and its paragraph's direction skips it.
-            if isolate {
-                entries.append(.init(shapedU16: shapedU16, authU16: authU16Lo, isTrail: false))
-                shaped.append("\u{2068}")
-                shapedU16 += 1
-            }
-
-            let labelStr = authText[loIdx..<hiIdx]
-            let labelU16 = labelStr.utf16.count
-            let labelStartU16 = shapedU16
-            shaped.append(contentsOf: labelStr)
-            shapedU16 += labelU16
-            let labelEndU16 = shapedU16
-            let authU16Hi = authU16Lo + labelU16
-            if isolate {
-                entries.append(.init(shapedU16: shapedU16, authU16: authU16Hi, isTrail: true))
-                shaped.append("\u{2069}")
-                shapedU16 += 1
-            }
-
-            var trailU16: Int? = nil
-            var trailW: Float = 0
-            if !pill.isBare {
-                trailW = pm.trail(style: pill.style)
-                let tu16 = shapedU16
-                entries.append(.init(shapedU16: tu16, authU16: authU16Hi, isTrail: true))
+        for ev in events {
+            advanceTo(byteOffset: ev.byteOffset)
+            switch ev.kind {
+            case .pillLead(let vIdx):
+                let pill = partials[vIdx].pill
+                let leadW: Float
+                if let img = pill.inlineImage {
+                    leadW = max(0, img.width)
+                } else if pill.isBare {
+                    leadW = (pill.icon?.size ?? 14.0) + pill.bareGap
+                } else {
+                    leadW = pm.lead(icon: pill.icon != nil, style: pill.style)
+                }
+                let leadU16 = shapedU16
+                entries.append(.init(shapedU16: leadU16, authU16: prevAuthU16, isTrail: false))
                 shaped.append("\u{FFFC}")
                 shapedU16 += 1
-                trailU16 = tu16
+                if isolate {
+                    entries.append(.init(shapedU16: shapedU16, authU16: prevAuthU16, isTrail: false))
+                    shaped.append("\u{2068}")
+                    shapedU16 += 1
+                }
+                partials[vIdx].authU16Lo = prevAuthU16
+                partials[vIdx].leadShapedU16 = leadU16
+                partials[vIdx].labelShapedU16Lo = shapedU16
+                partials[vIdx].leadWidthPt = leadW
+                if pill.isBare || pill.inlineImage != nil {
+                    // For bare/replaced pills without a trail event (isolate == false), compute label end now.
+                    let hiIdx = String.Index(utf8View.index(utf8View.startIndex, offsetBy: pill.range.upperBound), within: authText)!
+                    let labelU16 = authText[prevAuthIndex..<hiIdx].utf16.count
+                    partials[vIdx].authU16Hi = prevAuthU16 + labelU16
+                    partials[vIdx].labelShapedU16Hi = shapedU16 + labelU16
+                }
+            case .pillTrail(let vIdx):
+                let pill = partials[vIdx].pill
+                partials[vIdx].authU16Hi = prevAuthU16
+                partials[vIdx].labelShapedU16Hi = shapedU16
+                if isolate {
+                    entries.append(.init(shapedU16: shapedU16, authU16: prevAuthU16, isTrail: true))
+                    shaped.append("\u{2069}")
+                    shapedU16 += 1
+                }
+                if !pill.isBare && pill.inlineImage == nil {
+                    let trailW = pm.trail(style: pill.style)
+                    let tu16 = shapedU16
+                    entries.append(.init(shapedU16: tu16, authU16: prevAuthU16, isTrail: true))
+                    shaped.append("\u{FFFC}")
+                    shapedU16 += 1
+                    partials[vIdx].trailShapedU16 = tu16
+                    partials[vIdx].trailWidthPt = trailW
+                }
+            case .spanPad(let widthPt, let isTrail):
+                let u16 = shapedU16
+                entries.append(.init(shapedU16: u16, authU16: prevAuthU16, isTrail: isTrail))
+                shaped.append("\u{FFFC}")
+                shapedU16 += 1
+                spacers.append(PreparedSpacer(shapedU16: u16, widthPt: widthPt, heightPt: nil, isSpanBoxPad: true))
+            case .inlineBox(let widthPt, let heightPt):
+                let u16 = shapedU16
+                entries.append(.init(shapedU16: u16, authU16: prevAuthU16, isTrail: false))
+                shaped.append("\u{FFFC}")
+                shapedU16 += 1
+                spacers.append(PreparedSpacer(shapedU16: u16, widthPt: widthPt, heightPt: heightPt, isSpanBoxPad: false))
             }
-
-            prepared.append(PreparedPill(
-                pillIndex: origIdx,
-                pill: pill,
-                authU16Lo: authU16Lo,
-                authU16Hi: authU16Hi,
-                leadShapedU16: leadU16,
-                labelShapedU16Lo: labelStartU16,
-                labelShapedU16Hi: labelEndU16,
-                trailShapedU16: trailU16,
-                leadWidthPt: leadW,
-                trailWidthPt: trailW
-            ))
-            prevAuthIndex = hiIdx
-            prevAuthU16 = authU16Hi
         }
         shaped.append(contentsOf: authText[prevAuthIndex...])
-        return (shaped, ShapedText.MarkerMap(entries: entries, authText: authText, lines: []), prepared)
+        let prepared: [PreparedPill] = partials.map { p in
+            PreparedPill(
+                pillIndex: p.pillIndex,
+                pill: p.pill,
+                authU16Lo: p.authU16Lo,
+                authU16Hi: p.authU16Hi,
+                leadShapedU16: p.leadShapedU16,
+                labelShapedU16Lo: p.labelShapedU16Lo,
+                labelShapedU16Hi: p.labelShapedU16Hi,
+                trailShapedU16: p.trailShapedU16,
+                leadWidthPt: p.leadWidthPt,
+                trailWidthPt: p.trailWidthPt
+            )
+        }
+        return (shaped, ShapedText.MarkerMap(entries: entries, authText: authText, lines: []), prepared, spacers)
     }
 
     private let lock = NSLock()
@@ -4013,6 +4185,25 @@ public final class TextSystem: @unchecked Sendable {
     #if canImport(CoreText) && canImport(CoreGraphics)
     private var fontCache: [FontKey: CTFont] = [:]
     #endif
+    private struct PrimaryFontCacheKey: Hashable, Sendable {
+        var family: FontFamily
+        var weight10: UInt16
+        var italic: Bool
+
+        init(family: FontFamily, weight: Float, italic: Bool) {
+            self.family = family
+            self.weight10 = UInt16(clamping: Int((weight.clamped(to: 100...900) * 10.0).rounded()))
+            self.italic = italic
+        }
+    }
+    /// Bounded primary-font `trak` cache (`system/fonts.rs::primary_traks`, cap 256, trim > 64 at rest, `b765b9ad2`).
+    private var primaryTraks: [PrimaryFontCacheKey: Trak?] = [:]
+    /// Bounded primary-font hidden axes cache (`system/fonts.rs::primary_axes`, cap 256, trim > 64 at rest, `b765b9ad2`).
+    private var primaryAxes: [PrimaryFontCacheKey: [(UInt32, Float)]] = [:]
+    private let trakCache = TrakCache()
+    /// Loaded system CJK coverage tracker (`60ee12143`): skips redundant platform fallback lookups
+    /// for CJK scalars already covered by loaded system CJK fonts.
+    internal var cjkFallbackState = CJKFallbackCoverageState()
     /// Measured sizes stamped with the layout commit (`layoutCommitSeq`) they were last used in (`#905` rest eviction).
     private var measureCache: [MeasureKey: (size: Vec2, usedGeneration: UInt64)] = [:]
 
@@ -4312,12 +4503,110 @@ public final class TextSystem: @unchecked Sendable {
         // Elisions run on their own per-commit epoch (`beginElisionCommit`), bumped as each commit begins.
         let e = elisionEpoch
         elisionCache = elisionCache.filter { !Self.isStale(used: $0.value.epoch, lastCommit: e) }
+        if primaryTraks.count > 64 {
+            primaryTraks.removeAll(keepingCapacity: false)
+        }
+        if primaryAxes.count > 64 {
+            primaryAxes.removeAll(keepingCapacity: false)
+        }
         lock.unlock()
+        trakCache.rest()
         for k in orphaned {
             glyphCache.forget(shapeKey: k)
         }
         paragraphState.rest()
         glyphAtlas.dropOrphans()
+    }
+
+    /// Resolves and caches the primary font's `trak` table for `(family, weight, italic)`,
+    /// capping the cache at 256 entries (`system/fonts.rs::primary_trak`, `b765b9ad2`).
+    public func primaryTrak(family: FontFamily, weight: Float, italic: Bool) -> Trak? {
+        let key = PrimaryFontCacheKey(family: family, weight: weight, italic: italic)
+        lock.lock()
+        if let hit = primaryTraks[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        var resolved: Trak? = nil
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        let style = TextStyle(size: 14.0, weight: weight, italic: italic, family: family)
+        let ctFont = resolveCTFont(style: style, pixelScale: 1.0)
+        if let trakData = CTFontCopyTable(ctFont, CTFontTableTag(kCTFontTableTrak), []) as Data? {
+            resolved = Trak.parse(trakData, unitsPerEm: UInt16(clamping: CTFontGetUnitsPerEm(ctFont)))
+        }
+        #endif
+        lock.lock()
+        if primaryTraks.count >= 256 && primaryTraks[key] == nil {
+            primaryTraks.removeAll(keepingCapacity: true)
+        }
+        primaryTraks[key] = resolved
+        lock.unlock()
+        return resolved
+    }
+
+    /// Resolves and caches the primary font's variation axes for `(family, weight, italic)`,
+    /// capping the cache at 256 entries (`system/fonts.rs::primary_axes`, `b765b9ad2`).
+    public func primaryVariationAxes(family: FontFamily, weight: Float, italic: Bool) -> [(UInt32, Float)] {
+        let key = PrimaryFontCacheKey(family: family, weight: weight, italic: italic)
+        lock.lock()
+        if let hit = primaryAxes[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let axes: [(UInt32, Float)] = [(0x7767_6874, weight.clamped(to: 100...900))]
+        lock.lock()
+        if primaryAxes.count >= 256 && primaryAxes[key] == nil {
+            primaryAxes.removeAll(keepingCapacity: true)
+        }
+        primaryAxes[key] = axes
+        lock.unlock()
+        return axes
+    }
+
+    internal var cachedPrimaryTrakCount: Int {
+        lock.withLock { primaryTraks.count }
+    }
+
+    internal var cachedPrimaryAxesCount: Int {
+        lock.withLock { primaryAxes.count }
+    }
+
+    internal var cachedPrimaryTrakCapacity: Int {
+        lock.withLock { primaryTraks.capacity }
+    }
+
+    internal var cachedPrimaryAxesCapacity: Int {
+        lock.withLock { primaryAxes.capacity }
+    }
+
+    internal var cachedAsciiLineCount: Int {
+        paragraphState.lock.withLock { paragraphState.ascii.count }
+    }
+
+    internal var cachedAsciiLineCapacity: Int {
+        paragraphState.lock.withLock { paragraphState.ascii.capacity }
+    }
+
+    /// Registers a loaded system CJK font's coverage so CJK glyphs it covers skip redundant
+    /// platform fallback lookups (`60ee12143`).
+    public func registerLoadedSystemCJK(familyID: UInt64, coveredScalars: Set<Unicode.Scalar>) {
+        lock.withLock {
+            cjkFallbackState.registerLoadedSystemCJK(familyID: familyID, coveredScalars: coveredScalars)
+        }
+    }
+
+    /// Marks `locale` as having had its system CJK fonts loaded (`60ee12143`).
+    public func markCJKLocaleLoaded(_ locale: String?) {
+        lock.withLock {
+            cjkFallbackState.markLocaleLoaded(locale)
+        }
+    }
+
+    /// Returns scalars for which a CJK platform fallback lookup has been requested (`fallbacks.asked`).
+    public var cjkFallbackAsked: Set<Unicode.Scalar> {
+        lock.withLock { cjkFallbackState.asked }
     }
 
     internal var cachedMeasureCount: Int {
@@ -4644,7 +4933,13 @@ public final class TextSystem: @unchecked Sendable {
         else if style.wrap == .noWrap || style.wrap == .ellipsis { style.wrap = .wrap }
         let drawn = cut?.drawnString(from: content) ?? content
         let spans = leaf.spans.map { cut?.mapSpans($0, originalLength: content.utf8.count, drawn: drawn) ?? $0 }
-        return layoutKeyed(retaining: nil, text: drawn, spans: spans, pills: cut?.mapPills(leaf.pills) ?? leaf.pills,
+        let mappedPills = cut?.pills(leaf.pills) ?? leaf.pills
+        if let cut {
+            style.noWrapRanges = cut.noWrapRanges(style.noWrapRanges)
+            style.spanBoxSpacers = cut.spanBoxes(style.spanBoxSpacers)
+            style.inlineBoxSpacers = cut.inlineBoxes(style.inlineBoxSpacers, contentLength: content.utf8.count)
+        }
+        return layoutKeyed(retaining: nil, text: drawn, spans: spans, pills: mappedPills,
                            style: style, maxWidth: clamps ? width : nil, pixelScale: scale,
                            emitGlyphs: glyphs, glidePx: glide, forMeasurement: !glyphs)
     }
@@ -5189,6 +5484,8 @@ public final class TextSystem: @unchecked Sendable {
             elisionCache.removeAll(keepingCapacity: true)
             typesetterCache.removeAll(keepingCapacity: true)
             preparedShapeCache.removeAll(keepingCapacity: true)
+            primaryTraks.removeAll(keepingCapacity: true)
+            primaryAxes.removeAll(keepingCapacity: true)
             clearLayoutSlots()
             lastObservedFontEpoch = activeFontEpoch
             clearGlyphs = true
@@ -5602,6 +5899,80 @@ public final class TextSystem: @unchecked Sendable {
         layoutKeyed(retaining: nil, text: text, spans: spans, pills: pills, style: style, maxWidth: maxWidth,
                     pixelScale: pixelScale, emitGlyphs: emitGlyphs, glidePx: glidePx, keep: keep,
                     countAsRebreak: countAsRebreak, pretty: pretty, rasterWindow: rasterWindow)
+    }
+
+    /// Lays out a truncated or line-clamped cut while preserving kept `PillChip`s (including
+    /// replaced inline images), padded `SpanBoxRun`s, `InlineBoxRun`s, and `noWrapRanges`
+    /// (`TextSystem::layout_cut_rich`, upstream `99e3b6c4a` & `27807fd84`).
+    public func layoutCutRich(
+        text: String,
+        spans: [TextSpan]? = nil,
+        pills: [PillChip] = [],
+        spanBoxes: [SpanBoxRun] = [],
+        inlineBoxes: [InlineBoxRun] = [],
+        noWrapRanges: [Range<Int>] = [],
+        style: TextStyle,
+        maxWidth: Float?,
+        pixelScale: Float,
+        emitGlyphs: Bool = false,
+        cache: Bool = true
+    ) -> TextLayoutBox {
+        var cutStyle = style
+        cutStyle.maxLines = 0
+        if maxWidth == nil { cutStyle.wrap = .noWrap }
+        else if cutStyle.wrap == .noWrap || cutStyle.wrap == .ellipsis { cutStyle.wrap = .wrap }
+        cutStyle.noWrapRanges = noWrapRanges
+        cutStyle.spanBoxSpacers = spanBoxes
+        cutStyle.inlineBoxSpacers = inlineBoxes
+        return layoutKeyed(
+            retaining: nil,
+            text: text,
+            spans: spans,
+            pills: pills,
+            style: cutStyle,
+            maxWidth: maxWidth,
+            pixelScale: pixelScale,
+            emitGlyphs: emitGlyphs,
+            keep: cache ? .cached : .secret,
+            countAsRebreak: false,
+            pretty: false
+        )
+    }
+
+    /// Live-text variant of `layoutCutRich` that reuses the shaping context without inserting
+    /// into the shared layout cache (`TextSystem::layout_cut_live_rich`, upstream `99e3b6c4a` & `27807fd84`).
+    public func layoutCutLiveRich(
+        text: String,
+        spans: [TextSpan]? = nil,
+        pills: [PillChip] = [],
+        spanBoxes: [SpanBoxRun] = [],
+        inlineBoxes: [InlineBoxRun] = [],
+        noWrapRanges: [Range<Int>] = [],
+        style: TextStyle,
+        maxWidth: Float?,
+        pixelScale: Float,
+        emitGlyphs: Bool = false
+    ) -> TextLayoutBox {
+        var cutStyle = style
+        cutStyle.maxLines = 0
+        if maxWidth == nil { cutStyle.wrap = .noWrap }
+        else if cutStyle.wrap == .noWrap || cutStyle.wrap == .ellipsis { cutStyle.wrap = .wrap }
+        cutStyle.noWrapRanges = noWrapRanges
+        cutStyle.spanBoxSpacers = spanBoxes
+        cutStyle.inlineBoxSpacers = inlineBoxes
+        return layoutKeyed(
+            retaining: nil,
+            text: text,
+            spans: spans,
+            pills: pills,
+            style: cutStyle,
+            maxWidth: maxWidth,
+            pixelScale: pixelScale,
+            emitGlyphs: emitGlyphs,
+            keep: .owned,
+            countAsRebreak: false,
+            pretty: false
+        )
     }
 
     /// The caller checked this mounted label's layout and raster parameters before asking for its masks.
@@ -6162,16 +6533,21 @@ public final class TextSystem: @unchecked Sendable {
         }
         let width = clampsLines ? maxWidth : nil
 
-        func shape(_ text: String, spans: [TextSpan]?, pills: [PillChip], glyphs: Bool) -> ShapedText {
-            shapeCoreImpl(text: text, spans: spans, pills: pills, style: uncutStyle, maxWidth: width,
+        func shape(_ text: String, spans: [TextSpan]?, pills: [PillChip], styleOverride: TextStyle, glyphs: Bool) -> ShapedText {
+            shapeCoreImpl(text: text, spans: spans, pills: pills, style: styleOverride, maxWidth: width,
                           pixelScale: scale, emitGlyphs: glyphs, glidePx: glyphs ? glidePx : .zero,
                           bypassCache: bypassCache)
         }
         func cutShape(_ cut: TextElision, glyphs: Bool = false) -> ShapedText {
             let drawn = cut.drawnString(from: authText)
             let mappedSpans = spans.map { cut.mapSpans($0, originalLength: authText.utf8.count, drawn: drawn) }
+            let mappedPills = cut.pills(pills)
+            var cutStyle = uncutStyle
+            cutStyle.noWrapRanges = cut.noWrapRanges(uncutStyle.noWrapRanges)
+            cutStyle.spanBoxSpacers = cut.spanBoxes(uncutStyle.spanBoxSpacers)
+            cutStyle.inlineBoxSpacers = cut.inlineBoxes(uncutStyle.inlineBoxSpacers, contentLength: authText.utf8.count)
             var shaped = GlyphAtlas.withElidedSpanInks(cut, emitGlyphs: glyphs) {
-                shape(drawn, spans: mappedSpans, pills: cut.mapPills(pills), glyphs: glyphs)
+                shape(drawn, spans: mappedSpans, pills: mappedPills, styleOverride: cutStyle, glyphs: glyphs)
             }
             shaped.elided = cut
             shaped.wasTruncated = true
@@ -6188,22 +6564,22 @@ public final class TextSystem: @unchecked Sendable {
             return emitGlyphs ? cutShape(cached.elision, glyphs: true) : cached.withoutGlyphs
         }
 
-        let full = shape(authText, spans: spans, pills: pills, glyphs: false)
+        let full = shape(authText, spans: spans, pills: pills, styleOverride: uncutStyle, glyphs: false)
         let limit = clampsLines ? style.maxLines : 1
         let maxWPx = maxWidth.map { max(1, $0 * scale) } ?? .greatestFiniteMagnitude
         let lastWidth = clampsLines ? full.lineAdvancePx(at: min(limit, full.lineCount) - 1) : full.lastLineAdvancePx
         lock.withLock { shapeMissCount += 1 }
         if full.lineCount <= limit && lastWidth <= maxWPx + 0.5 {
-            return emitGlyphs ? shape(authText, spans: spans, pills: pills, glyphs: true) : full
+            return emitGlyphs ? shape(authText, spans: spans, pills: pills, styleOverride: uncutStyle, glyphs: true) : full
         }
         let measured: ShapedText
         let elision: TextElision
         if clampsLines {
-            (measured, elision) = computeClamped(authText: authText, lines: limit, full: full, maxWPx: maxWPx) {
+            (measured, elision) = computeClamped(authText: authText, pills: pills, lines: limit, full: full, maxWPx: maxWPx) {
                 cutShape($0)
             }
         } else {
-            (measured, elision) = computeTruncated(authText: authText, mode: style.elide, maxWPx: maxWPx) {
+            (measured, elision) = computeTruncated(authText: authText, pills: pills, mode: style.elide, maxWPx: maxWPx) {
                 cutShape($0)
             }
         }
@@ -6217,34 +6593,41 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     private func computeClamped(
-        authText: String, lines: Int, full: ShapedText, maxWPx: Float,
+        authText: String, pills: [PillChip], lines: Int, full: ShapedText, maxWPx: Float,
         measure: (TextElision) -> ShapedText
     ) -> (ShapedText, TextElision) {
         let totalLen = authText.utf8.count
         let lastIdx = min(lines, full.lineCount) - 1
-        let start = min(totalLen, full.lineUTF8Range(at: lastIdx).lowerBound)
-        let end = (lines < full.lineCount)
-            ? min(totalLen, max(start, full.lineUTF8Range(at: lines).upperBound))
+        let rawStart = min(totalLen, full.lineUTF8Range(at: lastIdx).lowerBound)
+        let rawEnd = (lines < full.lineCount)
+            ? min(totalLen, max(rawStart, full.lineUTF8Range(at: lines).upperBound))
             : totalLen
+        let start = TextElision.pillStartBefore(pills, at: rawStart)
+        let end = TextElision.pillEndAfter(pills, at: rawEnd, len: totalLen)
         let utf8 = authText.utf8
-        let sIdx = utf8.index(utf8.startIndex, offsetBy: start)
-        let eIdx = utf8.index(utf8.startIndex, offsetBy: end)
-        let bounds = TextElision.graphemeByteBounds(in: authText[sIdx..<eIdx], baseOffset: start)
+        let bounds = TextElision.cutBounds(in: authText, start: start, end: end, pills: pills)
+        let floor = pills.filter { $0.range.upperBound <= start }.map(\.range.upperBound).max() ?? 0
         let n = max(0, bounds.count - 1)
+
+        func isBlank(_ g: Int) -> Bool {
+            !TextElision.hasPillOverlap(pills, bounds[g], bounds[g + 1])
+                && TextElision.isBlankSlice(in: authText, byteRange: bounds[g]..<bounds[g + 1])
+        }
 
         func cut(_ k: Int) -> TextElision {
             var j = k
-            while j > 0 && TextElision.isBlankSlice(in: authText, byteRange: bounds[j - 1]..<bounds[j]) {
+            while j > 0 && isBlank(j - 1) {
                 j -= 1
             }
             let head: Int
             if j == 0 {
-                let pEnd = utf8.index(utf8.startIndex, offsetBy: start)
-                var prefix = String(authText[..<pEnd])
-                while let last = prefix.unicodeScalars.last, CharacterSet.whitespacesAndNewlines.contains(last) {
-                    prefix.unicodeScalars.removeLast()
+                let fIdx = utf8.index(utf8.startIndex, offsetBy: min(floor, totalLen))
+                let pEnd = utf8.index(utf8.startIndex, offsetBy: min(start, totalLen))
+                var slice = String(authText[fIdx..<pEnd])
+                while let last = slice.unicodeScalars.last, CharacterSet.whitespacesAndNewlines.contains(last) {
+                    slice.unicodeScalars.removeLast()
                 }
-                head = prefix.utf8.count
+                head = floor + slice.utf8.count
             } else {
                 head = bounds[j]
             }
@@ -6279,11 +6662,16 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     private func computeTruncated(
-        authText: String, mode: TextElide, maxWPx: Float,
+        authText: String, pills: [PillChip], mode: TextElide, maxWPx: Float,
         measure: (TextElision) -> ShapedText
     ) -> (ShapedText, TextElision) {
-        let bounds = TextElision.graphemeByteBounds(in: authText, baseOffset: 0)
+        let bounds = TextElision.cutBounds(in: authText, start: 0, end: authText.utf8.count, pills: pills)
         let n = max(0, bounds.count - 1)
+
+        func isBlank(_ g: Int) -> Bool {
+            !TextElision.hasPillOverlap(pills, bounds[g], bounds[g + 1])
+                && TextElision.isBlankSlice(in: authText, byteRange: bounds[g]..<bounds[g + 1])
+        }
 
         func cut(_ k: Int) -> TextElision {
             var h: Int
@@ -6300,10 +6688,10 @@ public final class TextSystem: @unchecked Sendable {
                 tCount = k
             }
             var t = n - tCount
-            while h > 0 && TextElision.isBlankSlice(in: authText, byteRange: bounds[h - 1]..<bounds[h]) {
+            while h > 0 && isBlank(h - 1) {
                 h -= 1
             }
-            while t < n && TextElision.isBlankSlice(in: authText, byteRange: bounds[t]..<bounds[t + 1]) {
+            while t < n && isBlank(t) {
                 t += 1
             }
             return TextElision(head: bounds[h], tail: bounds[t])
@@ -6459,17 +6847,32 @@ public final class TextSystem: @unchecked Sendable {
     ) -> TextPreparedShape {
         let lhPt = style.resolvedLineHeight
         let lhPx = lhPt * scale
-        let (shapedText, markerMap, preparedPills) = Self.preparePills(pills, in: authText, fontSize: style.size, isolate: style.byParagraphStart != nil)
+        let (shapedText, markerMap, preparedPills, preparedSpacers) = Self.preparePills(
+            pills,
+            spanBoxes: style.spanBoxSpacers,
+            inlineBoxes: style.inlineBoxSpacers,
+            in: authText,
+            fontSize: style.size,
+            isolate: style.byParagraphStart != nil
+        )
 
         let baseFont = resolveCTFont(style: style, pixelScale: scale)
         let baseAscentPx = CTFontGetAscent(baseFont)
         let baseDescentPx = CTFontGetDescent(baseFont)
 
+        // Track CJK fallback coverage skip (`60ee12143`) whenever system CJK fonts are registered.
+        let effectiveLang = TextLanguageRegistry.effectiveLanguageTag(for: authText, chosen: languageTag)
+        lock.withLock {
+            if !cjkFallbackState.loadedLocales.isEmpty {
+                cjkFallbackState.collectCJKFallbackRequests(in: authText, locale: effectiveLang)
+            }
+        }
+
         let attrStr = CFAttributedStringCreateMutable(kCFAllocatorDefault, 0)!
         CFAttributedStringReplaceString(attrStr, CFRangeMake(0, 0), shapedText as CFString)
         let fullLen = CFAttributedStringGetLength(attrStr)
         CFAttributedStringSetAttribute(attrStr, CFRangeMake(0, fullLen), kCTFontAttributeName, baseFont)
-        if let langTag = TextLanguageRegistry.effectiveLanguageTag(for: authText, chosen: languageTag) {
+        if let langTag = effectiveLang {
             CFAttributedStringSetAttribute(attrStr, CFRangeMake(0, fullLen), kCTLanguageAttributeName, langTag as CFString)
         }
         if style.letterSpacing != 0 {
@@ -6568,15 +6971,31 @@ public final class TextSystem: @unchecked Sendable {
         var pillMarkerU16 = Set<Int>()
         for (pIdx, vp) in preparedPills.enumerated() {
             pillMarkerU16.insert(vp.leadShapedU16)
+            let leadAscentPx: CGFloat
+            let leadDescentPx: CGFloat
+            if let img = vp.pill.inlineImage {
+                leadAscentPx = CGFloat(max(0, img.ascent + img.rise) * scale)
+                leadDescentPx = CGFloat(max(0, img.descent - img.rise) * scale)
+            } else {
+                leadAscentPx = baseAscentPx
+                leadDescentPx = baseDescentPx
+            }
             let leadDelegate = Self.makeWidthDelegate(
                 widthPx: CGFloat(vp.leadWidthPt * scale),
-                ascentPx: baseAscentPx,
-                descentPx: baseDescentPx
+                ascentPx: leadAscentPx,
+                descentPx: leadDescentPx
             )
             let leadRange = CFRangeMake(vp.leadShapedU16, 1)
             CFAttributedStringSetAttribute(attrStr, leadRange, kCTFontAttributeName, baseFont)
             CFAttributedStringSetAttribute(attrStr, leadRange, kCTRunDelegateAttributeName, leadDelegate)
             CFAttributedStringSetAttribute(attrStr, leadRange, pillMarkerKey, (pIdx << 1) as CFNumber)
+            // Replaced inline images hide their underlying authored bytes at zero width (Parley HIDDEN_SIZE).
+            if vp.pill.inlineImage != nil && vp.labelShapedU16Hi > vp.labelShapedU16Lo {
+                let hiddenDelegate = Self.makeWidthDelegate(widthPx: 0, ascentPx: 0, descentPx: 0)
+                let hiddenRange = CFRangeMake(vp.labelShapedU16Lo, vp.labelShapedU16Hi - vp.labelShapedU16Lo)
+                CFAttributedStringSetAttribute(attrStr, hiddenRange, kCTRunDelegateAttributeName, hiddenDelegate)
+                for u in vp.labelShapedU16Lo..<vp.labelShapedU16Hi { pillMarkerU16.insert(u) }
+            }
             if let trailU16 = vp.trailShapedU16 {
                 pillMarkerU16.insert(trailU16)
                 let trailDelegate = Self.makeWidthDelegate(
@@ -6589,6 +7008,43 @@ public final class TextSystem: @unchecked Sendable {
                 CFAttributedStringSetAttribute(attrStr, trailRange, kCTRunDelegateAttributeName, trailDelegate)
                 CFAttributedStringSetAttribute(attrStr, trailRange, pillMarkerKey, ((pIdx << 1) | 1) as CFNumber)
             }
+        }
+
+        // Install CTRunDelegate reservations on padded SpanBoxRun and InlineBoxRun spacers (`99e3b6c4a`).
+        var spanBoxPaddingWidthPx: Float = 0
+        for sp in preparedSpacers {
+            pillMarkerU16.insert(sp.shapedU16)
+            let wPx = max(0, sp.widthPt * scale)
+            if sp.isSpanBoxPad { spanBoxPaddingWidthPx += wPx }
+            let ascPx = sp.heightPt.map { CGFloat(max(0, $0 * scale)) } ?? baseAscentPx
+            let descPx: CGFloat = sp.heightPt != nil ? 0 : baseDescentPx
+            let spDelegate = Self.makeWidthDelegate(widthPx: CGFloat(wPx), ascentPx: ascPx, descentPx: descPx)
+            let spRange = CFRangeMake(sp.shapedU16, 1)
+            CFAttributedStringSetAttribute(attrStr, spRange, kCTFontAttributeName, baseFont)
+            CFAttributedStringSetAttribute(attrStr, spRange, kCTRunDelegateAttributeName, spDelegate)
+        }
+
+        // Map sanitized UTF-8 noWrapRanges to shaped UTF-16 ranges (`27807fd84`).
+        let sanitizedNoWrapUTF8 = TextNoWrap.sanitize(style.noWrapRanges, in: authText)
+        let noWrapU16: [Range<Int>]
+        if sanitizedNoWrapUTF8.isEmpty {
+            noWrapU16 = []
+        } else {
+            let utf8View = authText.utf8
+            var mapped: [Range<Int>] = []
+            mapped.reserveCapacity(sanitizedNoWrapUTF8.count)
+            for r in sanitizedNoWrapUTF8 {
+                let sIdx = utf8View.index(utf8View.startIndex, offsetBy: r.lowerBound)
+                let eIdx = utf8View.index(utf8View.startIndex, offsetBy: r.upperBound)
+                let authLo16 = authText.utf16.distance(from: authText.startIndex, to: sIdx)
+                let authHi16 = authText.utf16.distance(from: authText.startIndex, to: eIdx)
+                let shapedLo = markerMap.shapedU16ForSpanBoundary(authLo16, isEnd: false)
+                let shapedHi = markerMap.shapedU16ForSpanBoundary(authHi16, isEnd: true)
+                if shapedLo < shapedHi {
+                    mapped.append(shapedLo..<shapedHi)
+                }
+            }
+            noWrapU16 = mapped
         }
 
         // Install CTRunDelegate tab width reservations preserving 1:1 string indices (`text/tests.rs:89`).
@@ -6659,19 +7115,12 @@ public final class TextSystem: @unchecked Sendable {
             baseAscentPx: baseAscentPx,
             baseDescentPx: baseDescentPx,
             attrStr: attrStr,
-            hasRunDelegates: hasTabs || !preparedPills.isEmpty,
+            hasRunDelegates: hasTabs || !preparedPills.isEmpty || !preparedSpacers.isEmpty,
             lineSource: lineSource,
-            spanBoxes: spanBoxes
+            spanBoxes: spanBoxes,
+            noWrapU16: noWrapU16,
+            spanBoxPaddingWidthPx: spanBoxPaddingWidthPx
         )
-    }
-
-    private static func isBreakOpportunity(_ u16: unichar) -> Bool {
-        u16 == 0x20 || u16 == 0x09 || u16 == 0x00AD
-            || (u16 >= 0x2000 && u16 <= 0x200B)
-            || u16 == 0x2028 || u16 == 0x2029 || u16 == 0x3000
-            || (u16 >= 0x4E00 && u16 <= 0x9FFF)
-            || (u16 >= 0x3040 && u16 <= 0x30FF)
-            || (u16 >= 0xAC00 && u16 <= 0xD7AF)
     }
 
     private func breakLines(
@@ -6692,6 +7141,7 @@ public final class TextSystem: @unchecked Sendable {
         var markerMap = prepared.markerMap
         let preparedPills = prepared.preparedPills
         let decoratedRanges = prepared.decoratedRanges
+        let noWrapU16 = prepared.noWrapU16
         let baseFont = prepared.baseFont
         let baseAscentPx = prepared.baseAscentPx
         let baseDescentPx = prepared.baseDescentPx
@@ -6814,10 +7264,9 @@ public final class TextSystem: @unchecked Sendable {
                                     && !Self.isLineBreakOpportunity(at: cursor + count, in: shapedNS, start: cursor, end: hardEnd)
                             } else if cursor + count < hardEnd {
                                 let b = cursor + count
-                                if !Self.isBreakOpportunity(shapedNS.character(at: b - 1))
-                                    && !Self.isBreakOpportunity(shapedNS.character(at: b)) {
+                                if !Self.isLineBreakOpportunity(at: b, in: shapedNS, start: cursor, end: hardEnd) {
                                     var end = b
-                                    while end < hardEnd && !Self.isBreakOpportunity(shapedNS.character(at: end)) {
+                                    while end < hardEnd && !Self.isLineBreakOpportunity(at: end, in: shapedNS, start: cursor, end: hardEnd) {
                                         end += 1
                                     }
                                     while end < hardEnd && (shapedNS.character(at: end) == 0x20 || shapedNS.character(at: end) == 0x09) {
@@ -6859,6 +7308,82 @@ public final class TextSystem: @unchecked Sendable {
                                     if tentativeEnd > fullLo && tentativeEnd < fullHi && fullLo > cursor {
                                         count = fullLo - cursor
                                         break
+                                    }
+                                }
+                            }
+                            // Suppress every soft and emergency line break strictly inside any noWrapRange (`27807fd84`).
+                            if !noWrapU16.isEmpty && cursor + count < hardEnd {
+                                @inline(__always)
+                                func isBreakSpace(_ c: unichar) -> Bool {
+                                    c == 0x20 || c == 0x09 || c == 0x3000
+                                }
+                                @inline(__always)
+                                func isBreakAfterChar(_ c: unichar) -> Bool {
+                                    c == 0x20 || c == 0x09 || c == 0x0C || c == 0x00AD || c == 0x200B
+                                        || (0x2000...0x200A).contains(c) || c == 0x3000
+                                        || c == 0x002D || c == 0x002F || (0x2010...0x2014).contains(c)
+                                }
+                                @inline(__always)
+                                func isCJKOrObject(_ c: unichar) -> Bool {
+                                    (0x2E80...0x9FFF).contains(c) || (0xAC00...0xD7AF).contains(c)
+                                        || (0xF900...0xFAFF).contains(c) || (0x3040...0x30FF).contains(c)
+                                        || (0xD800...0xDFFF).contains(c) || c == 0xFFFC
+                                }
+                                func isValidNormalBreak(_ pos: Int) -> Bool {
+                                    guard pos > cursor && pos < hardEnd else { return false }
+                                    let prev = shapedNS.character(at: pos - 1)
+                                    let next = shapedNS.character(at: pos)
+                                    if (0xD800...0xDBFF).contains(prev) && (0xDC00...0xDFFF).contains(next) { return false }
+                                    if isBreakSpace(next) { return false }
+                                    return isBreakAfterChar(prev) || isCJKOrObject(prev) || isCJKOrObject(next)
+                                }
+                                var b = cursor + count
+                                if let r = TextNoWrap.enclosingRange(at: b, in: noWrapU16) {
+                                    // First attempt to move the break back before the no-wrap range.
+                                    var pulled = r.lowerBound
+                                    while pulled > cursor {
+                                        if let enc = TextNoWrap.enclosingRange(at: pulled, in: noWrapU16) {
+                                            pulled = enc.lowerBound
+                                            continue
+                                        }
+                                        if style.wrapAnywhere {
+                                            if pulled < hardEnd && CFStringIsSurrogateHighCharacter(shapedNS.character(at: pulled - 1)) {
+                                                pulled -= 1
+                                                continue
+                                            }
+                                            break
+                                        } else if isValidNormalBreak(pulled) {
+                                            break
+                                        }
+                                        pulled -= 1
+                                    }
+                                    if pulled > cursor {
+                                        b = pulled
+                                    } else {
+                                        // Cannot break before `r`; extend past `r.upperBound` to the next allowed break.
+                                        b = min(r.upperBound, hardEnd)
+                                        while b < hardEnd {
+                                            if let enc = TextNoWrap.enclosingRange(at: b, in: noWrapU16) {
+                                                b = min(enc.upperBound, hardEnd)
+                                                continue
+                                            }
+                                            if style.wrapAnywhere {
+                                                if CFStringIsSurrogateHighCharacter(shapedNS.character(at: b - 1)) {
+                                                    b += 1
+                                                    continue
+                                                }
+                                                break
+                                            } else if isValidNormalBreak(b) {
+                                                break
+                                            }
+                                            b += 1
+                                        }
+                                    }
+                                    count = max(1, b - cursor)
+                                    hangingStart = nil
+                                    if style.wrapAnywhere {
+                                        emergency = cursor + count < hardEnd
+                                            && !Self.isLineBreakOpportunity(at: cursor + count, in: shapedNS, start: cursor, end: hardEnd)
                                     }
                                 }
                             }
@@ -6958,7 +7483,8 @@ public final class TextSystem: @unchecked Sendable {
                         fontSizePt: style.size,
                         scale: scale,
                         maxWidthPx: Float(wrapW),
-                        boxU16: pillBoxU16
+                        boxU16: pillBoxU16,
+                        noWrapU16: noWrapU16
                     ) {
                         let rebroken = breakParagraph(lineCaps: caps)
                         if rebroken.count == paraLines.count {
@@ -7267,9 +7793,26 @@ public final class TextSystem: @unchecked Sendable {
                     }
                     return (left, right, ascent, descent)
                 }
-                // Bare inline icons (`pills.rs` / `pill_chips.rs:6-41`).
-                for (pIdx, vp) in preparedPills.enumerated() where vp.pill.isBare {
+                // Bare inline icons & replaced inline images (`pills.rs` / `pill_chips.rs:6-41`, `99e3b6c4a`).
+                for (pIdx, vp) in preparedPills.enumerated() where vp.pill.isBare || vp.pill.inlineImage != nil {
                     guard let box = markerBoxes[pIdx << 1] else { continue }
+                    if let img = vp.pill.inlineImage {
+                        let m = InlineIconLayout.inlineImageMetrics(img, scale: scale)
+                        let wPx = m.widthPx
+                        let hPx = m.ascentPx + m.descentPx
+                        let yPx = baselineYPx - (m.ascentPx + m.risePx)
+                        let xPx = box.xPx
+                        inlineIconsOut.append(ShapedText.InlineIconQuad(
+                            pillIndex: vp.pillIndex,
+                            pill: vp.pill,
+                            rect: SIMD4<Float>(xPx * invS, yPx * invS, wPx * invS, hPx * invS),
+                            cornerRadius: vp.pill.bareRadius,
+                            image: vp.pill.bareImage,
+                            icon: vp.pill.icon?.svg,
+                            color: vp.pill.style.color
+                        ))
+                        continue
+                    }
                     let label = labelGeometry(vp)
                     var (asc, desc) = (label.ascent, label.descent)
                     let px = max(1.0, ((vp.pill.icon?.size ?? 14.0) * scale).rounded())
@@ -7292,7 +7835,7 @@ public final class TextSystem: @unchecked Sendable {
 
                 // Rounded pill chips (`pill_chips.rs:47-153`).
                 var starts: [(pIdx: Int, lead: (xPx: Float, wPx: Float)?)] = []
-                for (pIdx, vp) in preparedPills.enumerated() where !vp.pill.isBare {
+                for (pIdx, vp) in preparedPills.enumerated() where !vp.pill.isBare && vp.pill.inlineImage == nil {
                     if let lead = markerBoxes[pIdx << 1] {
                         starts.append((pIdx, lead))
                     } else if vp.labelShapedU16Lo < item.u16Start && item.u16Start < vp.labelShapedU16Hi {
@@ -7416,6 +7959,7 @@ public final class TextSystem: @unchecked Sendable {
         shapedOut.lineIsRTL = visualLines.map(\.isRTL)
         shapedOut.lineBaselinesPx = lineBaselines
         shapedOut.underlineLineEndsPt = underlineLineEnds
+        shapedOut.spanBoxPaddingWidthPx = prepared.spanBoxPaddingWidthPx
         shapedOut.glyphPens = glyphPensOut.count == glyphsOut.count ? glyphPensOut : []
         if !shapedOut.glyphPens.isEmpty {
             shapedOut.glyphPlacements = TextBoxGeometry.GlyphPlacements(glyphs: glyphsOut, since: placementEpoch)
@@ -8351,6 +8895,13 @@ public final class TextSystem: @unchecked Sendable {
         }
         if previousBreak == nil { recordShapeCall() }
 
+        let portableEffectiveLang = TextLanguageRegistry.effectiveLanguageTag(for: fullText, chosen: language)
+        lock.withLock {
+            if !cjkFallbackState.loadedLocales.isEmpty {
+                cjkFallbackState.collectCJKFallbackRequests(in: fullText, locale: portableEffectiveLang)
+            }
+        }
+
         let indexedSpans = PortableTextSpans(spans)
         let spanEntries = indexedSpans.entries
 
@@ -8376,10 +8927,39 @@ public final class TextSystem: @unchecked Sendable {
         let pillRanges = validPills.map(\.pill.range)
         let isolateRanges = style.byParagraphStart == nil ? [] : pillRanges
         var leadWidths: [Int: Float] = [:], trailWidths: [Int: Float] = [:]
+        var portableSpanBoxPadPx: Float = 0
         for (_, pill) in validPills {
-            leadWidths[pill.range.lowerBound] = pill.isBare
-                ? (pill.icon?.size ?? 14) + pill.bareGap : pm.lead(icon: pill.icon != nil, style: pill.style)
-            if !pill.isBare { trailWidths[pill.range.upperBound] = pm.trail(style: pill.style) }
+            let leadW: Float
+            if let img = pill.inlineImage {
+                leadW = max(0, img.width)
+            } else if pill.isBare {
+                leadW = (pill.icon?.size ?? 14) + pill.bareGap
+            } else {
+                leadW = pm.lead(icon: pill.icon != nil, style: pill.style)
+            }
+            leadWidths[pill.range.lowerBound, default: 0] += leadW
+            if !pill.isBare && pill.inlineImage == nil {
+                trailWidths[pill.range.upperBound, default: 0] += pm.trail(style: pill.style)
+            }
+        }
+        for sb in style.spanBoxSpacers {
+            let lo = min(max(0, Int(sb.start)), fullText.utf8.count)
+            let hi = min(max(lo, Int(sb.end)), fullText.utf8.count)
+            guard lo < hi else { continue }
+            if sb.style.padLeft > 0 {
+                leadWidths[lo, default: 0] += sb.style.padLeft
+                portableSpanBoxPadPx += sb.style.padLeft * scale
+            }
+            if sb.style.padRight > 0 {
+                trailWidths[hi, default: 0] += sb.style.padRight
+                portableSpanBoxPadPx += sb.style.padRight * scale
+            }
+        }
+        for ib in style.inlineBoxSpacers {
+            let at = min(max(0, ib.offset), fullText.utf8.count)
+            if ib.box.width > 0 {
+                leadWidths[at, default: 0] += ib.box.width
+            }
         }
         func leadExtra(atUTF8 offset: Int) -> Float { leadWidths[offset] ?? 0 }
         func trailExtra(endingAtUTF8 offset: Int) -> Float { trailWidths[offset] ?? 0 }
@@ -8421,6 +9001,9 @@ public final class TextSystem: @unchecked Sendable {
         }
         #endif
         func charAdvance(_ ch: Character, atUTF8 utf8Offset: Int) -> Float {
+            if let (_, pill) = pillContaining(utf8Offset, utf8Offset + ch.utf8.count), pill.inlineImage != nil {
+                return 0
+            }
             #if canImport(CRuneDesktopText) && !canImport(CoreText)
             if let cell = nativeWidths?[utf8Offset], cell.character == ch {
                 return cell.advance + style.letterSpacing
@@ -8469,7 +9052,8 @@ public final class TextSystem: @unchecked Sendable {
                     && !style.family.isMonospace && !containsStrongRTL(para)
                 let wrapped = PrettyLineBreaker.wrap(para, width: maxW, fontSize: style.size,
                                                      wrapAnywhere: style.wrapAnywhere, pretty: usePretty,
-                                                     utf8Start: cursorUTF8, pillRanges: pillRanges) { ch, local in
+                                                     utf8Start: cursorUTF8, pillRanges: pillRanges,
+                                                     noWrapRanges: style.noWrapRanges) { ch, local in
                     let byte = cursorUTF8 + local
                     return (charAdvance(ch, atUTF8: byte), leadExtra(atUTF8: byte),
                             trailExtra(endingAtUTF8: byte + ch.utf8.count))
@@ -8837,7 +9421,21 @@ public final class TextSystem: @unchecked Sendable {
                     #else
                     let leadX = left - lExtra, trailX = right
                     #endif
-                    if pill.isBare {
+                    if let img = pill.inlineImage {
+                        if chStart == pill.range.lowerBound {
+                            let h = max(0, img.ascent + img.descent)
+                            let y = originY + baselineOffset - (img.ascent + img.rise)
+                            inlineIconsOut.append(.init(
+                                pillIndex: index,
+                                pill: pill,
+                                rect: SIMD4(leadX, y, max(0, img.width), h),
+                                cornerRadius: pill.bareRadius,
+                                image: pill.bareImage,
+                                icon: pill.icon?.svg,
+                                color: pill.style.color
+                            ))
+                        }
+                    } else if pill.isBare {
                         if lExtra > 0 {
                             let size = pill.icon?.size ?? 14
                             #if canImport(CRuneDesktopText) && !canImport(CoreText)
@@ -8893,7 +9491,8 @@ public final class TextSystem: @unchecked Sendable {
                     strikethroughs.append(SIMD4<Float>(originX + penX, originY + lineH * 0.52, chW, 1.0))
                 }
 
-                if emitGlyphs {
+                let isReplacedInlineImage = pillContaining(chStart, chEnd)?.pill.inlineImage != nil
+                if emitGlyphs && !isReplacedInlineImage {
                     #if canImport(CRuneDesktopText) && !canImport(CoreText)
                     if paintNative, let native, let nativeCell {
                         let cluster = native.clusterByte(for: nativeCell)
@@ -8944,7 +9543,7 @@ public final class TextSystem: @unchecked Sendable {
                     charOffsets.append(penX)
                 }
             }
-            for (pIdx, p) in validPills where !p.isBare {
+            for (pIdx, p) in validPills where !p.isBare && p.inlineImage == nil {
                 guard let b = pillBounds[pIdx] else { continue }
                 let h = boxHeightPt
                 let chipRect = SIMD4<Float>(b.left, originY, max(0, b.right - b.left), h)
@@ -9002,6 +9601,7 @@ public final class TextSystem: @unchecked Sendable {
         shaped.grownLineMetricHeightsPt = grownBoxes.map { $0.heightPx * invS }
         shaped.lineBaselinesPx = baselinesPx
         shaped.underlineLineEndsPt = underlineEnds.count == underlines.count ? underlineEnds : []
+        shaped.spanBoxPaddingWidthPx = portableSpanBoxPadPx
         #if canImport(CRuneDesktopText) && !canImport(CoreText)
         shaped.desktopRestingText = restingText
         shaped.paragraphNewlinePt = (strutLine?.strutFontHeightPt ?? 0) / 4

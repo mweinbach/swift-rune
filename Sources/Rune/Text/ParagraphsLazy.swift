@@ -186,6 +186,9 @@ extension TextSystem {
             let height = (l.shaped.lineTopPt(0) + l.shaped.lineBoxHeightPt(0)) * scale
             return AsciiLine(advance: advance, widest: advance.max() ?? 0, height: height, empty: empty)
         }()
+        if st.ascii.count >= 512 && st.ascii[key] == nil {
+            st.ascii.removeAll(keepingCapacity: true)
+        }
         st.ascii[key] = measured
         return measured
     }

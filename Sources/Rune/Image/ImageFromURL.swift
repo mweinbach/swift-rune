@@ -499,9 +499,17 @@ public final class ImageCache: @unchecked Sendable {
         requestDecode(key: CacheKey(url: "id:\(Self.hex(id))", pixelSize: 0, srcset: nil), id: id, input: input)
     }
 
+    /// Non-blocking check for tests verifying the cache lock is released before running `wake`.
+    internal var isEntriesLockUnlocked: Bool {
+        if lock.try() {
+            lock.unlock()
+            return true
+        }
+        return false
+    }
+
     private func requestDecode(key: CacheKey, id: ImageId, input: ImageDecodeInput, sourceURL: String? = nil) -> CachedImage {
         lock.lock()
-        entries = entries.filter { $0.value.state != nil }
         if let existing = entries[key] {
             if let liveHandle = existing.handle {
                 lock.unlock()
@@ -514,18 +522,41 @@ public final class ImageCache: @unchecked Sendable {
                 return reused
             }
         }
-        let pixels = Pixels()
-        if let sourceURL { pixels.setSourceURL(sourceURL) }
-        let handle = CachedImage(id: id, pixels: pixels)
-        entries[key] = WeakEntry(handle: handle, state: handle.state, pixels: pixels)
+        // Small straight RGBA images (<= 64x64) finish synchronously on the caller's thread.
+        // Release `lock` BEFORE decoding, resolving, and waking so the cache lock is never held
+        // during mip generation or reentrant `wake()` calls (`cache.rs`, upstream `f73a2eaa6`).
         if let count = input.rgbaPixelCount, count <= INLINE_RGBA_PIXELS {
+            lock.unlock()
+            let pixels = Pixels()
+            if let sourceURL { pixels.setSourceURL(sourceURL) }
+            let handle = CachedImage(id: id, pixels: pixels)
             if let result = input.decodeCaught() {
                 handle.resolveFailure(with: result)
             }
+            lock.lock()
+            if let existing = entries[key] {
+                if let liveHandle = existing.handle {
+                    lock.unlock()
+                    return liveHandle
+                }
+                if let state = existing.state, let existingPixels = existing.pixels {
+                    let reused = CachedImage(id: state.id, pixels: existingPixels, state: state)
+                    entries[key] = WeakEntry(handle: reused, state: state, pixels: existingPixels)
+                    lock.unlock()
+                    return reused
+                }
+            }
+            entries = entries.filter { $0.value.state != nil }
+            entries[key] = WeakEntry(handle: handle, state: handle.state, pixels: pixels)
             lock.unlock()
             wake()
             return handle
         }
+        entries = entries.filter { $0.value.state != nil }
+        let pixels = Pixels()
+        if let sourceURL { pixels.setSourceURL(sourceURL) }
+        let handle = CachedImage(id: id, pixels: pixels)
+        entries[key] = WeakEntry(handle: handle, state: handle.state, pixels: pixels)
         lock.unlock()
         ImageDecoderPool.shared.submit(.init(image: handle, input: input, wake: wake))
         return handle
@@ -1002,16 +1033,18 @@ public final class ImageCache: @unchecked Sendable {
         return Double(value)
     }
 
-    private static func iconPixels(sizePt: Float, scale: Float) -> UInt32 {
+    private static func pxCapped(sizePt: Float, scale: Float, max cap: UInt32) -> UInt32 {
         let px = (sizePt * scale).rounded(.up)
         guard px.isFinite else { return 1 }
-        return UInt32(min(max(px, 1.0), 1024.0))
+        return UInt32(min(max(px, 1.0), Float(cap)))
+    }
+
+    private static func iconPixels(sizePt: Float, scale: Float) -> UInt32 {
+        pxCapped(sizePt: sizePt, scale: scale, max: 1024)
     }
 
     private static func scaledPixels(sizePt: Float, scale: Float) -> UInt32 {
-        let px = (sizePt * scale).rounded(.up)
-        guard px.isFinite else { return 1 }
-        return UInt32(min(max(px, 1.0), Float(IMAGE_MAX_SIDE)))
+        pxCapped(sizePt: sizePt, scale: scale, max: IMAGE_MAX_SIDE)
     }
 
     private static func percentDecodeUTF8(_ input: String) -> String? {

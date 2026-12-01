@@ -148,16 +148,24 @@ public enum DmabufBarrier {
         }
     }
 
+    /// Deduplicates image handles in a batch into `out` while preserving first-seen order so the same
+    /// `VkImage` is never transitioned twice in one acquire or release `vkCmdPipelineBarrier`
+    /// (`dmabuf_barrier.rs::dedup_handles_into`, `f73a2eaa6`).
+    public static func dedupHandlesInto<T: Equatable>(_ handles: [T], into out: inout [T]) {
+        out.removeAll(keepingCapacity: true)
+        out.reserveCapacity(handles.count)
+        for handle in handles {
+            if !out.contains(handle) {
+                out.append(handle)
+            }
+        }
+    }
+
     /// Deduplicates image handles in a batch while preserving first-seen order so the same `VkImage`
     /// is never transitioned twice in one acquire or release `vkCmdPipelineBarrier`.
     public static func dedupHandles<T: Equatable>(_ handles: [T]) -> [T] {
         var unique: [T] = []
-        unique.reserveCapacity(handles.count)
-        for handle in handles {
-            if !unique.contains(handle) {
-                unique.append(handle)
-            }
-        }
+        dedupHandlesInto(handles, into: &unique)
         return unique
     }
 }

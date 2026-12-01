@@ -1,5 +1,34 @@
 import Foundation
 
+public extension KeyPlatform {
+    /// Resolves a browser's `navigator.userAgentData.platform` (preferred) and
+    /// `navigator.platform` (fallback) into a `KeyPlatform`
+    /// (`crates/rune-edit/src/keys.rs::from_browser_platform`, upstream `0e90ba8cf`).
+    static func fromBrowserPlatform(
+        userAgentDataPlatform: String?,
+        navigatorPlatform: String?
+    ) -> KeyPlatform {
+        let uad = userAgentDataPlatform?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nav = navigatorPlatform?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw: String
+        if let uad, !uad.isEmpty, uad.lowercased() != "unknown" {
+            raw = uad
+        } else if let nav, !nav.isEmpty {
+            raw = nav
+        } else {
+            raw = ""
+        }
+        let lower = raw.lowercased()
+        if ["mac", "iphone", "ipad", "ipod", "ios"].contains(where: { lower.hasPrefix($0) }) {
+            return .mac
+        } else if lower.hasPrefix("win") {
+            return .windows
+        } else {
+            return .linux
+        }
+    }
+}
+
 /// Keyboard modifier flags (`rune::Mods`).
 public struct Mods: Sendable, Hashable, Codable {
     public var shift: Bool
@@ -571,6 +600,51 @@ public struct TextEdit: Sendable, Equatable {
     }
     /// Whether Home/End jump to visual line boundaries on macOS (`TextEdit::line_home_end`).
     public var lineHomeEnd: Bool = false
+    /// Maximum number of Unicode scalar values the field may hold via editing (`El::max_len`,
+    /// `TextEdit::set_max_len`, upstream `ff7554370`). `nil` means unlimited.
+    public var maxLen: Int? = nil
+
+    /// Sets the field's maximum Unicode scalar count (`TextEdit::set_max_len`, upstream `ff7554370`).
+    public mutating func setMaxLen(_ max: Int?) {
+        maxLen = max
+    }
+
+    /// Builder form of `setMaxLen(_:)`.
+    public func withMaxLen(_ max: Int?) -> TextEdit {
+        var copy = self
+        copy.maxLen = max
+        return copy
+    }
+
+    /// Cuts `s` to what fits in place of `range` under `maxLen`, at an extended grapheme cluster
+    /// edge (Unicode scalar count, matching `crates/rune-edit/src/replace.rs::fit`).
+    internal func fit(replacing range: Range<Int>, with s: String) -> String {
+        guard let maxCount = maxLen else { return s }
+        let limit = max(0, maxCount)
+        let a = range.lowerBound
+        let b = range.upperBound
+        let tailBytes = max(0, text.utf8.count - b)
+        if s.isEmpty || (a + tailBytes + s.utf8.count <= limit) {
+            return s
+        }
+        let utf8 = text.utf8
+        let aIdx = utf8.index(utf8.startIndex, offsetBy: min(a, utf8.count))
+        let bIdx = utf8.index(utf8.startIndex, offsetBy: min(b, utf8.count))
+        let kept = text[..<aIdx].unicodeScalars.count + text[bIdx...].unicodeScalars.count
+        let room = max(0, limit - kept)
+        if s.unicodeScalars.count <= room {
+            return s
+        }
+        var used = 0
+        var endIdx = s.startIndex
+        for idx in s.indices {
+            let next = s.index(after: idx)
+            used += s[idx..<next].unicodeScalars.count
+            if used > room { break }
+            endIdx = next
+        }
+        return String(s[..<endIdx])
+    }
     /// Internal multi-caret storage carrying per-caret vertical column goal and affinity.
     internal var secondaryCaretsStorage: [SecondaryCaret] = []
     /// Secondary carets for multi-caret editing (`TextEdit::carets`).
@@ -828,6 +902,12 @@ public struct TextEdit: Sendable, Equatable {
         caretAffinity = .downstream
     }
 
+    /// Moves the caret to `byte` (clamped to a scalar boundary) and collapses the selection
+    /// (`TextEdit::set_caret`, delegating to `setSelection`, `b765b9ad2`).
+    public mutating func setCaret(_ byte: Int) {
+        setSelection(anchor: byte, focus: byte)
+    }
+
     /// Sets selection `(anchor, focus)` directly, clamping to scalar boundaries and clearing extra carets.
     public mutating func setSelection(anchor newAnchor: Int, focus newFocus: Int) {
         breakHistoryGroup()
@@ -904,12 +984,19 @@ public struct TextEdit: Sendable, Equatable {
             : selectedUTF8Range
         let covered = coverPills(rawRange.lowerBound, rawRange.upperBound)
         let range = covered.0..<covered.1
-        guard !filtered.isEmpty || !range.isEmpty else { return }
+        let inserting = !filtered.isEmpty
+        let fitted = fit(replacing: range, with: filtered)
+        // Full: a key or paste cut to nothing changes nothing (a selection stays), and one that
+        // adds nothing over no selection is no edit (`replace.rs`, upstream `ff7554370`).
+        if fitted.isEmpty && (inserting || range.isEmpty) && maxLen != nil {
+            return
+        }
+        guard !fitted.isEmpty || !range.isEmpty else { return }
         let insertedMarks: [RichMark] = typingStyle.takeAt(anchor: anchor, cursor: cursor)
             ?? replacementMarks(for: range)
         let before = captureUndoBaseline()
-        let newLen = filtered.utf8.count
-        applyRichReplace(range: range, replacement: filtered, insertedMarks: insertedMarks, newLineBlock: nil, markNewLinesSoft: false)
+        let newLen = fitted.utf8.count
+        applyRichReplace(range: range, replacement: fitted, insertedMarks: insertedMarks, newLineBlock: nil, markNewLinesSoft: false)
         adjustMarks(replacedRange: range, newLength: newLen)
         let newCursor = range.lowerBound + newLen
         cursor = newCursor
@@ -1643,10 +1730,13 @@ public struct TextEdit: Sendable, Equatable {
     }
 
     private mutating func leaveTrailingBlock() {
+        let n = text.utf8.count
+        if maxLen != nil && fit(replacing: n..<n, with: "\n").isEmpty {
+            return
+        }
         syncRichInvariants()
         breakHistoryGroup()
         let before = captureUndoBaseline()
-        let n = text.utf8.count
         typingStyle = .inherited
         applyRichReplace(
             range: n..<n,
@@ -1666,9 +1756,12 @@ public struct TextEdit: Sendable, Equatable {
     private mutating func insertNewline(blockForNewLine: Block, soft: Bool) {
         guard !isSecure && multiline else { return }
         syncRichInvariants()
-        let before = captureUndoBaseline()
         let covered = coverPills(selectedUTF8Range.lowerBound, selectedUTF8Range.upperBound)
         let range = covered.0..<covered.1
+        if maxLen != nil && fit(replacing: range, with: "\n").isEmpty {
+            return
+        }
+        let before = captureUndoBaseline()
         let insertedMarks = typingStyle.takeAt(anchor: anchor, cursor: cursor)
             ?? inheritedRichMarks(at: range.lowerBound)
         applyRichReplace(

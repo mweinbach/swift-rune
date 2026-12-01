@@ -229,11 +229,20 @@ public final class TrakCache: @unchecked Sendable {
 
         let parsed = Trak.ofSFNT(data, index: index)
         lock.lock()
-        if entries.count > 256 {
+        if entries.count >= 256 && entries[key] == nil {
             entries.removeAll(keepingCapacity: true)
         }
         entries[key] = parsed
         lock.unlock()
         return parsed
+    }
+
+    /// Drops oversized `trak` caches at rest while keeping small working sets (`<= 64`) warm.
+    public func rest() {
+        lock.lock()
+        if entries.count > 64 {
+            entries.removeAll(keepingCapacity: false)
+        }
+        lock.unlock()
     }
 }

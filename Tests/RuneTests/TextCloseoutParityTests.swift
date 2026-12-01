@@ -137,14 +137,14 @@ struct TextCloseoutParityTests {
         )
         let earlier = MaskCache.decode(oldBytes, stamp: stamp)
         let kNew = MaskCache.StableKey(font: 2, glyph: 9, size: 100)
-        // Budget = 8 allows kNew (4) + kOld1 (4), drops kOld2 (4).
+        // Budget covers table entry bytes + mask bytes (`b765b9ad2`): allows kNew (56+4) + kOld1 (56+4), drops kOld2.
         let merged = MaskCache.encode(
             stamp: stamp,
             items: [
                 MaskCache.SnapshotEntry(key: kNew, width: 4, height: 1, left: 0, top: 0, bytes: [9, 9, 9, 9]),
             ],
             earlier: earlier,
-            budget: 8
+            budget: 2 * (MaskCache.entryBytes + 4)
         )
         let decoded = MaskCache.decode(merged, stamp: stamp)
         #expect(decoded?.count == 2)

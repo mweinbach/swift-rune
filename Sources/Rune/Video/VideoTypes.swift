@@ -78,10 +78,19 @@ public struct MediaRequest: Sendable, Equatable, CustomStringConvertible, Custom
         self.outputDevice = outputDevice.flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    internal static func setHeader(_ headers: inout [(String, String)], _ name: String, _ value: String) {
+        headers.removeAll { $0.0.caseInsensitiveCompare(name) == .orderedSame }
+        headers.append((name, value))
+    }
+
+    internal static func setNamedHeader(_ headers: inout [(name: String, value: String)], _ name: String, _ value: String) {
+        headers.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        headers.append((name, value))
+    }
+
     public func header(_ name: String, _ value: String) -> MediaRequest {
         var copy = self
-        copy.headers.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
-        copy.headers.append((name, value))
+        Self.setNamedHeader(&copy.headers, name, value)
         return copy
     }
 

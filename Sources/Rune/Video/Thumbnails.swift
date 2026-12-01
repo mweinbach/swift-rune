@@ -335,27 +335,77 @@ internal final class ThumbnailBatchOwner: @unchecked Sendable {
     }
 }
 
+/// Bounded FIFO queue for pending thumbnail batches (`video/thumbnails.rs::Queue`, `f73a2eaa6`).
+/// Prunes already-cancelled batches on enqueue (collecting them into `pruned` so callers release
+/// them outside the queue lock) and shrinks oversized empty buffers after bursts.
+internal struct ThumbnailQueue {
+    var jobs: [ThumbnailBatchState] = []
+    var workers: Int = 0
+
+    mutating func push(_ state: ThumbnailBatchState, pruned: inout [ThumbnailBatchState]) {
+        if !jobs.isEmpty {
+            var kept: [ThumbnailBatchState] = []
+            kept.reserveCapacity(jobs.count + 1)
+            for j in jobs {
+                if j.isCancelled() {
+                    pruned.append(j)
+                } else {
+                    kept.append(j)
+                }
+            }
+            jobs = kept
+        }
+        jobs.append(state)
+    }
+
+    mutating func popFront() -> ThumbnailBatchState? {
+        if jobs.isEmpty {
+            if jobs.capacity > 64 {
+                jobs = []
+                jobs.reserveCapacity(16)
+            }
+            return nil
+        }
+        let job = jobs.removeFirst()
+        if jobs.isEmpty && jobs.capacity > 64 {
+            jobs = []
+            jobs.reserveCapacity(16)
+        }
+        return job
+    }
+
+    mutating func shrinkEmptyIfOversized() {
+        if jobs.isEmpty && jobs.capacity > 64 {
+            jobs = []
+            jobs.reserveCapacity(16)
+        }
+    }
+}
+
 /// Process-wide FIFO thumbnail worker queue capped at 4 concurrent threads (`rune-thumbnails`), zero idle threads.
 private final class ThumbnailWorkerPool: @unchecked Sendable {
     static let shared = ThumbnailWorkerPool()
 
     private let lock = NSLock()
-    private var jobs: [ThumbnailBatchState] = []
-    private var activeWorkers: Int = 0
+    private var queue = ThumbnailQueue()
 
     func enqueue(_ state: ThumbnailBatchState) {
         #if os(WASI)
         state.run()
         #else
+        var pruned: [ThumbnailBatchState] = []
         let shouldSpawn: Bool = lock.withLock {
-            jobs.append(state)
+            queue.push(state, pruned: &pruned)
             let limit = min(thumbnailMaxWorkers, max(1, ProcessInfo.processInfo.activeProcessorCount))
-            if activeWorkers >= limit {
+            if queue.workers >= limit {
                 return false
             }
-            activeWorkers += 1
+            queue.workers += 1
             return true
         }
+        // Release pruned batches strictly OUTSIDE `lock` so a reentrant `deinit`/waker drop
+        // calling `Thumbnails.request(...).start()` cannot deadlock (`thumbnails.rs`, `f73a2eaa6`).
+        pruned.removeAll()
         guard shouldSpawn else { return }
         let thread = Thread {
             Thread.current.name = "rune-thumbnails"
@@ -370,8 +420,9 @@ private final class ThumbnailWorkerPool: @unchecked Sendable {
         defer {
             if guardActive {
                 let respawn: Bool = lock.withLock {
-                    if jobs.isEmpty {
-                        activeWorkers = max(0, activeWorkers - 1)
+                    if queue.jobs.isEmpty {
+                        queue.shrinkEmptyIfOversized()
+                        queue.workers = max(0, queue.workers - 1)
                         return false
                     }
                     return true
@@ -387,17 +438,39 @@ private final class ThumbnailWorkerPool: @unchecked Sendable {
         }
         while true {
             let next: ThumbnailBatchState? = lock.withLock {
-                if jobs.isEmpty {
-                    activeWorkers = max(0, activeWorkers - 1)
-                    guardActive = false
-                    return nil
+                if let job = queue.popFront() {
+                    return job
                 }
-                return jobs.removeFirst()
+                queue.workers = max(0, queue.workers - 1)
+                guardActive = false
+                return nil
             }
             guard let job = next else { return }
             job.run()
         }
     }
+}
+
+/// Exercises `ThumbnailQueue` burst growth and empty-queue capacity shrink (`thumbnails.rs::shrink_oversized_empty_queue_sample`).
+internal func shrinkOversizedEmptyThumbnailQueueSample(burst: Int) -> (peakCapacity: Int, shrunkCapacity: Int) {
+    var q = ThumbnailQueue()
+    var pruned: [ThumbnailBatchState] = []
+    for i in 0..<burst {
+        let state = ThumbnailBatchState(
+            source: MediaSource.parse("burst-\(i).mp4"),
+            headers: [],
+            maxSize: THUMBNAIL_DEFAULT_MAX_SIZE,
+            precision: .exact,
+            frames: [],
+            plan: [],
+            waker: nil,
+            settled: true
+        )
+        q.push(state, pruned: &pruned)
+    }
+    let peakCap = q.jobs.capacity
+    while q.popFront() != nil {}
+    return (peakCap, q.jobs.capacity)
 }
 
 #if canImport(AVFoundation) && canImport(CoreGraphics) && !os(watchOS)
@@ -589,36 +662,48 @@ private final class AppleThumbnailDecoder: ThumbnailDecoderProtocol, @unchecked 
     }
 
     private static func cgImageToOpaqueRGBA(_ image: CGImage) -> Result<(UInt32, UInt32, [UInt8]), ThumbnailError> {
-        let w = image.width
-        let h = image.height
-        guard w > 0, h > 0 else { return .failure("decoded an empty frame") }
-        var bytes = [UInt8](repeating: 0, count: w * h * 4)
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else {
-            return .failure("sRGB color space unavailable")
-        }
         let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
-            guard let ptr = raw.baseAddress,
-                  let ctx = CGContext(
-                    data: ptr,
-                    width: w,
-                    height: h,
-                    bitsPerComponent: 8,
-                    bytesPerRow: w * 4,
-                    space: cs,
-                    bitmapInfo: bitmapInfo
-                  ) else { return false }
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-            return true
+        switch drawVideoCGImage(image, bitmapInfo: bitmapInfo) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let (w, h, raw)):
+            var bytes = raw
+            var i = 3
+            while i < bytes.count {
+                bytes[i] = 255
+                i += 4
+            }
+            return .success((w, h, bytes))
         }
-        guard ok else { return .failure("CGBitmapContextCreate failed") }
-        var i = 3
-        while i < bytes.count {
-            bytes[i] = 255
-            i += 4
-        }
-        return .success((UInt32(w), UInt32(h), bytes))
     }
+}
+
+/// Draws `image` into an 8-bpc 32-bpp sRGB bitmap context configured with `bitmapInfo`
+/// (`video/macos/asset.rs::draw_cgimage`, shared by poster BGRA and thumbnail RGBA, `f73a2eaa6`).
+internal func drawVideoCGImage(_ image: CGImage, bitmapInfo: UInt32) -> Result<(UInt32, UInt32, [UInt8]), ThumbnailError> {
+    let w = image.width
+    let h = image.height
+    guard w > 0, h > 0 else { return .failure("decoded an empty frame") }
+    var bytes = [UInt8](repeating: 0, count: w * h * 4)
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else {
+        return .failure("sRGB color space unavailable")
+    }
+    let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+        guard let ptr = raw.baseAddress,
+              let ctx = CGContext(
+                data: ptr,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: cs,
+                bitmapInfo: bitmapInfo
+              ) else { return false }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    guard ok else { return .failure("CGBitmapContextCreate failed") }
+    return .success((UInt32(w), UInt32(h), bytes))
 }
 #endif
 
@@ -684,8 +769,7 @@ extension ThumbnailRequest: CustomDebugStringConvertible {
 
     public func header(_ name: String, _ value: String) -> ThumbnailRequest {
         var copy = self
-        copy.headers.removeAll { $0.0.caseInsensitiveCompare(name) == .orderedSame }
-        copy.headers.append((name, value))
+        MediaRequest.setHeader(&copy.headers, name, value)
         return copy
     }
 

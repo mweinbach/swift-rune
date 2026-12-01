@@ -1525,27 +1525,9 @@ public final class Player: @unchecked Sendable, SurfaceVideoAttachment, CustomSt
         }
         done.wait()
         guard let cgImg = result.image else { return nil }
-        let w = cgImg.width
-        let h = cgImg.height
-        guard w > 0 && h > 0 else { return nil }
-        var data = Data(count: w * h * 4)
-        let ok = data.withUnsafeMutableBytes { raw -> Bool in
-            guard let ptr = raw.baseAddress,
-                  let cs = CGColorSpace(name: CGColorSpace.sRGB),
-                  let ctx = CGContext(
-                    data: ptr,
-                    width: w,
-                    height: h,
-                    bitsPerComponent: 8,
-                    bytesPerRow: w * 4,
-                    space: cs,
-                    bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-                  ) else { return false }
-            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
-            return true
-        }
-        guard ok else { return nil }
-        return try? ByteFrame(width: UInt32(w), height: UInt32(h), format: .bgra, color: .srgb, planes: [data])
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard case .success(let (w, h, bytes)) = drawVideoCGImage(cgImg, bitmapInfo: bitmapInfo) else { return nil }
+        return try? ByteFrame(width: w, height: h, format: .bgra, color: .srgb, planes: [Data(bytes)])
     }
     #endif
 

@@ -407,6 +407,55 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         }
     }
 
+    private func quadInputsLocked(
+        icon: SVGIcon,
+        px: Int,
+        maxBorderedIconSize: Int,
+        drawnSize: Float?,
+        mirrored: Bool,
+        at t: Double,
+        mountTime mountT: Double,
+        scopeID: UInt64
+    ) -> (key: SlotKey, sampleT: Double, snappedSize: Float)? {
+        guard px > 0, px <= maxBorderedIconSize else { return nil }
+        guard let isIndefinite = plans[icon]?.hasIndefinite else { return nil }
+        let sampleT = isIndefinite ? t : max(0.0, t - mountT)
+        let size = drawnSize ?? Float(px)
+        let short = UInt32(min(63, max(0, Int(((Float(px) - size) * 64.0).rounded()))))
+        let snappedSize = Float(px) - Float(short) / 64.0
+        let key = Self.slotKey(
+            icon: icon,
+            px: px,
+            size: size,
+            mirrored: mirrored,
+            isIndefinite: isIndefinite,
+            scopeID: scopeID
+        )
+        return (key, sampleT, snappedSize)
+    }
+
+    private func recordWrittenLocked(
+        key: SlotKey,
+        entry: inout SlotEntry,
+        nextIdx: Int,
+        uploadGen: UInt64,
+        t: Double,
+        sampleT: Double,
+        state: SVGIconAnimState
+    ) {
+        entry.used = true
+        entry.lastT = t
+        entry.lastSampleT = sampleT
+        entry.lastState = state
+        entry.cur = nextIdx
+        entry.lastWriteGen = uploadGen
+        if entry.lastCov.count != scratchCov.count {
+            covBytes = max(0, covBytes - entry.lastCov.count) + scratchCov.count
+        }
+        entry.lastCov = scratchCov
+        slots[key] = entry
+    }
+
     /// Evaluates `icon` at runtime time `t` (using `mountT` when finite-only) during a full
     /// paint, allocating its double-buffered glyph-atlas tile pair when needed and flipping
     /// between them ONLY when the quantized coverage bytes changed.
@@ -423,20 +472,18 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
     ) -> AnimatedIconQuad? {
         lock.lock()
         defer { lock.unlock() }
-        guard px > 0, px <= atlas.maxBorderedIconSize else { return nil }
-        guard let isIndefinite = plans[icon]?.hasIndefinite else { return nil }
-        let sampleT = isIndefinite ? t : max(0.0, t - mountT)
-        let size = drawnSize ?? Float(px)
-        let short = UInt32(min(63, max(0, Int(((Float(px) - size) * 64.0).rounded()))))
-        let snappedSize = Float(px) - Float(short) / 64.0
-        let key = Self.slotKey(
+        guard let (key, sampleT, snappedSize) = quadInputsLocked(
             icon: icon,
             px: px,
-            size: size,
+            maxBorderedIconSize: atlas.maxBorderedIconSize,
+            drawnSize: drawnSize,
             mirrored: mirrored,
-            isIndefinite: isIndefinite,
+            at: t,
+            mountTime: mountT,
             scopeID: scopeID
-        )
+        ) else {
+            return nil
+        }
 
         // Same timestamp, active hold/paced interval, or finished finite animation: reuse the
         // current atlas slot with zero re-rasterization or probing.
@@ -506,17 +553,15 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
                atlas.pageGen(other.page) == other.pageGen {
                 atlas.touch(page: other.page, texels: UInt32(other.side * other.side))
             }
-            entry.used = true
-            entry.lastT = t
-            entry.lastSampleT = sampleT
-            entry.lastState = state
-            entry.cur = nextIdx
-            entry.lastWriteGen = uploadGen
-            if entry.lastCov.count != scratchCov.count {
-                covBytes = max(0, covBytes - entry.lastCov.count) + scratchCov.count
-            }
-            entry.lastCov = scratchCov
-            slots[key] = entry
+            recordWrittenLocked(
+                key: key,
+                entry: &entry,
+                nextIdx: nextIdx,
+                uploadGen: uploadGen,
+                t: t,
+                sampleT: sampleT,
+                state: state
+            )
             return Self.makeAnimatedQuad(slot: placed, origin: origin, px: px, state: state, changed: true)
         }
 
@@ -575,20 +620,18 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
     ) -> AnimatedIconQuad? {
         lock.lock()
         defer { lock.unlock() }
-        guard px > 0, px <= atlas.maxBorderedIconSize else { return nil }
-        guard let isIndefinite = plans[icon]?.hasIndefinite else { return nil }
-        let sampleT = isIndefinite ? t : max(0.0, t - mountT)
-        let size = drawnSize ?? Float(px)
-        let short = UInt32(min(63, max(0, Int(((Float(px) - size) * 64.0).rounded()))))
-        let snappedSize = Float(px) - Float(short) / 64.0
-        let key = Self.slotKey(
+        guard let (key, sampleT, snappedSize) = quadInputsLocked(
             icon: icon,
             px: px,
-            size: size,
+            maxBorderedIconSize: atlas.maxBorderedIconSize,
+            drawnSize: drawnSize,
             mirrored: mirrored,
-            isIndefinite: isIndefinite,
+            at: t,
+            mountTime: mountT,
             scopeID: scopeID
-        )
+        ) else {
+            return nil
+        }
 
         if var entry = slots[key],
            let slot = entry[slot: entry.cur],
@@ -631,17 +674,15 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
               atlas.writeBordered(slot: slot, px: px, coverage: scratchCov) else {
             return nil
         }
-        entry.used = true
-        entry.lastT = t
-        entry.lastSampleT = sampleT
-        entry.lastState = state
-        entry.cur = nextIdx
-        entry.lastWriteGen = uploadGen
-        if entry.lastCov.count != scratchCov.count {
-            covBytes = max(0, covBytes - entry.lastCov.count) + scratchCov.count
-        }
-        entry.lastCov = scratchCov
-        slots[key] = entry
+        recordWrittenLocked(
+            key: key,
+            entry: &entry,
+            nextIdx: nextIdx,
+            uploadGen: uploadGen,
+            t: t,
+            sampleT: sampleT,
+            state: state
+        )
         return Self.makeAnimatedQuad(slot: slot, origin: origin, px: px, state: state, changed: true)
     }
 

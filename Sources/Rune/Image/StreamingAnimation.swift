@@ -33,9 +33,9 @@ public enum AnimationScanner: Sendable {
         return nil
     }
 
-    /// Browser timing rule: delays <= 10 ms display for 100 ms.
+    /// Browser timing rule: non-finite or delays <= 10 ms display for 100 ms (`scan.rs`, `25ba6d944`).
     public static func frameDurationSeconds(ms: Double) -> Double {
-        ms <= 10.0 ? 0.1 : (ms / 1000.0)
+        (!ms.isFinite || ms <= 10.0) ? 0.1 : (ms / 1000.0)
     }
 
     /// Computes `(frameIndex, nextChangeSeconds)` at `t` seconds after start (`animated::at_ends`).
