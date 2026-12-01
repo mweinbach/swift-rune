@@ -1,9 +1,9 @@
 {
   "swiftExecutables" : 99,
   "swiftTargets" : 19,
-  "syncedAt" : "2026-11-30T18:06:37Z",
-  "syncedCommit" : "33cf66c732ce38e3d3b0de5395bdc584c776d9bb",
-  "syncedCommitDate" : "2026-11-30T15:11:58Z",
-  "syncedCommitSubject" : "fix(examples): flatten KIND_LAYER scopes in cursed-settings compositor (#2948)",
+  "syncedAt" : "2026-12-01T00:55:13Z",
+  "syncedCommit" : "45e2375524e64ba4b45ea3f1800056c8a6774f91",
+  "syncedCommitDate" : "2026-11-30T12:37:31-06:00",
+  "syncedCommitSubject" : "fix(window): guard zero-sized surface configure\/acquire and sync stale config size (#2971)",
   "upstreamRepo" : "https:\/\/github.com\/anomalyco\/rune"
 }

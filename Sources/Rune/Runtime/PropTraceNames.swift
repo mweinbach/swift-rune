@@ -24,6 +24,9 @@ import RuneMotion
 /// | `radialStopProps[k]` | 80 + k | `P_RADIAL` 80…87 "radial-color" |
 /// | `Props.GROUP_REST` | 94 | `P_GROUP_REST` 94 "group-rest" |
 /// | `Props.PRESS_SCALE` | 96 | `P_PRESS_SCALE` 79 "press-scale" |
+/// | `Props.GROUP_LIT` | 97 | `P_GROUP_LIT` 98 "custom" |
+/// | `Props.PRESS_OX` | 98 | `P_PRESS_OX` 96 "press-offset-x" |
+/// | `Props.PRESS_OY` | 99 | `P_PRESS_OY` 97 "press-offset-y" |
 /// | `shadowColorProps[k]` | 120 + k | `P_SHADOWS` 69…72 "shadow-color" |
 ///
 /// Live bindings (`BoundLiveProperty`) spring in `liveStore` under a per-binding node; they take
@@ -56,9 +59,8 @@ internal enum PropTraceName {
         case Int(Props.GROUP_REST.id.rawValue): return "group-rest"
         case 80..<96: return "radial-color"
         case Int(Props.PRESS_SCALE.id.rawValue): return "press-scale"
-        case Int(Props.GROUP_LIT.id.rawValue): return "group-lit"
-        case Int(Props.PRESS_OX.id.rawValue): return "press-ox"
-        case Int(Props.PRESS_OY.id.rawValue): return "press-oy"
+        case Int(Props.PRESS_OX.id.rawValue): return "press-offset-x"
+        case Int(Props.PRESS_OY.id.rawValue): return "press-offset-y"
         case 120..<128: return "shadow-color"
         default: return "custom"
         }

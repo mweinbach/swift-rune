@@ -32,6 +32,9 @@ struct PropTraceNameTests {
         #expect(PropTraceName.name(Props.ICON_TURN.id) == "icon-turn")
         #expect(PropTraceName.name(Props.GROUP_REST.id) == "group-rest")
         #expect(PropTraceName.name(Props.PRESS_SCALE.id) == "press-scale")
+        #expect(PropTraceName.name(Props.PRESS_OX.id) == "press-offset-x")
+        #expect(PropTraceName.name(Props.PRESS_OY.id) == "press-offset-y")
+        #expect(PropTraceName.name(Props.GROUP_LIT.id) == "custom")
         #expect(PropTraceName.name(Props.HOVER.id) == "hover")
         #expect(PropTraceName.name(Props.PRESS.id) == "press")
         #expect(PropTraceName.name(Runtime<Int>.hoverProp.id) == "hover")
@@ -48,7 +51,7 @@ struct PropTraceNameTests {
 
     @Test("an unknown id reads custom, as upstream")
     func unknownIdsReadCustom() {
-        for raw: UInt16 in [18, 19, 20, 63, 97, 119, 128, 4000] {
+        for raw: UInt16 in [18, 19, 20, 63, 97, 100, 119, 128, 4000] {
             #expect(PropTraceName.name(PropId(raw)) == "custom", "id \(raw)")
         }
     }
