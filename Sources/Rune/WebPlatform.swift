@@ -614,6 +614,7 @@ public final class WebAppHost<State> {
             runtime.cancelPopups()
             return .hide
         }
+        runtime.settleReveal()
         if focused {
             runtime.windowFocus(true, at: now)
         }

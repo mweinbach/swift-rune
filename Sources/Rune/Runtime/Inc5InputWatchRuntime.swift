@@ -247,17 +247,27 @@ extension Runtime {
         imageHeight: Float,
         fit: SurfaceFit?,
         place: SurfacePlace = .centered,
-        pixelScale: Float = 1.0
+        pixelScale: Float = 1.0,
+        snapWeight: Float = 1.0
     ) -> (rect: SIMD4<Float>, uv: SIMD4<Float>) {
+        _ = pixelScale
         guard let fit,
-              box.z > 0.5, box.w > 0.5,
+              box.z.isFinite, box.w.isFinite,
+              box.z > 0.0, box.w > 0.0,
               imageWidth > 0, imageHeight > 0 else {
             return (box, uv)
         }
-        let scale = max(0.5, pixelScale)
-        let boxPtW = box.z / scale
-        let boxPtH = box.w / scale
         let (kx, ky) = place.share
+        let u: Float = (abs(box.z - box.z.rounded()) < 1.0 / 512.0
+            && abs(box.w - box.w.rounded()) < 1.0 / 512.0
+            && !snapWeight.isNaN)
+            ? snapWeight.clamped(to: 0.0...1.0)
+            : 0.0
+        func blend(_ exact: SIMD4<Float>, _ snapped: SIMD4<Float>) -> SIMD4<Float> {
+            if u <= 0.0 { return exact }
+            if u >= 1.0 { return snapped }
+            return exact + (snapped - exact) * u
+        }
         func window(_ span: Float, _ share: Float) -> (Float, Float) {
             if share == 0.5 { return ((1.0 - span) * 0.5, (1.0 + span) * 0.5) }
             let a = (1.0 - span) * share
@@ -281,38 +291,55 @@ extension Runtime {
             let sy = dh / imageHeight
             let (x0, x1) = window(sx, kx)
             let (y0, y1) = window(sy, ky)
-            let rect = SIMD4<Float>(
+            let exact = SIMD4<Float>(
                 box.x + (box.z - dw) * kx,
                 box.y + (box.w - dh) * ky,
                 dw,
                 dh
             )
-            return (rect, mapUV(x0, y0, x1, y1))
+            let snapped = SIMD4<Float>(
+                box.x + ((box.z - dw) * kx).rounded(),
+                box.y + ((box.w - dh) * ky).rounded(),
+                dw,
+                dh
+            )
+            return (blend(exact, snapped), mapUV(x0, y0, x1, y1))
         }
 
-        let imgAspect = imageWidth / imageHeight
-        let boxAspect = box.z / box.w
         switch fit {
         case .fit:
-            let k = min(boxPtW / imageWidth, boxPtH / imageHeight)
-            let dw = min(boxPtW, max(1, imageWidth * k))
-            let dh = min(boxPtH, max(1, imageHeight * k))
-            let drawRect = SIMD4<Float>(
-                box.x + (boxPtW - dw) * kx * scale,
-                box.y + (boxPtH - dh) * ky * scale,
-                dw * scale,
-                dh * scale
+            let k = min(box.z / imageWidth, box.w / imageHeight)
+            let minW = min(box.z, 1.0)
+            let minH = min(box.w, 1.0)
+            let dw = (imageWidth * k).clamped(to: minW...box.z)
+            let dh = (imageHeight * k).clamped(to: minH...box.w)
+            let exact = SIMD4<Float>(
+                box.x + (box.z - dw) * kx,
+                box.y + (box.w - dh) * ky,
+                dw,
+                dh
             )
-            return (drawRect, uv)
+            if u <= 0.0 {
+                return (exact, uv)
+            }
+            let sw = (imageWidth * k).rounded().clamped(to: minW...box.z)
+            let sh = (imageHeight * k).rounded().clamped(to: minH...box.w)
+            let snapped = SIMD4<Float>(
+                box.x + ((box.z - sw) * kx).rounded(),
+                box.y + ((box.w - sh) * ky).rounded(),
+                sw,
+                sh
+            )
+            return (blend(exact, snapped), uv)
         case .fill:
-            let k = max(boxPtW / imageWidth, boxPtH / imageHeight)
-            let sx = boxPtW / (imageWidth * k)
-            let sy = boxPtH / (imageHeight * k)
+            let k = max(box.z / imageWidth, box.w / imageHeight)
+            guard k > 0.0 && k.isFinite else { return (box, uv) }
+            let sx = (box.z / (imageWidth * k)).clamped(to: 0.0...1.0)
+            let sy = (box.w / (imageHeight * k)).clamped(to: 0.0...1.0)
             let (x0, x1) = window(sx, kx)
             let (y0, y1) = window(sy, ky)
             return (box, mapUV(x0, y0, x1, y1))
         case .stretch:
-            let _ = imgAspect == boxAspect
             return (box, uv)
         }
     }
@@ -349,6 +376,9 @@ extension Runtime {
                 restingContains: pressRestingContains(path: node.path, at: pointerPosition)
             )
             let target: Float = pressed ? 1.0 : 0.0
+            if target != 0.0 {
+                hoverHold.trackActive(nid)
+            }
             lastPressTargetById[nid] = target
             // `ready_from_rest(P_PRESS, 0.0, pressed)`.
             if !liveStore.has(trackId, Self.pressProp) {
@@ -359,12 +389,17 @@ extension Runtime {
             guard liveStore.target(trackId, Self.pressProp) != target else { continue }
             if snapImmediately {
                 liveStore.snap(trackId, Self.pressProp, to: target)
+            } else if let pm = node.el._cold?.pressMotionAnims {
+                liveStore.set(trackId, Self.pressProp, to: target, anim: pressed ? pm.down : pm.up, at: now)
             } else {
                 let spring = pressed ? MotionTokens.INSTANT : MotionTokens.SNAPPY
                 liveStore.set(trackId, Self.pressProp, to: target, anim: Anim<Float>(curve: .spring(spring)), at: now)
             }
         }
-        lastPressTargetById = lastPressTargetById.filter { nodeIndexById[$0.key] != nil || exitingSnapshots[$0.key] != nil }
+        for nid in Array(lastPressTargetById.keys) where nodeIndexById[nid] == nil && exitingSnapshots[nid] == nil {
+            liveStore.remove(Self.pressTrackId(nid), Self.pressProp)
+            lastPressTargetById.removeValue(forKey: nid)
+        }
     }
 
     internal func makeGroupHoverPredicate(
@@ -611,7 +646,7 @@ extension Runtime {
     ) -> Bool {
         let wasHeld = hoverHold.held
         if cut {
-            hoverHold = HoverHold()
+            hoverHold.resetHold()
             hoverWithinPaths.removeAll()
             hoverDelays.clear()
             return syncHoverTracks(at: now, cut: true, held: false)
@@ -728,6 +763,7 @@ extension Runtime {
                 let changed = current != target
                 // A cut lands every track where it belongs; nothing holds through it.
                 if cut {
+                    if isLit { hoverHold.trackActive(nid) }
                     if readyHoverFromRest(nid, to: target) {
                         liveStore.snap(trackId, Self.hoverProp, to: target)
                         retargeted = retargeted || changed
@@ -741,6 +777,7 @@ extension Runtime {
                 // the hold applies whatever the motion setting (`hover.rs:384-385`).
                 let curves = hoverCurvesById[nid]
                 if !changed {
+                    if isLit { hoverHold.trackActive(nid) }
                     // Default hover animations inherit velocity and have no completion token. An
                     // unchanged target preserves its trajectory in the store already; avoid dirtying
                     // the track for that no-op. Custom animations may carry an explicit velocity,
@@ -758,6 +795,7 @@ extension Runtime {
                     lastHoverTargetById[nid] = current
                     continue
                 }
+                if isLit { hoverHold.trackActive(nid) }
                 // Like a native sidebar or menu: the highlight lands with the pointer and fades
                 // briefly as it leaves.
                 let anim: Anim<Float> = curves.map { isLit ? $0.enter : $0.exit }
@@ -772,15 +810,169 @@ extension Runtime {
                 }
                 lastHoverTargetById[nid] = target
             }
+            for i in layoutObservers.groupMotions {
+                let nid = nodes[i].nodeId
+                if case .exiting = scene.phase(nid) { continue }
+                guard let gm = nodes[i].el._cold?.groupMotionAnims, scene.contains(nid) else { continue }
+                var ancIdx = nodes[i].parentIndex
+                var isLit = false
+                var allowed = hoverAllowed(nodes[i])
+                while let pi = ancIdx, pi < nodes.count {
+                    let anc = nodes[pi]
+                    if anc.el.isHoverGroup || anc.el.hoverGroupShare != nil {
+                        let flip = hoverFlip(anc, at: pi, ctx)
+                        isLit = flip.on
+                        allowed = allowed && flip.allowed
+                        break
+                    }
+                    ancIdx = anc.parentIndex
+                }
+                if !isLit && hoverKeyboardWithin(nodes[i]) && allowed {
+                    isLit = true
+                }
+                let target: Float = isLit ? 1.0 : 0.0
+                let forceNow = !isLit && !allowed
+                let current = scene.store.target(nid, Props.GROUP_LIT) ?? 0.0
+                if cut {
+                    if isLit { hoverHold.trackActive(nid) }
+                    if scene.store.has(nid, Props.GROUP_LIT) || target != 0.0 {
+                        scene.set(nid, Props.GROUP_LIT, target)
+                        retargeted = retargeted || (current != target)
+                    }
+                    continue
+                }
+                if current == target {
+                    if isLit { hoverHold.trackActive(nid) }
+                    continue
+                }
+                if held && !forceNow { continue }
+                if isLit { hoverHold.trackActive(nid) }
+                if !scene.store.has(nid, Props.GROUP_LIT) {
+                    if target == 0.0 { continue }
+                    scene.set(nid, Props.GROUP_LIT, 0.0)
+                }
+                scene.store.set(nid, Props.GROUP_LIT, to: target, anim: isLit ? gm.enter : gm.exit, at: scene.now)
+                retargeted = true
+            }
         }
         // Hover tracks live in a separate store from the scene. Retire them with their
         // owner so a returning virtual row starts at rest, including during a scroll hold.
-        for nid in lastHoverTargetById.keys where nodeIndexById[nid] == nil && exitingSnapshots[nid] == nil {
+        for nid in Array(lastHoverTargetById.keys) where nodeIndexById[nid] == nil && exitingSnapshots[nid] == nil {
             liveStore.remove(Self.hoverTrackId(nid), Self.hoverProp)
             lastHoverTargetById.removeValue(forKey: nid)
         }
         syncPressScale(at: now, cut: cut)
+        retainActiveInteractionTracks(changed: &retargeted)
+        hoverHold.hoverDirty = false
         return retargeted
+    }
+
+    /// Holds primary press capture and marks hover state dirty (`capture.rs::PointerState::hold_press`, `64e388254`).
+    internal func holdPress(path: String, key: String?, button: PointerButton, touch: Bool) {
+        pressedPath = path
+        activatedOnPointerDown = false
+        pressedByTouch = touch
+        pressedKey = key
+        pressedButton = button
+        pressedPointerInside = true
+        hoverHold.hoverDirty = true
+    }
+
+    /// Holds secondary press capture and marks hover state dirty (`capture.rs::PointerState::hold_press`, `64e388254`).
+    internal func holdSecondaryPress(path: String, link: Int?, left: Bool) {
+        inputMachines.secondaryCapture = .held(path: path, link: link, left: left)
+        hoverHold.hoverDirty = true
+    }
+
+    /// Prunes `hoverHold.activeTracks` and resets any live node's track whose capability was
+    /// dropped unless the node is exiting (`hover.rs::retain_active_track`, `64e388254`).
+    internal func retainActiveInteractionTracks(changed: inout Bool) {
+        guard !hoverHold.activeTracks.isEmpty else { return }
+        hoverHold.activeTracks.removeAll { nid in
+            if let i = nodeIndexById[nid], flatNodes.indices.contains(i) {
+                let n = flatNodes[i]
+                let ex = subtreeExiting(i)
+                let el = n.el
+                let hasHover = (el.hoverBg?.a ?? 0) > 0 || el._cold?.hoverFill != nil || el._cold?.hoverBorder != nil || el.isHoverGroup || el.hoverGroupShare != nil
+                let hasGroupMotion = el._cold?.groupMotionAnims != nil
+                let hasPress = el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 || el._cold?.pressFill != nil || el._cold?.pressBorder != nil
+                let hasPressScale = el.pressScaleFactor != nil
+                let hasPressOffset = el._cold?.pressOffset != nil
+                var keep = false
+
+                let hTrackId = Self.hoverTrackId(nid)
+                if (liveStore.target(hTrackId, Self.hoverProp) ?? 0.0) != 0.0 {
+                    if hasHover || ex {
+                        keep = true
+                    } else {
+                        liveStore.snap(hTrackId, Self.hoverProp, to: 0.0)
+                        lastHoverTargetById.removeValue(forKey: nid)
+                        changed = true
+                    }
+                }
+                if (scene.store.target(nid, Props.GROUP_LIT) ?? 0.0) != 0.0 {
+                    if hasGroupMotion || ex {
+                        keep = true
+                    } else {
+                        scene.set(nid, Props.GROUP_LIT, 0.0)
+                        changed = true
+                    }
+                }
+                let pTrackId = Self.pressTrackId(nid)
+                if (liveStore.target(pTrackId, Self.pressProp) ?? 0.0) != 0.0 {
+                    if hasPress || ex {
+                        keep = true
+                    } else {
+                        liveStore.snap(pTrackId, Self.pressProp, to: 0.0)
+                        lastPressTargetById.removeValue(forKey: nid)
+                        changed = true
+                    }
+                }
+                if (scene.store.target(nid, Props.PRESS_SCALE) ?? 1.0) != 1.0 {
+                    if hasPressScale || ex {
+                        keep = true
+                    } else {
+                        scene.store.remove(nid, Props.PRESS_SCALE)
+                        pressScaleTrackOwners.remove(nid)
+                        changed = true
+                    }
+                }
+                if (scene.store.target(nid, Props.PRESS_OX) ?? 0.0) != 0.0 {
+                    if hasPressOffset || ex {
+                        keep = true
+                    } else {
+                        scene.set(nid, Props.PRESS_OX, 0.0)
+                        changed = true
+                    }
+                }
+                if (scene.store.target(nid, Props.PRESS_OY) ?? 0.0) != 0.0 {
+                    if hasPressOffset || ex {
+                        keep = true
+                    } else {
+                        scene.set(nid, Props.PRESS_OY, 0.0)
+                        changed = true
+                    }
+                }
+                return !keep
+            }
+            if exitingSnapshots[nid] != nil {
+                // Exiting node detached from `flatNodes` keeps its non-rest tracks while fading out.
+                let hasNonRest = (liveStore.target(Self.hoverTrackId(nid), Self.hoverProp) ?? 0.0) != 0.0
+                    || (scene.store.target(nid, Props.GROUP_LIT) ?? 0.0) != 0.0
+                    || (liveStore.target(Self.pressTrackId(nid), Self.pressProp) ?? 0.0) != 0.0
+                    || (scene.store.target(nid, Props.PRESS_SCALE) ?? 1.0) != 1.0
+                    || (scene.store.target(nid, Props.PRESS_OX) ?? 0.0) != 0.0
+                    || (scene.store.target(nid, Props.PRESS_OY) ?? 0.0) != 0.0
+                return !hasNonRest
+            }
+            // Node pruned: retire interaction tracks and unpin from `activeTracks`.
+            liveStore.remove(Self.hoverTrackId(nid), Self.hoverProp)
+            liveStore.remove(Self.pressTrackId(nid), Self.pressProp)
+            lastHoverTargetById.removeValue(forKey: nid)
+            lastPressTargetById.removeValue(forKey: nid)
+            pressScaleTrackOwners.remove(nid)
+            return true
+        }
     }
 
     internal struct GroupHoverContext {

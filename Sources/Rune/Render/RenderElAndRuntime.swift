@@ -1768,6 +1768,7 @@ extension Runtime {
             var liveGradientBottom: Color?
             var liveRect: MotionRect? = nil
             var liveTrim: Vec2? = nil
+            let snapDisabled = snap.off || !el.isPixelSnapEnabled
             for b in el.liveBindings {
                 let lnid = NodeId.hash("live:\(node.path):\(b.target)")
                 if b.target == .opacity, let v = paintLiveStore.get(lnid, Props.OPACITY) { liveOpacity = v }
@@ -1783,8 +1784,9 @@ extension Runtime {
                 else if b.target == .gradientBottom { liveGradientBottom = presentedLiveColor(lnid) }
                 else if b.target == .rect, let r = paintLiveStore.get(lnid, Props.RECT) {
                     // `El::live_rect` is in parent points (`el.rs:359`); offset into world space by parent's origin.
-                    let parentOrigin = presented?.parent.flatMap { presentedById[$0]?.rect.origin }
-                        ?? node.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].targetRect.origin : nil }
+                    let parentOrigin = presented?.parent.flatMap {
+                        (snapDisabled ? paintScene.exactRect($0)?.origin : nil) ?? presentedById[$0]?.rect.origin
+                    } ?? node.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].targetRect.origin : nil }
                         ?? .zero
                     liveRect = MotionRect(
                         left: parentOrigin.x + r.left,
@@ -1796,7 +1798,8 @@ extension Runtime {
             }
 
             let presentedBorder = presented?.border.map(Color.init)
-            let baseRect = liveRect ?? presented?.rect ?? node.targetRect
+            let presentedRect = (snapDisabled ? paintScene.exactRect(nid) : nil) ?? presented?.rect
+            let baseRect = liveRect ?? presentedRect ?? node.targetRect
             let pinh: PresentedTransform
             var inheritedSnap = snap
             inheritedSnap.grow(growthSnapOffsetY(for: node))
@@ -1841,7 +1844,8 @@ extension Runtime {
                 pinh = (el.anchor == nil ? inheritedTransform : .identity)
             }
             let loopOffset = loop?.offset ?? .zero
-            let lo = Vec2((liveOffset?.x ?? 0) + loopOffset.x, (liveOffset?.y ?? 0) + loopOffset.y)
+            let pressOff = el._cold?.pressOffset != nil ? pressOffsetValue(for: nid) : .zero
+            let lo = Vec2((liveOffset?.x ?? 0) + loopOffset.x + pressOff.x, (liveOffset?.y ?? 0) + loopOffset.y + pressOff.y)
             let baseScale = presented?.scale ?? el.scale
             let baseScNoPress = Vec2(baseScale.x * (loop?.scale ?? 1), baseScale.y * (loop?.scale ?? 1))
             let ownScNoPress = liveScale.map { Vec2(baseScNoPress.x * max(0, $0.x), baseScNoPress.y * max(0, $0.y)) } ?? baseScNoPress
@@ -2233,14 +2237,18 @@ extension Runtime {
                 return (false, subtreeDynamic, effOpacity, effBlur, .zero, .zero, effInert, parentClip, nextChildTransform, isDissolveScope, false, [], false, myElementIndex, 0, 0, 0, 0, nodeScaleMotion, NO_CLIP, .zero, sc.x * scale, 0, nil)
             }
 
-            let exactEdgesPx = PixelSnap.edgesPx(effRect, scale: scale)
-            let rawEdgesPx = PixelSnap.edgesPx(shifted, scale: scale)
+            let exactEdgesPx = snapDisabled
+                ? PixelSnap.unquantizedEdgesPx(effRect, scale: scale)
+                : PixelSnap.edgesPx(effRect, scale: scale)
+            let rawEdgesPx = snapDisabled
+                ? PixelSnap.unquantizedEdgesPx(shifted, scale: scale)
+                : PixelSnap.edgesPx(shifted, scale: scale)
             if el.anchor == nil || node.isSticky {
                 inheritedSnap.scroll(0, by: stickyShift.x - parentShift.x)
                 inheritedSnap.scroll(1, by: stickyShift.y - parentShift.y)
             }
             let rigidPx = inheritedSnap.rigid * scale
-            let canSnap = !inheritedSnap.off && el.isPixelSnapEnabled && abs(el.rotate) < 1e-6
+            let canSnap = !snapDisabled && abs(el.rotate) < 1e-6
             let unscaled = abs(sc.x - 1) <= 1e-5 && abs(sc.y - 1) <= 1e-5 && anchor == anchorTo
             let opensLayer = hasOwnScale || (el.anchor != nil && !unscaled)
             let snapLayer = canSnap && opensLayer
@@ -3364,6 +3372,10 @@ extension Runtime {
                         }
                         drawRadii = radiiPx
                     } else {
+                        let avgSc = (sc.x + sc.y) * 0.5
+                        let pixelsSnapU: Float = (canSnap && !inFlight)
+                            ? (1.0 - abs(avgSc - 1.0) * 32.0).clamped(to: 0.0...1.0)
+                            : 0.0
                         let fitted = Runtime.fittedPixelsGeometry(
                             box: rectPx,
                             uv: imageEdges,
@@ -3371,7 +3383,8 @@ extension Runtime {
                             imageHeight: Float(sz.height),
                             fit: el.pixelsFitMode,
                             place: el.surfacePlace,
-                            pixelScale: scale
+                            pixelScale: scale,
+                            snapWeight: pixelsSnapU
                         )
                         drawRect = fitted.rect
                         drawUV = fitted.uv
@@ -3410,29 +3423,38 @@ extension Runtime {
                     effective = shape
                 }
                 let swScale = scale * sc.x
+                let shapeStill = !inFlight && nodeScaleMotion == .still && !boxGliding && unscaled
+                let shapeSnaps = canSnap && shapeStill
                 let sx: Float
                 let sy: Float
                 let ox: Float
                 let oy: Float
+                let atX: Float
+                let atY: Float
+                if shapeSnaps {
+                    atX = PixelSnap.onGridQuantized(exactEdgesPx.x, rigid: rigidPx.x)
+                    atY = PixelSnap.onGridQuantized(exactEdgesPx.y, rigid: rigidPx.y)
+                } else {
+                    atX = rectPx.x + (rectPx.z - (exactEdgesPx.z - exactEdgesPx.x)) * 0.5
+                    atY = rectPx.y + (rectPx.w - (exactEdgesPx.w - exactEdgesPx.y)) * 0.5
+                }
                 if let vb = effective.viewBox {
                     (sx, sy) = (rectPx.z / vb.x, rectPx.w / vb.y)
                     (ox, oy) = (rectPx.x, rectPx.y)
                 } else {
                     (sx, sy) = (swScale, scale * sc.y)
-                    if nodeScaleMotion == .still && !boxGliding && unscaled {
-                        ox = PixelSnap.onGridQuantized(exactEdgesPx.x, rigid: inheritedSnap.rigid.x * scale)
-                        oy = PixelSnap.onGridQuantized(exactEdgesPx.y, rigid: inheritedSnap.rigid.y * scale)
-                    } else {
-                        ox = rectPx.x + (rectPx.z - (exactEdgesPx.z - exactEdgesPx.x)) * 0.5
-                        oy = rectPx.y + (rectPx.w - (exactEdgesPx.w - exactEdgesPx.y)) * 0.5
-                    }
+                    (ox, oy) = (atX, atY)
                 }
+                let quantize = shapeSnaps
                 @inline(__always)
                 func shapeAt(_ p: Vec2) -> SIMD2<Float> {
-                    SIMD2<Float>(
-                        ox + PixelSnap.quantizePx(p.x * sx),
-                        oy + PixelSnap.quantizePx(p.y * sy)
-                    )
+                    if quantize {
+                        return SIMD2<Float>(
+                            ox + PixelSnap.quantizePx(p.x * sx),
+                            oy + PixelSnap.quantizePx(p.y * sy)
+                        )
+                    }
+                    return SIMD2<Float>(ox + p.x * sx, oy + p.y * sy)
                 }
 
                 for op in effective.ops {
@@ -3441,7 +3463,7 @@ extension Runtime {
                         guard points.count >= 2 else { continue }
                         let hw = strokeWidth * 0.5 * swScale
                         let rawPad = max(0.5, hw) + 1.0
-                        let pad = rawPad < 131_072.0 ? (ceil(rawPad * 64.0) / 64.0) : rawPad
+                        let pad = (quantize && rawPad < 131_072.0) ? (ceil(rawPad * 64.0) / 64.0) : rawPad
                         let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
                         let capFlag: Float = cap == .round ? 1.0 : 0.0
                         let segCount = closed ? points.count : (points.count - 1)
@@ -3538,7 +3560,7 @@ extension Runtime {
                             marks.append(0)
                         }
                     case let .rect(r, radii, color):
-                        guard r.count >= 4 else { continue }
+                        guard r.count >= 4, r[2] > 0, r[3] > 0 else { continue }
                         let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
                         let r4 = SIMD4<Float>(
                             (radii.count > 0 ? radii[0] : 0) * swScale,
@@ -3546,13 +3568,42 @@ extension Runtime {
                             (radii.count > 2 ? radii[2] : 0) * swScale,
                             (radii.count > 3 ? radii[3] : 0) * swScale
                         )
+                        let emittedRect: SIMD4<Float>
+                        if shapeSnaps {
+                            let edgePx: SIMD4<Float>
+                            let snapRigid: SIMD2<Float>
+                            if effective.viewBox == nil {
+                                edgePx = SIMD4<Float>(
+                                    PixelSnap.snapPx(effRect.left + r[0], scale: scale),
+                                    PixelSnap.snapPx(effRect.top + r[1], scale: scale),
+                                    PixelSnap.snapPx(effRect.left + r[0] + r[2], scale: scale),
+                                    PixelSnap.snapPx(effRect.top + r[1] + r[3], scale: scale)
+                                )
+                                snapRigid = rigidPx
+                            } else {
+                                edgePx = SIMD4<Float>(
+                                    ox + r[0] * sx,
+                                    oy + r[1] * sy,
+                                    ox + (r[0] + r[2]) * sx,
+                                    oy + (r[1] + r[3]) * sy
+                                )
+                                snapRigid = .zero
+                            }
+                            let snapped = PixelSnap.snap(edgePx, motion: .zero, rigid: snapRigid, parent: nil) { _, c in c }.0
+                            let bw = snapped.z - snapped.x
+                            let bh = snapped.w - snapped.y
+                            guard bw > 0, bh > 0 else { continue }
+                            emittedRect = SIMD4<Float>(snapped.x, snapped.y, bw, bh)
+                        } else {
+                            let roX = effective.viewBox != nil ? rectPx.x : (shapeStill ? exactEdgesPx.x : atX)
+                            let roY = effective.viewBox != nil ? rectPx.y : (shapeStill ? exactEdgesPx.y : atY)
+                            let bw = r[2] * sx
+                            let bh = r[3] * sy
+                            guard bw > 0, bh > 0 else { continue }
+                            emittedRect = SIMD4<Float>(roX + r[0] * sx, roY + r[1] * sy, bw, bh)
+                        }
                         instances.append(RenderInstance(
-                            rect: SIMD4<Float>(
-                                ox + PixelSnap.quantizePx(r[0] * sx),
-                                oy + PixelSnap.quantizePx(r[1] * sy),
-                                PixelSnap.quantizePx(r[2] * sx),
-                                PixelSnap.quantizePx(r[3] * sy)
-                            ),
+                            rect: emittedRect,
                             radii: r4,
                             fill: col,
                             border: .zero,
@@ -3607,7 +3658,7 @@ extension Runtime {
                     let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
                     let rotated = parentIsRotated || abs(el.rotate) > 1e-4
                     let exactSide = min(effRect.width, effRect.height) * scale
-                    let restingExact = !rotated && nodeScaleMotion == .still && unscaled && !boxGliding && !inFlight
+                    let restingExact = canSnap && !rotated && nodeScaleMotion == .still && unscaled && !boxGliding && !inFlight
                         && abs(exactSide - iconSizePt * scale) < 1.0 / 512.0
                         && abs(paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation) < 1e-6
                     let canvas = restingExact && exactSide > 1e-4 ? max(1, Int(ceil(exactSide - 1.0 / 64.0))) : iconPx
@@ -3702,7 +3753,7 @@ extension Runtime {
                     let ix: Float, iy: Float
                     // A resting 1:1 mask snaps its own origin, as in Rust's content.rs.
                     // Centering in an already snapped box can shift it by half a texel.
-                    if !rotated, nodeScaleMotion == .still, unscaled, !boxGliding, !inFlight,
+                    if canSnap, !rotated, nodeScaleMotion == .still, unscaled, !boxGliding, !inFlight,
                        abs(exactSide - iconSizePt * scale) < 1.0 / 512.0,
                        abs(exactSide - pw) < 1.0 / 512.0, pw == ph,
                        abs(paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation) < 1e-6 {
@@ -4240,6 +4291,7 @@ extension Runtime {
                     && shaped.lineGlyphRanges.count == 1
                 let runInk = premulSIMD4(defaultTextColor, opacity: localOpacity, srgb: srgbBlend)
                 let visible = SIMD4<Float>(glyphClipEdges.x, shownY0, glyphClipEdges.z, shownY1)
+                let emitResets = textSystem.glyphAtlas.resets
                 let retained = canRetain ? labelDraws[nid] : nil
                 let reused = retained?.replay(
                     shaped: shaped, spans: resolvedText.spans, at: restOrigin, clip: glyphClipEdges, fade: glyphFade, visible: visible,
@@ -4301,9 +4353,22 @@ extension Runtime {
                             draws.append(.init(instance: instances[fixup.index], page: fixup.page))
                             pages.insert(fixup.page)
                         }
+                        let baseEm = max(resolvedText.style.size, resolvedText.style.resolvedLineHeight)
+                        let maxEm = resolvedText.spans?.reduce(baseEm) { max($0, $1.size ?? baseEm) } ?? baseEm
+                        let margin = max(16.0, 2.0 * maxEm * scale + 4.0)
+                        let lead = RetainedLabelDraws.bandPenLead(shaped: shaped, lineRange: 0..<shaped.lineGlyphRanges.count, scale: scale)
+                        let ltrUnindented = resolvedText.style.textIndent >= 0
+                            && !shaped.primaryIsRTL
+                            && el.textStyle.align == .leading
+                        let maxEmPx: Float = lcdLayout.isSubpixel ? 128.0 : 384.0
+                        let complete = textSystem.glyphAtlas.pageCount < 8
+                            && maxEm * scale <= maxEmPx
+                            && textSystem.glyphAtlas.resets == emitResets
                         nextLabelDraws[nid] = RetainedLabelDraws(
-                            source: .init(shaped, spans: resolvedText.spans), origin: restOrigin, bounds: runBounds, ink: runInk, opacity: localOpacity, baseline: shaped.lineBaselinesPx.first, scale: scale,
-                            smoothing: inkMode, srgb: srgbBlend, pages: pages, resets: textSystem.glyphAtlas.resets, draws: draws
+                            source: .init(shaped, spans: resolvedText.spans), origin: restOrigin, bounds: runBounds,
+                            margin: margin, lead: lead, ltrUnindented: ltrUnindented, complete: complete,
+                            ink: runInk, opacity: localOpacity, baseline: shaped.lineBaselinesPx.first, scale: scale,
+                            smoothing: inkMode, srgb: srgbBlend, pages: pages, resets: emitResets, draws: draws
                         )
                     }
                 }

@@ -717,4 +717,96 @@ struct HoverRuntimeParityTests {
         #expect(lit("rb") == 0.0 && lit("ra") == 1.0, "only the winning face's row is shadowed")
         #expect(lit("fa") == 1.0 && lit("fb") == 1.0, "both faces hold the pointer and light")
     }
+
+    @Test("dropping hover, group, and press capabilities resets tracks and unpins active tracks (64e388254)")
+    func droppingHoverGroupAndPressCapabilitiesResetsTracksAndUnpinsActiveTracks() throws {
+        struct S {
+            var interactive: Bool
+            var showExit: Bool
+        }
+        let view: (S, inout Cx<S>) -> El<S> = { s, _ in
+            var tab: El<S> = el().key("tab").size(80.0, 28.0)
+            var badge: El<S> = el().key("badge").size(20.0, 20.0)
+            if s.interactive {
+                let inst = Anim<Float>.instant
+                badge = badge.groupOpacity(0.0, 1.0).groupMotion(inst, inst)
+                tab = tab
+                    .hoverGroup()
+                    .hover(Color.white.alpha(0.2))
+                    .press(Color.white.alpha(0.4))
+                    .pressScale(0.92)
+                    .pressOffset(2.0, 3.0)
+                    .pressMotion(inst, inst)
+                    .onClick { _ in }
+            }
+            var root: El<S> = col().w(200.0).h(140.0).child(tab.child(badge))
+            if s.showExit {
+                root = root.child(
+                    el().key("exiting-btn")
+                        .size(80.0, 28.0)
+                        .hover(Color.white.alpha(0.3))
+                        .transition(.opacity)
+                )
+            }
+            return root
+        }
+
+        let rt = Runtime(state: S(interactive: true, showExit: false), viewport: Vec2(200, 140), pixelScale: 1.0, systemDark: true, view: view)
+        var t = 1.0 / 60.0
+        _ = rt.frame(at: t)
+
+        let tabEl = try #require(rt.elements().first { $0.key == "tab" })
+        let tp = Vec2(tabEl.rect[0] + tabEl.rect[2] * 0.5, tabEl.rect[1] + tabEl.rect[3] * 0.5)
+        t += 1.0 / 60.0
+        rt.pointerMove(to: tp, at: t)
+        rt.pointerDown(at: tp, at: t)
+        _ = rt.frame(at: t)
+
+        let tabId = try #require(rt.flatNodes.first { $0.key == "tab" }).nodeId
+        let badgeId = try #require(rt.flatNodes.first { $0.key == "badge" }).nodeId
+        #expect(rt.liveStore.get(Runtime<S>.hoverTrackId(tabId), Runtime<S>.hoverProp) == 1.0)
+        #expect(rt.scene.get(badgeId, Props.GROUP_LIT) == 1.0)
+        #expect(rt.liveStore.get(Runtime<S>.pressTrackId(tabId), Runtime<S>.pressProp) == 1.0)
+        #expect(rt.scene.get(tabId, Props.PRESS_SCALE) == 0.92)
+        #expect(rt.scene.get(tabId, Props.PRESS_OX) == 2.0)
+        #expect(rt.scene.get(tabId, Props.PRESS_OY) == 3.0)
+        #expect(!rt.hoverHold.activeTracksEmpty)
+
+        // Live nodes drop all hover/group/press capabilities while tracks are non-rest:
+        // every track snaps to rest and activeTracks drains to empty.
+        t += 1.0 / 60.0
+        rt.update(at: t) { s, _ in s.interactive = false }
+        rt.pointerUp(at: tp, at: t)
+        _ = rt.frame(at: t)
+
+        #expect(rt.liveStore.get(Runtime<S>.hoverTrackId(tabId), Runtime<S>.hoverProp) == 0.0, "dropped hover resets hover track")
+        #expect(rt.scene.get(badgeId, Props.GROUP_LIT) == 0.0, "dropped groupMotion resets GROUP_LIT")
+        #expect(rt.liveStore.get(Runtime<S>.pressTrackId(tabId), Runtime<S>.pressProp) == 0.0, "dropped press resets press track")
+        #expect((rt.scene.get(tabId, Props.PRESS_SCALE) ?? 1.0) == 1.0, "dropped pressScale resets PRESS_SCALE")
+        #expect(rt.scene.get(tabId, Props.PRESS_OX) == 0.0, "dropped pressOffset resets PRESS_OX")
+        #expect(rt.scene.get(tabId, Props.PRESS_OY) == 0.0, "dropped pressOffset resets PRESS_OY")
+        #expect(rt.hoverHold.activeTracksEmpty, "activeTracks must not stay pinned after capabilities drop")
+
+        // Exiting hovered element keeps its hover tint while fading out, then unpins activeTracks once pruned.
+        t += 1.0 / 60.0
+        rt.update(at: t) { s, _ in s.showExit = true }
+        _ = rt.frame(at: t)
+        let exitEl = try #require(rt.elements().first { $0.key == "exiting-btn" })
+        let ep = Vec2(exitEl.rect[0] + exitEl.rect[2] * 0.5, exitEl.rect[1] + exitEl.rect[3] * 0.5)
+        t += 1.0 / 60.0
+        rt.pointerMove(to: ep, at: t)
+        _ = rt.frame(at: t)
+        let exitId = try #require(rt.flatNodes.first { $0.key == "exiting-btn" }).nodeId
+        #expect(rt.liveStore.get(Runtime<S>.hoverTrackId(exitId), Runtime<S>.hoverProp) == 1.0)
+
+        t += 1.0 / 60.0
+        rt.update(at: t) { s, _ in s.showExit = false }
+        _ = rt.frame(at: t)
+        #expect(rt.liveStore.get(Runtime<S>.hoverTrackId(exitId), Runtime<S>.hoverProp) == 1.0, "exiting hovered node keeps hover mid-exit")
+        for _ in 0..<40 {
+            t += 1.0 / 60.0
+            _ = rt.frame(at: t)
+        }
+        #expect(rt.hoverHold.activeTracksEmpty, "activeTracks clears once exiting node prunes")
+    }
 }

@@ -838,7 +838,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
             }
             if drawingCovered {
                 _ = coveredDraw.takeDue(at: RuneExecutionContext.hostUptime)
-                runtime.settleAll()
+                runtime.settleReveal()
             }
             let paced = renderer != nil && rune_win_present_paced(window) != 0
             if visible { surfaceMeter.redraw(paced: paced) }

@@ -22,8 +22,22 @@ internal struct HoverHold: Sendable, Equatable {
     }
 
     internal private(set) var hold: Hold = .free
+    /// Nodes with non-rest hover, group-lit, or press tracks (`hover.rs::HoverHold::active_tracks`, `64e388254`).
+    internal var activeTracks: [NodeId] = []
+    /// Set whenever a press capture is held (`capture.rs::PointerState::hold_press`, `64e388254`).
+    internal var hoverDirty: Bool = false
 
     internal init() {}
+
+    /// True when no node holds a non-rest hover, group-lit, or press track (`PointerState::active_tracks_empty`).
+    internal var activeTracksEmpty: Bool { activeTracks.isEmpty }
+
+    /// Records `id` as holding a non-rest interaction track without duplicating entries.
+    internal mutating func trackActive(_ id: NodeId) {
+        if !activeTracks.contains(id) {
+            activeTracks.append(id)
+        }
+    }
 
     /// The last pass held hover.
     internal var held: Bool { hold == .held }
@@ -44,6 +58,11 @@ internal struct HoverHold: Sendable, Equatable {
     /// Layout settled: a released hold may hold again.
     internal mutating func settled() {
         if hold == .released { hold = .free }
+    }
+
+    /// Resets hold state to `.free` while preserving `activeTracks` for retention/pruning.
+    internal mutating func resetHold() {
+        hold = .free
     }
 }
 

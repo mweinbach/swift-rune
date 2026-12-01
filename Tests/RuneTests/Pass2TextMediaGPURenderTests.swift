@@ -370,25 +370,56 @@ struct Pass2TextMediaGPURenderTests {
         }
     }
 
-    @Test("RetainedLabelDraws translationDelta handles whole-pixel X+Y shifts and rejects fractional/unsafe zero-crossing shifts")
+    @Test("RetainedLabelDraws translationDelta handles whole-pixel X+Y shifts and rejects fractional/unsafe/empty translated shifts")
     func retainedLabelDrawsTranslationDelta() {
         let visible = SIMD4<Float>(0, 0, 800, 600)
         let bounds = SIMD4<Float>(20, 30, 120, 50)
+        let sample = RetainedLabelDraws.Draw(
+            instance: RenderInstance(
+                rect: SIMD4(20, 30, 12, 16),
+                radii: .zero,
+                fill: SIMD4(1, 1, 1, 1),
+                border: .zero,
+                params: SIMD4(0, KIND_GLYPH, 0, 1),
+                uv: SIMD4(0, 0, 0.1, 0.1),
+                clip: visible,
+                fade: .zero
+            ),
+            page: 0
+        )
         let delta = RetainedLabelDraws.translationDelta(
+            from: SIMD2(10, 20),
+            to: SIMD2(45, 80),
+            bounds: bounds,
+            draws: [sample],
+            visible: visible
+        )
+        #expect(delta == SIMD2<Float>(35, 60))
+
+        // Empty entries match only at exact recorded origin (`64e388254`).
+        let emptySame = RetainedLabelDraws.translationDelta(
+            from: SIMD2(10, 20),
+            to: SIMD2(10, 20),
+            bounds: bounds,
+            draws: [],
+            visible: visible
+        )
+        #expect(emptySame == SIMD2<Float>(0, 0))
+        let emptyMoved = RetainedLabelDraws.translationDelta(
             from: SIMD2(10, 20),
             to: SIMD2(45, 80),
             bounds: bounds,
             draws: [],
             visible: visible
         )
-        #expect(delta == SIMD2<Float>(35, 60))
+        #expect(emptyMoved == nil)
 
         // Fractional shift rejected.
         let frac = RetainedLabelDraws.translationDelta(
             from: SIMD2(10, 20),
             to: SIMD2(10.5, 20),
             bounds: bounds,
-            draws: [],
+            draws: [sample],
             visible: visible
         )
         #expect(frac == nil)

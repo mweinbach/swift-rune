@@ -12687,6 +12687,13 @@
           "status": "partial"
         },
         {
+          "upstream": "src/window/wake_tests.rs",
+          "swift": [
+            "Tests/RuneTests/UpstreamSync2971WindowPlatformTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
           "upstream": "src/window/warm_frame.rs",
           "swift": [
             "Sources/Rune/Render/WarmMachine.swift"
@@ -20080,6 +20087,13 @@
             "Sources/Rune/PortableText.swift",
             "Sources/Rune/El/ElDisplayResolve.swift",
             "Tests/RuneTests/RichBlockIndentParityTests.swift"
+          ],
+          "status": "ported"
+        },
+        {
+          "upstream": "src/layout/line_break_tests.rs",
+          "swift": [
+            "Tests/RuneTests/UpstreamSync2971SatellitesTests.swift"
           ],
           "status": "ported"
         },

@@ -1,7 +1,7 @@
 import Foundation
 import RuneMotion
 
-/// What a handler asks of a commit's motion (`crates/rune/src/el/tx.rs`).
+/// What a handler asks of a commit's motion (`crates/rune/src/el/tx/commit.rs`).
 public enum TxCommit: String, Sendable, Equatable {
     /// Animate this change; motion an earlier change set going keeps running.
     case animate
@@ -9,8 +9,12 @@ public enum TxCommit: String, Sendable, Equatable {
     case unprompted
     /// Apply this change at once; motion an earlier change set going keeps running.
     case instant
-    /// Apply this change at once and land every running track.
+    /// Apply this change at once and land every running track, pinning stick-to-bottom viewports
+    /// to their end (`Tx.settle` / `Runtime.settleAll`).
     case settle
+    /// Apply this change at once and land every running track without re-pinning scrolled-up
+    /// stick-to-bottom viewports (a window uncovering, unhiding or restoring).
+    case settleKeepScroll
     /// Land every running track, and still animate this change's own layout (`settle` then `animated`).
     case settleAnimated
 
@@ -25,16 +29,26 @@ public enum TxCommit: String, Sendable, Equatable {
 
     /// True when this change's own layout applies at once instead of moving on its spring.
     public var snaps: Bool {
-        self == .unprompted || self == .instant || self == .settle
+        self == .unprompted || self == .instant || self == .settle || self == .settleKeepScroll
     }
 
-    /// True when this change lands every running track (growth, reveals, follow-the-end).
+    /// True when this change lands every running track (growth, reveals and motion).
     public var lands: Bool {
+        self == .settle || self == .settleKeepScroll || self == .settleAnimated
+    }
+
+    /// True when this change also re-pins stick-to-bottom viewports to their end (`Tx.settle` /
+    /// `Runtime.settleAll`). A window reveal settle (`.settleKeepScroll`) lands motion without
+    /// throwing away a reader's scrolled-up position (`17fec8d01`).
+    public var pinsBottom: Bool {
         self == .settle || self == .settleAnimated
     }
 
     public func snap(_ snaps: Bool) -> TxCommit {
-        TxCommit(snaps: snaps, lands: lands)
+        if self == .settleKeepScroll && snaps {
+            return .settleKeepScroll
+        }
+        return TxCommit(snaps: snaps, lands: lands)
     }
 
     internal func withoutInput() -> TxCommit { self == .animate ? .unprompted : instant() }
@@ -47,10 +61,29 @@ public enum TxCommit: String, Sendable, Equatable {
         snap(false)
     }
 
-    /// Two handlers' intents for one commit: either may snap or land it.
+    /// Two handlers' intents for one commit: either may snap, land, or pin stick-to-bottom viewports.
     public func merge(_ other: TxCommit) -> TxCommit {
-        TxCommit(snaps: snaps || other.snaps, lands: lands || other.lands)
+        let s = snaps || other.snaps
+        let l = lands || other.lands
+        let p = pinsBottom || other.pinsBottom
+        switch (s, l, p) {
+        case (false, false, _): return .animate
+        case (true, false, _): return .instant
+        case (true, true, true): return .settle
+        case (true, true, false): return .settleKeepScroll
+        case (false, true, _): return .settleAnimated
+        }
     }
+}
+
+/// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
+/// `stickBottom` viewports (`crates/rune/src/runtime/commit.rs::PendingSettle`, `17fec8d01`).
+public enum PendingSettle: UInt8, Sendable, Equatable {
+    case none = 0
+    /// Window uncover, unhide or restore: land motion without re-pinning scrolled-up viewports.
+    case keepScroll = 1
+    /// Explicit `Runtime.settleAll()`: land motion and pin stick-to-bottom viewports.
+    case pinBottom = 2
 }
 
 /// The motion a change's layout moves on (`Tx.motion` / `Tx.motionCurve`).

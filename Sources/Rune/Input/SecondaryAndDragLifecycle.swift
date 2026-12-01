@@ -321,7 +321,7 @@ extension Runtime {
         releaseHoverHold()
         dismissHelp(at: now)
         if let target = secondaryTarget(at: pos) {
-            inputMachines.secondaryCapture = .held(path: target.path, link: target.linkIndex, left: false)
+            holdSecondaryPress(path: target.path, link: target.linkIndex, left: false)
         } else {
             inputMachines.secondaryCapture = .up
         }

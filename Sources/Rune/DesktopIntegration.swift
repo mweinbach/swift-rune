@@ -5293,7 +5293,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         isFrameless = false
         let settle = !wasFading && !options.animateReveal
         if settle {
-            runtime.markNeedsCommit(settle: true)
+            runtime.settleReveal()
         }
         resumeLiveLocked()
         isDirty = true
@@ -6040,7 +6040,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private func evaluateMetalFrame(at now: Double, settle: Bool, renderer: MetalRenderer, nativeMaterials: Bool)
         -> (frame: RenderFrame, regions: [MotionRect], isAnimating: Bool) {
         lock.withLock {
-            if settle { runtime.markNeedsCommit(settle: true) }
+            if settle { runtime.settleReveal() }
             let polling = didPollForFrame ? wakeDeadline != nil : pollDesktopFrame(at: now)
             didPollForFrame = false
             runtime.nativeMaterials = nativeMaterials
@@ -6057,7 +6057,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         forceSettle: Bool
     ) -> (scene: RefScene, regions: [MotionRect], isAnimating: Bool, srgbBlend: Bool) {
         if forceSettle {
-            runtime.markNeedsCommit(settle: true)
+            runtime.settleReveal()
         }
         let pollAskedNextFrame = pollDesktopFrame(at: now)
 
@@ -6114,7 +6114,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         -> (frame: RenderFrame, regions: [MotionRect], isAnimating: Bool, nextWake: Double?)? {
         lock.withLock {
             guard prewarm || overlayPresence.isDrawing && !overlayPresence.isOccluded else { return nil }
-            if prewarm { runtime.markNeedsCommit(settle: true) }
+            if prewarm { runtime.settleReveal() }
             runtime.setViewport(viewport, pixelScale: scale)
             let polling = pollDesktopFrame(at: now)
             let frame = renderer.frame(runtime, at: now)

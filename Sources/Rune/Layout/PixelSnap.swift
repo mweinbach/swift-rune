@@ -434,6 +434,17 @@ public enum PixelSnap {
         )
     }
 
+    /// Exact unquantized device-pixel edges for subtrees opting out of pixel snapping (`d9adc6b68`).
+    @inline(__always)
+    public static func unquantizedEdgesPx(_ rect: MotionRect, scale: Float) -> SIMD4<Float> {
+        SIMD4<Float>(
+            rect.left * scale,
+            rect.top * scale,
+            rect.right * scale,
+            rect.bottom * scale
+        )
+    }
+
     /// Quantizes device px value onto 1/64 px grid (`(v * 64).round() / 64`).
     @inline(__always)
     public static func grid64(_ v: Float) -> Float {

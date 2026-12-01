@@ -141,7 +141,7 @@ extension Runtime {
     @discardableResult
     public func buildForShow() -> Bool {
         guard fitHeight, viewCommitCount > 0, isStale else { return false }
-        settleAll()
+        settleReveal()
         _ = frame(at: nowClock())
         return true
     }

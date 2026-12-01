@@ -56,6 +56,9 @@ internal enum PropTraceName {
         case Int(Props.GROUP_REST.id.rawValue): return "group-rest"
         case 80..<96: return "radial-color"
         case Int(Props.PRESS_SCALE.id.rawValue): return "press-scale"
+        case Int(Props.GROUP_LIT.id.rawValue): return "group-lit"
+        case Int(Props.PRESS_OX.id.rawValue): return "press-ox"
+        case Int(Props.PRESS_OY.id.rawValue): return "press-oy"
         case 120..<128: return "shadow-color"
         default: return "custom"
         }

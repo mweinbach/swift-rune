@@ -16,6 +16,8 @@ public protocol CoveredWindowRuntime: AnyObject {
     func setLiveVisible(_ visible: Bool, at now: Double?)
     /// `Runtime::settle_all`.
     func settleAll()
+    /// `Runtime::settle_reveal`.
+    func settleReveal()
     /// `Runtime::cancel_timer_frame`.
     func cancelTimerFrame()
     /// `Runtime::stale`.
@@ -67,7 +69,7 @@ public struct CoveredWindowDriver: Equatable, Sendable {
             return .rest
         }
         if was {
-            runtime.settleAll()
+            runtime.settleReveal()
             return .redraw
         }
         return runtime.isStale ? .redraw : .none

@@ -1162,3 +1162,97 @@ public final class MetalRenderer {
     """
 }
 #endif
+
+// MARK: - Loop Pixel Check Damage Lock Coordination (`crates/rune/src/render/pixel_check.rs`, `419e0c3a5`)
+
+/// Coordinates `RUNE_LOOP_CHECK=2` scratch readback targets around a renderer's damage lock.
+///
+/// Mirrors `Renderer::pixel_check_arm` (`419e0c3a5`): resolving waits on GPU completion and
+/// creating/dropping readback targets allocates or retires GPU textures, so none of those
+/// operations ever execute while holding the damage lock.
+public final class PixelCheckArmCoordinator<Check: AnyObject>: @unchecked Sendable {
+    public struct Spec: Equatable, Sendable {
+        public var width: UInt32
+        public var height: UInt32
+        public var format: UInt32
+
+        public init(width: UInt32, height: UInt32, format: UInt32) {
+            self.width = width
+            self.height = height
+            self.format = format
+        }
+    }
+
+    private struct DamageState {
+        var pixel: (check: Check, spec: Spec)? = nil
+        var looped: Bool = false
+    }
+
+    private let damageLock = NSLock()
+    private var state = DamageState()
+
+    public init() {}
+
+    /// True if the damage lock can be acquired immediately without blocking (for concurrency verification).
+    internal func tryAcquireDamageLockForTesting() -> Bool {
+        guard damageLock.try() else { return false }
+        damageLock.unlock()
+        return true
+    }
+
+    /// Snapshot of whether the current damage cycle was marked `looped`.
+    public var isLooped: Bool {
+        damageLock.lock()
+        defer { damageLock.unlock() }
+        return state.looped
+    }
+
+    /// Currently installed pixel-check spec, if any.
+    public var installedSpec: Spec? {
+        damageLock.lock()
+        defer { damageLock.unlock() }
+        return state.pixel?.spec
+    }
+
+    /// Arms a loop-only pixel check for `spec`, resolving any previous check and allocating a
+    /// matching target outside `damageLock` (`render/pixel_check.rs::pixel_check_arm`, `419e0c3a5`).
+    public func arm(
+        spec: Spec,
+        resolve: (Check) -> Void,
+        create: (Spec) -> Check,
+        dispose: ((Check) -> Void)? = nil
+    ) {
+        // Resolving waits on the GPU and creating/dropping allocates or retires textures:
+        // never hold `damageLock` across those steps.
+        damageLock.lock()
+        var current = state.pixel
+        state.pixel = nil
+        damageLock.unlock()
+
+        if let existing = current {
+            resolve(existing.check)
+        }
+        if current?.spec != spec {
+            if let old = current {
+                current = nil
+                dispose?(old.check)
+            }
+            current = (create(spec), spec)
+        }
+
+        let stale: Check?
+        damageLock.lock()
+        state.looped = true
+        if state.pixel?.spec != spec, let fresh = current {
+            stale = state.pixel?.check
+            state.pixel = fresh
+        } else {
+            stale = current?.check
+        }
+        damageLock.unlock()
+
+        if let stale {
+            dispose?(stale)
+        }
+    }
+}

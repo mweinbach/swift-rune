@@ -193,6 +193,34 @@ public enum LayerPlannerConstants {
     public static let bpp: UInt64 = 8
     public static let spareBytes: UInt64 = UInt64(LayerPoolLimits.spareBudgetBytes)
 
+    private static let overLimitLogLock = NSLock()
+    nonisolated(unsafe) private static var loggedOverLimitFallback = false
+    nonisolated(unsafe) private static var overLimitLogSink: ((String) -> Void)? = nil
+
+    /// Logs the over-limit inline layer fallback once per process (`render/layers/plan.rs`, `419e0c3a5`).
+    internal static func logOverLimitInlineFallbackOnce(bucket: SIMD2<UInt32>, maxTarget: UInt32) {
+        let sink: ((String) -> Void)?
+        overLimitLogLock.lock()
+        let first = !loggedOverLimitFallback
+        if first { loggedOverLimitFallback = true }
+        sink = overLimitLogSink
+        overLimitLogLock.unlock()
+        guard first else { return }
+        let msg = "rune: layer target \(bucket.x)x\(bucket.y) exceeds device max_texture_dimension_2d (\(maxTarget)); drawing inline without layer isolation"
+        if let sink {
+            sink(msg)
+        } else {
+            fputs("\(msg)\n", stderr)
+        }
+    }
+
+    internal static func resetOverLimitFallbackLogForTesting(sink: ((String) -> Void)? = nil) {
+        overLimitLogLock.lock()
+        loggedOverLimitFallback = false
+        overLimitLogSink = sink
+        overLimitLogLock.unlock()
+    }
+
     public static func rectOf(_ edges: SIMD4<Float>) -> SIMD4<Float> {
         SIMD4<Float>(edges.x, edges.y, max(0.0, edges.z - edges.x), max(0.0, edges.w - edges.y))
     }
@@ -500,7 +528,8 @@ public struct LayerPlanner: @unchecked Sendable {
                 continue
             }
             if b.bucket.x > maxTarget || b.bucket.y > maxTarget {
-                // No texture that size can be made: drawn unisolated beats failing the frame (`b5d991dda`).
+                // No texture that size can be made: drawn unisolated beats failing the frame (`b5d991dda`, `419e0c3a5`).
+                LayerPlannerConstants.logOverLimitInlineFallbackOnce(bucket: b.bucket, maxTarget: maxTarget)
                 dispositions[index] = .inline
                 parkSlot(index, pools: pools)
                 continue

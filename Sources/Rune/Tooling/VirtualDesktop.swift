@@ -1199,7 +1199,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     @discardableResult
     public func show() -> Bool {
         guard life.show() else { return false }
-        runtime.markNeedsCommit(settle: true)
+        runtime.settleReveal()
         return true
     }
 

@@ -537,10 +537,12 @@ struct PixelSnapParityTests {
             let snScene = snapped.frame(at: t)
             let a = edges(fills(snScene))
             let b = edges(fills(exScene))
+            // Snapped mode still quantizes `Presented.rect` and `rExact` on the 1/64 px grid before
+            // and after scaling (`(1 + zoom) / 128 < 1/32`), while `pixelSnap(false)` is unquantized (`d9adc6b68`).
             if (8...30).contains(k) {
-                #expect(zip(a, b).allSatisfy { abs($0 - $1) < 1.0 / 64.0 })
+                #expect(zip(a, b).allSatisfy { abs($0 - $1) < 1.0 / 32.0 })
             }
-            #expect(zip(a, b).allSatisfy { abs($0 - $1) <= 0.5 + 1.0 / 64.0 })
+            #expect(zip(a, b).allSatisfy { abs($0 - $1) <= 0.5 + 1.0 / 32.0 })
             frames.append((a, asks))
         }
         let end = frames.last!
@@ -1477,5 +1479,237 @@ struct PixelSnapParityTests {
         let firstX = snappingFrames.first![0]
         let lastX = snappingFrames.last![0]
         #expect(lastX > firstX, "expected motionSnaps box to advance while stepping whole pixels: \(firstX) -> \(lastX)")
+    }
+
+    @Test("pixel_snap_false_emits_exact_unquantized_box_pixels_and_shape_coords (d9adc6b68)",
+          arguments: [false, true])
+    func pixelSnapFalseEmitsExactUnquantizedBoxPixelsAndShapeCoords(native: Bool) throws {
+        struct St {
+            var snap: Bool
+            var boxRect: Live<MotionRect>
+            var sqImgRect: Live<MotionRect>
+            var wideImgRect: Live<MotionRect>
+            var shapeRect: Live<MotionRect>
+            var sqPx: Pixels
+            var widePx: Pixels
+        }
+
+        let tri: [[Float]] = [[1.13, 2.37], [20.41, 3.89], [10.17, 18.63]]
+        let seg: [[Float]] = [[0.73, 1.19], [15.43, 9.81]]
+        let srect: [Float] = [2.17, 3.29, 11.41, 7.63]
+
+        func view(_ st: St, _: inout Cx<St>) -> El<St> {
+            let shape = Shape()
+                .fill(tri, color: .white)
+                .stroke(seg, width: 1.5, color: .white)
+                .rect(srect, color: .white)
+            return El<St>().size(200, 200).pixelSnap(st.snap)
+                .child(el().key("box").absolute(x: 0, y: 0).size(48, 48).liveRect(st.boxRect.binding).bg(.white))
+                .child(
+                    el().key("sq_img")
+                        .absolute(x: 0, y: 0)
+                        .size(48, 48)
+                        .liveRect(st.sqImgRect.binding)
+                        .pixelsFit(st.sqPx, .fit)
+                )
+                .child(
+                    el().key("wide_img")
+                        .absolute(x: 0, y: 0)
+                        .size(48, 48)
+                        .liveRect(st.wideImgRect.binding)
+                        .pixelsFit(st.widePx, .fit)
+                )
+                .child(canvas(shape).key("shape").absolute(x: 0, y: 0).size(48, 48).liveRect(st.shapeRect.binding))
+        }
+
+        let base: [Float] = [12.3456, 4.7891, 48.0049, 48.0049]
+        let baseRect = MotionRect.fromXYWH(base[0], base[1], base[2], base[3])
+        func near(_ a: Float, _ b: Float, _ label: String) {
+            #expect(abs(a - b) < 1e-4, "\(label): got \(a), expected \(b) (diff \(abs(a - b)))")
+        }
+
+        for scale: Float in [1.0, 1.25, 1.5, 2.0] {
+            let sqPx = Pixels()
+            sqPx.set(width: 64, height: 64, rgba: [UInt8](repeating: 255, count: 64 * 64 * 4))
+            let widePx = Pixels()
+            widePx.set(width: 100, height: 50, rgba: [UInt8](repeating: 255, count: 100 * 50 * 4))
+
+            let rt = Runtime(
+                state: St(
+                    snap: false,
+                    boxRect: Live(baseRect),
+                    sqImgRect: Live(baseRect),
+                    wideImgRect: Live(baseRect),
+                    shapeRect: Live(baseRect),
+                    sqPx: sqPx,
+                    widePx: widePx
+                ),
+                viewport: Vec2(200, 200),
+                pixelScale: scale,
+                view: view
+            )
+
+            func sample(at t: Double) -> (rects: [SIMD4<Float>], imgs: [SIMD4<Float>], tris: [(SIMD4<Float>, SIMD4<Float>)], segs: [SIMD4<Float>]) {
+                if native {
+                    let inst = rt.renderFrame(at: t).instances
+                    return (
+                        rects: inst.filter { $0.params.y == KIND_RECT && $0.fill.w > 0 }.map(\.rect),
+                        imgs: inst.filter { $0.params.y == KIND_IMAGE }.map(\.rect),
+                        tris: inst.filter { $0.params.y == KIND_TRIANGLE }.map { ($0.radii, $0.uv) },
+                        segs: inst.filter { $0.params.y == KIND_SEGMENT }.map(\.radii)
+                    )
+                } else {
+                    let prim = rt.frame(at: t).primitives
+                    return (
+                        rects: prim.filter { $0.kind == .roundedRect && $0.fill.w > 0 }.map(\.rect),
+                        imgs: prim.filter { $0.kind == .image }.map(\.rect),
+                        tris: prim.filter { $0.kind == .triangle }.map { ($0.uv, SIMD4<Float>($0.fadeOrigin.x, $0.fadeOrigin.y, 0, 0)) },
+                        segs: prim.filter { $0.kind == .segment }.map(\.uv)
+                    )
+                }
+            }
+
+            let s0 = sample(at: 0.0)
+            #expect(s0.rects.count == 2, "scale \(scale) native=\(native): box fill + shape Op::Rect")
+            #expect(s0.imgs.count == 2, "scale \(scale) native=\(native): square + wide Pixels")
+            #expect(s0.tris.count == 1, "scale \(scale) native=\(native): shape triangle")
+            #expect(s0.segs.count == 1, "scale \(scale) native=\(native): shape stroke segment")
+
+            // 1. Box KIND_RECT matches exact coord * scale.
+            for k in 0..<4 {
+                near(s0.rects[0][k], base[k] * scale, "scale \(scale) native=\(native) box rect[\(k)]")
+            }
+            // 2. Shape Op::Rect matches exact (base + local) * scale.
+            let wantSRect: [Float] = [
+                (base[0] + srect[0]) * scale,
+                (base[1] + srect[1]) * scale,
+                srect[2] * scale,
+                srect[3] * scale,
+            ]
+            for k in 0..<4 {
+                near(s0.rects[1][k], wantSRect[k], "scale \(scale) native=\(native) shape Op::Rect[\(k)]")
+            }
+            // 3. Square and non-square Pixels (SurfaceFit.fit) emit exact fractional rects.
+            for k in 0..<4 {
+                near(s0.imgs[0][k], base[k] * scale, "scale \(scale) native=\(native) square Pixels[\(k)]")
+            }
+            let wideH = base[2] * scale * 0.5
+            let wantWide: [Float] = [
+                base[0] * scale,
+                base[1] * scale + (base[3] * scale - wideH) * 0.5,
+                base[2] * scale,
+                wideH,
+            ]
+            for k in 0..<4 {
+                near(s0.imgs[1][k], wantWide[k], "scale \(scale) native=\(native) wide Pixels[\(k)]")
+            }
+            // 4. Shape triangle vertices are exact.
+            let t0 = s0.tris[0]
+            let gotVerts: [[Float]] = [[t0.0.x, t0.0.y], [t0.0.z, t0.0.w], [t0.1.x, t0.1.y]]
+            for (vi, p) in tri.enumerated() {
+                near(gotVerts[vi][0], (base[0] + p[0]) * scale, "scale \(scale) native=\(native) tri v\(vi).x")
+                near(gotVerts[vi][1], (base[1] + p[1]) * scale, "scale \(scale) native=\(native) tri v\(vi).y")
+            }
+            // 5. Shape stroke endpoints are exact.
+            let seg0 = s0.segs[0]
+            near(seg0.x, (base[0] + seg[0][0]) * scale, "scale \(scale) native=\(native) seg a.x")
+            near(seg0.y, (base[1] + seg[0][1]) * scale, "scale \(scale) native=\(native) seg a.y")
+            near(seg0.z, (base[0] + seg[1][0]) * scale, "scale \(scale) native=\(native) seg b.x")
+            near(seg0.w, (base[1] + seg[1][1]) * scale, "scale \(scale) native=\(native) seg b.y")
+
+            // 6. Sweep sub-quantum increments (+0.0037 pt < 1/64 px at 1x/1.5x): zero stair-stepping.
+            let step: Float = 0.0037
+            var prevBoxX = s0.rects[0].x
+            var prevImgX = s0.imgs[0].x
+            var prevTriX = gotVerts[0][0]
+            var time = 0.0
+            for frameIdx in 1...16 {
+                let cur = MotionRect.fromXYWH(
+                    base[0] + step * Float(frameIdx),
+                    base[1] + step * Float(frameIdx),
+                    base[2] + step * Float(frameIdx),
+                    base[3] + step * Float(frameIdx)
+                )
+                _ = rt.state.boxRect.set(cur)
+                _ = rt.state.sqImgRect.set(cur)
+                _ = rt.state.wideImgRect.set(cur)
+                _ = rt.state.shapeRect.set(cur)
+                time += 1.0 / 120.0
+                let sf = sample(at: time)
+                let bx = try #require(sf.rects.first).x
+                let ix = try #require(sf.imgs.first).x
+                let tx = try #require(sf.tris.first).0.x
+                near(bx - prevBoxX, step * scale, "scale \(scale) native=\(native) frame \(frameIdx) box step")
+                near(ix - prevImgX, step * scale, "scale \(scale) native=\(native) frame \(frameIdx) img step")
+                near(tx - prevTriX, step * scale, "scale \(scale) native=\(native) frame \(frameIdx) tri step")
+                (prevBoxX, prevImgX, prevTriX) = (bx, ix, tx)
+            }
+        }
+    }
+
+    @Test("pixel_snap_true_preserves_default_snapping_for_box_pixels_and_shape (d9adc6b68)",
+          arguments: [false, true])
+    func pixelSnapTruePreservesDefaultSnappingForBoxPixelsAndShape(native: Bool) throws {
+        struct St {
+            var rect: Live<MotionRect>
+            var px: Pixels
+        }
+
+        let tri: [[Float]] = [[1.13, 2.37], [20.41, 3.89], [10.17, 18.63]]
+
+        func view(_ st: St, _: inout Cx<St>) -> El<St> {
+            let shape = Shape()
+                .fill(tri, color: .white)
+                .rect([2.17, 3.29, 11.41, 7.63], color: .white)
+            return El<St>().size(200, 200)
+                .child(el().key("box").absolute(x: 0, y: 0).size(48, 48).liveRect(st.rect.binding).bg(.white))
+                .child(
+                    el().key("img")
+                        .absolute(x: 0, y: 0)
+                        .size(48, 48)
+                        .liveRect(st.rect.binding)
+                        .pixelsFit(st.px, .fit)
+                )
+                .child(canvas(shape).key("shape").absolute(x: 0, y: 0).size(48, 48).liveRect(st.rect.binding))
+        }
+
+        let frac = MotionRect.fromXYWH(10.13, 20.37, 48.0049, 48.0049)
+        for scale: Float in [1.0, 1.5, 2.0] {
+            let px = Pixels()
+            px.set(width: 100, height: 50, rgba: [UInt8](repeating: 255, count: 100 * 50 * 4))
+            let rt = Runtime(
+                state: St(rect: Live(frac), px: px),
+                viewport: Vec2(200, 200),
+                pixelScale: scale,
+                view: view
+            )
+
+            let rects: [SIMD4<Float>]
+            let img: SIMD4<Float>
+            let triCoords: [Float]
+            if native {
+                let inst = rt.renderFrame(at: 0.0).instances
+                rects = inst.filter { $0.params.y == KIND_RECT && $0.fill.w > 0 }.map(\.rect)
+                img = try #require(inst.first { $0.params.y == KIND_IMAGE }).rect
+                let t = try #require(inst.first { $0.params.y == KIND_TRIANGLE })
+                triCoords = [t.radii.x, t.radii.y, t.radii.z, t.radii.w, t.uv.x, t.uv.y]
+            } else {
+                let prim = rt.frame(at: 0.0).primitives
+                rects = prim.filter { $0.kind == .roundedRect && $0.fill.w > 0 }.map(\.rect)
+                img = try #require(prim.first { $0.kind == .image }).rect
+                let t = try #require(prim.first { $0.kind == .triangle })
+                triCoords = [t.uv.x, t.uv.y, t.uv.z, t.uv.w, t.fadeOrigin.x, t.fadeOrigin.y]
+            }
+
+            #expect(rects.count == 2)
+            for k in 0..<4 {
+                #expect(whole(rects[0][k]), "scale \(scale) native=\(native): box not snapped: \(rects[0])")
+                #expect(whole(rects[1][k]), "scale \(scale) native=\(native): shape Op::Rect not snapped: \(rects[1])")
+                #expect(whole(img[k]), "scale \(scale) native=\(native): Pixels not snapped: \(img)")
+            }
+            for v in triCoords {
+                #expect(v == (v * 64.0).rounded() / 64.0, "scale \(scale) native=\(native): triangle vertex not 1/64-quantized: \(v)")
+            }
+        }
     }
 }

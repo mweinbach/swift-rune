@@ -158,4 +158,7 @@ public enum Props {
     public static let ICON_TURN = Prop<Float>(id: PropId(22), propClass: .rotation, name: "iconTurn")
     public static let GROUP_REST = Prop<Float>(id: PropId(94), propClass: .opacity, name: "groupRest")
     public static let PRESS_SCALE = Prop<Float>(id: PropId(96), propClass: .scale, name: "pressScale")
+    public static let GROUP_LIT = Prop<Float>(id: PropId(97), propClass: .opacity, name: "groupLit")
+    public static let PRESS_OX = Prop<Float>(id: PropId(98), propClass: .spatial, name: "pressOx")
+    public static let PRESS_OY = Prop<Float>(id: PropId(99), propClass: .spatial, name: "pressOy")
 }

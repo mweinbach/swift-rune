@@ -2489,6 +2489,10 @@ public struct Scene: Sendable {
                         }
                     } else if !cut && !store.reducedMotion, let sp = spec.styleSpring {
                         animate(spec.id, Props.SCALE, to: spec.scale, anim: Anim(curve: Curve.from(sp)))
+                    } else if !cut && !store.reducedMotion,
+                              store.isAnimating(spec.id, Props.SCALE),
+                              store.target(spec.id, Props.SCALE) == spec.scale {
+                        // Keep an in-flight scale spring when an instant or reused commit targets the same scale (`64e388254`).
                     } else {
                         set(spec.id, Props.SCALE, spec.scale)
                     }

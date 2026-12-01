@@ -12,7 +12,7 @@ struct LayoutObserverTraits {
         case inputPills, groupOpacity, matchedFlight, heldLandingWidth, growthStack, filterContainer
         case shadow, childExit, rideTrailing, timeScale, wordReveal, extraCommitColor
         case pictureAspect, secureOrEditable, kitHoverDelay, scrollViewport, isolatedOrTransition
-        case pressColor, pressScale
+        case pressColor, pressScale, groupMotion, pressOffset
     }
 
     private(set) var bits: UInt64 = 0
@@ -46,10 +46,12 @@ struct LayoutObserverTraits {
         if el.isModal || el.focusReturnKey != nil { add(.focusReturn) }
         if el.focusGroup && el.isFocusFollowsSelection { add(.focusFollowsSelection) }
         if el.autofocus { add(.autofocus) }
-        if (el.hoverBg?.a ?? 0) > 0 || el.isHoverGroup || el.hoverGroupShare != nil { add(.hoverTrack) }
+        if (el.hoverBg?.a ?? 0) > 0 || el._cold?.hoverFill != nil || el._cold?.hoverBorder != nil || el.isHoverGroup || el.hoverGroupShare != nil { add(.hoverTrack) }
         if el.isHoverAlone || el.hoverGroupShare != nil { add(.hoverGroup) }
-        if el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 { add(.pressColor) }
+        if el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 || el._cold?.pressFill != nil || el._cold?.pressBorder != nil { add(.pressColor) }
         if el.pressScaleFactor != nil { add(.pressScale) }
+        if el._cold?.groupMotionAnims != nil { add(.groupMotion) }
+        if el._cold?.pressOffset != nil { add(.pressOffset) }
         if el.hoverWithinSpec != nil || el.hoverMotionSpec != nil { add(.hoverCurve) }
         if scrolls && el.layout.scrollAxes.contains(.vertical) {
             if el.scrollAnchorEnabled { add(.scrollAnchor) }
@@ -119,6 +121,8 @@ extension Runtime.LayoutObservers {
             case .hoverTrack: hoverTracks.append(i)
             case .pressColor: pressColors.append(i)
             case .pressScale: pressScales.append(i)
+            case .groupMotion: groupMotions.append(i)
+            case .pressOffset: pressOffsets.append(i)
             case .hoverGroup: hoverGroups.append(i)
             case .hoverChange: hoverChanges.append(i)
             case .kitHoverDelay: kitHoverDelays.append(i)

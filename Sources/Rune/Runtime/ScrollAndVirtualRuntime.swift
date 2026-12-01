@@ -152,7 +152,7 @@ extension Runtime {
     }
 
     internal struct VirtualExpansionContext {
-        var lands = false
+        var pinBottom = false
         var listMeta: [VirtualListMeta] = []
         var anyVirtualList: Bool = false
         var keyDiagnostics: [DuplicateKeyWarning] = []
@@ -338,11 +338,11 @@ extension Runtime {
         memoEnvHash: UInt64 = MemoScope.activeEnvHash,
         memoPass: UInt64 = 0,
         isReorderPermitted: Bool = true,
-        lands: Bool = false,
+        pinBottom: Bool = false,
         bypassBudget: Bool = false,
         forceAll: Bool = false
     ) -> (root: El<State>, context: VirtualExpansionContext) {
-        var ctx = VirtualExpansionContext(lands: lands)
+        var ctx = VirtualExpansionContext(pinBottom: pinBottom)
         activeVirtualPaths.removeAll(keepingCapacity: true)
         guard treeContainsVirtual(rootEl) else {
             return (rootEl, ctx)
@@ -603,7 +603,7 @@ extension Runtime {
             vpH = max(1, scrollEstHeight ?? viewport.y)
         }
         let isFirstMount = (scrollOffsets[vpPath] == nil && !wasPinnedToBottom.contains(vpPath))
-        let stickyPin = nextStickBottom && (ctx.lands || isFirstMount || wasPinnedToBottom.contains(vpPath))
+        let stickyPin = nextStickBottom && (ctx.pinBottom || isFirstMount || wasPinnedToBottom.contains(vpPath))
 
         let hasPendingRevealForViewport = pendingScrollReveals.contains { req in
             Self.inScrollRevealScope(req.scope, path: path)
@@ -2084,7 +2084,7 @@ extension Runtime {
         expandedRoot: El<State>,
         solvedRoot: LayoutEngine.ResultNode,
         expansion: VirtualExpansionContext,
-        lands: Bool
+        pinBottom: Bool
     ) -> Bool {
         guard expansion.anyVirtualList, !expansion.listMeta.isEmpty else { return false }
         var mountedByPath: [String: RuntimeVirtualListState.VirtualMountedSnapshot] = [:]
@@ -2145,7 +2145,7 @@ extension Runtime {
             guard count > 0 else { continue }
             let (prefix, total) = vState.computeOffsets(estimated: meta.estimate)
             let topOffset = max(0, (listWorldY[meta.listPath] ?? sInfo.y) - sInfo.y)
-            let pinned = (lands && meta.stickBottom) || wasPinnedToBottom.contains(meta.scrollPath)
+            let pinned = (pinBottom && meta.stickBottom) || wasPinnedToBottom.contains(meta.scrollPath)
             let destination = pendingVirtualReveal(places: vState.rowPlaces, list: meta.listPath)
             var rawOff = scrollOffsets[meta.scrollPath]?.y ?? 0
             if destination == nil, !pinned,

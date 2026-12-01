@@ -1013,8 +1013,8 @@ public final class Runtime<State> {
     internal var hoveredCallbackPaths: [String] = []
     private var pendingPaintHovers: [(path: String?, priorSentKeys: Int)] = []
     public internal(set) var pressedPath: String? = nil
-    private var activatedOnPointerDown = false
-    private var pressedByTouch = false
+    internal var activatedOnPointerDown = false
+    internal var pressedByTouch = false
     public internal(set) var pressedKey: String? = nil
     /// Button of the held press (`capture::Held::button`). Single store shared with the Slice 4
     /// input machines (`inputMachines.pressedButton`) so both pointer paths agree.
@@ -1410,7 +1410,11 @@ public final class Runtime<State> {
     }
     internal var cyclePaint = CyclePaint()
     internal var hasOtherPaintDeadline: Bool { nextImageWake != nil || nextVideoWake != nil }
-    internal var explicitSettleRequested: Bool = false
+    internal var pendingSettle: PendingSettle = .none
+    internal var explicitSettleRequested: Bool {
+        get { pendingSettle != .none }
+        set { pendingSettle = newValue ? .pinBottom : .none }
+    }
     private var activeSettleLoops: Bool = false
     internal var hoverCurvesById: [NodeId: (enter: Anim<Float>, exit: Anim<Float>)] = [:]
     internal var lastHoverTargetById: [NodeId: Float] = [:]
@@ -1605,7 +1609,7 @@ public final class Runtime<State> {
     /// Whether a host settle (`settleAll`) already landed ahead of this frame's input
     /// (`frame.rs::settle_before_input`, #1241), so `settled` stays true if the input changed nothing.
     internal var pendingSettledBeforeInput: Bool = false
-    private var activeExplicitSettleCut: Bool = false
+    private var activePendingSettle: PendingSettle = .none
     internal var pendingEventTime: Double? = nil
 
     /// Whether the most recently presented frame included a settling cut (`Runtime::settled`).
@@ -1725,6 +1729,8 @@ public final class Runtime<State> {
         var hoverTracks: [Int] = []
         var pressColors: [Int] = []
         var pressScales: [Int] = []
+        var groupMotions: [Int] = []
+        var pressOffsets: [Int] = []
         var hoverGroups: [Int] = []
         var hoverChanges: [Int] = []
         var kitHoverDelays: [Int] = []
@@ -2935,7 +2941,7 @@ public final class Runtime<State> {
     /// changes (`frame.rs::settle_before_input`, #1241). `commitTree` clears the settle latch as
     /// this commit applies it so nothing is deferred or dropped.
     internal func settleBeforeInputIfNeeded(at now: Double) {
-        guard explicitSettleRequested, commitCount > 0 else { return }
+        guard pendingSettle != .none, commitCount > 0 else { return }
         let follow = pendingCaretFollow
         pendingCaretFollow = false
         let commitAt = min(pendingEventTime ?? now, now)
@@ -2944,8 +2950,15 @@ public final class Runtime<State> {
         forceInitialSettle = false
         hasExternalDirtyCommit = false
         popupNeedsLayout = false
-        pendingCommitKind = .settle
-        // `settle_all` marks the tree dirty too, and this commit carries both `SETTLE | DIRTY`.
+        switch pendingSettle {
+        case .pinBottom:
+            pendingCommitKind = .settle
+        case .keepScroll:
+            pendingCommitKind = pendingCommitKind.merge(.settleKeepScroll)
+        case .none:
+            break
+        }
+        // `settle_all` / `settle_reveal` marks the tree dirty too, and this commit carries both `SETTLE | DIRTY`.
         commitFor(why: CommitWhy.settle | CommitWhy.dirty, at: commitAt, cut: true)
         pendingSettledBeforeInput = true
         // Scroll requests queued before the input resolve under the settle commit rather than
@@ -2997,14 +3010,14 @@ public final class Runtime<State> {
         defer { isCommittingTree = wasCommitting }
         let prevResizeSnap = activeResizeSnap
         let prevExplicitSnap = activeExplicitSnap
-        let prevExplicitSettleCut = activeExplicitSettleCut
+        let prevPendingSettle = activePendingSettle
         activeResizeSnap = resizeSnap
-        activeExplicitSettleCut = explicitSettleRequested
-        explicitSettleRequested = false
+        activePendingSettle = pendingSettle
+        pendingSettle = .none
         defer {
             activeResizeSnap = prevResizeSnap
             activeExplicitSnap = prevExplicitSnap
-            activeExplicitSettleCut = prevExplicitSettleCut
+            activePendingSettle = prevPendingSettle
         }
         let budget = CommitBudget.Commit.start()
         defer { budget.end(why: perfWatch.cause) }
@@ -3014,6 +3027,14 @@ public final class Runtime<State> {
             pendingAskedMotion = false
             let isUnprompted = pendingUnprompted || (motionNeedsCause && !frameCommittedFromInput && !commitAskedMotion)
             pendingUnprompted = false
+            switch activePendingSettle {
+            case .pinBottom:
+                pendingCommitKind = .settle
+            case .keepScroll:
+                pendingCommitKind = pendingCommitKind.merge(.settleKeepScroll)
+            case .none:
+                break
+            }
             let rawCommitKind: TxCommit = isUnprompted ? pendingCommitKind.withoutInput() : pendingCommitKind
             slice2State.activeLiveTail = slice2State.pendingLiveTail
             slice2State.pendingLiveTail = LiveTailRequests()
@@ -3026,10 +3047,10 @@ public final class Runtime<State> {
             if rawCommitKind.snaps && commitCount > 0 {
                 commitWhy |= CommitWhy.instant
             }
-            let explicitSettle = rawCommitKind == .settle
+            let explicitSettle = rawCommitKind == .settle || rawCommitKind == .settleKeepScroll
             let explicitInstant = rawCommitKind == .instant || rawCommitKind == .unprompted
             let commitKind: TxCommit = resizeSnap
-                ? TxCommit(snaps: true, lands: rawCommitKind.lands)
+                ? rawCommitKind.snap(true)
                 : rawCommitKind
             pendingCommitKind = .animate
             let commitMotion = pendingCommitMotion
@@ -3048,7 +3069,7 @@ public final class Runtime<State> {
             }
             defer { currentCommitInstant = false }
             let prevSettleLoops = activeSettleLoops
-            activeSettleLoops = activeExplicitSettleCut || explicitSettle || commitKind.lands || reducedMotion
+            activeSettleLoops = (activePendingSettle != .none) || explicitSettle || commitKind.lands || reducedMotion
             defer { activeSettleLoops = prevSettleLoops }
 
             if commitCut {
@@ -3822,8 +3843,8 @@ public final class Runtime<State> {
                         memoEnvHash: lastViewMemoEnvHash,
                         memoPass: memo.currentPass,
                         isReorderPermitted: isReorderPermitted,
-                        lands: activeExplicitSettleCut || commitKind.lands,
-                        bypassBudget: activeExplicitSettleCut || commitKind.lands || virtualPass > 0,
+                        pinBottom: activePendingSettle == .pinBottom || commitKind.pinsBottom,
+                        bypassBudget: activePendingSettle != .none || commitKind.lands || virtualPass > 0,
                         forceAll: virtualPass >= 8
                     )
                 }
@@ -3885,7 +3906,7 @@ public final class Runtime<State> {
                 expandedRoot: layoutRoot,
                 solvedRoot: solvedRoot,
                 expansion: virtualExpansion,
-                lands: commitKind.lands
+                pinBottom: activePendingSettle == .pinBottom || commitKind.pinsBottom
             )
             // A retained resize has only mounted children. Validate its window after flattening;
             // a moved window must restart from the view's original row source.
@@ -4003,7 +4024,8 @@ public final class Runtime<State> {
             scene.store.hasTracks(for: Props.FRAME)
         func stableForFlatReplay(_ id: NodeId) -> Bool {
             prevMountedIds.contains(id) &&
-                (!checkFrameTracks || !scene.store.isAnimating(id, Props.FRAME))
+                (!checkFrameTracks || !scene.store.isAnimating(id, Props.FRAME)) &&
+                !scene.store.isAnimating(id, Props.SCALE)
         }
         var naturalLaunchTargets: [NodeId: MotionRect] = [:]
         let measureLaunches = !launchedFlightIds.isEmpty || !pendingLaunches.isEmpty
@@ -4325,7 +4347,8 @@ public final class Runtime<State> {
                 var curScroll = scrollOffsets[path] ?? .zero
                 if el.layout.stickBottom {
                     let firstMount = !wasPinnedToBottom.contains(path) && scrollOffsets[path] == nil
-                    let wasAtBottom = activeExplicitSettleCut || commitKind.lands || firstMount ||
+                    let pinsBottom = activePendingSettle == .pinBottom || commitKind.pinsBottom
+                    let wasAtBottom = pinsBottom || firstMount ||
                         wasPinnedToBottom.contains(path) || (oldMax.y - curScroll.y <= 2.0)
                     if wasAtBottom {
                         let jumped = abs(curScroll.y - maxSY) > 0.5 && !firstMount
@@ -5200,7 +5223,7 @@ public final class Runtime<State> {
         cxSettings.lastCommittedCaret = focusedCaret
         let prevMountedIds = nodeIndexById.keys
 
-        let plannedKind: ResizeCommitKind = (settlePass == 0 && !activeExplicitSettleCut && !commitKind.lands)
+        let plannedKind: ResizeCommitKind = (settlePass == 0 && activePendingSettle == .none && !commitKind.lands)
             ? nextCommitKind()
             : .rebuild
 
@@ -5704,7 +5727,7 @@ public final class Runtime<State> {
 
         rebuildHoverCurves(for: pass.nodes)
         if cut || viewCommitCount == 1 {
-            hoverHold = HoverHold()
+            hoverHold.resetHold()
             syncHoverTracks(at: lastScaledAnimNow, cut: true, held: false)
         }
 
@@ -8306,15 +8329,18 @@ public final class Runtime<State> {
         var presentedInhById: [NodeId: PresentedTransform] = [:]
         var nodeScaleMotionById = Dictionary<NodeId, PaintScaleMotion>(minimumCapacity: frameOut.nodes.count)
         var ownLoopOffsetById: [NodeId: Vec2] = [:]
-        var liveMovedById: Set<NodeId> = []
         var liveSpatialSpringingById: Set<NodeId> = []
         var stickyOwnLiveOffsetById: [NodeId: Vec2] = [:]
         var anchorBaseRectById: [NodeId: MotionRect] = [:]
+        var snapDisabledById: Set<NodeId> = []
         var hasZOrder = false
         for p in frameOut.nodes {
             guard let snap = mountedNode(p.id) ?? exitingSnapshots[p.id] else { continue }
             if snap.zOrder != 0 { hasZOrder = true }
-            var baseRect = p.rect
+            let parentSnapDisabled = p.parent.map { snapDisabledById.contains($0) } ?? false
+            let snapDisabled = parentSnapDisabled || !snap.el.isPixelSnapEnabled
+            if snapDisabled { snapDisabledById.insert(p.id) }
+            var baseRect = (snapDisabled ? scene.exactRect(p.id) : nil) ?? p.rect
             if p.isExiting {
                 let gKey = snap.el.foldGlideSpec != nil ? "fold:\(snap.path)" : "growth:\(snap.path)"
                 if let gEntry = growthRows[gKey] {
@@ -8328,7 +8354,6 @@ public final class Runtime<State> {
             var ownSc = p.scale
             var rot = p.rotate
             var ownDelta = Vec2.zero
-            var hasLiveTransform = false
             var hasLiveSpatialSpring = false
             var hasLiveRect = false
 
@@ -8349,7 +8374,6 @@ public final class Runtime<State> {
                 case .scale:
                     if let v = liveStore.get(lnid, Props.SCALE) {
                         ownSc = Vec2(p.scale.x * max(0, v.x), p.scale.y * max(0, v.y))
-                        hasLiveTransform = true
                         if liveStore.isMoving(lnid, Props.SCALE) || isLinearTweenActive(b.source) {
                             hasLiveSpatialSpring = true
                         }
@@ -8358,7 +8382,6 @@ public final class Runtime<State> {
                     if let v = liveStore.get(lnid, Props.OFFSET) {
                         ownDelta.x += v.x
                         ownDelta.y += v.y
-                        hasLiveTransform = true
                         if liveStore.isMoving(lnid, Props.OFFSET) || isLinearTweenActive(b.source) {
                             hasLiveSpatialSpring = true
                         }
@@ -8367,8 +8390,9 @@ public final class Runtime<State> {
                     if let v = liveStore.get(lnid, Props.RECT) {
                         // `El::live_rect` is bound in parent points (`el.rs:359`); offset into
                         // world space by the parent's laid-out origin.
-                        let parentOrigin = p.parent.flatMap { nodeByFrameId[$0]?.rect.origin }
-                            ?? snap.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].targetRect.origin : nil }
+                        let parentOrigin = p.parent.flatMap {
+                            (snapDisabled ? scene.exactRect($0)?.origin : nil) ?? nodeByFrameId[$0]?.rect.origin
+                        } ?? snap.parentIndex.flatMap { flatNodes.indices.contains($0) ? flatNodes[$0].targetRect.origin : nil }
                             ?? .zero
                         baseRect = MotionRect(
                             left: parentOrigin.x + v.left,
@@ -8376,7 +8400,6 @@ public final class Runtime<State> {
                             right: parentOrigin.x + v.right,
                             bottom: parentOrigin.y + v.bottom
                         )
-                        hasLiveTransform = true
                         hasLiveRect = true
                         if liveStore.isMoving(lnid, Props.RECT) || isLinearTweenActive(b.source) {
                             hasLiveSpatialSpring = true
@@ -8452,7 +8475,6 @@ public final class Runtime<State> {
             if ownDelta != .zero {
                 stickyOwnLiveOffsetById[p.id] = Vec2(ownDelta.x * pinh.scale.x, ownDelta.y * pinh.scale.y)
             }
-            if hasLiveTransform { liveMovedById.insert(p.id) }
             if hasLiveSpatialSpring { liveSpatialSpringingById.insert(p.id) }
             ownById[p.id] = OwnPaintPresentation(rect: baseRect.offsetBy(ownDelta), scale: ownSc,
                                                   opacity: op.clamped(to: 0...1),
@@ -8717,17 +8739,20 @@ public final class Runtime<State> {
                 scaledRawRect = rawRect
             }
 
-            // Land sub-1/32 px size residuals before snapping edges (`build.rs:396`).
-            if abs(rawScaleVec.x - 1.0) <= 1e-5 {
-                let tw = PixelSnap.snapPx(snap.targetRect.width, scale: pxScale) / pxScale
-                if abs(scaledRawRect.width - tw) * pxScale < 1.0 / 32.0 {
-                    scaledRawRect = MotionRect(left: scaledRawRect.left, top: scaledRawRect.top, right: scaledRawRect.left + tw, bottom: scaledRawRect.bottom)
+            let snapDisabled = inh.snap.off || !el.isPixelSnapEnabled
+            // Land sub-1/32 px size residuals before snapping edges (`build.rs:396`, `d9adc6b68`).
+            if !snapDisabled {
+                if abs(rawScaleVec.x - 1.0) <= 1e-5 {
+                    let tw = PixelSnap.snapPx(snap.targetRect.width, scale: pxScale) / pxScale
+                    if abs(scaledRawRect.width - tw) * pxScale < 1.0 / 32.0 {
+                        scaledRawRect = MotionRect(left: scaledRawRect.left, top: scaledRawRect.top, right: scaledRawRect.left + tw, bottom: scaledRawRect.bottom)
+                    }
                 }
-            }
-            if !p.isExiting && abs(rawScaleVec.y - 1.0) <= 1e-5 {
-                let th = PixelSnap.snapPx(snap.targetRect.height, scale: pxScale) / pxScale
-                if abs(scaledRawRect.height - th) * pxScale < 1.0 / 32.0 {
-                    scaledRawRect = MotionRect(left: scaledRawRect.left, top: scaledRawRect.top, right: scaledRawRect.right, bottom: scaledRawRect.top + th)
+                if !p.isExiting && abs(rawScaleVec.y - 1.0) <= 1e-5 {
+                    let th = PixelSnap.snapPx(snap.targetRect.height, scale: pxScale) / pxScale
+                    if abs(scaledRawRect.height - th) * pxScale < 1.0 / 32.0 {
+                        scaledRawRect = MotionRect(left: scaledRawRect.left, top: scaledRawRect.top, right: scaledRawRect.right, bottom: scaledRawRect.top + th)
+                    }
                 }
             }
             let ownOp = own?.opacity ?? p.opacity
@@ -8811,9 +8836,11 @@ public final class Runtime<State> {
                     rect = MotionRect.fromXYWH(rect.x, rect.y, hairlinePt, rect.height)
                 }
             }
-            let pressVisNow = isNodePressedVisually(path: snap.path, effectiveInert: snap.effectiveInert || p.isExiting)
-            if pressVisNow, let pOff = el._cold?.pressOffset {
-                rect = MotionRect.fromXYWH(rect.x + pOff.x, rect.y + pOff.y, rect.width, rect.height)
+            if el._cold?.pressOffset != nil {
+                let pOff = pressOffsetValue(for: p.id)
+                if pOff != .zero {
+                    rect = MotionRect.fromXYWH(rect.x + pOff.x, rect.y + pOff.y, rect.width, rect.height)
+                }
             }
             stuckShiftsByPath[snap.path] = stickyShift
             presentedRectById[p.id] = rect
@@ -9061,9 +9088,9 @@ public final class Runtime<State> {
             let rawRestRect = snap.targetRect.offsetBy(nodeRestOffset)
 
             let loopSlideMoving = loopRuntime.isSlideActive(id: p.id, nodeTime: scene.store.nodeTime(p.id), reducedMotion: reducedMotion)
-            let nodeMoving = p.isMoving || inh.parentMoving || trailingMoved || liveMovedById.contains(p.id) || loopSlideMoving
-            let rExact = PixelSnap.edgesPx(rect, scale: pxScale)
-            let rawEdgesPx = PixelSnap.edgesPx(rawRect, scale: pxScale)
+            let nodeMoving = p.isMoving || inh.parentMoving || trailingMoved || liveSpatialSpringingById.contains(p.id) || loopSlideMoving
+            let rExact = snapDisabled ? PixelSnap.unquantizedEdgesPx(rect, scale: pxScale) : PixelSnap.edgesPx(rect, scale: pxScale)
+            let rawEdgesPx = snapDisabled ? PixelSnap.unquantizedEdgesPx(rawRect, scale: pxScale) : PixelSnap.edgesPx(rawRect, scale: pxScale)
             let ownStickyDelta = (el.anchor != nil && !snap.isSticky)
                 ? SIMD2<Float>.zero
                 : SIMD2<Float>(stickyShift.x - input.parentStickyShift.x, stickyShift.y - input.parentStickyShift.y)
@@ -9078,7 +9105,7 @@ public final class Runtime<State> {
             boxSnap.scroll(0, by: ownStickyDelta.x)
             boxSnap.scroll(1, by: ownStickyDelta.y)
             let rigidPx = boxSnap.rigid * pxScale
-            let canSnap = !inh.snap.off && el.isPixelSnapEnabled && abs(p.rotate) < 1e-6
+            let canSnap = !snapDisabled && abs(p.rotate) < 1e-6
             let filterMargin = (input.ancestorBlur + blurPt * scaleVec.x) * pxScale * 3.0 + 2.0
             let snaps = canSnap && (el.isolatedLayer || (
                 max(rExact[2], rExact[0]) >= max(visClip.left * pxScale, 0) - filterMargin
@@ -9597,6 +9624,10 @@ public final class Runtime<State> {
                     } else if let px = el.pixelsPayload {
                         if let (region, sz) = placedPixels(px, at: now, visible: surfaceVisible && paintAlphaTotal > 0.001,
                                                        box: devRect, fit: el.pixelsFitMode, place: el.surfacePlace) {
+                            let pixelsAvgScale = (scaleVec.x + scaleVec.y) * 0.5
+                            let pixelsSnapU: Float = (snaps && flightCover == nil)
+                                ? (1.0 - abs(pixelsAvgScale - 1.0) * 32.0).clamped(to: 0.0...1.0)
+                                : 0.0
                             let fitted = Runtime.fittedPixelsGeometry(
                                 box: devRect,
                                 uv: region.edges,
@@ -9604,7 +9635,8 @@ public final class Runtime<State> {
                                 imageHeight: Float(sz.height),
                                 fit: el.pixelsFitMode,
                                 place: el.surfacePlace,
-                                pixelScale: pxScale
+                                pixelScale: pxScale,
+                                snapWeight: pixelsSnapU
                             )
                             let maxR = min(fitted.rect.z, fitted.rect.w) * 0.5
                             let fittedRadii: SIMD4<Float> = el.pixelsFitMode != nil
@@ -9646,7 +9678,7 @@ public final class Runtime<State> {
                         let raster = (flightCover != nil) ? Float(1.0) : nodeScaleMotion.raster(sc: avgScale, rest: inh.stillScale)
                         let zoom = tk / max(1e-4, raster)
                         let rawSide = max(0, min(rawRect.width, rawRect.height)) * pxScale
-                        let snapU: Float = (flightCover == nil && abs(rawSide - rawSide.rounded()) < 1.0 / 512.0)
+                        let snapU: Float = (snaps && flightCover == nil && abs(rawSide - rawSide.rounded()) < 1.0 / 512.0)
                             ? max(0, min(1, 1.0 - abs(avgScale - 1.0) * 32.0))
                             : 0.0
                         let drawn = exactSide + (min(devRect.z, devRect.w) - exactSide) * snapU
@@ -9655,7 +9687,8 @@ public final class Runtime<State> {
                             : max(1, Int((drawn / max(1e-4, zoom)).rounded()))
                         let posX = devRect.x + (devRect.z - drawn) * 0.5
                         let posY = devRect.y + (devRect.w - drawn) * 0.5
-                        let iconResting = (flightCover == nil)
+                        let iconResting = snaps
+                            && (flightCover == nil)
                             && (nodeScaleMotion == .still)
                             && !boxGliding
                             && abs(effGlyphTurn) <= 1e-6
@@ -9802,8 +9835,9 @@ public final class Runtime<State> {
                     && (nodeScaleMotion == .still)
                     && !boxGliding
                     && abs(avgScale - 1.0) < 1e-5
+                let shapeSnaps = snaps && shapeStill
                 let shapeContainPx = inh.snap.contain * pxScale
-                let shapeAt = shapeStill
+                let shapeAt = shapeSnaps
                     ? SIMD2<Float>(
                         PixelSnap.onGrid(rExact[0], contain: shapeContainPx.x),
                         PixelSnap.onGrid(rExact[1], contain: shapeContainPx.y)
@@ -9811,6 +9845,7 @@ public final class Runtime<State> {
                     : SIMD2<Float>(devRect.x + (devRect.z - wExact) * 0.5, devRect.y + (devRect.w - hExact) * 0.5)
                 let drawFrac = p.draw.clamped(to: 0...1)
                 let baseTrim = (el.runtimeExtra(RenderExtrasKey.shapeTrim) as? Vec2) ?? liveTrim
+                let quantizeShape = shapeSnaps
                 for shape in effectiveShapes {
                     let effectiveShape: Shape
                     if let t = baseTrim {
@@ -9831,7 +9866,13 @@ public final class Runtime<State> {
                     }
                     let kPx = scaleVec.x * pxScale
                     let transformPoint = { (pt: Vec2) -> SIMD2<Float> in
-                        SIMD2<Float>(origin.x + pt.x * k.x, origin.y + pt.y * k.y)
+                        if quantizeShape {
+                            return SIMD2<Float>(
+                                origin.x + PixelSnap.quantizePx(pt.x * k.x),
+                                origin.y + PixelSnap.quantizePx(pt.y * k.y)
+                            )
+                        }
+                        return SIMD2<Float>(origin.x + pt.x * k.x, origin.y + pt.y * k.y)
                     }
 
                     for op in effectiveShape.ops {
@@ -9885,7 +9926,7 @@ public final class Runtime<State> {
                                 primitives.append(.triangle(v0: v0, v1: v1, v2: v2, aaMask: aaMask, color: c4, clip: devClip))
                             }
                         case let .rect(r, radii, col):
-                            guard r.count >= 4 else { continue }
+                            guard r.count >= 4, r[2] > 0, r[3] > 0 else { continue }
                             let c4 = applyPressColor(effPressColor, to: col, frac: effPressFrac).scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
                             if c4.w <= 0.0005 { continue }
                             let r4 = SIMD4<Float>(
@@ -9894,8 +9935,42 @@ public final class Runtime<State> {
                                 (radii.count > 2 ? radii[2] : 0) * kPx,
                                 (radii.count > 3 ? radii[3] : 0) * kPx
                             )
+                            let emittedRect: SIMD4<Float>
+                            if shapeSnaps {
+                                let edgePx: SIMD4<Float>
+                                let snapRigid: SIMD2<Float>
+                                if effectiveShape.viewBox == nil {
+                                    edgePx = SIMD4<Float>(
+                                        PixelSnap.snapPx(rect.left + r[0], scale: pxScale),
+                                        PixelSnap.snapPx(rect.top + r[1], scale: pxScale),
+                                        PixelSnap.snapPx(rect.left + r[0] + r[2], scale: pxScale),
+                                        PixelSnap.snapPx(rect.top + r[1] + r[3], scale: pxScale)
+                                    )
+                                    snapRigid = rigidPx
+                                } else {
+                                    edgePx = SIMD4<Float>(
+                                        origin.x + r[0] * k.x,
+                                        origin.y + r[1] * k.y,
+                                        origin.x + (r[0] + r[2]) * k.x,
+                                        origin.y + (r[1] + r[3]) * k.y
+                                    )
+                                    snapRigid = .zero
+                                }
+                                let snapped = PixelSnap.snap(edgePx, motion: .zero, rigid: snapRigid, parent: nil) { _, c in c }.0
+                                let bw = snapped.z - snapped.x
+                                let bh = snapped.w - snapped.y
+                                guard bw > 0, bh > 0 else { continue }
+                                emittedRect = SIMD4<Float>(snapped.x, snapped.y, bw, bh)
+                            } else {
+                                let roX = effectiveShape.viewBox != nil ? devRect.x : (shapeStill ? rExact[0] : shapeAt.x)
+                                let roY = effectiveShape.viewBox != nil ? devRect.y : (shapeStill ? rExact[1] : shapeAt.y)
+                                let bw = r[2] * k.x
+                                let bh = r[3] * k.y
+                                guard bw > 0, bh > 0 else { continue }
+                                emittedRect = SIMD4<Float>(roX + r[0] * k.x, roY + r[1] * k.y, bw, bh)
+                            }
                             primitives.append(.roundedRect(
-                                rect: SIMD4<Float>(origin.x + r[0] * k.x, origin.y + r[1] * k.y, r[2] * k.x, r[3] * k.y),
+                                rect: emittedRect,
                                 radii: r4,
                                 fill: c4,
                                 clip: devClip
@@ -11673,10 +11748,14 @@ public final class Runtime<State> {
     }
 
     internal func refreshHoverAfterPaint() {
-        guard scrollOffsets != lastHoverScrollOffsets || frameHadCommitted || hoverHold.held || layoutMoving() else { return }
+        guard scrollOffsets != lastHoverScrollOffsets || frameHadCommitted || hoverHold.held || hoverHold.hoverDirty || !hoverHold.activeTracksEmpty || layoutMoving() else { return }
         lastHoverScrollOffsets = scrollOffsets
         guard activeDrag == nil, pointerPosition.x >= 0, pointerPosition.y >= 0,
-              pointerPosition.x < viewport.x, pointerPosition.y < viewport.y else { return }
+              pointerPosition.x < viewport.x, pointerPosition.y < viewport.y else {
+            var pruned = false
+            retainActiveInteractionTracks(changed: &pruned)
+            return
+        }
         let previous = hoveredPath
         let link = hoveredLink
         let wasHeld = hoverHold.held
@@ -12070,7 +12149,7 @@ public final class Runtime<State> {
     public func pointerExit(at now: Double) {
         dispatchPendingPaintHover(at: now)
         wheelLost()
-        hoverHold = HoverHold()
+        hoverHold.resetHold()
         pointerPosition = Vec2(-10000, -10000)
         if hoveredLink != nil {
             hoveredLink = nil
@@ -12790,12 +12869,7 @@ public final class Runtime<State> {
         if button == .primary {
             handleSelectablePointerDown(at: pos, button: button, mods: mods, hitInteractiveNode: node, at: now)
         }
-        pressedPath = node.path
-        activatedOnPointerDown = false
-        pressedByTouch = !mouse
-        pressedKey = node.key
-        pressedButton = button
-        pressedPointerInside = true
+        holdPress(path: node.path, key: node.key, button: button, touch: !mouse)
         syncPressScale(at: cxSettings.scaledTime(at: now), cut: false)
         // `inputMachines.pressedButton` is the same store as `pressedButton` (set above).
         if optedButton && cxSettings.viewDefaults.webFocus && !preservesSel && !preservesFocus {
@@ -14834,7 +14908,7 @@ public final class Runtime<State> {
         } else if !tx.scrollOffsetRequests.isEmpty {
             pendingScrollOffsets.append(contentsOf: tx.scrollOffsetRequests)
         }
-        if tx.commitKind == .settle {
+        if tx.commitKind == .settle || tx.commitKind == .settleKeepScroll {
             forceInitialSettle = true
         }
         if !tx.textFlights.isEmpty {
@@ -15173,6 +15247,12 @@ public final class Runtime<State> {
         textSystem.rest()
         imagePacker.rest()
         rewindRecorder?.rest()
+        // `PaintState::rest` (`64e388254`): clear leaf paint scratch buffers before shrinking.
+        if labelDraws.isEmpty && labelDraws.capacity > 0 {
+            labelDraws.removeAll(keepingCapacity: false)
+        }
+        spareMotionSpecs.removeAll(keepingCapacity: false)
+        elSliceRenderState.pressRestingHitByPath.removeAll(keepingCapacity: false)
         runSync2921RestTrim()
         guard let onRest else { return }
         let deadline = nextWakeDeadline
@@ -15685,12 +15765,25 @@ public final class Runtime<State> {
         return pollHidden()
     }
 
-    /// Snaps all in-flight transitions and reveals before the next frame (`Runtime::settle_all`).
+    /// Snaps all in-flight transitions and reveals before the next frame (`Runtime::settle_all`),
+    /// pinning `stickBottom` viewports to their end.
     public func settleAll() {
         forceInitialSettle = true
-        explicitSettleRequested = true
+        pendingSettle = .pinBottom
         needsCommit = true
         // `settle_all` sets `settle` and `dirty`: the frame commits for both.
+        commitWhyPending |= CommitWhy.dirty
+    }
+
+    /// Lands running motion, growth and reveals before the next frame when a window or overlay
+    /// uncovers, unhides or restores, keeping any scrolled-up `stickBottom` viewport at the
+    /// reader's position instead of re-pinning it to the bottom (`Runtime::settle_reveal`, `17fec8d01`).
+    public func settleReveal() {
+        forceInitialSettle = true
+        if pendingSettle == .none {
+            pendingSettle = .keepScroll
+        }
+        needsCommit = true
         commitWhyPending |= CommitWhy.dirty
     }
 

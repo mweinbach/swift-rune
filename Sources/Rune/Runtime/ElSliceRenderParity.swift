@@ -260,7 +260,12 @@ internal extension Runtime {
         }
         let rest = (sampledRest() ?? restTarget).clamped(to: 0...1)
         let focused = isNodeKeyboardFocusWithin(nodePath)
-        let hovered = (focused ? 1.0 : inheritedGroupFrac).clamped(to: 0...1)
+        let hovered: Float
+        if let idx = nodeIndexById[nodeId], flatNodes[idx].el._cold?.groupMotionAnims != nil {
+            hovered = (scene.get(nodeId, Props.GROUP_LIT) ?? (focused ? 1.0 : inheritedGroupFrac)).clamped(to: 0...1)
+        } else {
+            hovered = (focused ? 1.0 : inheritedGroupFrac).clamped(to: 0...1)
+        }
         return (rest + (hoveredTarget - rest) * hovered).clamped(to: 0...1)
     }
 
@@ -393,7 +398,7 @@ internal extension Runtime {
         for nid in pressScaleTrackOwners {
             if !scene.store.has(nid, Props.PRESS_SCALE) {
                 pressScaleTrackOwners.remove(nid)
-            } else if let i = nodeIndexById[nid], flatNodes[i].el.pressScaleFactor == nil, scene.contains(nid) {
+            } else if let i = nodeIndexById[nid], !subtreeExiting(i), flatNodes[i].el.pressScaleFactor == nil, scene.contains(nid) {
                 scene.store.remove(nid, Props.PRESS_SCALE)
                 pressScaleTrackOwners.remove(nid)
             }
@@ -404,6 +409,9 @@ internal extension Runtime {
             guard let k = node.el.pressScaleFactor, scene.contains(nid) else { continue }
             let isDown = !cut && !reduce && isNodePressedVisually(node, restingContains: pressRestingContains(path: node.path, at: pointerPosition))
             let target: Float = isDown ? k : 1.0
+            if abs(target - 1.0) > 1e-5 {
+                hoverHold.trackActive(nid)
+            }
             if cut || reduce {
                 if scene.store.has(nid, Props.PRESS_SCALE) {
                     scene.set(nid, Props.PRESS_SCALE, 1.0)
@@ -432,6 +440,41 @@ internal extension Runtime {
                 }
             }
         }
+        for i in layoutObservers.pressOffsets {
+            let node = flatNodes[i]
+            let nid = node.nodeId
+            guard let off = node.el._cold?.pressOffset, scene.contains(nid) else { continue }
+            let isDown = !cut && !reduce && isNodePressedVisually(node, restingContains: pressRestingContains(path: node.path, at: pointerPosition))
+            let wantX: Float = isDown ? off.x : 0.0
+            let wantY: Float = isDown ? off.y : 0.0
+            if wantX != 0.0 || wantY != 0.0 {
+                hoverHold.trackActive(nid)
+            }
+            let anim: Anim<Float>
+            if let pm = node.el._cold?.pressMotionAnims {
+                anim = isDown ? pm.down : pm.up
+            } else {
+                anim = Anim<Float>(curve: Curve.from(isDown ? MotionTokens.INSTANT : MotionTokens.POP))
+            }
+            for (prop, want) in [(Props.PRESS_OX, wantX), (Props.PRESS_OY, wantY)] {
+                if cut || reduce {
+                    if scene.store.has(nid, prop) {
+                        scene.set(nid, prop, 0.0)
+                    }
+                } else if !scene.store.has(nid, prop) {
+                    if want != 0.0 {
+                        scene.set(nid, prop, 0.0)
+                        scene.store.set(nid, prop, to: want, anim: anim, at: scene.now)
+                    }
+                } else if scene.store.target(nid, prop) != want {
+                    scene.store.set(nid, prop, to: want, anim: anim, at: scene.now)
+                }
+            }
+        }
+    }
+
+    func pressOffsetValue(for id: NodeId) -> Vec2 {
+        Vec2(scene.get(id, Props.PRESS_OX) ?? 0.0, scene.get(id, Props.PRESS_OY) ?? 0.0)
     }
 
     func cancelPressedOnScrollIfNeeded(scrollNodeIndex: Int, at now: Double) {
