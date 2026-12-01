@@ -196,20 +196,9 @@ enum InkFlattener {
     }
 
     private static func inside(_ p: Vec2, bounds b: (Float, Float, Float, Float), points: [Vec2]) -> Bool {
-        if p.x < b.0 || p.x > b.2 || p.y < b.1 || p.y > b.3 || points.isEmpty {
+        if p.x < b.0 || p.x > b.2 || p.y < b.1 || p.y > b.3 {
             return false
         }
-        var odd = false
-        var j = points.count - 1
-        for i in 0..<points.count {
-            let a = points[i]
-            let c = points[j]
-            if (a.y > p.y) != (c.y > p.y),
-               p.x < (c.x - a.x) * (p.y - a.y) / (c.y - a.y) + a.x {
-                odd.toggle()
-            }
-            j = i
-        }
-        return odd
+        return CanvasMath.containsPolygon(points, p)
     }
 }

@@ -38,6 +38,8 @@ public enum LoopKind: Sendable, Equatable {
     /// Finite opacity/scale/translate/rotate choreography; holds its last pose at rest.
     case sequence(MotionSequence)
     case rotation
+    /// A `rotation` sampled on its own timer at `fps` Hz (`LoopSpec.fps(_:)`).
+    case rotationPaced(fps: Float)
     /// An eased one-way sweep that wraps, in fractions of the node's own size.
     case slide(from: Vec2, to: Vec2)
     /// A `slide` swept along `easing` instead of ease-in-out.
@@ -96,6 +98,33 @@ public struct LoopSpec: Sendable, Equatable {
         var copy = self
         copy.mode = mode
         return copy
+    }
+
+    /// Sample rate in Hz for a rotation or opacity cycle, defaulting to `Cycle.DISPLAY_RATE`
+    /// (`0.0`, every display frame). Positive finite values clamp to `>= 1.0` Hz and wake on their
+    /// own timer (`LoopTrack.frameInterval()`); `Cycle.DISPLAY_RATE`, non-positive, or non-finite
+    /// values return to display-rate sampling. Other loop kinds keep theirs.
+    public func fps(_ fps: Float) -> LoopSpec {
+        var copy = self
+        let hz = normalizeFps(fps)
+        switch copy.kind {
+        case .rotation, .rotationPaced:
+            copy.kind = (hz == Cycle.DISPLAY_RATE) ? .rotation : .rotationPaced(fps: hz)
+        case .opacityCycle(var cycle):
+            cycle.fps = hz
+            copy.kind = .opacityCycle(cycle)
+        default:
+            break
+        }
+        return copy
+    }
+}
+
+private func normalizeFps(_ fps: Float) -> Float {
+    if fps.isFinite && fps > 0.0 {
+        return fps < 1.0 ? 1.0 : fps
+    } else {
+        return Cycle.DISPLAY_RATE
     }
 }
 
@@ -287,12 +316,17 @@ public struct LoopTrack: Sendable {
         return nil
     }
 
-    /// A stepped cycle's timer interval. Continuous tracks use the host's frame request.
+    /// A paced loop's timer interval. Continuous tracks use the host's frame request.
     public func frameInterval() -> Double? {
-        if case let .opacityCycle(c) = spec.kind {
+        switch spec.kind {
+        case .opacityCycle(let c):
             return c.frameInterval()
+        case .rotationPaced(let fps):
+            let hz = normalizeFps(fps)
+            return hz != Cycle.DISPLAY_RATE ? (1.0 / Double(hz)) : nil
+        default:
+            return nil
         }
-        return nil
     }
 
     /// Opacity multiplier or clockwise radians. Reduced motion uses the calm first pose.
@@ -307,7 +341,7 @@ public struct LoopTrack: Sendable {
             return pose(at: now, reduced: reduced)?.opacity ?? 1.0
         case .opacityCycle(let c):
             return reduced ? c.still : c.sample(at: wall)
-        case .rotation:
+        case .rotation, .rotationPaced:
             return ph * (.pi * 2.0)
         case .slide, .slideEased:
             return 1.0

@@ -109,13 +109,18 @@ enum JourneyParser {
         if !j.sections.isEmpty {
             let titles = j.sections.map { measureWrap($0, font: head, maxWidth: 3.0 * colWidth) }
             let band = (titles.map { $0.size.y }.max() ?? 0.0) + 14.0
-            for (s, m) in titles.enumerated() {
-                let cols = j.tasks.indices.filter { j.tasks[$0].section == s }
-                guard let a = cols.first, let b = cols.last else { continue }
-                let fill = MermaidChart.solid(paint, hue: MermaidChart.hue(s))
-                c.fill(CanvasMath.roundedRect(x0: xOf(a), y0: y, x1: xOf(b) + colWidth, y1: y + band, r: 6.0), color: fill)
-                c.label(m, center: Vec2((xOf(a) + xOf(b) + colWidth) * 0.5, y + band * 0.5), font: head, color: MermaidChart.ink(fill), align: .center)
-            }
+            MermaidChart.sectionBands(
+                &c,
+                titles: titles,
+                cols: j.tasks.count,
+                sectionOf: { j.tasks[$0].section },
+                xOf: xOf,
+                colWidth: colWidth,
+                y: y,
+                bandHeight: band,
+                font: head,
+                paint: paint
+            )
             y += band + 8.0
         }
 

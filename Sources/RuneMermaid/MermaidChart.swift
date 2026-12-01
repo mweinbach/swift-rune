@@ -64,16 +64,39 @@ enum MermaidChart {
             c2 = Vec2(m, b.y)
         }
         return (0...20).map { i in
-            let t = Float(i) / 20.0
-            let u = 1.0 - t
-            let k0 = u * u * u
-            let k1 = 3.0 * u * u * t
-            let k2 = 3.0 * u * t * t
-            let k3 = t * t * t
-            return Vec2(
-                k0 * a.x + k1 * c1.x + k2 * c2.x + k3 * b.x,
-                k0 * a.y + k1 * c1.y + k2 * c2.y + k3 * b.y
-            )
+            CanvasMath.bezier(a, c1, c2, b, Float(i) / 20.0)
+        }
+    }
+
+    /// One band per section behind `cols` columns: from the first to the last column whose
+    /// `sectionOf` is that section, with its title centred over the run, coloured by section.
+    ///
+    /// Columns between two runs of one section stay inside its band, as Mermaid draws a section
+    /// that a task or period straddles. A section with no columns draws nothing.
+    static func sectionBands(
+        _ c: inout Canvas,
+        titles: [Measured],
+        cols: Int,
+        sectionOf: (Int) -> Int?,
+        xOf: (Int) -> Float,
+        colWidth: Float,
+        y: Float,
+        bandHeight: Float,
+        font: TextStyle,
+        paint: MermaidTheme
+    ) {
+        for (s, m) in titles.enumerated() {
+            var first: Int? = nil
+            var last: Int = 0
+            for i in 0..<cols where sectionOf(i) == s {
+                if first == nil { first = i }
+                last = i
+            }
+            guard let a = first else { continue }
+            let b = last
+            let fill = solid(paint, hue: hue(s))
+            c.fill(CanvasMath.roundedRect(x0: xOf(a), y0: y, x1: xOf(b) + colWidth, y1: y + bandHeight, r: 6.0), color: fill)
+            c.label(m, center: Vec2((xOf(a) + xOf(b) + colWidth) * 0.5, y + bandHeight * 0.5), font: font, color: ink(fill), align: .center)
         }
     }
 

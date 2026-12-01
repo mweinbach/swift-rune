@@ -133,20 +133,15 @@ enum QuadrantParser {
             guard let colon = part.firstIndex(of: ":") else { continue }
             let k = part[..<colon].trimmingCharacters(in: .whitespaces)
             let v = part[part.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            func px() -> Float? {
-                let s = v.hasSuffix("px") ? String(v.dropLast(2)).trimmingCharacters(in: .whitespaces) : v
-                guard let f = Float(s), f.isFinite else { return nil }
-                return f
-            }
             switch k {
             case "radius":
-                out.radius = px().map { min(max($0, 1.0), 30.0) }
+                out.radius = parsePx(v).map { min(max($0, 1.0), 30.0) }
             case "color":
                 out.color = parseColorSpec(v)
             case "stroke-color":
                 out.stroke = parseColorSpec(v)
             case "stroke-width":
-                out.strokeWidth = px().map { min(max($0, 0.0), 8.0) }
+                out.strokeWidth = parsePx(v).map { min(max($0, 0.0), 8.0) }
             default:
                 break
             }

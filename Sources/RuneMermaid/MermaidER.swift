@@ -84,11 +84,9 @@ enum ErParser {
                 return true
             }
 
-            let firstWord = s.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || $0 == ":" }).first.map(String.init) ?? ""
-            switch firstWord {
+            switch keyword(s) {
             case "title":
-                let t = cleanQuoted(String(s.dropFirst("title".count)).trimmingCharacters(in: .whitespaces))
-                if !t.isEmpty { d.title = t }
+                if let t = parseTitleRest(s) { d.title = t }
                 return true
             case "direction":
                 let dirStr = String(s.dropFirst("direction".count)).trimmingCharacters(in: .whitespaces)

@@ -86,13 +86,18 @@ enum TimelineParser {
         var y: Float = 0.0
         if !t.sections.isEmpty {
             let band = (titles.map { $0.size.y }.max() ?? 0.0) + 2.0 * padY
-            for (s, m) in titles.enumerated() {
-                let cols = t.periods.indices.filter { t.periods[$0].section == s }
-                guard let a = cols.first, let b = cols.last else { continue }
-                let fill = MermaidChart.solid(paint, hue: MermaidChart.hue(s))
-                c.fill(CanvasMath.roundedRect(x0: xOf(a), y0: 0.0, x1: xOf(b) + colWidth, y1: band, r: 6.0), color: fill)
-                c.label(m, center: Vec2((xOf(a) + xOf(b) + colWidth) * 0.5, band * 0.5), font: head, color: MermaidChart.ink(fill), align: .center)
-            }
+            MermaidChart.sectionBands(
+                &c,
+                titles: titles,
+                cols: t.periods.count,
+                sectionOf: { t.periods[$0].section },
+                xOf: xOf,
+                colWidth: colWidth,
+                y: 0.0,
+                bandHeight: band,
+                font: head,
+                paint: paint
+            )
             y = band + 10.0
         }
 

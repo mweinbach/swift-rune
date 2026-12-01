@@ -241,8 +241,7 @@ struct StateParser: LenientParser {
         }
 
         if lower.hasPrefix("title ") {
-            let t = cleanQuoted(String(s.dropFirst(6)))
-            if !t.isEmpty { diagram.title = t }
+            if let t = parseTitleRest(s) { diagram.title = t }
             return true
         }
 

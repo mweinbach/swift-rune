@@ -587,6 +587,20 @@ public struct AnimationStore: Sendable {
         return animate(node, prop, to: target, anim: anim)
     }
 
+    /// Compatibility overload advancing store time if `now != self.now` before animating with an explicit initial velocity.
+    @discardableResult
+    public mutating func setWithVelocity<T: Animatable>(
+        _ node: NodeId,
+        _ prop: Prop<T>,
+        to target: T,
+        velocity: T,
+        anim: Anim<T>,
+        at now: Double
+    ) -> TrackId {
+        if now != nowTime { setTime(now) }
+        return animateWithVelocity(node, prop, to: target, velocity: velocity, anim: anim)
+    }
+
     /// Launches an inertial decay fling from optional `start` with initial `velocity`, returning the projected rest value.
     @discardableResult
     public mutating func fling<T: Animatable>(

@@ -600,6 +600,20 @@ enum RouteMath {
         return ends.map { (a, b) in (counts[EdgePairKey(lo: min(a, b), hi: max(a, b))] ?? 0) > 1 }
     }
 
+    /// The controls of the cubic from `a` to `b` that leaves and arrives along the rank axis, and
+    /// how many samples flatten it; `nil` when the pair is straight down the rank axis.
+    private static func cubicControls(_ a: Vec2, _ b: Vec2) -> (Vec2, Vec2, Int)? {
+        if abs(b.x - a.x) < 0.25 {
+            return nil
+        }
+        let dy = b.y - a.y
+        let c1 = Vec2(a.x, a.y + dy * 0.5)
+        let c2 = Vec2(b.x, b.y - dy * 0.5)
+        let len = CanvasMath.dist(a, c1) + CanvasMath.dist(c1, c2) + CanvasMath.dist(c2, b)
+        let steps = Int(min(max(ceilf(len / 3.0), 8.0), 96.0))
+        return (c1, c2, steps)
+    }
+
     static func cubicSamplesOk(_ a: Vec2, _ b: Vec2, ok: (Vec2) -> Bool) -> Bool {
         func segOk(_ w0: Vec2, _ w1: Vec2) -> Bool {
             let steps = Int(max(ceilf(CanvasMath.dist(w0, w1) / 3.0), 1.0))
@@ -610,26 +624,12 @@ enum RouteMath {
             }
             return true
         }
-        if abs(b.x - a.x) < 0.25 {
+        guard let (c1, c2, steps) = cubicControls(a, b) else {
             return segOk(a, b) && ok(b)
         }
-        let dy = b.y - a.y
-        let c1 = Vec2(a.x, a.y + dy * 0.5)
-        let c2 = Vec2(b.x, b.y - dy * 0.5)
-        let len = CanvasMath.dist(a, c1) + CanvasMath.dist(c1, c2) + CanvasMath.dist(c2, b)
-        let steps = Int(min(max(ceilf(len / 3.0), 8.0), 96.0))
         var prev = a
         for s in 1...steps {
-            let t = Float(s) / Float(steps)
-            let u = 1.0 - t
-            let b0 = u * u * u
-            let b1 = 3.0 * u * u * t
-            let b2 = 3.0 * u * t * t
-            let b3 = t * t * t
-            let cur = Vec2(
-                b0 * a.x + b1 * c1.x + b2 * c2.x + b3 * b.x,
-                b0 * a.y + b1 * c1.y + b2 * c2.y + b3 * b.y
-            )
+            let cur = CanvasMath.bezier(a, c1, c2, b, Float(s) / Float(steps))
             if !segOk(prev, cur) {
                 return false
             }
@@ -638,23 +638,9 @@ enum RouteMath {
         return ok(b)
     }
     static func cubic(_ a: Vec2, _ b: Vec2) -> [Vec2] {
-        let dy = b.y - a.y
-        if abs(b.x - a.x) < 0.25 { return [a, b] }
-        let c1 = Vec2(a.x, a.y + dy * 0.5)
-        let c2 = Vec2(b.x, b.y - dy * 0.5)
-        let len = CanvasMath.dist(a, c1) + CanvasMath.dist(c1, c2) + CanvasMath.dist(c2, b)
-        let steps = Int(min(max(ceilf(len / 3.0), 8.0), 96.0))
+        guard let (c1, c2, steps) = cubicControls(a, b) else { return [a, b] }
         return (0...steps).map { s in
-            let t = Float(s) / Float(steps)
-            let u = 1.0 - t
-            let b0 = u * u * u
-            let b1 = 3.0 * u * u * t
-            let b2 = 3.0 * u * t * t
-            let b3 = t * t * t
-            return Vec2(
-                b0 * a.x + b1 * c1.x + b2 * c2.x + b3 * b.x,
-                b0 * a.y + b1 * c1.y + b2 * c2.y + b3 * b.y
-            )
+            CanvasMath.bezier(a, c1, c2, b, Float(s) / Float(steps))
         }
     }
 
@@ -729,14 +715,7 @@ enum RouteMath {
     }
 
     static func inside(_ poly: [Vec2], _ p: Vec2) -> Bool {
-        var odd = false
-        for i in 0..<poly.count {
-            let a = poly[i], b = poly[(i + 1) % poly.count]
-            if (a.y > p.y) != (b.y > p.y), p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
-                odd.toggle()
-            }
-        }
-        return odd
+        CanvasMath.containsPolygon(poly, p)
     }
 
     static func segDist(_ p: Vec2, _ a: Vec2, _ b: Vec2) -> Float {

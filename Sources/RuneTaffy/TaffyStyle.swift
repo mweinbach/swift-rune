@@ -876,6 +876,30 @@ public struct TaffyStyle: Sendable, Equatable, Hashable {
         gridTemplateColumns = Array(repeating: .fr(1.0), count: Swift.max(1, n))
     }
 
+    /// A grid of these columns, each `(min, share)`: `minmax(min, share fr)`, or exactly `min`
+    /// with no share. Rows are automatic.
+    @inlinable
+    public mutating func setGridColumns(_ tracks: [(Float, Float)]) {
+        display = .grid
+        gridTemplateColumns = tracks.map { (minWidth, share) in
+            let clampedMin: Float = minWidth.isFinite ? Swift.max(minWidth, 0.0) : 0.0
+            if share.isFinite && share > 0.0 {
+                return .minmax(.length(clampedMin), .fr(share))
+            } else {
+                return .length(clampedMin)
+            }
+        }
+    }
+
+    /// In a grid, over columns `col..<(col + cols)` and rows `row..<(row + rows)` (0-based).
+    @inlinable
+    public mutating func setGridPlace(_ col: Int, _ cols: Int, _ row: Int, _ rows: Int) {
+        let at: (Int) -> Int16 = { Int16(Swift.min(Swift.max($0, 0), Int(Int16.max) - 1) + 1) }
+        let over: (Int) -> UInt16 = { UInt16(Swift.min(Swift.max($0, 1), Int(UInt16.max))) }
+        gridColumn = Line(start: .line(at(col)), end: .span(over(cols)))
+        gridRow = Line(start: .line(at(row)), end: .span(over(rows)))
+    }
+
     @usableFromInline
     internal mutating func setAutoColumns(_ count: RepetitionCount, minWidth: Float) {
         display = .grid

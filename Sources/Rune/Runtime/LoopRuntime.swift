@@ -88,7 +88,7 @@ struct LoopRuntime {
         let val = track.sampleAt(now: now, wall: wall ?? now, reduced: reducedMotion)
         var res = LoopSampleResult()
         switch spec.kind {
-        case .rotation:
+        case .rotation, .rotationPaced:
             res.rotation = val
         case .opacity, .opacityCycle:
             res.opacity = val
@@ -124,7 +124,7 @@ struct LoopRuntime {
         switch spec.kind {
         case .slide, .slideEased:
             return track.isActive(at: nodeTime)
-        case .opacity, .opacityCycle, .rotation, .sequence:
+        case .opacity, .opacityCycle, .rotation, .rotationPaced, .sequence:
             return false
         }
     }

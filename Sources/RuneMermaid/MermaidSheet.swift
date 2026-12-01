@@ -210,7 +210,8 @@ func parseEdgeStyleProps(_ props: String) -> EdgeStyle {
     return out
 }
 
-private func parsePx(_ v: String) -> Float? {
+/// A CSS length in px (`2px`, `2`).
+func parsePx(_ v: String) -> Float? {
     var s = v
     if s.hasSuffix("px") {
         s = String(s.dropLast(2))

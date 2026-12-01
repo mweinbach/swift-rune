@@ -190,6 +190,21 @@ func cleanQuoted(_ s: String) -> String {
     return clean(t)
 }
 
+/// The first word of a statement, split at whitespace or `:` (`subgraph` in
+/// `subgraph one[One]`).
+func keyword(_ s: String) -> Substring {
+    if let idx = s.firstIndex(where: { $0.isWhitespace || $0 == ":" }) {
+        return s[..<idx]
+    }
+    return s[...]
+}
+
+/// A `title` statement's text, cleaned; `nil` when it says nothing.
+func parseTitleRest(_ s: String) -> String? {
+    let t = cleanQuoted(String(s.dropFirst("title".count)).trimmingCharacters(in: .whitespaces))
+    return t.isEmpty ? nil : t
+}
+
 /// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.
 func clean(_ s: String) -> String {
     var str = s.trimmingCharacters(in: .whitespacesAndNewlines)

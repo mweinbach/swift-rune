@@ -31,6 +31,35 @@ extension Scene {
         animate(id, prop, to: target, anim: Anim(curve: Curve.from(spring), delay: delay))
     }
 
+    /// `animate(_:_:to:anim:)` from the property's current value at `velocity` (units per second)
+    /// rather than the velocity it currently has.
+    public mutating func animateWithVelocity<T: Animatable>(
+        _ id: NodeId,
+        _ prop: Prop<T>,
+        to target: T,
+        velocity: T,
+        anim: Anim<T>
+    ) {
+        guard let i = slot(id) else { return }
+        ensureProp(i, prop)
+        let t = store.animateWithVelocity(nodes[i].id, prop, to: target, velocity: velocity, anim: anim)
+        recordTrack(i, prop.id, t, changed: true)
+        let bits = TraceIntent.forProp(prop.id)
+        intent(id, bits, anim.curve.logicalDuration)
+    }
+
+    /// Convenience overload accepting a `Spring` with explicit initial `velocity`.
+    public mutating func animateWithVelocity<T: Animatable>(
+        _ id: NodeId,
+        _ prop: Prop<T>,
+        to target: T,
+        velocity: T,
+        spring: Spring,
+        delay: Float = 0
+    ) {
+        animateWithVelocity(id, prop, to: target, velocity: velocity, anim: Anim(curve: Curve.from(spring), delay: delay))
+    }
+
     /// Puts the node at `frame` immediately, ending any motion toward another.
     public mutating func landFrame(_ id: NodeId, _ frame: MotionRect) {
         guard let i = slot(id) else { return }

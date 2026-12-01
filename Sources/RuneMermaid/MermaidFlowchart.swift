@@ -204,13 +204,7 @@ enum FlowchartParser {
         }
 
         mutating func statement(_ s: String) -> Bool {
-            let wordTok: String
-            if let idx = s.firstIndex(where: { $0.isWhitespace || $0 == ":" }) {
-                wordTok = String(s[..<idx])
-            } else {
-                wordTok = s
-            }
-            switch wordTok {
+            switch keyword(s) {
             case "subgraph":
                 let rest = String(s.dropFirst("subgraph".count)).trimmingCharacters(in: .whitespaces)
                 let sgId: String?
@@ -235,8 +229,7 @@ enum FlowchartParser {
             case "end" where s == "end":
                 return stack.popLast() != nil
             case "title":
-                let t = cleanQuoted(String(s.dropFirst("title".count)).trimmingCharacters(in: .whitespaces))
-                if !t.isEmpty { f.title = t }
+                if let t = parseTitleRest(s) { f.title = t }
                 return true
             case "direction":
                 let rest = String(s.dropFirst("direction".count)).trimmingCharacters(in: .whitespaces)

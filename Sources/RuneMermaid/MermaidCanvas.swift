@@ -567,6 +567,34 @@ enum CanvasMath {
         Vec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
     }
 
+    /// The point at `t` along the cubic from `a` to `b` with controls `c1` and `c2`.
+    static func bezier(_ a: Vec2, _ c1: Vec2, _ c2: Vec2, _ b: Vec2, _ t: Float) -> Vec2 {
+        let u = 1.0 - t
+        let k0 = u * u * u
+        let k1 = 3.0 * u * u * t
+        let k2 = 3.0 * u * t * t
+        let k3 = t * t * t
+        return Vec2(
+            k0 * a.x + k1 * c1.x + k2 * c2.x + k3 * b.x,
+            k0 * a.y + k1 * c1.y + k2 * c2.y + k3 * b.y
+        )
+    }
+
+    /// Whether `p` is inside the polygon `poly` (even-odd rule); `false` for an empty polygon.
+    static func containsPolygon(_ poly: [Vec2], _ p: Vec2) -> Bool {
+        var odd = false
+        let n = poly.count
+        for i in 0..<n {
+            let a = poly[i]
+            let b = poly[(i + 1) % n]
+            if (a.y > p.y) != (b.y > p.y),
+               p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
+                odd.toggle()
+            }
+        }
+        return odd
+    }
+
     static func unit(_ a: Vec2, _ b: Vec2) -> Vec2 {
         let d = max(dist(a, b), 1e-6)
         return Vec2((b.x - a.x) / d, (b.y - a.y) / d)
@@ -645,16 +673,7 @@ enum CanvasMath {
             let c2 = Vec2(b.x - tb.x / 3.0, b.y - tb.y / 3.0)
             let steps = Int(min(max(ceilf((dist(a, c1) + dist(c1, c2) + dist(c2, b)) / 4.0), 2.0), 48.0))
             for s in 1...steps {
-                let t = Float(s) / Float(steps)
-                let u = 1.0 - t
-                let b0 = u * u * u
-                let b1 = 3.0 * u * u * t
-                let b2 = 3.0 * u * t * t
-                let b3 = t * t * t
-                out.append(Vec2(
-                    b0 * a.x + b1 * c1.x + b2 * c2.x + b3 * b.x,
-                    b0 * a.y + b1 * c1.y + b2 * c2.y + b3 * b.y
-                ))
+                out.append(bezier(a, c1, c2, b, Float(s) / Float(steps)))
             }
         }
         return out
