@@ -908,7 +908,7 @@ extension Runtime {
                                    freshRaster: Bool = false, fromMountedScene: Bool = false) -> RenderFrame {
         syncTextDisplayContext()
         let displayCtx = textSystem.displayContext
-        cyclePaint.begin()
+        cyclePaint.begin(generation: viewCommitCount)
         if publishHitGeometry { kitHooks.unseenPresence.beginFrame() }
         activePaintedLoopWake = nil
         activePaintedLoopsAnimating = false
@@ -968,6 +968,15 @@ extension Runtime {
         }
 
         elSliceRenderState.cacheScaleFramePending = false
+        if publishHitGeometry {
+            paintCount &+= 1
+            beginCaretBlinkPaintPass()
+        }
+        defer {
+            if publishHitGeometry {
+                endCaretBlinkPaintPass()
+            }
+        }
         let commitGen = UInt64(viewCommitCount)
         if !freshRaster && labelDrawCommit != viewCommitCount {
             labelDraws.removeAll(keepingCapacity: true)
@@ -1090,13 +1099,15 @@ extension Runtime {
 
         func closeLayer(start: Int, surfaceStart: Int) {
             let count = instances.count
+            let layerOpacity: Float = start < count ? instances[start].fill.w : 1.0
             foldEndLayer(instances: &instances, surfaces: &newSurfaces, marks: &marks,
                          start: start, surfaceStart: surfaceStart)
             // Folding a single draw removes its preceding layer marker.
-            // Keep the pending atlas conversion attached to the surviving draw.
+            // Keep the pending atlas conversion and loop slots attached to the surviving draw.
             if instances.count < count && count == start + 2 {
                 if glyphFixups.last?.index == start + 1 { glyphFixups[glyphFixups.count - 1].index = start }
                 if imageFixups.last?.index == start + 1 { imageFixups[imageFixups.count - 1].index = start }
+                cyclePaint.layerFolded(start: start, opacity: layerOpacity)
             }
         }
 
@@ -1269,6 +1280,8 @@ extension Runtime {
                 || (!markedPaths.isEmpty && markedPaths.contains(n.path))
                 || n.el.isSecure
                 || (n.el.handlers.editLens?.get(state).isSecure == true)
+                || (n.el.handlers.editLens != nil && focusedPath == n.path)
+                || caretBlinkMachine.isTargetNode(n.nodeId)
                 || !n.el.liveBindings.isEmpty
                 || n.el.pixelsPayload != nil
                 || n.el.surfacePayload != nil
@@ -1413,16 +1426,18 @@ extension Runtime {
 
         func appendIcon(_ entry: GlyphAtlas.Entry, rect: SIMD4<Float>, ink: SIMD4<Float>,
                         clip: SIMD4<Float>, fade: SIMD4<UInt32>, rotated: Bool = false,
-                        animatedRecord: (node: NodeId, icon: SVGIcon, pixelSize: Int, drawnSize: Float?, mirrored: Bool)? = nil) {
+                        turn: Float = 0, forceFiltered: Bool = false,
+                        animatedRecord: (node: NodeId, icon: SVGIcon, pixelSize: Int, drawnSize: Float?, mirrored: Bool)? = nil,
+                        rotationRecord: (node: NodeId, element: Int, path: String, baseTurn: Float)? = nil) {
             guard entry.uv != .zero else { return }
             let pixels = SIMD2(Float(entry.pixelSize.x), Float(entry.pixelSize.y))
             let near: (Float) -> Bool = { abs($0 - $0.rounded()) < 1.0 / 512 }
-            let aligned = !rotated && near(rect.x) && near(rect.y)
+            let aligned = !rotated && !forceFiltered && abs(turn) < 1e-6 && near(rect.x) && near(rect.y)
                 && abs(rect.z - pixels.x) < 1.0 / 512 && abs(rect.w - pixels.y) < 1.0 / 512
             var box = SIMD4(rect.x.rounded(), rect.y.rounded(), pixels.x, pixels.y)
             var uv = entry.uv
             if !aligned {
-                // Linear filtering needs the transparent gutter around a moving or scaled mask.
+                // Linear filtering needs the transparent gutter around a moving, turned, or scaled mask.
                 let texel = SIMD2(rect.z, rect.w) / pixels
                 let du = (uv.z - uv.x) / pixels.x, dv = (uv.w - uv.y) / pixels.y
                 box = rect + SIMD4(-texel.x, -texel.y, 2 * texel.x, 2 * texel.y)
@@ -1432,7 +1447,7 @@ extension Runtime {
             let slotIndex = instances.count
             glyphFixups.append((slotIndex, uv, box.z, box.w, entry.page, !aligned))
             instances.append(RenderInstance(rect: box, radii: .zero, fill: ink, border: .zero,
-                                            params: SIMD4(0, KIND_GLYPH, 0, 1), uv: uv, clip: clip, fade: fade))
+                                            params: SIMD4(turn, KIND_GLYPH, 0, 1), uv: uv, clip: clip, fade: fade))
             marks.append(0)
             if let rec = animatedRecord {
                 cyclePaint.recordIcon(
@@ -1445,6 +1460,17 @@ extension Runtime {
                     mirrored: rec.mirrored,
                     aligned: aligned,
                     rect: box
+                )
+            }
+            if let rot = rotationRecord {
+                cyclePaint.recordRotation(
+                    node: rot.node,
+                    element: rot.element,
+                    path: rot.path,
+                    index: slotIndex,
+                    baseTurn: rot.baseTurn,
+                    rect: box,
+                    uv: uv
                 )
             }
         }
@@ -1673,13 +1699,15 @@ extension Runtime {
             if !isLeaf || paintsBox {
                 snap.grow(growthSnapOffsetY(for: nodePtr.pointee))
                 if nodePtr.pointee.isSticky {
+                    let dySticky = stickyShift.y - context.stickyShift.y
                     snap.scroll(0, by: stickyShift.x - context.stickyShift.x)
-                    snap.scroll(1, by: stickyShift.y - context.stickyShift.y)
+                    snap.scroll(1, by: dySticky)
+                    if dySticky != 0 { snap.snapPhasePx = 0 }
                 }
                 let canSnap = !snap.off && elPtr.pointee.isPixelSnapEnabled
                 // Off-screen boxes skip pixel-snap glides (matching upstream `build.rs:443-463`).
                 let (paintedEdges, parent) = (canSnap && inDrawBand)
-                    ? pixelSnapGlides.atRest(id: id, r: edges, rigid: snap.rigid * scale, parent: snap.parent)
+                    ? pixelSnapGlides.atRest(id: id, r: edges, rigid: snap.rigidPixels(scale: scale), parent: snap.parent)
                     : (edges, nil)
                 if paintsBox, inDrawBand, elPtr.pointee.background.a > 0.001,
                    paintedEdges.w >= max(0, drawClip.y) - 2, paintedEdges.y <= min(Float(heightPx), drawClip.w) + 2,
@@ -1703,6 +1731,9 @@ extension Runtime {
                 snap.scroll(1, by: nodePtr.pointee.virtualWindowSnapOriginY)
                 snap.scroll(0, by: -nodePtr.pointee.scrollShift.x)
                 snap.scroll(1, by: -nodePtr.pointee.scrollShift.y)
+                if elPtr.pointee.layout.scrollAxes.contains(.vertical) {
+                    snap.snapPhasePx += advanceSnapPhase(for: nodePtr.pointee, drawnY: nodePtr.pointee.scrollShift.y, scale: scale)
+                }
                 snap.parent = parent != nil && snap.rigid == previousRigid && PixelSnap.frames(elPtr.pointee, effectiveFill: elPtr.pointee.background, effectiveBorder: p.border.map(Color.init)) ? parent : nil
             }
             if !isLeaf {
@@ -2244,10 +2275,12 @@ extension Runtime {
                 ? PixelSnap.unquantizedEdgesPx(shifted, scale: scale)
                 : PixelSnap.edgesPx(shifted, scale: scale)
             if el.anchor == nil || node.isSticky {
+                let dySticky = stickyShift.y - parentShift.y
                 inheritedSnap.scroll(0, by: stickyShift.x - parentShift.x)
-                inheritedSnap.scroll(1, by: stickyShift.y - parentShift.y)
+                inheritedSnap.scroll(1, by: dySticky)
+                if dySticky != 0 { inheritedSnap.snapPhasePx = 0 }
             }
-            let rigidPx = inheritedSnap.rigid * scale
+            let rigidPx = inheritedSnap.rigidPixels(scale: scale)
             let canSnap = !snapDisabled && abs(el.rotate) < 1e-6
             let unscaled = abs(sc.x - 1) <= 1e-5 && abs(sc.y - 1) <= 1e-5 && anchor == anchorTo
             let opensLayer = hasOwnScale || (el.anchor != nil && !unscaled)
@@ -2284,6 +2317,9 @@ extension Runtime {
                 snap.scroll(1, by: node.virtualWindowSnapOriginY)
                 snap.scroll(0, by: -node.scrollShift.x)
                 snap.scroll(1, by: -(node.scrollShift.y + extraScrollY))
+                if el.layout.scrollAxes.contains(.vertical) {
+                    snap.snapPhasePx += advanceSnapPhase(for: node, drawnY: node.scrollShift.y + extraScrollY, scale: scale)
+                }
                 snap.parent = snap.rigid == inheritedSnap.rigid && PixelSnap.frames(el, effectiveFill: effBg, effectiveBorder: presentedBorder)
                     ? snapParent : nil
             }
@@ -2400,6 +2436,7 @@ extension Runtime {
             if cacheEligible {
                 fnvMixFloat(&nodePaintHash, inheritedSnap.rigid.x)
                 fnvMixFloat(&nodePaintHash, inheritedSnap.rigid.y)
+                fnvMixFloat(&nodePaintHash, inheritedSnap.snapPhasePx)
                 fnvMixFloat(&nodePaintHash, inheritedSnap.steady.x)
                 fnvMixFloat(&nodePaintHash, inheritedSnap.steady.y)
                 fnvMixFloat(&nodePaintHash, inheritedSnap.contain.x)
@@ -3234,8 +3271,9 @@ extension Runtime {
                        spec.mode == .wrap, loopRuntime.tracks[nid]?.isActive(at: paintStore.nodeTime(nid)) == true,
                        publishHitGeometry, instances.count == layerStartIdx,
                        !parentInCache, !parentIsRotated, !needsLayer, !hasChildren,
-                       parentOpacity == 1, (parentScope?.opacity ?? 1) == 1, parentScope?.turn == nil,
-                       effOpacity == loop?.opacity, localOpacity == effOpacity, bwPx == 0, sidesVec == .zero,
+                       parentScope?.turn == nil,
+                       let loopVal = loop?.opacity, loopVal > 1e-6,
+                       bwPx == 0, sidesVec == .zero,
                        el.isPlainCycleDecoration, let dt = curve.frameInterval(), dt.isFinite,
                        curve.stops.allSatisfy({ $0.fraction.isFinite && $0.opacity.isFinite &&
                            $0.opacity > 0.001 && $0.opacity <= 1 && paintBg.a * $0.opacity > 0.0005 }) {
@@ -3245,10 +3283,13 @@ extension Runtime {
                             if paintBg.g == 1 { ink.y = 1 }
                             if paintBg.b == 1 { ink.z = 1 }
                         }
+                        let cycleScale = localOpacity / loopVal
+                        let cycleOpacityScale = infoOpacity / loopVal
                         rectInst.fill = SIMD4(ink.x * fill.w, ink.y * fill.w, ink.z * fill.w, fill.w)
                         rectInst.params.w = localOpacity
                         cyclePaint.record(node: nid, element: myElementIndex, path: node.path, index: instances.count,
-                                          rect: rectPx, ink: ink, curve: curve, interval: dt)
+                                          rect: rectPx, ink: ink, scale: cycleScale, opacityScale: cycleOpacityScale,
+                                          curve: curve, interval: dt)
                     }
                     instances.append(rectInst)
                     marks.append(0)
@@ -3654,6 +3695,13 @@ extension Runtime {
                 let iconPx = max(1, Int((iconSizePt * scale).rounded()))
                 let iconColor = applyPressColor(pressTint.color, to: liveTextColor ?? paintStore.get(nid, Props.TEXT_COLOR).map(Color.init) ?? el.textColor ?? defaultForeground, frac: pressTint.frac)
                 let iconKind = textSystem.iconKind(svg)
+                let hasRotLoop: Bool = {
+                    guard let spec = el.loopingSpec else { return false }
+                    switch spec.kind {
+                    case .rotation, .rotationPaced: return true
+                    default: return false
+                    }
+                }()
                 if iconKind == .animatedMono, !reducedMotion {
                     let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
                     let rotated = parentIsRotated || abs(el.rotate) > 1e-4
@@ -3668,7 +3716,7 @@ extension Runtime {
                     let ix: Float
                     let iy: Float
                     if restingExact && exactSide > 1e-4 {
-                        let rigidPx = inheritedSnap.rigid * scale
+                        let rigidPx = inheritedSnap.rigidPixels(scale: scale)
                         ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
                         iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
                     } else {
@@ -3719,6 +3767,9 @@ extension Runtime {
                     oneColor: el.isIconOneColor ? iconColor : nil,
                     mirrored: node.mirroredInRtl
                 ), let baseMip = colorDecoded.mips.first {
+                    if hasRotLoop && !reducedMotion {
+                        cyclePaint.noteMissed("a rotation on a colour icon")
+                    }
                     let atlas = RGBA8Atlas(width: Int(baseMip.width), height: Int(baseMip.height), texels: [UInt8](baseMip.rgba))
                     let region = imagePacker.insert(atlas)
                     let imageEdges = region.edges
@@ -3749,23 +3800,41 @@ extension Runtime {
                     let pw = Float(placed.pixelSize.x)
                     let ph = Float(placed.pixelSize.y)
                     let rotated = parentIsRotated || abs(el.rotate) > 1e-4
+                    let baseTurn = paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation
+                    let rotating = hasRotLoop && !reducedMotion
+                        && loopRuntime.tracks[nid]?.isActive(at: paintStore.nodeTime(nid)) == true
+                    let loopedTurn: Float = hasRotLoop ? (loop?.rotation ?? 0) : 0
+                    let iconTurn = baseTurn + loopedTurn
                     let exactSide = min(effRect.width, effRect.height) * scale
                     let ix: Float, iy: Float
                     // A resting 1:1 mask snaps its own origin, as in Rust's content.rs.
                     // Centering in an already snapped box can shift it by half a texel.
-                    if canSnap, !rotated, nodeScaleMotion == .still, unscaled, !boxGliding, !inFlight,
+                    if canSnap, !rotated, !rotating, nodeScaleMotion == .still, unscaled, !boxGliding, !inFlight,
                        abs(exactSide - iconSizePt * scale) < 1.0 / 512.0,
                        abs(exactSide - pw) < 1.0 / 512.0, pw == ph,
-                       abs(paintStore.get(nid, Props.ICON_TURN) ?? el.iconRotation) < 1e-6 {
-                        let rigidPx = inheritedSnap.rigid * scale
+                       abs(iconTurn) < 1e-6 {
+                        let rigidPx = inheritedSnap.rigidPixels(scale: scale)
                         ix = PixelSnap.iconOnGrid(lo: exactEdgesPx.x, span: effRect.width * scale, exact: exactSide, rigid: rigidPx.x)
                         iy = PixelSnap.iconOnGrid(lo: exactEdgesPx.y, span: effRect.height * scale, exact: exactSide, rigid: rigidPx.y)
                     } else {
                         ix = rectPx.x + (rectPx.z - pw) * 0.5
                         iy = rectPx.y + (rectPx.w - ph) * 0.5
                     }
+                    let rotInLayer = !hasChildren && (el.isolatedLayer || parentInCache || rotated || effBlur > 0.05 || el.backdropBlur > 0)
+                    let rotEligible = publishHitGeometry && loopVisible && !hasChildren && !rotInLayer
+                        && !el.hasAuthoredHandlers && !el.isHit && !el.focusable && el.a11yHelp == nil
+                        && !paintStore.isAnimating(nid, Props.ICON_TURN)
+                    var rotRecord: (node: NodeId, element: Int, path: String, baseTurn: Float)? = nil
+                    if rotating {
+                        if rotEligible {
+                            rotRecord = (nid, myElementIndex, node.path, baseTurn)
+                        } else if rotInLayer {
+                            cyclePaint.noteMissed("a rotation in a layer")
+                        }
+                    }
                     appendIcon(placed, rect: SIMD4(ix, iy, pw, ph), ink: col, clip: activeClip, fade: activeFade,
-                               rotated: rotated)
+                               rotated: rotated, turn: iconTurn, forceFiltered: rotating,
+                               rotationRecord: rotRecord)
                 }
             }
 
@@ -3937,22 +4006,70 @@ extension Runtime {
                 }
                 if focused {
                     let offset = displayCaretByteOffset(for: edit, showingPlaceholder: resolvedInput.showingPlaceholder)
-                    let caret = textSystem.caretRect(in: shaped, utf8Offset: offset, upstream: edit.caretAffinity == .upstream, pixelScale: inputBox.pixelScale)
-                    let x = textLeft + caret.x * sc.x
-                    let y = textTop + caret.y * sc.y
-                    let width = caret.z * sc.x
-                    let height = caret.w * sc.y
+                    let x: Float
+                    let y: Float
+                    let width: Float
+                    let height: Float
+                    var customImeArea: [Float]? = nil
+                    if let geoLines = el.textGeometryLines,
+                       let g = TextGeometryLine.caret(lines: geoLines, content: edit.displayString, at: offset) {
+                        x = rectPx.x / scale + g.x * sc.x
+                        y = rectPx.y / scale + (g.y + g.z * 0.1) * sc.y
+                        width = max(1.5, 1.5 * sc.x)
+                        height = g.z * 0.8 * sc.y
+                        let cyTop = rectPx.y / scale + g.y * sc.y
+                        let chFull = g.z * sc.y
+                        if let pre = edit.preedit {
+                            let base = edit.selectedUTF8Range.lowerBound
+                            let activeClause = edit.effectivePreeditClauses().first(where: { $0.isTarget })
+                                ?? edit.effectivePreeditClauses().first
+                            let ta = activeClause?.utf8Range.lowerBound ?? (pre.cursor?.lowerBound ?? 0)
+                            let tb = activeClause?.utf8Range.upperBound ?? (pre.cursor?.upperBound ?? pre.text.utf8.count)
+                            let a = TextGeometryLine.caret(lines: geoLines, content: edit.displayString, at: base + ta)
+                            let b = tb > ta
+                                ? TextGeometryLine.caretEnd(lines: geoLines, content: edit.displayString, at: base + tb)
+                                : TextGeometryLine.caret(lines: geoLines, content: edit.displayString, at: base + tb)
+                            if let a, let b, abs(a.y - b.y) < 0.5 && b.x > a.x {
+                                customImeArea = [rectPx.x / scale + a.x * sc.x, rectPx.y / scale + a.y * sc.y, (b.x - a.x) * sc.x, a.z * sc.y]
+                            } else if let a {
+                                customImeArea = [rectPx.x / scale + a.x * sc.x, rectPx.y / scale + a.y * sc.y, 2.0 * sc.x, a.z * sc.y]
+                            } else {
+                                customImeArea = [x, cyTop, 2.0 * sc.x, chFull]
+                            }
+                        } else {
+                            customImeArea = [x, cyTop, 2.0 * sc.x, chFull]
+                        }
+                    } else {
+                        let caret = textSystem.caretRect(in: shaped, utf8Offset: offset, upstream: edit.caretAffinity == .upstream, pixelScale: inputBox.pixelScale)
+                        x = textLeft + caret.x * sc.x
+                        y = textTop + caret.y * sc.y
+                        width = caret.z * sc.x
+                        height = caret.w * sc.y
+                    }
                     if publishHitGeometry, let report = newCaptured[myElementIndex] {
                         report.info.caret = [x, y, width, height]
                     }
-                    if windowFocused {
-                        let color = el.caretColor ?? defaultForeground
-                        instances.append(RenderInstance(
-                            rect: SIMD4(x * scale, y * scale, max(2, width * scale), height * scale),
-                            radii: SIMD4(repeating: scale), fill: premulSIMD4(color, opacity: localOpacity, srgb: srgbBlend),
-                            border: .zero, params: SIMD4(0, KIND_RECT, 0, 1), uv: .zero, clip: inputClipEdges, fade: activeFade
-                        ))
-                        marks.append(0)
+                    if publishHitGeometry && !el.isSecure && !isExiting {
+                        imeArea = customImeArea ?? [x, y, max(2.0, width), height]
+                    }
+                    let caretRectPx = SIMD4(x * scale, y * scale, max(2, width * scale), height * scale)
+                    let caretInClip = caretRectPx.z > 0 && caretRectPx.w > 0
+                        && caretRectPx.x + caretRectPx.z > inputClipEdges.x
+                        && caretRectPx.x < inputClipEdges.z
+                        && caretRectPx.y + caretRectPx.w > inputClipEdges.y
+                        && caretRectPx.y < inputClipEdges.w
+                    if windowFocused && caretInClip {
+                        let fp = CaretFingerprint.forInput(node: nid, edit: edit)
+                        let allowBlink = el.caretBlinkEnabled && !edit.hasSelection && edit.preedit == nil
+                        if !publishHitGeometry || caretBlinkVisible(target: fp, allowBlink: allowBlink) {
+                            let color = el.fieldCaretColor(foreground: defaultForeground)
+                            instances.append(RenderInstance(
+                                rect: caretRectPx,
+                                radii: SIMD4(repeating: scale), fill: premulSIMD4(color, opacity: localOpacity, srgb: srgbBlend),
+                                border: .zero, params: SIMD4(0, KIND_RECT, 0, 1), uv: .zero, clip: inputClipEdges, fade: activeFade
+                            ))
+                            marks.append(0)
+                        }
                     }
                 }
             }
@@ -4692,7 +4809,22 @@ extension Runtime {
                         var snap = context.snap
                         var stickyShift = context.stickyShift
                         let authoredTurn = nodePtr.pointee.el.rotate
-                        let turn = (presented?.rotate ?? authoredTurn) + (loop?.rotation ?? 0)
+                        // A static monochrome icon leaf with a rotation loop turns its glyph directly
+                        // via `params.x` without opening a rotated layer, so `loopStep` can step it (`45cbf2fb9`).
+                        let isMonoRotIconLeaf: Bool = {
+                            guard let (svg, _) = nodePtr.pointee.el.iconPayload,
+                                  children.isEmpty,
+                                  abs(authoredTurn) <= 1e-4,
+                                  abs(presented?.rotate ?? 0) <= 1e-4,
+                                  let spec = nodePtr.pointee.el.loopingSpec else { return false }
+                            switch spec.kind {
+                            case .rotation, .rotationPaced:
+                                return textSystem.iconKind(svg) == .mono
+                            default:
+                                return false
+                            }
+                        }()
+                        let turn = (presented?.rotate ?? authoredTurn) + (isMonoRotIconLeaf ? 0 : (loop?.rotation ?? 0))
                         let h: PaintHeader
                         if turn == authoredTurn && !joinedGrowth {
                             h = paintNodeHeader(
@@ -4908,6 +5040,7 @@ extension Runtime {
             let edges = fix.texelEdges
             instances[fix.index].uv = SIMD4(edges.x, edges.y, edges.z - edges.x, edges.w - edges.y)
         }
+        cyclePaint.syncRotationUVs(from: instances)
 
         var explicitPaintOrder: NativePaintOrder<State>? = nil
         var nativeReports: NativeFrameReports<State>? = nil
@@ -4973,7 +5106,25 @@ extension Runtime {
         finishSurfaceVideoPaint(surfaceVideo)
         if publishHitGeometry {
             publishHoverOrder()
+            let preHoverLive = (animSources & AnimSource.live) != 0
             refreshHoverAfterPaint()
+            // A track started during paint/post-paint (such as a hover let go by landing layout)
+            // must be folded into `animSources`/`isAnimating` and block `loopStep` (`2162e1b0a`).
+            if scene.store.running {
+                if scene.store.waitingUntil() == nil && cxSettings.viewTimeScale > 0.0 {
+                    isAnimating = true
+                    animSources |= AnimSource.tracks
+                }
+            } else if (!preHoverLive && (animSources & AnimSource.live) != 0) || liveStore.isAnimating {
+                if liveStore.isAnimating && cxSettings.viewTimeScale > 0.0 {
+                    isAnimating = true
+                    animSources |= AnimSource.live
+                }
+                cyclePaint.otherDeadline()
+            }
+        }
+        if hasOtherPaintDeadline {
+            cyclePaint.otherDeadline()
         }
         if activePaintedLoopsAnimating {
             isAnimating = true

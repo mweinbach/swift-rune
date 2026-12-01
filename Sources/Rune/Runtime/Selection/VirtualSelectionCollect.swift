@@ -40,7 +40,7 @@ internal extension Runtime {
     /// Mounted text `j` as a piece with `range` selected (`Runtime::selected_piece`).
     private func mountedPiece(_ j: Int, _ range: Range<Int>, base: String?) -> SelectedText {
         let n = flatNodes[j]
-        let content = n.effectiveInert ? nil : n.el.selectableContent
+        let content = selectionAllowed(j) ? n.el.selectableContent : nil
         return selectionPiece(path: n.path, key: n.key, content: content?.displayed ?? "", uncopied: content?.uncopied ?? [],
                               source: content?.source, range: range, base: base)
     }
@@ -65,10 +65,9 @@ internal extension Runtime {
         presentedRectByPath[flatNodes[j].path] ?? flatNodes[j].targetRect
     }
 
-    /// What copying a selection that reaches unmounted virtual rows puts on the clipboard: the
-    /// nearest `El.selectionCopy` around both ends says, else the text as collected
-    /// (`Runtime::copy_virtual_text`).
-    func copyVirtualText() -> String? {
+    /// What copying a selection that reaches unmounted virtual rows puts on the clipboard:
+    /// text and HTML (`Runtime::copy_virtual_content`, `f90d09d0e` + `7b5713bd4`).
+    func copyVirtualContent() -> (text: String, html: String?)? {
         guard let h = selectionHolderEnd(), let f = focusHolderEnd(h) else { return nil }
         // An offscreen end counts as its live list.
         guard let n0 = h.mountedIdx ?? h.listIdx, let n1 = f.mountedIdx ?? f.listIdx,
@@ -77,14 +76,28 @@ internal extension Runtime {
         var cur: Int? = n0
         while let p = cur {
             let n = flatNodes[p]
-            if !n.effectiveInert, n.el.hasSelectionCopyHandler, atOrUnder(n1, p) { provider = p; break }
+            if selectionAllowed(p), n.el.hasSelectionCopyHandler, atOrUnder(n1, p) { provider = p; break }
             cur = n.parentIndex
         }
         if let p = provider {
             guard let sel = collectVirtualSelection(base: p) else { return nil }
-            return flatNodes[p].el.invokeSelectionCopy(sel) ?? sel.text
+            let pEl = flatNodes[p].el
+            if let text = pEl.invokeSelectionCopy(sel) {
+                let html: String? = pEl.hasSelectionCopyHtmlHandler
+                    ? pEl.invokeSelectionCopyHtml(sel)
+                    : copySelectionHTML()
+                return (text, html)
+            }
+            return (sel.text, copySelectionHTML())
         }
-        return collectVirtualSelection(base: nil)?.text
+        return collectVirtualSelection(base: nil).map { ($0.text, copySelectionHTML()) }
+    }
+
+    /// What copying a selection that reaches unmounted virtual rows puts on the clipboard: the
+    /// nearest `El.selectionCopy` around both ends says, else the text as collected
+    /// (`Runtime::copy_virtual_text`).
+    func copyVirtualText() -> String? {
+        copyVirtualContent()?.text
     }
 
     /// The whole selection when it reaches offscreen or unbuilt rows, its texts' paths relative to

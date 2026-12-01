@@ -1178,6 +1178,7 @@ public struct App<State> {
     public var setupHook: ((Waker) -> Void)? = nil
     public var pollHook: ((inout State, Double, inout Tx) -> Bool)? = nil
     public var onKeyHook: ((inout State, KeyEvent, inout Tx) -> Bool)? = nil
+    public var onKeyCaptureHook: ((inout State, KeyEvent, inout Tx) -> Bool)? = nil
     public var onFocusHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onModifiersHook: ((inout State, Mods, inout Tx) -> Void)? = nil
     public var onVisibilityHook: ((inout State, Bool, inout Tx) -> Void)? = nil
@@ -1538,6 +1539,16 @@ public struct App<State> {
     public func onKey(_ hook: @escaping (inout State, KeyEvent, inout Tx) -> Bool) -> App<State> {
         var copy = self
         copy.onKeyHook = hook
+        return copy
+    }
+
+    /// Window-wide capture-phase keymap: hears every key down before anything that has focus
+    /// (fields, `El.onKeyPreview`, `El.onKey`, focus navigation, or modal Escape), except keys
+    /// mid-IME-composition (`App::on_key_capture`, `#2983`). Return `true` to consume the key;
+    /// `tx.textFocused()` reports whether an editable text field holds focus.
+    public func onKeyCapture(_ hook: @escaping (inout State, KeyEvent, inout Tx) -> Bool) -> App<State> {
+        var copy = self
+        copy.onKeyCaptureHook = hook
         return copy
     }
 
@@ -2031,6 +2042,8 @@ public struct App<State> {
             _ = runtime.setDisplayRenderingInfo(info)
         }
         runtime.poll = pollHook
+        runtime.onKeyCapture = onKeyCaptureHook
+        runtime.onPopupMenu = onPopupMenuHook
         runtime.onFocus = onFocusHook
         runtime.onModifiers = onModifiersHook
         runtime.onVisibility = onVisibilityHook

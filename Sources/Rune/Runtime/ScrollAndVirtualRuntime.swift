@@ -2681,6 +2681,7 @@ extension Runtime {
             scrollOffsets[vPath] = next
             scrollGlidingPaths.remove(vPath)
             keepDeltas[vPath] = Vec2(0, toY - cur.y)
+            noteSnapPhaseAnchorShift(viewport: vPath, delta: Double(toY - cur.y))
             if vNode.el.layout.stickBottom && delta >= 0 && maxExt.y > 0.5 && abs(toY - maxExt.y) <= 1.0 {
                 wasPinnedToBottom.insert(vPath)
             } else if toY < maxExt.y - 1.0 {
@@ -2735,6 +2736,7 @@ extension Runtime {
             scrollGlidingPaths.remove(k.viewport)
             updateScrollMode(forPath: k.viewport, event: .moved)
             deltas[k.viewport] = Vec2(0, (deltas[k.viewport]?.y ?? 0) + (toY - cur.y))
+            noteSnapPhaseAnchorShift(viewport: k.viewport, delta: Double(toY - cur.y))
             if sNode.el.layout.stickBottom && delta >= 0 && maxExt.y > 0.5 && abs(toY - maxExt.y) <= 1.0 {
                 wasPinnedToBottom.insert(k.viewport)
             } else if toY < maxExt.y - 1.0 {

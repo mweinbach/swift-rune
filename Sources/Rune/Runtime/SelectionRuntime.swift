@@ -131,10 +131,13 @@ public extension Runtime {
         return text
     }
 
-    /// Clipboard string produced by copying the active `El.selectable` selection, honoring the
-    /// nearest `El.selectionCopy` handler spanning the selection (`Runtime::copy_text`).
-    func copySelectionText() -> String? {
-        if selectionSpansUnmounted() { return copyVirtualText() }
+    /// Text and optional HTML produced by copying the active `El.selectable` selection
+    /// (`Runtime::copy_content`, `f90d09d0e` + `7b5713bd4`):
+    /// when a `selectionCopy` provider answers, if it also has `selectionCopyHtml` that closure's
+    /// return value (including `nil` for plain text only) is used; otherwise the drawn HTML is kept
+    /// beside the provider's text by default (`7b5713bd4`).
+    func copySelectionContent() -> (text: String, html: String?)? {
+        if selectionSpansUnmounted() { return copyVirtualContent() }
         let snaps = selectableSnapshotsWithVirtuals()
         guard let sel = selectionState.coordinator.currentSelection(in: snaps),
               let firstSel = sel.texts.first,
@@ -150,7 +153,7 @@ public extension Runtime {
         }
         guard let firstIdx = anchorListIndex(firstSel.path),
               let lastIdx = anchorListIndex(lastSel.path) else {
-            return sel.text.isEmpty ? nil : sel.text
+            return sel.text.isEmpty ? nil : (sel.text, copySelectionHTML())
         }
         let isDescendant: (Int, Int) -> Bool = { nodeIdx, ancestorIdx in
             var cur: Int? = nodeIdx
@@ -163,7 +166,7 @@ public extension Runtime {
         var providerIdx: Int? = nil
         var walk: Int? = firstIdx
         while let p = walk {
-            if !flatNodes[p].effectiveInert && flatNodes[p].el.hasSelectionCopyHandler && isDescendant(lastIdx, p) {
+            if selectionAllowed(p) && flatNodes[p].el.hasSelectionCopyHandler && isDescendant(lastIdx, p) {
                 providerIdx = p
                 break
             }
@@ -183,7 +186,7 @@ public extension Runtime {
             for j in p..<flatNodes.count {
                 if !isDescendant(j, p) { break }
                 let jNode = flatNodes[j]
-                guard !jNode.effectiveInert, let content = jNode.el.selectableContent, !content.displayed.isEmpty else { continue }
+                guard selectionAllowed(j), let content = jNode.el.selectableContent, !content.displayed.isEmpty else { continue }
                 let fullText = content.displayed
                 if let g = group {
                     guard let sIdx = snaps.firstIndex(where: { $0.path == jNode.path }),
@@ -224,10 +227,19 @@ public extension Runtime {
             }
             let providerSel = TextSelection(texts: pieces, text: sel.text, backward: sel.backward)
             if let custom = pNode.el.invokeSelectionCopy(providerSel) {
-                return custom
+                let html: String? = pNode.el.hasSelectionCopyHtmlHandler
+                    ? pNode.el.invokeSelectionCopyHtml(providerSel)
+                    : copySelectionHTML()
+                return (custom, html)
             }
         }
-        return sel.text.isEmpty ? nil : sel.text
+        return sel.text.isEmpty ? nil : (sel.text, copySelectionHTML())
+    }
+
+    /// Clipboard string produced by copying the active `El.selectable` selection, honoring the
+    /// nearest `El.selectionCopy` handler spanning the selection (`Runtime::copy_text`).
+    func copySelectionText() -> String? {
+        copySelectionContent()?.text
     }
 
     /// Semantic `text/html` representation of the active `El.selectable` selection
@@ -321,22 +333,23 @@ private enum VirtualEndpointPos {
 
 internal extension Runtime {
     func selectableNodeText(_ node: FlatNode) -> String? {
-        node.effectiveInert ? nil : node.el.selectableContent?.displayed
+        selectionAllowed(node.index) ? node.el.selectableContent?.displayed : nil
     }
 
     func selectableSnapshots() -> [SelectableNodeSnapshot] {
         var out: [SelectableNodeSnapshot] = []
         out.reserveCapacity(flatNodes.count)
         for node in flatNodes {
-            let content = node.effectiveInert ? nil : node.el.selectableContent
-            let isSel = !node.effectiveInert && !node.el.isSecure && node.el.handlers.editLens == nil && node.el.isSelectable
+            let allowed = selectionAllowed(node.index)
+            let content = allowed ? node.el.selectableContent : nil
+            let isSel = allowed && !node.el.isSecure && node.el.handlers.editLens == nil && node.el.isSelectable
             let copyBreaks = node.el.copyBreaksPair
             out.append(SelectableNodeSnapshot(
                 path: node.path,
                 key: node.key,
                 parentPath: node.parentIndex.map { flatNodes[$0].path },
                 isSelectable: isSel,
-                isSelectionGroup: !node.effectiveInert && node.el.isSelectionGroup,
+                isSelectionGroup: allowed && node.el.isSelectionGroup,
                 isFocusedTextInput: node.path == focusedPath && node.el.handlers.editLens != nil,
                 text: content?.displayed ?? "",
                 rect: presentedRectByPath[node.path] ?? node.targetRect,
@@ -547,7 +560,7 @@ internal extension Runtime {
             guard !src.keys.isEmpty,
                   let listIdx = nodeByPath[listPath],
                   listIdx < flatNodes.count,
-                  !flatNodes[listIdx].effectiveInert else {
+                  selectionAllowed(listIdx) else {
                 continue
             }
             var subtreeEnd = listIdx
@@ -614,7 +627,7 @@ internal extension Runtime {
                     source: src,
                     rowIndex: r,
                     rowSegment: rowSeg,
-                    parentInert: flatNodes[listIdx].effectiveInert,
+                    parentInert: !selectionAllowed(listIdx),
                     baseY: baseY,
                     into: &beforeSnaps
                 )
@@ -632,7 +645,7 @@ internal extension Runtime {
                     source: src,
                     rowIndex: r,
                     rowSegment: rowSeg,
-                    parentInert: flatNodes[listIdx].effectiveInert,
+                    parentInert: !selectionAllowed(listIdx),
                     baseY: baseY,
                     into: &afterSnaps
                 )
@@ -876,20 +889,19 @@ internal extension Runtime {
         }
         #endif
 
-        let copied = copySelectionText()
-        let copiedHTML = copySelectionHTML()
+        let copyContent = copySelectionContent()
         let menu = PopupMenu().item(
             "copy",
             "Copy",
-            enabled: copied != nil,
+            enabled: copyContent != nil,
             keyEquivalent: "mod+c"
         )
         enqueuePopupRequest(ErasedPopupRequest(
             menu: menu,
             anchor: .point(pos.x, pos.y),
             onPick: { _, picked, tx in
-                if picked == "copy", let copied {
-                    let cb = ClipboardContent(copied, html: copiedHTML)
+                if picked == "copy", let copyContent {
+                    let cb = ClipboardContent(copyContent.text, html: copyContent.html)
                     tx.runtimeActions["richClipboardWrite"] = RichClipboardPayload(content: cb)
                 }
             }
@@ -1025,8 +1037,8 @@ internal extension Runtime {
             if isC { return false }
         }
         if isC {
-            guard selectionState.coordinator.phase.selection != nil, let copied = copySelectionText() else { return false }
-            recordCopy(ClipboardContent(copied, html: copySelectionHTML()))
+            guard selectionState.coordinator.phase.selection != nil, let copyContent = copySelectionContent() else { return false }
+            recordCopy(ClipboardContent(copyContent.text, html: copyContent.html))
             return true
         }
         if isA {
@@ -1225,7 +1237,7 @@ internal extension Runtime {
             guard let j = matchIdx, j < nodes.count else { continue }
             let node = nodes[j]
             let el = node.el
-            guard !node.effectiveInert, !el.isSecure, el.handlers.editLens == nil else { continue }
+            guard selectionAllowed(j), !el.isSecure, el.handlers.editLens == nil else { continue }
             guard let content = el.selectableContent, !content.displayed.isEmpty else { continue }
             let len = content.displayed.utf8.count
             let lo = max(0, min(len, item.range.lowerBound))
@@ -1292,9 +1304,21 @@ internal extension Runtime {
         let wasDragging = selectionState.lastDispatchedDragging
         let isDragging = selectionState.coordinator.phase.isDragging
         selectionState.lastDispatchedDragging = isDragging
-        // Nobody listens and nobody heard a selection: nothing to tell.
-        if layoutObservers.selectionChanges.isEmpty && selectionState.coordinator.heardByPath.isEmpty { return }
-        let watchers = layoutObservers.selectionChanges.map { i in (path: flatNodes[i].path, el: flatNodes[i].el) }
+        let hasMenuModal = activeModalPath.flatMap { nodeByPath[$0] }.map { isMenuModal($0) } == true
+        let watchers: [(path: String, el: El<State>)]
+        if hasMenuModal {
+            watchers = flatNodes.indices.compactMap { i in
+                let node = flatNodes[i]
+                guard node.el.hasSelectionChangeHandler,
+                      !selectionSubtreeExiting(i), selectionAllowed(i) else { return nil }
+                return (path: node.path, el: node.el)
+            }
+        } else {
+            // Nobody listens and nobody heard a selection: nothing to tell.
+            if layoutObservers.selectionChanges.isEmpty && selectionState.coordinator.heardByPath.isEmpty { return }
+            watchers = layoutObservers.selectionChanges.map { i in (path: flatNodes[i].path, el: flatNodes[i].el) }
+        }
+        if watchers.isEmpty && selectionState.coordinator.heardByPath.isEmpty { return }
         let selectedPaths = Set(computeActiveSelectionRangesByPath().keys)
         let changes = selectionState.coordinator.collectSelectionChanges(
             elements: watchers, selectedPaths: selectedPaths, released: wasDragging && !isDragging,

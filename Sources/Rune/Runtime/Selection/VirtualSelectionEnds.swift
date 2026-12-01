@@ -78,7 +78,7 @@ internal extension Runtime {
         var cur: Int? = idx
         while let i = cur, i < flatNodes.count {
             let n = flatNodes[i]
-            if !n.effectiveInert && n.el.isSelectionGroup { return n.path }
+            if selectionAllowed(i) && n.el.isSelectionGroup { return n.path }
             cur = n.parentIndex
         }
         return nil
@@ -100,14 +100,53 @@ internal extension Runtime {
         return false
     }
 
-    /// Not inert, and inside the open modal if there is one (`Runtime::allowed`).
+    /// Whether active modal `idx` is a menu modal (`role == .menu` on itself or a direct child),
+    /// excluding dialogs and select listboxes (`secondary.rs::is_menu_modal`, `dbfc78698`).
+    func isMenuModal(_ idx: Int) -> Bool {
+        guard idx < flatNodes.count else { return false }
+        if flatNodes[idx].el.role == .menu { return true }
+        var j = idx + 1
+        while j < flatNodes.count {
+            guard let p = flatNodes[j].parentIndex, p >= idx else { break }
+            if p == idx && flatNodes[j].el.role == .menu { return true }
+            j += 1
+        }
+        return false
+    }
+
+    /// Whether `path` is inside an open menu modal and is not a text field (`focus/set.rs::menu_item`).
+    func isMenuItemPath(_ path: String) -> Bool {
+        guard let i = nodeByPath[path], i < flatNodes.count, !selectionSubtreeExiting(i) else { return false }
+        guard flatNodes[i].el.handlers.editLens == nil, virtualInputs[path] == nil else { return false }
+        var cur: Int? = i
+        while let j = cur, j < flatNodes.count {
+            if flatNodes[j].el.isModal && isMenuModal(j) { return true }
+            cur = flatNodes[j].parentIndex
+        }
+        return false
+    }
+
+    /// Node `idx` takes part in the text selection: normally allowed, or only behind an open
+    /// menu modal (leaving selections behind dialogs excluded, `dbfc78698` + `2247462cc`).
     func selectionAllowed(_ idx: Int) -> Bool {
         guard idx < flatNodes.count else { return false }
         let n = flatNodes[idx]
-        return !n.effectiveInert && (activeModalPath == nil || modalMemberPaths.contains(n.path))
+        if !n.effectiveInert && (activeModalPath == nil || modalMemberPaths.contains(n.path)) {
+            return true
+        }
+        guard !n.authoredInert,
+              let mPath = activeModalPath,
+              let mIdx = nodeByPath[mPath],
+              isMenuModal(mIdx) else {
+            return false
+        }
+        if !outerNonMenuModalMemberPaths.isEmpty {
+            return outerNonMenuModalMemberPaths.contains(n.path)
+        }
+        return true
     }
 
-    /// The node at `path` that's not leaving and is allowed (`Runtime::live`).
+    /// The node at `path` that's not leaving and is allowed (`Runtime::selection_live`).
     func liveNode(_ path: String) -> Int? {
         if let i = nodeByPath[path], i < flatNodes.count, flatNodes[i].path == path,
            !selectionSubtreeExiting(i), selectionAllowed(i) {
@@ -131,7 +170,7 @@ internal extension Runtime {
     /// The part of selectable text `node` that is selected, as copying would take it
     /// (`elements.rs` `ElementInfo::selected`: `range_in` -> `TextSpec::copy_slice`).
     func selectableSelectedSlice(_ node: FlatNode, range: Range<Int>?) -> String? {
-        guard let range, !node.effectiveInert, let content = node.el.selectableContent else { return nil }
+        guard let range, selectionAllowed(node.index), let content = node.el.selectableContent else { return nil }
         let text = content.displayed
         let len = text.utf8.count
         let lo = min(max(0, range.lowerBound), len)
@@ -151,9 +190,9 @@ internal extension Runtime {
         return best
     }
 
-    /// The list at `listPath` is live and not inert (`Runtime::virtual_list_allowed`).
+    /// The list at `listPath` is live and selection-allowed (`Runtime::virtual_list_allowed`).
     func virtualListAllowed(_ listPath: String) -> Int? {
-        guard let listIdx = liveNode(listPath), !flatNodes[listIdx].effectiveInert else { return nil }
+        guard let listIdx = liveNode(listPath), selectionAllowed(listIdx) else { return nil }
         return listIdx
     }
 

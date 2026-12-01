@@ -777,7 +777,7 @@ extension Runtime {
             if let gh = self.growthRows[gKey]?.track.h {
                 return gh
             }
-            if let sh = self.scene.get(node.nodeId, Props.FRAME)?.height {
+            if !node.el.hasLiveRectBinding, let sh = self.scene.get(node.nodeId, Props.FRAME)?.height {
                 return sh
             }
             return node.targetRect.height

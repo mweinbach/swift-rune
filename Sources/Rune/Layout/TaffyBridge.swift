@@ -140,11 +140,15 @@ enum TaffyBridge {
         case .auto:
             return RuneTaffy.Line(start: .auto, end: mappedEnd)
         case .line(let n):
-            return RuneTaffy.Line(start: .line(Int16(n)), end: mappedEnd)
+            let clamped = Int16(clamping: n)
+            return RuneTaffy.Line(start: .line(clamped), end: mappedEnd)
         case .span(let count):
-            return RuneTaffy.Line(start: .span(UInt16(max(1, count))), end: mappedEnd)
+            let clamped = UInt16(clamping: max(1, count))
+            return RuneTaffy.Line(start: .span(clamped), end: mappedEnd)
         case .lineSpan(let line, let span):
-            return RuneTaffy.Line(start: .line(Int16(line)), end: .span(UInt16(max(1, span))))
+            let clampedLine = Int16(clamping: line)
+            let clampedSpan = UInt16(clamping: max(1, span))
+            return RuneTaffy.Line(start: .line(clampedLine), end: .span(clampedSpan))
         case .area(let name):
             return RuneTaffy.Line(start: .namedLine(name, 1), end: .namedLine(name, -1))
         }

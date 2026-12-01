@@ -703,10 +703,15 @@ public extension Runtime {
     }
 
     /// A keyboard focus move or a text field takes the selection's keyboard ownership.
-    /// A pointer highlighting another row leaves the selection alone.
+    /// A pointer highlighting another row leaves the selection alone, and so does a menu item
+    /// (a context menu opened over the selection acts on it, as a browser's does, `dbfc78698`).
     internal func assignFocusPath(_ path: String?, keyboard: Bool) {
+        if focusedPath != path {
+            caretBlinkMachine.activity()
+        }
         if let path, focusedPath != path, selectionState.coordinator.phase.selection != nil,
            keyboard || focusedInputElement(at: path)?.handlers.editLens != nil,
+           !isMenuItemPath(path),
            let held = textSelection(), held.path != path {
             selectionState.edgeScroll.stop()
             clearTextSelectionPhase()

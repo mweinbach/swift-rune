@@ -559,6 +559,18 @@ internal enum ElDisplayResolver {
             return c
         }
 
+        if isHiddenSecure {
+            style.noWrapRanges = []
+        } else if !style.noWrapRanges.isEmpty {
+            let mapped: [Range<Int>]
+            if let map = caseMap {
+                mapped = style.noWrapRanges.map { map.displayedRange(forSourceUTF8Range: $0) }
+            } else {
+                mapped = style.noWrapRanges
+            }
+            style.noWrapRanges = TextNoWrap.sanitize(mapped, in: displayedText)
+        }
+
         let resolvedRings: [(range: Range<Int>, color: Color, width: Float)] = isHiddenSecure ? [] : el.spanRingsSpec.compactMap { entry in
             let r = caseMap?.displayedRange(forSourceUTF8Range: entry.range) ?? entry.range
             guard !r.isEmpty else { return nil }

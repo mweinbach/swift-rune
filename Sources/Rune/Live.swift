@@ -170,6 +170,7 @@ private enum LiveSourceIdCounter {
 enum LiveOperation: Sendable, Equatable {
     case set(MotionLanes)
     case snap(MotionLanes)
+    case moving(to: MotionLanes, velocity: MotionLanes)
     case pulse(active: MotionLanes, rest: MotionLanes, holdSeconds: Double)
 }
 
@@ -230,6 +231,26 @@ final class LiveSource: @unchecked Sendable {
         lanes = newLanes
         sequence &+= 1
         lastOp = snap ? .snap(newLanes) : .set(newLanes)
+        wakers.removeAll { $0.ref == nil }
+        toWake = wakers.compactMap(\.ref)
+        subscriptions.removeAll { $0.wake == nil }
+        wakesToNotify = subscriptions.compactMap { sub in
+            guard sub.isActive, let w = sub.wake else { return nil }
+            return w
+        }
+        lock.unlock()
+        for w in toWake { w.wake() }
+        for w in wakesToNotify { w.notify() }
+        return true
+    }
+
+    func publishMoving(_ newLanes: MotionLanes, velocity: MotionLanes) -> Bool {
+        var toWake: [Waker] = []
+        var wakesToNotify: [LiveWake] = []
+        lock.lock()
+        lanes = newLanes
+        sequence &+= 1
+        lastOp = .moving(to: newLanes, velocity: velocity)
         wakers.removeAll { $0.ref == nil }
         toWake = wakers.compactMap(\.ref)
         subscriptions.removeAll { $0.wake == nil }
@@ -311,6 +332,18 @@ public struct Live<T: LiveValue>: Sendable {
     public func set(_ value: T) -> Bool {
         guard let encoded = value.encodeLiveLanes() else { return false }
         return source.publish(encoded, snap: false)
+    }
+
+    /// Publishes `value` with an initial `velocity` (units per second) for smoothed bindings
+    /// (`rune_core::live::Live::set_with_velocity`, `#2978`).
+    ///
+    /// A smoothed binding's spring starts at `velocity` instead of carrying its previous velocity;
+    /// unsmoothed bindings (and color/rect/rangeValue bindings) land as with `set(_:)`.
+    @discardableResult
+    public func setWithVelocity(_ value: T, velocity: T) -> Bool {
+        guard let encoded = value.encodeLiveLanes(),
+              let encodedVelocity = velocity.encodeLiveLanes() else { return false }
+        return source.publishMoving(encoded, velocity: encodedVelocity)
     }
 
     /// Publishes `value` and snaps any `.smooth(...)` spring immediately to rest.

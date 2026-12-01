@@ -69,7 +69,11 @@ public struct SelectionStyle: Hashable, Sendable {
 extension El {
     internal func fieldSelectionColor(foreground: Color, active: Bool) -> Color {
         resolvedSelectionStyle?.pick(active: active).highlight ?? selectionColor
-            ?? (caretColor == nil ? foreground : .white).alpha(0.2)
+            ?? (textColor ?? foreground).alpha(0.2)
+    }
+
+    internal func fieldCaretColor(foreground: Color) -> Color {
+        caretColor ?? textColor ?? foreground
     }
 }
 
@@ -138,6 +142,18 @@ public extension El {
         copy.runtimeExtras[Self.selectionCopyExtraKey] = SelectionCopyBox(handler)
         return copy
     }
+
+    /// Customizes the HTML placed on the clipboard beside `El.selectionCopy`'s text for the same
+    /// selection (`El::selection_copy_html`, `#3012` + `#3034`).
+    ///
+    /// Only read when this element's `selectionCopy` answers; returning `nil` copies plain text
+    /// alone. When unset, copying keeps the drawn text's HTML beside `selectionCopy`'s text
+    /// (net HEAD `7b5713bd4` default).
+    func selectionCopyHtml(_ handler: @escaping (TextSelection) -> String?) -> Self {
+        var copy = self
+        copy.runtimeExtras[Self.selectionCopyHtmlExtraKey] = SelectionCopyBox(handler)
+        return copy
+    }
 }
 
 internal extension El {
@@ -147,6 +163,7 @@ internal extension El {
     static var keepsTextSelectionExtraKey: String { "rune.keepsTextSelection" }
     static var onSelectionChangeExtraKey: String { "rune.onSelectionChange" }
     static var selectionCopyExtraKey: String { "rune.selectionCopy" }
+    static var selectionCopyHtmlExtraKey: String { "rune.selectionCopyHtml" }
 
     var isSelectable: Bool {
         !isSecure && ((runtimeExtras[Self.selectableExtraKey] as? Bool) ?? false)
@@ -172,6 +189,10 @@ internal extension El {
         runtimeExtras[Self.selectionCopyExtraKey] is SelectionCopyBox
     }
 
+    var hasSelectionCopyHtmlHandler: Bool {
+        runtimeExtras[Self.selectionCopyHtmlExtraKey] is SelectionCopyBox
+    }
+
     @discardableResult
     func invokeSelectionChange(state: inout State, change: SelectionChange, tx: inout Tx) -> Bool {
         guard let box = runtimeExtras[Self.onSelectionChangeExtraKey] as? SelectionChangeBox<State> else {
@@ -183,6 +204,13 @@ internal extension El {
 
     func invokeSelectionCopy(_ selection: TextSelection) -> String? {
         guard let box = runtimeExtras[Self.selectionCopyExtraKey] as? SelectionCopyBox else {
+            return nil
+        }
+        return box.handler(selection)
+    }
+
+    func invokeSelectionCopyHtml(_ selection: TextSelection) -> String? {
+        guard let box = runtimeExtras[Self.selectionCopyHtmlExtraKey] as? SelectionCopyBox else {
             return nil
         }
         return box.handler(selection)

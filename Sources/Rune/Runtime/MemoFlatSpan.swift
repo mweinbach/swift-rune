@@ -20,6 +20,7 @@ struct FlatMemoContext: Equatable {
     let inert: Bool
     let z: Int
     let instant: Bool
+    let instantEntrances: Bool
     let row: ParityRowLayout
     let underFold: Bool
     let styleSpring: Spring?

@@ -125,6 +125,309 @@ public enum PixelHold: Sendable, Equatable {
     }
 }
 
+// MARK: - Reflow Snap Phase (`crates/rune/src/runtime/scroll/drawn.rs`, commit `af40644a8`)
+
+/// Snapshot of a scroll viewport's last paint used to detect synchronous commit reflow (`drawn.rs::SnapAnchor`).
+public struct SnapAnchor: Sendable, Equatable {
+    public var commitGen: UInt64
+    public var drawn: Float
+    public var pinned: Bool
+    public var tailNode: NodeId?
+    public var tailY: Float
+    public var settled: Bool
+    public var virtualBefore: Float
+
+    public init(
+        commitGen: UInt64,
+        drawn: Float,
+        pinned: Bool,
+        tail: (NodeId, Float)?,
+        settled: Bool,
+        virtualBefore: Float
+    ) {
+        self.commitGen = commitGen
+        self.drawn = drawn
+        self.pinned = pinned
+        self.tailNode = tail?.0
+        self.tailY = tail?.1 ?? 0
+        self.settled = settled
+        self.virtualBefore = virtualBefore
+    }
+
+    public var tail: (NodeId, Float)? {
+        get { tailNode.map { ($0, tailY) } }
+        set {
+            tailNode = newValue?.0
+            tailY = newValue?.1 ?? 0
+        }
+    }
+}
+
+/// Events driving `SnapPhase` (`drawn.rs::SnapEvent`).
+public enum SnapEvent: Sendable {
+    /// Content above an anchored reader shifted `delta` points and scroll offset moved by the same
+    /// amount to keep the anchor stationary on screen.
+    case anchorShift(Double)
+    /// A scroll viewport is painting on a frame that needs fresh layout sampling.
+    case paint(
+        commitGen: UInt64,
+        drawn: Float,
+        pinned: Bool,
+        tail: (NodeId, Float)?,
+        tailSettled: Bool,
+        virtualBefore: Float,
+        scale: Float
+    )
+    /// A pure scroll / animation frame with unchanged `commitGen`, `pinned`, and `scale`.
+    case still(drawn: Float)
+    /// The viewport was concealed.
+    case concealed
+}
+
+/// Explicit state machine tracking the vertical device-pixel phase in `[-0.5, 0.5)` (quantized
+/// onto the 1/64 px grid) absorbed from synchronous reflow and virtual-window shifts above
+/// stationary rows (`drawn.rs::SnapPhase`, commit `af40644a8`).
+public enum SnapPhase: Sendable, Equatable {
+    case unseen
+    case active(
+        scale: Float,
+        phasePx: Double,
+        pendingShift: Double,
+        anchor: SnapAnchor?
+    )
+
+    public static let `default`: SnapPhase = .unseen
+
+    /// Wraps a device-pixel phase onto the exact 1/64 px grid in `[-0.5, 0.5)` (`wrap_phase_px`).
+    public static func wrapPhasePx(_ px: Double) -> Float {
+        guard px.isFinite else { return 0.0 }
+        let q = Int64((px * 64.0).rounded())
+        var r = q % 64
+        if r < 0 { r += 64 }
+        let centered = r >= 32 ? (r - 64) : r
+        return Float(centered) / 64.0
+    }
+
+    private static func remEuclid1(_ x: Double) -> Double {
+        let r = x.truncatingRemainder(dividingBy: 1.0)
+        return r < 0.0 ? (r + 1.0) : (r == 0.0 ? 0.0 : r)
+    }
+
+    /// Whether this paint frame needs a subtree sample (`scroll_snap_sample`). Pure scroll and
+    /// animation frames with unchanged `commitGen`, `pinned`, and `scale` skip the walk.
+    public func needsSample(commitGen: UInt64, pinned: Bool, scale: Float) -> Bool {
+        switch self {
+        case .unseen:
+            return true
+        case let .active(s, _, pendingShift, anchor):
+            if s != scale || pendingShift != 0.0 { return true }
+            guard let a = anchor else { return true }
+            return a.commitGen != commitGen || a.pinned != pinned || !a.settled
+        }
+    }
+
+    /// Advances the state machine and returns the current vertical device-pixel phase.
+    @discardableResult
+    public mutating func step(_ event: SnapEvent) -> Float {
+        switch event {
+        case .concealed:
+            self = .unseen
+            return 0.0
+
+        case .anchorShift(let delta):
+            guard case .active(let scale, let phasePx, var pendingShift, var anchor) = self else {
+                return 0.0
+            }
+            if delta != 0.0 && delta.isFinite {
+                pendingShift += delta
+                if var a = anchor {
+                    a.drawn += Float(delta)
+                    if a.tailNode != nil {
+                        a.tailY += Float(delta)
+                    }
+                    anchor = a
+                }
+                self = .active(scale: scale, phasePx: phasePx, pendingShift: pendingShift, anchor: anchor)
+            }
+            return Self.wrapPhasePx(phasePx)
+
+        case .still(let drawn):
+            guard case .active(let scale, let phasePx, let pendingShift, var anchor) = self else {
+                return 0.0
+            }
+            if var a = anchor {
+                a.drawn = drawn
+                anchor = a
+                self = .active(scale: scale, phasePx: phasePx, pendingShift: pendingShift, anchor: anchor)
+            }
+            return Self.wrapPhasePx(phasePx)
+
+        case let .paint(commitGen, drawn, pinned, tail, tailSettled, virtualBefore, scale):
+            guard scale.isFinite && scale > 0.0 else {
+                self = .unseen
+                return 0.0
+            }
+            func nextAnchor(from prev: SnapAnchor?) -> SnapAnchor {
+                if tailSettled {
+                    return SnapAnchor(
+                        commitGen: commitGen,
+                        drawn: drawn,
+                        pinned: pinned,
+                        tail: tail,
+                        settled: true,
+                        virtualBefore: virtualBefore
+                    )
+                }
+                return SnapAnchor(
+                    commitGen: commitGen,
+                    drawn: drawn,
+                    pinned: pinned,
+                    tail: prev.flatMap { $0.settled ? $0.tail : nil },
+                    settled: false,
+                    virtualBefore: virtualBefore
+                )
+            }
+            switch self {
+            case .unseen:
+                self = .active(scale: scale, phasePx: 0.0, pendingShift: 0.0, anchor: nextAnchor(from: nil))
+                return 0.0
+            case .active(let oldScale, _, _, _) where oldScale != scale:
+                self = .active(scale: scale, phasePx: 0.0, pendingShift: 0.0, anchor: nextAnchor(from: nil))
+                return 0.0
+            case .active(_, var phasePx, let pendingShift, let anchor):
+                let s64 = Double(scale)
+                var deltaPx = pendingShift * s64
+                if let prev = anchor, prev.commitGen != commitGen {
+                    let dbefore = Double(virtualBefore) - Double(prev.virtualBefore)
+                    if dbefore != 0.0 {
+                        deltaPx -= dbefore * s64
+                    }
+                    if prev.settled && prev.pinned && pinned && tailSettled,
+                       let (prevId, prevY) = prev.tail,
+                       let (curId, curY) = tail,
+                       prevId == curId {
+                        let dy = Double(curY) - Double(prevY)
+                        let dd = Double(drawn) - Double(prev.drawn)
+                        if dy * dd > 0.0 {
+                            let sign: Double = dy >= 0.0 ? 1.0 : -1.0
+                            deltaPx += sign * min(abs(dy), abs(dd)) * s64
+                        }
+                    }
+                }
+                if deltaPx != 0.0 {
+                    phasePx = Self.remEuclid1(phasePx + deltaPx)
+                }
+                self = .active(scale: scale, phasePx: phasePx, pendingShift: 0.0, anchor: nextAnchor(from: anchor))
+                return Self.wrapPhasePx(phasePx)
+            }
+        }
+    }
+}
+
+internal extension Runtime {
+    /// Records an anchor-preserving vertical offset delta on `viewport` so its `SnapPhase` absorbs
+    /// the fractional pixel phase without jumping stationary rows (`af40644a8`).
+    func noteSnapPhaseAnchorShift(viewport: String, delta: Double) {
+        guard delta != 0.0, delta.isFinite else { return }
+        var phase = snapPhases[viewport] ?? .unseen
+        _ = phase.step(.anchorShift(delta))
+        snapPhases[viewport] = phase
+    }
+
+    /// Resets `SnapPhase` for a concealed scroll viewport (`af40644a8`).
+    func concealSnapPhase(viewport: String) {
+        if var phase = snapPhases[viewport] {
+            _ = phase.step(.concealed)
+            snapPhases[viewport] = phase
+        }
+    }
+
+    /// Samples `(tail, tailSettled, virtualBefore)` for scroll viewport `idx` on a commit frame,
+    /// descending through single-child wrapper containers (`drawn.rs::scroll_snap_sample`).
+    func scrollSnapSample(for idx: Int) -> (tail: (NodeId, Float)?, settled: Bool, virtualBefore: Float) {
+        guard idx < flatNodes.count else { return (nil, true, 0.0) }
+        let top = flatNodes[idx].targetRect.top
+        var container = idx
+        if flatNodes[container].el.growthSpec == nil {
+            while true {
+                var firstChild: Int? = nil
+                var childCount = 0
+                var j = container + 1
+                while j < flatNodes.count {
+                    guard let p = flatNodes[j].parentIndex, p >= container else { break }
+                    if p == container, !scene.isExiting(flatNodes[j].nodeId), scene.hasNode(flatNodes[j].nodeId) {
+                        if firstChild == nil { firstChild = j }
+                        childCount += 1
+                        if childCount > 1 { break }
+                    }
+                    j += 1
+                }
+                guard childCount == 1, let first = firstChild else { break }
+                var hasGrandchild = false
+                var k = first + 1
+                while k < flatNodes.count {
+                    guard let p = flatNodes[k].parentIndex, p >= first else { break }
+                    if p == first, !scene.isExiting(flatNodes[k].nodeId), scene.hasNode(flatNodes[k].nodeId) {
+                        hasGrandchild = true
+                        break
+                    }
+                    k += 1
+                }
+                guard hasGrandchild else { break }
+                container = first
+                if flatNodes[container].el.growthSpec != nil { break }
+            }
+        }
+        let vPath = flatNodes[container].path
+        let vState = virtualLists[vPath] ?? virtualLists.values.first(where: { $0.scrollPath == vPath && !$0.nested })
+        let virtualBefore: Float = vState?.lastMountedSnapshot.map { snap in
+            Snap.grid(snap.topSpacerH, scale: pixelScale)
+        } ?? 0.0
+        var lastChild: Int? = nil
+        var j = container + 1
+        while j < flatNodes.count {
+            guard let p = flatNodes[j].parentIndex, p >= container else { break }
+            if p == container, !scene.isExiting(flatNodes[j].nodeId), scene.hasNode(flatNodes[j].nodeId) {
+                lastChild = j
+            }
+            j += 1
+        }
+        guard let last = lastChild else {
+            return (nil, true, virtualBefore)
+        }
+        let node = flatNodes[last]
+        let settled = abs(node.growthRowProjectionY) <= 1e-4
+        return ((node.nodeId, node.targetRect.top - top), settled, virtualBefore)
+    }
+
+    /// Advances `SnapPhase` for vertical scroll viewport `node` and returns its vertical device-pixel
+    /// phase in `[-0.5, 0.5)` (`af40644a8`).
+    func advanceSnapPhase(for node: FlatNode, drawnY: Float, scale: Float) -> Float {
+        guard node.el.layout.scrollAxes.contains(.vertical) else { return 0.0 }
+        let path = node.path
+        var phase = snapPhases[path] ?? .unseen
+        let commitGen = UInt64(viewCommitCount)
+        let pinned = wasPinnedToBottom.contains(path)
+        let out: Float
+        if phase.needsSample(commitGen: commitGen, pinned: pinned, scale: scale) {
+            let sample = scrollSnapSample(for: node.index)
+            out = phase.step(.paint(
+                commitGen: commitGen,
+                drawn: drawnY,
+                pinned: pinned,
+                tail: sample.tail,
+                tailSettled: sample.settled,
+                virtualBefore: sample.virtualBefore,
+                scale: scale
+            ))
+        } else {
+            out = phase.step(.still(drawn: drawnY))
+        }
+        snapPhases[path] = phase
+        return out
+    }
+}
+
 // MARK: - Instant Scroll Hover Hold (`crates/rune/src/runtime/scroll/nudge.rs`)
 
 /// A viewport's instant-scroll hover hold (`nudge.rs::Nudge`).

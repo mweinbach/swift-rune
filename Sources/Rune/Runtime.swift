@@ -318,6 +318,7 @@ public final class Runtime<State> {
         var localRect: MotionRect
         var targetRect: MotionRect
         var effectiveInert: Bool
+        var authoredInert: Bool
         var element: FlatElement<State>
         var unscrolledRect: MotionRect
         var committedLayoutTarget: MotionRect
@@ -411,6 +412,7 @@ public final class Runtime<State> {
             self.scrollShift = scrollShift
             self.localSize = localSize ?? Vec2(localRect.width, localRect.height)
             self.effectiveInert = effectiveInert
+            self.authoredInert = effectiveInert
             self.zOrder = zOrder
             self.inheritedScale = inheritedScale
             self.enclosingScrollIndex = enclosingScrollIndex
@@ -454,6 +456,7 @@ public final class Runtime<State> {
         var inheritedInert: Bool
         var inheritedZ: Int
         var inInstantSubtree: Bool
+        var inInstantEntrances: Bool = false
         var inheritedClipFades: [EdgeFadeSpec]
         var enclosingScrollIndex: Int?
         var enclosingVScrollIndex: Int?
@@ -479,6 +482,7 @@ public final class Runtime<State> {
               item.foldHeaderPath == nil, item.growthPlacementShiftY == 0 else { return nil }
         return FlatMemoContext(frame: frame, flow: item.parentFlow, directed: item.parentDirected,
             inert: item.inheritedInert, z: item.inheritedZ, instant: item.inInstantSubtree,
+            instantEntrances: item.inInstantEntrances,
             row: item.rowLayout, underFold: item.parentUnderFold, styleSpring: item.inheritedStyleSpring)
     }
 
@@ -697,6 +701,13 @@ public final class Runtime<State> {
             }
             // frame.rs:77-81: a focus change marks the state dirty only when a selection takes
             // its active or inactive pair (`windowFocusRepaintsSelection`).
+            if windowFocused != oldValue {
+                if windowFocused {
+                    caretBlinkMachine.activity()
+                } else {
+                    caretBlinkMachine.deactivate()
+                }
+            }
             if windowFocused != oldValue, windowFocusRepaintsSelection {
                 needsCommit = true
                 commitWhyPending |= CommitWhy.dirty
@@ -706,6 +717,26 @@ public final class Runtime<State> {
             }
         }
     }
+    /// Window-wide capture-phase key hook (`App.onKeyCapture`, `12223125f`).
+    public var onKeyCapture: KeyHandlerFn? = nil
+    /// In-window fallback pop-up menu hook (`App.onPopupMenu`, `59427d617`).
+    public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
+    /// Forces popup menus onto `onPopupMenu` instead of native presentation (used by hosts/tests).
+    public var forcePopupMenuFallback: Bool = false
+    internal var popupFallbackActive: Bool = false
+    internal var viewTabIntoView: Bool = false
+    internal var viewFocusIntoPopovers: Bool = false
+    internal var viewOptionTab: Bool = false
+    internal var outerNonMenuModalMemberPaths: Set<String> = []
+    internal var explicitWindowFocusForBlink: Bool? = nil
+    internal var systemCaretBlinkTiming: CaretBlinkTiming? = .default
+    internal var caretBlinkMachine = CaretBlinkMachine()
+    internal var caretBlinkSeenThisPaint: Bool = false
+    internal var caretBlinkNextWake: Double? = nil
+    /// Number of full paint passes executed (`Runtime::paint_count`, for `loopStep` verification).
+    public internal(set) var paintCount: UInt64 = 0
+    /// Per-viewport vertical pixel-snap phase state machines (`af40644a8`).
+    internal var snapPhases: [String: SnapPhase] = [:]
     public var clearColor: Color = Color(r: 0, g: 0, b: 0, a: 1)
 
     public let textSystem: TextSystem
@@ -2048,6 +2079,9 @@ public final class Runtime<State> {
             if liveVisible, cxSettings.viewTimeScale > 0, let due = nextImageWake {
                 best = min(best ?? .infinity, max(now, due))
             }
+            if let blinkDue = caretBlinkWakeDeadline(), blinkDue >= now {
+                best = best.map { min($0, blinkDue) } ?? blinkDue
+            }
         }
         if let storeWake = scene.store.waitingUntil() {
             let scale = Double(cxSettings.viewTimeScale)
@@ -2610,6 +2644,7 @@ public final class Runtime<State> {
         if didCommitThisFrame {
             RuntimeMidFrameHook.current?()
         }
+        deliverPopupFallbackAndReleasePointerIfNeeded(at: now)
         if virtualFillNeedsCommit || virtualFillWantsDraw {
             virtualFillNeedsCommit = false
             virtualFillWantsDraw = false
@@ -3368,6 +3403,9 @@ public final class Runtime<State> {
         }
         lastViewOnlyMemoIds = viewTouchedBox.ids
         cxSettings.viewDefaults = cx.envState.defaults
+        viewTabIntoView = cx.tabIntoViewEnabled
+        viewFocusIntoPopovers = cx.focusIntoPopoversEnabled
+        viewOptionTab = cx.optionTabEnabled
         let passHelpLook = cx.helpLook ?? cx.envState.defaults.help
         cxSettings.captionColor = cx.envState.captionColor
         if cx.envState.titlebar != cxSettings.titlebarOverride { cxSettings.titlebarSetChanged = true }
@@ -4691,7 +4729,8 @@ public final class Runtime<State> {
             } else {
                 specTransition = nil
             }
-            let specSnapMount: Bool = commitCut || commitKind.snaps || (ancestorInstant && childInstant && el._cold?.enterInInstant != true) || (reducedMotion && specTransition == nil)
+            let childInstantEntrances = item.inInstantEntrances || el.hasInstantEntrances
+            let specSnapMount: Bool = commitCut || commitKind.snaps || childInstantEntrances || (ancestorInstant && childInstant && el._cold?.enterInInstant != true) || (reducedMotion && specTransition == nil)
             let specEnterDelay: Float = (el.enterDelay > 0 && viewCommitCount > 1 && !cut && !commitKind.snaps && !commitKind.lands && !ancestorInstant && isFreshMount) ? el.enterDelay : 0
             ancestorInstants.append(ancestorInstant)
 
@@ -4761,7 +4800,8 @@ public final class Runtime<State> {
                childStaticInh.scale == Vec2(1, 1), childStaticInh.anchor == childStaticInh.anchorTo,
                childStaticInh.offset == .zero {
                 let context = FlatMemoContext(frame: flatFrame, flow: nodeFlow, directed: nodeDirected,
-                    inert: effectiveInert, z: ownZ, instant: childInstant, row: childInRow,
+                    inert: effectiveInert, z: ownZ, instant: childInstant,
+                    instantEntrances: childInstantEntrances, row: childInRow,
                     underFold: item.parentUnderFold, styleSpring: nodeStyleSpring)
                 if let source = item.virtualRow, (captureMount || stableForFlatReplay(nid)),
                    let inherited = Self.retainedRowInputs(item, frame: flatFrame),
@@ -4820,6 +4860,7 @@ public final class Runtime<State> {
                     inheritedInert: effectiveInert,
                     inheritedZ: ownZ,
                     inInstantSubtree: childInstant,
+                    inInstantEntrances: childInstantEntrances,
                     inheritedClipFades: childClipFades,
                     enclosingScrollIndex: !el.layout.scrollAxes.isEmpty ? myIndex : item.enclosingScrollIndex,
                     enclosingVScrollIndex: el.layout.scrollAxes.contains(.vertical) ? myIndex : item.enclosingVScrollIndex,
@@ -5511,6 +5552,33 @@ public final class Runtime<State> {
             for i in 0..<pass.nodes.count where !memberIndices.contains(i) {
                 pass.nodes[i].effectiveInert = true
             }
+            // If the active modal is a menu modal nested inside an outer non-menu modal (e.g. a
+            // dialog), record the outer modal's members so `selectionAllowed` still excludes nodes
+            // behind the dialog (`2247462cc`).
+            func passIsMenuModal(_ idx: Int) -> Bool {
+                if pass.nodes[idx].el.role == .menu { return true }
+                var j = idx + 1
+                while j < pass.nodes.count {
+                    guard let p = pass.nodes[j].parentIndex, p >= idx else { break }
+                    if p == idx && pass.nodes[j].el.role == .menu { return true }
+                    j += 1
+                }
+                return false
+            }
+            var newOuterNonMenuMembers: Set<String> = []
+            if passIsMenuModal(modalRootIdx),
+               let outerIdx = roles.indices.last(where: { $0 != modalRootIdx && roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal && !passIsMenuModal($0) }) {
+                let outerPrefix = pass.nodes[outerIdx].path
+                for i in outerIdx..<pass.nodes.count {
+                    let p = pass.nodes[i].path
+                    if p == outerPrefix || p.hasPrefix(outerPrefix + "/") {
+                        newOuterNonMenuMembers.insert(p)
+                    }
+                }
+            }
+            outerNonMenuModalMemberPaths = newOuterNonMenuMembers
+        } else {
+            outerNonMenuModalMemberPaths = []
         }
         modalMemberPaths = newModalMembers
         activeModalPath = newActiveModalPath
@@ -6122,7 +6190,8 @@ public final class Runtime<State> {
             var previouslyDrawn: Set<NodeId>?
             for i in layoutObservers.heldLandingWidths {
                 let n = pass.nodes[i]
-                guard scene.hasNode(n.nodeId),
+                guard !n.el.hasLiveRectBinding,
+                      scene.hasNode(n.nodeId),
                       let drawn = scene.get(n.nodeId, Props.FRAME) else { continue }
                 let was = scene.store.target(n.nodeId, Props.FRAME) ?? drawn
                 guard abs(was.width - n.localRect.width) >= 0.5 else { continue }
@@ -6138,7 +6207,7 @@ public final class Runtime<State> {
                 var anchorIdx: Int?
                 for c in (i + 1)..<end where pass.nodes[c].parentIndex == i {
                     let cId = pass.nodes[c].nodeId
-                    guard scene.hasNode(cId), !scene.isExiting(cId) else { continue }
+                    guard !pass.nodes[c].el.hasLiveRectBinding, scene.hasNode(cId), !scene.isExiting(cId) else { continue }
                     if previouslyDrawn?.contains(cId) == true {
                         anchorIdx = c
                         break
@@ -6513,6 +6582,7 @@ public final class Runtime<State> {
                   parentEl.foldGlideSpec == nil,
                   let explicitLayout = n.el.layoutAnim,
                   !n.el.hasInstantChanges,
+                  !n.el.hasLiveRectBinding,
                   let resolvedLa = specs[i].layoutAnim else { continue }
             if case .instant = resolvedLa.y.curve {} else { continue }
             if case .instant = explicitLayout.y.curve { continue }
@@ -7277,6 +7347,44 @@ public final class Runtime<State> {
         }
         inputMachines.focusMachine.lastFocusSelectedByGroup = nextSelectedByGroup
 
+        // With `Cx.focusIntoPopovers`, a non-modal dialog (a popover) mounting while keyboard
+        // focus is on the trigger it returns focus to moves focus inside: its `.autofocus`
+        // descendant, else its first focusable descendant (`840db4024` + `f4853698b`).
+        if viewFocusIntoPopovers && !txBlur && focusKeyboard && txFocusKey == nil && activeModalPath == nil,
+           let currentFocused = focusedPath {
+            func pathWithin(_ child: String, _ ancestor: String) -> Bool {
+                child == ancestor || ancestor.isEmpty || child.hasPrefix(ancestor + "/")
+            }
+            for i in flatNodes.indices {
+                let n = flatNodes[i]
+                guard let returnKey = n.el.focusReturnKey,
+                      n.el.role == .dialog,
+                      !n.el.isModal,
+                      !n.effectiveInert,
+                      n.el.opacity > 0,
+                      prevByPath[n.path] == nil else { continue }
+                guard let anchor = flatNodes.first(where: { matchesAuthoredKey($0.key, returnKey) }),
+                      pathWithin(currentFocused, anchor.path) else { continue }
+                var firstFocusable: Int? = nil
+                var autofocusIdx: Int? = nil
+                var j = i + 1
+                while j < flatNodes.count && pathWithin(flatNodes[j].path, n.path) {
+                    if !flatNodes[j].effectiveInert && flatNodes[j].el.opacity > 0 && canFocusIndex(j) {
+                        if firstFocusable == nil { firstFocusable = j }
+                        if flatNodes[j].el.autofocus {
+                            autofocusIdx = j
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                if let targetIdx = autofocusIdx ?? firstFocusable {
+                    nextIdx = targetIdx
+                    break
+                }
+            }
+        }
+
         var returnedFromPointerMenu = false
         if !txBlur && nextIdx == nil {
             for ret in poppedReturns.reversed() {
@@ -7808,6 +7916,27 @@ public final class Runtime<State> {
                         snapLiveTrack(nid: nid, target: b.target, lanes: lanes)
                     }
 
+                case let .moving(lanes, velocity):
+                    livePulseRelease.removeValue(forKey: lk)
+                    if let enter = b.spring {
+                        let current: Float? = switch b.target {
+                        case .opacity: liveStore.get(nid, Props.OPACITY)
+                        case .scale: liveStore.get(nid, Props.SCALE)?.x
+                        case .blur: liveStore.get(nid, Props.BLUR)?.radius
+                        default: nil
+                        }
+                        let spring = current.map { lanes.l0 < $0 } == true ? (b.restSpring ?? enter) : enter
+                        animateLiveTrackWithVelocity(nid: nid, target: b.target, lanes: lanes, velocity: velocity, spring: spring, at: launchAt)
+                    } else if b.target == .opacity, let anim = node.el.opacityMotionAnim {
+                        if !reducedMotion {
+                            liveStore.setWithVelocity(nid, Props.OPACITY, to: lanes.l0, velocity: velocity.l0, anim: anim, at: launchAt)
+                        } else {
+                            liveStore.set(nid, Props.OPACITY, to: lanes.l0, anim: .instant, at: launchAt)
+                        }
+                    } else {
+                        snapLiveTrack(nid: nid, target: b.target, lanes: lanes)
+                    }
+
                 case let .pulse(active, rest, holdSeconds):
                     if let sp = b.spring {
                         animateLiveTrack(nid: nid, target: b.target, lanes: active, spring: sp, at: launchAt)
@@ -7863,6 +7992,25 @@ public final class Runtime<State> {
             liveColorTargets[nid] = c
             liveStore.set(nid, Props.FILL, to: c.motionColor, anim: .spring(spring), at: now)
         case .rect: liveStore.set(nid, Props.RECT, to: MotionRect.fromLanes(lanes), anim: .spring(spring), at: now)
+        }
+    }
+
+    private func animateLiveTrackWithVelocity(nid: NodeId, target: BoundLiveProperty.Target, lanes: MotionLanes, velocity: MotionLanes, spring: Spring, at now: Double) {
+        switch target {
+        case .opacity:
+            liveStore.setWithVelocity(nid, Props.OPACITY, to: lanes.l0, velocity: velocity.l0, anim: .spring(spring), at: now)
+        case .scale:
+            liveStore.setWithVelocity(nid, Props.SCALE, to: Vec2(lanes.l0, lanes.l0), velocity: Vec2(velocity.l0, velocity.l0), anim: .spring(spring), at: now)
+        case .blur:
+            liveStore.setWithVelocity(nid, Props.BLUR, to: Blur(lanes.l0), velocity: Blur(velocity.l0), anim: .spring(spring), at: now)
+        case .offset, .trim:
+            liveStore.setWithVelocity(nid, Props.OFFSET, to: Vec2(lanes.l0, lanes.l1), velocity: Vec2(velocity.l0, velocity.l1), anim: .spring(spring), at: now)
+        case .fill, .textColor, .borderColor, .shadowColor, .gradientTop, .gradientBottom:
+            let c = Color.decodeLiveLanes(lanes)
+            liveColorTargets[nid] = c
+            liveStore.set(nid, Props.FILL, to: c.motionColor, anim: .spring(spring), at: now)
+        case .rect:
+            liveStore.set(nid, Props.RECT, to: MotionRect.fromLanes(lanes), anim: .spring(spring), at: now)
         }
     }
 
@@ -8258,9 +8406,14 @@ public final class Runtime<State> {
 
     private func buildRefScene(frameOut: FrameOutput, now: Double, startShapedCount: UInt64? = nil) -> RefScene {
         syncTextDisplayContext()
-        cyclePaint.begin()
+        paintCount &+= 1
+        beginCaretBlinkPaintPass()
+        cyclePaint.begin(generation: viewCommitCount)
         beginPixelPaint()
-        defer { finishPixelPaint() }
+        defer {
+            endCaretBlinkPaintPass()
+            finishPixelPaint()
+        }
         let paintMotion = PaintMotionTracks(store: scene.store)
         var carriedScrollCache = makeCarriedScrollCache()
         let baselineShapedCount = startShapedCount ?? textSystem.shapedCallCount
@@ -9104,7 +9257,10 @@ public final class Runtime<State> {
             }
             boxSnap.scroll(0, by: ownStickyDelta.x)
             boxSnap.scroll(1, by: ownStickyDelta.y)
-            let rigidPx = boxSnap.rigid * pxScale
+            if ownStickyDelta.y != 0 {
+                boxSnap.snapPhasePx = 0
+            }
+            let rigidPx = boxSnap.rigidPixels(scale: pxScale)
             let canSnap = !snapDisabled && abs(p.rotate) < 1e-6
             let filterMargin = (input.ancestorBlur + blurPt * scaleVec.x) * pxScale * 3.0 + 2.0
             let snaps = canSnap && (el.isolatedLayer || (
@@ -10574,30 +10730,71 @@ public final class Runtime<State> {
                         // Caret bar when focused & window focused
                         if isFocused {
                             let byteOff = displayCaretByteOffset(for: edit, showingPlaceholder: showingPlaceholder)
-                            let cRect = textSystem.caretRect(in: shaped, utf8Offset: byteOff, upstream: edit.caretAffinity == .upstream, pixelScale: pxScale)
-                            let caretXPt: Float
-                            if isGliding {
-                                let cxPx = (inputTextOriginX + cRect.x) * pxScale
-                                caretXPt = ((cxPx - glidePx.x).rounded(.toNearestOrAwayFromZero) + glidePx.x) / pxScale
+                            let worldCaret: [Float]
+                            let imeRectOut: [Float]
+                            if let geoLines = el.textGeometryLines,
+                               let g = TextGeometryLine.caret(lines: geoLines, content: edit.displayString, at: byteOff) {
+                                let cx = rect.left + g.x * scaleVec.x
+                                let cy = rect.top + g.y * scaleVec.y
+                                let ch = g.z * scaleVec.y
+                                worldCaret = [cx, cy + ch * 0.1, max(1.5, 1.5 * scaleVec.x), ch * 0.8]
+                                if let pre = edit.preedit {
+                                    let base = edit.selectedUTF8Range.lowerBound
+                                    let activeClause = edit.effectivePreeditClauses().first(where: { $0.isTarget })
+                                        ?? edit.effectivePreeditClauses().first
+                                    let ta = activeClause?.utf8Range.lowerBound ?? (pre.cursor?.lowerBound ?? 0)
+                                    let tb = activeClause?.utf8Range.upperBound ?? (pre.cursor?.upperBound ?? pre.text.utf8.count)
+                                    let a = TextGeometryLine.caret(lines: geoLines, content: edit.displayString, at: base + ta)
+                                    let b = tb > ta
+                                        ? TextGeometryLine.caretEnd(lines: geoLines, content: edit.displayString, at: base + tb)
+                                        : TextGeometryLine.caret(lines: geoLines, content: edit.displayString, at: base + tb)
+                                    if let a, let b, abs(a.y - b.y) < 0.5 && b.x > a.x {
+                                        imeRectOut = [rect.left + a.x * scaleVec.x, rect.top + a.y * scaleVec.y, (b.x - a.x) * scaleVec.x, a.z * scaleVec.y]
+                                    } else if let a {
+                                        imeRectOut = [rect.left + a.x * scaleVec.x, rect.top + a.y * scaleVec.y, 2.0 * scaleVec.x, a.z * scaleVec.y]
+                                    } else {
+                                        imeRectOut = [cx, cy, 2.0 * scaleVec.x, ch]
+                                    }
+                                } else {
+                                    imeRectOut = [cx, cy, 2.0 * scaleVec.x, ch]
+                                }
                             } else {
-                                caretXPt = inputTextOriginX + cRect.x
+                                let cRect = textSystem.caretRect(in: shaped, utf8Offset: byteOff, upstream: edit.caretAffinity == .upstream, pixelScale: pxScale)
+                                let caretXPt: Float
+                                if isGliding {
+                                    let cxPx = (inputTextOriginX + cRect.x) * pxScale
+                                    caretXPt = ((cxPx - glidePx.x).rounded(.toNearestOrAwayFromZero) + glidePx.x) / pxScale
+                                } else {
+                                    caretXPt = inputTextOriginX + cRect.x
+                                }
+                                worldCaret = [caretXPt, textOriginY + cRect.y, cRect.z, cRect.w]
+                                imeRectOut = worldCaret
                             }
-                            let worldCaret = [caretXPt, textOriginY + cRect.y, cRect.z, cRect.w]
-                            caretOut = worldCaret
-                            if windowFocused {
-                                let cc = (el.caretColor ?? defaultViewFg)
-                                    .scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
-                                primitives.append(.roundedRect(
-                                    rect: SIMD4<Float>(
-                                        worldCaret[0] * pxScale,
-                                        worldCaret[1] * pxScale,
-                                        max(1.5 * pxScale, 2.0),
-                                        worldCaret[3] * pxScale
-                                    ),
-                                    radii: SIMD4<Float>(repeating: 1.0 * pxScale),
-                                    fill: cc,
-                                    clip: devInputClip
-                                ))
+                            caretOut = imeRectOut
+                            let caretRectPx = SIMD4<Float>(
+                                worldCaret[0] * pxScale,
+                                worldCaret[1] * pxScale,
+                                max(1.5 * pxScale, 2.0),
+                                worldCaret[3] * pxScale
+                            )
+                            let caretInClip = caretRectPx.z > 0 && caretRectPx.w > 0
+                                && caretRectPx.x + caretRectPx.z > devInputClip.x
+                                && caretRectPx.x < devInputClip.x + devInputClip.z
+                                && caretRectPx.y + caretRectPx.w > devInputClip.y
+                                && caretRectPx.y < devInputClip.y + devInputClip.w
+                            if windowFocused && caretInClip {
+                                let fp = CaretFingerprint.forInput(node: snap.nodeId, edit: edit)
+                                let allowBlink = el.caretBlinkEnabled && !edit.hasSelection && edit.preedit == nil
+                                if caretBlinkVisible(target: fp, allowBlink: allowBlink) {
+                                    let cc = el.fieldCaretColor(foreground: defaultViewFg)
+                                        .scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+                                    primitives.append(.roundedRect(
+                                        rect: caretRectPx,
+                                        radii: SIMD4<Float>(repeating: 1.0 * pxScale),
+                                        fill: cc,
+                                        clip: devInputClip
+                                    ))
+                                }
                             }
                         }
                     }
@@ -11338,6 +11535,9 @@ public final class Runtime<State> {
                 childSnap.scroll(1, by: snap.virtualWindowSnapOriginY)
                 childSnap.scroll(0, by: -snap.scrollShift.x)
                 childSnap.scroll(1, by: -(snap.scrollShift.y + extraScrollY))
+                if el.layout.scrollAxes.contains(.vertical) {
+                    childSnap.snapPhasePx += advanceSnapPhase(for: snap, drawnY: snap.scrollShift.y + extraScrollY, scale: pxScale)
+                }
                 childSnap.off = boxSnap.off || !el.isPixelSnapEnabled || abs(p.rotate) >= 1e-6
                 childSnap.steps = steps
                 childSnap.shifted = snapShifted
@@ -11996,6 +12196,7 @@ public final class Runtime<State> {
     }
 
     internal func releasePointerForPopup(at now: Double) {
+        guard !popupFallbackActive else { return }
         primaryPointerHeld = false
         secondaryPointerHeld = false
         armedDragOut = nil
@@ -12005,6 +12206,41 @@ public final class Runtime<State> {
         syncPressScale(at: cxSettings.scaledTime(at: now), cut: false)
         pressedLink = nil
         pointerExit(at: now)
+    }
+
+    /// Delivers a queued popup menu to `onPopupMenu` when fallback is forced, and releases the
+    /// pointer when a native (non-fallback) popup menu is waiting or showing (`59427d617`).
+    internal func deliverPopupFallbackAndReleasePointerIfNeeded(at now: Double) {
+        guard !popupQueue.isEmpty else {
+            popupFallbackActive = false
+            return
+        }
+        if forcePopupMenuFallback, let hook = onPopupMenu, !popupFallbackActive, !popupWaitsForLayout,
+           let front = popupQueue.front {
+            let showAnchor: PopupShowAnchor
+            switch front.anchor {
+            case .point(let x, let y):
+                showAnchor = .point(x, y)
+            case .key(let key):
+                guard let rect = anchorRect(forKey: key) else {
+                    _ = try? resolvePopup(nil)
+                    return
+                }
+                showAnchor = .rect(rect)
+            }
+            let z = zoom()
+            let show = PopupShow(menu: front.menu, anchor: showAnchor.scaled(by: z))
+            let req = PopupMenuRequest.fromShow(show, anchor: front.anchor, zoom: z)
+            popupFallbackActive = true
+            var tx = makeTx(at: now)
+            hook(&state, req, &tx)
+            applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
+            return
+        }
+        // A native menu waiting for the shell takes the mouse; an in-window fallback keeps it (`59427d617`).
+        if !popupFallbackActive {
+            releasePointerForPopup(at: now)
+        }
     }
 
     internal func releasePointerForDragOut(at now: Double) {
@@ -12600,6 +12836,30 @@ public final class Runtime<State> {
             slice2State.currentInputTime = prevTime
         }
         releaseHoverHold()
+        // A second primary press while one is already held (e.g. mouse + touch sharing one pointer,
+        // or a lost release) ends the held edge drag, drag, selection drag, or press cleanly at its
+        // last position before targeting the new press (`13c24067e`).
+        if button == .primary {
+            if sync2921.activeEdgeDrag != nil {
+                cancelActiveEdgeDrag(at: now)
+            }
+            if primaryPointerHeld || activeDrag != nil || pressedPath != nil || selectionState.isDraggingSelection {
+                if !cancelActiveDrag(at: nil, time: now) {
+                    pressedPath = nil
+                    pressedKey = nil
+                    pressedLink = nil
+                    pressedPointerInside = false
+                    activatedOnPointerDown = false
+                    pressedByTouch = false
+                    inputMachines.pressedLeft = false
+                    inputMachines.currentDoubleClickPair = nil
+                    syncPressScale(at: cxSettings.scaledTime(at: now), cut: false)
+                }
+                endKitPressRepeat()
+                inputMachines.pressClicks.clear()
+                selectionState.clearClicks()
+            }
+        }
         if button != .secondary {
             primaryPointerHeld = true
             kitHooks.titlebar.action = nil
@@ -12608,6 +12868,7 @@ public final class Runtime<State> {
             pressHoverDelays()
             hoverPaused = true
         }
+        caretBlinkMachine.activity()
         suppressSelectionEffectsFromHoverCommit = false
         pointerPosition = pos
         focusVisible = false
@@ -13672,6 +13933,28 @@ public final class Runtime<State> {
         if ev.key == .escape, cancelActiveDrag(at: nil, time: now) {
             return true
         }
+        if !isRepeat {
+            pressedKeyFocusPath = focusedPath
+        }
+        let composingNow = isAnyImeComposing
+        inputMachines.keyReleases.down(composing: composingNow, repeat: isRepeat) { focusedPath }
+        if (ev.key == .enter || ev.key == .escape) && composingNow {
+            inputMachines.keyReleases.imeTookKey()
+            return true
+        }
+        // Window-wide capture-phase keymap (`App.onKeyCapture`), running before focused elements,
+        // `El.onKeyPreview`, `El.onKey`, `El.onEscape`, focus navigation, and modal Escape (`12223125f`).
+        if let capture = onKeyCapture, !composingNow, !playgroundIsTyping() {
+            var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
+            tx.textFocusedValue = isEditableTextFieldFocused()
+            let taken = capture(&state, ev, &tx)
+            tx.textFocusedValue = false
+            let consumed = Tx.took(taken, &tx)
+            applyTx(tx, at: now, markDirtyIfNotLiveOnly: consumed && !tx.liveOnlyRequested, liveOnlyLabel: "onKeyCapture")
+            if consumed {
+                return true
+            }
+        }
         // Outermost-first `El.onKeyPreview` along focused ancestor chain (or root) runs before element handlers.
         do {
             var previewChain: [Int] = []
@@ -13697,15 +13980,6 @@ public final class Runtime<State> {
                     }
                 }
             }
-        }
-        if !isRepeat {
-            pressedKeyFocusPath = focusedPath
-        }
-        let composingNow = isAnyImeComposing
-        inputMachines.keyReleases.down(composing: composingNow, repeat: isRepeat) { focusedPath }
-        if (ev.key == .enter || ev.key == .escape) && composingNow {
-            inputMachines.keyReleases.imeTookKey()
-            return true
         }
 
         if playgroundNav(ev, isRepeat: isRepeat, at: now) {
@@ -13786,6 +14060,7 @@ public final class Runtime<State> {
                 }
                 var edit = editLens.get(state)
                 let stateRevealed = edit.isRevealed
+                edit.setMaxLen(fNode.el.fieldMaxLen)
                 if fNode.el.isSecure {
                     edit.isSecure = true
                     if let rev = fNode.el.revealedOverride { edit.isRevealed = rev }
@@ -13859,6 +14134,9 @@ public final class Runtime<State> {
                 }
                 switch outcome {
                 case .ignored:
+                    if ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
+                        return true
+                    }
                     if edit.didRequestBlur && activeModalPath == nil {
                         if !isRepeat {
                             inputMachines.focusMachine.suppressedRepeatKey = ev.key
@@ -13869,6 +14147,7 @@ public final class Runtime<State> {
                             focusedPath = nil
                             focusedKey = nil
                             syncedEditFocusedPaths.removeAll()
+                            caretBlinkMachine.activity()
                             dirtyCommit(at: now, why: CommitWhy.input)
                         }
                         return true
@@ -13878,6 +14157,7 @@ public final class Runtime<State> {
                     editLens.set(&state, edit)
                     pendingCaretFollow = true
                     selectionState.pendingFollowCaret = true
+                    caretBlinkMachine.activity()
                     fireInputSelectionIfNeeded()
                     dirtyCommit(at: now, why: CommitWhy.input)
                     return true
@@ -13886,6 +14166,7 @@ public final class Runtime<State> {
                         return true
                     }
                     selectionState.pendingFollowCaret = true
+                    caretBlinkMachine.activity()
                     deliverInputEdit(el: fNode.el, previousEdit: prevEdit, newEdit: edit, editLens: editLens, at: now)
                     fireInputSelectionIfNeeded()
                     return true
@@ -13893,6 +14174,7 @@ public final class Runtime<State> {
                     if isRepeat { return true }
                     editLens.set(&state, edit)
                     selectionState.pendingFollowCaret = true
+                    caretBlinkMachine.activity()
                     if let onSubmit = fNode.el.handlers.onTextSubmit {
                         var tx = makeTx(at: now)
                         tx.animated()
@@ -13904,6 +14186,7 @@ public final class Runtime<State> {
                     // Without `onTextSubmit`, let Return fall through to `.defaultButton()` if one exists.
                 case .copy(let copied):
                     selectionState.pendingFollowCaret = true
+                    caretBlinkMachine.activity()
                     var customCopy: ClipboardContent? = nil
                     if let onCopy = fNode.el.handlers.onInputCopy {
                         var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
@@ -14004,6 +14287,12 @@ public final class Runtime<State> {
             return true
         }
 
+        // 2a. Unmodified Escape closes the topmost open surface with `El.onEscape` (popover),
+        // wherever focus is, before modal dismissal (`52377cad8`).
+        if ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
+            return true
+        }
+
         // 2b. Unhandled Escape inside an active modal blurs focus and dismisses the innermost modal
         // (blocking key repeat so held Escape never cascades through stacked modals).
         if ev.key == .escape, let mPath = activeModalPath, let mIdx = nodeByPath[mPath] {
@@ -14031,8 +14320,10 @@ public final class Runtime<State> {
         }
 
         // 3. Tab / Shift+Tab focus ring traversal (trapped inside `.modal()` automatically via `effectiveInert`!)
-        if ev.key == .tab && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd {
-            if advanceTabFocus(backward: ev.mods.shift) {
+        // With `Cx.optionTab`, macOS Option-Tab / Shift-Option-Tab visits every control (`1aa2bb7fb` + `6e24c0447`).
+        let isOptionTab = KeyPlatform.current.isMac && viewOptionTab && ev.key == .tab && ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd
+        if ev.key == .tab && !ev.mods.ctrl && !ev.mods.cmd && (!ev.mods.alt || isOptionTab) {
+            if advanceTabFocus(backward: ev.mods.shift, optionTab: isOptionTab) {
                 hoveredHighlightActive = false
                 focusVisible = true
                 dirtyCommit(at: now, why: CommitWhy.input)
@@ -14678,6 +14969,13 @@ public final class Runtime<State> {
         }
         if let rich = tx.runtimeActions["richClipboardWrite"] as? RichClipboardPayload {
             recordCopy(rich.content, rich: rich)
+        }
+        if let primaryProvider = tx.primarySelectionProvider {
+            offerPrimarySelection(primaryProvider)
+        }
+        if let popupRes = tx.popupMenuResolution, popupRes.resolved {
+            popupFallbackActive = false
+            _ = try? resolvePopup(popupRes.picked)
         }
         if let urls = tx.runtimeActions["openUrlRequests"] as? [OpenUrlRequest] {
             for req in urls {
@@ -15326,6 +15624,7 @@ public final class Runtime<State> {
         guard let editLens = el.handlers.editLens else { return false }
         var edit = editLens.get(state)
         let stateRevealed = edit.isRevealed
+        edit.setMaxLen(el.fieldMaxLen)
         if el.isSecure {
             edit.isSecure = true
             if let rev = el.revealedOverride { edit.isRevealed = rev }
@@ -15405,6 +15704,16 @@ public final class Runtime<State> {
     public func dispatchFocus(_ focused: Bool, at now: Double? = nil) {
         let t = now ?? currentTime
         let pointerFocusFlipped = syncPointerFocus(focused, at: t)
+        let prevBlinkFocus = explicitWindowFocusForBlink
+        explicitWindowFocusForBlink = focused
+        if focused {
+            caretBlinkMachine.activity()
+        } else {
+            caretBlinkMachine.deactivate()
+        }
+        if prevBlinkFocus != focused && (focusedInputNodeIndex() != nil || caretBrowsingFocusedHostPath() != nil) {
+            dirtyCommit(at: t, why: CommitWhy.dirty)
+        }
         guard windowFocused != focused else { return }
         let prevStale = needsCommit
         let prevWhy = commitWhyPending
@@ -15969,11 +16278,99 @@ public final class Runtime<State> {
         return nil
     }
 
-    private func advanceTabFocus(backward: Bool) -> Bool {
+    /// True when keyboard focus is inside an editable, enabled text field (`Tx.textFocused`, `12223125f`).
+    private func isEditableTextFieldFocused() -> Bool {
+        guard let fPath = focusedPath else { return false }
+        if let fIdx = nodeByPath[fPath], fIdx < flatNodes.count {
+            let node = flatNodes[fIdx]
+            guard node.el.handlers.editLens != nil,
+                  !isReadOnlyField(node.el),
+                  !node.effectiveInert,
+                  !isNodeDisabled(fIdx) else { return false }
+            return true
+        }
+        if let vInput = virtualInputs[fPath] {
+            return vInput.el.handlers.editLens != nil && !isReadOnlyField(vInput.el) && !vInput.el.a11yDisabled
+        }
+        return false
+    }
+
+    /// Invokes the topmost open `El.onEscape` surface allowed by any active modal (`52377cad8`).
+    private func tryEscapeSurface(isRepeat: Bool, at now: Double) -> Bool {
+        for idx in flatNodes.indices.reversed() {
+            let node = flatNodes[idx]
+            guard !node.effectiveInert,
+                  !subtreeExiting(idx),
+                  let onEscape = node.el.handlers.onEscape else { continue }
+            if isRepeat { return true }
+            var tx = makeTx(at: now, isRepeat: false)
+            onEscape(&state, &tx)
+            applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested, liveOnlyLabel: "onEscape")
+            return true
+        }
+        return false
+    }
+
+    /// Tab into a scrolled view from outside it starts where the reader is: at its first stop not
+    /// above the view (Shift+Tab: its last not below it) (`focus/query.rs::tab_into_view`, `792382f79`).
+    private func tabIntoView(order: [Int], nextPos: Int, fromIdx: Int?, backward: Bool) -> Int {
+        let target = order[nextPos]
+        func pathInside(_ j: Int, _ ancestor: Int) -> Bool {
+            let p = flatNodes[j].path
+            let root = flatNodes[ancestor].path
+            return p == root || root.isEmpty || p.hasPrefix(root + "/")
+        }
+        // Outermost scrolled view around `target` that focus is entering from outside.
+        var viewIdx: Int? = nil
+        var up = flatNodes[target].parentIndex
+        while let v = up, v < flatNodes.count {
+            if !flatNodes[v].el.layout.scrollAxes.isEmpty && fromIdx.map({ !pathInside($0, v) }) != false {
+                viewIdx = v
+            }
+            up = flatNodes[v].parentIndex
+        }
+        guard let v = viewIdx else { return target }
+        func drawnRect(_ i: Int) -> MotionRect? {
+            presentedRectByPath[flatNodes[i].path] ?? flatNodes[i].targetRect
+        }
+        func inView(_ j: Int) -> Bool {
+            guard let r = drawnRect(j) else { return false }
+            var cur = flatNodes[j].parentIndex
+            while let s = cur, s < flatNodes.count {
+                if !flatNodes[s].el.layout.scrollAxes.isEmpty {
+                    guard let sr = drawnRect(s) else { return false }
+                    if backward {
+                        if r.top >= sr.bottom - 1.0 { return false }
+                    } else {
+                        if r.bottom <= sr.top + 1.0 { return false }
+                    }
+                }
+                if s == v { break }
+                cur = flatNodes[s].parentIndex
+            }
+            return true
+        }
+        if backward {
+            for pos in stride(from: nextPos, through: 0, by: -1) {
+                let j = order[pos]
+                guard pathInside(j, v) else { break }
+                if inView(j) { return j }
+            }
+        } else {
+            for pos in nextPos..<order.count {
+                let j = order[pos]
+                guard pathInside(j, v) else { break }
+                if inView(j) { return j }
+            }
+        }
+        return target
+    }
+
+    private func advanceTabFocus(backward: Bool, optionTab: Bool = false) -> Bool {
         if linkTab(backward: backward) {
             return true
         }
-        let restrictToInputsAndLists = !cxSettings.fullKeyboardAccess && !tabVisitsControls
+        let restrictToInputsAndLists = !cxSettings.fullKeyboardAccess && !tabVisitsControls && !optionTab
         let candidateIndices = tabOrderIndices().filter { idx in
             guard restrictToInputsAndLists else { return true }
             let node = flatNodes[idx]
@@ -15983,27 +16380,34 @@ public final class Runtime<State> {
                 findFocusGroupAncestor(of: idx) != nil
         }
         guard !candidateIndices.isEmpty else { return false }
-        let nextIdx: Int
+        let nextPos: Int
+        let fromIdx: Int?
         if let curPath = focusedPath,
            let curPos = candidateIndices.firstIndex(where: { flatNodes[$0].path == curPath }) {
-            let nextPos = backward
+            nextPos = backward
                 ? (curPos - 1 + candidateIndices.count) % candidateIndices.count
                 : (curPos + 1) % candidateIndices.count
-            nextIdx = candidateIndices[nextPos]
+            fromIdx = candidateIndices[curPos]
         } else if let curPath = focusedPath,
                   let outsideIdx = nodeByPath[curPath] {
-            nextIdx = backward
-                ? (candidateIndices.last(where: { $0 < outsideIdx }) ?? candidateIndices.last!)
-                : (candidateIndices.first(where: { $0 > outsideIdx }) ?? candidateIndices.first!)
+            nextPos = backward
+                ? (candidateIndices.lastIndex(where: { $0 < outsideIdx }) ?? (candidateIndices.count - 1))
+                : (candidateIndices.firstIndex(where: { $0 > outsideIdx }) ?? 0)
+            fromIdx = outsideIdx
         } else if cxSettings.viewDefaults.webFocus,
                   let startPath = webFocusTabStartPath,
                   let startIdx = flatNodes.firstIndex(where: { $0.path == startPath }) {
-            nextIdx = backward
-                ? (candidateIndices.last(where: { $0 < startIdx }) ?? candidateIndices.last!)
-                : (candidateIndices.first(where: { $0 > startIdx }) ?? candidateIndices.first!)
+            nextPos = backward
+                ? (candidateIndices.lastIndex(where: { $0 < startIdx }) ?? (candidateIndices.count - 1))
+                : (candidateIndices.firstIndex(where: { $0 > startIdx }) ?? 0)
+            fromIdx = startIdx
         } else {
-            nextIdx = backward ? candidateIndices.last! : candidateIndices.first!
+            nextPos = backward ? (candidateIndices.count - 1) : 0
+            fromIdx = nil
         }
+        let nextIdx: Int = viewTabIntoView
+            ? tabIntoView(order: candidateIndices, nextPos: nextPos, fromIdx: fromIdx, backward: backward)
+            : candidateIndices[nextPos]
         if focusedPath != flatNodes[nextIdx].path {
             finishPreeditIfNeeded(forPath: focusedPath, at: currentTime)
         }
@@ -16583,7 +16987,12 @@ public final class Runtime<State> {
         if case .open(let target, let since) = helpState.tipState {
             let matchedHit = underHit ?? helpState.hits.last(where: { $0.path == target.path && $0.linkIndex == target.link })
             if let hit = matchedHit, let idx = nodeByPath[hit.path] {
-                let anchorBox = presentedRectByPath[hit.path] ?? flatNodes[idx].targetRect
+                let anchorBox: MotionRect
+                if hit.linkIndex == nil, let customAnchor = helpAnchorBox(for: idx) {
+                    anchorBox = customAnchor
+                } else {
+                    anchorBox = presentedRectByPath[hit.path] ?? flatNodes[idx].targetRect
+                }
                 let anchor4 = SIMD4<Float>(
                     anchorBox.x,
                     anchorBox.y,
@@ -16610,6 +17019,46 @@ public final class Runtime<State> {
                 helpState.drawn = drawn
             }
         }
+    }
+
+    /// Resolves `El.helpAnchor` for help node `idx`: prefers a live (non-exiting) match inside
+    /// `idx`'s own subtree (so repeated controls can share a local key like `"face"`), then falls
+    /// back to window-wide selector match (`help.rs::help_anchor_node`, `fbc66ce40`).
+    internal func helpAnchorNode(for idx: Int, key: String) -> Int? {
+        guard !key.isEmpty, idx < flatNodes.count else { return nil }
+        func isDescendant(_ j: Int, of ancestor: Int) -> Bool {
+            var cur = flatNodes[j].parentIndex
+            while let p = cur, p < flatNodes.count {
+                if p == ancestor { return true }
+                cur = flatNodes[p].parentIndex
+            }
+            return false
+        }
+        func liveMatches(_ j: Int) -> Bool {
+            guard !subtreeExiting(j) else { return false }
+            let n = flatNodes[j]
+            return selectsElementSelector(key, path: n.path, key: n.key)
+        }
+        var j = idx + 1
+        while j < flatNodes.count && isDescendant(j, of: idx) {
+            if liveMatches(j) { return j }
+            j += 1
+        }
+        return flatNodes.indices.first(where: liveMatches)
+    }
+
+    /// Drawn border box of `idx`'s `El.helpAnchor` target, or `nil` when unset, missing, exiting,
+    /// or not drawn (empty rect) (`help.rs::help_anchor_box`, `fbc66ce40`).
+    internal func helpAnchorBox(for idx: Int) -> MotionRect? {
+        guard idx < flatNodes.count,
+              let key = flatNodes[idx].el.helpAnchorKey,
+              let targetIdx = helpAnchorNode(for: idx, key: key) else {
+            return nil
+        }
+        let target = flatNodes[targetIdx]
+        let rect = presentedRectByPath[target.path] ?? target.targetRect
+        guard rect.width > 0 || rect.height > 0 else { return nil }
+        return rect
     }
 }
 

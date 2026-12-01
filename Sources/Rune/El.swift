@@ -338,6 +338,10 @@ public struct Tx {
     public internal(set) var physicalKeyCode: PhysicalKeyCode? = nil
     public internal(set) var isKeyRepeat: Bool = false
     public internal(set) var focusedElementKey: String? = nil
+    /// `Tx.textFocused()` (`#2983`): true only inside `App.onKeyCapture` when an editable text field has focus.
+    public internal(set) var textFocusedValue: Bool = false
+    /// `Tx.offerPrimarySelection` (`#3038`): lazy primary-selection provider supplied by the app.
+    internal var primarySelectionProvider: ((Any) -> String?)? = nil
     public internal(set) var pasteRequested: Bool = false
 
     /// Physical key that produced this key event, if any (`Tx::physical_key`).
@@ -353,6 +357,10 @@ public struct Tx {
 
     /// The currently focused element's key (or `"#<index>"` if unkeyed), if any (`Tx::focused`).
     public func focused() -> String? { focusedElementKey }
+
+    /// In `App.onKeyCapture`, whether an editable text field (not read-only or disabled) currently
+    /// holds focus (`Tx::text_focused`, `#2983`). False in other handlers.
+    public func textFocused() -> Bool { textFocusedValue }
 
     public internal(set) var settleRequested: Bool {
         get { commitKind.snaps }
@@ -780,6 +788,7 @@ public struct Tx {
         if let edited = one.documentEditedRequest { documentEditedRequest = edited }
         if let file = one.representedFileRequest { representedFileRequest = file }
         if let mode = one.pointerModeSet { pointerModeSet = mode }
+        if let provider = one.primarySelectionProvider { primarySelectionProvider = provider }
         traceEvents.append(contentsOf: one.traceEvents)
         traceChannels.append(contentsOf: one.traceChannels)
         if let ann = one.announcement { announcement = ann }
@@ -996,6 +1005,12 @@ public struct Cx<State> {
     internal let layoutRectLookup: (String) -> MotionRect?
     internal var envState = CxEnvironmentState()
     internal let layoutCollector: LayoutReadCollector
+    /// Opt-in `Cx.tabIntoView()` (`f4853698b`, default `false`).
+    internal var tabIntoViewEnabled: Bool = false
+    /// Opt-in `Cx.focusIntoPopovers()` (`f4853698b`, default `false`).
+    internal var focusIntoPopoversEnabled: Bool = false
+    /// Opt-in `Cx.optionTab()` (`6e24c0447`, default `false`).
+    internal var optionTabEnabled: Bool = false
 
     public init(
         viewport: Vec2,
@@ -1259,12 +1274,18 @@ public struct ElementHandlers<State> {
             return edit
         }
     }
-    /// The app's focused editor must see the same mode as the view, including in
-    /// user-supplied handlers which work on the model directly.
+    /// The app's focused editor must see the same mode and character limit as the view, including
+    /// in user-supplied handlers which work on the model directly.
+    internal var fieldMaxLen: Int? = nil
     internal func syncEditLineMode(in state: inout State) {
         guard let readEditModel, let lens = boundEditLens else { return }
         var edit = readEditModel(state)
-        if edit.applyFieldLineMode(singleLine: fieldSingleLine) { lens.set(&state, edit) }
+        var changed = edit.applyFieldLineMode(singleLine: fieldSingleLine)
+        if edit.maxLen != fieldMaxLen {
+            edit.setMaxLen(fieldMaxLen)
+            changed = true
+        }
+        if changed { lens.set(&state, edit) }
     }
 
     public var onInputKey: ((inout State, KeyEvent, inout Tx) -> Bool)?
@@ -1274,6 +1295,8 @@ public struct ElementHandlers<State> {
     public var onLinkSecondary: ((inout State, String, PointerPress, inout Tx) -> Void)?
     public var onPillSecondary: ((inout State, String, PointerPress, inout Tx) -> Bool)?
     public var modalDismiss: ((inout State, inout Tx) -> Void)?
+    /// `El.onEscape` (`#2984`): closes this open surface (e.g. a popover) on unmodified Escape.
+    public var onEscape: ((inout State, inout Tx) -> Void)?
     public var onStep: ((inout State, Int, inout Tx) -> Void)?
     public var onStepLimit: ((inout State, Bool, inout Tx) -> Void)?
 
@@ -1813,6 +1836,14 @@ final class ElColdData<State> {
     var a11yColumnIndex: Int? = nil
     var a11yUnselectable: Bool = false
 
+    // Sync 3086 stored fields (cloned in copyWave1AFields)
+    var caretBlinkEnabled: Bool = true
+    var hasInstantEntrances: Bool = false
+    var helpAnchorKey: String? = nil
+    var fieldMaxLen: Int? = nil
+    var textGeometryLines: [TextGeometryLine]? = nil
+    var trailingLastLine: TrailingLastLineSpec? = nil
+
     var handlersBox: ElHandlersBox<State>? = nil
     fileprivate var _runtimeExtras: [String: Any]? = nil
     var runtimeExtras: [String: Any] {
@@ -1926,6 +1957,12 @@ final class ElColdData<State> {
         c.a11yRowIndex = a11yRowIndex
         c.a11yColumnIndex = a11yColumnIndex
         c.a11yUnselectable = a11yUnselectable
+        c.caretBlinkEnabled = caretBlinkEnabled
+        c.hasInstantEntrances = hasInstantEntrances
+        c.helpAnchorKey = helpAnchorKey
+        c.fieldMaxLen = fieldMaxLen
+        c.textGeometryLines = textGeometryLines
+        c.trailingLastLine = trailingLastLine
     }
 
     @inline(never)
@@ -5096,6 +5133,12 @@ public struct InputSpec: Sendable, Equatable {
     public var inputMode: InputMode?
     public var autofill: Autofill?
     public var nowrap: Bool
+    /// Maximum Unicode scalar count enforced by the text field (`El::max_len`, `#2985`).
+    public var maxLen: Int?
+    /// Whether the insertion caret blinks while focused (`El::caret_blink`, `#3043`).
+    public var caretBlink: Bool
+    /// Custom app-laid-out text geometry lines (`El::text_geometry`, `#3004`).
+    public var geometry: [TextGeometryLine]?
 
     public init(
         animateLayout: Bool = false,
@@ -5111,7 +5154,10 @@ public struct InputSpec: Sendable, Equatable {
         lineHomeEnd: Bool = false,
         inputMode: InputMode? = nil,
         autofill: Autofill? = nil,
-        nowrap: Bool = false
+        nowrap: Bool = false,
+        maxLen: Int? = nil,
+        caretBlink: Bool = true,
+        geometry: [TextGeometryLine]? = nil
     ) {
         self.animateLayout = animateLayout
         self.placeholder = placeholder
@@ -5127,6 +5173,9 @@ public struct InputSpec: Sendable, Equatable {
         self.inputMode = inputMode
         self.autofill = autofill
         self.nowrap = nowrap
+        self.maxLen = maxLen
+        self.caretBlink = caretBlink
+        self.geometry = geometry
     }
 }
 
@@ -5189,6 +5238,9 @@ public func textInput<State>(
         if let inputMode = spec.inputMode { node = node.inputMode(inputMode) }
         if let autofill = spec.autofill { node = node.autofill(autofill) }
         if spec.nowrap { node = node.nowrap() }
+        if let maxLen = spec.maxLen { node = node.maxLen(maxLen) }
+        if !spec.caretBlink { node = node.caretBlink(false) }
+        if let geometry = spec.geometry { node = node.textGeometry(geometry) }
     }
     return node
 }

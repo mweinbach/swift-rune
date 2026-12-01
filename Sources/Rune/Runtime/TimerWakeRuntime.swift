@@ -39,8 +39,13 @@ extension Runtime {
     internal func logicalWakeDeadline() -> Double? {
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then (`frame.rs` `wake_for_clock(hold_wake)`).
-        [wakeDeadlines.first, nextLoopWakeDeadline(after: currentTime), scrollNudgeWakeDeadline(after: currentTime)]
-            .compactMap { $0 }.min()
+        [
+            wakeDeadlines.first,
+            nextLoopWakeDeadline(after: currentTime),
+            scrollNudgeWakeDeadline(after: currentTime),
+            caretBlinkWakeDeadline(),
+        ]
+        .compactMap { $0 }.min()
     }
 
     /// Next due timer deadline scheduled by `Tx.wakeAfter` (`Runtime::poll_wake_deadline`).
@@ -50,7 +55,7 @@ extension Runtime {
 
     /// Next frame deadline requested by active motion cadences (`Runtime::motion_wake_deadline`).
     public func motionWakeDeadline() -> Double? {
-        nextLoopWakeDeadline(after: currentTime)
+        [nextLoopWakeDeadline(after: currentTime), caretBlinkWakeDeadline()].compactMap { $0 }.min()
     }
 
     /// Next headless substep deadline before `target` when `frameStep`/`frameSplit` spans timer wakes (`Runtime::timer_step`).

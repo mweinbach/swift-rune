@@ -22,6 +22,18 @@ public indirect enum GridTrack: Sendable, Hashable, Codable {
     case maxContent
     case minmax(GridTrack, GridTrack)
 
+    /// At least `min` points, and `share` of the width (`minmax(min, share fr)`), or exactly
+    /// `min` points when `share <= 0` (`rune::GridTrack::new`, `#2987`).
+    public static func new(_ min: Float, _ share: Float) -> GridTrack {
+        let clampedMin: Float = min.isFinite ? max(min, 0) : 0
+        return (share.isFinite && share > 0) ? .minmax(.px(clampedMin), .fr(share)) : .px(clampedMin)
+    }
+
+    /// Exactly `width` points (`rune::GridTrack::fixed`, `#2987`).
+    public static func fixed(_ width: Float) -> GridTrack {
+        .px(width.isFinite ? max(width, 0) : 0)
+    }
+
     /// Creates `count` copies of `track` (CSS `repeat(count, track)`).
     public static func repeatCount(_ count: Int, _ track: GridTrack) -> [GridTrack] {
         guard count > 0 else { return [] }

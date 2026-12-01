@@ -63,6 +63,54 @@ extension El {
         return self
     }
 
+    /// Lay children out in a grid of these columns (`El::grid_columns`, `#2987`):
+    /// each column takes its share of the width while staying at least its minimum (or fixed
+    /// when `share <= 0`). Rows size automatically and spanning cells share extra height among
+    /// their rows.
+    public func gridColumns(_ tracks: [GridTrack]) -> Self {
+        var copy = self
+        copy.setGridColumns(tracks)
+        return copy
+    }
+
+    @discardableResult
+    public mutating func setGridColumns(_ tracks: [GridTrack]) -> Self {
+        layout.displayMode = .grid
+        var g = layout.grid ?? GridContainerStyle()
+        g.autoColumnsMode = nil
+        g.templateColumns = tracks
+        layout.grid = g
+        return self
+    }
+
+    /// Lay children out in a grid of `(min, share)` column tracks (`El::grid_columns`, `#2987`).
+    public func gridColumns(_ tracks: [(min: Float, share: Float)]) -> Self {
+        gridColumns(tracks.map { GridTrack.new($0.min, $0.share) })
+    }
+
+    /// Place this child of an `El.gridColumns` grid over columns `col..<(col + cols)` and rows
+    /// `row..<(row + rows)` (0-based; spans under 1 are treated as 1) (`El::grid_place`, `#2987`).
+    public func gridPlace(col: Int, cols: Int = 1, row: Int, rows: Int = 1) -> Self {
+        var copy = self
+        copy.setGridPlace(col: col, cols: cols, row: row, rows: rows)
+        return copy
+    }
+
+    @discardableResult
+    public mutating func setGridPlace(col: Int, cols: Int = 1, row: Int, rows: Int = 1) -> Self {
+        let clampedCol = min(max(col, 0), Int(Int16.max) - 1) + 1
+        let clampedCols = min(max(cols, 1), Int(UInt16.max))
+        let clampedRow = min(max(row, 0), Int(Int16.max) - 1) + 1
+        let clampedRows = min(max(rows, 1), Int(UInt16.max))
+        var gi = layout.gridItem ?? GridItemStyle()
+        gi.column = .lineSpan(clampedCol, clampedCols)
+        gi.columnEnd = nil
+        gi.row = .lineSpan(clampedRow, clampedRows)
+        gi.rowEnd = nil
+        layout.gridItem = gi
+        return self
+    }
+
     // Mutating `set*` twins matching `crates/rune/src/el/layout/*.rs`
     @discardableResult public mutating func setHFull() -> Self { layout.height = .fraction(1.0); return self }
     @discardableResult public mutating func setWFull() -> Self { layout.width = .fraction(1.0); return self }

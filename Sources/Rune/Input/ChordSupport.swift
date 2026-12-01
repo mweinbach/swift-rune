@@ -6,12 +6,33 @@ public enum KeyPlatform: String, Sendable, Hashable, Codable {
     case windows
     case linux
 
+    #if os(WASI)
+    private final class WasiBrowserPlatformBox: @unchecked Sendable {
+        var userAgentDataPlatform: String? = nil
+        var navigatorPlatform: String? = nil
+    }
+    private static let wasiBrowserPlatform = WasiBrowserPlatformBox()
+
+    /// Records the browser's `navigator.userAgentData.platform` and `navigator.platform`
+    /// strings on WASI so `KeyPlatform.current` resolves macOS, Windows, and Linux browsers
+    /// via `KeyPlatform.fromBrowserPlatform` (`0e90ba8cf`).
+    public static func setBrowserPlatform(userAgentDataPlatform: String?, navigatorPlatform: String?) {
+        wasiBrowserPlatform.userAgentDataPlatform = userAgentDataPlatform
+        wasiBrowserPlatform.navigatorPlatform = navigatorPlatform
+    }
+    #endif
+
     /// The platform this build runs on.
     public static var current: KeyPlatform {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
         return .mac
         #elseif os(Windows)
         return .windows
+        #elseif os(WASI)
+        return KeyPlatform.fromBrowserPlatform(
+            userAgentDataPlatform: wasiBrowserPlatform.userAgentDataPlatform,
+            navigatorPlatform: wasiBrowserPlatform.navigatorPlatform
+        )
         #else
         return .linux
         #endif

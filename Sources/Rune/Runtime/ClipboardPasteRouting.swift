@@ -347,6 +347,7 @@ extension Runtime {
             } else {
                 var edit = before
                 let stateRevealed = edit.isRevealed
+                edit.setMaxLen(fEl.fieldMaxLen)
                 if fEl.isSecure {
                     edit.isSecure = true
                     if fEl.isRevealed { edit.isRevealed = true }

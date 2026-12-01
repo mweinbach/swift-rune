@@ -282,6 +282,22 @@ extension Tx {
         cancelPointerRequested = true
     }
 
+    /// Offers the app's own selection as Linux's primary selection (Wayland
+    /// `zwp_primary_selection_v1` or X11 `PRIMARY`), evaluated lazily when a peer requests the
+    /// selection text (`Tx::offer_primary_selection`, `#3038`). Empty strings offer nothing;
+    /// macOS, Windows, and web ignore primary selection claims.
+    public mutating func offerPrimarySelection<S>(_ text: @escaping (S) -> String) {
+        primarySelectionProvider = { rawState in
+            guard let typed = rawState as? S else { return nil }
+            return text(typed)
+        }
+    }
+
+    /// Convenience overload offering a ready string as the primary selection (`Tx::offer_primary_selection`).
+    public mutating func offerPrimarySelection(_ text: String) {
+        primarySelectionProvider = { _ in text }
+    }
+
     /// Immediately stops momentum or spring glide scrolling on viewport `key` (`Tx::stop_scroll`).
     public mutating func stopScroll(_ key: String) {
         stopScrollKeys.append(key)

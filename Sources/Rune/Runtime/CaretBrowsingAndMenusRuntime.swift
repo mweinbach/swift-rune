@@ -64,6 +64,7 @@ extension Runtime {
         } else {
             sync2921.caretBrowse = CaretBrowsePosition(path: path, byteOffset: clamped)
         }
+        caretBlinkMachine.activity()
     }
 
     /// Handles keyboard navigation inside mounted `El.caretBrowsing(true)` selectable text (`8c0ed3f30`, `0d6ec149b`).

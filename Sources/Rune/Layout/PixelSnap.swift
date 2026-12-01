@@ -50,6 +50,9 @@ public enum PixelSnap {
         public var off: Bool = false
         /// Translation in points from scrolls, sticky shifts, and growth rows above, which snaps as a whole.
         public var rigid: SIMD2<Float> = .zero
+        /// Vertical device-pixel phase in `[-0.5, 0.5)` absorbed from synchronous reflow and virtual-window
+        /// shifts above stationary rows (`af40644a8`). Added to `rigid.y * scale` without mutating `rigid.y`.
+        public var snapPhasePx: Float = 0
         /// Translation for exact text layout from paint containments. Scrolling, sticky
         /// shifts and growth windows carry the laid-out text with its snapped box.
         public var steady: SIMD2<Float> = .zero
@@ -68,6 +71,12 @@ public enum PixelSnap {
 
         public init() {}
 
+        /// Device-pixel rigid translation (`rigid * scale + SIMD2(0, snapPhasePx)`).
+        @inline(__always)
+        public func rigidPixels(scale: Float) -> SIMD2<Float> {
+            SIMD2<Float>(rigid.x * scale, rigid.y * scale + snapPhasePx)
+        }
+
         mutating func scroll(_ axis: Int, by distance: Float) {
             rigid[axis] += distance
         }
@@ -84,6 +93,7 @@ public enum PixelSnap {
 
         mutating func placeAtAnchor() {
             rigid = .zero
+            snapPhasePx = 0
             steady = .zero
             layer = 0
         }

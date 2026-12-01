@@ -49,19 +49,23 @@ internal extension Runtime {
 
     /// Where Cmd+A goes: the selection's group, else the last picked while it's mounted, else the
     /// only one in the window (`Runtime::select_all_target`).
+    /// When nothing is selected yet, only strictly allowed nodes (never behind an open menu modal)
+    /// are picked so Cmd+A inside an open menu selects nothing behind it (`2247462cc`).
     func selectAllTarget() -> Int? {
         if let h = selectionHolderEnd() {
             if let i = h.mountedIdx { return selectUnit(i) }
             return h.groupPath.flatMap(liveNode)
         }
-        if let p = selectionState.coordinator.pick.lastGroupPath, let u = liveNode(p) {
+        if let p = selectionState.coordinator.pick.lastGroupPath,
+           let u = liveNode(p), !flatNodes[u].effectiveInert {
             let n = flatNodes[u]
-            let picked = (!n.effectiveInert && n.el.isSelectionGroup) ? !selectionGroupTexts(u).isEmpty : selectableLive(u)
+            let picked = n.el.isSelectionGroup ? !selectionGroupTexts(u).isEmpty : selectableLive(u)
             if picked { return u }
         }
         var first: Int? = nil
-        for i in flatNodes.indices where selectableLive(i) {
+        for i in flatNodes.indices where !flatNodes[i].effectiveInert && selectableLive(i) {
             let u = selectUnit(i)
+            if flatNodes[u].effectiveInert { continue }
             if let f = first, f != u { return nil }
             first = u
         }

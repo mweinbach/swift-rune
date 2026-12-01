@@ -185,6 +185,18 @@ extension Runtime {
               focusedPath == node.path || matchesAuthoredKey(focusedKey, node.key) else {
             return nil
         }
+        // `El.textGeometry` (`283900f48`): app-laid-out caret geometry in field-local points.
+        if let lines = node.el.textGeometryLines {
+            let content = edit.displayString
+            let offset = displayCaretByteOffset(for: edit, showingPlaceholder: false)
+            if let g = TextGeometryLine.caret(lines: lines, content: content, at: offset) {
+                if let r = presentedRectByPath[node.path], r.width > 0 || r.height > 0 {
+                    let z = max(node.inheritedScale, 1e-4)
+                    return (node.path, [r.left + g.x * z, r.top + g.y * z, 1.5, g.z * z])
+                }
+                return (node.path, [node.targetRect.left + g.x, node.targetRect.top + g.y, 1.5, g.z])
+            }
+        }
         let textStyle = node.el.textStyle
         let padL = node.el.layout.padding.left
         let padT = node.el.layout.padding.top
