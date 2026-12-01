@@ -19,7 +19,7 @@ struct RuneParityV2Tests {
         #expect(decoded.upstreamBranch == "dev")
         #expect(decoded.crates.count == 26)
         #expect((decoded.themes ?? []).count == 1)
-        #expect(decoded.examples.count == 36)
+        #expect(decoded.examples.count == 37)
         #expect((decoded.crateExamples ?? []).count == 76)
         #expect((decoded.extraBins ?? []).count == 4)
         #expect(decoded.swiftOnlyExecutables == ["RuneParityCLI"])

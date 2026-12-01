@@ -154,6 +154,7 @@ let package = Package(
         .executable(name: "rune-kit-markdown-math", targets: ["RuneKitMarkdownMath"]),
         .executable(name: "rune-kit-mermaid-snap", targets: ["RuneKitMermaidSnap"]),
         .executable(name: "rune-kit-number-field", targets: ["RuneKitNumberField"]),
+        .executable(name: "rune-gpu-compute", targets: ["RuneGpuCompute"]),
     ],
     traits: [
         .default(enabledTraits: ["DesktopMedia"]),
@@ -1049,6 +1050,11 @@ let package = Package(
             dependencies: ["Rune", "RuneKit"],
             path: "Sources/Examples/RuneKitNumberField"
         ),
+        .executableTarget(
+            name: "RuneGpuCompute",
+            dependencies: ["Rune"],
+            path: "Sources/Examples/RuneGpuCompute"
+        ),
         .testTarget(
             name: "RuneMotionTests",
             dependencies: ["RuneMotion"],
@@ -1286,6 +1292,7 @@ let package = Package(
                 "RuneKitMarkdownMath",
                 "RuneKitMermaidSnap",
                 "RuneKitNumberField",
+                "RuneGpuCompute",
             ],
             path: "Tests/RuneExamplesTests"
         ),

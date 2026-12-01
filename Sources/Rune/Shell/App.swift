@@ -530,8 +530,25 @@ public struct AppWindowSpec<State> {
     public var onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil
     public var onWindowGeometry: ((WindowGeometry) -> Void)? = nil
     public var onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
-    public var logicalPositionValue: (Double, Double)? = nil
-    public var initialPlacement: WindowPlacement? = nil
+    public var placementConfig: AppWindowPlacementConfig = AppWindowPlacementConfig()
+    public var logicalPositionValue: (Double, Double)? {
+        get { placementConfig.logicalPosition }
+        set { placementConfig.logicalPosition = newValue }
+    }
+    public var initialPlacement: WindowPlacement? {
+        get { placementConfig.initialPlacement }
+        set { placementConfig.initialPlacement = newValue }
+    }
+    public var isCentered: Bool {
+        get { placementConfig.centered }
+        set { placementConfig.centered = newValue }
+    }
+    /// Resolved initial window creation placement (`WindowCreationPlacement`, `#3055`).
+    public var creationPlacement: WindowCreationPlacement {
+        var resolved = placementConfig
+        resolved.physicalPosition = options.position
+        return resolved.creationPlacement
+    }
     public var excludeFromCaptureValue: Bool? = nil
     public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresented: ((FramePresented) -> Void)? = nil
@@ -573,7 +590,7 @@ public struct AppWindowSpec<State> {
     #endif
     private let runAction: (@MainActor ([String]?) throws -> Void)?
     #if os(Windows) || os(Linux) || os(macOS)
-    internal let desktopBuilder: App<State>?
+    internal var desktopBuilder: App<State>?
     #endif
 
     public init(
@@ -615,8 +632,14 @@ public struct AppWindowSpec<State> {
         self.onOpenFiles = app.onOpenFilesHook
         self.onWindowGeometry = app.onWindowGeometryHook
         self.onPlacement = app.onPlacementHook
-        self.logicalPositionValue = app.logicalPositionValue
-        self.initialPlacement = app.initialPlacementValue
+        var resolvedPlacement = app.placementConfig
+        if let options {
+            resolvedPlacement.physicalPosition = options.position
+            resolvedPlacement.overrideFromOptions(position: options.position)
+        } else {
+            resolvedPlacement.physicalPosition = resolvedOptions.position
+        }
+        self.placementConfig = resolvedPlacement
         self.excludeFromCaptureValue = app.excludeFromCaptureValue
         self.resizeAnchorValue = app.resizeAnchorValue
         self.onFramePresented = app.onFramePresentedHook
@@ -725,6 +748,15 @@ public struct AppWindowSpec<State> {
         var copy = self
         copy.options = options
         copy.macosWindow = MacWindowOptions()
+        copy.placementConfig.physicalPosition = options.position
+        copy.placementConfig.overrideFromOptions(position: options.position)
+        #if os(Windows) || os(Linux) || os(macOS)
+        if var builder = copy.desktopBuilder {
+            builder.windowOptionsValue = options
+            builder.placementConfig = copy.placementConfig
+            copy.desktopBuilder = builder
+        }
+        #endif
         return copy
     }
 
@@ -733,6 +765,17 @@ public struct AppWindowSpec<State> {
         copy.options = options.options
         copy.macosWindow = options.native
         copy.windowsWindow = options.windows
+        copy.placementConfig.physicalPosition = options.options.position
+        copy.placementConfig.overrideFromOptions(position: options.options.position)
+        #if os(Windows) || os(Linux) || os(macOS)
+        if var builder = copy.desktopBuilder {
+            builder.windowOptionsValue = options.options
+            builder.macosWindowValue = options.native
+            builder.windowsWindowValue = options.windows
+            builder.placementConfig = copy.placementConfig
+            copy.desktopBuilder = builder
+        }
+        #endif
         return copy
     }
 
@@ -882,7 +925,26 @@ public struct AppWindowSpec<State> {
     public func logicalPosition(_ position: (Double, Double)) -> AppWindowSpec<State> {
         var copy = self
         copy.options.position = nil
-        copy.logicalPositionValue = position
+        copy.placementConfig.setLogicalPosition(position)
+        #if os(Windows) || os(Linux) || os(macOS)
+        if let builder = copy.desktopBuilder {
+            copy.desktopBuilder = builder.logicalPosition(position)
+        }
+        #endif
+        return copy
+    }
+
+    /// Opens this window centered on its screen without an initial jump, like `App.centered()`
+    /// (`WindowSpec::centered`, `#3055`).
+    public func centered() -> AppWindowSpec<State> {
+        var copy = self
+        copy.options.position = nil
+        copy.placementConfig.setCentered()
+        #if os(Windows) || os(Linux) || os(macOS)
+        if let builder = copy.desktopBuilder {
+            copy.desktopBuilder = builder.centered()
+        }
+        #endif
         return copy
     }
 
@@ -893,9 +955,14 @@ public struct AppWindowSpec<State> {
         if size.0 > 0 && size.1 > 0 {
             copy.options.physicalSize = nil
         }
-        copy.logicalPositionValue = nil
-        copy.initialPlacement = placement
+        copy.placementConfig.physicalPosition = nil
+        copy.placementConfig.setWindowPlacement(placement)
         copy.openAs = OpenAs.normal.maximized(placement.maximized).fullScreen(placement.fullScreen)
+        #if os(Windows) || os(Linux) || os(macOS)
+        if let builder = copy.desktopBuilder {
+            copy.desktopBuilder = builder.windowPlacement(placement)
+        }
+        #endif
         return copy
     }
 
@@ -1197,8 +1264,25 @@ public struct App<State> {
     public var onDisplaysHook: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil
     public var onWindowGeometryHook: ((WindowGeometry) -> Void)? = nil
     public var onPlacementHook: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
-    public var logicalPositionValue: (Double, Double)? = nil
-    public var initialPlacementValue: WindowPlacement? = nil
+    public var placementConfig: AppWindowPlacementConfig = AppWindowPlacementConfig()
+    public var logicalPositionValue: (Double, Double)? {
+        get { placementConfig.logicalPosition }
+        set { placementConfig.logicalPosition = newValue }
+    }
+    public var initialPlacementValue: WindowPlacement? {
+        get { placementConfig.initialPlacement }
+        set { placementConfig.initialPlacement = newValue }
+    }
+    public var isCentered: Bool {
+        get { placementConfig.centered }
+        set { placementConfig.centered = newValue }
+    }
+    /// Resolved initial window creation placement (`WindowCreationPlacement`, `#3055`).
+    public var creationPlacement: WindowCreationPlacement {
+        var resolved = placementConfig
+        resolved.physicalPosition = windowOptionsValue.position
+        return resolved.creationPlacement
+    }
     public var excludeFromCaptureValue: Bool? = nil
     public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresentedHook: ((FramePresented) -> Void)? = nil
@@ -1322,6 +1406,8 @@ public struct App<State> {
     public func windowOptions(_ options: WindowOptions) -> App<State> {
         var copy = self
         copy.windowOptionsValue = options
+        copy.placementConfig.physicalPosition = options.position
+        copy.placementConfig.overrideFromOptions(position: options.position)
         if let minSize = options.minSize {
             copy.minSize = minSize
         }
@@ -1331,6 +1417,8 @@ public struct App<State> {
     public func configuredOptions(_ options: ConfiguredWindowOptions) -> App<State> {
         var copy = self
         copy.windowOptionsValue = options.options
+        copy.placementConfig.physicalPosition = options.options.position
+        copy.placementConfig.overrideFromOptions(position: options.options.position)
         copy.macosWindowValue = options.native
         copy.windowsWindowValue = options.windows
         if let minSize = options.options.minSize {
@@ -1676,7 +1764,21 @@ public struct App<State> {
     public func logicalPosition(_ position: (Double, Double)) -> App<State> {
         var copy = self
         copy.windowOptionsValue.position = nil
-        copy.logicalPositionValue = position
+        copy.placementConfig.setLogicalPosition(position)
+        return copy
+    }
+
+    /// Opens the window centered on its screen without an initial jump, using Rune's centering
+    /// rule (horizontally centered in the display's usable work area, a quarter of the spare
+    /// height above, matching AppKit's `NSWindow.center`, `Tx.centerWindow()`, and
+    /// `WindowHandle.center()`) (`App::centered`, `#3055`).
+    ///
+    /// Clears any prior `WindowOptions.position` or `logicalPosition`, and supersedes any prior
+    /// `windowPlacement` position while preserving its presentation state (e.g. `openAs`).
+    public func centered() -> App<State> {
+        var copy = self
+        copy.windowOptionsValue.position = nil
+        copy.placementConfig.setCentered()
         return copy
     }
 
@@ -1688,8 +1790,8 @@ public struct App<State> {
         if size.0 > 0 && size.1 > 0 {
             copy.windowOptionsValue.physicalSize = nil
         }
-        copy.logicalPositionValue = nil
-        copy.initialPlacementValue = placement
+        copy.placementConfig.physicalPosition = nil
+        copy.placementConfig.setWindowPlacement(placement)
         copy.openAs = OpenAs.normal.maximized(placement.maximized).fullScreen(placement.fullScreen)
         return copy
     }
