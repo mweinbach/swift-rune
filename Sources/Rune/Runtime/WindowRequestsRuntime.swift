@@ -13,7 +13,7 @@ import Glibc
 /// Registry of thread-local cache rest callbacks invoked when a window rests (`register_thread_rest_hook`).
 public enum RuntimeRestHooks {
     private final class HookBox: @unchecked Sendable {
-        var hooks: [() -> Void] = []
+        var hooks: [(id: UUID, fn: () -> Void)] = []
     }
 
     private static let threadKey = "rune.runtime.restHooks"
@@ -28,14 +28,21 @@ public enum RuntimeRestHooks {
         return created
     }
 
-    public static func register(_ hook: @escaping () -> Void) {
-        box.hooks.append(hook)
+    @discardableResult
+    public static func register(_ hook: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        box.hooks.append((id: id, fn: hook))
+        return id
+    }
+
+    public static func unregister(_ id: UUID) {
+        box.hooks.removeAll { $0.id == id }
     }
 
     public static func runAll() {
         let list = box.hooks
-        for hook in list {
-            hook()
+        for entry in list {
+            entry.fn()
         }
     }
 

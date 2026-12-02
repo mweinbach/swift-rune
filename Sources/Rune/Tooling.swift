@@ -230,6 +230,14 @@ public struct ToolingArgs: Sendable, Equatable {
     public var htmlPath: String? = nil
     public var htmlTemplatePath: String? = nil
     public var htmlWidths: [Float] = []
+    public var hotEnabled: Bool = false
+    public var hotPath: String? = nil
+    public var hotThemePath: String? = nil
+    public var hotKnobsPath: String? = nil
+    public var hotShadersDir: String? = nil
+    public var hotScriptPath: String? = nil
+    public var hotSnapshotOutPath: String? = nil
+    public var hotDiffBaseline: String? = nil
     public var extraArgs: [String] = []
 
     public init() {}
@@ -624,6 +632,30 @@ public struct ToolingArgs: Sendable, Equatable {
                         .filter { $0 > 0 }
                     i += 1
                 }
+            case "--hot":
+                out.hotEnabled = true
+                if i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
+                    out.hotPath = arguments[i + 1]
+                    i += 1
+                }
+            case "--hot-theme":
+                out.hotEnabled = true
+                if i + 1 < arguments.count { out.hotThemePath = arguments[i + 1]; i += 1 }
+            case "--hot-knobs":
+                out.hotEnabled = true
+                if i + 1 < arguments.count { out.hotKnobsPath = arguments[i + 1]; i += 1 }
+            case "--hot-shaders":
+                out.hotEnabled = true
+                if i + 1 < arguments.count { out.hotShadersDir = arguments[i + 1]; i += 1 }
+            case "--hot-script":
+                out.hotEnabled = true
+                if i + 1 < arguments.count { out.hotScriptPath = arguments[i + 1]; i += 1 }
+            case "--hot-snapshot-out":
+                out.hotEnabled = true
+                if i + 1 < arguments.count { out.hotSnapshotOutPath = arguments[i + 1]; i += 1 }
+            case "--hot-diff":
+                out.hotEnabled = true
+                if i + 1 < arguments.count { out.hotDiffBaseline = arguments[i + 1]; i += 1 }
             default:
                 out.extraArgs.append(arg)
             }

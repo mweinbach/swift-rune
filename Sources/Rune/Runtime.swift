@@ -1291,7 +1291,7 @@ public final class Runtime<State> {
             lastViewReadScroll = true
         }
     }
-    private struct FocusReturnEntry {
+    internal struct FocusReturnEntry {
         var ownerPath: String
         var scopePath: String
         var isModal: Bool
@@ -1299,9 +1299,9 @@ public final class Runtime<State> {
         var returnKey: String?
         var prevFocusVisible: Bool
     }
-    private var focusReturnStack: [FocusReturnEntry] = []
+    internal var focusReturnStack: [FocusReturnEntry] = []
     private var syncedEditFocusedPaths: Set<String> = []
-    private var pendingTxFocusKey: String? = nil
+    internal var pendingTxFocusKey: String? = nil
     /// `Tx.focusWhenShown` asked since the last commit: the key and whether its ring shows.
     internal var pendingFocusWhenShown: (key: String, ring: Bool)? = nil
     /// `Tx::focus_when_shown` still waiting for its element (`Runtime::focus_owed`): the key and
@@ -1499,7 +1499,7 @@ public final class Runtime<State> {
 
     internal var flatNodes: [FlatNode] = []
     internal var nativePaintTopology: NativePaintTopology?
-    private var alternatePaintTopology: NativePaintTopology?
+    internal var alternatePaintTopology: NativePaintTopology?
     internal var paintHitScopes: [RenderHitScope] = []
     internal var paintGlyphFixups: [GlyphUVFixup] = []
     internal var lastPaintInstanceCount = 0
@@ -1507,7 +1507,7 @@ public final class Runtime<State> {
     internal var spareFlatNodes: [FlatNode] = []
     internal var replayedFlatMemoNodes: Int { flatMemoPaths.values.reduce(0) { $0 + $1.replayedNodes } }
     internal var replayedVirtualFlatRoots: Int { flatMemoPaths.values.count(where: \.replayedRowRoot) }
-    private var flatMemoPaths: [NodeId: FlatMemoPaths<State>] = [:]
+    internal var flatMemoPaths: [NodeId: FlatMemoPaths<State>] = [:]
     internal var nodeByPath: [String: Int] = [:]
     internal var nodeIndexById: [NodeId: Int] = [:]
 
@@ -1811,6 +1811,14 @@ public final class Runtime<State> {
     internal var lastViewMemoEnvHash: UInt64 = MemoScope.currentEnvironmentHash()
     internal var lastViewOnlyMemoIds: Set<String> = []
     private var spareMotionSpecs: [NodeSpec] = []
+    internal var hotOverlayStatus: HotOverlayStatus = .idle
+    internal var hotOverlayRevision: UInt64 = 0
+    internal var hotOverlayDismissed: Bool = false
+    internal var hotOverlayRetryHandler: (() -> Void)? = nil
+    internal var hotContentViewSetter: ((@escaping ViewFn) -> Void)? = nil
+    internal var registeredScenes: [String: (inout State, inout Tx) -> Void] = [:]
+    internal var makeInitialState: (() -> State)? = nil
+    public var hotStateCodec: HotStateCodec<State>? = nil
 
     public convenience init(
         state: State,
@@ -1866,6 +1874,7 @@ public final class Runtime<State> {
         for sub in liveSubscriptions {
             sub.isActive = false
         }
+        FrameStatsSidecar.remove(self)
     }
 
     public func elements() -> [ElementInfo] {
@@ -3354,6 +3363,7 @@ public final class Runtime<State> {
         cx.envState.pointerLocked = cxSettings.pointerLocked
         cx.envState.pointerMode = sync2921.pointerLock.appliedMode
         cx.envState.anchorPlacements = cxSettings.lastCommittedAnchorPlacements
+        cx.envState.theme = cxSettings.theme
         cx.envState.zoom = 1.0
         cx.envState.caret = focusedCaret
         cx.envState.selectionRects = computeSelectionBoxes(in: memoNodes)
@@ -3369,7 +3379,8 @@ public final class Runtime<State> {
             hoverNone: cx.hoverNone(),
             touchControls: cx.touchControls(),
             safeAreaInsets: cxSettings.safeAreaInsets,
-            pointerMode: cx.envState.pointerMode.encodedUInt8
+            pointerMode: cx.envState.pointerMode.encodedUInt8,
+            themeRevision: cxSettings.themeRevision
         )
         return (cx, envHash)
     }
@@ -3439,9 +3450,9 @@ public final class Runtime<State> {
             let symbol = cx.envState.captionColor ?? (systemDark ? Color.white : .black)
             let frame = caption.frame(around: rootEl, symbol: symbol, scale: pixelScale,
                                       zoom: cxSettings.zoomState.k, fitHeight: fitHeight)
-            return (frame, passHelpLook, effReducedMotion)
+            return (appendHotOverlayIfNeeded(to: frame, cx: &cx), passHelpLook, effReducedMotion)
         }
-        return (rootEl, passHelpLook, effReducedMotion)
+        return (appendHotOverlayIfNeeded(to: rootEl, cx: &cx), passHelpLook, effReducedMotion)
     }
 
     internal func measurePass(
@@ -16558,6 +16569,7 @@ public final class Runtime<State> {
             pendingFocusWhenShown = (fk, tx.requestedFocusVisible)
         }
         for prefix in tx.invalidateMemoPrefixes {
+            self.memo.invalidateByPrefix(prefix)
             MemoCache.shared.invalidateByPrefix(prefix)
         }
         if !tx.liveOnlyRequested {

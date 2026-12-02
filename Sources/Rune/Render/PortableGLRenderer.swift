@@ -627,6 +627,51 @@ internal final class PortableGLRenderer {
         previousImageSRGB = nil
     }
 
+    /// Re-reads GLSL shaders via `shaderSource` (falling back to `ShaderSourceRegistry.shared`
+    /// overrides if present) and atomically replaces active GL programs, flushing cached layers
+    /// and mask pages. Active programs remain intact if any shader fails to compile.
+    func reloadShaders() throws {
+        guard let handle else { throw RenderError("Rune GL renderer is closed") }
+        func load(_ name: String) throws -> String {
+            if let override = ShaderSourceRegistry.shared.override(named: name) {
+                return override
+            }
+            return try shaderSource(name)
+        }
+        var error = [CChar](repeating: 0, count: 2048)
+        let capacity = error.count
+        if frameProgramReady {
+            let vert = try load("frame.vert")
+            let frag = try load("frame.frag")
+            let fullscreen = try load("fullscreen.vert")
+            let blur = try load("frame_blur.frag")
+            guard rune_gl_configure_frame(handle, vert, frag, fullscreen, blur, &error, capacity) != 0 else {
+                throw RenderError(Self.message(error))
+            }
+            if let common = try? load("common_frame.frag") {
+                _ = rune_gl_configure_common_frame(handle, vert, common, &error, capacity)
+            }
+        }
+        if usesBundledShaders, let fullscreen = try? load("fullscreen.vert"), let layer = try? load("layer.frag") {
+            _ = rune_gl_configure_present(handle, fullscreen, "#define RUNE_ROOT_PASS 1\n" + layer, &error, capacity)
+        }
+        if referenceProgramReady {
+            let vert = try load("rune.vert")
+            let frag = try load("rune.frag")
+            guard rune_gl_configure_reference(handle, vert, frag, &error, capacity) != 0 else {
+                throw RenderError(Self.message(error))
+            }
+        }
+        maskPrograms.removeAll(keepingCapacity: true)
+        grayscaleOutlinesReady = nil
+        lcdOutlinesReady = nil
+        maskFillsRefused = false
+        uploadedOutline = nil
+        forgetMaskPages()
+        rune_gl_layer_cache_clear(handle)
+        layerCache.synchronize(handle)
+    }
+
     func close() {
         if let handle {
             layerCache.unbind()

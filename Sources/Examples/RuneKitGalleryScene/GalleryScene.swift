@@ -2,6 +2,7 @@ import Foundation
 import OpenCodeTheme
 import Rune
 import RuneKit
+import RuneRegister
 
 /// Empty `Sendable` payload for file-tree nodes (mirrors Rust `FileNode<()>`).
 public struct EmptyFileData: Sendable, Equatable, Hashable {
@@ -233,7 +234,10 @@ public func galleryLazyFiles() -> TreeModel<FileNode<EmptyFileData>> {
     return m
 }
 
-public func resolveGalleryKit(_ s: GalleryState, dark: Bool) -> Kit {
+public func resolveGalleryKit(_ s: GalleryState, dark: Bool, hotTheme: JsonTheme? = nil) -> Kit {
+    if let hotTheme {
+        return OpenCodeTheme.kit(from: hotTheme, dark: dark)
+    }
     if s.palette {
         if dark {
             if s.paletteBlack {
@@ -702,6 +706,9 @@ private func collectOpenOverlays(_ s: GalleryState, _ k: Kit, layer: inout [El<G
 }
 
 public func renderGalleryStory(_ s: GalleryState, _ k: Kit, overlays: inout [El<GalleryState>]) -> El<GalleryState> {
+    if let dynamic = RuneKitGalleryScene.storyRegistry.collect().last(where: { $0.id == s.story }) {
+        return dynamic.render(s, k, &overlays)
+    }
     if let match = galleryStories.first(where: { $0.id == s.story }) {
         return match.render(s, k, &overlays)
     }
@@ -712,7 +719,7 @@ public func galleryView(_ s: GalleryState, _ cx: inout Cx<GalleryState>) -> El<G
     if s.reduced {
         cx.reducedMotion(true)
     }
-    let k = resolveGalleryKit(s, dark: cx.systemDark)
+    let k = resolveGalleryKit(s, dark: cx.systemDark, hotTheme: cx.theme())
     if s.story == "rune-tooltip--help-arrow" {
         cx.helpLook(
             TooltipStyle.fromKit(k, .compact)
@@ -764,7 +771,35 @@ public func galleryHandleKey(_ s: inout GalleryState, _ ev: KeyEvent, _ tx: inou
     return false
 }
 
+/// Dynamic story entry registered into `RuneKitGalleryScene.storyRegistry` for hot-reloaded story modules.
+public struct GalleryDynamicStory: Sendable {
+    public let id: String
+    public let render: @Sendable (GalleryState, Kit, inout [El<GalleryState>]) -> El<GalleryState>
+
+    public init(
+        id: String,
+        render: @escaping @Sendable (GalleryState, Kit, inout [El<GalleryState>]) -> El<GalleryState>
+    ) {
+        self.id = id
+        self.render = render
+    }
+}
+
+private final class GalleryThemeRetainer: @unchecked Sendable {
+    private static let shared = GalleryThemeRetainer()
+    private let lock = NSLock()
+    private var retained: [HotThemeLoader] = []
+    static func retain(_ loader: HotThemeLoader) {
+        shared.lock.lock()
+        shared.retained.append(loader)
+        shared.lock.unlock()
+    }
+}
+
 public enum RuneKitGalleryScene {
+    /// Hot-reloadable distributed registry allowing dylib story modules to `replace(module:)` stories live.
+    public static let storyRegistry = DistributedRegistry<GalleryDynamicStory>()
+
     public static func buildSpec() -> AppSpec<GalleryState> {
         let wakerBox = GalleryWakerBox()
         var spec = AppSpec<GalleryState>(
@@ -843,6 +878,14 @@ public enum RuneKitGalleryScene {
             let storyId = story.id
             app = app.scene(storyId) { st, _ in
                 applyStorySetup(&st, storyId: storyId)
+            }
+        }
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--hot-theme"), idx + 1 < args.count {
+            let url = URL(fileURLWithPath: args[idx + 1])
+            let handle = app.handle()
+            if let loader = try? HotThemeLoader(url: url, dark: true, handle: handle) {
+                GalleryThemeRetainer.retain(loader)
             }
         }
         return app

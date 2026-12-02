@@ -210,6 +210,7 @@ struct CxEnvironmentState {
     var fieldSelectionRects: [String: [[Float]]] = [:]
     var anchorPlacements: [String: (side: Side, align: Align)] = [:]
     var markedTexts: [SelectionMark] = []
+    var theme: JsonTheme? = nil
     var reads = CxReadsLog()
 }
 
@@ -262,6 +263,8 @@ struct RuntimeShellSettings {
     var lastCommittedSelectionRects: [[Float]] = []
     var lastCommittedFieldSelectionRects: [String: [[Float]]] = [:]
     var lastCommittedAnchorPlacements: [String: (side: Side, align: Align)] = [:]
+    var theme: JsonTheme? = nil
+    var themeRevision: UInt64 = 0
 
     init(viewport: Vec2 = .zero, pixelScale: Float = 2.0, reducedMotion: Bool = false) {
         self.zoomState = ZoomState(k: 1.0, window: viewport, windowScale: max(pixelScale, 0.5))
@@ -370,6 +373,11 @@ extension Cx {
     /// Immutable view environment snapshot (`Cx::env`).
     public func env() -> Env {
         Env(systemDark: systemDark, scale: pixelScale)
+    }
+
+    /// Live hot-reloadable JSON theme attached to this runtime, if any.
+    public func theme() -> JsonTheme? {
+        envState.theme
     }
 
     /// System dark appearance flag (`Cx::system_dark`).

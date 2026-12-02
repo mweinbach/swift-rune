@@ -175,6 +175,28 @@ public enum OpenCodeTheme {
         }
     }
 
+    /// Builds a live `RuneKit.Kit` from an arbitrary runtime `JsonTheme` (e.g. a watched `theme.json` file).
+    public static func kit(
+        from customTheme: JsonTheme,
+        shadows shadowMap: [String: String] = [:],
+        dark: Bool,
+        srgbBlend: Bool? = nil
+    ) -> Kit {
+        let resolvedSrgb = srgbBlend ?? Theme.blendsSrgb()
+        return buildKit(theme: customTheme.withBlendOverride(resolvedSrgb), shadowMap: shadowMap, dark: dark, srgbBlend: resolvedSrgb)
+    }
+
+    /// Parses raw `theme.json` bytes (including optional `"shadows": { "dark": ..., "light": ... }`)
+    /// directly into a live `RuneKit.Kit` for hot reloading.
+    public static func kit(fromJSON data: Data, dark: Bool, srgbBlend: Bool? = nil) throws -> Kit {
+        let raw = try JSONSerialization.jsonObject(with: data, options: [])
+        let parsedTheme = try Theme.fromValue(raw, dark: dark)
+        let root = raw as? [String: Any]
+        let shadowsRoot = root?["shadows"] as? [String: Any]
+        let shadowMap = ((dark ? shadowsRoot?["dark"] : shadowsRoot?["light"]) as? [String: String]) ?? [:]
+        return kit(from: parsedTheme, shadows: shadowMap, dark: dark, srgbBlend: srgbBlend)
+    }
+
     /// Looks up a single token color by name (without leading `--`), adapted for `srgbBlend ?? Theme.blendsSrgb()`.
     public static func color(_ name: String, dark: Bool, srgbBlend: Bool? = nil) -> Color? {
         theme(dark: dark, srgbBlend: srgbBlend)[name]
@@ -327,10 +349,14 @@ public enum OpenCodeTheme {
 
     private static func buildKit(dark: Bool, srgbBlend: Bool) -> Kit {
         let t = theme(dark: dark, srgbBlend: srgbBlend)
+        let shadowMap = dark ? bundle.darkShadows : bundle.lightShadows
+        return buildKit(theme: t, shadowMap: shadowMap, dark: dark, srgbBlend: srgbBlend)
+    }
 
+    private static func buildKit(theme t: JsonTheme, shadowMap: [String: String], dark: Bool, srgbBlend: Bool) -> Kit {
         func c(_ n: String) -> Color { t[n] ?? .transparent }
         func v(_ n: String) -> Color { t["v2-\(n)"] ?? .transparent }
-        func rawV(_ n: String) -> Color { authored("v2-\(n)", dark: dark) ?? .transparent }
+        func rawV(_ n: String) -> Color { t.authored("v2-\(n)") ?? .transparent }
         func orColor(_ n: String, _ fallback: Color) -> Color { t[n] ?? fallback }
         func state(_ n: String, icon: Color) -> StateColors {
             StateColors(
@@ -346,7 +372,6 @@ public enum OpenCodeTheme {
             Tok.forBlend(x, over: blend, srgbBlend: srgbBlend)
         }
 
-        let shadowMap = dark ? bundle.darkShadows : bundle.lightShadows
         func sh(_ n: String) -> [Shadow] {
             guard let src = shadowMap[n] else { return [] }
             return parseBoxShadows(src, solve: solve)

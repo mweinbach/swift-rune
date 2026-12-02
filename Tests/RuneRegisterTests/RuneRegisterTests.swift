@@ -62,4 +62,24 @@ struct RuneRegisterTests {
         let names = registry.collect().map(\.name)
         #expect(names == ["z", "y", "w"])
     }
+
+    @Test func distributedRegistryReplaceAndRemoveSupportHotStoryModules() {
+        let registry = DistributedRegistry<Item>()
+        let r0 = registry.revision
+        registry.register(module: "mod::buttons", Item(name: "primary", value: 1), Item(name: "ghost", value: 2))
+        registry.register(module: "mod::cards", Item(name: "card", value: 3))
+        let r1 = registry.revision
+        #expect(r1 > r0)
+        #expect(registry.collect().map(\.name) == ["primary", "ghost", "card"])
+
+        // Hot-reload replacement swaps only mod::buttons cleanly without duplicates.
+        registry.replace(module: "mod::buttons", Item(name: "primary-v2", value: 10))
+        let r2 = registry.revision
+        #expect(r2 > r1)
+        #expect(registry.collect().map(\.name) == ["primary-v2", "card"])
+
+        // Removal removes only mod::cards.
+        registry.remove(module: "mod::cards")
+        #expect(registry.collect().map(\.name) == ["primary-v2"])
+    }
 }

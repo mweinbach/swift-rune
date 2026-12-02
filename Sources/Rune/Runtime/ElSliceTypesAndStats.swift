@@ -57,6 +57,12 @@ internal enum FrameStatsSidecar {
         storage.lock.unlock()
         return out
     }
+
+    static func remove<State>(_ runtime: Runtime<State>) {
+        storage.lock.lock()
+        storage.counters.removeValue(forKey: ObjectIdentifier(runtime))
+        storage.lock.unlock()
+    }
 }
 
 extension Runtime {

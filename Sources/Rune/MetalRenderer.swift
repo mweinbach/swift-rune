@@ -16,17 +16,17 @@ import simd
 public final class MetalRenderer {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
-    private let pipelineLinearSRGB: MTLRenderPipelineState
-    private let pipelineGammaSRGB: MTLRenderPipelineState
-    private let pipelineFloatLayer: MTLRenderPipelineState
-    private let pipelineBlur: MTLRenderPipelineState
-    private let pipelineCompositeLinear: MTLRenderPipelineState
-    private let pipelineCompositeGamma: MTLRenderPipelineState
-    private let pipelineCompositeFloat: MTLRenderPipelineState
-    private let pipelineCompositeAddLinear: MTLRenderPipelineState
-    private let pipelineCompositeAddGamma: MTLRenderPipelineState
-    private let pipelineCompositeAddFloat: MTLRenderPipelineState
-    private let computeSpringsPipeline: MTLComputePipelineState
+    private var pipelineLinearSRGB: MTLRenderPipelineState
+    private var pipelineGammaSRGB: MTLRenderPipelineState
+    private var pipelineFloatLayer: MTLRenderPipelineState
+    private var pipelineBlur: MTLRenderPipelineState
+    private var pipelineCompositeLinear: MTLRenderPipelineState
+    private var pipelineCompositeGamma: MTLRenderPipelineState
+    private var pipelineCompositeFloat: MTLRenderPipelineState
+    private var pipelineCompositeAddLinear: MTLRenderPipelineState
+    private var pipelineCompositeAddGamma: MTLRenderPipelineState
+    private var pipelineCompositeAddFloat: MTLRenderPipelineState
+    private var computeSpringsPipeline: MTLComputePipelineState
     private let samplerLinear: MTLSamplerState
 
     public var hasCompiledExtendedShaders: Bool {
@@ -226,6 +226,74 @@ public final class MetalRenderer {
         self.samplerLinear = dev.makeSamplerState(descriptor: sampDesc)!
         self.renderEngine = try RenderFrameEngine(device: dev, gpuLoss: tracker)
         self.renderEngine.layersPool.drawingQueue = queue
+    }
+
+    /// Hot-reloads a named Metal shader (`"shader"`, `"layer_blur"`, `"backdrop_blur"`,
+    /// `"backdrop_composite"`, `"shader_windfoil"`, `"shader_windfoil_rgb"`, `"video"`,
+    /// `"legacy_rune"`, `"damage_clear"`, `"damage_blit"`). Compiles before swapping so the
+    /// active pipeline remains intact if compilation fails.
+    public func reloadShader(named name: String, source: String) throws {
+        switch name {
+        case "legacy_rune":
+            ShaderSourceRegistry.shared.setOverride(named: name, source: source)
+            ShaderLibraryCache.invalidate(device: device, named: name)
+            let lib = try device.makeLibrary(source: source, options: nil)
+            guard let vertFn = lib.makeFunction(name: "rune_vertex"),
+                  let fragFn = lib.makeFunction(name: "rune_fragment"),
+                  let fsVertFn = lib.makeFunction(name: "rune_fullscreen_vertex"),
+                  let blurFragFn = lib.makeFunction(name: "rune_blur_fragment"),
+                  let compFragFn = lib.makeFunction(name: "rune_layer_composite_fragment"),
+                  let springsComputeFn = lib.makeFunction(name: "rune_springs_compute") else {
+                throw RendererError.shaderCompileFailed("Missing shader entry points in reloaded 'legacy_rune'")
+            }
+            func makePSO(vert: MTLFunction, frag: MTLFunction, format: MTLPixelFormat, blend: Bool = true, additive: Bool = false) throws -> MTLRenderPipelineState {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vert
+                desc.fragmentFunction = frag
+                desc.colorAttachments[0].pixelFormat = format
+                desc.colorAttachments[0].isBlendingEnabled = blend
+                if blend {
+                    desc.colorAttachments[0].rgbBlendOperation = .add
+                    desc.colorAttachments[0].alphaBlendOperation = .add
+                    desc.colorAttachments[0].sourceRGBBlendFactor = .one
+                    desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+                    desc.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+                    desc.colorAttachments[0].destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
+                }
+                return try device.makeRenderPipelineState(descriptor: desc)
+            }
+            let pLinear = try makePSO(vert: vertFn, frag: fragFn, format: .bgra8Unorm_srgb)
+            let pGamma = try makePSO(vert: vertFn, frag: fragFn, format: .bgra8Unorm)
+            let pFloat = try makePSO(vert: vertFn, frag: fragFn, format: .rgba16Float)
+            let pBlur = try makePSO(vert: fsVertFn, frag: blurFragFn, format: .rgba16Float, blend: false)
+            let pCompLin = try makePSO(vert: fsVertFn, frag: compFragFn, format: .bgra8Unorm_srgb)
+            let pCompGam = try makePSO(vert: fsVertFn, frag: compFragFn, format: .bgra8Unorm)
+            let pCompFlt = try makePSO(vert: fsVertFn, frag: compFragFn, format: .rgba16Float)
+            let pAddLin = try makePSO(vert: fsVertFn, frag: compFragFn, format: .bgra8Unorm_srgb, additive: true)
+            let pAddGam = try makePSO(vert: fsVertFn, frag: compFragFn, format: .bgra8Unorm, additive: true)
+            let pAddFlt = try makePSO(vert: fsVertFn, frag: compFragFn, format: .rgba16Float, additive: true)
+            let pCompute = try device.makeComputePipelineState(function: springsComputeFn)
+
+            pipelineLinearSRGB = pLinear
+            pipelineGammaSRGB = pGamma
+            pipelineFloatLayer = pFloat
+            pipelineBlur = pBlur
+            pipelineCompositeLinear = pCompLin
+            pipelineCompositeGamma = pCompGam
+            pipelineCompositeFloat = pCompFlt
+            pipelineCompositeAddLinear = pAddLin
+            pipelineCompositeAddGamma = pAddGam
+            pipelineCompositeAddFloat = pAddFlt
+            computeSpringsPipeline = pCompute
+
+        case "video":
+            ShaderSourceRegistry.shared.setOverride(named: name, source: source)
+            ShaderLibraryCache.invalidate(device: device, named: name)
+            try surfaceRenderer?.reload(source: source)
+
+        default:
+            try renderEngine.reloadShader(named: name, source: source)
+        }
     }
 
     /// Evaluates an array of `GPUSpringNode` tracks on the Metal GPU at `timeSeconds`.

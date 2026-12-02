@@ -626,6 +626,51 @@ public final class FxRenderer: @unchecked Sendable {
         return lib
     }
 
+    /// Compile-before-swap hot reload for a `RuneFX` effect shader (`fx_<name>`).
+    /// Leaves existing working pipelines untouched if compilation fails.
+    public func reload(kind: FxEffectKind, source: String) throws {
+        let shaderKey = "fx_\(kind.shaderName)"
+        ShaderSourceRegistry.shared.setOverride(named: shaderKey, source: source)
+        ShaderLibraryCache.invalidate(device: device, named: shaderKey)
+
+        let newLib = try device.makeLibrary(source: source, options: nil)
+        guard let vert = newLib.makeFunction(name: "fx_vertex"),
+              let frag = newLib.makeFunction(name: RuneFXShaders.fragmentEntryPoint(for: kind)) else {
+            throw FxRendererError.shaderCompileFailed("Missing entry point for \(kind.shaderName)")
+        }
+
+        var rebuilt: [PipelineKey: MTLRenderPipelineState] = [:]
+        for key in pipelines.keys where key.kind == kind {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.label = "rune-fx-\(kind.shaderName)"
+            desc.vertexFunction = vert
+            desc.fragmentFunction = frag
+            if let att = desc.colorAttachments[0] {
+                att.pixelFormat = key.format
+                att.isBlendingEnabled = true
+                att.rgbBlendOperation = .add
+                att.alphaBlendOperation = .add
+                if key.screenBlend {
+                    att.sourceRGBBlendFactor = .one
+                    att.destinationRGBBlendFactor = .oneMinusSourceColor
+                    att.sourceAlphaBlendFactor = .one
+                    att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                } else {
+                    att.sourceRGBBlendFactor = .one
+                    att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    att.sourceAlphaBlendFactor = .one
+                    att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                }
+            }
+            rebuilt[key] = try device.makeRenderPipelineState(descriptor: desc)
+        }
+
+        libraries[kind] = newLib
+        for (k, pso) in rebuilt {
+            pipelines[k] = pso
+        }
+    }
+
     public func pipeline(for kind: FxEffectKind, blend: FxBlend = .normal, format: MTLPixelFormat? = nil) throws -> MTLRenderPipelineState {
         let fmt = format ?? pixelFormat
         let isScreen = (blend == .screen)

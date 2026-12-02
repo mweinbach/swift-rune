@@ -879,6 +879,25 @@ public final class OutlineStore: @unchecked Sendable {
     public func invalidate() {
         dirty = (0, rows)
     }
+
+    /// Unconditionally resets stored vector glyph outlines and bumps `generation` (font hot reload).
+    public func reset() {
+        generation &+= 1
+        used = 1
+        glyphs.removeAll(keepingCapacity: true)
+        emptyGlyphs = 0
+        hints.removeAll(keepingCapacity: true)
+        full = false
+        #if os(Linux) || os(Windows) || os(Android)
+        desktopCoverage.clear()
+        #endif
+        if !texels.isEmpty {
+            texels.withUnsafeMutableBufferPointer { buf in
+                buf.initialize(repeating: SIMD4<UInt32>(repeating: 0))
+            }
+        }
+        dirty = (0, rows)
+    }
 }
 
 // MARK: - RasterPath State Machine (rune::text::outline::path)

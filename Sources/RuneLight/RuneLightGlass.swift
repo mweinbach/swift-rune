@@ -157,8 +157,8 @@ public struct GlassUniforms: Sendable, Equatable {
 public final class GlassRenderer: @unchecked Sendable {
     public let device: MTLDevice
     public let pixelFormat: MTLPixelFormat
-    public let mainPipeline: MTLRenderPipelineState
-    public let pyramidPipeline: MTLRenderPipelineState
+    public internal(set) var mainPipeline: MTLRenderPipelineState
+    public internal(set) var pyramidPipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
 
     public private(set) var width: UInt32 = 0
@@ -259,6 +259,32 @@ public final class GlassRenderer: @unchecked Sendable {
         var zeros = [UInt16](repeating: 0, count: 4)
         black.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeros, bytesPerRow: 8)
         self.blackTexture = black
+    }
+
+    /// Compile-before-swap hot reload for the `light_glass` shader. Leaves active pipelines intact on compile error.
+    public func reload(source: String) throws {
+        ShaderSourceRegistry.shared.setOverride(named: "light_glass", source: source)
+        ShaderLibraryCache.invalidate(device: device, named: "light_glass")
+        let lib = try device.makeLibrary(source: source, options: nil)
+        guard let vs = lib.makeFunction(name: "glass_vertex"),
+              let fs = lib.makeFunction(name: "glass_fragment"),
+              let pyrFs = lib.makeFunction(name: "glass_pyramid_fragment") else {
+            throw LightRendererError.shaderCompileFailed("Missing glass entry points")
+        }
+        let mainDesc = MTLRenderPipelineDescriptor()
+        mainDesc.vertexFunction = vs
+        mainDesc.fragmentFunction = fs
+        mainDesc.colorAttachments[0].pixelFormat = pixelFormat
+        let newMain = try device.makeRenderPipelineState(descriptor: mainDesc)
+
+        let pyrDesc = MTLRenderPipelineDescriptor()
+        pyrDesc.vertexFunction = vs
+        pyrDesc.fragmentFunction = pyrFs
+        pyrDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        let newPyr = try device.makeRenderPipelineState(descriptor: pyrDesc)
+
+        self.mainPipeline = newMain
+        self.pyramidPipeline = newPyr
     }
 
     public convenience init(

@@ -52,8 +52,26 @@ final class LabGfx: Compositor, @unchecked Sendable {
     #endif
 
     private var animating: Bool = false
+    private let shaderReloadLock = NSLock()
+    private var pendingShaderReloads: [(key: String, source: String, url: URL)] = []
 
     init() {}
+
+    /// Queues a live `.metal` shader reload (from `--hot-shaders`) to be compiled before swap
+    /// on the next GPU render pass, preserving active pipelines on compile error.
+    func enqueueShaderReload(key: String, source: String, url: URL) {
+        shaderReloadLock.lock()
+        pendingShaderReloads.append((key: key, source: source, url: url))
+        shaderReloadLock.unlock()
+    }
+
+    private func drainPendingShaderReloads() -> [(key: String, source: String, url: URL)] {
+        shaderReloadLock.lock()
+        let items = pendingShaderReloads
+        pendingShaderReloads.removeAll()
+        shaderReloadLock.unlock()
+        return items
+    }
 
     var isAnimating: Bool { animating }
 
@@ -133,6 +151,47 @@ final class LabGfx: Compositor, @unchecked Sendable {
         if state.scene.isLit && current.light == nil {
             current.light = try? LightRenderer(device: device, width: w, height: h, outputFormat: .rgba16Float)
             res = current
+        }
+
+        let shaderUpdates = drainPendingShaderReloads()
+        if !shaderUpdates.isEmpty {
+            var reloadErrors: [HotBuildError] = []
+            for item in shaderUpdates {
+                let normalized = item.key.lowercased()
+                let fxMatch = FxEffectKind.allCases.first { kind in
+                    normalized == kind.shaderName || normalized == "fx_\(kind.shaderName)"
+                }
+                if let kind = fxMatch {
+                    do {
+                        try current.fx.reload(kind: kind, source: item.source)
+                    } catch {
+                        reloadErrors.append(HotBuildError(
+                            source: "metal",
+                            file: item.url.path,
+                            message: "FxRenderer(\(kind.shaderName)): \(error.localizedDescription)"
+                        ))
+                    }
+                }
+                let lightMatch = LightRenderer.LightShaderPass.allCases.first { pass in
+                    normalized == pass.rawValue || normalized == "light_\(pass.rawValue)"
+                }
+                if let pass = lightMatch, let light = current.light {
+                    do {
+                        try light.reload(pass: pass, source: item.source)
+                    } catch {
+                        reloadErrors.append(HotBuildError(
+                            source: "metal",
+                            file: item.url.path,
+                            message: "LightRenderer(\(pass.rawValue)): \(error.localizedDescription)"
+                        ))
+                    }
+                }
+            }
+            if reloadErrors.isEmpty {
+                frame.runtime.setHotOverlayStatus(.idle)
+            } else {
+                frame.runtime.setHotOverlayStatus(.failed(reloadErrors))
+            }
         }
 
         let layers: [FxLayer]

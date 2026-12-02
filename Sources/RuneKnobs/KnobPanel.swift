@@ -992,6 +992,42 @@ public extension RuneKnobs {
                 })
         }
 
+        if let diskURL = knobs.diskURL {
+            bar = bar
+                .child(
+                    row()
+                        .key("knobs-btn-save-disk")
+                        .role(.button)
+                        .px(6)
+                        .h(22)
+                        .rounded(5)
+                        .center()
+                        .bg(style.inset)
+                        .hover(style.fillHover)
+                        .onClick { state, tx in
+                            tx.instant()
+                            try? state[keyPath: keyPath].save(to: diskURL)
+                        }
+                        .child(text("Save").font(PanelTypography.chip).color(style.fg2))
+                )
+                .child(
+                    row()
+                        .key("knobs-btn-load-disk")
+                        .role(.button)
+                        .px(6)
+                        .h(22)
+                        .rounded(5)
+                        .center()
+                        .bg(style.inset)
+                        .hover(style.fillHover)
+                        .onClick { state, tx in
+                            tx.instant()
+                            try? state[keyPath: keyPath].load(from: diskURL)
+                        }
+                        .child(text("Load").font(PanelTypography.chip).color(style.fg2))
+                )
+        }
+
         return bar
     }
 
@@ -1567,7 +1603,9 @@ public extension RuneKnobs {
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
         let c = knobs.getColor(knob)
-        return El<State>(direction: .row)
+        let isOpen = knobs.expandedColor == knob.name
+
+        let header = El<State>(direction: .row)
             .key("knob-\(knob.name)")
             .wFull()
             .h(32)
@@ -1579,6 +1617,10 @@ public extension RuneKnobs {
                 if inside { state[keyPath: keyPath].hot = knob.name }
                 else if state[keyPath: keyPath].hot == knob.name { state[keyPath: keyPath].hot = nil }
             }
+            .onClick { state, tx in
+                tx.instant()
+                state[keyPath: keyPath].expandedColor = (state[keyPath: keyPath].expandedColor == knob.name) ? nil : knob.name
+            }
             .onSecondaryClick { state, _, tx in
                 tx.instant()
                 state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
@@ -1588,6 +1630,89 @@ public extension RuneKnobs {
             .child(spacer())
             .child(text(c.hexString()).font(PanelTypography.value).color(style.fg3))
             .child(el().size(18, 18).rounded(4).bg(c).border(1, style.border))
+
+        guard isOpen else { return header }
+
+        let presets: [Color] = [
+            Color.srgb(0.95, 0.32, 0.30), Color.srgb(0.98, 0.62, 0.22),
+            Color.srgb(0.95, 0.82, 0.25), Color.srgb(0.26, 0.78, 0.45),
+            Color.srgb(0.22, 0.60, 0.98), Color.srgb(0.62, 0.42, 0.96),
+            Color.srgb(0.94, 0.94, 0.96), Color.srgb(0.12, 0.13, 0.16),
+        ]
+        var swatchBar: El<State> = row().wFull().gap(4).centerY()
+        for (pi, preset) in presets.enumerated() {
+            swatchBar = swatchBar.child(
+                el()
+                    .key("knob-\(knob.name)-preset-\(pi)")
+                    .size(16, 16)
+                    .rounded(3)
+                    .bg(preset)
+                    .border(1, style.border)
+                    .onClick { state, tx in
+                        tx.instant()
+                        state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+                        state[keyPath: keyPath].setColor(knob, preset)
+                    }
+            )
+        }
+
+        func channelSlider(_ chLabel: String, channelIndex: Int, value: Float, tint: Color) -> El<State> {
+            let trackW: Float = 110
+            let pct = min(max(value, 0), 1)
+            return row()
+                .key("knob-\(knob.name)-ch-\(chLabel)")
+                .wFull()
+                .h(20)
+                .gap(6)
+                .centerY()
+                .child(text(chLabel).font(PanelTypography.value).color(style.fg3).w(14))
+                .child(
+                    row()
+                        .key("knob-\(knob.name)-track-\(chLabel)")
+                        .w(trackW)
+                        .h(8)
+                        .rounded(4)
+                        .bg(style.inset)
+                        .onDrag { state, drag, tx in
+                            tx.instant()
+                            let base = state[keyPath: keyPath].getColor(knob)
+                            let cur: Float = switch channelIndex {
+                            case 0: base.r
+                            case 1: base.g
+                            case 2: base.b
+                            default: base.a
+                            }
+                            let nextVal = min(max(cur + drag.delta.x / trackW, 0), 1)
+                            let updated = Color(
+                                r: channelIndex == 0 ? nextVal : base.r,
+                                g: channelIndex == 1 ? nextVal : base.g,
+                                b: channelIndex == 2 ? nextVal : base.b,
+                                a: channelIndex == 3 ? nextVal : base.a
+                            )
+                            state[keyPath: keyPath].setColor(knob, updated)
+                        }
+                        .child(el().w(max(2, trackW * pct)).h(8).rounded(4).bg(tint))
+                )
+                .child(text("\(Int((pct * 255).rounded()))").font(PanelTypography.value).color(style.fg3))
+        }
+
+        return col()
+            .key("knob-\(knob.name)-wrap")
+            .wFull()
+            .child(header)
+            .child(
+                col()
+                    .wFull()
+                    .px(12)
+                    .pb(8)
+                    .gap(4)
+                    .bg(style.inset.alpha(0.5))
+                    .child(swatchBar)
+                    .child(channelSlider("R", channelIndex: 0, value: c.r, tint: Color.srgb(0.92, 0.32, 0.32)))
+                    .child(channelSlider("G", channelIndex: 1, value: c.g, tint: Color.srgb(0.28, 0.80, 0.45)))
+                    .child(channelSlider("B", channelIndex: 2, value: c.b, tint: Color.srgb(0.30, 0.58, 0.96)))
+                    .child(channelSlider("A", channelIndex: 3, value: c.a, tint: style.fg2))
+            )
     }
 
     private static func textRow<State>(
@@ -1599,7 +1724,19 @@ public extension RuneKnobs {
         style: KnobStyle,
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
-        let val = knobs.getText(knob)
+        let knobName = knob.name
+        let editAccess = EditAccessor<State>(
+            get: { state in
+                if let existing = state[keyPath: keyPath].textEdits[knobName] {
+                    return existing
+                }
+                return TextEdit(state[keyPath: keyPath].getText(knob))
+            },
+            set: { state, next in
+                state[keyPath: keyPath].textEdits[knobName] = next
+                state[keyPath: keyPath].setText(knob, next.text)
+            }
+        )
         return El<State>(direction: .row)
             .key("knob-\(knob.name)")
             .wFull()
@@ -1616,16 +1753,21 @@ public extension RuneKnobs {
                 tx.instant()
                 state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
                 state[keyPath: keyPath].resetKnob(knob)
+                state[keyPath: keyPath].textEdits[knobName] = TextEdit(state[keyPath: keyPath].getText(knob))
             }
             .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
             .child(spacer())
             .child(
-                row()
-                    .px(8)
-                    .py(3)
+                textInput(key: "knob-\(knob.name)-input", editAccess)
+                    .w(120)
+                    .h(24)
+                    .px(6)
+                    .centerY()
                     .rounded(5)
                     .bg(style.inset)
-                    .child(text(val.isEmpty ? "—" : val).font(PanelTypography.value).color(style.fg))
+                    .border(1, style.border)
+                    .font(PanelTypography.value)
+                    .color(style.fg)
             )
     }
 
@@ -1639,13 +1781,42 @@ public extension RuneKnobs {
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
         let v = knobs.getVec2(knob)
+        let lo = knob.min
+        let hi = knob.max > knob.min ? knob.max : (knob.min + 100)
+        let span = max(0.001, hi - lo)
+        let padSize: Float = 44
+        let nx = min(max((v.x - lo) / span, 0), 1)
+        let ny = min(max((v.y - lo) / span, 0), 1)
+
+        let dragPad: El<State> = el()
+            .key("knob-\(knob.name)-pad")
+            .size(padSize, padSize)
+            .rounded(6)
+            .bg(style.inset)
+            .border(1, style.border)
+            .onDrag { state, drag, tx in
+                tx.instant()
+                let cur = state[keyPath: keyPath].getVec2(knob)
+                let nextX = min(max(cur.x + (drag.delta.x / padSize) * span, lo), hi)
+                let nextY = min(max(cur.y + (drag.delta.y / padSize) * span, lo), hi)
+                state[keyPath: keyPath].setVec2(knob, Vec2(nextX, nextY))
+            }
+            .child(
+                el()
+                    .absolute(x: max(2, min(padSize - 8, nx * (padSize - 8))),
+                              y: max(2, min(padSize - 8, ny * (padSize - 8))))
+                    .size(6, 6)
+                    .rounded(3)
+                    .bg(style.fg)
+            )
+
         return El<State>(direction: .row)
             .key("knob-\(knob.name)")
             .wFull()
-            .h(32)
+            .py(6)
             .px(10)
             .gap(8)
-            .center()
+            .centerY()
             .onHover { state, inside, tx in
                 tx.instant()
                 if inside { state[keyPath: keyPath].hot = knob.name }
@@ -1656,9 +1827,14 @@ public extension RuneKnobs {
                 state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
                 state[keyPath: keyPath].resetKnob(knob)
             }
-            .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
+            .child(
+                col()
+                    .gap(2)
+                    .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
+                    .child(text("(\(trimFloat(v.x)), \(trimFloat(v.y)))").font(PanelTypography.value).color(style.fg3))
+            )
             .child(spacer())
-            .child(text("(\(trimFloat(v.x)), \(trimFloat(v.y)))").font(PanelTypography.value).color(style.fg))
+            .child(dragPad)
     }
 
     private static func springRow<State>(
@@ -1671,13 +1847,40 @@ public extension RuneKnobs {
         keyPath: WritableKeyPath<State, Knobs>
     ) -> El<State> {
         let s = knobs.getSpring(knob)
-        return El<State>(direction: .row)
+        let trackW: Float = 100
+        let durPct = min(max((s.duration - 0.05) / 1.45, 0), 1)
+        let bouncePct = min(max((s.bounce + 0.5) / 1.4, 0), 1)
+
+        let presets: [(String, Float, Float)] = [
+            ("Snap", 0.22, 0.0),
+            ("Soft", 0.45, 0.0),
+            ("Bouncy", 0.38, 0.35),
+        ]
+        var presetRow: El<State> = row().gap(4)
+        for (label, d, b) in presets {
+            presetRow = presetRow.child(
+                row()
+                    .key("knob-\(knob.name)-sp-\(label)")
+                    .px(6)
+                    .py(2)
+                    .rounded(4)
+                    .bg(style.inset)
+                    .hover(style.fillHover)
+                    .onClick { state, tx in
+                        tx.instant()
+                        state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
+                        state[keyPath: keyPath].setSpring(knob, Spring(duration: d, bounce: b))
+                    }
+                    .child(text(label).font(PanelTypography.value).color(style.fg2))
+            )
+        }
+
+        return El<State>(direction: .column)
             .key("knob-\(knob.name)")
             .wFull()
-            .h(32)
             .px(10)
-            .gap(8)
-            .center()
+            .py(6)
+            .gap(4)
             .onHover { state, inside, tx in
                 tx.instant()
                 if inside { state[keyPath: keyPath].hot = knob.name }
@@ -1688,9 +1891,59 @@ public extension RuneKnobs {
                 state[keyPath: keyPath].touch(group: group.name, groupIndex: groupIndex, knobIndex: index)
                 state[keyPath: keyPath].resetKnob(knob)
             }
-            .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
-            .child(spacer())
-            .child(text("\(trimFloat(s.duration))s · \(trimFloat(s.bounce))").font(PanelTypography.value).color(style.fg))
+            .child(
+                row()
+                    .wFull()
+                    .centerY()
+                    .child(text(knob.title).font(PanelTypography.label).color(style.fg2))
+                    .child(spacer())
+                    .child(text("\(trimFloat(s.duration))s · \(trimFloat(s.bounce))").font(PanelTypography.value).color(style.fg3))
+            )
+            .child(
+                row()
+                    .wFull()
+                    .gap(6)
+                    .centerY()
+                    .child(text("dur").font(PanelTypography.value).color(style.fg3).w(26))
+                    .child(
+                        row()
+                            .key("knob-\(knob.name)-dur")
+                            .w(trackW)
+                            .h(8)
+                            .rounded(4)
+                            .bg(style.inset)
+                            .onDrag { state, drag, tx in
+                                tx.instant()
+                                let cur = state[keyPath: keyPath].getSpring(knob)
+                                let nextD = min(max(cur.duration + (drag.delta.x / trackW) * 1.45, 0.05), 1.5)
+                                state[keyPath: keyPath].setSpring(knob, Spring(duration: nextD, bounce: cur.bounce))
+                            }
+                            .child(el().w(max(2, trackW * durPct)).h(8).rounded(4).bg(style.fg2))
+                    )
+            )
+            .child(
+                row()
+                    .wFull()
+                    .gap(6)
+                    .centerY()
+                    .child(text("bnc").font(PanelTypography.value).color(style.fg3).w(26))
+                    .child(
+                        row()
+                            .key("knob-\(knob.name)-bnc")
+                            .w(trackW)
+                            .h(8)
+                            .rounded(4)
+                            .bg(style.inset)
+                            .onDrag { state, drag, tx in
+                                tx.instant()
+                                let cur = state[keyPath: keyPath].getSpring(knob)
+                                let nextB = min(max(cur.bounce + (drag.delta.x / trackW) * 1.4, -0.5), 0.9)
+                                state[keyPath: keyPath].setSpring(knob, Spring(duration: cur.duration, bounce: nextB))
+                            }
+                            .child(el().w(max(2, trackW * bouncePct)).h(8).rounded(4).bg(style.fg2))
+                    )
+            )
+            .child(presetRow)
     }
 
     private static func iconButton<State>(

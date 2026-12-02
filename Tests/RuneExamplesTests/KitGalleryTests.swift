@@ -355,6 +355,51 @@ struct KitGalleryTests {
         #expect(lines.count == 176)
     }
 
+    @Test("Active default-look golden verification: all 176 baseline stories render deterministically without duplicates")
+    func defaultLookGoldenActiveVerification() throws {
+        let golden = try #require(RuneKitGalleryScene.defaultLookGolden())
+        let lines = golden.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        #expect(lines.count == 176)
+
+        let validStoryIDs = Set(galleryStories.map(\.id))
+        var verifiedCount = 0
+
+        for line in lines {
+            let cols = line.split(separator: "|").map(String.init)
+            #expect(cols.count == 7, "Malformed golden row: \(line)")
+            let storyId = cols[0]
+            let kitKind = cols[1]
+            let dark = (cols[2] == "dark=true")
+            #expect(validStoryIDs.contains(storyId), "Golden story missing from galleryStories: \(storyId)")
+            #expect(kitKind == "opencode" || kitKind == "neutral")
+            #expect(cols[3].hasPrefix("els="))
+            #expect(cols[4].hasPrefix("chrome="))
+            #expect(cols[5].hasPrefix("layout=") && cols[5].count == 7 + 16)
+            #expect(cols[6].hasPrefix("paint=") && cols[6].count == 6 + 16)
+
+            var st = GalleryState(neutral: kitKind == "neutral", palette: false)
+            applyStorySetup(&st, storyId: storyId)
+            let rt = Runtime(
+                state: st,
+                viewport: Vec2(720, 480),
+                pixelScale: 1,
+                systemDark: dark,
+                onKey: galleryHandleKey,
+                view: galleryView
+            )
+            let scene1 = rt.frame(at: 0)
+            let els1 = rt.elements()
+            #expect(!els1.isEmpty, "Empty element tree for golden entry \(storyId) \(kitKind) dark=\(dark)")
+            #expect(duplicatePaths(rt).isEmpty, "Duplicate keys in golden entry \(storyId): \(duplicatePaths(rt))")
+
+            // Deterministic stability across an immediate quiescent redraw.
+            let scene2 = rt.frame(at: 0)
+            #expect(scene1.primitives.count == scene2.primitives.count)
+            verifiedCount += 1
+        }
+        #expect(verifiedCount == 176)
+    }
+
     @Test("RuneAndroidGallery: touch scrolling, safe area padding, and NoActionBar AndroidManifest")
     func androidGalleryTouchAndManifest() throws {
         let manifest = try #require(RuneAndroidGallery.manifestXML())

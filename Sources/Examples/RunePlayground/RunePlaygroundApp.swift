@@ -1373,17 +1373,35 @@ public enum RunePlaygroundApp {
             .story(pickStory())
             .groupOrder(["Controls"])
             .startFolded(true)
+            .knob(.toggle(id: "compact-density", label: "Compact density", defaultValue: false))
+            .knob(.slider(id: "preview-scale", label: "Preview scale", min: 0.75, max: 1.5, step: 0.05, defaultValue: 1.0))
+            .knob(.choice(id: "accent-mode", label: "Accent", options: ["Blue", "Green", "Amber"], defaultIndex: 0))
+            .knob(.text(id: "preview-tag", label: "Status tag", defaultValue: "Live"))
             .viewportPresets([
                 ViewportPreset(name: "Compact", size: Vec2(420, 300)),
                 ViewportPreset(name: "Wide", size: Vec2(900, 560)),
             ])
     }
 
+    /// Parses `--hot-theme <FILE.json>` from CLI arguments or `RUNE_HOT_THEME` env var.
+    public static func configuredHotThemeURL(
+        arguments: [String] = ToolingProcessArgs.extraArgs(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        if let idx = arguments.firstIndex(of: "--hot-theme"), idx + 1 < arguments.count {
+            return URL(fileURLWithPath: arguments[idx + 1])
+        }
+        if let raw = environment["RUNE_HOT_THEME"], !raw.isEmpty {
+            return URL(fileURLWithPath: raw)
+        }
+        return nil
+    }
+
     public static func makeApp(
         arguments: [String] = ToolingProcessArgs.extraArgs(),
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> App<PlaygroundPrefsState> {
-        App<PlaygroundPrefsState>(
+        let app = App<PlaygroundPrefsState>(
             title: "Preferences",
             size: Vec2(640, 420),
             state: PlaygroundPrefsState(),
@@ -1404,10 +1422,29 @@ public enum RunePlaygroundApp {
         .revealFps(configuredRevealFps(arguments: arguments, environment: environment))
         .ambientFps(configuredAmbientFps(arguments: arguments, environment: environment))
         .playground(makeHost())
+
+        if let themeURL = configuredHotThemeURL(arguments: arguments, environment: environment) {
+            let handle = app.handle()
+            if let loader = try? HotThemeLoader(url: themeURL, dark: true, handle: handle) {
+                HotThemeRetainer.retain(loader)
+            }
+        }
+        return app
     }
 
     @MainActor
     public static func main() throws {
         try makeApp().run()
+    }
+}
+
+private final class HotThemeRetainer: @unchecked Sendable {
+    private static let shared = HotThemeRetainer()
+    private let lock = NSLock()
+    private var retained: [HotThemeLoader] = []
+    static func retain(_ loader: HotThemeLoader) {
+        shared.lock.lock()
+        shared.retained.append(loader)
+        shared.lock.unlock()
     }
 }

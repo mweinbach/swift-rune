@@ -394,7 +394,8 @@ public enum MemoScope {
         safeAreaInsets: SIMD4<Float> = .zero,
         reducedTransparency: Bool = false,
         languagesGen: UInt64 = 0,
-        pointerMode: UInt8 = 0
+        pointerMode: UInt8 = 0,
+        themeRevision: UInt64 = 0
     ) -> UInt64 {
         var h = Hasher()
         h.combine(systemDark)
@@ -403,6 +404,7 @@ public enum MemoScope {
         h.combine(reducedTransparency)
         h.combine(languagesGen)
         h.combine(pointerMode)
+        h.combine(themeRevision)
         h.combine(srgbBlend)
         h.combine(accent)
         h.combine(focusColor)

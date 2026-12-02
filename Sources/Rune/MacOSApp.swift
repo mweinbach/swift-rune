@@ -1324,6 +1324,11 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
             nil
         }
         if let drained {
+            if drained.hotDidDrain {
+                settledFrame = nil
+                displayLinkDriver.markUrgent()
+                cancelActiveModals()
+            }
             applyDrainedRequests(drained)
         }
         syncNativeMenus()

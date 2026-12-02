@@ -85,14 +85,32 @@ private func onLabKey(_ s: inout LabState, _ e: KeyEvent, _ tx: inout Tx) -> Boo
 
 @main
 enum RuneLabApp {
-    static func makeApp() -> App<LabState> {
-        App<LabState>(
+    static func configuredHotShadersURL(
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        if let idx = arguments.firstIndex(of: "--hot-shaders"), idx + 1 < arguments.count {
+            return URL(fileURLWithPath: arguments[idx + 1])
+        }
+        if let raw = environment["RUNE_HOT_SHADERS"], !raw.isEmpty {
+            return URL(fileURLWithPath: raw)
+        }
+        return nil
+    }
+
+    static func makeApp(
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> App<LabState> {
+        let gfx = LabGfx()
+        let app = App<LabState>(
             title: "Rune Lab",
             size: Vec2(1320, 800),
             minSize: Vec2(1080, 640),
             state: LabState(),
             view: labView
         )
+        .compositor(gfx)
         .families(["Inter", "IBM Plex Mono"])
         .modifierKeys(true)
         .onKey(onLabKey)
@@ -148,9 +166,37 @@ enum RuneLabApp {
             s.scene = .fire
             s.reduced = true
         }
+
+        if let shaderDir = configuredHotShadersURL(arguments: arguments, environment: environment) {
+            let handle = app.handle()
+            if let watcher = try? ShaderSourceRegistry.shared.watchDirectory(
+                shaderDir,
+                onReload: { key, source, url in
+                    gfx.enqueueShaderReload(key: key, source: source, url: url)
+                    handle.hotSwap(options: HotSwapOptions(settleMode: .keepScroll, reset: []))
+                },
+                onError: { err in
+                    handle.setHotOverlay(.failed([err]))
+                }
+            ) {
+                LabShaderWatcherRetainer.retain(watcher)
+            }
+        }
+        return app
     }
 
     static func main() throws {
         try makeApp().run()
+    }
+}
+
+private final class LabShaderWatcherRetainer: @unchecked Sendable {
+    private static let shared = LabShaderWatcherRetainer()
+    private let lock = NSLock()
+    private var watchers: [HotFileWatcher] = []
+    static func retain(_ w: HotFileWatcher) {
+        shared.lock.lock()
+        shared.watchers.append(w)
+        shared.lock.unlock()
     }
 }

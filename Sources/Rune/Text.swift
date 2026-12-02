@@ -2829,6 +2829,26 @@ public final class GlyphAtlas: @unchecked Sendable {
         }
     }
 
+    /// Unconditionally clears every R8 page, color glyph entry, and cached outline mask plan
+    /// (used for live font hot-reload).
+    public func resetAll() {
+        lock.lock()
+        for page in 0...overflowPages.count {
+            evictPageLocked(page)
+        }
+        colorGlyphCache.removeAll(keepingCapacity: true)
+        colorGlyphByIndex.removeAll(keepingCapacity: true)
+        colorGlyphBytes = 0
+        outlineMaskFills.removeAll(keepingCapacity: true)
+        savedMaskPlan = nil
+        savedPagePlans = nil
+        lcdOutlineMasks.removeAll(keepingCapacity: true)
+        lcdGroupMasks.removeAll(keepingCapacity: true)
+        generation &+= 1
+        baseGeneration = generation
+        lock.unlock()
+    }
+
     private func growCPURowsLocked(needRows: Int) -> Int {
         let minRows = min(targetHeight, max(1, (Self.cpuStartBytes + targetWidth - 1) / max(1, targetWidth)))
         let want = min(targetHeight, max(minRows, needRows))
@@ -5450,6 +5470,82 @@ public final class TextSystem: @unchecked Sendable {
         return count
     }
 
+    #if canImport(CoreText) && canImport(CoreGraphics)
+    private static let hotFontLock = NSLock()
+    nonisolated(unsafe) private static var hotFontDescriptors: [String: CTFontDescriptor] = [:]
+
+    private static func hotFontOverride(for name: String, sizePx: CGFloat) -> CTFont? {
+        let key = name.lowercased()
+        hotFontLock.lock()
+        let desc = hotFontDescriptors[key]
+        hotFontLock.unlock()
+        guard let desc else { return nil }
+        return CTFontCreateWithFontDescriptor(desc, sizePx, nil)
+    }
+    #endif
+
+    /// Validates and hot-reloads a font file (`.ttf`/`.otf`/`.ttc`), bypassing CoreText's global
+    /// name cache via `CTFontManagerCreateFontDescriptorsFromData`, bumping `FontFamiliesRegistry`
+    /// epoch, and flushing `TextSystem`, `GlyphAtlas`, and `OutlineStore` caches.
+    public func reloadFont(
+        _ bytes: Data,
+        familyOverride: String? = nil,
+        glyphAtlas: GlyphAtlas? = nil,
+        outlineStore: OutlineStore? = nil
+    ) throws {
+        guard !bytes.isEmpty else {
+            throw HotBuildError(source: "font", message: "Font data is empty")
+        }
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        guard let descriptors = CTFontManagerCreateFontDescriptorsFromData(bytes as CFData) as? [CTFontDescriptor],
+              !descriptors.isEmpty else {
+            throw HotBuildError(source: "font", message: "Invalid font file bytes (CoreText could not parse font descriptors)")
+        }
+        Self.hotFontLock.lock()
+        for desc in descriptors {
+            let probe = CTFontCreateWithFontDescriptor(desc, 12.0, nil)
+            let family = (CTFontCopyFamilyName(probe) as String).lowercased()
+            let psName = (CTFontCopyPostScriptName(probe) as String).lowercased()
+            let fullName = (CTFontCopyFullName(probe) as String).lowercased()
+            Self.hotFontDescriptors[family] = desc
+            Self.hotFontDescriptors[psName] = desc
+            Self.hotFontDescriptors[fullName] = desc
+            if let familyOverride, !familyOverride.isEmpty {
+                Self.hotFontDescriptors[familyOverride.lowercased()] = desc
+            }
+        }
+        Self.hotFontLock.unlock()
+        #elseif canImport(CRuneDesktopText)
+        DesktopAppFonts.shared.register([bytes])
+        #endif
+
+        _ = FontFamiliesRegistry.addFont(bytes)
+        syncGlobalFamiliesIfNeeded()
+        clearLayoutCaches()
+        glyphAtlas?.resetAll()
+        outlineStore?.reset()
+    }
+
+    /// Reads and hot-reloads a font file from disk.
+    public func reloadFont(
+        from url: URL,
+        familyOverride: String? = nil,
+        glyphAtlas: GlyphAtlas? = nil,
+        outlineStore: OutlineStore? = nil
+    ) throws {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw HotBuildError(source: "font", file: url.path, message: error.localizedDescription)
+        }
+        do {
+            try reloadFont(data, familyOverride: familyOverride, glyphAtlas: glyphAtlas, outlineStore: outlineStore)
+        } catch let err as HotBuildError {
+            throw HotBuildError(source: err.source, file: url.path, line: err.line, message: err.message)
+        }
+    }
+
     /// Updates this text system and the fonts used by free measurement calls.
     @discardableResult
     public func setFamilies(sans: String, mono: String) -> Bool {
@@ -5544,6 +5640,9 @@ public final class TextSystem: @unchecked Sendable {
             // Apple's public name for San Francisco resolves to a private family and PostScript name.
             if name.caseInsensitiveCompare("System Font") == .orderedSame {
                 return CTFontCreateWithName("System Font" as CFString, sizePx, nil)
+            }
+            if let hotOverride = Self.hotFontOverride(for: name, sizePx: sizePx) {
+                return hotOverride
             }
             let font = CTFontCreateWithName(name as CFString, sizePx, nil)
             let resolvedName = CTFontCopyFamilyName(font) as String

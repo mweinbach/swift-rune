@@ -39,9 +39,21 @@ let package = Package(
         .library(name: "RuneLuau", targets: ["RuneLuau"]),
         .library(name: "RuneRegister", targets: ["RuneRegister"]),
         .library(name: "RuneStaging", targets: ["RuneStaging"]),
+        .library(name: "RuneHot", targets: ["RuneHot"]),
+        .library(
+            name: "RuneDynamicRuntime",
+            type: .dynamic,
+            targets: [
+                "Rune", "RuneKit", "RuneMotion", "RuneRef", "RuneI18n",
+                "RuneHighlights", "RuneMermaid", "RuneTaffy", "OpenCodeTheme",
+                "RuneFX", "RuneLight", "RuneKnobs", "RuneLuau", "RunePerf",
+                "RuneNotify", "RuneMac", "RuneRegister", "RuneStaging", "RuneHot",
+            ]
+        ),
         .library(name: "RuneHelloAndroid", type: .dynamic, targets: ["RuneHelloAndroid"]),
         .library(name: "RuneAndroidHello", type: .dynamic, targets: ["RuneAndroidHello"]),
         .library(name: "RuneAndroidGallery", type: .dynamic, targets: ["RuneAndroidGallery"]),
+        .executable(name: "rune-hot", targets: ["RuneHotCLI"]),
         .executable(name: "rune-hello", targets: ["RuneHello"]),
         .executable(name: "rune-todo", targets: ["RuneTodo"]),
         .executable(name: "rune-settings", targets: ["RuneSettings"]),
@@ -450,6 +462,16 @@ let package = Package(
             name: "RuneStaging",
             path: "Sources/RuneStaging"
         ),
+        .target(
+            name: "RuneHot",
+            dependencies: ["Rune", "RuneKit", "RuneRegister", "RuneMac"],
+            path: "Sources/RuneHot"
+        ),
+        .executableTarget(
+            name: "RuneHotCLI",
+            dependencies: ["Rune", "RuneHot", "RuneRef"],
+            path: "Sources/RuneHotCLI"
+        ),
         .executableTarget(
             name: "RuneHello",
             dependencies: ["Rune", "RuneHelloScene"],
@@ -500,7 +522,7 @@ let package = Package(
         ),
         .target(
             name: "RuneKitGalleryScene",
-            dependencies: ["Rune", "RuneKit", "OpenCodeTheme"],
+            dependencies: ["Rune", "RuneKit", "OpenCodeTheme", "RuneRegister"],
             path: "Sources/Examples/RuneKitGalleryScene",
             resources: [.copy("golden/default-look.txt")]
         ),
@@ -1295,6 +1317,11 @@ let package = Package(
                 "RuneGpuCompute",
             ],
             path: "Tests/RuneExamplesTests"
+        ),
+        .testTarget(
+            name: "RuneHotTests",
+            dependencies: ["Rune", "RuneHot", "RuneRegister"],
+            path: "Tests/RuneHotTests"
         ),
     ],
     swiftLanguageModes: [.v6]

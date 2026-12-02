@@ -1,5 +1,6 @@
 import Foundation
 import RuneMotion
+import RuneRef
 
 internal struct PlaygroundSizePopupTarget: Sendable {}
 
@@ -566,6 +567,21 @@ extension PlaygroundLive {
             sideCol = sideCol.child(wrappedSlot)
         }
 
+        if !hostKnobs.isEmpty {
+            sideCol = sideCol.child(buildHostKnobsCard(t: t, dark: dark))
+        }
+
+        sideCol = sideCol.child(buildWorkbenchBar(t: t, dark: dark))
+        if visualDiff.isActive {
+            sideCol = sideCol.child(buildVisualDiffCard(t: t, dark: dark))
+        }
+        if elementInspector.isOpen {
+            sideCol = sideCol.child(buildElementInspectorCard(t: t, dark: dark))
+        }
+        if let report = qaReport {
+            sideCol = sideCol.child(buildQAGatesCard(report: report, t: t, dark: dark))
+        }
+
         let onFill = PlaygroundViewTokens.focusedFill(cx.accent())
         let variantList = variants()
         let at = variantIndex()
@@ -860,6 +876,13 @@ extension PlaygroundLive {
         }
 
         let t = Tok.theme(dark: dark)
+        if showMatrixView && !matrixTiles.isEmpty {
+            return buildMatrixStage(t: t, area: area)
+        }
+        if visualDiff.isActive, let composite = visualDiff.currentCompositeFrame() {
+            return buildVisualDiffStage(composite: composite, t: t, area: area)
+        }
+
         var presentedStage = stage
         if layout != .fill {
             if isOverlay {
@@ -878,8 +901,448 @@ extension PlaygroundLive {
             .child(presentedStage)
     }
 
+    private func buildMatrixStage(t: ThemeTokens, area: Vec2) -> El<State> {
+        var grid: El<State> = row()
+            .key("playground-matrix-grid")
+            .wFull()
+            .wrap(.wrap)
+            .gap(12.0)
+
+        for tile in matrixTiles {
+            let statusColor: Color = tile.passed
+                ? Color.srgb(0.24, 0.78, 0.48)
+                : Color.srgb(0.92, 0.30, 0.38)
+            var statusParts: [String] = [tile.badgeSummary]
+            if tile.truncatedCount > 0 { statusParts.append("trunc:\(tile.truncatedCount)") }
+            if tile.overflowCount > 0 { statusParts.append("ovf:\(tile.overflowCount)") }
+            if tile.duplicateKeyCount > 0 { statusParts.append("dup:\(tile.duplicateKeyCount)") }
+            if let diff = tile.diffReport {
+                statusParts.append(String(format: "Δ%.2f%%", diff.diffPct))
+            }
+
+            let previewW: Float = min(220, max(120, tile.viewport.x * 0.35))
+            let aspect = tile.viewport.x > 0 ? (tile.viewport.y / tile.viewport.x) : 0.75
+            let previewH: Float = max(80, previewW * aspect)
+
+            var card: El<State> = col()
+                .key("pg-matrix-\(tile.id)")
+                .w(previewW + 16)
+                .p(8)
+                .gap(6)
+                .rounded(Tok.Radius.md)
+                .bg(t.card)
+                .border(1, tile.passed ? t.cardBorder : statusColor)
+                .child(
+                    row()
+                        .wFull()
+                        .justifyBetween()
+                        .centerY()
+                        .child(text(statusParts.joined(separator: " · ")).font(Tok.Typography.label).color(t.text).truncate())
+                        .child(el().size(8, 8).rounded(4).bg(statusColor))
+                )
+
+            if let frame = tile.frame {
+                let atlas = RGBA8Atlas(width: frame.width, height: frame.height, texels: frame.rgba)
+                card = card.child(
+                    image(atlas)
+                        .w(previewW)
+                        .h(previewH)
+                        .rounded(4)
+                        .border(1, t.separator)
+                )
+            }
+            grid = grid.child(card)
+        }
+
+        return col()
+            .key("playground-matrix-stage")
+            .w(area.x)
+            .h(area.y)
+            .p(16)
+            .bg(t.bg)
+            .scrollY()
+            .child(grid)
+    }
+
+    private func buildVisualDiffStage(composite: Frame, t: ThemeTokens, area: Vec2) -> El<State> {
+        let atlas = RGBA8Atlas(width: composite.width, height: composite.height, texels: composite.rgba)
+        let maxW = max(120, area.x - 32)
+        let maxH = max(120, area.y - 64)
+        let scale = min(maxW / Float(max(1, composite.width)), maxH / Float(max(1, composite.height)), 1.0)
+        let dispW = Float(composite.width) * scale
+        let dispH = Float(composite.height) * scale
+
+        let summary: String
+        if let r = visualDiff.lastResult?.report {
+            summary = String(
+                format: "%@ · diff %.2f%% (%d px) · PSNR %.1f dB · maxΔE %.3f",
+                visualDiff.mode.rawValue, r.diffPct, r.differingPixels, r.psnr, r.maxDeltaE
+            )
+        } else {
+            summary = "\(visualDiff.mode.rawValue) · Pin a baseline to compute pixel diff"
+        }
+
+        return col()
+            .key("playground-diff-stage")
+            .w(area.x)
+            .h(area.y)
+            .center()
+            .gap(10)
+            .p(16)
+            .bg(t.bg)
+            .child(text(summary).key("playground-diff-summary").font(Tok.Typography.label).color(t.textSecondary))
+            .child(
+                image(atlas)
+                    .key("playground-diff-image")
+                    .w(dispW)
+                    .h(dispH)
+                    .rounded(6)
+                    .border(1, t.cardBorder)
+            )
+    }
+
+    private func buildWorkbenchBar(t: ThemeTokens, dark: Bool) -> El<State> {
+        func pill(_ key: String, _ title: String, active: Bool, action: @escaping (inout Tx) -> Void) -> El<State> {
+            row()
+                .key(key)
+                .px(7)
+                .py(4)
+                .rounded(Tok.Radius.sm)
+                .bg(active ? PlaygroundViewTokens.selectedFill(t, dark: dark) : t.hover)
+                .role(.button)
+                .label(title)
+                .onClick { _, tx in
+                    action(&tx)
+                    tx.commit()
+                }
+                .child(text(title).font(Tok.Typography.label).color(active ? t.text : t.textSecondary))
+        }
+
+        return row()
+            .key("playground-workbench-bar")
+            .wFull()
+            .wrap(.wrap)
+            .gap(4)
+            .child(pill("pg-wb-diff", "Diff", active: visualDiff.isActive) { [weak self] _ in
+                self?.visualDiff.isActive.toggle()
+            })
+            .child(pill("pg-wb-matrix", "Matrix", active: showMatrixView) { [weak self] _ in
+                guard let self else { return }
+                if self.showMatrixView {
+                    self.showMatrixView = false
+                } else {
+                    _ = self.evaluateMatrix(selectedStoryOnly: true)
+                }
+            })
+            .child(pill("pg-wb-inspect", "Inspect", active: elementInspector.isOpen) { [weak self] tx in
+                guard let self else { return }
+                self.elementInspector.isOpen.toggle()
+                if self.elementInspector.isOpen {
+                    tx.readElements { (_: inout State, elements: [ElementInfo], _) in
+                        self.elementInspector.capture(from: elements)
+                    }
+                }
+            })
+    }
+
+    private func buildVisualDiffCard(t: ThemeTokens, dark: Bool) -> El<State> {
+        var modeRow: El<State> = row().wFull().wrap(.wrap).gap(4)
+        for mode in VisualDiffMode.allCases {
+            let active = visualDiff.mode == mode
+            modeRow = modeRow.child(
+                row()
+                    .key("pg-diff-mode-\(mode.rawValue)")
+                    .px(6).py(3).rounded(4)
+                    .bg(active ? PlaygroundViewTokens.selectedFill(t, dark: dark) : t.hover)
+                    .role(.button)
+                    .label(mode.rawValue)
+                    .onClick { [weak self] _, tx in
+                        self?.visualDiff.mode = mode
+                        tx.commit()
+                    }
+                    .child(text(mode.rawValue).font(Tok.Typography.label).color(active ? t.text : t.textSecondary))
+            )
+        }
+
+        var card: El<State> = col()
+            .key("playground-diff-card")
+            .wFull()
+            .p(8)
+            .gap(6)
+            .rounded(Tok.Radius.lg)
+            .bg(t.card)
+            .border(1, t.cardBorder)
+            .child(text("Visual Diff").font(Tok.Typography.section).color(t.textSecondary))
+            .child(modeRow)
+
+        if let r = visualDiff.lastResult?.report {
+            let line = String(
+                format: "%.2f%% diff · PSNR %.1f dB · maxΔE %.3f",
+                r.diffPct, r.psnr, r.maxDeltaE
+            )
+            card = card.child(text(line).font(Tok.Typography.label).color(r.passed ? Color.srgb(0.24, 0.78, 0.48) : Color.srgb(0.92, 0.30, 0.38)))
+        }
+        if let blame = visualDiff.lastBlame {
+            let target = blame.elementKey ?? blame.elementPath ?? "prim #\(blame.primitiveIndex ?? -1)"
+            let bLine = String(format: "Blame (%d,%d): %@ (ΔE %.3f)", blame.x, blame.y, target, blame.deltaE)
+            card = card.child(text(bLine).font(Tok.Typography.label).color(t.text).truncate())
+        }
+        return card
+    }
+
+    private func buildElementInspectorCard(t: ThemeTokens, dark: Bool) -> El<State> {
+        let summary = "\(elementInspector.elements.count) els · \(elementInspector.borderedCount) border · \(elementInspector.clippedCount) clip · \(elementInspector.truncatedCount) cut"
+        var card: El<State> = col()
+            .key("playground-inspector-card")
+            .wFull()
+            .p(8)
+            .gap(4)
+            .rounded(Tok.Radius.lg)
+            .bg(t.card)
+            .border(1, t.cardBorder)
+            .child(
+                row()
+                    .wFull()
+                    .justifyBetween()
+                    .centerY()
+                    .child(text("Element Inspector").font(Tok.Typography.section).color(t.textSecondary))
+                    .child(
+                        row()
+                            .key("pg-inspector-refresh")
+                            .px(6).py(2).rounded(4).bg(t.hover)
+                            .role(.button)
+                            .label("Refresh Inspector")
+                            .onClick { [weak self] _, tx in
+                                guard let self else { return }
+                                tx.readElements { (_: inout State, elements: [ElementInfo], _) in
+                                    self.elementInspector.capture(from: elements)
+                                }
+                                tx.commit()
+                            }
+                            .child(text("Refresh").font(Tok.Typography.label).color(t.text))
+                    )
+            )
+            .child(text(summary).font(Tok.Typography.label).color(t.textSecondary))
+
+        for item in elementInspector.filteredElements().prefix(10) {
+            let selected = elementInspector.selectedPath == item.path
+            card = card.child(
+                row()
+                    .key("pg-insp-\(item.path)")
+                    .wFull()
+                    .gap(6)
+                    .px(4).py(2)
+                    .rounded(4)
+                    .bg(selected ? PlaygroundViewTokens.selectedFill(t, dark: dark) : .transparent)
+                    .centerY()
+                    .onClick { [weak self] _, tx in
+                        self?.elementInspector.selectedPath = item.path
+                        tx.commit()
+                    }
+                    .child(el().size(10, 10).rounded(2).bg(item.fill).border(1, item.borderColor ?? t.cardBorder))
+                    .child(text(item.displayName).font(Tok.Typography.label).color(t.text).truncate())
+                    .child(text(item.detailSummary).font(Tok.Typography.label).color(t.textSecondary).truncate())
+            )
+        }
+        return card
+    }
+
+    private func buildQAGatesCard(report: PlaygroundQAReport, t: ThemeTokens, dark: Bool) -> El<State> {
+        let badgeColor: Color = report.passed ? Color.srgb(0.24, 0.78, 0.48) : Color.srgb(0.92, 0.30, 0.38)
+        var card: El<State> = col()
+            .key("playground-qa-card")
+            .wFull()
+            .p(8)
+            .gap(4)
+            .rounded(Tok.Radius.lg)
+            .bg(t.card)
+            .border(1, report.passed ? t.cardBorder : badgeColor)
+            .child(
+                row()
+                    .wFull()
+                    .justifyBetween()
+                    .centerY()
+                    .child(text("QA Gates").font(Tok.Typography.section).color(t.textSecondary))
+                    .child(text(report.badgeText).font(Tok.Typography.label).color(badgeColor))
+            )
+
+        for (idx, f) in report.findings.prefix(8).enumerated() {
+            let fColor: Color = switch f.severity {
+            case .error: Color.srgb(0.92, 0.30, 0.38)
+            case .warning: Color.srgb(0.95, 0.72, 0.24)
+            case .info: t.textSecondary
+            }
+            card = card.child(
+                row()
+                    .key("pg-qa-finding-\(idx)")
+                    .wFull()
+                    .px(4).py(2).rounded(4)
+                    .bg(dark ? t.hover.alpha(0.35) : t.hover.alpha(0.5))
+                    .role(.button)
+                    .label(f.description)
+                    .onClick { [weak self] _, tx in
+                        if let frame = f.frame {
+                            self?.jumpToViolationFrame(frame)
+                        }
+                        tx.commit()
+                    }
+                    .child(text(f.description).font(Tok.Typography.label).color(fColor).truncate())
+            )
+        }
+
+        if rewindScrubber.isOpen {
+            card = card.child(
+                text("Rewind frame #\(rewindScrubber.currentFrameIndex) / \(rewindScrubber.clip?.len ?? 0)")
+                    .key("pg-qa-rewind-status")
+                    .font(Tok.Typography.label)
+                    .color(t.text)
+            )
+        }
+        return card
+    }
+
     private func legacyControlsForStage() -> PlaygroundControlValues {
-        PlaygroundControlValues()
+        hostControlValues
+    }
+
+    private func buildHostKnobsCard(t: ThemeTokens, dark: Bool) -> El<State> {
+        var card: El<State> = col()
+            .key("playground-knobs")
+            .wFull()
+            .p(8.0)
+            .gap(6.0)
+            .rounded(Tok.Radius.lg)
+            .bg(t.card)
+            .border(1.0, t.cardBorder)
+            .child(text("Knobs").font(Tok.Typography.section).color(t.textSecondary))
+
+        for knob in hostKnobs {
+            switch knob {
+            case .toggle(let id, let label, let def):
+                let on = hostControlValues.bool(id, default: def)
+                card = card.child(
+                    row()
+                        .key("pg-knob-\(id)")
+                        .wFull()
+                        .h(26)
+                        .centerY()
+                        .justifyBetween()
+                        .role(.button)
+                        .label(label)
+                        .onClick { [weak self] _, tx in
+                            guard let self else { return }
+                            let next = !self.hostControlValues.bool(id, default: def)
+                            self.hostControlValues.bools[id] = next
+                            self.boundHost?.controls.bools[id] = next
+                            tx.commit()
+                        }
+                        .child(text(label).font(Tok.Typography.body).color(t.text))
+                        .child(
+                            row()
+                                .px(8).py(2).rounded(10)
+                                .bg(on ? Color.srgb(0.22, 0.56, 0.96) : t.hover)
+                                .child(text(on ? "On" : "Off").font(Tok.Typography.label).color(on ? .white : t.textSecondary))
+                        )
+                )
+
+            case .slider(let id, let label, let lo, let hi, let step, let def):
+                let cur = hostControlValues.float(id, default: def)
+                let span = max(0.0001, hi - lo)
+                let pct = min(max((cur - lo) / span, 0), 1)
+                let trackW: Float = 140
+                card = card.child(
+                    col()
+                        .key("pg-knob-\(id)")
+                        .wFull()
+                        .gap(3)
+                        .child(
+                            row()
+                                .wFull()
+                                .justifyBetween()
+                                .child(text(label).font(Tok.Typography.label).color(t.textSecondary))
+                                .child(text(String(format: "%.2f", cur)).font(Tok.Typography.label).color(t.text))
+                        )
+                        .child(
+                            row()
+                                .key("pg-knob-slider-\(id)")
+                                .w(trackW).h(8).rounded(4).bg(t.hover)
+                                .onDrag { [weak self] _, drag, tx in
+                                    guard let self else { return }
+                                    let prev = self.hostControlValues.float(id, default: def)
+                                    var next = min(max(prev + (drag.delta.x / trackW) * span, lo), hi)
+                                    if step > 0 {
+                                        next = (next / step).rounded() * step
+                                        next = min(max(next, lo), hi)
+                                    }
+                                    self.hostControlValues.floats[id] = next
+                                    self.boundHost?.controls.floats[id] = next
+                                    tx.instant()
+                                }
+                                .child(el().w(max(2, trackW * pct)).h(8).rounded(4).bg(Color.srgb(0.28, 0.58, 0.96)))
+                        )
+                )
+
+            case .choice(let id, let label, let options, let def):
+                let active = hostControlValues.choiceIndex(id, default: def)
+                var pills: El<State> = row().wFull().gap(4)
+                for (optIdx, opt) in options.enumerated() {
+                    let selected = optIdx == active
+                    pills = pills.child(
+                        row()
+                            .key("pg-knob-\(id)-opt-\(optIdx)")
+                            .px(6).py(3).rounded(5)
+                            .bg(selected ? PlaygroundViewTokens.selectedFill(t, dark: dark) : t.hover)
+                            .onClick { [weak self] _, tx in
+                                guard let self else { return }
+                                self.hostControlValues.choices[id] = optIdx
+                                self.boundHost?.controls.choices[id] = optIdx
+                                tx.commit()
+                            }
+                            .child(text(opt).font(Tok.Typography.label).color(selected ? t.text : t.textSecondary))
+                    )
+                }
+                card = card.child(
+                    col()
+                        .key("pg-knob-\(id)")
+                        .wFull()
+                        .gap(3)
+                        .child(text(label).font(Tok.Typography.label).color(t.textSecondary))
+                        .child(pills)
+                )
+
+            case .text(let id, let label, let def):
+                let access = EditAccessor<State>(
+                    get: { [weak self] _ in
+                        if let existing = self?.hostKnobTextEdits[id] { return existing }
+                        return TextEdit(self?.hostControlValues.string(id, default: def) ?? def)
+                    },
+                    set: { [weak self] _, next in
+                        guard let self else { return }
+                        self.hostKnobTextEdits[id] = next
+                        self.hostControlValues.texts[id] = next.text
+                        self.boundHost?.controls.texts[id] = next.text
+                    }
+                )
+                let field = textInput(key: "pg-knob-\(id)-field", access)
+                    .wFull()
+                    .h(24)
+                    .px(6)
+                    .centerY()
+                    .rounded(5)
+                    .bg(t.hover)
+                    .border(1, t.cardBorder)
+                    .font(Tok.Typography.label)
+                    .color(t.text)
+                let textCol: El<State> = col()
+                    .key("pg-knob-\(id)")
+                    .wFull()
+                    .gap(3)
+                    .child(text(label).font(Tok.Typography.label).color(t.textSecondary))
+                    .child(field)
+                card = card.child(textCol)
+            }
+        }
+        return card
     }
 
     // MARK: - Resize Edges (`playground/widths.rs`)

@@ -1,5 +1,6 @@
 import Foundation
 import Rune
+import RuneHot
 import RuneKit
 import RuneMotion
 
@@ -185,7 +186,7 @@ private enum StudioIcons {
 
 // MARK: - App State
 
-public enum StudioTab: String, CaseIterable, Sendable, Hashable, CustomStringConvertible {
+public enum StudioTab: String, CaseIterable, Sendable, Hashable, Codable, CustomStringConvertible {
     case dashboard
     case diff
     case markdown
@@ -221,7 +222,7 @@ public enum StudioTab: String, CaseIterable, Sendable, Hashable, CustomStringCon
     }
 }
 
-public enum PowerMode: String, CaseIterable, Sendable, Hashable, CustomStringConvertible {
+public enum PowerMode: String, CaseIterable, Sendable, Hashable, Codable, CustomStringConvertible {
     case quiet
     case balanced
     case boost
@@ -253,7 +254,7 @@ public enum PowerMode: String, CaseIterable, Sendable, Hashable, CustomStringCon
     }
 }
 
-public enum AccentPreset: String, CaseIterable, Sendable, Hashable, CustomStringConvertible {
+public enum AccentPreset: String, CaseIterable, Sendable, Hashable, Codable, CustomStringConvertible {
     case emerald
     case cobalt
     case amber
@@ -426,11 +427,13 @@ public struct StudioState: Sendable {
 
 // MARK: - Reusable Building Blocks
 
-private func makeStudioKit(dark: Bool, accent: Color) -> Kit {
-    var k = Kit.neutral(dark: dark)
-    k.c.bgAccent = accent
-    k.c.textAccent = accent
-    k.c.borderFocus = accent.alpha(0.75)
+private func makeStudioKit(dark: Bool, accent: Color, hotTheme: JsonTheme? = nil) -> Kit {
+    var k = hotTheme.map { Kit.fromJsonTheme($0, dark: dark) } ?? Kit.neutral(dark: dark)
+    if hotTheme == nil {
+        k.c.bgAccent = accent
+        k.c.textAccent = accent
+        k.c.borderFocus = accent.alpha(0.75)
+    }
     return k
 }
 
@@ -900,7 +903,7 @@ private func controlsWorkspaceView(_ s: StudioState, _ k: Kit, accent: Color) ->
 public func studioView(_ s: StudioState, _ cx: inout Cx<StudioState>) -> El<StudioState> {
     let dark = s.darkOverride ?? cx.getSystemDark()
     let accent = s.accent.color(dark: dark)
-    let k = makeStudioKit(dark: dark, accent: accent)
+    let k = makeStudioKit(dark: dark, accent: accent, hotTheme: cx.theme())
 
     cx.captionColor(dark ? .white : .black)
     cx.titlebarHeight(44.0)
@@ -1064,16 +1067,110 @@ public func studioView(_ s: StudioState, _ cx: inout Cx<StudioState>) -> El<Stud
         .child(statusBar)
 }
 
+// MARK: - Hot Reload State Snapshot & Consumer Plugin Support
+
+/// Portable `Codable` subset of `StudioState` preserved across Tier 2 `.dylib` hot swaps
+/// (`CodableHotViewPlugin`) and Tier 3 quiet respawns (`HotRespawnBridge`).
+public struct StudioHotSnapshot: Codable, Sendable, Equatable {
+    public var tab: StudioTab
+    public var darkOverride: Bool?
+    public var accent: AccentPreset
+    public var powerMode: PowerMode
+    public var renderScale: Float
+    public var blurStrength: Float
+    public var vsyncEnabled: Bool
+    public var actionCount: Int
+    public var statusBanner: String?
+
+    public init(from s: StudioState) {
+        self.tab = s.tab
+        self.darkOverride = s.darkOverride
+        self.accent = s.accent
+        self.powerMode = s.powerMode
+        self.renderScale = s.renderScale
+        self.blurStrength = s.blurStrength
+        self.vsyncEnabled = s.vsyncEnabled
+        self.actionCount = s.actionCount
+        self.statusBanner = s.statusBanner
+    }
+
+    public func apply(to s: inout StudioState) {
+        s.tab = tab
+        s.darkOverride = darkOverride
+        s.accent = accent
+        s.powerMode = powerMode
+        s.renderScale = renderScale
+        s.blurStrength = blurStrength
+        s.vsyncEnabled = vsyncEnabled
+        s.actionCount = actionCount
+        s.statusBanner = statusBanner
+    }
+}
+
+/// Zero-boilerplate `CodableHotViewPlugin` factory for launching SparkStudio under `rune-hot`.
+public func makeSparkStudioHotPlugin() -> CodableHotViewPlugin<StudioHotSnapshot> {
+    CodableHotViewPlugin<StudioHotSnapshot>(
+        id: "SparkStudio",
+        title: "Spark Studio (Hot)",
+        makeState: { StudioHotSnapshot(from: StudioState()) },
+        view: { snap, cx in
+            var full = StudioState()
+            snap.apply(to: &full)
+            var subCx: Cx<StudioState> = cx.retype()
+            let el = studioView(full, &subCx)
+            cx.absorb(subCx)
+            return el.mapState(
+                isValid: { true },
+                get: { full },
+                set: { updated in full = updated }
+            )
+        }
+    )
+}
+
+private final class StudioThemeRetainer: @unchecked Sendable {
+    private static let shared = StudioThemeRetainer()
+    private let lock = NSLock()
+    private var loaders: [HotThemeLoader] = []
+    static func retain(_ loader: HotThemeLoader) {
+        shared.lock.lock()
+        shared.loaders.append(loader)
+        shared.lock.unlock()
+    }
+}
+
 // MARK: - App Builder & Entry Point
 
-public func makeSparkStudioApp() -> App<StudioState> {
-    App(
+public func makeSparkStudioApp(
+    arguments: [String] = CommandLine.arguments,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> App<StudioState> {
+    let codec = HotStateCodec<StudioState>(
+        encode: { state in
+            try JSONEncoder().encode(StudioHotSnapshot(from: state))
+        },
+        decode: { data, state in
+            let snap = try JSONDecoder().decode(StudioHotSnapshot.self, from: data)
+            snap.apply(to: &state)
+        }
+    )
+
+    var initialState = StudioState()
+    if let restored = HotRespawnBridge.consumeEnvelopeFromEnvironment(env: environment),
+       let stateData = restored.stateJSON,
+       let snap = try? JSONDecoder().decode(StudioHotSnapshot.self, from: stateData) {
+        snap.apply(to: &initialState)
+        initialState.statusBanner = "Restored hot session (v\(restored.version))"
+    }
+
+    let app = App(
         title: "Spark Studio",
         size: Vec2(1280, 820),
         minSize: Vec2(860, 560),
-        state: StudioState(),
+        state: initialState,
         view: studioView
     )
+    .stateCodec(codec)
     .titlebar(Titlebar(height: 44))
     .onKey { state, ev, _ in
         if ev.mods.ctrl || ev.mods.logo {
@@ -1112,6 +1209,15 @@ public func makeSparkStudioApp() -> App<StudioState> {
         state.accent = .cobalt
         state.powerMode = .balanced
     }
+
+    if let idx = arguments.firstIndex(of: "--hot-theme"), idx + 1 < arguments.count {
+        let url = URL(fileURLWithPath: arguments[idx + 1])
+        let handle = app.handle()
+        if let loader = try? HotThemeLoader(url: url, dark: true, handle: handle) {
+            StudioThemeRetainer.retain(loader)
+        }
+    }
+    return app
 }
 
 @main

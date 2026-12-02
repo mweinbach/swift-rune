@@ -180,7 +180,7 @@ public struct SceneMatrixCell: Sendable, Equatable {
 
 /// Built-in story/component `Playground` runner (`rune::playground::Playground`).
 public final class PlaygroundHost<State> {
-    public private(set) var stories: [PlaygroundStory<State>] = []
+    public internal(set) var stories: [PlaygroundStory<State>] = []
     public private(set) var knobs: [PlaygroundKnob] = []
     public private(set) var presets: [ViewportPreset] = [.compact, .medium, .wide]
     public var controls = PlaygroundControlValues()

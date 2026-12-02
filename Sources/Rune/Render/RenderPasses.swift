@@ -1485,11 +1485,14 @@ public enum ShaderLibraryCache {
         }
         box.lock.unlock()
 
+        let overrideSource = ShaderSourceRegistry.shared.override(named: name)
+        let effectiveSource = overrideSource ?? source
         let resolved = try PrecompiledMetallib.loadLibraryWithOrigin(
             named: name,
-            source: source,
+            source: effectiveSource,
             requiredFunction: requiredFunction,
             bundle: bundle,
+            allowPrecompiled: overrideSource == nil,
             on: device
         )
 
@@ -1498,6 +1501,11 @@ public enum ShaderLibraryCache {
         box.observedLoads?.insert(Load(bundleURL: (bundle ?? .module).bundleURL, name: name, usedPrecompiled: resolved.usedPrecompiled))
         box.lock.unlock()
         return resolved.library
+    }
+
+    /// Public invalidation hook for hot-reloading compiled Metal libraries.
+    public static func invalidate(device: MTLDevice? = nil, named: String? = nil) {
+        invalidateForTesting(device: device, named: named)
     }
 
     public static func invalidateForTesting(device: MTLDevice? = nil, named: String? = nil) {
@@ -1710,11 +1718,11 @@ public final class LayerBlurPipeline {
 
 /// 7-mip Jimenez/tent backdrop blur pass + masked rounded composite (`MAX_BACKDROP_BLURS = 4`).
 public final class BackdropBlurPass {
-    private let pipelineDown: MTLRenderPipelineState
-    private let pipelineUp: MTLRenderPipelineState
-    private let compositeStraight: MTLRenderPipelineState
-    private let compositeSRGB: MTLRenderPipelineState
-    private let compositeFloat: MTLRenderPipelineState
+    private var pipelineDown: MTLRenderPipelineState
+    private var pipelineUp: MTLRenderPipelineState
+    private var compositeStraight: MTLRenderPipelineState
+    private var compositeSRGB: MTLRenderPipelineState
+    private var compositeFloat: MTLRenderPipelineState
     private let samplerLinear: MTLSamplerState
 
     private var downMips: [MTLTexture] = []
@@ -1781,6 +1789,70 @@ public final class BackdropBlurPass {
         samp.sAddressMode = .clampToEdge
         samp.tAddressMode = .clampToEdge
         self.samplerLinear = device.makeSamplerState(descriptor: samp)!
+    }
+
+    /// Recompiles backdrop blur and/or composite pipelines before swapping them atomically.
+    public func reload(device: MTLDevice, blurSource: String? = nil, compositeSource: String? = nil) throws {
+        var newDown: MTLRenderPipelineState?
+        var newUp: MTLRenderPipelineState?
+        if let blurSource {
+            let blurLib = try device.makeLibrary(source: blurSource, options: nil)
+            guard let blurVS = blurLib.makeFunction(name: "backdrop_blur_vs"),
+                  let downFS = blurLib.makeFunction(name: "backdrop_blur_down"),
+                  let upFS = blurLib.makeFunction(name: "backdrop_blur_up") else {
+                throw MetalRenderer.RendererError.shaderCompileFailed("Missing backdrop_blur entry points")
+            }
+            let downDesc = MTLRenderPipelineDescriptor()
+            downDesc.vertexFunction = blurVS
+            downDesc.fragmentFunction = downFS
+            downDesc.colorAttachments[0].pixelFormat = .rgba16Float
+            newDown = try device.makeRenderPipelineState(descriptor: downDesc)
+
+            let upDesc = MTLRenderPipelineDescriptor()
+            upDesc.vertexFunction = blurVS
+            upDesc.fragmentFunction = upFS
+            upDesc.colorAttachments[0].pixelFormat = .rgba16Float
+            newUp = try device.makeRenderPipelineState(descriptor: upDesc)
+        }
+
+        var newStraight: MTLRenderPipelineState?
+        var newSRGB: MTLRenderPipelineState?
+        var newFloat: MTLRenderPipelineState?
+        if let compositeSource {
+            let compLib = try device.makeLibrary(source: compositeSource, options: nil)
+            guard let compVS = compLib.makeFunction(name: "backdrop_composite_vs"),
+                  let compFS = compLib.makeFunction(name: "backdrop_composite_fs") else {
+                throw MetalRenderer.RendererError.shaderCompileFailed("Missing backdrop_composite entry points")
+            }
+            func makeComp(_ format: MTLPixelFormat) throws -> MTLRenderPipelineState {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = compVS
+                desc.fragmentFunction = compFS
+                let att = desc.colorAttachments[0]!
+                att.pixelFormat = format
+                att.isBlendingEnabled = true
+                att.sourceRGBBlendFactor = .one
+                att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                att.rgbBlendOperation = .add
+                att.sourceAlphaBlendFactor = .one
+                att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                att.alphaBlendOperation = .add
+                return try device.makeRenderPipelineState(descriptor: desc)
+            }
+            newStraight = try makeComp(.bgra8Unorm)
+            newSRGB = try makeComp(.bgra8Unorm_srgb)
+            newFloat = try makeComp(.rgba16Float)
+        }
+
+        if let newDown, let newUp {
+            self.pipelineDown = newDown
+            self.pipelineUp = newUp
+        }
+        if let newStraight, let newSRGB, let newFloat {
+            self.compositeStraight = newStraight
+            self.compositeSRGB = newSRGB
+            self.compositeFloat = newFloat
+        }
     }
 
     /// Drops retained pyramid mip textures (`#819` give-back on window rest/occlusion).

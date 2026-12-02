@@ -215,6 +215,13 @@ public enum PrecompiledMetallib {
         return map
     }
 
+    /// Clears cached `manifest.tsv` tables so refreshed `.metallib` bundles are re-read from disk.
+    public static func invalidateManifestCache() {
+        state.lock.lock()
+        state.manifestCache.removeAll()
+        state.lock.unlock()
+    }
+
     /// Writes `entries` (`<name>.metal` + `manifest.tsv`) into `directory` for offline `.metallib` compilation.
     public static func dumpShaders(_ entries: [ShaderEntry], to directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

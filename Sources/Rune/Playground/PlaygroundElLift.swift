@@ -116,6 +116,17 @@ private struct LiftFrame<State, Parent> {
 }
 
 extension El {
+    /// Public state-mapping projection that lifts an `El<State>` tree into `El<Parent>`
+    /// so isolated subtrees or hot-reloaded plugins with independent state can mount inside
+    /// a stable host `Runtime<Parent>`.
+    public func mapState<Parent>(
+        isValid: @escaping () -> Bool = { true },
+        get: @escaping () -> State?,
+        set: @escaping (State) -> Void
+    ) -> El<Parent> {
+        liftHandlers(isValid: isValid, get: get, set: set)
+    }
+
     /// Converts `El<State>` (with handlers over `State`) into `El<Parent>` whose handlers
     /// safely read and mutate the child state provided by `(get, set)` while `isValid()` holds.
     ///

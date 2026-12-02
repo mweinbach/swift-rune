@@ -219,6 +219,13 @@ final class RetainedLayoutCoordinator {
         store.storageStats()
     }
 
+    /// Drops retained memo spans and forces a full Taffy re-solve on the next commit (hot reload).
+    func invalidateForHotReload() {
+        memoSpans.removeAll(keepingCapacity: true)
+        lastMemoLayout = nil
+        store.markAllDirty()
+    }
+
     /// A picture derives its automatic side from the clamped size of the other one.
     /// Percentages with limits resolve during layout, once the parent's size is known.
     private static func configurePicture(_ pixels: Pixels?, style: inout LayoutStyle) -> Float? {

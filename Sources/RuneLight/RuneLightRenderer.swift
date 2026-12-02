@@ -39,14 +39,80 @@ public final class LightRenderer: @unchecked Sendable {
     /// Compute passes recorded by the last `render` call.
     public private(set) var computePasses: UInt32 = 0
 
-    public let gbufPipeline: MTLRenderPipelineState
-    public let fieldPipeline: MTLComputePipelineState
-    public let shadowPipeline: MTLComputePipelineState
-    public let giScenePipeline: MTLComputePipelineState
-    public let giCascadePipeline: MTLComputePipelineState
-    public let giFluencePipeline: MTLComputePipelineState
-    public let compositePipeline: MTLRenderPipelineState
+    public internal(set) var gbufPipeline: MTLRenderPipelineState
+    public internal(set) var fieldPipeline: MTLComputePipelineState
+    public internal(set) var shadowPipeline: MTLComputePipelineState
+    public internal(set) var giScenePipeline: MTLComputePipelineState
+    public internal(set) var giCascadePipeline: MTLComputePipelineState
+    public internal(set) var giFluencePipeline: MTLComputePipelineState
+    public internal(set) var compositePipeline: MTLRenderPipelineState
     public let linearSampler: MTLSamplerState
+
+    public enum LightShaderPass: String, Sendable, Equatable, CaseIterable {
+        case gbuffer
+        case field
+        case shadow
+        case giScene = "gi_scene"
+        case giCascade = "gi_cascade"
+        case giFluence = "gi_fluence"
+        case composite
+    }
+
+    /// Compile-before-swap hot reload for a `RuneLight` shader pass. Leaves active pipelines untouched on compile error.
+    public func reload(pass: LightShaderPass, source: String) throws {
+        let key = "light_\(pass.rawValue)"
+        ShaderSourceRegistry.shared.setOverride(named: key, source: source)
+        ShaderLibraryCache.invalidate(device: device, named: key)
+        let lib = try device.makeLibrary(source: source, options: nil)
+        switch pass {
+        case .gbuffer:
+            guard let vs = lib.makeFunction(name: "gbuffer_vertex"),
+                  let fs = lib.makeFunction(name: "gbuffer_fragment") else {
+                throw LightRendererError.shaderCompileFailed("Missing gbuffer entry points")
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vs
+            desc.fragmentFunction = fs
+            desc.colorAttachments[0].pixelFormat = .rgba16Float
+            desc.colorAttachments[1].pixelFormat = .r32Uint
+            self.gbufPipeline = try device.makeRenderPipelineState(descriptor: desc)
+        case .field:
+            guard let fn = lib.makeFunction(name: "field_kernel") else {
+                throw LightRendererError.shaderCompileFailed("Missing field_kernel")
+            }
+            self.fieldPipeline = try device.makeComputePipelineState(function: fn)
+        case .shadow:
+            guard let fn = lib.makeFunction(name: "shadow_kernel") else {
+                throw LightRendererError.shaderCompileFailed("Missing shadow_kernel")
+            }
+            self.shadowPipeline = try device.makeComputePipelineState(function: fn)
+        case .giScene:
+            guard let fn = lib.makeFunction(name: "gi_scene_kernel") else {
+                throw LightRendererError.shaderCompileFailed("Missing gi_scene_kernel")
+            }
+            self.giScenePipeline = try device.makeComputePipelineState(function: fn)
+        case .giCascade:
+            guard let fn = lib.makeFunction(name: "gi_cascade_kernel") else {
+                throw LightRendererError.shaderCompileFailed("Missing gi_cascade_kernel")
+            }
+            self.giCascadePipeline = try device.makeComputePipelineState(function: fn)
+        case .giFluence:
+            guard let fn = lib.makeFunction(name: "gi_fluence_kernel") else {
+                throw LightRendererError.shaderCompileFailed("Missing gi_fluence_kernel")
+            }
+            self.giFluencePipeline = try device.makeComputePipelineState(function: fn)
+        case .composite:
+            guard let vs = lib.makeFunction(name: "composite_vertex"),
+                  let fs = lib.makeFunction(name: "composite_fragment") else {
+                throw LightRendererError.shaderCompileFailed("Missing composite entry points")
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vs
+            desc.fragmentFunction = fs
+            desc.colorAttachments[0].pixelFormat = outputFormat
+            self.compositePipeline = try device.makeRenderPipelineState(descriptor: desc)
+        }
+    }
 
     private let frameBuffer: MTLBuffer
     private var primBuffer: MTLBuffer

@@ -22,20 +22,56 @@ public struct RegistryPart<Item: Sendable>: Sendable {
 public final class DistributedRegistry<Item: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [RegistryPart<Item>] = []
+    private var _revision: UInt64 = 0
 
     public init() {}
+
+    /// Monotonically increasing revision incremented whenever parts are registered, replaced, or removed.
+    public var revision: UInt64 {
+        lock.lock()
+        let r = _revision
+        lock.unlock()
+        return r
+    }
 
     /// Registers a part of items under `module` (defaults to `#fileID`).
     public func register(module: String = #fileID, _ items: [Item]) {
         let part = RegistryPart(module: module, items: items)
         lock.lock()
         storage.append(part)
+        _revision &+= 1
         lock.unlock()
     }
 
     /// Variadic convenience for registering items under `module`.
     public func register(module: String = #fileID, _ items: Item...) {
         register(module: module, items)
+    }
+
+    /// Atomically replaces all items previously registered under `module` (for hot-reloaded story modules).
+    public func replace(module: String = #fileID, _ items: [Item]) {
+        let part = RegistryPart(module: module, items: items)
+        lock.lock()
+        storage.removeAll { $0.module == module }
+        storage.append(part)
+        _revision &+= 1
+        lock.unlock()
+    }
+
+    /// Variadic convenience for replacing items registered under `module`.
+    public func replace(module: String = #fileID, _ items: Item...) {
+        replace(module: module, items)
+    }
+
+    /// Removes all items registered under `module`.
+    public func remove(module: String) {
+        lock.lock()
+        let before = storage.count
+        storage.removeAll { $0.module == module }
+        if storage.count != before {
+            _revision &+= 1
+        }
+        lock.unlock()
     }
 
     /// Returns a snapshot of all registered parts.
@@ -55,6 +91,7 @@ public final class DistributedRegistry<Item: Sendable>: @unchecked Sendable {
     public func clear() {
         lock.lock()
         storage.removeAll()
+        _revision &+= 1
         lock.unlock()
     }
 }

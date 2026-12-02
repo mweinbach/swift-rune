@@ -90,6 +90,30 @@ public final class CachedImageState: @unchecked Sendable {
         resolve(with: result.mapError { DecodeFailure($0, isNotFound: false) }, into: pixels)
     }
 
+    /// Hot-reloads decoded pixels in-place, bypassing the one-shot `settled` latch.
+    /// On failure, preserves the previously rendered pixels so the UI never flickers blank.
+    func reload(with result: Result<DecodedImage, DecodeFailure>, into pixels: Pixels) {
+        switch result {
+        case .success(let decoded):
+            pixels.storeDecodedWithoutNotifying(decoded)
+            lock.lock()
+            decodedImage = decoded
+            failure = nil
+            settled = true
+            lock.broadcast()
+            lock.unlock()
+            pixels.notifyAll()
+        case .failure(let err):
+            lock.lock()
+            failure = err
+            if !settled {
+                settled = true
+                lock.broadcast()
+            }
+            lock.unlock()
+        }
+    }
+
     func wait(timeout: TimeInterval) -> Result<(UInt32, UInt32), ImageLoadError> {
         lock.lock()
         defer { lock.unlock() }
@@ -223,6 +247,54 @@ public final class ImageCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return entries.values.filter { $0.state != nil }.count
+    }
+
+    /// Hot-reloads any live cached image entries backed by `url` on disk, re-decoding and pushing
+    /// updated mipmaps into their `Pixels` handles (automatically invalidating `ImageAtlasPacker`,
+    /// cached layers, and GPU atlas uploads). Returns the number of reloaded entries or an error
+    /// while preserving previously decoded pixels.
+    @discardableResult
+    public func reloadFile(_ url: URL) -> Result<Int, HotBuildError> {
+        let targetPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        var matches: [(pixelSize: UInt32, state: CachedImageState, pixels: Pixels)] = []
+        lock.lock()
+        for (key, entry) in entries {
+            guard let state = entry.state, let pixels = entry.pixels else { continue }
+            if case .success(let keyPath) = Self.filePath(for: key.url) {
+                let normalized = URL(fileURLWithPath: keyPath).standardizedFileURL.resolvingSymlinksInPath().path
+                if normalized == targetPath {
+                    matches.append((key.pixelSize, state, pixels))
+                }
+            }
+        }
+        lock.unlock()
+
+        guard !matches.isEmpty else { return .success(0) }
+
+        var reloadedCount = 0
+        var firstError: HotBuildError?
+        for match in matches {
+            guard let result = Self.decodeLocalFile(url, pixelSize: match.pixelSize, alive: { true }) else {
+                continue
+            }
+            match.state.reload(with: result, into: match.pixels)
+            switch result {
+            case .success:
+                reloadedCount += 1
+            case .failure(let fail):
+                if firstError == nil {
+                    firstError = HotBuildError(source: "image", file: url.path, message: fail.error.message)
+                }
+            }
+        }
+
+        if reloadedCount > 0 {
+            wake()
+        }
+        if let firstError, reloadedCount == 0 {
+            return .failure(firstError)
+        }
+        return .success(reloadedCount)
     }
 
     #if os(WASI)

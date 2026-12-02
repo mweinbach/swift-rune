@@ -106,6 +106,13 @@ private let ALL_TOOLING_FLAGS: [ToolingFlagSpec] = [
     ToolingFlagSpec(name: "--chrome", value: .none, description: "draw macOS traffic-light positions and report overlapping elements"),
     ToolingFlagSpec(name: "--cpu-boot", value: .required("DIR"), description: "also paint the --snap frame on the CPU into DIR"),
     ToolingFlagSpec(name: "--cpu-boot-threads", value: .required("N"), description: "worker thread count for --cpu-boot (default 6)"),
+    ToolingFlagSpec(name: "--hot", value: .optional("PATH"), description: "enable live hot reload for designs, views, and assets", feature: "hot"),
+    ToolingFlagSpec(name: "--hot-theme", value: .required("FILE.json"), description: "watch and live-reload a JSON theme / Kit token file", feature: "hot"),
+    ToolingFlagSpec(name: "--hot-knobs", value: .required("FILE.json"), description: "watch and persist RuneKnobs JSON state on disk", feature: "hot"),
+    ToolingFlagSpec(name: "--hot-shaders", value: .required("DIR"), description: "watch and live-recompile .metal/.glsl/.wgsl shader overrides", feature: "hot"),
+    ToolingFlagSpec(name: "--hot-script", value: .required("FILE.json"), description: "watch and auto-replay a JSON input script on reload", feature: "hot"),
+    ToolingFlagSpec(name: "--hot-snapshot-out", value: .required("OUT.png"), description: "atomically publish PNG + tree JSON via HotSnapshotIO on reload", feature: "hot"),
+    ToolingFlagSpec(name: "--hot-diff", value: .required("BASELINE.png|golden"), description: "enable live visual diffing against a baseline PNG or golden on reload", feature: "hot"),
     ToolingFlagSpec(name: "--help", short: "-h", value: .none, description: "print Rune tooling flag usage and exit"),
 ]
 

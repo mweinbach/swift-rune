@@ -58,6 +58,8 @@ public struct AppDrainedRequests<State> {
     public var dockIconVisible: Bool? = nil
     public var colorScheme: ColorScheme? = nil
     public var urgent: Bool = false
+    public var hotDidDrain: Bool = false
+    internal var hotActions: [(Runtime<State>, Double) -> Void] = []
     public var updates: [(_ state: inout State, _ tx: inout Tx) -> Void] = []
     public var updateIfs: [(_ state: inout State, _ tx: inout Tx) -> Bool] = []
     internal var orderedUpdates: [(_ state: inout State, _ tx: inout Tx) -> Bool] = []
@@ -82,6 +84,7 @@ public struct AppDrainedRequests<State> {
             && dockIconVisible == nil
             && colorScheme == nil
             && !urgent
+            && hotActions.isEmpty
             && updates.isEmpty
             && updateIfs.isEmpty
     }
@@ -305,6 +308,13 @@ public final class AppShared<State>: @unchecked Sendable {
         }
     }
 
+    public func enqueueHotAction(_ action: @escaping (Runtime<State>, Double) -> Void) {
+        mutateAndWake { req in
+            req.urgent = true
+            req.hotActions.append(action)
+        }
+    }
+
     /// Queues an `update` without waking the loop (`Shared::queue_update`).
     internal func queueUpdateWithoutWake(_ update: @escaping (_ state: inout State, _ tx: inout Tx) -> Void) {
         lock.lock()
@@ -360,10 +370,16 @@ public final class AppShared<State>: @unchecked Sendable {
         let updates = pending.updates
         let updateIfs = pending.updateIfs
         let orderedUpdates = pending.orderedUpdates
+        let hotActions = pending.hotActions
         pending.updates.removeAll(keepingCapacity: true)
         pending.updateIfs.removeAll(keepingCapacity: true)
         pending.orderedUpdates.removeAll(keepingCapacity: true)
+        pending.hotActions.removeAll(keepingCapacity: true)
         lock.unlock()
+
+        for hotAction in hotActions {
+            hotAction(runtime, now)
+        }
 
         var batchMinimizeOrder: UInt64 = 0
         for fn in orderedUpdates {
@@ -379,6 +395,7 @@ public final class AppShared<State>: @unchecked Sendable {
         out.updates = updates
         out.updateIfs = updateIfs
         out.orderedUpdates = orderedUpdates
+        out.hotDidDrain = !hotActions.isEmpty
         pending.lastCancelOrder = 0
         pending.window = .none
         pending.openToken = nil
@@ -392,6 +409,7 @@ public final class AppShared<State>: @unchecked Sendable {
         pending.dockIconVisible = nil
         pending.colorScheme = nil
         pending.urgent = false
+        pending.hotDidDrain = false
         lock.unlock()
 
         if batchMinimizeOrder > out.lastCancelOrder {
@@ -452,6 +470,68 @@ public final class AppHandle<State>: @unchecked Sendable {
 
     public func updateIf(_ body: @escaping (_ state: inout State, _ tx: inout Tx) -> Bool) {
         shared.enqueueUpdateIf(body)
+    }
+
+    /// Hot-swaps the running app's view closure (and optional hooks) from any thread.
+    public func hotSwap(
+        view: Runtime<State>.ViewFn? = nil,
+        globalOnKey: Runtime<State>.KeyHandlerFn?? = nil,
+        onKeyCapture: Runtime<State>.KeyHandlerFn?? = nil,
+        poll: Runtime<State>.PollFn?? = nil,
+        options: HotSwapOptions = HotSwapOptions()
+    ) {
+        shared.enqueueHotAction { runtime, now in
+            runtime.hotSwap(
+                view: view,
+                globalOnKey: globalOnKey,
+                onKeyCapture: onKeyCapture,
+                poll: poll,
+                options: options,
+                at: now
+            )
+        }
+    }
+
+    /// Updates the live runtime theme (`cx.theme()`) from any thread.
+    public func setTheme(_ theme: JsonTheme?, animateColors spring: Spring? = nil) {
+        shared.enqueueHotAction { runtime, now in
+            runtime.setTheme(theme, animateColors: spring, at: now)
+        }
+    }
+
+    /// Shows or clears the non-destructive hot-reload status/error overlay from any thread.
+    public func setHotOverlay(_ status: HotOverlayStatus, onRetry: (() -> Void)? = nil) {
+        shared.enqueueHotAction { runtime, now in
+            runtime.setHotOverlayStatus(status, onRetry: onRetry, at: now)
+        }
+    }
+
+    /// Applies a registered `App.scene(...)` preset live without restarting.
+    public func applyScene(_ name: String) {
+        shared.enqueueHotAction { runtime, now in
+            _ = runtime.applyScene(name, at: now)
+        }
+    }
+
+    /// Applies a selective `HotResetMask` from any thread.
+    public func hotReset(_ mask: HotResetMask) {
+        shared.enqueueHotAction { runtime, now in
+            runtime.hotReset(mask, at: now)
+        }
+    }
+
+    /// Captures a `RuntimeUISnapshot` on the UI thread and delivers it to `completion`.
+    public func captureUISnapshot(_ completion: @escaping @Sendable (RuntimeUISnapshot) -> Void) {
+        shared.enqueueHotAction { runtime, _ in
+            completion(runtime.captureUISnapshot())
+        }
+    }
+
+    /// Restores a previously captured `RuntimeUISnapshot` on the UI thread.
+    public func restoreUISnapshot(_ snapshot: RuntimeUISnapshot) {
+        shared.enqueueHotAction { runtime, now in
+            runtime.restoreUISnapshot(snapshot, at: now)
+        }
     }
 
     /// Registers a global shortcut while the app is running (`AppHandle::register_shortcut`).
@@ -1220,6 +1300,7 @@ public struct App<State> {
 
     public var fontData: [Data] = []
     public var fontFamilies: [String] = []
+    public var hotStateCodecValue: HotStateCodec<State>? = nil
     public var menuItems: [NativeMenuItem<State>] = []
     private enum AttachedOverlay {
         case spec(OverlaySpec<State>, (OverlayHandle<State>) -> Void)
@@ -2045,6 +2126,18 @@ public struct App<State> {
         return copy
     }
 
+    /// Registers a state serialization codec for hot reloads and quiet respawns.
+    public func stateCodec(_ codec: HotStateCodec<State>) -> App<State> {
+        var copy = self
+        copy.hotStateCodecValue = codec
+        return copy
+    }
+
+    /// Registers an automatic `Codable` state codec for hot reloads and quiet respawns.
+    public func codableState() -> App<State> where State: Codable {
+        stateCodec(.codable())
+    }
+
     public func playground(_ host: PlaygroundHost<State>) -> App<State> {
         var copy = self
         copy.playgroundHost = host
@@ -2137,6 +2230,9 @@ public struct App<State> {
             view: view
         )
         runtime.windowTitle = title
+        runtime.registeredScenes = scenes
+        runtime.makeInitialState = makeState
+        runtime.hotStateCodec = hotStateCodecValue
         runtime.srgbBlend = srgbBlendEnabled
         runtime.fontSmoothing = fontSmoothingMode
         runtime.textDisplayPolicy = textDisplayPolicyValue

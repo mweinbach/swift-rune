@@ -69,6 +69,33 @@ internal final class MetalOutlineText {
         }
     }
 
+    /// Compiles a fresh Windfoil outline fragment function & cached PSOs before swapping them in.
+    func reload(vertex: MTLFunction, dualSource: Bool, source: String) throws {
+        let library = try device.makeLibrary(source: source, options: nil)
+        let values = MTLFunctionConstantValues()
+        var subpixel = dualSource
+        values.setConstantValue(&subpixel, type: .bool, index: 0)
+        let fragment = try library.makeFunction(name: "fs_windfoil", constantValues: values)
+
+        var rebuilt: [PipelineKey: MTLRenderPipelineState] = [:]
+        for key in pipelines.keys where key.dualSource == dualSource {
+            rebuilt[key] = try RenderFrameEngine.makePipeline(
+                device: device,
+                vert: vertex,
+                frag: fragment,
+                format: key.format,
+                additive: key.additive,
+                dualSource: key.dualSource,
+                replacing: key.replacing
+            )
+        }
+        fragments[dualSource] = fragment
+        for (k, v) in rebuilt {
+            pipelines[k] = v
+        }
+        refused = refused.filter { $0.dualSource != dualSource }
+    }
+
     func sync(_ atlas: RenderOutlineAtlas, readBy command: MTLCommandBuffer) throws -> MTLTexture {
         let width = Int(OutlineStore.width)
         let rows = (atlas.usedTexels + width - 1) / width

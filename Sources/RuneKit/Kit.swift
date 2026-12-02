@@ -755,6 +755,30 @@ public struct Kit: Sendable, Equatable {
         )
     }
 
+    /// Builds a live `Kit` from a runtime `JsonTheme` (e.g., hot-reloaded `theme.json`).
+    /// Reads `bg`/`background`/`background-base`, `fg`/`text`/`text-base`, and `accent`/`brand`
+    /// seeds via `Kit.fromPalette`, then applies any explicit semantic token overrides present in `theme`.
+    public static func fromJsonTheme(_ theme: JsonTheme, dark: Bool, srgbBlend: Bool? = nil) -> Kit {
+        let resolved = srgbBlend.map { theme.withBlendOverride($0) } ?? theme
+        let base = Kit.neutral(dark: dark)
+        let bg = resolved["bg"] ?? resolved["background"] ?? resolved["background-base"] ?? resolved["v2-background-bg-base"] ?? base.c.bgBase
+        let fg = resolved["fg"] ?? resolved["text"] ?? resolved["text-base"] ?? resolved["v2-text-text-base"] ?? base.c.textBase
+        let accent = resolved["accent"] ?? resolved["brand"] ?? resolved["bg-accent"] ?? resolved["v2-background-bg-accent"] ?? base.c.bgAccent
+        var kit = Kit.fromPalette(PaletteSeed(bg: bg, fg: fg, accent: accent))
+        if let v = resolved["page"] ?? resolved["background-base"] { kit.c.page = v }
+        if let v = resolved["surface"] ?? resolved["surface-base"] { kit.c.surfaceBase = v }
+        if let v = resolved["layer01"] ?? resolved["v2-background-bg-layer-01"] { kit.c.layer01 = v }
+        if let v = resolved["layer02"] ?? resolved["v2-background-bg-layer-02"] { kit.c.layer02 = v }
+        if let v = resolved["border"] ?? resolved["border-base"] ?? resolved["v2-border-border-base"] { kit.c.borderBase = v }
+        if let v = resolved["border-focus"] ?? resolved["v2-border-border-focus"] { kit.c.borderFocus = v }
+        if let v = resolved["text-muted"] ?? resolved["v2-text-text-muted"] { kit.c.textMuted = v }
+        if let v = resolved["text-accent"] ?? resolved["v2-text-text-accent"] { kit.c.textAccent = v }
+        if let r = resolved.num("radius-sm") { kit.radius.sm = r }
+        if let r = resolved.num("radius-md") { kit.radius.md = r }
+        if let r = resolved.num("radius-lg") { kit.radius.lg = r }
+        return kit
+    }
+
     /// Derives a complete accessible semantic `Kit` from three colors `(bg, fg, accent)`,
     /// matching `rune_kit::Kit::from_palette`!
     public static func fromPalette(_ seed: PaletteSeed, focus: PaletteFocus = .blue) -> Kit {

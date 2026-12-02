@@ -539,14 +539,14 @@ final class LinuxWindowSession<State> {
         let popup = LinuxContextMenu<State>()
         self.popup = popup
         var hostedApp = app
-        let content = app.view
+        let rootBox = HotRootViewBox(app.view)
         let fitsContentHeight = app.isFitContentHeight
         hostedApp.view = { state, cx in
             let windowSize = cx.viewport
             if !menu.sections.isEmpty {
                 cx.viewport.y = max(0, windowSize.y - LinuxApplicationMenu<State>.barHeight)
             }
-            let body = content(state, &cx)
+            let body = rootBox.content(state, &cx)
             cx.viewport = windowSize
             let window = menu.view(content: body, in: &cx)
             return popup.view(content: window, in: &cx, fitsContentHeight: fitsContentHeight)
@@ -554,6 +554,9 @@ final class LinuxWindowSession<State> {
         runtime = hostedApp.makeRuntime(viewport: initial.logical, pixelScale: initial.scale,
                                         systemDark: parsed.darkOverride, reducedMotion: parsed.reducedMotion,
                                         waker: waker, sceneName: parsed.sceneName)
+        runtime.hotContentViewSetter = { newView in
+            rootBox.content = newView
+        }
         menu.runtime = runtime
         popup.runtime = runtime
         menu.refresh()

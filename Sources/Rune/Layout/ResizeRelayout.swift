@@ -23,6 +23,8 @@ internal struct ResizeBuildEnv: Equatable, Sendable {
     var titlebarInset: Float
     var scrollBarOverlay: Bool
     var primaryPointer: PrimaryPointer = .hover
+    var themeRevision: UInt64 = 0
+    var hotOverlayRevision: UInt64 = 0
 }
 
 /// Snapshot of the last full `runViewPass` output retained for resize-only `.relayout`.
@@ -135,7 +137,9 @@ extension Runtime {
             playgroundAttached: playgroundHost != nil,
             titlebarInset: cxSettings.titlebarInset,
             scrollBarOverlay: cxSettings.scrollBarsState.isOverlay,
-            primaryPointer: cxSettings.primaryPointer
+            primaryPointer: cxSettings.primaryPointer,
+            themeRevision: cxSettings.themeRevision,
+            hotOverlayRevision: hotOverlayRevision
         )
     }
 

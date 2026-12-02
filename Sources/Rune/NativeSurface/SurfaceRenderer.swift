@@ -71,7 +71,7 @@ public final class SurfaceRenderer: @unchecked Sendable {
     /// `bgra8Unorm`) and `false` (linear) for `*_srgb` and float targets (`#2129`).
     public var srgbBlend: Bool
 
-    private let library: MTLLibrary
+    private var library: MTLLibrary
     private let samplerLinear: MTLSamplerState
     private let samplerNearest: MTLSamplerState
     private var pipelinesSourceOver: [MTLPixelFormat: MTLRenderPipelineState] = [:]
@@ -136,6 +136,41 @@ public final class SurfaceRenderer: @unchecked Sendable {
 
     public func ensureFormat(_ pixelFormat: MTLPixelFormat, blend: SurfaceBlend = .sourceOver) throws {
         _ = try pipeline(for: pixelFormat, blend: blend)
+    }
+
+    /// Recompiles the `video` Metal shader library and cached format PSOs before swapping atomically.
+    public func reload(source: String) throws {
+        let newLib = try device.makeLibrary(source: source, options: nil)
+        guard let vs = newLib.makeFunction(name: "video_vs"),
+              let fs = newLib.makeFunction(name: "video_fs") else {
+            throw NativeSurfaceError.importFailed("missing video_vs / video_fs in reloaded Metal library")
+        }
+        func makePSO(_ format: MTLPixelFormat, additive: Bool) throws -> MTLRenderPipelineState {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vs
+            desc.fragmentFunction = fs
+            let att = desc.colorAttachments[0]!
+            att.pixelFormat = format
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .one
+            att.sourceAlphaBlendFactor = .one
+            att.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+            att.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
+            return try device.makeRenderPipelineState(descriptor: desc)
+        }
+        var newOver: [MTLPixelFormat: MTLRenderPipelineState] = [:]
+        for fmt in pipelinesSourceOver.keys {
+            newOver[fmt] = try makePSO(fmt, additive: false)
+        }
+        var newAdd: [MTLPixelFormat: MTLRenderPipelineState] = [:]
+        for fmt in pipelinesAdditive.keys {
+            newAdd[fmt] = try makePSO(fmt, additive: true)
+        }
+        self.library = newLib
+        self.pipelinesSourceOver = newOver
+        self.pipelinesAdditive = newAdd
     }
 
     private func pipeline(for pixelFormat: MTLPixelFormat, blend: SurfaceBlend) throws -> MTLRenderPipelineState {

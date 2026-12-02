@@ -2043,3 +2043,26 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         throw error;
     }
 }
+
+/**
+ * Connects a lightweight Server-Sent Events (`/__rune_hot`) listener for `rune-hot web`
+ * live reload in the browser, calling `onReload(payload)` (or reloading the page by default).
+ */
+export function connectRuneHotReload({ url = '/__rune_hot', onReload = null } = {}) {
+    if (typeof EventSource === 'undefined') return { close() {} };
+    const source = new EventSource(url);
+    source.addEventListener('reload', event => {
+        let payload = { generation: 0, files: [] };
+        try {
+            payload = JSON.parse(event.data);
+        } catch {}
+        if (typeof onReload === 'function') {
+            onReload(payload);
+        } else if (typeof globalThis.location?.reload === 'function') {
+            globalThis.location.reload();
+        }
+    });
+    return {
+        close() { source.close(); }
+    };
+}

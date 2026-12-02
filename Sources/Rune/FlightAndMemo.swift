@@ -1107,6 +1107,12 @@ enum TrackedIDGenerator {
         return versions[id] ?? 0
     }
 
+    static func remove(_ id: UInt32) {
+        lock.lock()
+        versions.removeValue(forKey: id)
+        lock.unlock()
+    }
+
     /// Checks whether every `(id, version)` pair still matches its cell's current version under
     /// a single lock acquisition (`rune_core::tracked::all_hold`).
     static func allHold(_ reads: [(id: UInt32, version: UInt64)]) -> Bool {
@@ -1150,6 +1156,10 @@ public final class Tracked<T>: @unchecked Sendable {
     public init(_ value: T) {
         self.id = TrackedIDGenerator.next()
         self.storage = value
+    }
+
+    deinit {
+        TrackedIDGenerator.remove(id)
     }
 
     /// Reads the value and records the dependency if inside a `region` build.

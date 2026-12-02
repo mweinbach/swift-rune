@@ -77,6 +77,12 @@ public struct Knobs: Sendable, Equatable {
     public var treeAt: KnobTreeNode? = nil
     /// Long choice knob currently expanded.
     public var expanded: String? = nil
+    /// Color knob whose inline RGBA/swatch editor is currently expanded.
+    public var expandedColor: String? = nil
+    /// Inline `TextEdit` models for `.text` knobs keyed by `Knob.name`.
+    public var textEdits: [String: TextEdit] = [:]
+    /// Optional disk path for JSON save/load/watch persistence.
+    public var diskURL: URL? = nil
     /// Group whose region is currently outlined.
     public var hoverGroup: String? = nil
     /// Keyboard cursor index within current group.
@@ -785,6 +791,102 @@ public final class KnobRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return store
+    }
+
+    /// Creates a zero-commit `Live<Float>` channel synced continuously from this registry's knob.
+    /// Editing the knob updates presentation bindings at 120 Hz without rebuilding the view tree.
+    public func liveFloat(_ knob: Knob) -> (live: Live<Float>, token: UUID) {
+        register(knob)
+        let live = Live<Float>(get(knob))
+        let token = observe(knob.name) { value in
+            if case .float(let f) = value {
+                live.set(f)
+            } else if case .int(let i) = value {
+                live.set(Float(i))
+            }
+        }
+        return (live, token)
+    }
+
+    /// Creates a zero-commit `Live<Color>` channel synced continuously from a `.color` knob.
+    public func liveColor(_ knob: Knob) -> (live: Live<Color>, token: UUID) {
+        register(knob)
+        let initial = snapshotKnobs().getColor(knob)
+        let live = Live<Color>(initial)
+        let token = observe(knob.name) { value in
+            if case .color(let c) = value {
+                live.set(c)
+            }
+        }
+        return (live, token)
+    }
+
+    /// Creates a zero-commit `Live<Vec2>` channel synced continuously from a `.vec2` knob.
+    public func liveVec2(_ knob: Knob) -> (live: Live<Vec2>, token: UUID) {
+        register(knob)
+        let initial = snapshotKnobs().getVec2(knob)
+        let live = Live<Vec2>(initial)
+        let token = observe(knob.name) { value in
+            if case .vec2(let x, let y) = value {
+                live.set(Vec2(x, y))
+            }
+        }
+        return (live, token)
+    }
+
+    /// Two-way disk watcher keeping a `knobs.json` file synchronized with an external editor
+    /// (with write-echo suppression).
+    public final class DiskSync: @unchecked Sendable {
+        private let url: URL
+        private var watcher: HotFileWatcher?
+        private let lock = NSLock()
+        private var lastWrittenData: Data?
+
+        public init(
+            url: URL,
+            waker: Waker? = nil,
+            onReload: @escaping @Sendable (Result<KnobSnapshot, HotBuildError>) -> Void
+        ) throws {
+            self.url = url.standardizedFileURL
+            self.lastWrittenData = try? Data(contentsOf: self.url)
+            let target = self.url
+            let w = try HotFileWatcher(
+                roots: [target],
+                extensions: nil,
+                debounceMs: 40,
+                waker: waker
+            ) { [weak self] _ in
+                guard let self else { return }
+                do {
+                    let data = try Data(contentsOf: target)
+                    self.lock.lock()
+                    let isEcho = (self.lastWrittenData == data)
+                    self.lock.unlock()
+                    if isEcho { return }
+                    let snap = try JSONDecoder().decode(KnobSnapshot.self, from: data)
+                    onReload(.success(snap))
+                } catch {
+                    onReload(.failure(HotBuildError(source: "knobs", file: target.path, message: error.localizedDescription)))
+                }
+            }
+            self.watcher = w
+            w.start()
+        }
+
+        deinit { stop() }
+
+        public func write(_ knobs: Knobs) throws {
+            let data = try knobs.exportJSON(prettyPrinted: true)
+            lock.lock()
+            lastWrittenData = data
+            lock.unlock()
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .runeOutput)
+        }
+
+        public func stop() {
+            watcher?.stop()
+        }
     }
 
     public func withKnobs<R>(_ body: (inout Knobs) -> R) -> R {

@@ -15,7 +15,43 @@ public struct LuauPanelState {
             .with("showcase.luau", showcaseLuauSource)
     }
 
-    public static func initial() -> LuauPanelState {
+    /// Writes the embedded `init.luau`, `rows.luau`, and `showcase.luau` scripts into `directory`
+    /// so designers can edit them live on disk with `--hot-script <DIR>`.
+    public static func exportEmbeddedScripts(to directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try initLuauSource.write(to: directory.appendingPathComponent("init.luau"), atomically: true, encoding: .utf8)
+        try rowsLuauSource.write(to: directory.appendingPathComponent("rows.luau"), atomically: true, encoding: .utf8)
+        try showcaseLuauSource.write(to: directory.appendingPathComponent("showcase.luau"), atomically: true, encoding: .utf8)
+    }
+
+    /// Loads and live-watches a Luau script directory on disk with sub-5 ms hot reload.
+    public static func fromDisk(directory: URL, entry: String = "init.luau") -> LuauPanelState {
+        let options = ScriptOptions().onLog { level, line in
+            RuneStandardIO.error("luau-panel \(level.rawValue): \(line)\n")
+        }
+        let sources = (try? Sources.fromDir(directory).entry(entry)) ?? embeddedSources()
+        let script = Script(name: "panel", sources: sources, options: options)
+        try? script.watch(directory)
+        return LuauPanelState(script: script)
+    }
+
+    public static func initial(
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> LuauPanelState {
+        if let idx = arguments.firstIndex(of: "--export-scripts"), idx + 1 < arguments.count {
+            let dir = URL(fileURLWithPath: arguments[idx + 1])
+            try? exportEmbeddedScripts(to: dir)
+            return fromDisk(directory: dir)
+        }
+        for flag in ["--hot-script", "--hot"] {
+            if let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count {
+                return fromDisk(directory: URL(fileURLWithPath: arguments[idx + 1]))
+            }
+        }
+        if let envDir = environment["RUNE_HOT_SCRIPT"], !envDir.isEmpty {
+            return fromDisk(directory: URL(fileURLWithPath: envDir))
+        }
         let options = ScriptOptions().onLog { level, line in
             RuneStandardIO.error("luau-panel \(level.rawValue): \(line)\n")
         }

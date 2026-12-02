@@ -145,6 +145,17 @@ public final class PlaygroundLive<State> {
     internal var ownedStaged: [AnyObject?] = []
 
     public var controls: PlaygroundControls
+    internal weak var boundHost: PlaygroundHost<State>? = nil
+    internal var hostKnobs: [PlaygroundKnob] = []
+    internal var hostControlValues: PlaygroundControlValues = PlaygroundControlValues()
+    internal var hostKnobTextEdits: [String: TextEdit] = [:]
+    public var visualDiff = PlaygroundVisualDiffState()
+    public var elementInspector = PlaygroundElementInspectorState()
+    public var qaReport: PlaygroundQAReport? = nil
+    public var showMatrixView: Bool = false
+    public var matrixTiles: [PlaygroundMatrixTile] = []
+    public var rewindRecorder = RewindRecorder(windowSeconds: 15.0)
+    public var rewindScrubber = RewindScrubber()
     public internal(set) var dark: Bool? = nil
     public internal(set) var sizeIndex: Int = 0
     public internal(set) var reduceMotion: Bool = false
@@ -183,6 +194,9 @@ public final class PlaygroundLive<State> {
         self.controls = controls
 
         if let host {
+            self.boundHost = host
+            self.hostKnobs = host.knobs
+            self.hostControlValues = host.controls
             self.sizes = host.presets.map { ($0.name, $0.size) }
             self.shortcut = host.shortcutChord
             self.shortcutMenu = host.liveSpec.shortcutMenuEnabled
@@ -1434,5 +1448,31 @@ public final class PlaygroundLive<State> {
             return own.withErasedState(box: box, tx: &tx, body)
         }
         return false
+    }
+
+    // MARK: - Live Workbench Helpers (Visual Diff, Matrix, Inspector, QA Gates, Rewind)
+
+    /// Opens `rewindScrubber` on `rewindRecorder` (if not already open) and jumps directly
+    /// to `frameIndex` (e.g., when clicking a `MotionGate` QA finding).
+    public func jumpToViolationFrame(_ frameIndex: Int) {
+        if !rewindScrubber.isOpen {
+            rewindScrubber.open(rewindRecorder)
+        }
+        rewindScrubber.seek(toFrame: frameIndex)
+    }
+
+    /// Evaluates the multi-axis live verification matrix for the currently selected story (or all stories)
+    /// and switches the stage into Matrix view.
+    @discardableResult
+    public func evaluateMatrix(
+        axes: PlaygroundMatrixAxes = PlaygroundMatrixAxes(),
+        selectedStoryOnly: Bool = true
+    ) -> [PlaygroundMatrixTile] {
+        guard let host = boundHost else { return [] }
+        let paths: [String]? = selectedStoryOnly && selected < count ? [path(of: selected)] : nil
+        let tiles = host.evaluateVisualMatrix(initialState: makeState, axes: axes, storyPaths: paths)
+        matrixTiles = tiles
+        showMatrixView = true
+        return tiles
     }
 }

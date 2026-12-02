@@ -1212,11 +1212,8 @@ public final class RewindScrubber: @unchecked Sendable {
 
 /// Watches files and directories for edits, replacements, and removal (`rune::hot`).
 public final class HotWatcher: @unchecked Sendable {
-    #if canImport(Dispatch)
     private let lock = NSLock()
-    private var sources: [any DispatchSourceProtocol] = []
-    private let queue = DispatchQueue(label: "rune.hot.watcher", qos: .utility)
-    #endif
+    private var watchers: [HotFileWatcher] = []
 
     public init() {}
 
@@ -1225,75 +1222,47 @@ public final class HotWatcher: @unchecked Sendable {
     }
 
     public func watch(path: URL, onChange: @escaping @Sendable (URL) -> Void) -> Bool {
-        #if canImport(Darwin)
-        let fd = open(path.path, O_EVTONLY)
-        guard fd >= 0 else { return false }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .delete, .extend, .attrib],
-            queue: queue
-        )
-        source.setEventHandler {
-            onChange(path)
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        #elseif canImport(Dispatch)
-        guard let initial = FileStamp(path) else { return false }
-        let last = Mutex<FileStamp?>(initial)
-        let source = DispatchSource.makeTimerSource(queue: queue)
-        source.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
-        source.setEventHandler {
-            let next = FileStamp(path)
-            let changed = last.withLock { previous in
-                guard previous != next else { return false }
-                previous = next
-                return true
-            }
-            if changed { onChange(path) }
-        }
-        #endif
-        #if canImport(Dispatch)
-        lock.withLock {
-            sources.append(source)
-            source.activate()
-        }
-        return true
-        #else
+        #if os(WASI)
+        let _ = (path, onChange)
         return false
+        #else
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path.path, isDirectory: &isDir) else {
+            return false
+        }
+        let targetURL = path
+        let watchDir = isDir.boolValue
+        guard let watcher = try? HotFileWatcher(
+            roots: [path],
+            options: HotFileWatcher.Options(extensions: nil, debounceMs: 15),
+            onChange: { events in
+                if let first = events.first {
+                    onChange(watchDir ? first.url : targetURL)
+                } else {
+                    onChange(targetURL)
+                }
+            }
+        ) else {
+            return false
+        }
+        lock.withLock {
+            watchers.append(watcher)
+        }
+        watcher.start()
+        return true
         #endif
     }
 
     public func stop() {
-        #if canImport(Dispatch)
-        let toCancel = lock.withLock { () -> [any DispatchSourceProtocol] in
-            let s = sources
-            sources.removeAll()
-            return s
+        let toStop = lock.withLock { () -> [HotFileWatcher] in
+            let current = watchers
+            watchers.removeAll()
+            return current
         }
-        for s in toCancel {
-            s.cancel()
-        }
-        #endif
-    }
-
-    #if !canImport(Darwin) && canImport(Dispatch)
-    private struct FileStamp: Equatable {
-        let modified: Date?
-        let size: UInt64?
-        let fileNumber: UInt64?
-        let permissions: UInt16?
-
-        init?(_ url: URL) {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
-            modified = attributes[.modificationDate] as? Date
-            size = (attributes[.size] as? NSNumber)?.uint64Value
-            fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
-            permissions = (attributes[.posixPermissions] as? NSNumber)?.uint16Value
+        for w in toStop {
+            w.stop()
         }
     }
-    #endif
 }
 
 /// Copy-on-write lazy storage box (`rune::cold::Cold<T>`).

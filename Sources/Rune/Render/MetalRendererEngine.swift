@@ -13,19 +13,19 @@ internal final class RenderFrameEngine {
     let device: MTLDevice
 
     // Main uber-shader pipelines (`vs` and `vs_springs`) across pixel formats & blend modes
-    let uberVert: MTLFunction
-    let uberVertSprings: MTLFunction
-    let uberFrag: MTLFunction
+    var uberVert: MTLFunction
+    var uberVertSprings: MTLFunction
+    var uberFrag: MTLFunction
 
-    let pipelineSRGB: MTLRenderPipelineState
-    let pipelineGamma: MTLRenderPipelineState
+    var pipelineSRGB: MTLRenderPipelineState
+    var pipelineGamma: MTLRenderPipelineState
     var pipelineFloat: MTLRenderPipelineState?
     var pipelineAddSRGB: MTLRenderPipelineState?
     var pipelineAddGamma: MTLRenderPipelineState?
     var pipelineAddFloat: MTLRenderPipelineState?
 
-    let pipelineSpringsSRGB: MTLRenderPipelineState
-    let pipelineSpringsGamma: MTLRenderPipelineState
+    var pipelineSpringsSRGB: MTLRenderPipelineState
+    var pipelineSpringsGamma: MTLRenderPipelineState
     var pipelineSpringsFloat: MTLRenderPipelineState?
     var pipelineSpringsAddSRGB: MTLRenderPipelineState?
     var pipelineSpringsAddGamma: MTLRenderPipelineState?
@@ -144,6 +144,88 @@ internal final class RenderFrameEngine {
             self.backdropBlur = try BackdropBlurPass(device: device)
         } catch {
             throw MetalRenderer.RendererError.shaderCompileFailed("Sub-pass compilation failed: \(error)")
+        }
+    }
+
+    /// Compile-before-swap hot reload for built-in Rune Metal shaders (`shader`, `layer_blur`,
+    /// `backdrop_blur`, `backdrop_composite`, `shader_windfoil`, `shader_windfoil_rgb`,
+    /// `damage_clear`, `damage_blit`). Leaves active working pipelines untouched on compile failure.
+    func reloadShader(named name: String, source: String) throws {
+        ShaderSourceRegistry.shared.setOverride(named: name, source: source)
+        ShaderLibraryCache.invalidate(device: device, named: name)
+
+        switch name {
+        case "shader":
+            let lib = try device.makeLibrary(source: source, options: nil)
+            guard let vs = lib.makeFunction(name: "vs"),
+                  let vsSprings = lib.makeFunction(name: "vs_springs"),
+                  let fs = lib.makeFunction(name: "fs") else {
+                throw MetalRenderer.RendererError.shaderCompileFailed("Missing vs/vs_springs/fs in reloaded 'shader'")
+            }
+            let newSRGB = try Self.makePipeline(device: device, vert: vs, frag: fs, format: .bgra8Unorm_srgb, additive: false)
+            let newGamma = try Self.makePipeline(device: device, vert: vs, frag: fs, format: .bgra8Unorm, additive: false)
+            let newSpringsSRGB = try Self.makePipeline(device: device, vert: vsSprings, frag: fs, format: .bgra8Unorm_srgb, additive: false)
+            let newSpringsGamma = try Self.makePipeline(device: device, vert: vsSprings, frag: fs, format: .bgra8Unorm, additive: false)
+
+            // All base PSOs compiled cleanly -> swap atomically and clear lazy derivatives.
+            uberVert = vs
+            uberVertSprings = vsSprings
+            uberFrag = fs
+            pipelineSRGB = newSRGB
+            pipelineGamma = newGamma
+            pipelineSpringsSRGB = newSpringsSRGB
+            pipelineSpringsGamma = newSpringsGamma
+            pipelineFloat = nil
+            pipelineAddSRGB = nil
+            pipelineAddGamma = nil
+            pipelineAddFloat = nil
+            pipelineSpringsFloat = nil
+            pipelineSpringsAddSRGB = nil
+            pipelineSpringsAddGamma = nil
+            pipelineSpringsAddFloat = nil
+            extraPipelines.removeAll(keepingCapacity: true)
+            breakers.shaderChanged()
+            invalidateDamage()
+            layersPool.giveBack(all: true)
+
+        case "layer_blur":
+            let newBlur = try LayerBlurPipeline(device: device)
+            layerBlur = newBlur
+            layersPool.giveBack(all: true)
+            invalidateDamage()
+
+        case "backdrop_blur":
+            try backdropBlur.reload(device: device, blurSource: source)
+            layersPool.giveBack(all: true)
+            invalidateDamage()
+
+        case "backdrop_composite":
+            try backdropBlur.reload(device: device, compositeSource: source)
+            layersPool.giveBack(all: true)
+            invalidateDamage()
+
+        case "shader_windfoil":
+            try outlineText.reload(vertex: uberVert, dualSource: false, source: source)
+            maskFill.forget()
+            layersPool.giveBack(all: true)
+            invalidateDamage()
+
+        case "shader_windfoil_rgb":
+            try outlineText.reload(vertex: uberVert, dualSource: true, source: source)
+            maskFill.forget()
+            layersPool.giveBack(all: true)
+            invalidateDamage()
+
+        case "damage_clear", "damage_blit":
+            damageLock.lock()
+            damage.clearPipeline = nil
+            damage.blitPipeline = nil
+            damageLock.unlock()
+            invalidateDamage()
+
+        default:
+            // Any other named shader in ShaderLibraryCache is already invalidated above.
+            invalidateDamage()
         }
     }
 
