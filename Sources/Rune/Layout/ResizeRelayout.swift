@@ -525,6 +525,7 @@ extension Runtime {
         commitCut: Bool,
         prevMountedIds: Dictionary<NodeId, Int>.Keys
     ) -> MeasurePassResult? {
+        virtualRemountDiagnostics.blocker = nil
         guard let cached = cachedResizeBuild,
               cached.reusable,
               !activeVirtualPaths.isEmpty,

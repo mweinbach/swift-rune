@@ -993,6 +993,8 @@ public final class Runtime<State> {
     }
 
     public private(set) var commitCount: UInt64 = 0
+    /// `FrameStats.rebuilds/relayouts/remounts` and the last remount fallback (8a40d5952).
+    internal var virtualRemountDiagnostics = VirtualRemountDiagnostics()
     public var liveVisible: Bool { liveLane.visible }
     public internal(set) var minimizeState: WindowMinimize = .none
     internal var pendingDropHoverChanged: Bool = false
@@ -3172,6 +3174,7 @@ public final class Runtime<State> {
             }
             lastLiveCommitClock = now
             compareLiveOnlyCheck(liveCheck)
+            virtualRemountDiagnostics.record(didRunView: didRunView)
             commitCount &+= 1
             frameHadCommitted = true
         }
@@ -5310,6 +5313,7 @@ public final class Runtime<State> {
                commitCut: commitCut,
                prevMountedIds: prevMountedIds
            ) {
+            virtualRemountDiagnostics.appliedKind = .remount
             return applyMeasurePass(
                 remountPass,
                 at: now,
@@ -5323,6 +5327,7 @@ public final class Runtime<State> {
                 prevMountedIds: prevMountedIds
             )
         }
+        if plannedKind == .remount { warnRemountFallback() }
 
         if plannedKind == .relayout,
            let relayoutPass = tryRelayoutPass(
@@ -5337,6 +5342,7 @@ public final class Runtime<State> {
             pendingResizeRelayout = false
             pendingGrowthRelayout = false
             resizeReadMovedFlag = false
+            virtualRemountDiagnostics.appliedKind = .relayout
             return applyMeasurePass(
                 relayoutPass,
                 at: now,
