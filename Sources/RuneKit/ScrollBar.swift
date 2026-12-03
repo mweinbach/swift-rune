@@ -84,6 +84,20 @@ public struct KitScrollBarStyle: Sendable, Equatable {
     public var scale: Float = 1.0
     public var webkitParts: Bool = false
     public var alwaysVisible: Bool = false
+    /// Length along the scroll axis of the arrow button at each end of the strip, or 0 for none
+    /// (`Track::arrow`, upstream 5aeff50b6).
+    public var arrow: Float = 0.0
+    /// Centres the thumb across the strip instead of pinning it `edgeInset` points from the outer
+    /// side (`Track::centered`).
+    public var centered: Bool = false
+    /// Uses Shift+click as the track-jump modifier on every platform (on Windows, Shift+click
+    /// always jumps regardless of this flag) (`Track::shift_jumps`).
+    public var shiftJumps: Bool = false
+    /// Colours for end arrow buttons when the style draws them (`ScrollBarStyle::arrows`).
+    public var arrows: ScrollBarArrowColors? = nil
+    /// Uniform row pitch in points for quarter-row drag and page steering, or 0 for none
+    /// (`Track::row_pitch`, upstream b4356d3d7). Set through `rowPitch(_:)`.
+    public var rowPitch: Float = 0.0
 
     public init(
         thumbColor: Color,
@@ -439,9 +453,11 @@ public enum ScrollBarMath {
         endInset: Float = ScrollBarMetrics.inset,
         minThumb: Float = ScrollBarMetrics.minThumbLength,
         topOffset: Float = 0.0,
-        corner: Float = 0.0
+        corner: Float = 0.0,
+        arrow: Float = 0.0
     ) -> (length: Float, shows: Bool) {
-        let len = max(0, metrics.viewport - topOffset - startInset - endInset - corner)
+        // The thumb track excludes any end arrow buttons (`track_len_with`).
+        let len = max(0, metrics.viewport - topOffset - startInset - endInset - corner - 2.0 * arrow)
         let shows = metrics.content > metrics.viewport + 0.5 && len >= minThumb
         return (len, shows)
     }
@@ -465,7 +481,8 @@ public enum ScrollBarMath {
             endInset: v.trackEndInset,
             minThumb: v.minThumb,
             topOffset: v.topOffset,
-            corner: 0.0
+            corner: 0.0,
+            arrow: v.arrow
         ).shows
         let hShows0 = trackLength(
             for: hMetrics,
@@ -473,7 +490,8 @@ public enum ScrollBarMath {
             endInset: h.trackEndInset,
             minThumb: h.minThumb,
             topOffset: h.topOffset,
-            corner: 0.0
+            corner: 0.0,
+            arrow: h.arrow
         ).shows
         guard vShows0 && hShows0 else {
             return (0.0, 0.0)
@@ -486,7 +504,8 @@ public enum ScrollBarMath {
             endInset: v.trackEndInset,
             minThumb: v.minThumb,
             topOffset: v.topOffset,
-            corner: cv
+            corner: cv,
+            arrow: v.arrow
         ).shows
         let hShowsC = trackLength(
             for: hMetrics,
@@ -494,7 +513,8 @@ public enum ScrollBarMath {
             endInset: h.trackEndInset,
             minThumb: h.minThumb,
             topOffset: h.topOffset,
-            corner: ch
+            corner: ch,
+            arrow: h.arrow
         ).shows
         switch (vShowsC, hShowsC) {
         case (true, true): return (cv, ch)
@@ -627,12 +647,42 @@ public enum ScrollBarReachMachine {
 
 // MARK: - Press State Machine (`scroll_bar/press.rs`)
 
-/// Active pointer press on a scrollbar: either dragging the thumb or paging along the track.
+/// Active pointer press on a scrollbar: dragging the thumb, paging along the track toward the
+/// pointer (-1 up/start, 1 down/end), or stepping one line from an end arrow button
+/// (`scroll_bar/press.rs::BarPress`). The row-pitch drag bookkeeping upstream keeps on
+/// `BarPress::Thumb` lives on `ScrollBarLiveSlot`.
 public enum ScrollBarPress: Sendable, Equatable {
     case thumb(grab: Float)
     case pages(toward: Int32)
+    case arrow(toward: Int32)
 
-    /// Selects `.thumb` vs `.pages` for a track pointer-down event matching upstream macOS rules.
+    /// Selects `.thumb` vs `.pages` for a track pointer-down event (`Scrollbar::MouseDown`,
+    /// upstream 5aeff50b6): a track press on either axis pages toward itself, or jumps there when
+    /// exactly one of `jumpPreference` (`systemScrollerJumps`) and `jumpModifier` (Shift on
+    /// Windows and `KitScrollBarStyle.windows`, Option/Alt elsewhere) is set. A press on the thumb
+    /// holds it where it was caught; a jump centres it there.
+    public static func begin(
+        pointerAlongTrack: Float,
+        thumbStart: Float,
+        thumbLength: Float,
+        jumpModifier: Bool,
+        jumpPreference: Bool,
+        thumbOnly: Bool = false
+    ) -> ScrollBarPress {
+        if thumbOnly {
+            return .thumb(grab: 0.0)
+        }
+        let onThumb = pointerAlongTrack >= thumbStart && pointerAlongTrack <= (thumbStart + thumbLength)
+        if !onThumb && jumpPreference == jumpModifier {
+            return .pages(toward: pointerAlongTrack < thumbStart ? -1 : 1)
+        }
+        let grab = onThumb ? (pointerAlongTrack - thumbStart) : (thumbLength * 0.5)
+        return .thumb(grab: grab)
+    }
+
+    /// Pre-5aeff50b6 rule kept for source compatibility: Option/Alt is the jump modifier and a
+    /// horizontal track press always jumps. The runtime bar uses
+    /// `begin(pointerAlongTrack:thumbStart:thumbLength:jumpModifier:jumpPreference:thumbOnly:)`.
     public static func begin(
         pointerAlongTrack: Float,
         thumbStart: Float,
@@ -1083,9 +1133,18 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
     public let liveOpacity: Live<Float>
     public let liveFill: Live<Color>
     public let liveTrackFill: Live<Color>
+    /// End arrow button rects and colours (`Bar::arrow_*`), zero-sized for styles without arrows.
+    public let liveArrowStart: Live<MotionRect>
+    public let liveArrowEnd: Live<MotionRect>
+    public let liveArrowStartFill: Live<Color>
+    public let liveArrowEndFill: Live<Color>
+    public let liveArrowStartInk: Live<Color>
+    public let liveArrowEndInk: Live<Color>
     public var visibility: ScrollBarVisibility
     public private(set) var barState: ScrollBarVisibilityMachine.BarState = .uninit
     public private(set) var reach: ScrollBarReach = .away
+    /// Which end arrow button (if any) the pointer hovers while the bar is shown.
+    public private(set) var arrowHover: ScrollBarArrowHit = .none
     public var pressTracker: ScrollBarPressTracker
     public var lastMetrics: ScrollAxisMetrics
 
@@ -1099,6 +1158,12 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
     private var lastNow: Double = 0.0
     private var thumbDragOriginStart: Float? = nil
     private var thumbDragOriginWindow: Vec2? = nil
+    /// Raw linear thumb target and clock from the prior timestamp (base for fine nudges), and from
+    /// the latest move along the scroll axis (`BarPress::Thumb { prev_to, prev_at, cur_to, cur_at }`).
+    private var thumbPrevTo: Float = 0.0
+    private var thumbPrevAt: Double = 0.0
+    private var thumbCurTo: Float = 0.0
+    private var thumbCurAt: Double = 0.0
 
     public init(style: KitScrollBarStyle) {
         self.lastStyle = style
@@ -1119,6 +1184,12 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         self.liveOpacity = Live(initiallyOverlay ? 0.0 : 1.0)
         self.liveFill = Live(style.thumbColor)
         self.liveTrackFill = Live(style.trackColor ?? .transparent)
+        self.liveArrowStart = Live(MotionRect.fromXYWH(0, 0, 0, 0))
+        self.liveArrowEnd = Live(MotionRect.fromXYWH(0, 0, 0, 0))
+        self.liveArrowStartFill = Live(Color.transparent)
+        self.liveArrowEndFill = Live(Color.transparent)
+        self.liveArrowStartInk = Live(Color.transparent)
+        self.liveArrowEndInk = Live(Color.transparent)
         self.visibility = ScrollBarVisibility(alwaysVisible: !initiallyOverlay, shows: true)
         self.pressTracker = ScrollBarPressTracker()
         self.lastMetrics = ScrollAxisMetrics(offset: 0, content: 400, viewport: 100)
@@ -1143,7 +1214,12 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
     }
 
     private var wideLocked: Bool {
-        reach.isOnThumb || pressTracker.isHeld
+        if reach.isOnThumb { return true }
+        switch pressTracker.activePress {
+        case .thumb?: return true
+        case .pages?: return lastStyle.arrow == 0.0
+        case .arrow?, nil: return false
+        }
     }
 
     private var trackHoveredLocked: Bool {
@@ -1196,7 +1272,8 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
             endInset: style.trackEndInset,
             minThumb: style.minThumb,
             topOffset: style.topOffset,
-            corner: corner
+            corner: corner,
+            arrow: style.arrow
         )
         let effectiveLen = max(0, len)
         return (metrics, len, shows, effectiveLen)
@@ -1220,7 +1297,8 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         let viewportH = pos.drawn.y > 0 ? pos.drawn.y : pos.viewport.y
         let acrossSpan = (style.horizontal ? viewportH : viewportW) - style.endOffset
         let from = (style.gutter && !style.inside) ? acrossSpan : (acrossSpan - stripW)
-        let drawnLen = shows ? max(0, len) : 0.0
+        // The strip spans the thumb track plus an arrow button at each end (`strip_len`).
+        let drawnLen = shows ? style.stripLength(trackLength: max(0, len)) : 0.0
         return flowedRect(
             turnedRect(style, across: from, along: style.topOffset + style.trackStartInset, thick: stripW, long: drawnLen),
             within: viewportW
@@ -1230,19 +1308,90 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
     private func slotRect(top: Float, h: Float, trackLen: Float, style: KitScrollBarStyle) -> MotionRect {
         let stripW = style.resolvedStripWidth
         let widest = style.widestThumb
-        let start = style.thumbOnly ? Float(0.0) : (stripW - style.edgeInset - widest)
+        let start: Float
+        if style.thumbOnly {
+            start = 0.0
+        } else if style.centered {
+            start = (stripW - widest) * 0.5
+        } else {
+            start = stripW - style.edgeInset - widest
+        }
         let width = style.thumbOnly ? stripW : widest
-        let within = style.horizontal ? max(0, trackLen) : stripW
-        return flowedRect(turnedRect(style, across: start, along: top, thick: width, long: h), within: within)
+        let within = style.horizontal ? style.stripLength(trackLength: max(0, trackLen)) : stripW
+        return flowedRect(turnedRect(style, across: start, along: style.arrow + top, thick: width, long: h), within: within)
     }
 
     private func thumbRect(h: Float, style: KitScrollBarStyle) -> MotionRect {
         let widest = style.widestThumb
         let w = wideLocked ? style.hoverWidth : style.width
         let slotSpan = style.thumbOnly ? style.resolvedStripWidth : widest
-        let end = style.thumbOnly ? style.edgeInset : Float(0.0)
+        let across: Float
+        if style.thumbOnly {
+            across = slotSpan - style.edgeInset - w
+        } else if style.centered {
+            // Centred across its slot for styles such as `KitScrollBarStyle.windows`.
+            across = (widest - w) * 0.5
+        } else {
+            across = widest - w
+        }
         let within = style.horizontal ? h : slotSpan
-        return flowedRect(turnedRect(style, across: slotSpan - end - w, along: 0, thick: w, long: h), within: within)
+        return flowedRect(turnedRect(style, across: across, along: 0, thick: w, long: h), within: within)
+    }
+
+    /// The end arrow buttons' rects in the strip (`Bar::arrow_rects`).
+    private func arrowRectsLocked(stripLen: Float, shows: Bool, style: KitScrollBarStyle) -> (start: MotionRect, end: MotionRect) {
+        guard shows, style.arrow > 0.0 else {
+            return (MotionRect.fromXYWH(0, 0, 0, 0), MotionRect.fromXYWH(0, 0, 0, 0))
+        }
+        let strip = style.resolvedStripWidth
+        let within = style.horizontal ? stripLen : strip
+        let start = flowedRect(turnedRect(style, across: 0, along: 0, thick: strip, long: style.arrow), within: within)
+        let end = flowedRect(turnedRect(style, across: 0, along: stripLen - style.arrow, thick: strip, long: style.arrow), within: within)
+        return (start, end)
+    }
+
+    /// An arrow button's fill and ink for the pointer and press (`Bar::arrow_colors`).
+    private func arrowColorsLocked(_ which: ScrollBarArrowHit, style: KitScrollBarStyle) -> (fill: Color, ink: Color) {
+        guard let a = style.arrows else {
+            return (.transparent, .transparent)
+        }
+        let pressed: Bool
+        switch (which, pressTracker.activePress) {
+        case (.start, .arrow(let toward)?) where toward < 0: pressed = true
+        case (.end, .arrow(let toward)?) where toward > 0: pressed = true
+        default: pressed = false
+        }
+        let hovered = arrowHover == which
+        let fill: Color = pressed ? a.press : (hovered ? a.hover : .transparent)
+        let ink = (pressed || hovered) ? a.inkHover : a.ink
+        return (fill, ink)
+    }
+
+    private func setArrowRectsLocked(stripLen: Float, shows: Bool, style: KitScrollBarStyle, snap: Bool) {
+        let (startRect, endRect) = arrowRectsLocked(stripLen: stripLen, shows: shows, style: style)
+        if snap {
+            liveArrowStart.snap(startRect)
+            liveArrowEnd.snap(endRect)
+        } else {
+            liveArrowStart.set(startRect)
+            liveArrowEnd.set(endRect)
+        }
+    }
+
+    private func setArrowColorsLocked(style: KitScrollBarStyle, snap: Bool) {
+        let (sf, si) = arrowColorsLocked(.start, style: style)
+        let (ef, ei) = arrowColorsLocked(.end, style: style)
+        if snap {
+            liveArrowStartFill.snap(sf)
+            liveArrowStartInk.snap(si)
+            liveArrowEndFill.snap(ef)
+            liveArrowEndInk.snap(ei)
+        } else {
+            liveArrowStartFill.set(sf)
+            liveArrowStartInk.set(si)
+            liveArrowEndFill.set(ef)
+            liveArrowEndInk.set(ei)
+        }
     }
 
     private func currentThumbLenLocked(style: KitScrollBarStyle) -> Float {
@@ -1255,6 +1404,7 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         liveThumb.set(thumbRect(h: h, style: style))
         liveFill.set(wideLocked ? style.thumbHoverColor : style.thumbColor)
         liveTrackFill.set(trackFillColorLocked(style: style))
+        setArrowColorsLocked(style: style, snap: false)
     }
 
     private func syncCompatibilityVisibility(overlay: Bool, shows: Bool, now: Double) {
@@ -1346,9 +1496,11 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         corner = newCorner
         liveFill.snap(wideLocked ? style.thumbHoverColor : style.thumbColor)
         liveTrackFill.snap(trackFillColorLocked(style: style))
+        setArrowColorsLocked(style: style, snap: true)
         let info = trackMetrics(for: lastPos, style: style, corner: newCorner)
         let (top, h) = thumbGeometry(metrics: info.metrics, effectiveLen: info.effectiveLen, shows: info.shows, style: style)
         liveTrack.snap(trackRect(pos: lastPos, len: info.trackLen, shows: info.shows, style: style))
+        setArrowRectsLocked(stripLen: info.shows ? style.stripLength(trackLength: info.effectiveLen) : 0.0, shows: info.shows, style: style, snap: true)
         liveSlot.snap(slotRect(top: top, h: h, trackLen: info.trackLen, style: style))
         liveThumb.snap(thumbRect(h: h, style: style))
     }
@@ -1367,7 +1519,9 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
                 let reachChanged = stepReachLocked(.left)
                 let trackChanged = overTrack
                 overTrack = false
-                if reachChanged || trackChanged {
+                let arrowChanged = arrowHover != .none
+                arrowHover = .none
+                if reachChanged || trackChanged || arrowChanged {
                     widenLocked(style: s)
                 }
             }
@@ -1424,6 +1578,8 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         let barEnd = w + gutter - style.endOffset
         let lo = style.topOffset + style.trackStartInset
         let len = max(0, info.trackLen)
+        let arrow = style.arrow
+        let stripLen = style.stripLength(trackLength: len)
         let rawP = localPoint.map { p in
             let mx = isRTLLocked ? (lastPos.viewport.x - p.x) : p.x
             return style.horizontal ? Vec2(p.y, mx) : Vec2(mx, p.y)
@@ -1436,10 +1592,20 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
             scale: style.scale
         )
         func inStrip(_ across: Float, _ along: Float) -> Bool {
-            across >= (barEnd - trackW) && across <= barEnd && along >= lo && along <= (lo + len)
+            across >= (barEnd - trackW) && across <= barEnd && along >= lo && along <= (lo + stripLen)
+        }
+        func hitArrow(_ p: Vec2) -> ScrollBarArrowHit {
+            guard arrow > 0.0, info.shows, inStrip(p.x, p.y) else { return .none }
+            let local = p.y - lo
+            if local < arrow { return .start }
+            if local > stripLen - arrow { return .end }
+            return .none
         }
         func onThumb(_ p: Vec2) -> Bool {
-            inStrip(p.x, p.y) && (!style.areaReveals || (p.y >= lo + thumbTop && p.y <= lo + thumbTop + thumbH))
+            inStrip(p.x, p.y)
+                && hitArrow(p) == .none
+                && (!(style.areaReveals || arrow > 0.0)
+                    || (p.y >= lo + arrow + thumbTop && p.y <= lo + arrow + thumbTop + thumbH))
         }
         let targeted = style.isTargeted
         let seen = barState.seen(at: lastNow)
@@ -1453,18 +1619,21 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
                 nextNear = p.x >= 0 && p.x <= (w + gutter) && p.y >= 0 && p.y <= hAll
             } else {
                 let revealEdge = max(style.hoverStripWidth, trackW)
-                nextNear = p.x >= (barEnd - revealEdge) && p.x <= barEnd && p.y >= lo && p.y <= (lo + len)
+                nextNear = p.x >= (barEnd - revealEdge) && p.x <= barEnd && p.y >= lo && p.y <= (lo + stripLen)
             }
         } else {
             nextNear = false
         }
+        let nextArrowHover: ScrollBarArrowHit = (nextNear || seen) ? (rawP.map(hitArrow) ?? .none) : .none
         let nextOnThumb = rawP.map(onThumb) ?? false
         let nextOverTrack = info.shows && (nextNear || seen) && (rawP.map { inStrip($0.x, $0.y) } ?? false)
         revealLocked(style: style, now: now) {
             let overChanged = stepReachLocked(.pointed(near: nextNear, onThumb: nextOnThumb))
             let trackChanged = (overTrack != nextOverTrack)
             overTrack = nextOverTrack
-            if overChanged || trackChanged {
+            let arrowChanged = arrowHover != nextArrowHover
+            arrowHover = nextArrowHover
+            if overChanged || trackChanged || arrowChanged {
                 widenLocked(style: style)
             }
         }
@@ -1474,6 +1643,8 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         case grabThumb
         case jump(Float)
         case page(Int32)
+        /// An end arrow button pressed, stepping one line toward `-1` (start) or `1` (end).
+        case arrow(Int32)
     }
 
     @discardableResult
@@ -1482,6 +1653,7 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         windowPoint: Vec2 = .zero,
         trackLength: Float,
         altPressed: Bool,
+        shiftPressed: Bool = false,
         jumpPreference: Bool,
         style: KitScrollBarStyle,
         now: Double = ProcessInfo.processInfo.systemUptime
@@ -1492,6 +1664,7 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
             trackLength: trackLength,
             trackSize: nil,
             altPressed: altPressed,
+            shiftPressed: shiftPressed,
             jumpPreference: jumpPreference,
             style: style,
             now: now
@@ -1505,6 +1678,7 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         trackLength: Float,
         trackSize: Vec2,
         altPressed: Bool,
+        shiftPressed: Bool = false,
         jumpPreference: Bool,
         style: KitScrollBarStyle,
         now: Double = ProcessInfo.processInfo.systemUptime
@@ -1515,11 +1689,22 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
             trackLength: trackLength,
             trackSize: trackSize,
             altPressed: altPressed,
+            shiftPressed: shiftPressed,
             jumpPreference: jumpPreference,
             style: style,
             now: now
         )
         return result
+    }
+
+    /// `trackLength` is the pressed strip's length along the bar; the thumb runs on it less an
+    /// arrow button at each end (`strip_len`). Returns the strip span, the thumb track's length,
+    /// and `along` measured down the thumb track from its start (its right edge right to left).
+    private func thumbTrackAlong(_ along: Float, stripLength: Float, style: KitScrollBarStyle) -> (stripSpan: Float, trackLen: Float, stripAlong: Float, along: Float) {
+        let arrow = style.arrow
+        let stripSpan = max(style.minThumb + 2.0 * arrow, stripLength)
+        let stripAlong = (style.horizontal && isRTLLocked && !style.thumbOnly) ? (stripSpan - along) : along
+        return (stripSpan, stripSpan - 2.0 * arrow, stripAlong, stripAlong - arrow)
     }
 
     private func pointerDownDetail(
@@ -1528,6 +1713,7 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         trackLength: Float,
         trackSize: Vec2?,
         altPressed: Bool,
+        shiftPressed: Bool,
         jumpPreference: Bool,
         style: KitScrollBarStyle,
         now: Double
@@ -1537,8 +1723,8 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         lastStyle = style
         if now > lastNow { lastNow = now }
         let info = trackMetrics(for: lastPos, style: style, corner: corner)
-        let effTrack = max(style.minThumb, trackLength)
-        let logicalAlong = (style.horizontal && isRTLLocked && !style.thumbOnly) ? (effTrack - along) : along
+        let arrow = style.arrow
+        let (stripSpan, effTrack, stripAlong, logicalAlong) = thumbTrackAlong(along, stripLength: trackLength, style: style)
         let (rawStart, rawLen) = ScrollBarMath.thumbAlong(
             info.metrics,
             trackLength: effTrack,
@@ -1547,15 +1733,26 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
             scale: style.scale
         )
         let onThumb = style.thumbOnly || (logicalAlong >= rawStart && logicalAlong <= (rawStart + rawLen))
-        let action = ScrollBarPress.begin(
-            pointerAlongTrack: style.thumbOnly ? rawStart : logicalAlong,
-            thumbStart: rawStart,
-            thumbLength: rawLen,
-            altPressed: altPressed,
-            jumpPreference: jumpPreference,
-            horizontal: style.horizontal,
-            thumbOnly: style.thumbOnly
-        )
+        // Following Chromium (`Scrollbar::MouseDown`), a track press on either axis pages toward
+        // itself (90% of the visible viewport below `trackOffset`'s top), or jumps there under
+        // `systemScrollerJumps` / the platform jump modifier (Shift on Windows and
+        // `KitScrollBarStyle.windows`, Option/Alt elsewhere).
+        let jumpModifier = style.jumpsWithShift ? shiftPressed : altPressed
+        let action: ScrollBarPress
+        if !style.thumbOnly && arrow > 0.0 && stripAlong < arrow {
+            action = .arrow(toward: -1)
+        } else if !style.thumbOnly && arrow > 0.0 && stripAlong > stripSpan - arrow {
+            action = .arrow(toward: 1)
+        } else {
+            action = ScrollBarPress.begin(
+                pointerAlongTrack: style.thumbOnly ? rawStart : logicalAlong,
+                thumbStart: rawStart,
+                thumbLength: rawLen,
+                jumpModifier: jumpModifier,
+                jumpPreference: jumpPreference,
+                thumbOnly: style.thumbOnly
+            )
+        }
         pressTracker.pointerDown(action, at: windowPoint)
         if style.thumbOnly {
             thumbDragOriginStart = rawStart
@@ -1567,15 +1764,31 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         holdLocked(style: style)
         widenLocked(style: style)
         syncCompatibilityVisibility(overlay: style.resolvedOverlay(), shows: info.shows, now: lastNow)
-        if case .pages(let toward) = action {
+        switch action {
+        case .pages(let toward):
             return (action, .page(toward))
+        case .arrow(let toward):
+            return (action, .arrow(toward))
+        case .thumb(let grab):
+            // Seed the row-pitch bookkeeping with the linear target the press holds.
+            let start = (style.thumbOnly ? rawStart : logicalAlong - grab).clamped(to: 0...max(0, effTrack - rawLen))
+            let to = ScrollBarMath.offsetAlong(
+                thumbStart: start,
+                trackLength: effTrack,
+                thumbLength: rawLen,
+                maxScroll: lastMetrics.maxScroll,
+                currentOffset: lastMetrics.offset
+            )
+            thumbPrevTo = to
+            thumbCurTo = to
+            thumbPrevAt = lastNow
+            thumbCurAt = lastNow
+            if !onThumb {
+                let nextOffset = applyThumbDragLocked(along: logicalAlong, trackLen: effTrack, style: style, steer: false) ?? lastMetrics.offset
+                return (action, .jump(nextOffset))
+            }
+            return (action, .grabThumb)
         }
-        if !onThumb {
-            let resolvedSize = trackSize ?? Vec2(liveTrack.get().width, liveTrack.get().height)
-            let nextOffset = applyThumbDragLocked(along: logicalAlong, trackSize: resolvedSize, style: style)
-            return (action, .jump(nextOffset))
-        }
-        return (action, .grabThumb)
     }
 
     public func drag(
@@ -1594,7 +1807,18 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         return Vec2(r.width, r.height)
     }
 
+    /// The offset a held track page moves to next, while the thumb has not yet reached the pointer.
     public func pageTargetOffset(
+        along: Float,
+        trackLength: Float,
+        style: KitScrollBarStyle
+    ) -> Float? {
+        repeatPage(along: along, trackLength: trackLength, style: style)
+    }
+
+    /// The next held track page, while the thumb has not yet reached the pointer (`Phase::Move`
+    /// with `BarPress::Pages` under `Tx::drag_repeat`).
+    public func repeatPage(
         along: Float,
         trackLength: Float,
         style: KitScrollBarStyle
@@ -1605,26 +1829,76 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
             return nil
         }
         let info = trackMetrics(for: lastPos, style: style, corner: corner)
+        let (_, effTrack, _, y) = thumbTrackAlong(along, stripLength: trackLength, style: style)
         let (currentStart, currentLen) = ScrollBarMath.thumbAlong(
             info.metrics,
-            trackLength: max(style.minThumb, trackLength),
+            trackLength: effTrack,
             minThumb: style.minThumb,
             devicePixels: style.devicePixels,
             scale: style.scale
         )
         let stillNeedsPage = dir > 0
-            ? (along >= currentStart + currentLen)
-            : (along <= currentStart)
+            ? (y > currentStart + currentLen)
+            : (y < currentStart)
         guard stillNeedsPage else {
             return nil
         }
-        let step = max(1.0, lastMetrics.viewport * 0.9)
-        let nextOffset = (lastMetrics.offset + Float(dir) * step).clamped(to: 0...lastMetrics.maxScroll)
+        return pageLocked(toward: dir, style: style)
+    }
+
+    /// The offset a track page toward `toward` lands on (`scroll_page`).
+    public func pageOffset(toward: Int32, style: KitScrollBarStyle) -> Float? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pageLocked(toward: toward, style: style)
+    }
+
+    private func pageLocked(toward: Int32, style: KitScrollBarStyle) -> Float? {
+        let step = ScrollBarMath.trackPageStep(viewport: lastMetrics.viewport, style: style)
+        let nextOffset = (lastMetrics.offset + Float(toward) * step).clamped(to: 0...lastMetrics.maxScroll)
         if abs(nextOffset - lastMetrics.offset) < 1e-4 {
             return nil
         }
         lastMetrics.offset = nextOffset
         return nextOffset
+    }
+
+    /// The offset an arrow press toward `toward` steps to, `ScrollBarMetrics.arrowStep` points
+    /// along the bar (`scroll_step`).
+    public func arrowStep(toward: Int32, style: KitScrollBarStyle) -> Float? {
+        lock.lock()
+        defer { lock.unlock() }
+        return arrowStepLocked(toward: toward)
+    }
+
+    private func arrowStepLocked(toward: Int32) -> Float? {
+        let nextOffset = (lastMetrics.offset + ScrollBarMetrics.arrowStep * Float(toward)).clamped(to: 0...lastMetrics.maxScroll)
+        if abs(nextOffset - lastMetrics.offset) < 1e-4 {
+            return nil
+        }
+        lastMetrics.offset = nextOffset
+        return nextOffset
+    }
+
+    /// The next held arrow step, while the pointer stays over the pressed arrow button
+    /// (`Phase::Move` with `BarPress::Arrow` under `Tx::drag_repeat`, `on_arrow`).
+    public func repeatArrow(local: Vec2, trackSize: Vec2, style: KitScrollBarStyle) -> Float? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .arrow(let toward) = pressTracker.activePress, style.arrow > 0.0 else {
+            return nil
+        }
+        let arrow = style.arrow
+        let stripSpan = style.horizontal ? trackSize.x : trackSize.y
+        let rawAlong = style.horizontal ? local.x : local.y
+        let along = (style.horizontal && isRTLLocked) ? (stripSpan - rawAlong) : rawAlong
+        let across = style.horizontal ? local.y : local.x
+        let onArrow = across >= 0.0 && across <= style.resolvedStripWidth
+            && (toward < 0 ? (along >= 0.0 && along < arrow) : (along >= stripSpan - arrow && along <= stripSpan))
+        guard onArrow else {
+            return nil
+        }
+        return arrowStepLocked(toward: toward)
     }
 
     public func dragIfThumb(
@@ -1636,14 +1910,18 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         _ = pressTracker.dragMoved(to: windowPoint)
-        if case .pages = pressTracker.activePress {
+        guard case .thumb = pressTracker.activePress else {
             return nil
         }
         let resolvedSize = (trackSize.x > 0 && trackSize.y > 0)
             ? trackSize
             : Vec2(liveTrack.get().width, liveTrack.get().height)
-        let effTrack = max(style.minThumb, style.horizontal ? resolvedSize.x : resolvedSize.y)
-        var effectiveAlong = (style.horizontal && isRTLLocked && !style.thumbOnly) ? (effTrack - along) : along
+        let (_, effTrack, _, logicalAlong) = thumbTrackAlong(
+            along,
+            stripLength: style.horizontal ? resolvedSize.x : resolvedSize.y,
+            style: style
+        )
+        var effectiveAlong = logicalAlong
         if style.thumbOnly {
             guard let originStart = thumbDragOriginStart, let originW = thumbDragOriginWindow else {
                 return nil
@@ -1656,12 +1934,14 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
             }
             effectiveAlong = originStart + rawDelta
         }
-        return applyThumbDragLocked(along: effectiveAlong, trackSize: resolvedSize, style: style)
+        return applyThumbDragLocked(along: effectiveAlong, trackLen: effTrack, style: style, steer: true)
     }
 
-    private func applyThumbDragLocked(along: Float, trackSize: Vec2, style: KitScrollBarStyle) -> Float {
-        let rawSpan = style.horizontal ? trackSize.x : trackSize.y
-        let effectiveLen = max(style.minThumb, rawSpan)
+    /// Moves the thumb's linear target to `along` down a thumb track `trackLen` long and returns
+    /// the offset to scroll to, steered by `rowPitch` on a drag (`steer`), or `nil` when a pitched
+    /// drag has not moved along the scroll axis.
+    private func applyThumbDragLocked(along: Float, trackLen: Float, style: KitScrollBarStyle, steer: Bool) -> Float? {
+        let effectiveLen = max(style.minThumb, trackLen)
         let info = trackMetrics(for: lastPos, style: style, corner: corner)
         let (_, thumbLen) = ScrollBarMath.thumbAlong(
             info.metrics,
@@ -1678,17 +1958,47 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         }
         let maxScroll = lastMetrics.maxScroll
         let clampedStart = (along - grab).clamped(to: 0...max(0, effectiveLen - thumbLen))
-        let nextOffset = ScrollBarMath.offsetAlong(
+        let to = ScrollBarMath.offsetAlong(
             thumbStart: clampedStart,
             trackLength: effectiveLen,
             thumbLength: thumbLen,
             maxScroll: maxScroll,
             currentOffset: lastMetrics.offset
         )
+        let pitched = steer && style.rowPitch > 0.0
+        let nextOffset: Float
+        if !pitched {
+            thumbPrevTo = to
+            thumbPrevAt = lastNow
+            thumbCurTo = to
+            thumbCurAt = lastNow
+            nextOffset = to
+        } else if abs(to - thumbCurTo) > 1e-6 {
+            if lastNow > thumbCurAt {
+                thumbPrevTo = thumbCurTo
+                thumbPrevAt = thumbCurAt
+                thumbCurAt = lastNow
+            }
+            thumbCurTo = to
+            let shown = style.horizontal ? lastPos.offset.x : lastPos.offset.y
+            nextOffset = ScrollBarMath.steerDrag(
+                shown: shown,
+                to: to,
+                lastTo: thumbPrevTo,
+                dt: lastNow - thumbPrevAt,
+                max: maxScroll,
+                pitch: style.rowPitch
+            )
+        } else {
+            return nil
+        }
         lastMetrics.offset = nextOffset
-        let (pillStart, pillLen) = style.pillExtent(start: clampedStart, length: thumbLen)
-        liveSlot.snap(slotRect(top: pillStart, h: pillLen, trackLen: effectiveLen, style: style))
-        liveThumb.snap(thumbRect(h: pillLen, style: style))
+        if !pitched {
+            // A steered drag leaves the thumb to follow the offset it lands on.
+            let (pillStart, pillLen) = style.pillExtent(start: clampedStart, length: thumbLen)
+            liveSlot.snap(slotRect(top: pillStart, h: pillLen, trackLen: effectiveLen, style: style))
+            liveThumb.snap(thumbRect(h: pillLen, style: style))
+        }
         return nextOffset
     }
 
@@ -1734,6 +2044,7 @@ public final class ScrollBarLiveSlot: @unchecked Sendable {
         let axisScrolled = w.scrolled && (wasUninit || abs(prevOffset - curOffset) > 0.01)
 
         liveTrack.set(trackRect(pos: at, len: info.trackLen, shows: info.shows, style: style))
+        setArrowRectsLocked(stripLen: info.shows ? style.stripLength(trackLength: info.effectiveLen) : 0.0, shows: info.shows, style: style, snap: false)
         let (top, h) = thumbGeometry(metrics: info.metrics, effectiveLen: info.effectiveLen, shows: info.shows, style: style)
 
         let prevVp = style.horizontal ? prevAt.viewport.x : prevAt.viewport.y
@@ -2009,7 +2320,7 @@ private func buildScrollBarTrack<State>(
 ) -> El<State> {
     let thumb: El<State> = el()
         .key(style.thumbKey)
-        .rounded(style.widestThumb * 0.5)
+        .rounded(style.resolvedThumbRadius)
         .bg(style.thumbColor)
         .absolute(x: 0, y: 0)
         .liveRect(slot.liveThumb.smooth(style.tintSpring))
@@ -2044,25 +2355,28 @@ private func buildScrollBarTrack<State>(
                     trackLength: trackSpan,
                     trackSize: trackDims,
                     altPressed: press.mods.alt,
+                    shiftPressed: press.mods.shift,
                     jumpPreference: jumps,
                     style: style,
                     now: tx.clock
                 )
                 switch result {
                 case .page(let toward):
-                    let step = max(1.0, slot.lastMetrics.viewport * 0.9)
-                    let targetOffset = (slot.lastMetrics.offset + Float(toward) * step).clamped(to: 0...slot.lastMetrics.maxScroll)
-                    if let pageOffset = slot.pageTargetOffset(along: along, trackLength: trackSpan, style: style) {
+                    if let page = slot.pageOffset(toward: toward, style: style) {
                         tx.scrollTo(
                             targetBox.path,
-                            offset: scrollTargetOffset(slot: slot, axisValue: pageOffset),
-                            animated: true
+                            offset: scrollTargetOffset(slot: slot, axisValue: page),
+                            animated: false
                         )
-                    } else if abs(targetOffset - slot.lastMetrics.offset) >= 1e-4 {
+                    }
+                    tx.dragRepeatAfter(ScrollBarMetrics.pageDelay)
+                    tx.liveOnly()
+                case .arrow(let toward):
+                    if let step = slot.arrowStep(toward: toward, style: style) {
                         tx.scrollTo(
                             targetBox.path,
-                            offset: scrollTargetOffset(slot: slot, axisValue: targetOffset),
-                            animated: true
+                            offset: scrollTargetOffset(slot: slot, axisValue: step),
+                            animated: false
                         )
                     }
                     tx.dragRepeatAfter(ScrollBarMetrics.pageDelay)
@@ -2089,13 +2403,29 @@ private func buildScrollBarTrack<State>(
                         style.minThumb,
                         style.horizontal ? trackDims.x : trackDims.y
                     )
-                    if let nextPage = slot.pageTargetOffset(along: along, trackLength: trackSpan, style: style) {
-                        tx.scrollTo(
-                            targetBox.path,
-                            offset: scrollTargetOffset(slot: slot, axisValue: nextPage),
-                            animated: true
-                        )
+                    // Paging and line stepping go on while held: pages until the thumb reaches the
+                    // pointer, steps while the pointer stays over the arrow button.
+                    switch slot.pressTracker.activePress {
+                    case .pages?:
                         tx.dragRepeatAfter(ScrollBarMetrics.pageInterval)
+                        if let nextPage = slot.repeatPage(along: along, trackLength: trackSpan, style: style) {
+                            tx.scrollTo(
+                                targetBox.path,
+                                offset: scrollTargetOffset(slot: slot, axisValue: nextPage),
+                                animated: false
+                            )
+                        }
+                    case .arrow?:
+                        tx.dragRepeatAfter(ScrollBarMetrics.pageInterval)
+                        if let nextStep = slot.repeatArrow(local: d.local, trackSize: trackDims, style: style) {
+                            tx.scrollTo(
+                                targetBox.path,
+                                offset: scrollTargetOffset(slot: slot, axisValue: nextStep),
+                                animated: false
+                            )
+                        }
+                    case .thumb?, nil:
+                        break
                     }
                 } else if let nextOffset = slot.dragIfThumb(along: along, windowPoint: d.window, trackSize: trackDims, style: style) {
                     tx.scrollTo(
@@ -2128,6 +2458,28 @@ private func buildScrollBarTrack<State>(
     }
     if let trackBorderColor = style.trackBorderColor {
         baseTrack = baseTrack.border(1.0, trackBorderColor)
+    }
+    if style.arrow > 0.0 {
+        let (startIcon, endIcon) = style.horizontal
+            ? (ScrollBarArrowIcons.left, ScrollBarArrowIcons.right)
+            : (ScrollBarArrowIcons.up, ScrollBarArrowIcons.down)
+        var start: El<State> = icon(startIcon, size: style.arrow)
+            .key("arrow-start")
+            .absolute(x: 0, y: 0)
+            .liveRect(slot.liveArrowStart.binding)
+            .liveFill(slot.liveArrowStartFill.smooth(style.tintSpring))
+            .liveTextColor(slot.liveArrowStartInk.smooth(style.tintSpring))
+        var end: El<State> = icon(endIcon, size: style.arrow)
+            .key("arrow-end")
+            .absolute(x: 0, y: 0)
+            .liveRect(slot.liveArrowEnd.binding)
+            .liveFill(slot.liveArrowEndFill.smooth(style.tintSpring))
+            .liveTextColor(slot.liveArrowEndInk.smooth(style.tintSpring))
+        if style.horizontal {
+            start = start.mirrorInRtl()
+            end = end.mirrorInRtl()
+        }
+        baseTrack = baseTrack.child(start).child(end)
     }
 
     return (style.thumbOnly ? baseTrack : attachDragHandlers(baseTrack))
