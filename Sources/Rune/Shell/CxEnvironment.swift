@@ -205,6 +205,9 @@ struct CxEnvironmentState {
     var reducedMotionOverride: Bool? = nil
     var timeScale: Float = 1.0
     var zoom: Float = 1.0
+    /// `Cx.windowSize` (`CxCore::window_size`, `61151c174`): set by the runtime and by a nested stage; `nil` reads
+    /// the window's own view-point size.
+    var windowSize: Vec2? = nil
     var caret: (keyPath: String, rect: [Float])? = nil
     var selectionRects: [[Float]] = []
     var fieldSelectionRects: [String: [[Float]]] = [:]

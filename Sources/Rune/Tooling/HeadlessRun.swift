@@ -205,6 +205,12 @@ public enum HeadlessScriptEvent: Sendable, Equatable {
     case fileDrop(FileDropPhase)
     case awaitKey(key: String, waitS: Double)
     case mark(String)
+    /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
+    /// script window to the open window keyed `KEY` (`ScriptEvent::Window`, `d4cf8549d`).
+    case window(String)
+    /// `{"focus_key": "KEY", "ring": true}`: focus the element keyed `KEY` (as `Tx.focus`), showing
+    /// its focus ring when `ring` (defaults to `true`) (`ScriptEvent::FocusKey`, `da870c76f`).
+    case focusKey(key: String, ring: Bool)
 }
 
 /// Process-level CLI introspection (`rune::extra_args`, `rune::is_headless`).

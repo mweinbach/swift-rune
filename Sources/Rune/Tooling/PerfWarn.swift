@@ -526,7 +526,9 @@ public enum PerfLaunch {
 
     /// How long this process has been running according to the OS (`perf_warn::launch::process_age`).
     public static func processAge() -> TimeInterval? {
-        #if os(macOS)
+        #if os(Linux) || os(Windows)
+        return systemProcessAge() // d47072718 (Linux sub-ms), Windows GetProcessTimes: ProcessAge.swift
+        #elseif os(macOS)
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.size

@@ -207,6 +207,7 @@ extension Runtime {
         globalOnKey newOnKey: KeyHandlerFn?? = nil,
         onKeyCapture newOnKeyCapture: KeyHandlerFn?? = nil,
         poll newPoll: PollFn?? = nil,
+        setup newSetup: ((Waker) -> Void)?? = nil,
         options: HotSwapOptions = HotSwapOptions(),
         at now: Double? = nil
     ) {
@@ -234,6 +235,9 @@ extension Runtime {
         if let newPoll {
             self.poll = newPoll
         }
+        if let newSetup {
+            self.hotSetup = newSetup
+        }
 
         // Always flush caches that could retain stale El<State> or closures from a previous dylib.
         if options.reset.contains(.memos) || newView != nil {
@@ -255,6 +259,8 @@ extension Runtime {
         }
 
         applyHotResetMask(options.reset)
+        // A live edit re-runs `setup` before the patched view recommits (`fde24b224`).
+        rerunHotSetup(at: t)
 
         // Successful swap clears any prior failed build overlay.
         if case .failed = hotOverlayStatus {

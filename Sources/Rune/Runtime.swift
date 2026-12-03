@@ -630,9 +630,16 @@ public final class Runtime<State> {
         return (imagePacker.insert(entry), entry.pixelSize)
     }
 
-    public var state: State
+    public var state: State {
+        // `b7c08e2ae`: a write publishes to every window sharing this state (`SharedState.publish`).
+        didSet { if sharedStateLink != nil { sharedStateDidChange() } }
+    }
+    /// This window's `SharedStatePeer<State>` when it shares its state with other windows.
+    internal var sharedStateLink: AnyObject? = nil
     public var view: ViewFn
     public var globalOnKey: KeyHandlerFn?
+    /// Opt-in per-window panic recovery (`runtime/panic_recovery.rs`; see `PanicRecovery.swift`).
+    internal let panicRecovery = PanicRecoveryStore<State>()
 
     public var viewport: Vec2 {
         didSet {
@@ -1332,6 +1339,8 @@ public final class Runtime<State> {
     internal var pendingTxFocusKey: String? = nil
     /// `Tx.focusWhenShown` asked since the last commit: the key and whether its ring shows.
     internal var pendingFocusWhenShown: (key: String, ring: Bool)? = nil
+    /// `sceneHover`/`sceneFocus` waiting for the first built tree (`FrameState::scene_setup`, `da870c76f`).
+    internal var pendingSceneSetup: SceneSetup? = nil
     /// `Tx::focus_when_shown` still waiting for its element (`Runtime::focus_owed`): the key and
     /// whether its ring shows. Dropped by the user's own key or press, or by another focus ask.
     internal var focusOwed: (key: String, ring: Bool)? = nil
@@ -1844,9 +1853,13 @@ public final class Runtime<State> {
     internal var virtualSelectionSources: [String: VirtualSelectionSource] = [:]
     internal var lastViewMemoEnvHash: UInt64 = MemoScope.currentEnvironmentHash()
     internal var lastViewOnlyMemoIds: Set<String> = []
+    /// Whether the last view (or a memo it reused) read `Cx.windowSize` (`61151c174`).
+    internal var lastViewWindowSizeRead: Bool = false
     private var spareMotionSpecs: [NodeSpec] = []
     internal var hotOverlayStatus: HotOverlayStatus = .idle
     internal var hotOverlayRevision: UInt64 = 0
+    /// `AppSpec.setup`, re-run on each hot swap (`RuntimeHooks::setup`, `fde24b224`).
+    internal var hotSetup: ((Waker) -> Void)? = nil
     internal var hotOverlayDismissed: Bool = false
     internal var hotOverlayRetryHandler: (() -> Void)? = nil
     internal var hotContentViewSetter: ((@escaping ViewFn) -> Void)? = nil
@@ -2835,6 +2848,7 @@ public final class Runtime<State> {
         splitStep: (catchUpAnimNow: Double, dt: Double)? = nil,
         skipFramePoll: Bool = false
     ) -> (frameOut: FrameOutput, animNow: Double) {
+        if sharedStateLink != nil { syncSharedStateRevision() }
         // Clear the wake before poll, input, or layout can sample a published value.
         // Any subsequent publication remains pending for the next frame.
         let liveWoke = liveLane.take()
@@ -2982,6 +2996,12 @@ public final class Runtime<State> {
         }
         lastFrameOutput = frameOut
 
+        // `finish_scene_setup` (`da870c76f`): `sceneHover`/`sceneFocus` land once the tree is built.
+        if pendingSceneSetup != nil, let applied = finishSceneSetup(at: now, frameOut: frameOut, animNow: animNow, paint: { out, t in
+            _ = self.buildRefScene(frameOut: out, now: t)
+        }) {
+            return applied
+        }
         return (frameOut, animNow)
     }
 
@@ -3015,7 +3035,7 @@ public final class Runtime<State> {
             }
             guard let rect = rectForRead(key: selector, nodes: source, index: index) else { return nil }
             return MotionRect.fromXYWH(rect[0], rect[1], rect[2], rect[3])
-        }, selection: { [self] in computeSelectionBoxes(in: nodes) })
+        }, selection: { [self] in computeSelectionBoxes(in: nodes) }).withWindowSize(cxWindowSize())
     }
 
     internal func flushPendingCommitIfNeeded(at now: Double, routed: Bool = true) {
@@ -3182,7 +3202,7 @@ public final class Runtime<State> {
             checkingLiveOnly = (liveCheck != nil)
             defer { checkingLiveOnly = false }
             var didRunView = false
-            MemoSnapshot.enter {
+            MemoSnapshot.enter { guardViewPanics(at: now) {
                 // A zoom or memo geometry change can request one fresh measurement. Finish the
                 // previous pass before retrying so its layout and apply frames leave the stack.
                 for settlePass in 0...1 {
@@ -3199,7 +3219,7 @@ public final class Runtime<State> {
                     )
                     if result == .applied { break }
                 }
-            }
+            } }
             if didRunView {
                 memo.keepSince(sincePass)
             }
@@ -3425,6 +3445,7 @@ public final class Runtime<State> {
         cx.envState.anchorPlacements = cxSettings.lastCommittedAnchorPlacements
         cx.envState.theme = cxSettings.theme
         cx.envState.zoom = 1.0
+        cx.envState.windowSize = cxWindowSize()
         cx.envState.caret = focusedCaret
         cx.envState.selectionRects = computeSelectionBoxes(in: memoNodes)
         let envHash = MemoScope.environmentHash(
@@ -3475,6 +3496,7 @@ public final class Runtime<State> {
             }
         }
         lastViewOnlyMemoIds = viewTouchedBox.ids
+        lastViewWindowSizeRead = collector.windowSizeRead || viewTouchedBox.windowSizeRead
         cxSettings.viewDefaults = cx.envState.defaults
         viewTabIntoView = cx.tabIntoViewEnabled
         viewFocusIntoPopovers = cx.focusIntoPopoversEnabled
@@ -5468,6 +5490,7 @@ public final class Runtime<State> {
         )
         cachedResizeBuild?.memoEnvHash = lastViewMemoEnvHash
         cachedResizeBuild?.viewOnlyMemoIds = lastViewOnlyMemoIds
+        cachedResizeBuild?.noteWindowSize(cxWindowSize(), read: lastViewWindowSizeRead)
         cachedResizeBuild?.virtualRowCache = pass.virtualExpansion.builtVirtualRows
         stateUnchangedSinceBuild = true
         pendingResizeRelayout = false
@@ -16619,6 +16642,7 @@ public final class Runtime<State> {
         runPicks: Bool = true,
         countAsInput: Bool = true
     ) {
+        if interceptPanicTx(tx, at: now) { return }
         claimPreparedText(from: tx)
         if tx.fileDropClaimedMark { fileDragSession.lastDropClaimed = true }
         if countAsInput { inputHandlerRuns &+= 1 }
@@ -16690,6 +16714,9 @@ public final class Runtime<State> {
                     requestFileDialog(req, at: now)
                 }
             }
+        }
+        if let requests = tx.runtimeActions[Tx.sharedWindowRequestsKey] {
+            applySharedWindowRequests(requests)
         }
         if let rewind = tx.runtimeActions["rewindRecorder"] as? RewindRecorder {
             rewindRecorder = rewind
@@ -17097,9 +17124,10 @@ public final class Runtime<State> {
     public func runPoll(at now: Double) -> Bool {
         RuntimeIdScope.$current.withValue(runtimeId) {
             guard let pollFn = poll else { return false }
+            if panicRecovery.isPanicked { return false }
             var tx = makeTx(at: now)
             tx.isInputWaiting = queuedInputWaiting
-            let changed: Bool = PerfWarn.Stall.timed("poll") {
+            let changed: Bool = withPanicScope { PerfWarn.Stall.timed("poll") {
                 if let scope = turnScope {
                     var res = false
                     scope(&state) { s in
@@ -17109,7 +17137,8 @@ public final class Runtime<State> {
                 } else {
                     return pollFn(&state, now, &tx)
                 }
-            }
+            } }
+            if absorbPanic(&tx, phase: .poll, at: now) { return false }
             _ = perfWatch.idle.polled(changed)
             let shouldDirty = changed || tx.isForceCommitRequested
             // frame.rs:530-533: `POLL` (and the meter's poll) only when the poll said it changed
@@ -17128,11 +17157,14 @@ public final class Runtime<State> {
             suppressSelectionEffectsFromHoverCommit = false
             let t = now ?? currentTime
             var tx = makeTx(at: t)
+            withPanicScope {
             if let scope = turnScope {
                 scope(&state) { s in body(&s, &tx) }
             } else {
                 body(&state, &tx)
             }
+            }
+            if absorbPanic(&tx, phase: .update, at: t) { return }
             applyTx(tx, at: t, markDirtyIfNotLiveOnly: true, why: CommitWhy.dirty)
         }
     }
@@ -17165,14 +17197,16 @@ public final class Runtime<State> {
             suppressSelectionEffectsFromHoverCommit = false
             let t = now ?? currentTime
             var tx = makeTx(at: t)
-            let changed: Bool
+            let changed: Bool = withPanicScope {
             if let scope = turnScope {
                 var res = false
                 scope(&state) { s in res = body(&s, &tx) }
-                changed = res
+                return res
             } else {
-                changed = body(&state, &tx)
+                return body(&state, &tx)
             }
+            }
+            if absorbPanic(&tx, phase: .update, at: t) { return (true, nil) }
             let hadFocusBeforeUpdate = (focusedPath != nil || focusedKey != nil)
             let prevNeedsCommit = needsCommit
             let survivedMinimize: UInt64?
