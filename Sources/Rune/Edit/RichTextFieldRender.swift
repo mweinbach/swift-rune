@@ -89,6 +89,13 @@ internal enum RichTextFieldRender {
             if run?.block != block { flushRun() }
             if block == .code || block == .quote {
                 run = (block, run?.top ?? top, bottom)
+            } else if block == .rule {
+                // A horizontal rule: a hairline across the box at the line's vertical middle
+                // (`emit_block_decorations`, upstream `3a146c000`).
+                let ruleH = scaleVec.y == 1 ? max(1, pxScale.rounded()) : max(scaleVec.y, sy)
+                let midY = (top + bottom) * 0.5 - ruleH * 0.5
+                rect(SIMD4(originX, scaleVec.y == 1 ? midY.rounded() : midY, boxWidth, ruleH),
+                     ruleH * 0.5, richStyle.quoteBar)
             }
 
             guard para != previousPara else { continue }
