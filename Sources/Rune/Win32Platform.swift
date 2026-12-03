@@ -205,6 +205,8 @@ final class Win32Keyboard {
     private var lastMods = Mods.none
 
     // Windows scan codes describe switch positions across keyboard layouts.
+    static func physicalKey(scan: UInt32) -> PhysicalKeyCode? { positions[scan] }
+
     private static let positions: [UInt32: PhysicalKeyCode] = [
         0x01: .escape, 0x02: .digit1, 0x03: .digit2, 0x04: .digit3, 0x05: .digit4,
         0x06: .digit5, 0x07: .digit6, 0x08: .digit7, 0x09: .digit8, 0x0a: .digit9,
@@ -420,6 +422,15 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
          limits: ((Float, Float), (Float, Float)?)) throws {
         let frame = DesktopWindowFrame(limits: limits)
         windowFrame = frame
+        // Standard OS-decorated windows get a Win32 menu bar; custom-titlebar and borderless
+        // windows keep it unattached so Rune's custom chrome is not clobbered. It attaches while
+        // the window is still hidden and before centering adjusts for the taller non-client
+        // area, so the first frame appears centred with no jump (5edfbe9aa).
+        let menus = WindowsMenu(window: window, shared: app.sharedHandle.shared, attached: Win32MenuBar.shouldAttach(
+            customTitlebar: app.customTitlebar != nil,
+            borderless: app.windowOptionsValue.borderless || app.chromeStyle.borderless))
+        menus.synchronize()
+        self.menus = menus
         if WindowPlacementPolicy.shouldCenterOnCreate(
             centered: app.creationPlacement == .centered,
             optionsPosition: app.windowOptionsValue.position,
@@ -440,7 +451,6 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         canRecoverOnCPU = cpuBoot != nil
         self.shared = app.sharedHandle.shared
         self.shortcuts = ShortcutGuard.attach(shared: app.sharedHandle.shared, wake: runtime.waker, headless: false)
-        self.menus = WindowsMenu(window: window, shared: app.sharedHandle.shared, title: app.title)
         self.popups = WindowsPopup(window: window, runtime: runtime)
         self.app = app
         self.windowHooks = WindowHooks(
