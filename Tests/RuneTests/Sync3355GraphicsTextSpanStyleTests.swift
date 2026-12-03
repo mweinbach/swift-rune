@@ -158,6 +158,9 @@ struct Sync3355GraphicsTextSpanStyleTests {
         ])
         let featured: El<Int> = text("123").fontFeatures([FontFeature("tnum")])
         #expect(featured.textStyle.isTabularNums)
+        // `font(_:)` after span builders keeps them (order-independent, as upstream's TextCold).
+        let refonted: El<Int> = text("ab").spanFeature(0..<2, "tnum").font(TextStyle(size: 20))
+        #expect(refonted.textStyle.spanStyles == [SpanStyle(0, 2).feature("tnum")] && refonted.textStyle.size == 20)
     }
 
     @Test("HTML export writes per-span font-family and font-feature-settings (css.rs)")
@@ -290,7 +293,7 @@ struct Sync3355GraphicsTextSpanStyleTests {
     // MARK: - Shaping (`layout/shape_styles.rs`, `measure.rs::measure_styled`)
 
     @Test("segments split styled ranges at script runs and layout span edges")
-    func shapeSegments() {
+    func shapeSegments() throws {
         let text = "ab שלום cd"
         let hebr = 3..<11
         let segs = ShapeStyles.segments(
@@ -299,7 +302,7 @@ struct Sync3355GraphicsTextSpanStyleTests {
             scriptRuns: [(hebr, ScriptTag("Hebr"))],
             extraCuts: [1]
         )
-        #expect(segs.map(\.range) == [0..<1, 1..<3, 3..<5, 5..<11])
+        try #require(segs.map(\.range) == [0..<1, 1..<3, 3..<5, 5..<11])
         #expect(segs[0].features == [FontFeature("tnum")] && segs[0].script == nil)
         #expect(segs[2].features == [FontFeature("tnum")] && segs[2].script == ScriptTag("Hebr"))
         #expect(segs[3].features.isEmpty && segs[3].script == ScriptTag("Hebr"))
@@ -318,6 +321,8 @@ struct Sync3355GraphicsTextSpanStyleTests {
         #expect(tnum > plain + 2, "tnum must widen '11111111': plain=\(plain), tnum=\(tnum)")
 
         let thin = "iiiiii"
+        // A default text system uses Inter for both slots; give the mono slot its bundled face.
+        ts.setFamilies(sans: DefaultFonts.sansFamily, mono: DefaultFonts.monoFamily)
         let sans = ts.measure(thin, style: base, maxWidth: nil, pixelScale: 1).x
         let monoSpan = ts.measure(thin, style: base.spanStyle(SpanStyle(0, thin.utf8.count).family(.mono)), maxWidth: nil, pixelScale: 1).x
         #expect(monoSpan > sans + 5, "mono span family must widen 'iiiiii': sans=\(sans), mono=\(monoSpan)")

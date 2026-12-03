@@ -51,14 +51,9 @@ enum ShapeStyles {
             let style = (fi < flat.count && flat[fi].start <= a && b <= flat[fi].end) ? flat[fi] : nil
             let script = (ri < runs.count && runs[ri].range.lowerBound <= a && b <= runs[ri].range.upperBound) ? runs[ri].tag : nil
             guard style != nil || script != nil else { continue }
-            let seg = ResolvedSpanSegment(range: a..<b, family: style?.spanFamily, features: style?.spanFeatures ?? [], script: script)
-            if var last = out.last, last.range.upperBound == a, last.family == seg.family,
-               last.features == seg.features, last.script == seg.script {
-                last.range = last.range.lowerBound..<b
-                out[out.count - 1] = last
-            } else {
-                out.append(seg)
-            }
+            // Not coalesced: every cut (including layout span edges) keeps its own segment so each
+            // span's weight/italic/size/mono resolves separately.
+            out.append(ResolvedSpanSegment(range: a..<b, family: style?.spanFamily, features: style?.spanFeatures ?? [], script: script))
         }
         return out
     }
