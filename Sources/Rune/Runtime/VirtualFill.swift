@@ -186,6 +186,8 @@ internal struct RuntimeVirtualListState: Sendable {
     var padTop: Float = 0
     var padBottom: Float = 0
     var gap: Float = 0
+    /// Horizontal / 2D-grid windowing (`VirtualList::{horizontal, grid_cols}`, Runtime/VirtualAxis.swift).
+    var axis = VirtualListAxisState()
 
     /// The rows' extent, their padding included, for rows totalling `total` (`VirtualList::extent`).
     func extent(total: Float) -> Float {
