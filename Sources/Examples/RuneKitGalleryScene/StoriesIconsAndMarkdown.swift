@@ -206,6 +206,59 @@ func fileTreeLazyBranches(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState
     return col().gap(8).child(panel).child(iconLabel(k, status))
 }
 
+/// A file tree with tri-state checkboxes using `Tree.checkboxes`: folders show checked,
+/// unchecked or indeterminate from their descendant files, and Space toggles the focused row
+/// (upstream db1c0bc2b).
+func fileTreeCheckboxes(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let tree = Tree<GalleryState, FileNode<EmptyFileData>>(\.checkboxFiles, label: { $0.label() })
+        .row { n, r in TreeRowItem<GalleryState>.file(n, row: r) }
+        .checkboxes(
+            get: { st, id in
+                if !st.checkboxFiles.isBranch(id) {
+                    return st.checkboxChecked.contains(id)
+                }
+                var total = 0
+                var on = 0
+                for n in st.checkboxFiles.subtree(of: id) where !n.dir {
+                    total += 1
+                    if st.checkboxChecked.contains(n.path) {
+                        on += 1
+                    }
+                }
+                if total == 0 {
+                    return st.checkboxChecked.contains(id)
+                } else if on == 0 {
+                    return false
+                } else if on == total {
+                    return true
+                } else {
+                    return nil
+                }
+            },
+            set: { st, id, on, _ in
+                let targets: [String] = st.checkboxFiles.isBranch(id)
+                    ? st.checkboxFiles.subtree(of: id).filter { !$0.dir }.map(\.path)
+                    : [id]
+                for path in targets {
+                    if on {
+                        st.checkboxChecked.insert(path)
+                    } else {
+                        st.checkboxChecked.remove(path)
+                    }
+                }
+                st.treeAction = "\(on ? "Checked" : "Unchecked") \(id)"
+            }
+        )
+        .name("Export files")
+        .scrollBar(true)
+        .build(s, kit: k)
+        .h(9.0 * 24.0 + 8.0)
+    let panel: El<GalleryState> = col().w(260).bg(k.c.bgBase).pt(4).px(8).child(tree)
+    let count = s.checkboxChecked.count
+    let detail = s.treeAction ?? "Click checkboxes or press Space; Enter opens or toggles"
+    return col().gap(8).child(panel).child(iconLabel(k, "\(count) selected · \(detail)"))
+}
+
 // MARK: - Markdown & Mermaid
 
 private let sampleMarkdown = #"""

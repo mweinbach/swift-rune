@@ -71,6 +71,12 @@ public struct GalleryState: Sendable {
     public var popupMenuTheme: String = "system"
     public var focusCaretEdit: TextEdit = TextEdit(galleryFocusCaretSample())
     public var ariaComboEdit: TextEdit = TextEdit("Ap")
+    /// The scrubbable X / Y / Z number field story's values (`rune-number-field--scrub`).
+    public var scrubXyz: [NumberFieldState] = [
+        NumberFieldState(12.5),
+        NumberFieldState(-4.0),
+        NumberFieldState(1.0),
+    ]
     public var combo: ComboboxState = ComboboxState()
     public var comboAnimated: ComboboxState = ComboboxState()
     public var comboLocalized: ComboboxState = ComboboxState()
@@ -84,6 +90,9 @@ public struct GalleryState: Sendable {
     /// The lazy-branches tree story's files and loaded folder ids.
     public var lazyFiles: TreeModel<FileNode<EmptyFileData>> = galleryLazyFiles()
     public var lazyLoaded: Set<String> = []
+    /// The checkbox tree story's files and checked leaf ids.
+    public var checkboxFiles: TreeModel<FileNode<EmptyFileData>> = galleryCheckboxFiles()
+    public var checkboxChecked: Set<String> = galleryCheckboxChecked()
     /// Open tree context menu: (story key, row id, anchor point).
     public var treeMenu: (which: String, id: String, press: PointerPress)? = nil
     /// Last context-menu action picked in the tree story.
@@ -108,6 +117,14 @@ public struct GalleryState: Sendable {
     public var paletteWarm: Bool = false
     /// `--reduced-motion`: the runtime's reduced-motion mode.
     public var reduced: Bool = false
+    /// Interactive explorer shell (enabled with `--explorer`).
+    public var explorer: Bool = false
+    /// Live light/dark override for the explorer toolbar.
+    public var appearance: GalleryExplorer.Appearance = .system
+    /// Sidebar story search input state.
+    public var search: TextEdit = TextEdit("")
+    /// Whether the explorer sidebar is open.
+    public var sidebarOpen: Bool = true
 
     public init(
         story: String = "index",
@@ -143,6 +160,8 @@ public struct GalleryState: Sendable {
                 }
             } else if arg == "--reduced-motion" {
                 state.reduced = true
+            } else if arg == "--explorer" {
+                state.explorer = true
             }
         }
         return state
@@ -234,6 +253,35 @@ public func galleryLazyFiles() -> TreeModel<FileNode<EmptyFileData>> {
     return m
 }
 
+/// A file tree with tri-state checkboxes for `rune-tree--checkboxes`.
+public func galleryCheckboxFiles() -> TreeModel<FileNode<EmptyFileData>> {
+    let paths = [
+        "src/app.rs",
+        "src/tree.rs",
+        "src/theme.rs",
+        "tests/smoke.rs",
+        "tests/a11y.rs",
+        "docs/guide.md",
+        "docs/api.md",
+        "Cargo.toml",
+        "README.md",
+    ]
+    var m = FileTreeBuilder()
+        .key("checkbox-files")
+        .compactFolders(false)
+        .build(paths.map { ($0, EmptyFileData()) })
+    m.setExpanded("src", true)
+    m.setExpanded("tests", true)
+    m.select("src")
+    return m
+}
+
+/// Initial checked leaves for `rune-tree--checkboxes`: `src` is partly checked, `tests` is
+/// checked, and `docs` is unchecked.
+public func galleryCheckboxChecked() -> Set<String> {
+    ["src/app.rs", "src/theme.rs", "tests/smoke.rs", "tests/a11y.rs", "Cargo.toml"]
+}
+
 public func resolveGalleryKit(_ s: GalleryState, dark: Bool, hotTheme: JsonTheme? = nil) -> Kit {
     if let hotTheme {
         return OpenCodeTheme.kit(from: hotTheme, dark: dark)
@@ -279,7 +327,7 @@ public func resolveGalleryKit(_ s: GalleryState, dark: Bool, hotTheme: JsonTheme
 
 public typealias GalleryStoryRenderer = @Sendable (GalleryState, Kit, inout [El<GalleryState>]) -> El<GalleryState>
 
-/// All 188 upstream stories in exact `examples/kit-gallery/src/stories.rs` order.
+/// All 190 upstream stories in exact `examples/kit-gallery/src/stories.rs` order.
 public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("rune-combobox--searchable", comboboxSearchable),
     ("rune-combobox--animated-filter", comboboxAnimatedFilter),
@@ -331,6 +379,7 @@ public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("ui-field--text-input-direct-child", fieldDirectChild),
     ("ui-field--textarea-example", fieldTextarea),
     ("ui-field--invalid", fieldInvalid),
+    ("rune-number-field--scrub", numberFieldScrub),
     ("ui-select--playground", selectPlayground),
     ("ui-select--grouped", selectGrouped),
     ("ui-select--invalid", selectInvalid),
@@ -460,6 +509,7 @@ public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("rune-tree--files", fileTreeStory),
     ("rune-tree--scroll-menu", fileTreeScrollMenu),
     ("rune-tree--lazy-branches", fileTreeLazyBranches),
+    ("rune-tree--checkboxes", fileTreeCheckboxes),
     ("rune-split-view--flat-main", splitViewFlatMain),
     ("rune-table--options", tableOptions),
     ("rune-table--wide", tableWide),
@@ -588,6 +638,10 @@ public func applyStorySetup(_ state: inout GalleryState, storyId: String) {
     if storyId == "rune-tree--lazy-branches" {
         state.lazyFiles = galleryLazyFiles()
         state.lazyLoaded.removeAll()
+    }
+    if storyId == "rune-tree--checkboxes" {
+        state.checkboxFiles = galleryCheckboxFiles()
+        state.checkboxChecked = galleryCheckboxChecked()
     }
     if storyId == "rune-focus--key-preview" {
         state.keyPreviewEdit = TextEdit("")
@@ -718,8 +772,11 @@ public func renderGalleryStory(_ s: GalleryState, _ k: Kit, overlays: inout [El<
 public func galleryView(_ s: GalleryState, _ cx: inout Cx<GalleryState>) -> El<GalleryState> {
     if s.reduced {
         cx.reducedMotion(true)
+    } else if s.explorer {
+        cx.reducedMotion(false)
     }
-    let k = resolveGalleryKit(s, dark: cx.systemDark, hotTheme: cx.theme())
+    let dark = s.appearance.resolve(cx.systemDark)
+    let k = resolveGalleryKit(s, dark: dark, hotTheme: cx.theme())
     if s.story == "rune-tooltip--help-arrow" {
         cx.helpLook(
             TooltipStyle.fromKit(k, .compact)
@@ -728,13 +785,19 @@ public func galleryView(_ s: GalleryState, _ cx: inout Cx<GalleryState>) -> El<G
                 .arrow(5)
         )
     }
+    var overlays: [El<GalleryState>] = []
+    if s.explorer {
+        let frame = GalleryExplorer.view(s, &cx, k, dark: dark, overlays: &overlays)
+        mountLiveFieldMenu(s, k, layer: &overlays)
+        mountLivePopupMenu(s, k, &overlays)
+        return root(frame, overlays)
+    }
     let insets = cx.safeArea()
     let top = insets.count > 0 ? insets[0] : 0
     let right = insets.count > 1 ? insets[1] : 0
     let bottomInset = insets.count > 2 ? insets[2] : 0
     let left = insets.count > 3 ? insets[3] : 0
     let bottom = max(bottomInset, cx.keyboardInset())
-    var overlays: [El<GalleryState>] = []
     let body = renderGalleryStory(s, k, overlays: &overlays)
     mountLiveFieldMenu(s, k, layer: &overlays)
     mountLivePopupMenu(s, k, &overlays)
@@ -803,8 +866,8 @@ public enum RuneKitGalleryScene {
     public static func buildSpec() -> AppSpec<GalleryState> {
         let wakerBox = GalleryWakerBox()
         var spec = AppSpec<GalleryState>(
-            title: "rune-kit gallery",
-            size: Vec2(720, 480),
+            title: "Rune Components",
+            size: Vec2(1120, 720),
             dark: true,
             state: GalleryState.initFromArgs(),
             onKey: galleryHandleKey,
@@ -817,7 +880,7 @@ public enum RuneKitGalleryScene {
             if let w = wakerBox.takeOnce() {
                 st.images.setWaker(w)
             }
-            if st.story == "index" && !st.images.isLoaded {
+            if (st.story == "index" || st.story == "rune-image--decode") && !st.images.isLoaded {
                 st.images.enter(wait: false)
             }
             return false
@@ -841,8 +904,8 @@ public enum RuneKitGalleryScene {
     public static func buildApp() -> App<GalleryState> {
         let wakerBox = GalleryWakerBox()
         var app = App(
-            "rune-kit gallery",
-            size: Vec2(720, 480),
+            "Rune Components",
+            size: Vec2(1120, 720),
             init: { GalleryState.initFromArgs() },
             view: galleryView
         )
@@ -855,7 +918,7 @@ public enum RuneKitGalleryScene {
             if let w = wakerBox.takeOnce() {
                 st.images.setWaker(w)
             }
-            if st.story == "index" && !st.images.isLoaded {
+            if (st.story == "index" || st.story == "rune-image--decode") && !st.images.isLoaded {
                 st.images.enter(wait: false)
             }
             return false
