@@ -71,6 +71,12 @@ public struct GalleryState: Sendable {
     public var popupMenuTheme: String = "system"
     public var focusCaretEdit: TextEdit = TextEdit(galleryFocusCaretSample())
     public var ariaComboEdit: TextEdit = TextEdit("Ap")
+    /// The scrubbable X / Y / Z number field story's values (`rune-number-field--scrub`).
+    public var scrubXyz: [NumberFieldState] = [
+        NumberFieldState(12.5),
+        NumberFieldState(-4.0),
+        NumberFieldState(1.0),
+    ]
     public var combo: ComboboxState = ComboboxState()
     public var comboAnimated: ComboboxState = ComboboxState()
     public var comboLocalized: ComboboxState = ComboboxState()
@@ -321,7 +327,7 @@ public func resolveGalleryKit(_ s: GalleryState, dark: Bool, hotTheme: JsonTheme
 
 public typealias GalleryStoryRenderer = @Sendable (GalleryState, Kit, inout [El<GalleryState>]) -> El<GalleryState>
 
-/// All 188 upstream stories in exact `examples/kit-gallery/src/stories.rs` order.
+/// All 190 upstream stories in exact `examples/kit-gallery/src/stories.rs` order.
 public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("rune-combobox--searchable", comboboxSearchable),
     ("rune-combobox--animated-filter", comboboxAnimatedFilter),
@@ -373,6 +379,7 @@ public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("ui-field--text-input-direct-child", fieldDirectChild),
     ("ui-field--textarea-example", fieldTextarea),
     ("ui-field--invalid", fieldInvalid),
+    ("rune-number-field--scrub", numberFieldScrub),
     ("ui-select--playground", selectPlayground),
     ("ui-select--grouped", selectGrouped),
     ("ui-select--invalid", selectInvalid),

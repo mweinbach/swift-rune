@@ -811,3 +811,48 @@ func comboboxKeyPreview(_ s: GalleryState, _ k: Kit, _ layer: inout [El<GalleryS
 
     return col().p(48).itemsStart().child(wrap)
 }
+
+// MARK: - NumberField scrubbing (upstream fdb9e7c4f)
+
+/// Rust `{phase:?}` spelling of a `ScrubPhase`.
+private func scrubPhaseDebug(_ phase: ScrubPhase) -> String {
+    switch phase {
+    case .began: return "Began"
+    case .changed: return "Changed"
+    case .ended: return "Ended"
+    case .cancelled: return "Cancelled"
+    }
+}
+
+/// Scrubbable X / Y / Z `NumberField` row: drag any axis prefix sideways (Shift = 10×, Alt = 0.1×,
+/// Escape cancels) or click without moving to type.
+func numberFieldScrub(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
+    let status = s.pick["nf-scrub-status"]
+        ?? "Drag X, Y, or Z sideways (Shift 10×, Alt 0.1×, Escape cancels); click to focus and type."
+    func axis(_ idx: Int, _ name: String, _ key: String) -> El<GalleryState> {
+        NumberField<GalleryState>(key: key, s.scrubXyz[idx], \.scrubXyz[idx])
+            .label(name)
+            .prefix(name)
+            .range(-100.0...100.0)
+            .step(0.1)
+            .decimals(2)
+            .width(112.0)
+            .scrub(true)
+            .onScrub { st, v, phase, _ in
+                st.pick["nf-scrub-status"] = "\(name): \(String(format: "%.2f", v)) (\(scrubPhaseDebug(phase)))"
+            }
+            .build(k)
+    }
+    return col()
+        .gap(10.0)
+        .itemsStart()
+        .child(
+            row()
+                .gap(8.0)
+                .centerY()
+                .child(axis(0, "X", "scrub-x"))
+                .child(axis(1, "Y", "scrub-y"))
+                .child(axis(2, "Z", "scrub-z"))
+        )
+        .child(text(status).key("nf-scrub-status").font(k.ty.small).color(k.c.textMuted).wrap(.wrap))
+}
