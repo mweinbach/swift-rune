@@ -69,6 +69,8 @@ extension Runtime {
             axes.contains(.vertical) ? reqY : nil,
         ]
         guard want.contains(where: { $0 != nil }) else { return false }
+        // 93b148549: an offset request on an axis interrupts touch/trackpad coasting on it.
+        interruptScrollCoastForOffsetRequest(path: path, x: want[0] != nil, y: want[1] != nil)
         let nid = NodeId.hash("scroll:\(path)")
         let maxExt = scrollMaxExtents[path] ?? .zero
         let before = scrollOffsets[path] ?? .zero

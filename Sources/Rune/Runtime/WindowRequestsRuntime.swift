@@ -400,6 +400,7 @@ extension Runtime {
         let path = flatNodes[idx].path
         let cur = scrollOffsets[path] ?? .zero
         let nid = NodeId.hash("scroll:" + path)
+        interruptScrollCoastForOffsetRequest(path: path, x: true, y: true)
         cancelWheelGlides(for: path, vertical: true, horizontal: true)
         scrollStore.snap(nid, Props.SCROLL, to: cur)
         scrollGlidingPaths.remove(path)
