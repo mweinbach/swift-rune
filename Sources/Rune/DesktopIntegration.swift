@@ -562,6 +562,13 @@ public final class Clipboard: @unchecked Sendable {
                 pb.setData(Data(), forType: NSPasteboard.PasteboardType(Self.concealedPasteboardType))
             }
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
+            #if os(iOS)
+            // Upstream 7cc1a5736 `clipboard/ios.rs`: one atomic item; secrets are plain text only with
+            // localOnly (+ the concealed marker Swift reads back); files-only writes are refused.
+            guard case .success(var plan) = IOSPasteboard.prepareWrite(payload) else { return nil }
+            if payload.isConcealed { plan.entries.append((Self.concealedPasteboardType, .data(Data()))) }
+            IOSPasteboardBackend.write(plan)
+            #else
             let pb = UIPasteboard.general
             var item: [String: Any] = [:]
             if !payload.content.text.isEmpty || !payload.isRich {
@@ -586,6 +593,7 @@ public final class Clipboard: @unchecked Sendable {
                 item[Self.concealedPasteboardType] = Data()
             }
             pb.items = item.isEmpty ? [] : [item]
+            #endif
             #elseif os(Windows) || os(Linux)
             return DesktopServices.write(payload)
             #elseif os(WASI)
@@ -1810,6 +1818,13 @@ public final class UrlOpener: @unchecked Sendable {
         }
         return normalized
         #elseif canImport(UIKit) && !os(watchOS)
+        #if os(iOS)
+        // iOS links (upstream 5d631b188 `links::native::open_url`): encode + UIApplication.open on main.
+        if Thread.isMainThread {
+            if case .failure(let err) = IOSLinks.openURL(normalized) { throw err }
+            return normalized
+        }
+        #endif
         guard let nsUrl = Self.buildMacOSURL(normalized) ?? URL(string: normalized) else {
             throw OpenUrlError.failed("Invalid URL \(normalized)")
         }
