@@ -2390,9 +2390,10 @@ extension Runtime {
                     (sx, sy) = (swScale, scale * sc.y)
                     (ox, oy) = (atX, atY)
                 }
-                let quantize = shapeSnaps
+                let directTurn = layerSetup.directShapeTurn
+                let quantize = shapeSnaps && directTurn == nil
                 @inline(__always)
-                func shapeAt(_ p: Vec2) -> SIMD2<Float> {
+                func shapeAtUpright(_ p: Vec2) -> SIMD2<Float> {
                     if quantize {
                         return SIMD2<Float>(
                             ox + PixelSnap.quantizePx(p.x * sx),
@@ -2401,8 +2402,56 @@ extension Runtime {
                     }
                     return SIMD2<Float>(ox + p.x * sx, oy + p.y * sy)
                 }
+                // A pure shape leaf turns its geometry directly about its pivot (`8fd139591`).
+                let turnSC = directTurn.map { (sinf($0.angle), cosf($0.angle), $0.pivot) }
+                @inline(__always)
+                func shapeAt(_ p: Vec2) -> SIMD2<Float> {
+                    let q = shapeAtUpright(p)
+                    guard let (sin, cos, pivot) = turnSC else { return q }
+                    return ShapeGradientPaint.rotPx(q, pivot, sin, cos)
+                }
+                /// Resolves an upright shape rect `[x, y, w, h]` to device px with rect snapping (`resolve_rect_edges`).
+                func rectEdgesPx(_ r: [Float]) -> SIMD4<Float>? {
+                    if shapeSnaps {
+                        let edgePx: SIMD4<Float>
+                        let snapRigid: SIMD2<Float>
+                        if effective.viewBox == nil {
+                            edgePx = SIMD4<Float>(
+                                PixelSnap.snapPx(effRect.left + r[0], scale: scale),
+                                PixelSnap.snapPx(effRect.top + r[1], scale: scale),
+                                PixelSnap.snapPx(effRect.left + r[0] + r[2], scale: scale),
+                                PixelSnap.snapPx(effRect.top + r[1] + r[3], scale: scale)
+                            )
+                            snapRigid = rigidPx
+                        } else {
+                            edgePx = SIMD4<Float>(
+                                ox + r[0] * sx,
+                                oy + r[1] * sy,
+                                ox + (r[0] + r[2]) * sx,
+                                oy + (r[1] + r[3]) * sy
+                            )
+                            snapRigid = .zero
+                        }
+                        let snapped = PixelSnap.snap(edgePx, motion: .zero, rigid: snapRigid, parent: nil) { _, c in c }.0
+                        let bw = snapped.z - snapped.x
+                        let bh = snapped.w - snapped.y
+                        guard bw > 0, bh > 0 else { return nil }
+                        return SIMD4<Float>(snapped.x, snapped.y, bw, bh)
+                    }
+                    let roX = effective.viewBox != nil ? rectPx.x : (shapeStill ? exactEdgesPx.x : atX)
+                    let roY = effective.viewBox != nil ? rectPx.y : (shapeStill ? exactEdgesPx.y : atY)
+                    let bw = r[2] * sx
+                    let bh = r[3] * sy
+                    guard bw > 0, bh > 0 else { return nil }
+                    return SIMD4<Float>(roX + r[0] * sx, roY + r[1] * sy, bw, bh)
+                }
 
                 for op in effective.ops {
+                    if ShapeGradientPaint.pushProduction(
+                        op, at: shapeAt, atUpright: shapeAtUpright, directTurn: directTurn, rectEdgesPx: rectEdgesPx,
+                        origin: SIMD2<Float>(ox, oy), k: SIMD2<Float>(sx, sy), kPx: swScale, opacity: localOpacity,
+                        srgb: srgbBlend, clip: activeClip, fade: activeFade, instances: &instances, marks: &marks
+                    ) { continue }
                     switch op {
                     case let .stroke(points, closed, strokeWidth, cap, color):
                         guard points.count >= 2 else { continue }
@@ -2513,40 +2562,19 @@ extension Runtime {
                             (radii.count > 2 ? radii[2] : 0) * swScale,
                             (radii.count > 3 ? radii[3] : 0) * swScale
                         )
-                        let emittedRect: SIMD4<Float>
-                        if shapeSnaps {
-                            let edgePx: SIMD4<Float>
-                            let snapRigid: SIMD2<Float>
-                            if effective.viewBox == nil {
-                                edgePx = SIMD4<Float>(
-                                    PixelSnap.snapPx(effRect.left + r[0], scale: scale),
-                                    PixelSnap.snapPx(effRect.top + r[1], scale: scale),
-                                    PixelSnap.snapPx(effRect.left + r[0] + r[2], scale: scale),
-                                    PixelSnap.snapPx(effRect.top + r[1] + r[3], scale: scale)
-                                )
-                                snapRigid = rigidPx
-                            } else {
-                                edgePx = SIMD4<Float>(
-                                    ox + r[0] * sx,
-                                    oy + r[1] * sy,
-                                    ox + (r[0] + r[2]) * sx,
-                                    oy + (r[1] + r[3]) * sy
-                                )
-                                snapRigid = .zero
+                        if directTurn != nil {
+                            // A turned rect flattens to its rounded polygon (`push_shape` `Op::Rect` arm).
+                            let pts = Shape.roundedRectPoints(r, radii: radii)
+                            let px = pts.map(shapeAt)
+                            for (indices, aaMask) in Shape.triangulate(pts) {
+                                instances.append(ShapeGradientPaint.triangleInstance(
+                                    px[indices[0]], px[indices[1]], px[indices[2]], aa: UInt32(aaMask), fill: col,
+                                    clip: activeClip, fade: activeFade))
+                                marks.append(0)
                             }
-                            let snapped = PixelSnap.snap(edgePx, motion: .zero, rigid: snapRigid, parent: nil) { _, c in c }.0
-                            let bw = snapped.z - snapped.x
-                            let bh = snapped.w - snapped.y
-                            guard bw > 0, bh > 0 else { continue }
-                            emittedRect = SIMD4<Float>(snapped.x, snapped.y, bw, bh)
-                        } else {
-                            let roX = effective.viewBox != nil ? rectPx.x : (shapeStill ? exactEdgesPx.x : atX)
-                            let roY = effective.viewBox != nil ? rectPx.y : (shapeStill ? exactEdgesPx.y : atY)
-                            let bw = r[2] * sx
-                            let bh = r[3] * sy
-                            guard bw > 0, bh > 0 else { continue }
-                            emittedRect = SIMD4<Float>(roX + r[0] * sx, roY + r[1] * sy, bw, bh)
+                            continue
                         }
+                        guard let emittedRect = rectEdgesPx(r) else { continue }
                         instances.append(RenderInstance(
                             rect: emittedRect,
                             radii: r4,
@@ -2558,6 +2586,8 @@ extension Runtime {
                             fade: activeFade
                         ))
                         marks.append(0)
+                    case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                        continue // painted by `ShapeGradientPaint.pushProduction` above
                     case let .tris(points, colors):
                         let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
                         for t in 0..<masks.count {
@@ -5511,6 +5541,8 @@ extension Runtime {
         var activeGlyphBaseFade: SIMD4<UInt32>
         var nextChildClip: RenderClipState
         var effectEmitted: Bool
+        /// `(angle, pivot px)` when a pure shape leaf turns directly without a turned layer (`8fd139591`).
+        var directShapeTurn: (angle: Float, pivot: SIMD2<Float>)? = nil
     }
 
     @inline(never)
@@ -6065,7 +6097,13 @@ extension Runtime {
         let layerOp = el.elLayerOpacity
         let paintEffOpacity = (effOpacity * layerOp).clamped(to: 0...1)
         let layerOpacityNeedsLayer = paintEffOpacity > 0.001 && paintEffOpacity < 0.999 && layerOp < 0.999 && (hasChildren || ownPaintsCount >= 2)
-        let needsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer
+        let otherNeedsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer
+        // A pure vector-shape leaf turns its geometry directly instead of opening a turned layer (`8fd139591`).
+        let directShapeTurn = abs(el.rotate) > 1e-4 && ShapeGradientPaint.canDirectRotateShape(
+            el: el, isLeaf: isLeaf, ownRounded: ownRound != nil, effBlur: effBlur, cacheEligible: cacheEligible,
+            needsOtherLayer: otherNeedsLayer, hasClipScope: hasClipScope, effBg: effBg, hasBorderColor: borderGradSpec != nil,
+            hasBoxGradient: linearGradSpec != nil || radialGradSpec != nil, hasEffect: effectSpec != nil, isSticky: node.isSticky)
+        let needsLayer = otherNeedsLayer || (abs(el.rotate) > 1e-4 && !directShapeTurn)
 
         var nextChildClip: RenderClipState
         if needsLayer {
@@ -6290,7 +6328,8 @@ extension Runtime {
             activeFade: activeFade,
             activeGlyphBaseFade: activeGlyphBaseFade,
             nextChildClip: nextChildClip,
-            effectEmitted: effectEmitted
+            effectEmitted: effectEmitted,
+            directShapeTurn: directShapeTurn ? (el.rotate, turnPivot) : nil
         )
     }
 }

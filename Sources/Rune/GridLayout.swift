@@ -1263,6 +1263,9 @@ public struct TerminalGridRow: Sendable {
                         hasher.combine(p.y.bitPattern)
                     }
                     for c in colors { hasher.combine(c) }
+                case let .fillGradient(_, g), let .fillCompoundGradient(_, _, g), let .fillAreaGradient(_, g), let .rectGradient(_, _, g):
+                    hasher.combine(UInt8(6)) // geometry hashes through `over.path` below
+                    hasher.combine(g)
                 }
             }
             for cmd in over.path.commands {

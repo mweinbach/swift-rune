@@ -416,6 +416,8 @@ extension Runtime {
                             fill: c4,
                             clip: devClip
                         ))
+                    case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                        _ = ShapeGradientPaint.pushReference(op, at: { p in SIMD2<Float>(atX + p.x * s, atY + p.y * s) }, opacity: localAlpha, srgb: srgb, clip: devClip, primitives: &primitives)
                     case let .tris(points, colors):
                         let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
                         for t in 0..<masks.count {

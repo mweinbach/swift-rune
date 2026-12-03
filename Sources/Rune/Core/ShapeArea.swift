@@ -108,6 +108,38 @@ public struct Area: Sendable, Equatable {
         (storage.vertices, storage.triangles)
     }
 
+    /// A copy rotated clockwise by `radians` about `pivot` in shape coordinates, reusing the existing
+    /// triangulation without re-triangulating (`Area::rotated`, `8fd139591`).
+    public func rotated(_ radians: Float, pivot: Vec2) -> Area {
+        guard !isEmpty, ShapeGradient.rotationApplies(radians, pivot) else { return self }
+        let (sin, cos) = (sinf(radians), cosf(radians))
+        let rot = { (p: Vec2) in ShapeGradient.rotatePoint(p, pivot: pivot, sin: sin, cos: cos) }
+        let contours = storage.contours.map { $0.map(rot) }
+        var bounds: [Float]? = nil
+        for p in contours.joined() where p.x.isFinite && p.y.isFinite {
+            if let b = bounds {
+                bounds = [min(b[0], p.x), min(b[1], p.y), max(b[2], p.x), max(b[3], p.y)]
+            } else {
+                bounds = [p.x, p.y, p.x, p.y]
+            }
+        }
+        return Area(storage: Storage(
+            contours: contours,
+            rule: storage.rule,
+            bounds: bounds,
+            vertices: storage.vertices.map(rot),
+            triangles: storage.triangles
+        ))
+    }
+
+    public func rotated(_ radians: Float, pivot: [Float]) -> Area {
+        rotated(radians, pivot: Vec2(pivot.count > 0 ? pivot[0] : .nan, pivot.count > 1 ? pivot[1] : .nan))
+    }
+
+    private init(storage: Storage) {
+        self.storage = storage
+    }
+
     /// Whether `self` and `other` share one underlying triangulation (`Area::shares`).
     public func shares(_ other: Area) -> Bool {
         storage === other.storage
