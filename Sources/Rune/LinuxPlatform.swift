@@ -633,7 +633,10 @@ final class LinuxWindowSession<State> {
     func start() {
         DesktopServices.connectLinuxHost(windowID: rune_linux_id(window))
         dragSource.open(windowID: rune_linux_id(window), runtime: runtime)
-        if app.windowOptionsValue.visible && !app.isWindowless { rune_linux_show(window) }
+        LinuxTransientHost.register(handle, window: window)
+        // `App.transientFor` (upstream 5c98fb07e): the parent is attached before the window maps.
+        LinuxTransientHost.show(window, handle: handle, spec: app.transientSpec,
+                                show: app.windowOptionsValue.visible && !app.isWindowless)
         windowHooks.announce(handle)
     }
 
@@ -655,6 +658,7 @@ final class LinuxWindowSession<State> {
         handle.unbind()
         if rune_linux_make_current(window) { renderer.close() } else { renderer.abandon() }
         rune_linux_free_cursor(nativeCursor)
+        LinuxTransientHost.release(handle, window: window)
         rune_linux_close(window)
     }
 
@@ -880,7 +884,9 @@ final class LinuxWindowSession<State> {
             return
         }
         switch requests.window {
-        case .open, .show: rune_linux_show(window)
+        case .open, .show:
+            rune_linux_show(window)
+            LinuxTransientHost.refresh(window, handle: handle, spec: app.transientSpec)
         case .hide: rune_linux_hide(window)
         case .close: requestClose(at: now)
         case .none: break

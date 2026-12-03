@@ -608,6 +608,8 @@ public struct AppWindowSpec<State> {
     public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
     public var onFieldMenu: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     public var onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil
+    /// `WindowSpec::transient_for` / `WindowSpec::modal` (upstream 5c98fb07e).
+    public var transient: TransientSpec = TransientSpec()
     public var onWindowGeometry: ((WindowGeometry) -> Void)? = nil
     public var onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
     public var placementConfig: AppWindowPlacementConfig = AppWindowPlacementConfig()
@@ -710,6 +712,7 @@ public struct AppWindowSpec<State> {
         self.onPopupMenu = app.onPopupMenuHook
         self.onFieldMenu = app.onFieldMenuHook
         self.onOpenFiles = app.onOpenFilesHook
+        self.transient = app.transientSpec
         self.onWindowGeometry = app.onWindowGeometryHook
         self.onPlacement = app.onPlacementHook
         var resolvedPlacement = app.placementConfig
@@ -845,6 +848,7 @@ public struct AppWindowSpec<State> {
         copy.options = options.options
         copy.macosWindow = options.native
         copy.windowsWindow = options.windows
+        copy.transient.merge(from: options.transient)
         copy.placementConfig.physicalPosition = options.options.position
         copy.placementConfig.overrideFromOptions(position: options.options.position)
         #if os(Windows) || os(Linux) || os(macOS)
@@ -852,6 +856,7 @@ public struct AppWindowSpec<State> {
             builder.windowOptionsValue = options.options
             builder.macosWindowValue = options.native
             builder.windowsWindowValue = options.windows
+            builder.transientSpec.merge(from: options.transient)
             builder.placementConfig = copy.placementConfig
             copy.desktopBuilder = builder
         }
@@ -1371,6 +1376,8 @@ public struct App<State> {
     public var excludeFromCaptureValue: Bool? = nil
     public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresentedHook: ((FramePresented) -> Void)? = nil
+    /// `App::transient_for` / `App::modal` (upstream 5c98fb07e).
+    public var transientSpec: TransientSpec = TransientSpec()
     public var onFrameStageHook: ((FrameStageEvent) -> Void)? = nil
     public var onWindowKeyHook: ((WindowKeyEvent) -> Void)? = nil
     public var onWindowFocusHook: ((WindowFocusEvent) -> Void)? = nil
@@ -1506,6 +1513,7 @@ public struct App<State> {
         copy.placementConfig.overrideFromOptions(position: options.options.position)
         copy.macosWindowValue = options.native
         copy.windowsWindowValue = options.windows
+        copy.transientSpec.merge(from: options.transient)
         if let minSize = options.options.minSize {
             copy.minSize = minSize
         }
