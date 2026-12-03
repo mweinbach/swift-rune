@@ -1053,7 +1053,8 @@ public struct Preview<State> {
             }
             .child(placedImage)
 
-        #if os(macOS)
+        // Real pinch gestures arrive on every platform now (Wayland/Linux, Windows, web), so the
+        // body takes magnify everywhere (upstream 9c5896382 dropped the macOS-only gate).
         bodyEl = bodyEl.onMagnify { s, ev, tx in
             var handled = false
             upd(&s) { z in
@@ -1061,7 +1062,6 @@ public struct Preview<State> {
             }
             return handled
         }
-        #endif
 
         if zoom.isZoomed {
             bodyEl = bodyEl.clipFadeLinear(left: pad, top: pad, right: pad, bottom: pad)
@@ -1590,13 +1590,12 @@ public struct Stage<State> {
             .child(placedImage)
             .child(controls)
 
-        #if os(macOS)
+        // Magnify on every platform (upstream 9c5896382).
         stageEl = stageEl.onMagnify { s, ev, tx in
             var handled = false
             upd(&s) { handled = $0.handleMagnify(ev, tx: &tx) }
             return handled
         }
-        #endif
 
         return stageEl
     }
