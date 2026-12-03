@@ -3798,7 +3798,7 @@ public extension Runtime {
         }()
         var out: [String: [Shadow]] = [:]
         for node in flatNodes {
-            var list = resolvedShadows(for: node.nodeId, authored: node.el.shadows)
+            var list = presentedLoopShadows(for: node.nodeId, authored: node.el.shadows)
             if let stickyShadows = node.el.stickyConfig?.shadows,
                let stuck = infoByPath[node.path]?.stuck {
                 let factor = StickyMath.stuckShadowFactor(shift: abs(stuck))

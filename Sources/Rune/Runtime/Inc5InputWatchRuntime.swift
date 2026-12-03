@@ -524,6 +524,7 @@ extension Runtime {
         let c = node.el._cold
         return node.el.hoverBg != nil || node.el.pressBg != nil || node.el.pressColor != nil ||
                c?.hoverFill != nil || c?.pressFill != nil || c?.hoverBorder != nil || c?.pressBorder != nil || c?.pressOffset != nil ||
+               node.el.tracksHoverBrightness || node.el.tracksPressBrightness ||
                node.el.isHoverGroup || node.el.isHoverAlone ||
                (!node.el.hasKitHoverDelays && h.onHover != nil) || h.onClick != nil || h.onClickPress != nil ||
                h.onMiddlePress != nil ||
@@ -901,9 +902,9 @@ extension Runtime {
                 let n = flatNodes[i]
                 let ex = subtreeExiting(i)
                 let el = n.el
-                let hasHover = (el.hoverBg?.a ?? 0) > 0 || el._cold?.hoverFill != nil || el._cold?.hoverBorder != nil || el.isHoverGroup || el.hoverGroupShare != nil
+                let hasHover = (el.hoverBg?.a ?? 0) > 0 || el._cold?.hoverFill != nil || el._cold?.hoverBorder != nil || el.isHoverGroup || el.hoverGroupShare != nil || el.tracksHoverBrightness
                 let hasGroupMotion = el._cold?.groupMotionAnims != nil
-                let hasPress = el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 || el._cold?.pressFill != nil || el._cold?.pressBorder != nil
+                let hasPress = el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 || el._cold?.pressFill != nil || el._cold?.pressBorder != nil || el.tracksPressBrightness
                 let hasPressScale = el.pressScaleFactor != nil
                 let hasPressOffset = el._cold?.pressOffset != nil
                 var keep = false
