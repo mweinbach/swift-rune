@@ -2094,6 +2094,8 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
             }
         )
 
+        // `App.keepAwake` / `Tx.setKeepAwake` per window (`38695c064`).
+        specEntry.attachKeepAwake(runtimeObj: rt, window: window)
         specEntry.handle.updateVisibility(specEntry.options.visible)
         specEntry.fireOnCreated()
 

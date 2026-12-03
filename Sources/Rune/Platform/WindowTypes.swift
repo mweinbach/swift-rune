@@ -1228,6 +1228,8 @@ internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     @MainActor func applyMacAppUpdates(runtimeObj: AnyObject, at now: Double, shortcuts: ShortcutGuard?,
                                        dispatch: (WindowHandleRequest) -> Void)
     @MainActor func applyMacShellRequests(runtimeObj: AnyObject, window: NSWindow?) -> Bool
+    /// Attaches the typed keep-awake host (`App.keepAwake` / `Tx.setKeepAwake`, `38695c064`).
+    @MainActor func attachKeepAwake(runtimeObj: AnyObject, window: NSWindow)
     func setWindowTitle(_ title: String, runtimeObj: AnyObject)
     func updateWindowOrigin(runtimeObj: AnyObject, origin: MacOSWindowOrigin?)
     func inputPoint(runtimeObj: AnyObject, fromWindow: Vec2) -> Vec2
@@ -1278,6 +1280,12 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
     }
     @MainActor func applyMacShellRequests(runtimeObj: AnyObject, window: NSWindow?) -> Bool {
         rt(runtimeObj).applyMacShellRequests(to: window, launcher: macosWindow.launcher)
+    }
+    @MainActor func attachKeepAwake(runtimeObj: AnyObject, window: NSWindow) {
+        _ = MacKeepAwakeWindowHost.attach(
+            window: window, handle: handle, runtime: rt(runtimeObj),
+            requested: spec.keepAwakeValue, reason: title
+        )
     }
     func setWindowTitle(_ title: String, runtimeObj: AnyObject) {
         rt(runtimeObj).windowTitle = title

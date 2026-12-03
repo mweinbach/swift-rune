@@ -455,6 +455,8 @@ final class LinuxWindowSession<State> {
     private var windowHooks: WindowHooks
     private let primaryReplies = LinuxPrimaryReplies()
     let accessibility: LinuxAccessibilityHost
+    /// `App.keepAwake` / `Tx.setKeepAwake` hold for this window (`38695c064`).
+    private var keepAwakeHost: DesktopKeepAwakeHost<State>?
     private let dragSource = LinuxDragSource()
     private let appearance: LinuxAppearanceObserver
     let reports: FrameReports<State>
@@ -562,6 +564,9 @@ final class LinuxWindowSession<State> {
                                         waker: waker, sceneName: parsed.sceneName)
         // Linux/BSD hosts get no OS trackpad momentum: Rune synthesizes it (window/host.rs, 93b148549).
         runtime.setTrackpadMomentum(TrackpadMomentum.nativeDefault)
+        // Interior resize bands under server decorations (`App.resizeEdges`, upstream 28d905ac6).
+        runtime.setResizeEdgesConfig(app.resizeEdgesValue,
+                                     borderless: app.windowOptionsValue.borderless || app.chromeStyle.borderless)
         runtime.hotContentViewSetter = { newView in
             rootBox.content = newView
         }
@@ -593,6 +598,9 @@ final class LinuxWindowSession<State> {
         reports = FrameReports(onFrameEncoded: app.onFrameEncodedHook, onFrameDrawn: app.onFrameDrawnHook,
                                onInspectDrawn: app.onFrameInspectHook)
         app.sharedHandle.shared.setVisible(visible)
+        keepAwakeHost = DesktopKeepAwakeHost(handle: handle, runtime: runtime,
+                                             requested: app.keepAwakeValue, reason: app.title)
+        keepAwakeHost?.sync(shown: visible)
         syncWindowOrigin(at: 0)
         _ = cover.setOccluded(!visible, runtime: runtime, at: 0)
         runtime.fitHeight = app.isFitContentHeight
@@ -664,6 +672,7 @@ final class LinuxWindowSession<State> {
         DesktopServices.disconnectLinuxHost(windowID: rune_linux_id(window))
         waker.setCallback {}
         app.sharedHandle.shared.setVisible(false)
+        keepAwakeHost?.close()
         handle.unbind()
         if rune_linux_make_current(window) { renderer.close() } else { renderer.abandon() }
         rune_linux_free_cursor(nativeCursor)
@@ -1035,6 +1044,7 @@ final class LinuxWindowSession<State> {
             if !event.active { surfaceMeter.setPacing(.idle) }
             if !event.active { popup.cancelAll(at: now) }
             app.sharedHandle.shared.setVisible(event.active)
+            keepAwakeHost?.sync(shown: event.active)
             accessibility.setVisible(event.active)
             _ = cover.setOccluded(!event.active, runtime: runtime, at: now)
             if !event.active { stepRest(.unseen, at: now) }

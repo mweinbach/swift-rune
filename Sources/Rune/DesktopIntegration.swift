@@ -5727,6 +5727,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
             self.lock.unlock()
             if effects.contains(.releaseGpu) {
                 self.macHost?.releasePanel()
+                self.releaseHiddenMasksIfDue()
             }
         }
         host.onFailure = { [weak self] msg in
@@ -6070,11 +6071,24 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         if effects.contains(.releaseGpu) {
             runOnMainActor {
                 self.macHost?.releasePanel()
+                self.releaseHiddenMasksIfDue()
             }
         }
         #elseif os(Linux) || os(Windows)
-        if effects.contains(.releaseGpu) { sendDesktop(.release) }
+        if effects.contains(.releaseGpu) {
+            sendDesktop(.release)
+            releaseHiddenMasksIfDue()
+        }
         #endif
+    }
+
+    /// Drops the hidden overlay's glyph masks (atlas pages, glyph cache, shaped runs) together
+    /// with its GPU surface unless it is prewarmed (`lifetime.rs::drop_hidden_masks`, `72250ec39`).
+    private func releaseHiddenMasksIfDue() {
+        lock.withLock {
+            guard overlayPresence.masksReleased(releasePolicy, prewarm: options.prewarm) else { return }
+            runtime.textSystem.releaseMasks()
+        }
     }
 
     @discardableResult

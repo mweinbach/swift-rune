@@ -388,6 +388,8 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
     private let nativeTrace: NativeWindowTrace?
     private let handle: WindowHandle
     private let surfaceMeter: SurfaceMeter
+    /// `App.keepAwake` / `Tx.setKeepAwake` hold via SetThreadExecutionState (`38695c064`).
+    private var keepAwakeHost: DesktopKeepAwakeHost<State>?
     private let wake: Win32Wake
     private var windowHooks: WindowHooks
     private var finished = false
@@ -476,6 +478,8 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         self.taskbar = WindowsTaskbar(window: rune_win_hwnd(window))
         if renderer != nil { WindowsGPUWindows.active += 1 }
         runtime.wallStart = self.timeScale == 1 ? startedAt : nil
+        keepAwakeHost = DesktopKeepAwakeHost(handle: handle, runtime: runtime,
+                                             requested: app.keepAwakeValue, reason: app.title)
     }
 
     private func syncCaption() {
@@ -590,6 +594,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         AppMenuBridge.markRunning(shared, running: false)
         menus.close()
         runSessionQuitHook()
+        keepAwakeHost?.close()
         accessibility?.close()
         taskbar.close()
         #if canImport(CRuneMedia)
@@ -1035,6 +1040,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
                 windowUnseen()
             }
             shared.setVisible(visible)
+            keepAwakeHost?.sync(shown: visible)
             runtime.setLiveVisible(visible && cover.canDraw, at: now)
         case RUNE_WIN_FOCUS:
             if event.value == 0 {
