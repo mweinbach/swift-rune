@@ -659,7 +659,9 @@ private func inheritFade(
         let inset = edge < 2 ? (rect[edge] - origin[edge]) : (origin[edge] - rect[edge])
         let o = fadeMagnitude(own[edge])
         let w = fadeMagnitude(width[edge])
-        if o > 0 && (o >= w || inset >= w) {
+        // Upstream 0fe180b4b `soft_edges::inherit_fade`: a nested fade inset from the inherited
+        // one takes over even when narrower.
+        if GrowthCardPaint.ownFadeTakesOver(own: o, inherited: w, inset: inset) {
             width[edge] = own[edge]
             origin[edge] = rect[edge]
         }
@@ -737,6 +739,10 @@ private struct RenderClipState {
     // Per-axis inherited fade with the nearest scroll viewport's own ramp omitted.
     var withoutScrollWidth: SIMD4<Float> = .zero
     var withoutScrollOrigin: SIMD4<Float> = NO_CLIP
+    /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
+    /// marked with `El.growthCard` keep their rounded bottom border intact while growing
+    /// (`InhCold::growth_bottom`, upstream 0fe180b4b).
+    var growthBottomPx: Float? = nil
 }
 
 private typealias PaintHeader = (
@@ -2113,6 +2119,21 @@ extension Runtime {
                 finalPaintedEdges = hl.edges
                 hairlineAlpha = hl.alpha
             }
+            if let gb = parentClip.growthBottomPx, let card = elPtr.pointee.paintGrowthCard,
+               let clamped = GrowthCardPaint.clampedBottom(
+                   top: finalPaintedEdges.y, bottom: finalPaintedEdges.w, growthBottom: gb,
+                   insetBottom: card.insetBottom, minH: card.minH, scale: sc.y * scale)
+            {
+                // `El::growth_card`: inside a streaming growth row, the card's painted bottom stops
+                // at the row's presented bottom; keep its rounded bottom edge crisp and opaque
+                // there instead of fading its side borders off into space.
+                finalPaintedEdges.w = clamped
+                parentClip.fadeWidth.w = 0
+                if clamped <= gb + 1.0 {
+                    parentClip.clipPx.w = max(parentClip.clipPx.w, clamped + 1.0)
+                }
+                parentClip.fade = packFade(width: parentClip.fadeWidth, origin: parentClip.fadeOrigin, clip: parentClip.clipPx)
+            }
             let rectPx = SIMD4<Float>(finalPaintedEdges.x, finalPaintedEdges.y, max(0, finalPaintedEdges.z - finalPaintedEdges.x), max(0, finalPaintedEdges.w - finalPaintedEdges.y))
             // A plain container can overflow back into view through one of its children.
             // Publish its geometry and propagate its snapped coordinates even when its own
@@ -2270,7 +2291,18 @@ extension Runtime {
             let activeClip = layerSetup.activeClip
             let activeFade = layerSetup.activeFade
             let activeGlyphBaseFade = layerSetup.activeGlyphBaseFade
-            let nextChildClip = layerSetup.nextChildClip
+            var nextChildClip = layerSetup.nextChildClip
+            // A streaming (or still-paced) growth row hands its presented bottom to the cards
+            // inside it; everything else passes its parent's on (`growth_bottom`, 0fe180b4b).
+            nextChildClip.growthBottomPx = parentClip.growthBottomPx
+            if !growthRows.isEmpty {
+                let key = elPtr.pointee.foldGlideSpec != nil ? "fold:\(nodePath)" : "growth:\(nodePath)"
+                if let g = growthRows[key], GrowthCardPaint.rowSetsGrowthBottom(
+                    clip: g.edge.clip, overflow: g.edge.overflow, streaming: g.track.streaming, paced: g.track.isPaced)
+                {
+                    nextChildClip.growthBottomPx = boundsClipPx.w
+                }
+            }
             let effectEmitted = layerSetup.effectEmitted
 
             // 2-6. System material, outer drop shadows, background fill, gradients, borders, inset shadows, effect slot
