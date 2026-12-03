@@ -450,10 +450,10 @@ public enum RelaunchController {
     }
     #endif
 
-    internal static func spawnHanded(arguments: [String]) {
+    internal static func spawnHanded(arguments: [String], cwd: String? = nil, token: String? = nil) {
         #if os(Windows) || os(Linux)
         do {
-            try start(arguments: arguments, waitVar: handedEnvVar)
+            try start(arguments: arguments, waitVar: handedEnvVar, cwd: cwd, token: token)
         } catch {
             RuneStandardIO.error("rune: could not restart for a pending launch: \(error)\n")
         }
@@ -498,7 +498,9 @@ public enum RelaunchController {
     #endif
 
     #if !os(WASI) && !os(iOS) && !os(tvOS) && !os(visionOS)
-    private static func start(arguments: [String], waitVar: String) throws {
+    /// Starts this app again; a handed launch passes its caller's working directory and its
+    /// activation token (`XDG_ACTIVATION_TOKEN`) on (upstream 239089f70 `spawn_with`).
+    private static func start(arguments: [String], waitVar: String, cwd: String? = nil, token: String? = nil) throws {
         guard let exePath = Bundle.main.executablePath ?? CommandLine.arguments.first, !exePath.isEmpty else {
             return
         }
@@ -531,14 +533,21 @@ public enum RelaunchController {
         env.removeValue(forKey: afterEnvVar)
         env.removeValue(forKey: handedEnvVar)
         env[waitVar] = pidStr
+        if let token {
+            env["XDG_ACTIVATION_TOKEN"] = token
+            env.removeValue(forKey: "DESKTOP_STARTUP_ID")
+        }
         proc.environment = env
+        if let cwd, !cwd.isEmpty {
+            proc.currentDirectoryURL = URL(fileURLWithPath: cwd, isDirectory: true)
+        }
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
     }
     #elseif os(iOS) || os(tvOS) || os(visionOS)
-    private static func start(arguments: [String], waitVar: String) throws {}
+    private static func start(arguments: [String], waitVar: String, cwd: String? = nil, token: String? = nil) throws {}
     #endif
 }
 

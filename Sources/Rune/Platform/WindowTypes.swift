@@ -713,6 +713,10 @@ internal final class WindowHandleExtensionStore: @unchecked Sendable {
         var extendedDispatch: (@Sendable (WindowHandleExtendedRequest) -> Void)?
         var queuedExtended: [WindowHandleExtendedRequest] = []
         var startupActivationToken: String?
+        /// `TransientOutcome::to_raw` for the current native lifetime (upstream 5c98fb07e).
+        var transientOutcomeRaw: UInt8 = 0
+        /// Whether a native window currently backs the handle (`transient_outcome` reads `nil` otherwise).
+        var transientNativeLive = false
 
         init(handle: WindowHandle) {
             self.handle = handle
@@ -819,6 +823,21 @@ internal final class WindowHandleExtensionStore: @unchecked Sendable {
             let token = entry.startupActivationToken
             entry.startupActivationToken = nil
             return token
+        }
+    }
+
+    func setTransientOutcomeRaw(_ raw: UInt8, for handle: WindowHandle) {
+        lock.withLock { entryLocked(for: handle).transientOutcomeRaw = raw }
+    }
+
+    func setTransientNativeLive(_ live: Bool, for handle: WindowHandle) {
+        lock.withLock { entryLocked(for: handle).transientNativeLive = live }
+    }
+
+    func transientState(for handle: WindowHandle) -> (raw: UInt8, live: Bool) {
+        lock.withLock {
+            guard let entry = entries[ObjectIdentifier(handle)], entry.handle === handle else { return (0, false) }
+            return (entry.transientOutcomeRaw, entry.transientNativeLive)
         }
     }
 

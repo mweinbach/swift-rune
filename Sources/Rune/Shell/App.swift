@@ -608,6 +608,8 @@ public struct AppWindowSpec<State> {
     public var onPopupMenu: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
     public var onFieldMenu: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     public var onOpenFiles: ((inout State, [URL], inout Tx) -> Void)? = nil
+    /// `WindowSpec::transient_for` / `WindowSpec::modal` (upstream 5c98fb07e).
+    public var transient: TransientSpec = TransientSpec()
     public var onWindowGeometry: ((WindowGeometry) -> Void)? = nil
     public var onPlacement: ((inout State, WindowPlacement, inout Tx) -> Bool)? = nil
     public var placementConfig: AppWindowPlacementConfig = AppWindowPlacementConfig()
@@ -710,6 +712,7 @@ public struct AppWindowSpec<State> {
         self.onPopupMenu = app.onPopupMenuHook
         self.onFieldMenu = app.onFieldMenuHook
         self.onOpenFiles = app.onOpenFilesHook
+        self.transient = app.transientSpec
         self.onWindowGeometry = app.onWindowGeometryHook
         self.onPlacement = app.onPlacementHook
         var resolvedPlacement = app.placementConfig
@@ -845,6 +848,7 @@ public struct AppWindowSpec<State> {
         copy.options = options.options
         copy.macosWindow = options.native
         copy.windowsWindow = options.windows
+        copy.transient.merge(from: options.transient)
         copy.placementConfig.physicalPosition = options.options.position
         copy.placementConfig.overrideFromOptions(position: options.options.position)
         #if os(Windows) || os(Linux) || os(macOS)
@@ -852,6 +856,7 @@ public struct AppWindowSpec<State> {
             builder.windowOptionsValue = options.options
             builder.macosWindowValue = options.native
             builder.windowsWindowValue = options.windows
+            builder.transientSpec.merge(from: options.transient)
             builder.placementConfig = copy.placementConfig
             copy.desktopBuilder = builder
         }
@@ -1341,6 +1346,10 @@ public struct App<State> {
     public var onPopupMenuHook: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
     public var onFieldMenuHook: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     public var onOpenFilesHook: ((inout State, [URL], inout Tx) -> Void)? = nil
+    /// `App::on_open_args`: raw args + caller cwd of every secondary launch (upstream 239089f70).
+    public var onOpenArgsHook: ((inout State, LaunchArgs, inout Tx) -> Void)? = nil
+    /// `App::single_instance_dbus`: whether Linux serves `org.freedesktop.Application` (default on).
+    public var singleInstanceDbusEnabled: Bool = true
     public var onDisplayCloseHook: (() -> Void)? = nil
     public var onDisplaysHook: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil
     public var onWindowGeometryHook: ((WindowGeometry) -> Void)? = nil
@@ -1367,6 +1376,8 @@ public struct App<State> {
     public var excludeFromCaptureValue: Bool? = nil
     public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresentedHook: ((FramePresented) -> Void)? = nil
+    /// `App::transient_for` / `App::modal` (upstream 5c98fb07e).
+    public var transientSpec: TransientSpec = TransientSpec()
     public var onFrameStageHook: ((FrameStageEvent) -> Void)? = nil
     public var onWindowKeyHook: ((WindowKeyEvent) -> Void)? = nil
     public var onWindowFocusHook: ((WindowFocusEvent) -> Void)? = nil
@@ -1504,6 +1515,7 @@ public struct App<State> {
         copy.placementConfig.overrideFromOptions(position: options.options.position)
         copy.macosWindowValue = options.native
         copy.windowsWindowValue = options.windows
+        copy.transientSpec.merge(from: options.transient)
         if let minSize = options.options.minSize {
             copy.minSize = minSize
         }
@@ -1815,6 +1827,29 @@ public struct App<State> {
     public func onOpenFiles(_ hook: @escaping (inout State, [URL], inout Tx) -> Void) -> App<State> {
         var copy = self
         copy.onOpenFilesHook = hook
+        return copy
+    }
+
+    /// Runs on the UI thread with the full raw command-line arguments and caller working directory
+    /// (`LaunchArgs`) of every secondary process handed off by `SingleInstance.claim` (Linux,
+    /// Windows, and unbundled macOS executables) (`App::on_open_args`).
+    ///
+    /// Preserves non-UTF-8 Unix filenames, arbitrary CLI flags, and relative paths alongside the
+    /// invoking process's working directory. `onOpenUrl` keeps receiving matching links. When this
+    /// hook handles a secondary launch, Rune does not fire `onReopen`; bringing a window forward is
+    /// up to the hook. Never called on web or mobile.
+    public func onOpenArgs(_ hook: @escaping (inout State, LaunchArgs, inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onOpenArgsHook = hook
+        return copy
+    }
+
+    /// Controls whether `SingleInstance.claim` serves `org.freedesktop.Application` on the Linux
+    /// session bus for the app's id (default `true`; `App::single_instance_dbus`). Socket handoff
+    /// (`onOpenArgs`, `onOpenUrl`, `onReopen`) stays active either way.
+    public func singleInstanceDbus(_ enabled: Bool) -> App<State> {
+        var copy = self
+        copy.singleInstanceDbusEnabled = enabled
         return copy
     }
 

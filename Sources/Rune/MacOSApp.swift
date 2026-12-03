@@ -411,6 +411,9 @@ public enum MacOSApp {
         let releaseWindowHookOnce: @MainActor () -> Void = {
             windowHooks.release(windowHandle, hasWindow: true)
         }
+        // Unbundled executables hand secondary launches over the Unix socket (`App.onOpenArgs`).
+        let openArgsListening = IncomingArgsInbox.shared.startSingleWindow(
+            hook: appBuilder.onOpenArgsHook, shared: appBuilder.sharedHandle.shared)
         let delegate = RuneAppDelegate(
             keepRunning: appBuilder.keepsRunning || appBuilder.isWindowless,
             onFocusChange: { [weak hostView] focused in
@@ -457,6 +460,7 @@ public enum MacOSApp {
             onTerminate: {
                 _ = systemObserver
                 _ = aspectRatioWatch
+                openArgsListening?.cancel()
                 powerWatch.shutdown()
                 macDisplayWatch?.stop()
                 releaseWindowHookOnce()

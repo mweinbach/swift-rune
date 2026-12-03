@@ -112,8 +112,13 @@ final class UnixInstance: @unchecked Sendable {
     private enum Forward { case delivered, quitting, unavailable }
 
     static func claim(id: String, arguments: [String], baseDirectory: String?) -> Bool {
+        claim(id: id, packet: SingleInstance.encodeLaunchMessage(arguments: arguments.map { OSString($0) }),
+              baseDirectory: baseDirectory)
+    }
+
+    /// Claims `id`, or hands `packet` (a v3 launch message) to its owner.
+    static func claim(id: String, packet: [UInt8], baseDirectory: String?) -> Bool {
         guard let endpoint = Endpoint(id: id, directory: baseDirectory) else { return true }
-        let packet = SingleInstance.encodeHandoffMessage(arguments: arguments)
         let deadline = now + reachFor
         let handedDeadline = now + RelaunchController.maxWaitSeconds
         var abandoned: Identity?
@@ -355,14 +360,20 @@ final class UnixInstance: @unchecked Sendable {
     }
 
     private func readAndDispatch(_ fd: Int32) {
-        let magic = SingleInstance.magicPrefix
-        guard let header = Self.readBytes(fd, count: magic.count + 4), header.starts(with: magic) else { return }
-        let size = header.suffix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << ($1.offset * 8) }
-        guard size <= SingleInstance.maxMessageBytes, let body = Self.readBytes(fd, count: Int(size)),
-              let args = SingleInstance.decodeHandoffArguments(body) else { return }
+        guard let message = Self.read(fd) else { return }
         let quitting = QuitLifecycle.isQuitting || InstanceLaunches.shared.loopExited
         let answered = Self.writeBytes(fd, [quitting ? SingleInstance.quittingByte : SingleInstance.acceptedByte])
-        if answered && !quitting { SingleInstance.handleForwardedArguments(args) }
+        if answered && !quitting { SingleInstance.handleForwarded(message: message) }
+    }
+
+    /// One client's message (`MAGIC_V3` or legacy `MAGIC_V2`, the body's length, the body); `nil`
+    /// for anything else (`linux::read`).
+    static func read(_ fd: Int32) -> InstanceFrame.DecodedMessage? {
+        guard let header = readBytes(fd, count: InstanceFrame.headLen),
+              let version = InstanceFrame.version(ofMagic: header[0..<InstanceFrame.magicLen]) else { return nil }
+        let size = InstanceFrame.readLE(header, at: InstanceFrame.magicLen)
+        guard size <= SingleInstance.maxMessageBytes, let body = readBytes(fd, count: Int(size)) else { return nil }
+        return version == 3 ? InstanceFrame.decodeV3(body) : InstanceFrame.decodeV2(body)
     }
 }
 #endif
