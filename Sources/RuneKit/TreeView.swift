@@ -160,6 +160,8 @@ public struct TreeStyle: Sendable, Equatable {
 /// Named `TreeRowItem` in Swift because `TreeItem<ID>` is kept for legacy callers.
 public struct TreeRowItem<State> {
     public var labelText: String
+    /// Element between the chevron and the icon (`TreeItem::leading`, db1c0bc2b).
+    public var leadingElement: El<State>?
     public var iconSVG: SVGIcon?
     public var iconColorValue: Color?
     public var labelColorValue: Color?
@@ -176,6 +178,25 @@ public struct TreeRowItem<State> {
     /// A file tree's row: the node's name and its folder or file icon (`FileNode.icon(isOpen:)`).
     public static func file<D>(_ node: FileNode<D>, row: TreeRow) -> TreeRowItem<State> {
         TreeRowItem(node.name).icon(node.icon(isOpen: row.expanded == true))
+    }
+
+    /// An element placed between the disclosure chevron and the icon (or label when there is no
+    /// icon), vertically centred and indented with the row. Presses on it go to the leading
+    /// element only and never select, open or toggle the row (`TreeItem::leading`, db1c0bc2b).
+    public func leading(_ e: El<State>) -> TreeRowItem<State> {
+        var copy = self
+        copy.leadingElement = e
+        return copy
+    }
+
+    func prependLeading(_ e: El<State>, gap: Float) -> TreeRowItem<State> {
+        var copy = self
+        if let rest = leadingElement {
+            copy.leadingElement = row().role(.presentation).gap(gap).itemsCenter().child(e).child(rest)
+        } else {
+            copy.leadingElement = e
+        }
+        return copy
     }
 
     public func icon(_ i: SVGIcon) -> TreeRowItem<State> {
@@ -295,7 +316,9 @@ public struct TreeRowItem<State> {
 
     private func appendIcons(to e: inout El<State>, kit k: Kit, row r: TreeRow, style: TreeStyle, chevronW: Float) {
         let isFolder = r.expanded != nil
-        let iconInLane = style.chevronOnly && !isFolder && iconSVG != nil
+        // A file's icon takes the chevron's lane in a chevron-only tree, unless a leading element
+        // sits after the chevron and needs every sibling at the same depth to line up.
+        let iconInLane = style.chevronOnly && !isFolder && iconSVG != nil && leadingElement == nil
         let chevronBox: El<State> = el().key("chevron").size(chevronW, chevronW).itemsCenter().justifyCenter().a11yHidden()
         if let open = r.expanded {
             let chevronColor = r.selected ? style.chevronSelected : style.chevronRest
@@ -309,6 +332,9 @@ public struct TreeRowItem<State> {
             e.children.append(chevronBox.child(chevronGlyph))
         } else if !iconInLane {
             e.children.append(chevronBox)
+        }
+        if let leadingElement {
+            e.children.append(Self.leadingSlot(leadingElement))
         }
 
         if let svg = iconSVG, !(style.chevronOnly && isFolder) {
@@ -384,6 +410,20 @@ public struct TreeRowItem<State> {
         if let d = dotColor {
             e.children.append(el().key("dot").size(6.0, 6.0).rounded(3.0).bg(d).ml(5.0).mr(5.0).a11yHidden())
         }
+    }
+
+    /// Wraps a row's leading element so presses anywhere inside it go to that element only (never
+    /// falling through to the row's selection, open or toggle handlers), while keeping the wrapper
+    /// transparent in the accessibility tree (`tree/view.rs::leading_slot`).
+    static func leadingSlot(_ leading: El<State>) -> El<State> {
+        row()
+            .key("leading")
+            .role(.presentation)
+            .itemsCenter()
+            .onPressTxAny { tx in tx.liveOnly() }
+            .focusable(false)
+            .preserveFocusOnPress(true)
+            .child(leading)
     }
 
     internal static func findCI(_ s: String, _ q: String) -> Range<String.Index>? {
@@ -514,6 +554,8 @@ public struct Tree<State, T: Sendable> {
     private var onOpenHandler: ((inout State, String, inout Tx) -> Void)?
     private var onToggleHandler: ((inout State, String, Bool, inout Tx) -> Void)?
     private var onMenuHandler: ((inout State, String, PointerPress, inout Tx) -> Void)?
+    private var checkboxGet: ((State, String) -> Bool?)?
+    private var checkboxSet: ((inout State, String, Bool, inout Tx) -> Void)?
     private var styleOverride: TreeStyle?
     private var a11yName: String?
     private var rtl: Bool = false
@@ -573,6 +615,24 @@ public struct Tree<State, T: Sendable> {
         return copy
     }
 
+    /// Draws a `Checkbox` as each row's leading element, reports its checked state (`checked`,
+    /// `unchecked` or `mixed`) on each `treeitem` in the accessibility tree, and makes Space
+    /// toggle the focused row's checkbox while Return keeps opening or toggling the row
+    /// (`Tree::checkboxes`, db1c0bc2b).
+    ///
+    /// `get` returns `true` when checked, `false` when unchecked, and `nil` when indeterminate.
+    /// `set` receives the row id and the next value (`false` from `true`, `true` from `false` or
+    /// `nil`); propagating a parent's state to its children stays the app's decision.
+    public func checkboxes(
+        get: @escaping (State, String) -> Bool?,
+        set: @escaping (inout State, String, Bool, inout Tx) -> Void
+    ) -> Tree<State, T> {
+        var copy = self
+        copy.checkboxGet = get
+        copy.checkboxSet = set
+        return copy
+    }
+
     /// Draws a kit scroll bar on the tree's viewport using `KitScrollBarStyle.fromKit` when `on`
     /// is true, following `Rune.systemScrollBars()`. Off by default (`Tree::scroll_bar`, #2574).
     public func scrollBar(_ on: Bool = true) -> Tree<State, T> {
@@ -622,6 +682,8 @@ public struct Tree<State, T: Sendable> {
         let toggleRow = onToggleHandler
         let menuRow = onMenuHandler
         let menuAnchor = menuRow != nil ? TreeMenuAnchor.forTree(treeKey) : nil
+        let checkGet = checkboxGet
+        let checkSet = checkboxSet
 
         let rows: El<State> = col()
             .key("\(treeKey)-rows", byteExact: true)
@@ -631,11 +693,36 @@ public struct Tree<State, T: Sendable> {
                 get(state).visibleID(at: index) ?? ""
             }, build: { state, index in
                 guard let (data, row) = get(state).row(at: index) else { return el() }
-                let item = makeItem?(data, row) ?? TreeRowItem(rowLabel(data))
+                var item = makeItem?(data, row) ?? TreeRowItem(rowLabel(data))
                 let id = row.id
                 let isFolder = row.expanded != nil
+                var checkState: Bool?? = nil
+                if let checkGet, let checkSet {
+                    let current = checkGet(state, id)
+                    let checkbox = Checkbox<State>(checked: current == true)
+                        .indeterminate(current == nil)
+                        .onToggleTx { s, tx in
+                            let next = checkGet(s, id) != true
+                            checkSet(&s, id, next, &tx)
+                        }
+                        .build(k)
+                        .key("checkbox")
+                        .focusable(false)
+                        .preserveFocusOnPress(true)
+                        .a11yHidden()
+                    item = item.prependLeading(checkbox, gap: style.gap)
+                    checkState = .some(current)
+                }
                 var element = item.build(kit: k, row: row, style: style)
                     .key(id)
+                if let checkState {
+                    if let on = checkState {
+                        element = element.checked(on)
+                    } else {
+                        element = element.checkedMixed()
+                    }
+                }
+                element = element
                     .onClickPress { state, press, tx in
                         tx.focus(treeKey)
                         var toggled: Bool? = nil
@@ -697,6 +784,20 @@ public struct Tree<State, T: Sendable> {
             .wFull()
             .child(viewport)
             .onKey { s, ev, tx in
+                if let checkGet, let checkSet {
+                    let isSpace: Bool = switch ev.key {
+                    case .space, .text(" "): true
+                    default: false
+                    }
+                    if isSpace, treeAllowsListMods(ev.mods), !ev.mods.cmd {
+                        let current = get(s)
+                        guard let id = current.cursorID, current.visibleRow(of: id) != nil else { return false }
+                        if tx.keyRepeat() { return true }
+                        let next = checkGet(s, id) != true
+                        checkSet(&s, id, next, &tx)
+                        return true
+                    }
+                }
                 if let menuRow, !tx.keyRepeat() {
                     let m = ev.mods
                     let plain = !m.cmd && !m.ctrl && !m.alt && !m.logo
@@ -770,6 +871,11 @@ public struct Tree<State, T: Sendable> {
         if let menuAnchor { root = root.drawnRectInto(menuAnchor.rootRect) }
         return root
     }
+}
+
+/// Whether a list may react to a key with these modifiers (`list_nav::allows_list_mods`).
+func treeAllowsListMods(_ m: Mods) -> Bool {
+    !(m.alt || (m.ctrl && !m.cmd) || (m.logo && !m.cmd))
 }
 
 extension Kit {
