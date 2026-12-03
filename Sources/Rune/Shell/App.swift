@@ -1336,6 +1336,8 @@ public struct App<State> {
     public var onModifiersHook: ((inout State, Mods, inout Tx) -> Void)? = nil
     public var onVisibilityHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onRestHook: ((inout State, inout Tx) -> Bool)? = nil
+    /// `App::on_memory_warning` (`e130c780c`): runs on a platform memory warning after Rune trims caches.
+    public var onMemoryWarningHook: ((inout State, inout Tx) -> Bool)? = nil
     public var onImeHook: ((inout State, Ime, inout Tx) -> Bool)? = nil
     public var onCloseHook: ((inout State, inout Tx) -> Bool)? = nil
     public var onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)? = nil
@@ -1757,6 +1759,14 @@ public struct App<State> {
     public func onRest(_ hook: @escaping (inout State, inout Tx) -> Bool) -> App<State> {
         var copy = self
         copy.onRestHook = hook
+        return copy
+    }
+
+    /// Runs on `UIApplication.didReceiveMemoryWarning` after Rune trims its caches and after
+    /// `onRest`; return whether visible state changed (`App::on_memory_warning`, `e130c780c`).
+    public func onMemoryWarning(_ hook: @escaping (inout State, inout Tx) -> Bool) -> App<State> {
+        var copy = self
+        copy.onMemoryWarningHook = hook
         return copy
     }
 
