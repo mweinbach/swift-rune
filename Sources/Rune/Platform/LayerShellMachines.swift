@@ -829,7 +829,10 @@ public enum LayerShellPointer {
             }
 
             func clean(_ v: Float) -> Float { v == 0 ? 0 : v }
-            let shiftTurn = mods.shift && !mods.ctrl && rawDx == 0
+            // Shift turns unphased mouse-wheel frames horizontal; phased finger and continuous
+            // scrolls keep their axes in `onWheel` (unhandled deltas still go through
+            // `shiftScrollDelta`) (`0e519728c`).
+            let shiftTurn = mods.shift && !mods.ctrl && rawDx == 0 && !phased
             let dx = shiftTurn ? clean(rawDy) : clean(rawDx)
             let dy = shiftTurn ? 0 : clean(rawDy)
             let ticks = shiftTurn ? nil : rawTicks.map(clean)
