@@ -73,7 +73,8 @@ enum TabStripBand {
         band: (lo: Float, hi: Float),
         active: String?,
         dragging: Int?,
-        landing: Int?
+        landing: Int?,
+        draggingGroup: Range<Int>? = nil
     ) -> [Bool] {
         let count = slots.count
         var start: Float = 0
@@ -91,6 +92,10 @@ enum TabStripBand {
             keep.append(s)
         }
         for case let i? in keep where built.indices.contains(i) {
+            built[i] = true
+        }
+        // A dragged group's members go with its header wherever the band is (e56a8096b).
+        for i in draggingGroup ?? 0..<0 where built.indices.contains(i) {
             built[i] = true
         }
         for (i, t) in slots.enumerated() where t.keep || t.pinned {
