@@ -156,7 +156,39 @@ extension DecodedImage {
 /// without allocating a new wrapper (`#1844`, `#1907`) and `ImageAtlas` copies outside the lock (`#1832`).
 private final class SharedRGBABuffer: @unchecked Sendable {
     var bytes: [UInt8]
-    init(_ bytes: [UInt8]) { self.bytes = bytes }
+    /// Caller-owned shared bytes (`FrameData::SharedRgba`, `9975c7b2e`): never recycled or mutated in place.
+    let shared: SharedPixelBytes?
+    init(_ bytes: [UInt8]) {
+        self.bytes = bytes
+        self.shared = nil
+    }
+    init(shared: SharedPixelBytes) {
+        self.bytes = shared.bytes
+        self.shared = shared
+    }
+}
+
+/// Immutable, reference-counted straight-alpha sRGB RGBA8 bytes that a producer's cache and any
+/// number of `Pixels` handles share with zero CPU copy (`Arc<[u8]>` in `Pixels::from_shared` /
+/// `Pixels::set_shared`, `9975c7b2e`). GPU uploads read straight from `bytes`.
+public final class SharedPixelBytes: @unchecked Sendable {
+    /// The shared bytes (`width * height * 4`, rows top first).
+    public let bytes: [UInt8]
+
+    public init(_ bytes: [UInt8]) {
+        self.bytes = bytes
+    }
+
+    public var count: Int { bytes.count }
+    public var isEmpty: Bool { bytes.isEmpty }
+}
+
+/// `width * height * 4` without overflow (`pixels.rs::rgba_byte_len`).
+@inline(__always)
+func pixelsRGBAByteLen(_ width: UInt32, _ height: UInt32) -> Int? {
+    let (n, o1) = Int(width).multipliedReportingOverflow(by: Int(height))
+    let (bytes, o2) = n.multipliedReportingOverflow(by: 4)
+    return o1 || o2 ? nil : bytes
 }
 
 /// Streamable per-frame RGBA8 image buffer (`rune::Pixels`).
@@ -194,6 +226,68 @@ public final class Pixels: @unchecked Sendable {
 
     public init() {
         self.id = Self.idGenerator.take()
+    }
+
+    private convenience init(width: UInt32, height: UInt32, buffer: SharedRGBABuffer) {
+        self.init()
+        widthValue = width
+        heightValue = height
+        rgbaBuffer = buffer
+        generationValue = 1
+    }
+
+    /// Creates a handle owning straight-alpha sRGB RGBA8 bytes (`width * height * 4` bytes, rows top
+    /// first) without copying `rgba` (`Pixels::from_rgba`, `9975c7b2e`). The initial generation is
+    /// non-zero so the first `ImageAtlas` placement stages it immediately.
+    ///
+    /// Returns an empty handle if `rgba.count` does not match `width * height * 4` or is empty,
+    /// matching `set`.
+    public static func fromRGBA(width: UInt32, height: UInt32, rgba: [UInt8]) -> Pixels {
+        guard !rgba.isEmpty, pixelsRGBAByteLen(width, height) == rgba.count,
+              width <= IMAGE_MAX_SIDE, height <= IMAGE_MAX_SIDE else { return Pixels() }
+        return Pixels(width: width, height: height, buffer: SharedRGBABuffer(rgba))
+    }
+
+    /// Creates a handle sharing `shared` straight-alpha sRGB RGBA8 bytes with zero CPU copy and zero
+    /// extra buffer allocation, so a producer's cache and the view share one buffer and GPU upload
+    /// reads directly from it (`Pixels::from_shared`, `9975c7b2e`).
+    ///
+    /// Returns an empty handle if `shared.count` does not match `width * height * 4` or is empty.
+    public static func fromShared(width: UInt32, height: UInt32, _ shared: SharedPixelBytes) -> Pixels {
+        guard !shared.isEmpty, pixelsRGBAByteLen(width, height) == shared.count,
+              width <= IMAGE_MAX_SIDE, height <= IMAGE_MAX_SIDE else { return Pixels() }
+        return Pixels(width: width, height: height, buffer: SharedRGBABuffer(shared: shared))
+    }
+
+    /// Replaces the image with shared straight-alpha sRGB RGBA8 bytes without copying them or
+    /// allocating another backing buffer (`Pixels::set_shared`, `9975c7b2e`).
+    ///
+    /// Call from any thread: like `set`, it wakes windows and overlays showing this handle. A buffer
+    /// whose length is not `width * height * 4` is dropped without publishing a frame or displacing
+    /// the previous one; passing an empty buffer clears the handle.
+    public func setShared(width: UInt32, height: UInt32, _ shared: SharedPixelBytes) {
+        guard pixelsRGBAByteLen(width, height) == shared.count else { return }
+        guard width <= IMAGE_MAX_SIDE, height <= IMAGE_MAX_SIDE else { return }
+        let fresh = shared.isEmpty ? nil : SharedRGBABuffer(shared: shared)
+        var replaced: SharedRGBABuffer?
+        let (toWake, wakesToNotify) = lock.withLock { () -> ([Waker], [LiveWake]) in
+            ticketValue &+= 1
+            widthValue = width
+            heightValue = height
+            replaced = rgbaBuffer
+            rgbaBuffer = fresh
+            decodedMips = nil
+            generationValue &+= 1
+            return (collectWakersLocked(), collectLiveWakesLocked())
+        }
+        replaced = nil
+        notifySubscribers(toWake: toWake, wakesToNotify: wakesToNotify)
+    }
+
+    /// The caller-owned shared bytes currently displayed, if the frame came from `fromShared` /
+    /// `setShared` (zero-copy identity check for tests and producers).
+    public var sharedBytes: SharedPixelBytes? {
+        lock.withLock { rgbaBuffer?.shared }
     }
 
     public func setSourceURL(_ url: String) {
@@ -248,7 +342,7 @@ public final class Pixels: @unchecked Sendable {
 
         // Fast path: reuse SharedRGBABuffer in place when uniquely referenced.
         let fastResult: ([UInt8], [Waker], [LiveWake])? = lock.withLock {
-            if isKnownUniquelyReferenced(&rgbaBuffer), let existing = rgbaBuffer {
+            if isKnownUniquelyReferenced(&rgbaBuffer), let existing = rgbaBuffer, existing.shared == nil {
                 ticketValue &+= 1
                 let old = existing.bytes
                 existing.bytes = incoming
@@ -284,6 +378,11 @@ public final class Pixels: @unchecked Sendable {
     }
 
     private func reclaimBuffer(_ buf: inout SharedRGBABuffer?) -> [UInt8] {
+        // Replacing caller-owned shared bytes hands nothing back (`reclaim_rgba`, `9975c7b2e`).
+        if let b = buf, b.shared != nil {
+            buf = nil
+            return []
+        }
         if isKnownUniquelyReferenced(&buf), let b = buf {
             let out = b.bytes
             b.bytes = []
