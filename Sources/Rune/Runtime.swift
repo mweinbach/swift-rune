@@ -1355,6 +1355,8 @@ public final class Runtime<State> {
     }
     /// Mount time (scaled runtime `t`) per `(NodeId, SVGIcon)` for finite-duration animated icons (#1291).
     internal var iconAnimMounts: [IconAnimMountKey: Double] = [:]
+    /// Per-instance playback clocks for icons with explicit rate/playback (`IconPlaybackRuntime.swift`, upstream 2ba27b264).
+    internal let iconPlayback = IconPlaybackRuntimeState()
 
     internal func beginAnimatedIconFrame() {
         animatedIconsActive = false
@@ -1389,6 +1391,9 @@ public final class Runtime<State> {
         opacity: Float,
         at now: Double
     ) -> AnimatedIconQuad? {
+        if let controls = iconAnimControls(nodeId: nodeId) {
+            return sampleControlledAnimatedIcon(svg, controls: controls, nodeId: nodeId, pixelSize: pixelSize, drawnSize: drawnSize, origin: origin, mirrored: mirrored, color: color, opacity: opacity, at: now)
+        }
         let alphaMin: Float = 1.0 / 255.0
         guard !reducedMotion, opacity > alphaMin, color.a > alphaMin else { return nil }
         let scaledNow = cxSettings.scaledTime(at: now)
@@ -9493,7 +9498,7 @@ public final class Runtime<State> {
                             && abs(effGlyphTurn) <= 1e-6
                             && abs(avgScale - 1.0) < 1e-5
                         let iconKind = textSystem.iconKind(svg)
-                        if iconKind == .animatedMono, !reducedMotion, drawn > 1e-4 {
+                        if iconKind == .animatedMono, !reducedMotion || iconPlaybackHonoredUnderReducedMotion(p.id), drawn > 1e-4 {
                             let canvas: Int
                             let scaleSide: Float?
                             let atX: Float
