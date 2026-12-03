@@ -82,6 +82,24 @@ public enum Placement: String, Sendable, Hashable {
         case (.right, .end): .rightEnd
         }
     }
+
+    /// Reconstructs a `Placement` from its `Side` and `Align` (`Placement::from_parts`, `1dcbb2c30`).
+    public static func fromParts(_ side: Side, _ align: Align) -> Placement {
+        from(side: side, align: align)
+    }
+
+    /// Returns this placement flipped to the opposite side while preserving alignment
+    /// (`Placement::opposite_side`, `1dcbb2c30`).
+    public func oppositeSide() -> Placement {
+        let (side, align) = split()
+        let opp: Side = switch side {
+        case .top: .bottom
+        case .bottom: .top
+        case .left: .right
+        case .right: .left
+        }
+        return .fromParts(opp, align)
+    }
 }
 
 /// Sanitize a non-negative finite float (matching `tokens::metrics::non_neg`).

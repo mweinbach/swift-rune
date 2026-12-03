@@ -8,6 +8,14 @@ public enum Grip<T: Sendable>: Sendable {
     case idle
     case held(data: T, heard: Vec2?, unheard: Vec2?)
 
+    /// An idle grip (`Grip::default`).
+    public init() {
+        self = .idle
+    }
+
+    /// What the press started, while held (`Grip::get`).
+    public func get() -> T? { data }
+
     public var data: T? {
         if case .held(let d, _, _) = self { return d }
         return nil
@@ -63,6 +71,13 @@ public enum Grip<T: Sendable>: Sendable {
     @discardableResult
     public mutating func lose() -> T? {
         release()
+    }
+
+    /// The pointer moved to `at`, as an `onPointerMove` sees it (`Grip::pointer`). Returns what
+    /// the grip held when this shows its release was lost.
+    @discardableResult
+    public mutating func pointer(_ at: Vec2) -> T? {
+        pointerMoved(to: at)
     }
 
     private mutating func replace(with next: Grip<T>) -> T? {

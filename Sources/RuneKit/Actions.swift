@@ -270,15 +270,72 @@ extension ButtonVariant {
     var isGhost: Bool { self == .ghost || self == .ghostMuted || self == .ghostFaint }
 }
 
-struct ButtonSkin {
-    var fill: Color
-    var hover: Color
-    var pressed: Color
-    var ink: Color
-    var icon: Color
-    var shadows: [Shadow] = []
-    var sheen: (Color, Color)?
-    var disabledOpacity: Float = 0.5
+/// Resolved surface tokens for a button variant: fill, sheen, shadows, ring, hover/press
+/// overlays, ink, icon colour and disabled layer opacity (`rune_kit::ButtonSkin`, `1dcbb2c30`).
+/// Construct from a `ButtonVariant` via `ButtonSkin.forVariant` and apply to any custom element
+/// via `ButtonSkin.paint`.
+public struct ButtonSkin: Sendable {
+    public var fill: Color
+    public var hover: Color
+    public var pressed: Color
+    public var ink: Color
+    public var icon: Color
+    /// Elevation shadows, already resolved through `Kit.shadowLayers`.
+    public var shadows: [Shadow] = []
+    public var sheen: (Color, Color)?
+    /// An `inset 0 0 0 w` box-shadow ring, which keeps its fractional width.
+    public var ring: (Float, Color)?
+    public var disabledOpacity: Float = 0.5
+
+    public init(
+        fill: Color,
+        hover: Color,
+        pressed: Color,
+        ink: Color,
+        icon: Color,
+        shadows: [Shadow] = [],
+        sheen: (Color, Color)? = nil,
+        ring: (Float, Color)? = nil,
+        disabledOpacity: Float = 0.5
+    ) {
+        self.fill = fill
+        self.hover = hover
+        self.pressed = pressed
+        self.ink = ink
+        self.icon = icon
+        self.shadows = shadows
+        self.sheen = sheen
+        self.ring = ring
+        self.disabledOpacity = disabledOpacity
+    }
+
+    /// Resolves the kit's surface tokens for `variant` (`ButtonSkin::for_variant`).
+    public static func forVariant(_ k: Kit, _ variant: ButtonVariant) -> ButtonSkin {
+        k.buttonSkin(variant)
+    }
+
+    /// Shadows painted on the surface: elevation followed by the inset ring, if any.
+    internal var paintedShadows: [Shadow] {
+        guard let (w, color) = ring else { return shadows }
+        return shadows + [Shadow(y: 0, blur: 0, spread: w, color: color, inset: true)]
+    }
+
+    /// Paints this button skin onto `e` for `state`. `.rest` leaves live hover/press overlays to
+    /// the runtime when `interactive` is true (`ButtonSkin::paint`).
+    public func paint<S>(_ k: Kit, _ e: El<S>, _ state: ControlVisualState, interactive: Bool) -> El<S> {
+        let ringed = k.focusRingState(
+            e.focusable(interactive && state != .disabled),
+            2.0,
+            2.0,
+            state == .focus && interactive
+        )
+        var out = k.surfaceState(ringed, state, base: fill, hover: hover, pressed: pressed, interactive: interactive)
+            .shadows(paintedShadows)
+        if let (top, bottom) = sheen {
+            out = out.gradient(top, bottom)
+        }
+        return out
+    }
 }
 
 extension Kit {
@@ -298,7 +355,7 @@ extension Kit {
         case .outline, .loading:
             var skin = ghost
             let loading = variant == .loading
-            skin.shadows = [Shadow(y: 0, blur: 0, spread: loading ? 0.5 : 1, color: c.borderMuted, inset: true)]
+            skin.ring = (loading ? 0.5 : 1, c.borderMuted)
             if loading {
                 skin.fill = c.layer02
                 skin.hover = .transparent
@@ -326,7 +383,7 @@ extension Kit {
         default: skin.fill
         }
         var button = focusRingState(
-            node.bg(fill).shadows(skin.shadows),
+            node.bg(fill).shadows(skin.paintedShadows),
             2.0,
             2.0,
             state == .focus && enabled
