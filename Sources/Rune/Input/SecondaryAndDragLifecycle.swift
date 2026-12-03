@@ -313,6 +313,7 @@ extension Runtime {
     /// Captures a secondary press at `pos` without firing primary handlers (`Runtime::secondary_down`).
     public func secondaryDown(at pos: Vec2, at now: Double = 0.0) {
         if recordRawPointerButton(.secondary, pressed: true) { return }
+        interruptScrollCoast(nil)
         if slice2State.autoscroll.press(.secondary) { return }
         // A secondary press is input: a resting poll's change splits from it (#970).
         let inputMark = noteInput(at: now)

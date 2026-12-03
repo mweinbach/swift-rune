@@ -85,6 +85,8 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
             handle?.withLockedRuntime { host.serviceDemand(runtime: $0) }
         }
         configure()
+        // Linux/BSD overlays get no OS trackpad momentum: Rune synthesizes it (overlay/app.rs, 93b148549).
+        handle.withLockedRuntime { $0.setTrackpadMomentum(TrackpadMomentum.nativeDefault) }
         let xid = rune_overlay_xid(window)
         let name = backend == RuneOverlayLayer ? "Wayland layer-shell" : backend == RuneOverlayXWayland ? "XWayland" : "X11"
         handle.desktopCreated(windowNumber: xid == 0 ? nil : xid, capabilities: OverlayCapabilities(

@@ -33,7 +33,7 @@ public extension WheelEvent {
 
 // MARK: - Runtime Canvas Gesture, Wheel Lock & Touch
 
-private enum WheelStart {
+internal enum WheelStart {
     case unknown, at(Int?)
 }
 
@@ -278,6 +278,7 @@ extension Runtime {
             let (scrollDx, scrollDy): (Float, Float) = (ev.mods.shift && !ev.mods.ctrl && ev.dx == 0 && ev.dy != 0 && !ev.precise)
                 ? (ev.dy, 0)
                 : (ev.dx, ev.dy)
+            if trackpadWheelScroll(gesture: gesture, dx: scrollDx, dy: scrollDy, event: ev, phased: phased, at: targetPos, start: start, now: now) { return }
             wheelScrollLocked(gesture: gesture, dx: scrollDx, dy: scrollDy, notch: ev.notch, phased: phased, at: targetPos, start: start, now: now)
         }
     }
@@ -320,6 +321,7 @@ extension Runtime {
                 return nil
             }()
             if let path = latchedPath ?? scrollContainerAt(at: targetPos, axis: .horizontal) {
+                interruptScrollCoast(path: path, horizontal: true)
                 if notch {
                     logEvent(String(format: "wheel-x %.1f", dx))
                     _ = startOrRetargetWheelNotchX(path: path, dx: dx, at: now)
@@ -345,7 +347,7 @@ extension Runtime {
     }
 
     /// An exhausted viewport passes a new run to its enclosing viewport, honoring `El.wheelScrolls(_:)` (`#1214`).
-    private func verticalWheelTarget(dy: Float, at point: Vec2, start: WheelStart) -> Int? {
+    internal func verticalWheelTarget(dy: Float, at point: Vec2, start: WheelStart) -> Int? {
         var next: Int?
         switch start {
         case .unknown: next = gestureStartIndex(at: point)
@@ -384,6 +386,7 @@ extension Runtime {
         let node = flatNodes[i]
         let path = node.path
         guard let limit = scrollMaxExtents[path]?.y else { return }
+        interruptScrollCoast(path: path, horizontal: false)
         logEvent(String(format: "wheel %.1f", dy))
         if notch {
             let moved = startOrRetargetWheelNotchY(path: path, dy: dy, at: now)
