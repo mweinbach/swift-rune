@@ -66,18 +66,9 @@ struct Sync3355RuntimeToolingHeadlessSceneSetupTests {
         return app
     }
 
-    /// `App::into_parts` + `runtime_for_configured`: the scene's setup reaches the runtime.
+    /// `App::into_parts` + `runtime_for_configured` -> `App.makeRuntime(sceneName:)`.
     private func runtimeForScene(_ scene: String?) -> Runtime<ListState> {
-        var tx = Tx()
-        let (state, setup) = withSceneSetup { () -> ListState in
-            var s = ListState()
-            if let scene, let apply = Self.scenes[scene] { apply(&s, &tx) }
-            return s
-        }
-        let rt = Runtime<ListState>(state: state, viewport: Vec2(300, 200), pixelScale: 1.0, systemDark: true,
-                                    waker: Waker(), onKey: nil, view: Self.listView)
-        rt.mergeSceneSetup(setup)
-        return rt
+        Self.listApp().makeRuntime(viewport: Vec2(300, 200), pixelScale: 1.0, systemDark: true, sceneName: scene)
     }
 
     private func tree(_ rt: Runtime<ListState>) -> [String: Any] {

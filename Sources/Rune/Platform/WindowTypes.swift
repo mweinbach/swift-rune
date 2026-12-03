@@ -1966,6 +1966,9 @@ public enum RuneMultiWindow {
         try args.checkCaptureArguments()
         let flat = flatten(windows)
         try validate(flat)
+        // `d4cf8549d`: `--window KEY` naming an `openWindow` window, window-switching scripts and
+        // `--list-windows --scene` run the multi-window headless pool.
+        if let routed = try HeadlessWindows.routeMultiWindow(flat, args: args) { return routed }
         let keys = flat.map(\.key)
         if args.listWindows {
             for key in keys {

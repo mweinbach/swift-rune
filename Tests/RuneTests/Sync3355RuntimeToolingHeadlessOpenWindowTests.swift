@@ -276,7 +276,7 @@ struct Sync3355RuntimeToolingHeadlessOpenWindowTests {
         }
         let windows = [AppWindowSpec(key: "main", app: AppSpec(title: "Main", size: Vec2(60, 40), state: 0) { _, _ in el() }).boxed()]
         #expect(throws: MultiWindowError.unknownWindow(key: "nope", available: ["main"])) {
-            _ = try HeadlessWindows.routeMultiWindow(windows, args: ToolingArgs.parse(["--force-cpu", "--window", "nope", "--tree", tree.path]))
+            _ = try RuneMultiWindow.runHeadless(windows, args: ToolingArgs.parse(["--force-cpu", "--window", "nope", "--tree", tree.path]))
         }
         #expect(!FileManager.default.fileExists(atPath: tree.path))
     }
@@ -295,11 +295,10 @@ struct Sync3355RuntimeToolingHeadlessOpenWindowTests {
             },
         ]) { _, _ in el().wFull().hFull().bg(Self.red) }
         let windows = [AppWindowSpec(key: "main", app: main).boxed()]
-        // `RuneMultiWindow.runHeadless` routes here once its hook lands (WindowTypes.swift, S3).
-        let out = try #require(try HeadlessWindows.routeMultiWindow(windows, args: ToolingArgs.parse([
+        let out = try RuneMultiWindow.runHeadless(windows, args: ToolingArgs.parse([
             "--force-cpu", "--scene", "popout", "--window", "popout-1", "--scale", "1",
             "--snap", dir.appendingPathComponent("popout.png").path, "--tree", tree.path,
-        ])))
+        ]))
         #expect((out.finalFrame.width, out.finalFrame.height) == (72, 48))
         let px = pixel(out.finalFrame, 36, 24)
         #expect(px[1] > 245 && px[0] < 10 && px[2] < 10, "expected green popout: \(px)")

@@ -45,10 +45,14 @@ public enum MacOSApp {
         MediaPlaybackGate.enable()
         HeadlessRunner.registerFonts(appBuilder.fontData)
 
-        var initialState = appBuilder.makeState()
         var initTx = Tx()
-        if let sceneName = parsed.sceneName, let applyScene = appBuilder.scenes[sceneName] {
-            applyScene(&initialState, &initTx)
+        // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` apply after the first layout.
+        let (initialState, initialSceneSetup) = withSceneSetup { () -> State in
+            var s = appBuilder.makeState()
+            if let sceneName = parsed.sceneName, let applyScene = appBuilder.scenes[sceneName] {
+                applyScene(&s, &initTx)
+            }
+            return s
         }
 
         let vp = parsed.viewportOverride ?? appBuilder.size
@@ -88,6 +92,7 @@ public enum MacOSApp {
             view: appBuilder.view
         )
         runtime.windowTitle = appBuilder.title
+        runtime.mergeSceneSetup(initialSceneSetup)
         runtime.recordEvents = false
         runtime.urlOpener.headless = false
         runtime.srgbBlend = appBuilder.srgbBlendEnabled
@@ -525,7 +530,8 @@ public enum MacOSApp {
             }
             return true
         })
-        appBuilder.setupHook?(waker)
+        let ((), setupSceneSetup) = withSceneSetup { appBuilder.setupHook?(waker) }
+        runtime.mergeSceneSetup(setupSceneSetup)
 
         if initiallyHidden {
             ReadySignal.ready()
