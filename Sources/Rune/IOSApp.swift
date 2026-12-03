@@ -83,6 +83,9 @@ public enum IOSApp {
         )
         controller.configure(app)
         controller.runeView.forcesReducedMotion = parsed.reducedMotion
+        #if os(iOS)
+        controller.listenForIncomingURLs()
+        #endif
         try controller.runeView.configureTrace(parsed)
         return controller
     }
@@ -191,6 +194,33 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     private var lifecycleTokens: [any NSObjectProtocol] = []
     #if os(iOS)
     private var scrollTopSentinel: IOSScrollTopSentinel?
+    /// Hardware keyboard routing, key repeat and ⌘ shortcuts (`platform/ios/{keys,presses}.rs`).
+    private lazy var pressRouter: IOSPressRouter = {
+        let router = IOSPressRouter()
+        router.deliver = { [unowned self] effect in
+            let now = nowSeconds()
+            switch effect {
+            case .key(let key, let pressed, let isRepeat):
+                return runtime.hostInput(pressed ? .keyPress : .keyRelease) {
+                    IOSKeyDelivery.deliver(key, pressed: pressed, repeat: isRepeat, to: runtime, at: now)
+                }
+            case .modifiersChanged(let mods, _):
+                runtime.hostInput(.keyRelease) { IOSKeyDelivery.modifiersChanged(mods, to: runtime, at: now) }
+                return true
+            case .keysLost:
+                return IOSKeyDelivery.keysLost(runtime, at: now)
+            case .scheduleRepeat:
+                return false
+            }
+        }
+        router.canDraw = { [unowned self] in hostState.canDraw }
+        router.invalidate = { [unowned self] in invalidateFrame() }
+        return router
+    }()
+    /// UIKit feedback generators for `Tx.haptic` (`platform/ios/haptics.rs`).
+    private let hapticEngine = IOSHapticEngine()
+    /// `UIDocumentPickerViewController` presenter for file dialogs (`platform/ios/{picker,files}.rs`).
+    fileprivate let documentPicker = IOSDocumentPickerCoordinator()
     #endif
 
     #if canImport(Metal)
@@ -305,8 +335,19 @@ public final class RuneIOSView<State>: UIView, UITextInput {
 
     isolated deinit {
         lifetime.markDeallocating()
+        cancelHardwareKeys()
         stepHost(.destroy)
+        #if os(iOS)
+        documentPicker.shutdown()
+        #endif
         runtime.cancelPreparedText()
+    }
+
+    /// Background, window detach or teardown: cancels key repeat and releases held keys.
+    fileprivate func cancelHardwareKeys() {
+        #if os(iOS)
+        pressRouter.cancel()
+        #endif
     }
 
     // MARK: - Host lifecycle machine (upstream ca92ffe61, 763a7ba7a, e130c780c)
@@ -330,9 +371,12 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         let now = nowSeconds()
         for effect in effects {
             switch effect {
-            case .attachSurface, .resizeSurface, .detachSurface, .setSafeArea, .setKeyboardInset:
+            case .attachSurface, .resizeSurface, .setSafeArea, .setKeyboardInset:
                 // `layoutSubviews` / `updateSafeArea` own the Metal layer and inset merging.
                 break
+            case .detachSurface:
+                // `DetachSurface` drops haptics queued for a surface that is gone.
+                _ = runtime.takeHaptics()
             case .setVisible, .setActive:
                 // Scene notifications in `RuneIOSViewController` own visibility and focus.
                 break
@@ -362,7 +406,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             case .touch(let id, let phase, _, _, _):
                 if phase == .cancelled, activeContact?.id == id { cancelActiveContact() }
             case .keysLost:
-                runtime.dispatchModifiers(.none, at: now)
+                cancelHardwareKeys()
             case .startDisplayLink, .scheduleWakeAfter:
                 redraw = true
             case .stopDisplayLink, .drawFrame:
@@ -422,6 +466,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             stepHost(.becomeActive)
         case .didEnterBackground:
             cancelActiveContact()
+            cancelHardwareKeys()
             stepHost(.backgrounded)
         case .willEnterForeground:
             syncSystemPreferences()
@@ -508,6 +553,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             finishTrace()
             textIdleObserver = nil
             windowRest.step(.unseen)
+            cancelHardwareKeys()
             stepHost(.windowDetached)
         } else {
             // Preferences persist before attach so the attach replays the live values.
@@ -949,6 +995,16 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             firstFrame?()
         }
         let active = runtime.isAnimating || compositor?.isAnimating == true || nativeTrace?.keepsDrawing == true
+        #if os(iOS)
+        // `haptics.rs`: play queued haptics only for a presented, visible frame.
+        IOSHaptics.flush(runtime.takeHaptics(), play: hostState.canDraw) { hapticEngine.perform($0, view: self) }
+        // `links.rs`: `Tx.openUrlThen` opens through UIApplication and reports back.
+        for request in runtime.takeOpenUrlThen() {
+            _ = runtime.resolveOpenUrlThen(request.id, result: IOSLinks.openURL(request.url), at: nowSeconds())
+        }
+        // `view.rs` file-dialog pump: present the next queued picker over this view.
+        documentPicker.pump(runtime, from: self) { [weak self] in self?.invalidateFrame() }
+        #endif
         windowRest.step(.drew(now: ProcessInfo.processInfo.systemUptime, lowMemory: false))
         if let reports, needsFrameReport {
             reports.record(FrameEncoded(
@@ -1146,10 +1202,13 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         invalidateFrame()
     }
 
-    private func unhandledPresses(_ presses: Set<UIPress>, began: Bool, event: UIPressesEvent?) -> Set<UIPress> {
+    private func unhandledPresses(_ presses: Set<UIPress>, began: Bool, event: UIPressesEvent?,
+                                  remoteOnly: Bool = false) -> Set<UIPress> {
         var unhandled = presses
         let now = nowSeconds()
         for press in presses {
+            // Keyboard presses already went through `IOSPressRouter` on iOS.
+            if remoteOnly && press.key != nil { continue }
             let flags = press.key?.modifierFlags ?? []
             let mods = Mods(
                 shift: flags.contains(.shift),
@@ -1171,14 +1230,51 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        #if os(iOS)
+        let remaining = unhandledPresses(pressRouter.route(presses, phase: .began), began: true, event: event, remoteOnly: true)
+        #else
         let remaining = unhandledPresses(presses, began: true, event: event)
+        #endif
         if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
     }
 
     public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        #if os(iOS)
+        let remaining = unhandledPresses(pressRouter.route(presses, phase: .ended), began: false, event: event, remoteOnly: true)
+        #else
         let remaining = unhandledPresses(presses, began: false, event: event)
+        #endif
         if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
     }
+
+    #if os(iOS)
+    public override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = pressRouter.route(presses, phase: .changed)
+        if !remaining.isEmpty { super.pressesChanged(remaining, with: event) }
+    }
+
+    public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = unhandledPresses(pressRouter.route(presses, phase: .cancelled), began: false, event: event, remoteOnly: true)
+        if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
+    }
+
+    // MARK: - Edit actions (`platform/ios/edit_actions.rs`)
+
+    public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if let edit = IOSEditAction.from(action) { return IOSEditActions.canPerform(edit, in: runtime) }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    public override func copy(_ sender: Any?) { performEdit(.copy) }
+    public override func cut(_ sender: Any?) { performEdit(.cut) }
+    public override func paste(_ sender: Any?) { performEdit(.paste) }
+    public override func selectAll(_ sender: Any?) { performEdit(.selectAll) }
+
+    private func performEdit(_ action: IOSEditAction) {
+        let handled = runtime.hostInput(.keyPress) { IOSEditActions.perform(action, in: runtime, at: nowSeconds()) }
+        if handled { invalidateFrame() }
+    }
+    #endif
 
     private static func remoteKey(_ type: UIPress.PressType) -> Key? {
         switch type {
@@ -1275,6 +1371,27 @@ public final class RuneIOSViewController<State>: UIViewController {
     isolated deinit {
         watchdog.invalidate()
     }
+
+    #if os(iOS)
+    private var incomingURLs: IncomingURLInbox.Listening?
+
+    /// Routes UIKit URL opens (`IOSLinks.handle*`) to `App.onOpenUrl` (`links.rs` incoming glue):
+    /// prepare the inbox, listen with this runtime, then settle so startup links are replayed.
+    fileprivate func listenForIncomingURLs() {
+        let glue = IOSIncomingURLGlue()
+        let inbox = IncomingURLInbox.shared
+        inbox.prepare(glue: glue)
+        incomingURLs = inbox.listen(runtime: runeView.runtime, glue: glue) { [weak self] update in
+            nonisolated(unsafe) let apply = update
+            Task { @MainActor in
+                guard let self else { return }
+                self.runeView.runtime.update(at: self.runeView.nowSeconds(), apply)
+                self.wake()
+            }
+        }
+        inbox.settle(glue: glue)
+    }
+    #endif
 
     /// Pauses or resumes the display link, keeping the watchdog and target pacer in step.
     private func setLinkPaused(_ paused: Bool) {
@@ -1416,6 +1533,7 @@ public final class RuneIOSViewController<State>: UIViewController {
 
     @objc private func sceneHidden() {
         updateVisibility(false)
+        runeView.cancelHardwareKeys()
         runeView.finishTrace(enteringBackground: true)
     }
 
