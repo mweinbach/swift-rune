@@ -16,7 +16,7 @@ struct WaylandDrag {
     struct RuneWaylandDropStatus *target;
     uint64_t initial_local_drops;
     int within_app, result, left_pointer, dropped;
-    uint32_t action;
+    uint32_t action, offered_actions;
 };
 
 static void drag_target(void *context, struct wl_data_source *source, const char *mime) {
@@ -58,8 +58,12 @@ static void drag_finished(void *context, struct wl_data_source *source) {
     (void)source;
     struct WaylandDrag *d = context;
     if (!d->within_app && d->target->local_drops != d->initial_local_drops) d->result = 0;
-    else if (d->action == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) d->result = 1;
-    else if (d->action == WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) d->result = 2;
+    else if (d->action & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) d->result = 2;
+    else if (d->action & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) d->result = 1;
+    /* No action (Hyprland <= 0.57.2) or an unresolved Ask: Copied whenever Copy was offered,
+       Moved when only Move was, else Cancelled (SourceAction::finished_outcome, 99f808675). */
+    else if (d->offered_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) d->result = 1;
+    else if (d->offered_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) d->result = 2;
     else d->result = 0;
 }
 static void drag_action(void *context, struct wl_data_source *source, uint32_t action) {
@@ -76,6 +80,8 @@ static int begin(RuneLinuxDrag *base, const RuneMimeData *data, unsigned operati
     uint32_t allowed = 0;
     if (operations & 1u) allowed |= WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
     if (operations & 2u) allowed |= WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+    /* DragOperation.ask (Swift bit 1 << 4) -> dnd_action::ask (99f808675). */
+    if (operations & 16u) allowed |= WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
     if (!allowed || !data || !data->count || d->source ||
         !rune_wayland_drag_context(d->window_id, &seat) || !seat.serial ||
         seat.target->active || seat.target->consumed_serial == seat.serial) return 0;
@@ -92,6 +98,7 @@ static int begin(RuneLinuxDrag *base, const RuneMimeData *data, unsigned operati
     d->target->consumed_serial = seat.serial;
     d->initial_local_drops = seat.target->local_drops;
     d->action = 0;
+    d->offered_actions = allowed;
     d->dropped = 0;
     d->result = -1;
     wl_data_source_add_listener(d->source, &drag_events, d);
