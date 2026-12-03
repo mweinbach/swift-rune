@@ -107,6 +107,7 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
     var customActions: [AccessibilityCustomAction] = []
     var extraActions: [String] = []
     var modalHiddenLiveRegions: [AccessibilityIdentity: UInt64] = [:]
+    var testId: String?
 
     func copy() -> AccessibilityNodeWave1BStorage {
         let c = AccessibilityNodeWave1BStorage()
@@ -135,6 +136,7 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
         c.customActions = customActions
         c.extraActions = extraActions
         c.modalHiddenLiveRegions = modalHiddenLiveRegions
+        c.testId = testId
         return c
     }
 
@@ -145,7 +147,7 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
         controls.isEmpty && owns.isEmpty && hasPopup == nil && orientation == nil &&
         autoComplete == nil && current == nil && inputMode == nil && autofill == nil &&
         !isAriaDisabled && !isRequired && !isMultiselectable && !liveRegionOff &&
-        customActions.isEmpty && extraActions.isEmpty && modalHiddenLiveRegions.isEmpty
+        customActions.isEmpty && extraActions.isEmpty && modalHiddenLiveRegions.isEmpty && testId == nil
     }
 
     static func == (lhs: AccessibilityNodeWave1BStorage, rhs: AccessibilityNodeWave1BStorage) -> Bool {
@@ -174,7 +176,8 @@ private final class AccessibilityNodeWave1BStorage: @unchecked Sendable, Equatab
             lhs.liveRegionOff == rhs.liveRegionOff &&
             lhs.customActions == rhs.customActions &&
             lhs.extraActions == rhs.extraActions &&
-            lhs.modalHiddenLiveRegions == rhs.modalHiddenLiveRegions
+            lhs.modalHiddenLiveRegions == rhs.modalHiddenLiveRegions &&
+            lhs.testId == rhs.testId
         )
     }
 }
@@ -270,6 +273,11 @@ public struct AccessibilityNode: Sendable, Equatable {
     public var listStart: UInt64? {
         get { _w1b?.listStart }
         set { if _w1b != nil || newValue != nil { ensureW1B().listStart = newValue } }
+    }
+    /// Test selector identifier (`El.testId`, 320e59160), mirrored to the web DOM and `--tree`.
+    public var testId: String? {
+        get { _w1b?.testId }
+        set { if _w1b != nil || newValue != nil { ensureW1B().testId = newValue } }
     }
     /// ARIA `aria-rowcount` (`El.rowCount`, commit e565a1e39).
     public var rowCount: Int? {
@@ -981,6 +989,13 @@ public enum AccessibilityTreeBuilder {
             projectedChildren.append(contentsOf: projected.children)
             projectedSelection = projected.selection
         }
+        // `positionedText` pages publish AccessKit-style text runs (`a11y/text/positioned.rs`, 4713dca96).
+        if !isSecure, let runs = projectPositionedText(element, nodeId: nodeId, rect: absRect) {
+            projectedChildren.append(contentsOf: runs)
+        }
+        if value == nil, !isSecure, let ptValue = positionedTextValue(element) {
+            value = ptValue
+        }
         // Named bare inline icons (`InlineIcon.label`) expose as `.image` children.
         if !isSecure && element.a11yRawRole != "list-marker" {
             for (k, chip) in element.pillChips.enumerated() where chip.isBare && chip.inlineImage == nil {
@@ -1069,6 +1084,7 @@ public enum AccessibilityTreeBuilder {
             children: controlChildren(projectedChildren, role: resolvedRole, name: isSecure ? nil : effectiveControlName)
         )
         node.keepsControlContent = element.keepsControlContent
+        node.testId = element.a11yTestId
         nodes.append(node)
         return true
     }
@@ -2443,7 +2459,11 @@ public struct ShortcutSequence: Sendable, Hashable {
         case .f(let n): return "F\(n)"
         case .contextMenu: return "Menu"
         case .printScreen: return "Print Screen"
+        case .capsLock: return macOSSymbols ? "⇪" : "Caps Lock"
+        case .numLock: return "Num Lock"
         case .scrollLock: return "Scroll Lock"
+        case .modeChange: return "Mode Change"
+        case .groupNext: return "Group Next"
         case .pause: return "Pause"
         case .modifier: return ""
         }

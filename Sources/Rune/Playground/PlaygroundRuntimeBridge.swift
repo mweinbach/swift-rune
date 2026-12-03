@@ -478,6 +478,11 @@ extension Runtime {
         if live.swapsResetSettle(swaps) {
             forceInitialSettle = true
         }
+        // `runtime/playground.rs` (`da870c76f`): the story's `sceneHover`/`sceneFocus` apply after layout.
+        if let setup = live.pendingSceneSetup {
+            live.pendingSceneSetup = nil
+            mergeSceneSetup(setup)
+        }
     }
 
     private func leavePlaygroundStage(wasOpen: Bool, keepSideFocus: Bool, at now: Double) {
@@ -499,9 +504,11 @@ extension Runtime {
         hoveredPath = nil
         hoveredKey = nil
         dragFilesLeave(at: now)
+        appDragState.clearForStage()
     }
 
     internal func buildPlaygroundViewIfAttached(cx: inout Cx<State>) -> El<State> {
+        if panicRecovery.enabled, let fallback = panicFallbackRoot(cx: &cx) { return fallback }
         guard let live = playgroundLive else {
             return view(state, &cx)
         }

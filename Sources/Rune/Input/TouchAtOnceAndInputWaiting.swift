@@ -121,7 +121,12 @@ extension Runtime {
         while let p = parent {
             let node = flatNodes[p]
             if node.effectiveInert || node.el.isModal { break }
-            if handles(node) { return node }
+            if handles(node) {
+                // A `claimsDragAxis` container leaves selectable text to select under a mouse and
+                // only claims a finger past touch slop (`hit.rs::resolve_selectable_target`, 3d05a2652).
+                if node.el._cold?.claimsDragAxis != nil && claimDragsWithPrimary(p) { break }
+                return node
+            }
             parent = node.parentIndex
         }
         return top
@@ -132,6 +137,7 @@ extension Runtime {
         let h = node.el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onDoubleClick != nil || h.onHover != nil
             || h.onDrag != nil || h.dragOut != nil || node.el.attachedDragOutItem != nil
+            || node.el.appDragSource != nil
     }
 
     /// `top_target`'s test: an element that takes primary input, selectable text included.

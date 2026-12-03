@@ -1246,6 +1246,10 @@ public final class RegisterUrlScheme: @unchecked Sendable {
 public protocol FileHandleProvider: Sendable {
     func readData() throws -> Data
     func writeData(_ data: Data) throws
+    /// MIME type reported by the source, when known (`FileHandle::mime`, bf28c3b5a).
+    var mime: String? { get }
+    /// Byte size reported by the source, when known (`FileHandle::size`, bf28c3b5a).
+    var size: UInt64? { get }
 }
 
 public extension FileHandleProvider {
@@ -1743,12 +1747,15 @@ public struct DropInfo: Sendable, Equatable {
     public var point: PointerEvent?
     public var mods: Mods
     public var allowed: DragOperations
+    /// Monotonic identifier of the active file drag (`DropInfo::drag_id`, 08dee131e).
+    public var dragId: FileDragId?
 
-    public init(paths: [URL] = [], point: PointerEvent? = nil, mods: Mods = .none, allowed: DragOperations = .copy) {
+    public init(paths: [URL] = [], point: PointerEvent? = nil, mods: Mods = .none, allowed: DragOperations = .copy, dragId: FileDragId? = nil) {
         self.paths = paths
         self.point = point
         self.mods = mods
         self.allowed = allowed
+        self.dragId = dragId
     }
 
     public var defaultOperation: DragOperation? { allowed.resolve(mods) }

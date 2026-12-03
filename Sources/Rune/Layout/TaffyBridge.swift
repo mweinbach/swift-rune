@@ -383,18 +383,25 @@ enum TaffyBridge {
     static func applyScrollXChild(_ style: inout RuneTaffy.TaffyStyle, _ sx: ScrollXChild) {
         let vertical: Bool
         let setMinWidthFull: Bool
+        let resetsZeroBasis: Bool
         let w = style.size.width
         let wFull = (w == .percent(1.0))
         switch sx {
         case .single(let v):
             vertical = v
             setMinWidthFull = (w.isAuto || wFull)
+            resetsZeroBasis = true
         case .many(let v):
             vertical = v
             setMinWidthFull = wFull
+            resetsZeroBasis = !v
         }
         if w.isAuto || wFull {
             style.size.width = .maxContent
+            // A `grow`n child's zero basis would cut its max-content width (1f9bfe157, #1384).
+            if resetsZeroBasis && style.flexBasis == .length(0) {
+                style.flexBasis = .auto
+            }
             if setMinWidthFull && style.minSize.width.isAuto {
                 style.minSize.width = .percent(1.0)
             }

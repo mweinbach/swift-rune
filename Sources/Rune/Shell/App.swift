@@ -1293,7 +1293,10 @@ public struct App<State> {
     public var vsyncEnabled: Bool = true
     public var mediaKeysEnabled: Bool = false
     public var wheelGlideEnabled: Bool = true
+    public var wheelCurveSetting: WheelCurve = .chromium
     public var wheelLinePoints: Float? = nil
+    /// Validated `App.testIdAttribute` name, default `"data-testid"` (`RuntimeConfig::test_id_attribute`, 320e59160).
+    public var testIdAttributeName: String = "data-testid"
     public var revealFpsValue: Float? = nil
     public var ambientFpsValue: Float? = nil
     public var unfocusedFpsValue: Float? = nil
@@ -1339,9 +1342,13 @@ public struct App<State> {
     public var onFocusHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onModifiersHook: ((inout State, Mods, inout Tx) -> Void)? = nil
     public var onVisibilityHook: ((inout State, Bool, inout Tx) -> Void)? = nil
+    /// `App.onFileDrag` (`App::on_file_drag`, upstream 08dee131e).
+    public var onFileDragHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onRestHook: ((inout State, inout Tx) -> Bool)? = nil
     /// `App::on_memory_warning` (`e130c780c`): runs on a platform memory warning after Rune trims caches.
     public var onMemoryWarningHook: ((inout State, inout Tx) -> Bool)? = nil
+    /// `App::recover_panics` / `recover_panics_with` / `on_panic` (builders in `PanicRecovery.swift`).
+    public var panicRecoveryConfig = PanicRecoveryConfig<State>()
     public var onImeHook: ((inout State, Ime, inout Tx) -> Bool)? = nil
     public var onCloseHook: ((inout State, inout Tx) -> Bool)? = nil
     public var onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)? = nil
@@ -1759,6 +1766,14 @@ public struct App<State> {
     public func onVisibility(_ hook: @escaping (inout State, Bool, inout Tx) -> Void) -> App<State> {
         var copy = self
         copy.onVisibilityHook = hook
+        return copy
+    }
+
+    /// Called once when a file drag from another app enters the window (`true`) and once when it
+    /// leaves or drops (`false`) (`App::on_file_drag`); see `Runtime.onFileDrag`.
+    public func onFileDrag(_ hook: @escaping (inout State, Bool, inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onFileDragHook = hook
         return copy
     }
 
@@ -2266,12 +2281,15 @@ public struct App<State> {
         sceneName: String? = nil
     ) -> Runtime<State> {
         var initTx = Tx()
-        let initial = withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-            var s = makeState()
-            if let sceneName, let applyScene = scenes[sceneName] {
-                applyScene(&s, &initTx)
+        // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` apply after the first layout.
+        let (initial, sceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
+                var s = makeState()
+                if let sceneName, let applyScene = scenes[sceneName] {
+                    applyScene(&s, &initTx)
+                }
+                return s
             }
-            return s
         }
         let runtime = Runtime<State>(
             state: initial,
@@ -2289,6 +2307,8 @@ public struct App<State> {
         runtime.hotStateCodec = hotStateCodecValue
         runtime.srgbBlend = srgbBlendEnabled
         runtime.fontSmoothing = fontSmoothingMode
+        runtime.setWheelGlide(wheelGlideEnabled)
+        runtime.setWheelCurve(wheelCurveSetting)
         runtime.textDisplayPolicy = textDisplayPolicyValue
         if let info = displayRenderingInfoValue {
             _ = runtime.setDisplayRenderingInfo(info)
@@ -2299,7 +2319,9 @@ public struct App<State> {
         runtime.onFocus = onFocusHook
         runtime.onModifiers = onModifiersHook
         runtime.onVisibility = onVisibilityHook
+        runtime.onFileDrag = onFileDragHook
         runtime.onRest = onRestHook
+        runtime.configurePanicRecovery(panicRecoveryConfig)
         runtime.onIme = onImeHook
         runtime.onClose = onCloseHook
         runtime.onQuit = onQuitHook
@@ -2307,6 +2329,7 @@ public struct App<State> {
         runtime.onReopen = onReopenHook
         runtime.onOpenUrl = onOpenUrlHook
         runtime.tabVisitsControls = tabVisitsControlsEnabled
+        runtime.setTestIdAttribute(testIdAttributeName)
         AppRuntimeConfigurer.configureShortcuts(
             runtime: runtime,
             entries: globalShortcuts,
@@ -2315,10 +2338,15 @@ public struct App<State> {
         )
         runtime.setModifierKeys(sendsModifierKeys)
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
+        runtime.mergeSceneSetup(sceneSetup)
         sharedHandle.shared.setWaker(waker)
-        withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-            setupHook?(waker)
+        runtime.hotSetupHook = setupHook
+        let ((), setupSceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
+                setupHook?(waker)
+            }
         }
+        runtime.mergeSceneSetup(setupSceneSetup)
         return runtime
     }
 

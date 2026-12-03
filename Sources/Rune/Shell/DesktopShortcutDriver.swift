@@ -3,46 +3,74 @@ import CRuneDesktopServices
 
 private final class DesktopShortcutReceiver: Sendable {
     let sink: ShortcutSink
-    init(sink: @escaping ShortcutSink) { self.sink = sink }
+    let doubleTaps: ShortcutDoubleTapDispatcher
+    let windows: Bool
+    init(sink: @escaping ShortcutSink, windows: Bool) {
+        self.sink = sink
+        self.doubleTaps = ShortcutDoubleTapDispatcher(sink: sink)
+        self.windows = windows
+    }
 }
 
-private func receiveDesktopShortcut(_ context: UnsafeMutableRawPointer?, _ id: UInt32,
+/// `RuneHotkeyPhaseSink`: `phase` is `RUNE_HOTKEY_PRESSED` / `RUNE_HOTKEY_RELEASED` (b95c7652a).
+private func receiveDesktopShortcut(_ context: UnsafeMutableRawPointer?, _ id: UInt32, _ phase: UInt8,
                                     _ token: UnsafePointer<CChar>?) {
     guard let context else { return }
     let receiver = Unmanaged<DesktopShortcutReceiver>.fromOpaque(context).takeUnretainedValue()
-    receiver.sink(id, token.map { String(cString: $0) })
+    let shortcutPhase: ShortcutPhase = Int(phase) == Int(RUNE_HOTKEY_RELEASED) ? .released : .pressed
+    receiver.sink(id, shortcutPhase, token.map { String(cString: $0) })
+}
+
+/// `RuneHotkeyModifierSink`: every raw key-down/up while a double-press is registered. `key` is a
+/// Win32 VK on Windows and an X11 keysym on Linux; `timeMs` is the OS's wrapping millisecond clock.
+private func receiveDesktopModifierKey(_ context: UnsafeMutableRawPointer?, _ key: UInt32, _ down: UInt8,
+                                       _ timeMs: UInt32) {
+    guard let context else { return }
+    let receiver = Unmanaged<DesktopShortcutReceiver>.fromOpaque(context).takeUnretainedValue()
+    if receiver.windows {
+        receiver.doubleTaps.handleWin32Key(vk: key, down: down != 0, rawTimeMs: timeMs)
+    } else {
+        receiver.doubleTaps.handleX11Key(modifier: GlobalShortcutKeyDecoding.x11KeysymToModifier(key), down: down != 0, rawTimeMs: timeMs)
+    }
 }
 
 /// Runs on the shortcut service's owner thread. Native listeners deliver through
 /// the shared sink, which enqueues state changes on the owning window's turn.
-final class DesktopShortcutDriver: ShortcutBackendDriver {
+final class DesktopShortcutDriver: ShortcutPhaseBackendDriver {
     private let manager: UnsafeMutableRawPointer
     private let receiver: DesktopShortcutReceiver
-    private let bind: (UnsafeMutableRawPointer?, UInt32, UInt8, UnsafePointer<CChar>?) -> Int32
+    private let bind: (UnsafeMutableRawPointer?, UInt32, UInt8, UnsafePointer<CChar>?, UInt8) -> Int32
     private let unbind: (UnsafeMutableRawPointer?, UInt32) -> Int32
+    private let setModifierSink: (UnsafeMutableRawPointer?, RuneHotkeyModifierSink?, UnsafeMutableRawPointer?) -> Int32
     private let close: (UnsafeMutableRawPointer?) -> Void
+    private var modifierSinkInstalled = false
 
     init(wayland: Bool, sink: @escaping ShortcutSink) throws(ShortcutError) {
-        let open: (RuneHotkeySink?, UnsafeMutableRawPointer?, UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer?
+        let open: (RuneHotkeyPhaseSink?, UnsafeMutableRawPointer?, UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer?
         #if os(Windows)
-        open = rune_win_hotkeys_open
-        bind = rune_win_hotkeys_register
+        open = rune_win_hotkeys_open_phased
+        bind = rune_win_hotkeys_register_ex
         unbind = rune_win_hotkeys_unregister
+        setModifierSink = rune_win_hotkeys_set_modifier_sink
         close = rune_win_hotkeys_close
+        let windows = true
         #else
         if wayland {
-            open = rune_portal_hotkeys_open
-            bind = rune_portal_hotkeys_register
+            open = rune_portal_hotkeys_open_phased
+            bind = rune_portal_hotkeys_register_ex
             unbind = rune_portal_hotkeys_unregister
+            setModifierSink = rune_portal_hotkeys_set_modifier_sink
             close = rune_portal_hotkeys_close
         } else {
-            open = rune_x11_hotkeys_open
-            bind = rune_x11_hotkeys_register
+            open = rune_x11_hotkeys_open_phased
+            bind = rune_x11_hotkeys_register_ex
             unbind = rune_x11_hotkeys_unregister
+            setModifierSink = rune_x11_hotkeys_set_modifier_sink
             close = rune_x11_hotkeys_close
         }
+        let windows = false
         #endif
-        let receiver = DesktopShortcutReceiver(sink: sink)
+        let receiver = DesktopShortcutReceiver(sink: sink, windows: windows)
         self.receiver = receiver
         var status = Int32(RUNE_HOTKEY_FAILED)
         guard let manager = open(receiveDesktopShortcut, Unmanaged.passUnretained(receiver).toOpaque(), &status) else {
@@ -57,11 +85,40 @@ final class DesktopShortcutDriver: ShortcutBackendDriver {
     }
 
     func register(id: UInt32, shortcut: ParsedShortcut) -> Result<Void, ShortcutError> {
-        let status = shortcut.keyName.withCString { bind(manager, id, shortcut.mods & 0x0f, $0) }
+        register(id: id, shortcut: shortcut, details: .default)
+    }
+
+    func register(id: UInt32, shortcut: ParsedShortcut, details: ShortcutDetails) -> Result<Void, ShortcutError> {
+        let wantsRelease: UInt8 = details.wantsRelease ? 1 : 0
+        let status = shortcut.keyName.withCString { bind(manager, id, shortcut.mods & 0x0f, $0, wantsRelease) }
         return status == RUNE_HOTKEY_OK ? .success(()) : .failure(Self.error(status, id: id, accelerator: shortcut.description))
     }
 
+    func registerDoublePress(id: UInt32, trigger: DoublePress, wantsRelease: Bool) -> Result<Void, ShortcutError> {
+        _ = wantsRelease
+        if case .failure(let error) = receiver.doubleTaps.register(id, trigger) {
+            return .failure(error)
+        }
+        if !modifierSinkInstalled {
+            let status = setModifierSink(manager, receiveDesktopModifierKey, Unmanaged.passUnretained(receiver).toOpaque())
+            guard status == RUNE_HOTKEY_OK else {
+                _ = receiver.doubleTaps.unregister(id)
+                return .failure(Self.error(status, id: id, accelerator: trigger.description))
+            }
+            modifierSinkInstalled = true
+        }
+        return .success(())
+    }
+
     func unregister(id: UInt32) -> Result<Void, ShortcutError> {
+        if receiver.doubleTaps.contains(id) {
+            let result = receiver.doubleTaps.unregister(id)
+            if receiver.doubleTaps.isEmpty && modifierSinkInstalled {
+                _ = setModifierSink(manager, nil, nil)
+                modifierSinkInstalled = false
+            }
+            return result
+        }
         let status = unbind(manager, id)
         return status == RUNE_HOTKEY_OK ? .success(()) : .failure(Self.error(status, id: id, accelerator: ""))
     }

@@ -341,17 +341,34 @@ extension Runtime {
         return fp
     }
 
+    /// Whether this runtime treats the window as active for drawing focused text carets and
+    /// active selection styling: a regular or key-taking window unless natively blurred, or a
+    /// non-activating (`KeyPolicy::None`) overlay that intentionally never takes OS focus
+    /// (`RuntimeCore::caret_window_focused`, bf6616fc3).
+    @inline(__always)
+    internal var caretWindowFocused: Bool {
+        nonactivatingOverlay || windowFocused
+    }
+
+    /// Whether this runtime's window and visibility state permit caret blinking: either natively
+    /// focused (explicit `dispatchFocus(true)`) or a non-activating (`KeyPolicy::None`) overlay,
+    /// while visible (`liveVisible`) with reduced motion off and positive time scale. Headless
+    /// runtimes and unfocused regular/key-taking windows stay steady with zero wakes
+    /// (`RuntimeCore::caret_blink_eligible`, bf6616fc3).
+    internal var caretBlinkEligible: Bool {
+        ((explicitWindowFocusForBlink == true && windowFocused) || nonactivatingOverlay)
+            && liveVisible
+            && !reducedMotion
+            && cxSettings.viewTimeScale > 0.0
+    }
+
     /// Steps the caret blink state machine for an on-screen caret and schedules its next wake when
     /// blinking is active. Returns whether the caret should paint this frame
     /// (`RuntimeCore::caret_blink_visible`).
     /// Headless runtimes with no explicit `dispatchFocus(true)` stay solid with zero wakes so
     /// deterministic captures never depend on blink timing.
     internal func caretBlinkVisible(target: CaretFingerprint, allowBlink: Bool) -> Bool {
-        let eligible = allowBlink
-            && explicitWindowFocusForBlink == true
-            && windowFocused
-            && !reducedMotion
-            && cxSettings.viewTimeScale > 0.0
+        let eligible = allowBlink && caretBlinkEligible
         guard eligible, let timing = systemCaretBlinkTiming else {
             return true
         }
@@ -368,9 +385,7 @@ extension Runtime {
 
     /// Next armed blink transition deadline, for wake scheduling.
     internal func caretBlinkWakeDeadline() -> Double? {
-        guard explicitWindowFocusForBlink == true, windowFocused,
-              !reducedMotion, cxSettings.viewTimeScale > 0.0,
-              systemCaretBlinkTiming != nil else { return nil }
+        guard caretBlinkEligible, systemCaretBlinkTiming != nil else { return nil }
         return caretBlinkMachine.due()?.due ?? caretBlinkNextWake
     }
 
@@ -378,7 +393,7 @@ extension Runtime {
     internal func beginCaretBlinkPaintPass() {
         caretBlinkSeenThisPaint = false
         caretBlinkNextWake = nil
-        if explicitWindowFocusForBlink == true && windowFocused && !reducedMotion && cxSettings.viewTimeScale > 0.0 {
+        if caretBlinkEligible {
             caretBlinkMachine.tickIfDue(now: currentTime, timing: systemCaretBlinkTiming)
         }
     }

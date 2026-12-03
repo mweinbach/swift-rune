@@ -3,12 +3,15 @@ import Foundation
 /// Tracks standalone modifier key presses and releases (`crates/rune/src/runtime/input/modifier_keys.rs`),
 /// emitting side-specific `Key.modifier(_:pressed:)` events in physical queue order after `onPhysicalInput` declines them.
 public struct ModifierKeysState: Sendable {
+    /// Upstream `ALL` (`39ebfbf6f` adds `altGraph`, `bcd0aec10` Hyper and XKB Meta), in bit order.
     public static let allModifiers: [ModifierKey] = [
         .shiftLeft, .shiftRight,
         .controlLeft, .controlRight,
         .altLeft, .altRight,
         .superLeft, .superRight,
-        .fn,
+        .hyperLeft, .hyperRight,
+        .metaLeft, .metaRight,
+        .fn, .altGraph,
     ]
 
     public var enabled: Bool = false
@@ -18,6 +21,14 @@ public struct ModifierKeysState: Sendable {
     public var lastMods: Mods = .none
     /// Whether queued modifier events are waiting to run.
     public var hasQueuedEvents: Bool = false
+    /// Upstream `defer_releases` (`e410b2f23`): bits a `PhysicalInput.modifiers` leaves held because
+    /// the matching physical key-up is expected right behind it. Upstream looks ahead in the frame's
+    /// queued actions; Swift dispatches each physical event as it arrives, so the runtime holds these
+    /// back (`deferredMods` carries the flags) until that key-up arrives, or until a press of the same
+    /// key, focus loss, window blur or the next frame releases them as inferred.
+    public var deferredReleases: UInt16 = 0
+    /// The `Mods` of the `PhysicalInput.modifiers` that deferred `deferredReleases`.
+    public var deferredMods: Mods = .none
 
     #if os(Windows)
     public static let altGrClearsFlagsDefault = true
@@ -30,6 +41,13 @@ public struct ModifierKeysState: Sendable {
     }
 
     public static func modifier(for code: PhysicalKeyCode) -> ModifierKey? {
+        modifier(for: code, logical: nil)
+    }
+
+    /// The modifier a physical key reports, with a layout-level `logical` override first (AltGr,
+    /// Hyper or a dedicated XKB Meta key mapped onto `AltRight`, `CapsLock` or `SuperLeft`).
+    public static func modifier(for code: PhysicalKeyCode, logical: ModifierKey?) -> ModifierKey? {
+        if let logical { return logical }
         switch code {
         case .shiftLeft: return .shiftLeft
         case .shiftRight: return .shiftRight
@@ -39,6 +57,7 @@ public struct ModifierKeysState: Sendable {
         case .altRight: return .altRight
         case .superLeft: return .superLeft
         case .superRight: return .superRight
+        case .hyper: return .hyperLeft
         case .fn: return .fn
         default: return nil
         }
@@ -55,7 +74,9 @@ public struct ModifierKeysState: Sendable {
         case .controlLeft, .controlRight: return bit(.controlLeft) | bit(.controlRight)
         case .altLeft, .altRight: return bit(.altLeft) | bit(.altRight)
         case .superLeft, .superRight: return bit(.superLeft) | bit(.superRight)
-        case .fn: return bit(.fn)
+        case .hyperLeft, .hyperRight: return bit(.hyperLeft) | bit(.hyperRight)
+        case .metaLeft, .metaRight: return bit(.metaLeft) | bit(.metaRight)
+        case .fn, .altGraph: return bit(m)
         }
     }
 
@@ -65,7 +86,8 @@ public struct ModifierKeysState: Sendable {
         case .controlLeft, .controlRight: return mods.ctrl
         case .altLeft, .altRight: return mods.alt
         case .superLeft, .superRight: return mods.logo
-        case .fn: return false
+        // Fn, AltGr, Hyper and XKB Meta have no `Mods` flag.
+        case .fn, .altGraph, .hyperLeft, .hyperRight, .metaLeft, .metaRight: return false
         }
     }
 
@@ -86,13 +108,13 @@ public struct ModifierKeysState: Sendable {
             #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
             copy.cmd = on
             #endif
-        case .fn:
+        case .fn, .altGraph, .hyperLeft, .hyperRight, .metaLeft, .metaRight:
             break
         }
         return copy
     }
 
-    private func makeEvent(_ m: ModifierKey, pressed: Bool, mods: Mods) -> KeyEvent {
+    internal func makeEvent(_ m: ModifierKey, pressed: Bool, mods: Mods) -> KeyEvent {
         let stillHeld = (heldMask & Self.pair(m)) != 0
         return KeyEvent(
             key: .modifier(m, pressed: pressed),
@@ -100,19 +122,27 @@ public struct ModifierKeysState: Sendable {
         )
     }
 
-    /// Computes `(pressedMask, releasedMask)` without mutating state.
-    public func changes(for event: PhysicalInput, altGrClearsFlags: Bool = altGrClearsFlagsDefault) -> (UInt16, UInt16) {
+    /// Computes `(pressedMask, releasedMask)` without mutating state. A press while held, a release
+    /// not held and a repeat change nothing. `Modifiers` releases held keys whose flag turns off
+    /// (except those in `defer`, whose matching physical key-up comes right behind it; Fn has no
+    /// flag, so only its key-up or focus loss ends it); `FocusLost` releases them all.
+    public func changes(
+        for event: PhysicalInput,
+        logicalModifier: ModifierKey? = nil,
+        altGrClearsFlags: Bool = altGrClearsFlagsDefault,
+        defer deferMask: UInt16 = 0
+    ) -> (UInt16, UInt16) {
         guard enabled else { return (0, 0) }
         switch event {
         case .key(let code, _, let pressed, let isRepeat):
-            guard let m = Self.modifier(for: code),
+            guard let m = Self.modifier(for: code, logical: logicalModifier),
                   !isRepeat,
                   ((heldMask & Self.bit(m)) != 0) != pressed else {
                 return (0, 0)
             }
             return pressed ? (Self.bit(m), 0) : (0, Self.bit(m))
         case .modifiers(let now):
-            let altGr = altGrClearsFlags && (heldMask & Self.bit(.altRight)) != 0
+            let altGr = altGrClearsFlags && (heldMask & (Self.bit(.altRight) | Self.bit(.altGraph))) != 0
             var released: UInt16 = 0
             for m in Self.allModifiers {
                 let clearedByAltGr: Bool
@@ -123,6 +153,7 @@ public struct ModifierKeysState: Sendable {
                     clearedByAltGr = false
                 }
                 if (heldMask & Self.bit(m)) != 0,
+                   (deferMask & Self.bit(m)) == 0,
                    Self.isActive(lastMods, for: m),
                    !Self.isActive(now, for: m),
                    !clearedByAltGr {
@@ -135,18 +166,20 @@ public struct ModifierKeysState: Sendable {
         }
     }
 
-    public func isPending(_ event: PhysicalInput) -> Bool {
-        changes(for: event) != (0, 0)
+    public func isPending(_ event: PhysicalInput, logicalModifier: ModifierKey? = nil) -> Bool {
+        changes(for: event, logicalModifier: logicalModifier) != (0, 0)
     }
 
     /// Updates held state and returns `KeyEvent`s to dispatch (none if a physical handler consumed the event).
     @discardableResult
     public mutating func apply(
         _ event: PhysicalInput,
+        logicalModifier: ModifierKey? = nil,
         consumed: Bool,
-        altGrClearsFlags: Bool = altGrClearsFlagsDefault
+        altGrClearsFlags: Bool = altGrClearsFlagsDefault,
+        defer deferMask: UInt16 = 0
     ) -> [KeyEvent] {
-        let (pressed, released) = changes(for: event, altGrClearsFlags: altGrClearsFlags)
+        let (pressed, released) = changes(for: event, logicalModifier: logicalModifier, altGrClearsFlags: altGrClearsFlags, defer: deferMask)
         let baseMods: Mods
         switch event {
         case .key(_, let mods, _, _):
@@ -157,6 +190,7 @@ public struct ModifierKeysState: Sendable {
         case .focusLost:
             lastMods = .none
             baseMods = .none
+            deferredReleases = 0
         }
         var out: [KeyEvent] = []
         for m in Self.allModifiers {
@@ -173,6 +207,20 @@ public struct ModifierKeysState: Sendable {
         }
         return out
     }
+
+    /// Releases the deferred keys in `mask` that are still held, as upstream's `Modifiers` would
+    /// have when no matching key-up followed it (inferred releases).
+    internal mutating func takeDeferred(_ mask: UInt16) -> [KeyEvent] {
+        let due = deferredReleases & mask
+        deferredReleases &= ~mask
+        guard due != 0 else { return [] }
+        var out: [KeyEvent] = []
+        for m in Self.allModifiers where (due & Self.bit(m)) != 0 && (heldMask & Self.bit(m)) != 0 {
+            heldMask &= ~Self.bit(m)
+            out.append(makeEvent(m, pressed: false, mods: deferredMods))
+        }
+        return out
+    }
 }
 
 extension Runtime {
@@ -180,6 +228,7 @@ extension Runtime {
     public func setModifierKeys(_ enabled: Bool) {
         if inputMachines.modifierKeys.enabled != enabled {
             inputMachines.modifierKeys.heldMask = 0
+            inputMachines.modifierKeys.deferredReleases = 0
         }
         inputMachines.modifierKeys.enabled = enabled
     }
@@ -201,6 +250,9 @@ extension Runtime {
     }
 
     internal func flushPendingKeysLost(at now: Double) {
+        // The frame's batch is over: deferred `Modifiers` releases whose key-up never came are
+        // inferred releases (`e410b2f23`), delivered before the queued focus loss.
+        flushDeferredModifierReleases(at: now)
         guard inputMachines.pendingKeysLost else { return }
         inputMachines.pendingKeysLost = false
         let t = inputMachines.pendingKeysLostTime ?? now
@@ -219,14 +271,18 @@ extension Runtime {
     }
 
     /// Dispatches physical input with optional fallback key and `UnhandledKeyAction` menu fallback (`Runtime::physical_then`).
+    /// `logicalModifier` is the layout-level modifier override (`physical_then_with_modifier`,
+    /// `39ebfbf6f`/`bcd0aec10`): AltGr, Hyper or a dedicated XKB Meta key reported instead of the
+    /// physical key's own modifier (such as `AltRight`, `CapsLock` or `SuperLeft`).
     @discardableResult
     public func physicalThen(
         _ event: PhysicalInput,
         fallbackKey: KeyEvent? = nil,
         unhandled: UnhandledKeyAction? = nil,
+        logicalModifier: ModifierKey? = nil,
         at now: Double = 0
     ) -> Bool {
-        let took = physicalWithFallback(event, fallbackKey: fallbackKey, at: now)
+        let took = physicalWithFallback(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, at: now)
         if !took, case .menu(let run)? = unhandled {
             run()
             return true
@@ -241,12 +297,26 @@ extension Runtime {
         fallbackKey: KeyEvent? = nil,
         at now: Double = 0
     ) -> Bool {
+        physicalWithFallback(event, fallbackKey: fallbackKey, logicalModifier: nil, at: now)
+    }
+
+    /// `physicalWithFallback`, carrying a layout-level logical modifier override such as
+    /// `ModifierKey.altGraph` when physical `AltRight` is mapped to `ISO_Level3_Shift`
+    /// (`Runtime::physical_then_with_modifier`, `39ebfbf6f`).
+    @discardableResult
+    public func physicalWithFallback(
+        _ event: PhysicalInput,
+        fallbackKey: KeyEvent?,
+        logicalModifier: ModifierKey?,
+        at now: Double = 0
+    ) -> Bool {
         dispatchPendingPaintHover(at: now)
         currentTime = now
         if case .key(_, _, true, _) = event, slice2State.autoscroll.key() { return true }
         if case .focusLost = event { slice2State.autoscroll.cancel() }
         if case .focusLost = event, flatNodes.isEmpty {
             inputMachines.currentMods = .none
+            inputMachines.keyModifierState = inputMachines.keyModifierState.clearingHeld()
             inputMachines.focusMachine.suppressedRepeatPhysicalKeys.removeAll()
             inputMachines.focusMachine.pendingPhysicalFocusCheck = nil
             dirChord = .idle
@@ -261,16 +331,61 @@ extension Runtime {
             commitPolledChangeApart(at: now, routed: true)
             defer { focusOwedFromSplit = false }
             return asInputObserver {
-                routePhysicalInput(event, fallbackKey: fallbackKey, at: now, why: CommitWhy.dirty)
+                routePhysicalInput(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, at: now, why: CommitWhy.dirty)
             }
         }
         let inputMark = noteInput(at: now, routed: true)
         defer { endInputDispatch(inputMark, queuedAction: true) }
-        return routePhysicalInput(event, fallbackKey: fallbackKey, at: now, why: CommitWhy.input)
+        return routePhysicalInput(event, fallbackKey: fallbackKey, logicalModifier: logicalModifier, at: now, why: CommitWhy.input)
     }
 
-    private func routePhysicalInput(_ event: PhysicalInput, fallbackKey: KeyEvent?, at now: Double, why: UInt16) -> Bool {
+    /// Releases still-held deferred modifier keys in `mask` as inferred releases (`e410b2f23`).
+    @discardableResult
+    internal func releaseDeferredModifiers(_ mask: UInt16, at now: Double, why: UInt16) -> Bool {
+        let events = inputMachines.modifierKeys.takeDeferred(mask)
+        var took = false
+        for ev in events where routeModifierKey(ev, at: now, why: why, physicalKey: nil, inferred: true) {
+            took = true
+        }
+        inputMachines.modifierKeys.hasQueuedEvents = inputMachines.modifierKeys.deferredReleases != 0
+        return took
+    }
+
+    /// Delivers every deferred modifier release now, as an input action of its own: at the next
+    /// frame and on window blur, which upstream's lookahead treats as the end of the batch.
+    internal func flushDeferredModifierReleases(at now: Double) {
+        guard inputMachines.modifierKeys.deferredReleases != 0 else { return }
+        let inputMark = noteInput(at: now, routed: true)
+        releaseDeferredModifiers(UInt16.max, at: now, why: CommitWhy.input)
+        endInputDispatch(inputMark, queuedAction: true)
+    }
+
+    private func routePhysicalInput(_ event: PhysicalInput, fallbackKey: KeyEvent?, logicalModifier: ModifierKey? = nil, at now: Double, why: UInt16) -> Bool {
         flushPendingCommitIfNeeded(at: now)
+        // Emulate upstream's same-frame lookahead (`upcoming_physical_releases`): a release a
+        // `Modifiers` deferred waits for its own key-up; that key-up first releases the other
+        // deferred keys (inferred, as upstream would have at the `Modifiers`), a new press of a
+        // deferred key or focus loss releases them all first.
+        var deferredFlushTook = false
+        if inputMachines.modifierKeys.deferredReleases != 0 {
+            switch event {
+            case .key(let code, _, let pressed, false):
+                if let m = ModifierKeysState.modifier(for: code, logical: logicalModifier),
+                   (inputMachines.modifierKeys.deferredReleases & ModifierKeysState.bit(m)) != 0 {
+                    let b = ModifierKeysState.bit(m)
+                    if pressed {
+                        deferredFlushTook = releaseDeferredModifiers(UInt16.max, at: now, why: why)
+                    } else {
+                        deferredFlushTook = releaseDeferredModifiers(~b, at: now, why: why)
+                        inputMachines.modifierKeys.deferredReleases &= ~b
+                    }
+                }
+            case .focusLost:
+                deferredFlushTook = releaseDeferredModifiers(UInt16.max, at: now, why: why)
+            case .key, .modifiers:
+                break
+            }
+        }
         var pressFocusBefore: String? = nil
         var isNewKeyPressCode: PhysicalKeyCode? = nil
         switch event {
@@ -297,18 +412,37 @@ extension Runtime {
             }
         case .focusLost:
             inputMachines.currentMods = .none
+            inputMachines.keyModifierState = inputMachines.keyModifierState.clearingHeld()
             inputMachines.focusMachine.suppressedRepeatPhysicalKeys.removeAll()
             inputMachines.focusMachine.pendingPhysicalFocusCheck = nil
         }
         let handledByPhysical = dispatchPhysicalInputOnly(event, at: now, why: why)
-        let modEvents = inputMachines.modifierKeys.apply(event, consumed: handledByPhysical)
-        var modHandled = false
+        // A `Modifiers` that turns off a held key's flag defers that release to the key's own
+        // key-up when one follows (see `deferredReleases`); a consumed one ends them silently.
+        var deferMask: UInt16 = 0
+        if case .modifiers(let flags) = event, !handledByPhysical {
+            deferMask = inputMachines.modifierKeys.changes(for: event, logicalModifier: logicalModifier).1
+            inputMachines.modifierKeys.deferredMods = flags
+        }
+        let modEvents = inputMachines.modifierKeys.apply(event, logicalModifier: logicalModifier, consumed: handledByPhysical, defer: deferMask)
+        inputMachines.modifierKeys.deferredReleases |= deferMask
+        // `modifier_dispatch`: releases a `Modifiers` change or focus loss synthesizes are inferred
+        // (`Tx.keyInferred()`) and carry no physical key; a physical key's own events carry it.
+        let modCode: PhysicalKeyCode?
+        if case .key(let code, _, _, _) = event { modCode = code } else { modCode = nil }
+        let modInferred: Bool
+        switch event {
+        case .modifiers, .focusLost: modInferred = true
+        case .key: modInferred = false
+        }
+        var modHandled = deferredFlushTook
         for ev in modEvents {
-            if routeModifierKey(ev, at: now, why: why) {
+            if routeModifierKey(ev, at: now, why: why, physicalKey: modCode, inferred: modInferred) {
                 modHandled = true
             }
         }
-        inputMachines.modifierKeys.hasQueuedEvents = false
+        let modPending = !modEvents.isEmpty || deferMask != 0
+        inputMachines.modifierKeys.hasQueuedEvents = inputMachines.modifierKeys.deferredReleases != 0
 
         let recordFocusShiftSuppression: () -> Void = {
             if let code = isNewKeyPressCode {
@@ -327,7 +461,7 @@ extension Runtime {
         if handledByPhysical {
             if case .key(let code, _, let pressed, _) = event,
                !pressed,
-               ModifierKeysState.modifier(for: code) == nil {
+               ModifierKeysState.modifier(for: code, logical: logicalModifier) == nil {
                 // Even if consumed or ignored above, clear stale mapping on release.
                 inputMachines.physicalLogicalKeys.removeValue(forKey: code)
             }
@@ -337,7 +471,7 @@ extension Runtime {
 
         // Physical direction chord (Ctrl+LeftShift / Ctrl+RightShift)
         if case .key(let physCode, let mods, let pressed, let isRepeat) = event, !isRepeat {
-            if let modKey = ModifierKeysState.modifier(for: physCode) {
+            if let modKey = ModifierKeysState.modifier(for: physCode, logical: logicalModifier) {
                 let (nextChord, flow) = stepDirChord(
                     dirChord,
                     modifier: modKey,
@@ -377,7 +511,7 @@ extension Runtime {
                     return took
                 }
                 recordFocusShiftSuppression()
-                return modHandled || !modEvents.isEmpty
+                return modHandled || modPending
             } else {
                 inputMachines.physicalLogicalKeys.removeValue(forKey: code)
                 if let logical = fallbackKey {
@@ -389,21 +523,35 @@ extension Runtime {
                     defer { inputMachines.activePhysicalKey = prevPhys }
                     return keyUp(logical, fromPhysicalRelease: true, at: now)
                 }
-                return modHandled || !modEvents.isEmpty
+                return modHandled || modPending
             }
         }
 
         if let fallbackKey {
             return routeKeyDown(fallbackKey, at: now)
         }
-        return modHandled || !modEvents.isEmpty
+        return modHandled || modPending
     }
 
-    internal func routeModifierKey(_ ev: KeyEvent, at now: Double, why: UInt16 = CommitWhy.input) -> Bool {
+    internal func routeModifierKey(
+        _ ev: KeyEvent,
+        at now: Double,
+        why: UInt16 = CommitWhy.input,
+        physicalKey: PhysicalKeyCode? = nil,
+        inferred: Bool = false
+    ) -> Bool {
         guard inputMachines.modifierKeys.enabled else { return false }
+        let prevPhys = inputMachines.activePhysicalKey
+        let prevInferred = inputMachines.activeKeyInferred
+        inputMachines.activePhysicalKey = physicalKey
+        inputMachines.activeKeyInferred = inferred
+        defer {
+            inputMachines.activePhysicalKey = prevPhys
+            inputMachines.activeKeyInferred = prevInferred
+        }
         let appFirst = (focusedPath == nil)
         if appFirst, activeModalPath == nil, let hook = globalOnKey {
-            var tx = makeTx(at: now)
+            var tx = makeTx(at: now, physicalKey: physicalKey)
             if Tx.took(hook(&state, ev, &tx), &tx) {
                 applyTx(tx, at: now, why: why)
                 return true
@@ -414,7 +562,7 @@ extension Runtime {
             while let curIdx = walkIdx {
                 if flatNodes[curIdx].effectiveInert { break }
                 if let elOnKey = flatNodes[curIdx].el.handlers.onKey {
-                    var tx = makeTx(at: now)
+                    var tx = makeTx(at: now, physicalKey: physicalKey)
                     if elOnKey(&state, ev, &tx) {
                         applyTx(tx, at: now, why: why)
                         return true
@@ -424,7 +572,7 @@ extension Runtime {
                 walkIdx = flatNodes[curIdx].parentIndex
             }
             if let onInputKey = flatNodes[fIdx].el.handlers.onInputKey {
-                var tx = makeTx(at: now)
+                var tx = makeTx(at: now, physicalKey: physicalKey)
                 if Tx.took(onInputKey(&state, ev, &tx), &tx) {
                     applyTx(tx, at: now, why: why)
                     return true
@@ -432,7 +580,7 @@ extension Runtime {
             }
         }
         if !appFirst, activeModalPath == nil, let hook = globalOnKey {
-            var tx = makeTx(at: now)
+            var tx = makeTx(at: now, physicalKey: physicalKey)
             if Tx.took(hook(&state, ev, &tx), &tx) {
                 applyTx(tx, at: now, why: why)
                 return true

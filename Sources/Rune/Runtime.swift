@@ -267,6 +267,8 @@ public struct ElementInfo: Sendable, Equatable {
     public var raised: Bool = false
     /// True when this visible `El.systemMaterial` fell back to its flat fill due to native material cap.
     public var materialFallback: Bool = false
+    /// Test selector identifier (`El.testId`, `ElementInfo::test_id`, upstream 320e59160).
+    public var testId: String? = nil
 
     /// Synthetic text ranges share their owner's layout coordinate system.
     internal func committedTextTarget(_ box: MotionRect) -> MotionRect {
@@ -628,9 +630,16 @@ public final class Runtime<State> {
         return (imagePacker.insert(entry), entry.pixelSize)
     }
 
-    public var state: State
+    public var state: State {
+        // `b7c08e2ae`: a write publishes to every window sharing this state (`SharedState.publish`).
+        didSet { if sharedStateLink != nil { sharedStateDidChange() } }
+    }
+    /// This window's `SharedStatePeer<State>` when it shares its state with other windows.
+    internal var sharedStateLink: AnyObject? = nil
     public var view: ViewFn
     public var globalOnKey: KeyHandlerFn?
+    /// Opt-in per-window panic recovery (`runtime/panic_recovery.rs`; see `PanicRecovery.swift`).
+    internal let panicRecovery = PanicRecoveryStore<State>()
 
     public var viewport: Vec2 {
         didSet {
@@ -709,7 +718,7 @@ public final class Runtime<State> {
             if windowFocused != oldValue {
                 if windowFocused {
                     caretBlinkMachine.activity()
-                } else {
+                } else if !nonactivatingOverlay {
                     caretBlinkMachine.deactivate()
                 }
             }
@@ -955,6 +964,13 @@ public final class Runtime<State> {
     public var onFileDrop: ((inout State, FileDropPhase, inout Tx) -> Void)? = nil
     public var onAppFileDrop: ((inout State, [URL], inout Tx) -> Void)? = nil
     public var nativeOverlay: Bool = false
+    /// A `KeyPolicy::None` non-activating overlay that never takes OS keyboard focus: its focused
+    /// field still shows and blinks its caret (`HostState::nonactivating_overlay`, bf6616fc3).
+    public var nonactivatingOverlay: Bool = false
+    /// Validated `App.testIdAttribute` name; `nil` means `"data-testid"` (`HostState::test_id_attribute`, 320e59160).
+    internal var testIdAttributeOverride: String? = nil
+    /// Wayland `DecorationMode::Server` interior resize-band policy and bands (`Titlebar`, 28d905ac6).
+    internal var serverResizeEdgesState = ServerResizeEdgesState()
     public let urlOpener = UrlOpener(headless: true)
     public let flightRecorder = FlightRecorder()
     public let matchedFlightRegistry = MatchedFlightRegistry()
@@ -993,6 +1009,8 @@ public final class Runtime<State> {
     }
 
     public private(set) var commitCount: UInt64 = 0
+    /// `FrameStats.rebuilds/relayouts/remounts` and the last remount fallback (8a40d5952).
+    internal var virtualRemountDiagnostics = VirtualRemountDiagnostics()
     public var liveVisible: Bool { liveLane.visible }
     public internal(set) var minimizeState: WindowMinimize = .none
     internal var pendingDropHoverChanged: Bool = false
@@ -1001,7 +1019,11 @@ public final class Runtime<State> {
     internal var dropHoverKey: String? = nil
     internal var dropHoverAccepted: Bool = false
     internal var activeDropHoverEnd: ((inout State, inout Tx) -> Void)? = nil
-    internal var draggedFiles: [URL]? = nil
+    internal var draggedFiles: [URL]? = nil {
+        didSet { fileDragPayloadDidChange(from: oldValue) }
+    }
+    /// `FileDragId` allocation, `onFileDrag`, and handle drags (`Runtime/FileDragSession.swift`).
+    internal var fileDragSession = FileDragSessionState<State>()
     internal var draggedFilesPoint: Vec2? = nil
     internal var filesHeld: Bool = false
     internal var pendingDropMovePoint: Vec2? = nil
@@ -1009,6 +1031,8 @@ public final class Runtime<State> {
     internal var armedDragOut: (path: String, key: String?, startWindow: Vec2, bounds: MotionRect, threshold: Float)? = nil
     internal var activeDragOut: (path: String, key: String?, onEnd: ((inout State, DragOutcome, inout Tx) -> Void)?)? = nil
     internal var pendingDragOutStart: DragOutStart? = nil
+    /// In-app typed payload drag and drop state (`runtime/input/app_drag.rs`, `Runtime/AppDragRuntime.swift`).
+    internal let appDragState = AppDragState<State>()
     /// Whether standalone physical modifier transitions (`ModifierKey`) are tracked and dispatched (`keys.rs`).
     public var modifierKeysEnabled: Bool {
         get { inputMachines.modifierKeys.enabled }
@@ -1113,6 +1137,8 @@ public final class Runtime<State> {
     private var lastClickPos: Vec2 = Vec2(-10000, -10000)
     internal var clickCount: Int = 0
     internal var activeDrag: DragSession? = nil
+    /// `El.claimsDragAxis` decision state for the held primary press (`Held::claim`, 3d05a2652).
+    internal var dragClaimPress = DragClaimPress()
     internal var primaryPointerHeld: Bool = false
     internal var secondaryPointerHeld: Bool = false
     internal var hasActivePointerDrag: Bool { activeDrag != nil || armedDragOut != nil }
@@ -1154,8 +1180,10 @@ public final class Runtime<State> {
     internal var scrollGlidingPaths: Set<String> = []
     /// Chromium-style notched mouse wheel glide toggle (`Runtime::set_wheel_glide`, `#1150`).
     internal var wheelGlideEnabled: Bool = true
-    internal var wheelCurvesY: [String: WheelCurve] = [:]
-    internal var wheelCurvesX: [String: WheelCurve] = [:]
+    /// Easing curve for whole wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`, a32871137).
+    internal var wheelCurveSetting: WheelCurve = .chromium
+    internal var wheelCurvesY: [String: WheelEase] = [:]
+    internal var wheelCurvesX: [String: WheelEase] = [:]
     private var lastWheelGlideTime: Double? = nil
     internal var directScrolledPaths: Set<String> = []
     internal var virtualLists: [String: RuntimeVirtualListState] = [:]
@@ -1208,6 +1236,8 @@ public final class Runtime<State> {
     private var sceneRideTrailingIds: Set<NodeId> = []
     internal var selectionState = RuntimeSelectionState()
     internal var sync2921 = Sync2921RuntimeState<State>()
+    /// `El.keyLayer` boundary for the key-down being routed (`1e4bd1e79`; see Input/KeyLayer.swift).
+    internal var keyLayerRoute = KeyLayerRouteState()
     internal var nativeInspection: NativeFrameInspection?
     internal var lastPoseNodes: [PoseNodeSnapshot] = []
     internal var lastMotionElements: [MotionElement] = []
@@ -1309,6 +1339,8 @@ public final class Runtime<State> {
     internal var pendingTxFocusKey: String? = nil
     /// `Tx.focusWhenShown` asked since the last commit: the key and whether its ring shows.
     internal var pendingFocusWhenShown: (key: String, ring: Bool)? = nil
+    /// `sceneHover`/`sceneFocus` waiting for the first built tree (`FrameState::scene_setup`, `da870c76f`).
+    internal var pendingSceneSetup: SceneSetup? = nil
     /// `Tx::focus_when_shown` still waiting for its element (`Runtime::focus_owed`): the key and
     /// whether its ring shows. Dropped by the user's own key or press, or by another focus ask.
     internal var focusOwed: (key: String, ring: Bool)? = nil
@@ -1329,6 +1361,8 @@ public final class Runtime<State> {
     internal var modalMemberPaths: Set<String> = []
     internal var modalAncestorPaths: Set<String> = []
     internal var activeModalPath: String? = nil
+    /// Host-scoped modal layers (`El.modalScope`, `Runtime/ModalScope.swift`).
+    internal var modalScopeState = ModalScopeState()
     private var viewHelpLook: HelpLook? = nil
     private var helpState = HelpRuntimeState()
     internal var isTooltipWaiting: Bool {
@@ -1819,9 +1853,13 @@ public final class Runtime<State> {
     internal var virtualSelectionSources: [String: VirtualSelectionSource] = [:]
     internal var lastViewMemoEnvHash: UInt64 = MemoScope.currentEnvironmentHash()
     internal var lastViewOnlyMemoIds: Set<String> = []
+    /// Whether the last view (or a memo it reused) read `Cx.windowSize` (`61151c174`).
+    internal var lastViewWindowSizeRead: Bool = false
     private var spareMotionSpecs: [NodeSpec] = []
     internal var hotOverlayStatus: HotOverlayStatus = .idle
     internal var hotOverlayRevision: UInt64 = 0
+    /// `AppSpec.setup`, re-run on each hot swap (`RuntimeHooks::setup`, `fde24b224`).
+    internal var hotSetup: ((Waker) -> Void)? = nil
     internal var hotOverlayDismissed: Bool = false
     internal var hotOverlayRetryHandler: (() -> Void)? = nil
     internal var hotContentViewSetter: ((@escaping ViewFn) -> Void)? = nil
@@ -1993,7 +2031,7 @@ public final class Runtime<State> {
     public var hasPendingCommit: Bool { needsCommit || textSystem.windowFontFamiliesBehind }
 
     /// Whether any deferred layout or paint observer callbacks await the next frame.
-    public var hasPendingActions: Bool { !pendingLayoutActions.isEmpty || !pendingPaintHovers.isEmpty }
+    public var hasPendingActions: Bool { !pendingLayoutActions.isEmpty || !pendingPaintHovers.isEmpty || hasQueuedAppDragActions }
 
     /// Supplies the native content origin in physical desktop pixels for drag reports.
     public func setWindowPixels(_ origin: (Int32, Int32)?) {
@@ -2307,6 +2345,7 @@ public final class Runtime<State> {
         frameLandingHoldIds.removeAll(keepingCapacity: true)
         finishKeeps(cut: false)
         finishPostFrameHooks(at: now)
+        observeAppDragModal()
         if rewindRecorder != nil {
             captureRewindFrame(at: now)
         }
@@ -2527,11 +2566,15 @@ public final class Runtime<State> {
         fireTouchHold(at: now)
         if !skipFramePoll {
             commitInputApartFromFramePoll(at: now, polls: poll != nil)
+            // The frame's poll answers a `Tx.requestPoll` made since the last one.
+            sync2921.pendingPollRequested = false
             if runPoll(at: now) { framePollChanged() }
         }
         frameTookDispatchedInput()
         dispatchPendingPaintHover(at: now, allowSettleBeforeInput: false)
         flushPlatformFrameWork(at: now)
+        flushFileDragSession(at: now)
+        flushAppDragFrameWork(at: now)
         pollPlaygroundIfNeeded(at: now)
         applyPlaygroundIfNeeded(at: now)
         flushPendingPasteRequests(at: now)
@@ -2552,6 +2595,8 @@ public final class Runtime<State> {
         stepKitHoverDelaysOnFrame(at: now)
         fireHoverDelays(at: now)
         flushPendingSentKeys(at: now)
+        // `run_poll_follow_ups` for `Tx.requestPoll` asked during this frame (4e7faa49d).
+        runRequestedPollFollowUps(at: now)
         insideFramePollOrInput = false
         promotePendingWakes(at: now)
 
@@ -2712,6 +2757,7 @@ public final class Runtime<State> {
                 let nid = NodeId.hash("scroll:" + path)
                 if var cur = scrollStore.get(nid, Props.SCROLL) {
                     var wasGliding = false
+                    let handGlide = scrollOffsetAims[path]?.hand == true
                     if scrollGlidingPaths.contains(path), let landed = landScrollGlideLanes(path: path) {
                         // Upstream `offset.rs::glide_axis` (`LAND = 0.1`, `|v| < 40 * LAND`) lands
                         // each axis of a glide at its exact end on its own.
@@ -2729,7 +2775,7 @@ public final class Runtime<State> {
                     if scrollOffsets[path] != clamped {
                         scrollOffsets[path] = clamped
                         frameMovedScrollPaths.insert(path)
-                        if !wasGliding && !scrollGlidingPaths.contains(path) {
+                        if handGlide || (!wasGliding && !scrollGlidingPaths.contains(path)) {
                             markScrollMovedByHand(path: path)
                         }
                         anyScrollMoved = true
@@ -2802,6 +2848,7 @@ public final class Runtime<State> {
         splitStep: (catchUpAnimNow: Double, dt: Double)? = nil,
         skipFramePoll: Bool = false
     ) -> (frameOut: FrameOutput, animNow: Double) {
+        if sharedStateLink != nil { syncSharedStateRevision() }
         // Clear the wake before poll, input, or layout can sample a published value.
         // Any subsequent publication remains pending for the next frame.
         let liveWoke = liveLane.take()
@@ -2949,6 +2996,12 @@ public final class Runtime<State> {
         }
         lastFrameOutput = frameOut
 
+        // `finish_scene_setup` (`da870c76f`): `sceneHover`/`sceneFocus` land once the tree is built.
+        if pendingSceneSetup != nil, let applied = finishSceneSetup(at: now, frameOut: frameOut, animNow: animNow, paint: { out, t in
+            _ = self.buildRefScene(frameOut: out, now: t)
+        }) {
+            return applied
+        }
         return (frameOut, animNow)
     }
 
@@ -2982,7 +3035,7 @@ public final class Runtime<State> {
             }
             guard let rect = rectForRead(key: selector, nodes: source, index: index) else { return nil }
             return MotionRect.fromXYWH(rect[0], rect[1], rect[2], rect[3])
-        }, selection: { [self] in computeSelectionBoxes(in: nodes) })
+        }, selection: { [self] in computeSelectionBoxes(in: nodes) }).withWindowSize(cxWindowSize())
     }
 
     internal func flushPendingCommitIfNeeded(at now: Double, routed: Bool = true) {
@@ -3149,7 +3202,7 @@ public final class Runtime<State> {
             checkingLiveOnly = (liveCheck != nil)
             defer { checkingLiveOnly = false }
             var didRunView = false
-            MemoSnapshot.enter {
+            MemoSnapshot.enter { guardViewPanics(at: now) {
                 // A zoom or memo geometry change can request one fresh measurement. Finish the
                 // previous pass before retrying so its layout and apply frames leave the stack.
                 for settlePass in 0...1 {
@@ -3166,12 +3219,13 @@ public final class Runtime<State> {
                     )
                     if result == .applied { break }
                 }
-            }
+            } }
             if didRunView {
                 memo.keepSince(sincePass)
             }
             lastLiveCommitClock = now
             compareLiveOnlyCheck(liveCheck)
+            virtualRemountDiagnostics.record(didRunView: didRunView)
             commitCount &+= 1
             frameHadCommitted = true
         }
@@ -3379,6 +3433,11 @@ public final class Runtime<State> {
         cx.envState.systemIncreasedContrast = cxSettings.systemIncreasedContrast
         cx.envState.systemScrollBars = cxSettings.scrollBarsState
         cx.envState.systemReducedMotion = cxSettings.hostReducedMotion
+        // `Cx::system_text_scale` / `system_languages` / `system_reduced_transparency` read the host
+        // settings (runtime/system_settings.rs); upstream e130c780c relies on this for Dynamic Type.
+        cx.envState.systemTextScale = cxSettings.systemTextScale
+        cx.envState.systemLanguages = cxSettings.systemLanguages
+        cx.envState.systemReducedTransparency = cxSettings.systemReducedTransparency
         cx.envState.safeAreaInsets = cxSettings.safeAreaInsets
         cx.envState.primaryPointer = cxSettings.primaryPointer
         cx.envState.pointerLocked = cxSettings.pointerLocked
@@ -3386,6 +3445,7 @@ public final class Runtime<State> {
         cx.envState.anchorPlacements = cxSettings.lastCommittedAnchorPlacements
         cx.envState.theme = cxSettings.theme
         cx.envState.zoom = 1.0
+        cx.envState.windowSize = cxWindowSize()
         cx.envState.caret = focusedCaret
         cx.envState.selectionRects = computeSelectionBoxes(in: memoNodes)
         cx.envState.keepAwake = sync2921.keepAwake.requested
@@ -3401,6 +3461,8 @@ public final class Runtime<State> {
             hoverNone: cx.hoverNone(),
             touchControls: cx.touchControls(),
             safeAreaInsets: cxSettings.safeAreaInsets,
+            reducedTransparency: cxSettings.systemReducedTransparency,
+            languagesGen: cxSettings.languagesGen,
             pointerMode: cx.envState.pointerMode.encodedUInt8,
             themeRevision: cxSettings.themeRevision
         )
@@ -3435,6 +3497,7 @@ public final class Runtime<State> {
             }
         }
         lastViewOnlyMemoIds = viewTouchedBox.ids
+        lastViewWindowSizeRead = collector.windowSizeRead || viewTouchedBox.windowSizeRead
         cxSettings.viewDefaults = cx.envState.defaults
         viewTabIntoView = cx.tabIntoViewEnabled
         viewFocusIntoPopovers = cx.focusIntoPopoversEnabled
@@ -3472,6 +3535,11 @@ public final class Runtime<State> {
             let symbol = cx.envState.captionColor ?? (systemDark ? Color.white : .black)
             let frame = caption.frame(around: rootEl, symbol: symbol, scale: pixelScale,
                                       zoom: cxSettings.zoomState.k, fitHeight: fitHeight)
+            return (appendHotOverlayIfNeeded(to: frame, cx: &cx), passHelpLook, effReducedMotion)
+        }
+        if let sides = serverResizeEdgesState.edges {
+            // Wayland `DecorationMode::Server` interior resize bands (`measure.rs`, 28d905ac6).
+            let frame = TitlebarResizeEdges.frame(around: rootEl, sides: sides, zoom: cxSettings.zoomState.k, fitHeight: fitHeight)
             return (appendHotOverlayIfNeeded(to: frame, cx: &cx), passHelpLook, effReducedMotion)
         }
         return (appendHotOverlayIfNeeded(to: rootEl, cx: &cx), passHelpLook, effReducedMotion)
@@ -4419,8 +4487,9 @@ public final class Runtime<State> {
                 if el.layout.stickBottom {
                     let firstMount = !wasPinnedToBottom.contains(path) && scrollOffsets[path] == nil
                     let pinsBottom = activePendingSettle == .pinBottom || commitKind.pinsBottom
-                    let wasAtBottom = pinsBottom || firstMount ||
-                        wasPinnedToBottom.contains(path) || (oldMax.y - curScroll.y <= 2.0)
+                    // a1c125853 (`virtuals.rs`): a keep on the viewport leaves its offset to the keep.
+                    let wasAtBottom = pinsBottom || firstMount || (!viewportKept(path) &&
+                        (wasPinnedToBottom.contains(path) || (oldMax.y - curScroll.y <= 2.0)))
                     if wasAtBottom {
                         let jumped = abs(curScroll.y - maxSY) > 0.5 && !firstMount
                         curScroll.y = maxSY
@@ -5311,6 +5380,7 @@ public final class Runtime<State> {
                commitCut: commitCut,
                prevMountedIds: prevMountedIds
            ) {
+            virtualRemountDiagnostics.appliedKind = .remount
             return applyMeasurePass(
                 remountPass,
                 at: now,
@@ -5324,6 +5394,7 @@ public final class Runtime<State> {
                 prevMountedIds: prevMountedIds
             )
         }
+        if plannedKind == .remount { warnRemountFallback() }
 
         if plannedKind == .relayout,
            let relayoutPass = tryRelayoutPass(
@@ -5338,6 +5409,7 @@ public final class Runtime<State> {
             pendingResizeRelayout = false
             pendingGrowthRelayout = false
             resizeReadMovedFlag = false
+            virtualRemountDiagnostics.appliedKind = .relayout
             return applyMeasurePass(
                 relayoutPass,
                 at: now,
@@ -5419,6 +5491,7 @@ public final class Runtime<State> {
         )
         cachedResizeBuild?.memoEnvHash = lastViewMemoEnvHash
         cachedResizeBuild?.viewOnlyMemoIds = lastViewOnlyMemoIds
+        cachedResizeBuild?.noteWindowSize(cxWindowSize(), read: lastViewWindowSizeRead)
         cachedResizeBuild?.virtualRowCache = pass.virtualExpansion.builtVirtualRows
         stateUnchangedSinceBuild = true
         pendingResizeRelayout = false
@@ -5538,7 +5611,8 @@ public final class Runtime<State> {
         var newModalMembers: Set<String> = []
         modalAncestorPaths.removeAll(keepingCapacity: true)
         var newActiveModalPath: String? = nil
-        if let modalRootIdx = roles.indices.last(where: { roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal }) {
+        let modalScopePlan = planModalScopes(pass.nodes, isModal: { roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal })
+        if let modalRootIdx = modalScopePlan.windowIndex {
             let modalPrefix = pass.nodes[modalRootIdx].path
             newActiveModalPath = modalPrefix
             var memberIndices = Set<Int>()
@@ -5600,7 +5674,7 @@ public final class Runtime<State> {
             }
             var newOuterNonMenuMembers: Set<String> = []
             if passIsMenuModal(modalRootIdx),
-               let outerIdx = roles.indices.last(where: { $0 != modalRootIdx && roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal && !passIsMenuModal($0) }) {
+               let outerIdx = roles.indices.last(where: { $0 != modalRootIdx && roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal && !modalScopePlan.scopedIndices.contains($0) && !passIsMenuModal($0) }) {
                 let outerPrefix = pass.nodes[outerIdx].path
                 for i in outerIdx..<pass.nodes.count {
                     let p = pass.nodes[i].path
@@ -5615,6 +5689,7 @@ public final class Runtime<State> {
         }
         modalMemberPaths = newModalMembers
         activeModalPath = newActiveModalPath
+        applyScopedModalLayers(pass, plan: modalScopePlan)
 
         var specs = pass.specs
 
@@ -5912,6 +5987,13 @@ public final class Runtime<State> {
         }
         lastCommittedSpecs = specs
         spareMotionSpecs.removeAll(keepingCapacity: spareMotionSpecs.capacity / 2 <= specs.count)
+        // `transitionMotion` must be known before the scene inserts a fresh node: `Scene.insertDelayed`
+        // reads it at insert, so a first entrance otherwise ignores it (upstream carries it on the spec).
+        for node in pass.nodes {
+            if let tm = node.el._cold?.transitionMotionAnims {
+                scene.setTransitionMotion(node.nodeId, enter: tm.enter, exit: tm.exit)
+            }
+        }
         measureRuntimePhase(.apply) {
             scene.commit(
                 specs,
@@ -6702,6 +6784,9 @@ public final class Runtime<State> {
                 prevMountedIds: prevMountedIds,
                 cut: commitCut,
                 instant: commitCut || commitKind.snaps,
+                // Upstream 0fe180b4b: an unprompted commit snaps layout but still fades appended words.
+                snapped: commitCut || (commitKind.snaps && commitKind != .unprompted),
+                unprompted: commitKind == .unprompted,
                 reducedMotion: reducedMotion
             )
             if wordRevealStore.hasActiveFades(timeScaleOf: { scene.store.nodeTimeScale($0) }) {
@@ -7297,12 +7382,12 @@ public final class Runtime<State> {
             let path = flatNodes[index].path
             guard !subtreeExiting(index), let list = virtualLists[path] else { continue }
             let (prefix, total) = list.computeOffsets(estimated: flatNodes[index].el.effectiveVirtualEstimate)
-            let scroll = scrollOffsets[list.scrollPath]?.y ?? 0
-            let pinned = wasPinnedToBottom.contains(list.scrollPath)
+            let scroll = list.axisMain(scrollOffsets[list.scrollPath]) ?? 0
+            let pinned = !list.axis.horizontal && wasPinnedToBottom.contains(list.scrollPath)
                 && nodeByPath[list.scrollPath].map { flatNodes[$0].el.layout.stickBottom } == true
             let at = list.at(scroll, pinned: pinned, total: total)
-            let range = list.visibleRange(offset: at.offset, viewport: list.viewport,
-                                          prefix: prefix, count: list.lastKeys.count, pinned: at.pinned)
+            let range = list.axis.itemRange(ofRows: list.visibleRange(offset: at.offset, viewport: list.viewport,
+                                          prefix: prefix, count: list.lastKeys.count, pinned: at.pinned))
             guard list.reportedVisibleRange != range else { continue }
             virtualLists[path]?.reportedVisibleRange = range
             enqueueLayoutAction(PendingLayoutAction(kind: .visibleRows, nodePath: path,
@@ -7755,6 +7840,9 @@ public final class Runtime<State> {
         if activeModalPath == nil && !poppedReturns.isEmpty {
             inputMachines.focusMachine.resetForModalClose()
         }
+        // A closed modal whose focus return resolved to nothing leaves focus nowhere (c2cf59210).
+        let modalReturnedNowhere = !txBlur && nextIdx == nil && poppedReturns.contains(where: { $0.isModal })
+        if modalReturnedNowhere { dropFocusHandoffAfterModalReturnedNowhere() }
 
         if txFocusKey == nil && nextIdx == nil {
             for i in layoutObservers.autofocus where canFocusIndex(i) {
@@ -7802,11 +7890,13 @@ public final class Runtime<State> {
             }
         }
 
+        nextIdx = reconcileScopedModalFocus(current: nextIdx, prevFocusedPath: prevFocusedPath, apply: !txBlur, tabOrder: { self.tabOrderIndices() })
+
         if !txBlur && nextIdx == nil && activeModalPath != nil && (prevFocusedPath != nil || !poppedReturns.isEmpty || cxSettings.viewDefaults.webFocus || (openedModalThisCommit && !openedModalHasMenuOrListbox)) {
             nextIdx = tabOrderIndices().first
         }
 
-        if !txBlur && nextIdx == nil {
+        if !txBlur && nextIdx == nil && !modalReturnedNowhere {
             if let fallbackIdx = focusFallback(prevNodes: prevNodes, prevByPath: prevByPath, prevFocusedPath: prevFocusedPath) {
                 nextIdx = fallbackIdx
                 focusVisible = focusKeyboard
@@ -7985,8 +8075,7 @@ public final class Runtime<State> {
         if prevFocusedPath == nil && !(atNode.el.handlers.editLens != nil || atNode.el.role == .textInput) {
             return nil
         }
-        if let modalPrefix = activeModalPath,
-           (atNode.path == modalPrefix || atNode.path.hasPrefix(modalPrefix + "/")) {
+        if modalContainingPath(atNode.path) != nil {
             return nil
         }
 
@@ -10051,7 +10140,7 @@ public final class Runtime<State> {
                         // Selection highlight
                         if isFocused && edit.hasSelection && edit.preedit == nil && !showingPlaceholder {
                             let displayRange = resolvedInput.selectionRange(for: edit)
-                            let baseSelCol = el.fieldSelectionColor(foreground: defaultViewFg, active: windowFocused)
+                            let baseSelCol = el.fieldSelectionColor(foreground: defaultViewFg, active: caretWindowFocused)
                             let selCol = baseSelCol.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
                             let lineRects = textSystem.selectionRects(
                                 in: shaped,
@@ -10302,7 +10391,7 @@ public final class Runtime<State> {
                                 && caretRectPx.x < devInputClip.x + devInputClip.z
                                 && caretRectPx.y + caretRectPx.w > devInputClip.y
                                 && caretRectPx.y < devInputClip.y + devInputClip.w
-                            if windowFocused && caretInClip {
+                            if caretWindowFocused && caretInClip {
                                 let fp = CaretFingerprint.forInput(node: snap.nodeId, edit: edit)
                                 let allowBlink = el.caretBlinkEnabled && !edit.hasSelection && edit.preedit == nil
                                 if caretBlinkVisible(target: fp, allowBlink: allowBlink) {
@@ -12970,7 +13059,8 @@ public final class Runtime<State> {
             radius: p.corners.maxMagnitude,
             fill: fillColor,
             textColor: liveTextColor ?? sceneTextColor ?? el.textColor ?? (elementTextValue != nil ? cxSettings.viewDefaults.foreground : nil),
-            text: elementTextValue,
+            // A text built from several (a rolling label's glyphs) reads as its label (elements.rs).
+            text: elementTextValue ?? ((nodeIsSecure || el.role != .text) ? nil : el.a11yLabel),
             label: el.a11yLabel,
             help: resolvedRawHelp.map(runeHelpWords),
             selected: nodeIsSecure ? nil : (selectableSelectedSlice(snap, range: activeSelectionRanges[snap.path]) ?? el.a11ySelected),
@@ -12981,7 +13071,7 @@ public final class Runtime<State> {
             focused: isFocused,
             focusVisible: (isFocused && focusVisible) || (forceFocusRings && nodeTakesFocus(el)),
             inert: snap.effectiveInert || nodeExiting,
-            modalAncestor: activeModalPath != nil && modalAncestorPaths.contains(snap.path),
+            modalAncestor: a11yModalAncestor(snap.path),
             moving: infoMoving,
             exiting: nodeExiting,
             hover: nodeExiting ? 0.0 : hoverFrac,
@@ -13041,7 +13131,7 @@ public final class Runtime<State> {
             nodeIsSecure: nodeIsSecure,
             elementTextSize: elementTextSize,
             elementTextCut: elementTextCut,
-            modalMember: activeModalPath == nil ? nil : modalMemberPaths.contains(snap.path)
+            modalMember: a11yModalMember(snap.path)
         )
         if shouldEmit && !nodeExiting && !snap.effectiveInert {
             if el.isImeCursor && !hasFocusedTextInput && nextImeCursorArea == nil {
@@ -13382,6 +13472,7 @@ public final class Runtime<State> {
         canRepaintDuringQuery: Bool = false,
         predicate: ((FlatNode) -> Bool)? = nil
     ) -> (node: FlatNode, rect: MotionRect, localPoint: Vec2)? {
+        if scopedModalBlocksHit(at: point) { return nil }
         let orderedPaths: [String]
         if hasPaintOrder {
             orderedPaths = canRepaintDuringQuery ? paintOrderPaths :
@@ -13465,6 +13556,7 @@ public final class Runtime<State> {
         at point: Vec2,
         predicate: (FlatNode) -> Bool
     ) -> [(node: FlatNode, rect: MotionRect, localPoint: Vec2)] {
+        if scopedModalBlocksHit(at: point) { return [] }
         let orderedPaths: [String]
         if hasPaintOrder {
             orderedPaths = pickCandidates.inputPaths(at: point, geometry: hitGeometryByPath,
@@ -13844,7 +13936,7 @@ public final class Runtime<State> {
         let h = node.el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onBackgroundPress != nil || h.onDoubleClick != nil ||
             h.onPointerDown != nil || h.onDrag != nil || h.dragOut != nil || h.pointerLockHandler != nil ||
-            node.el.attachedDragOutItem != nil || h.editLens != nil ||
+            node.el.attachedDragOutItem != nil || node.el.appDragSource != nil || h.editLens != nil ||
             nodeTakesFocus(node.el) || node.el.pressBg != nil || node.el.pressColor != nil || node.el.pressScaleFactor != nil ||
             node.el.isModal || node.el.pressFocusesBelow || (node.el.role == .button && node.el.explicitHit)
     }
@@ -13937,6 +14029,7 @@ public final class Runtime<State> {
             }
         }
 
+        if appDragState.store.isGloballyActive { appDragPointerMove(to: pos) }
         let moveHits = hitTestAll(at: pos, predicate: { $0.el.handlers.onPointerMove != nil })
         var moveDispatched = false
         var moveAllLiveOnly = true
@@ -13963,6 +14056,11 @@ public final class Runtime<State> {
         if checkArmedDragOutMove(to: pos, at: now) {
             return
         }
+        if stepPendingAppDrag(to: pos, at: now) {
+            return
+        }
+        // An `El.claimsDragAxis` ancestor may take the press over (`cursor.rs`, 3d05a2652).
+        if moved { tryClaimMouseDrag(to: pos, at: now) }
 
         if handleSelectablePointerMove(to: pos, mods: mods, at: now) {
             return
@@ -14227,6 +14325,7 @@ public final class Runtime<State> {
         if mouse && recordRawPointerButton(button, pressed: true) {
             return
         }
+        if mouse { interruptScrollCoast(nil) }
         let inputMark = noteInput(at: now)
         let focusBeforePress = focusedPath
         defer {
@@ -14254,6 +14353,8 @@ public final class Runtime<State> {
         // last position before targeting the new press (`13c24067e`).
         if button == .primary {
             pressDownEndPriorPrimaryPress(at: now, mouse: mouse)
+            cancelAppDragWith(escaped: false)
+            dragClaimPress.begin(at: pos)
         }
         if button != .secondary {
             primaryPointerHeld = true
@@ -14400,10 +14501,19 @@ public final class Runtime<State> {
         }
     }
 
+    /// A press inside a host-scoped modal's isolated host (`El.modalScope`, `ModalScope.swift`).
+    private func pressDownScopedModalOutcome(at pos: Vec2, button: PointerButton, at now: Double) -> PressDownModalOutcome {
+        switch pressDownCheckScopedModal(at: pos, button: button, at: now) {
+        case .proceed: return .proceed
+        case .swallowed: return .swallowed
+        case .repostSecondary: return .repostSecondary
+        }
+    }
+
     @inline(never)
     private func pressDownCheckModalOutsideClick(at pos: Vec2, button: PointerButton, at now: Double) -> PressDownModalOutcome {
         guard let mPath = activeModalPath, let mIdx = nodeByPath[mPath] else {
-            return .proceed
+            return pressDownScopedModalOutcome(at: pos, button: button, at: now)
         }
         let hitInsideModalMember: Bool = modalMemberPaths.contains { memberPath in
             if let geom = hitGeometryByPath[memberPath] {
@@ -14421,7 +14531,7 @@ public final class Runtime<State> {
             }
             return false
         }
-        guard !hitInsideModalMember else { return .proceed }
+        guard !hitInsideModalMember else { return pressDownScopedModalOutcome(at: pos, button: button, at: now) }
         let modalEl = flatNodes[mIdx].el
         let repostSecondary = (button == .secondary && modalEl._cold?.modalSecondaryRepost == true)
         if modalEl.modalClickOutside || repostSecondary, let dismiss = modalEl.handlers.modalDismiss {
@@ -14926,8 +15036,13 @@ public final class Runtime<State> {
         } else {
             armedDragOut = nil
         }
+        // An in-app payload drag source arms instead of `onDrag` (`press.rs` `app_drag_threshold`).
+        let armsAppDrag = optedButton && button == .primary && !hasDragOut && node.el.appDragSource != nil
+        if armsAppDrag {
+            armAppDrag(path: node.path, origin: pos, threshold: node.el.handlers.dragThreshold ?? DragItem.defaultThreshold)
+        }
 
-        if optedButton && node.el.handlers.onDrag != nil && !hasDragOut {
+        if optedButton && node.el.handlers.onDrag != nil && !hasDragOut && !armsAppDrag {
             let dragLiveOnly = pressDownStartDrag(
                 nodeIndex: nodeIndex,
                 at: pos,
@@ -14974,6 +15089,11 @@ public final class Runtime<State> {
             primaryPointerHeld = false
             return
         }
+        if button == .primary, finishAppDragOnUp(at: pos) {
+            pointerPosition = pos
+            primaryPointerHeld = false
+            return
+        }
         let pointerMovedAtUp = (pos != pointerPosition)
         let prevMods = slice2State.currentMods
         let prevTime = slice2State.currentInputTime
@@ -15008,7 +15128,8 @@ public final class Runtime<State> {
             }
             return
         }
-        let releasedPath = pressedPath
+        // A press an `El.claimsDragAxis` ancestor took over clicks nothing (3d05a2652).
+        let releasedPath = dragClaimPress.release() ? nil : pressedPath
         let alreadyActivated = releasedPath != nil && activatedOnPointerDown
         let touchTap = releasedPath != nil && pressedByTouch
         activatedOnPointerDown = false
@@ -15279,6 +15400,7 @@ public final class Runtime<State> {
         case .altRight: return .altRight
         case .superLeft: return .superLeft
         case .superRight: return .superRight
+        case .hyper: return .hyperLeft
         case .fn: return .fn
         default: return nil
         }
@@ -15351,7 +15473,8 @@ public final class Runtime<State> {
         defer {
             activeByKeys = prevByKeys
         }
-        if case .key(let code, _, true, _) = event, code == .escape, cancelActiveDrag(at: nil, time: now) {
+        // Escape cancels a held drag (marked `Drag.escaped`), or releases pointer lock (eab1bc147).
+        if case .key(let code, _, true, _) = event, code == .escape, escapeDrag(at: now) || releasePointerLock(at: now) {
             return true
         }
 
@@ -15401,7 +15524,7 @@ public final class Runtime<State> {
     public func releaseHeldModifiers(at now: Double = 0.0) {
         let modEvents = inputMachines.modifierKeys.apply(.focusLost, consumed: false)
         for ev in modEvents {
-            _ = routeModifierKey(ev, at: now)
+            _ = routeModifierKey(ev, at: now, inferred: true)
         }
         guard !heldModifierKeys.isEmpty else { return }
         let held = heldModifierKeys
@@ -15491,10 +15614,8 @@ public final class Runtime<State> {
         defer { sync2921.activeKeyDirection = prevKeyDir }
         dismissHelp(at: now)
         // 1. Escape releases pointer lock or cancels an in-progress drag (`DragPhase.up`, `isCancelled = true`)
-        if ev.key == .escape, releasePointerLock(at: now) {
-            return true
-        }
-        if ev.key == .escape, cancelActiveDrag(at: nil, time: now) {
+        // Escape cancels a held drag first (marked `Drag.escaped`, eab1bc147), or releases pointer lock.
+        if ev.key == .escape, escapeDrag(at: now) || releasePointerLock(at: now) {
             return true
         }
         if !isRepeat {
@@ -15519,12 +15640,16 @@ public final class Runtime<State> {
                 return true
             }
         }
+        // `El.keyLayer` (`1e4bd1e79`): focus outside the active layer hears it first; inside, routing stays in it.
+        let prevKeyLayerRoute = keyLayerRoute
+        defer { keyLayerRoute = prevKeyLayerRoute }
+        if beginKeyLayerRoute(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
         // Outermost-first `El.onKeyPreview` along focused ancestor chain (or root) runs before element handlers.
         do {
             var previewChain: [Int] = []
             if let fPath = focusedPath, let fIdx = nodeByPath[fPath] {
                 var cur: Int? = fIdx
-                while let i = cur, flatNodes.indices.contains(i) {
+                while let i = cur, flatNodes.indices.contains(i), keyLayerAllows(i) {
                     previewChain.append(i)
                     if flatNodes[i].el.isModal { break }
                     cur = flatNodes[i].parentIndex
@@ -15554,6 +15679,10 @@ public final class Runtime<State> {
         if appFirst && ev.key == .enter && ev.mods == .none, tryDefaultButtonReturn(at: now, isRepeat: isRepeat) {
             return true
         }
+        // `d0e8fceed`: an open `El.onEscape` surface takes Escape before the unfocused window `onKey`.
+        if appFirst && ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
+            return true
+        }
         if appFirst && activeModalPath == nil && playgroundLive == nil,
            let globalOnKey {
             var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
@@ -15580,7 +15709,7 @@ public final class Runtime<State> {
             if fNode.el.handlers.editLens == nil {
                 var walkIdx: Int? = fIdx
                 while let curIdx = walkIdx {
-                    if flatNodes[curIdx].effectiveInert { break }
+                    if flatNodes[curIdx].effectiveInert || !keyLayerAllows(curIdx) { break }
                     if let onKey = flatNodes[curIdx].el.handlers.onKey {
                         var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
                         if onKey(&state, ev, &tx) {
@@ -15687,7 +15816,7 @@ public final class Runtime<State> {
                     }
                 }
                 let prevEdit = edit
-                let outcome = edit.handleKey(ev, layout: editLayout, textSystem: textSystem, pixelScale: pixelScale)
+                let outcome: TextEdit.EditOutcome = hyperOrMetaTextChord(ev) ? .ignored : edit.handleKey(ev, layout: editLayout, textSystem: textSystem, pixelScale: pixelScale)
                 edit.isRevealed = stateRevealed
                 let selectionMoved = edit.cursor != prevEdit.cursor || edit.anchor != prevEdit.anchor
                 func fireInputSelectionIfNeeded() {
@@ -15701,7 +15830,8 @@ public final class Runtime<State> {
                     if ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
                         return true
                     }
-                    if edit.didRequestBlur && activeModalPath == nil {
+                    if runKeyLayerEscape(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
+                    if edit.didRequestBlur && escapeModalPath() == nil {
                         if !isRepeat {
                             inputMachines.focusMachine.suppressedRepeatKey = ev.key
                             let prevFp = focusedPath
@@ -15856,10 +15986,11 @@ public final class Runtime<State> {
         if ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
             return true
         }
+        if runKeyLayerEscape(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
 
         // 2b. Unhandled Escape inside an active modal blurs focus and dismisses the innermost modal
         // (blocking key repeat so held Escape never cascades through stacked modals).
-        if ev.key == .escape, let mPath = activeModalPath, let mIdx = nodeByPath[mPath] {
+        if ev.key == .escape, let mPath = escapeModalPath(), let mIdx = nodeByPath[mPath] {
             if isRepeat {
                 return true
             }
@@ -15893,7 +16024,7 @@ public final class Runtime<State> {
                 dirtyCommit(at: now, why: CommitWhy.input)
                 return true
             }
-            if activeModalPath != nil {
+            if activeModalPath != nil || modalScopeTabTrap != nil {
                 return true
             }
         }
@@ -15917,6 +16048,8 @@ public final class Runtime<State> {
             return true
         }
 
+        // A key passed on inside the active key layer reaches its boundary handler first (`1e4bd1e79`).
+        if runKeyLayerBoundary(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
         // 4. Root / global `onKey` handler (unhandled keys bubble to `globalOnKey`; ShortcutRegistry stays gated under modal)
         if activeModalPath == nil, let live = playgroundLive {
             if !live.typing(appState: state), let handled = playgroundAppKey(ev, at: now), handled {
@@ -15946,7 +16079,8 @@ public final class Runtime<State> {
             return true
         }
 
-        if pageScroll(ev, at: now) {
+        // `KeyOutcome::Scrolled` (f80b6982d): consumed, without a view commit.
+        if pageScroll(ev, at: now).consumed {
             return true
         }
 
@@ -15967,15 +16101,15 @@ public final class Runtime<State> {
 
     /// Unclaimed arrows and Space scroll a focused scroller. Page keys can also target a
     /// focused descendant, the scroll view under the pointer, or another overflowing view.
-    private func pageScroll(_ ev: KeyEvent, at now: Double) -> Bool {
-        guard !ev.mods.cmd, !ev.mods.alt, !ev.mods.ctrl else { return false }
+    private func pageScroll(_ ev: KeyEvent, at now: Double) -> KeyOutcome {
+        guard !ev.mods.cmd, !ev.mods.alt, !ev.mods.ctrl else { return .ignored }
         let targetIdx: Int
         let focusedScrollerKey: Bool
         switch ev.key {
         case .arrowUp, .arrowDown, .space, .text(" "):
             guard !ev.mods.shift || ev.key == .space || ev.key == .text(" "),
                   let path = focusedPath, let idx = nodeByPath[path],
-                  isPageableScroller(idx) else { return false }
+                  isPageableScroller(idx) else { return .ignored }
             targetIdx = idx
             focusedScrollerKey = true
         case .pageUp, .pageDown, .home, .end:
@@ -16001,11 +16135,11 @@ public final class Runtime<State> {
             }
             let hoveredIdx = scrollAt(pointerPosition.x, pointerPosition.y).flatMap { nodeByPath[$0] }
             guard let idx = focusedIdx.flatMap(around) ?? hoveredIdx.flatMap(around)
-                ?? flatNodes.indices.first(where: pageable) else { return false }
+                ?? flatNodes.indices.first(where: pageable) else { return .ignored }
             targetIdx = idx
             focusedScrollerKey = false
         default:
-            return false
+            return .ignored
         }
 
         let node = flatNodes[targetIdx]
@@ -16040,11 +16174,9 @@ public final class Runtime<State> {
         }
         slice2State.touchOverscrollY.removeValue(forKey: path)
         markScrollMovedByHand(path: path)
-        directScrolledPaths.insert(path)
-        pendingCommitKind = pendingCommitKind.instant()
         logInputEvent("\(focusedScrollerKey ? "scroll" : "page") \(ev.key)")
-        dirtyCommit(at: now, why: CommitWhy.input)
-        return true
+        finishBuiltInKeyScroll(path: path, at: now)
+        return .scrolled
     }
 
     public func paste(_ content: ClipboardContent, at now: Double) {
@@ -16076,6 +16208,7 @@ public final class Runtime<State> {
                 "fill": e.fill.hexString(),
             ]
             if let k = e.key { obj["key"] = k }
+            if let ti = e.testId { obj["testId"] = ti }
             if let l = e.label { obj["label"] = l }
             if let t = e.text { obj["text"] = t }
             if let c = e.textColor { obj["color"] = c.hexString() }
@@ -16343,6 +16476,7 @@ public final class Runtime<State> {
             for path in entering {
                 if let idx = nodeByPath[path], let onWithin = flatNodes[idx].el.handlers.drop?.onDropHoverWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onWithin(&state, true, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16354,6 +16488,9 @@ public final class Runtime<State> {
             sync2921.activeDragPaths = urls
             sync2921.activeDragMods = slice2State.currentMods
             sync2921.activeDragOperations = .copy
+            // `notify_file_drag_enter` runs ahead of the step's hover callbacks (08dee131e).
+            setFileDragMeta(FileDragMeta(mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations), paths: urls)
+            notifyFileDragEnter(id: fileDragSession.currentOrAllocId(), payload: .paths(urls), meta: fileDragSession.meta, at: now)
             updateDropHoverWithin(at: pt)
             if let hit = hitTestDetailed(at: pt, predicate: { $0.el.handlers.drop != nil }),
                let spec = hit.node.el.handlers.drop {
@@ -16366,7 +16503,7 @@ public final class Runtime<State> {
                     h: hit.rect.height,
                     pressing: false
                 )
-                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations)
+                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations, dragId: fileDragTxId)
                 if let fbFn = spec.dropFeedback {
                     let fb = fbFn(state, info)
                     dropFeedbackAccepted = fb.operation != nil
@@ -16377,6 +16514,7 @@ public final class Runtime<State> {
                 }
                 if let onMoveWithin = spec.onDropMoveWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onMoveWithin(&state, pEv, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16396,7 +16534,7 @@ public final class Runtime<State> {
                     h: hit.rect.height,
                     pressing: false
                 )
-                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations)
+                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations, dragId: fileDragTxId)
                 if let fbFn = spec.dropFeedback {
                     let fb = fbFn(state, info)
                     dropFeedbackAccepted = fb.operation != nil
@@ -16407,6 +16545,7 @@ public final class Runtime<State> {
                 }
                 if let onMoveWithin = spec.onDropMoveWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onMoveWithin(&state, pEv, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16504,7 +16643,9 @@ public final class Runtime<State> {
         runPicks: Bool = true,
         countAsInput: Bool = true
     ) {
+        if interceptPanicTx(tx, at: now) { return }
         claimPreparedText(from: tx)
+        if tx.fileDropClaimedMark { fileDragSession.lastDropClaimed = true }
         if countAsInput { inputHandlerRuns &+= 1 }
         var resolvedTx = tx
         if runPicks {
@@ -16575,6 +16716,9 @@ public final class Runtime<State> {
                 }
             }
         }
+        if let requests = tx.runtimeActions[Tx.sharedWindowRequestsKey] {
+            applySharedWindowRequests(requests)
+        }
         if let rewind = tx.runtimeActions["rewindRecorder"] as? RewindRecorder {
             rewindRecorder = rewind
             rewind.setViewport(viewport)
@@ -16639,6 +16783,7 @@ public final class Runtime<State> {
         if let (sans, mono) = tx.runtimeActions["fontFamilies"] as? (String, String) {
             setFontFamilies(sans, mono)
         }
+        applyTxWheelSettings(tx)
         var blurDroppedFocus = false
         if tx.blurFocusRequested {
             blurDroppedFocus = (focusedPath != nil || focusedKey != nil)
@@ -16758,7 +16903,8 @@ public final class Runtime<State> {
                 guard let index = scrollViewportForOffset(key: req.key, x: req.x, y: req.y) else { continue }
                 let path = flatNodes[index].path
                 let cur = scrollOffsets[path] ?? .zero
-                applyScrollOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, cut: false, animNow: animNow, recordJump: true)
+                let moved = applyScrollOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, cut: false, animNow: animNow, recordJump: true, hand: req.hand)
+                if req.hand { handScrollBegan(path: path, moved: moved, at: now) }
                 if scrollOffsets[path] != cur {
                     frameMovedScrollPaths.insert(path)
                     anySnapped = true
@@ -16979,9 +17125,10 @@ public final class Runtime<State> {
     public func runPoll(at now: Double) -> Bool {
         RuntimeIdScope.$current.withValue(runtimeId) {
             guard let pollFn = poll else { return false }
+            if panicRecovery.isPanicked { return false }
             var tx = makeTx(at: now)
             tx.isInputWaiting = queuedInputWaiting
-            let changed: Bool = PerfWarn.Stall.timed("poll") {
+            let changed: Bool = withPanicScope { PerfWarn.Stall.timed("poll") {
                 if let scope = turnScope {
                     var res = false
                     scope(&state) { s in
@@ -16991,7 +17138,8 @@ public final class Runtime<State> {
                 } else {
                     return pollFn(&state, now, &tx)
                 }
-            }
+            } }
+            if absorbPanic(&tx, phase: .poll, at: now) { return false }
             _ = perfWatch.idle.polled(changed)
             let shouldDirty = changed || tx.isForceCommitRequested
             // frame.rs:530-533: `POLL` (and the meter's poll) only when the poll said it changed
@@ -17010,11 +17158,14 @@ public final class Runtime<State> {
             suppressSelectionEffectsFromHoverCommit = false
             let t = now ?? currentTime
             var tx = makeTx(at: t)
+            withPanicScope {
             if let scope = turnScope {
                 scope(&state) { s in body(&s, &tx) }
             } else {
                 body(&state, &tx)
             }
+            }
+            if absorbPanic(&tx, phase: .update, at: t) { return }
             applyTx(tx, at: t, markDirtyIfNotLiveOnly: true, why: CommitWhy.dirty)
         }
     }
@@ -17047,14 +17198,16 @@ public final class Runtime<State> {
             suppressSelectionEffectsFromHoverCommit = false
             let t = now ?? currentTime
             var tx = makeTx(at: t)
-            let changed: Bool
+            let changed: Bool = withPanicScope {
             if let scope = turnScope {
                 var res = false
                 scope(&state) { s in res = body(&s, &tx) }
-                changed = res
+                return res
             } else {
-                changed = body(&state, &tx)
+                return body(&state, &tx)
             }
+            }
+            if absorbPanic(&tx, phase: .update, at: t) { return (true, nil) }
             let hadFocusBeforeUpdate = (focusedPath != nil || focusedKey != nil)
             let prevNeedsCommit = needsCommit
             let survivedMinimize: UInt64?
@@ -17072,6 +17225,7 @@ public final class Runtime<State> {
                 survivedMinimize = nil
             }
             let shouldDirty = changed || tx.isForceCommitRequested
+            let wheelStale = txWheelSettingsStale(tx)
             applyTx(
                 tx,
                 at: t,
@@ -17096,6 +17250,7 @@ public final class Runtime<State> {
                 || tx.fontSmoothingRequest.map { $0 != fontSmoothing } == true
                 || tx.textDisplayPolicyRequest.map { $0 != textDisplayPolicy } == true
                 || (needsCommit && !prevNeedsCommit)
+                || wheelStale
             let stale = changed || txHasFrameWork || (tx.blurFocusRequested && hadFocusBeforeUpdate)
             return (stale, survivedMinimize)
         }
@@ -17273,7 +17428,7 @@ public final class Runtime<State> {
         explicitWindowFocusForBlink = focused
         if focused {
             caretBlinkMachine.activity()
-        } else {
+        } else if !nonactivatingOverlay {
             caretBlinkMachine.deactivate()
         }
         if prevBlinkFocus != focused && (focusedInputNodeIndex() != nil || caretBrowsingFocusedHostPath() != nil) {
@@ -17550,6 +17705,8 @@ public final class Runtime<State> {
               pointerPosition.y < viewport.y else {
             return .default
         }
+        // A `.windowResize` edge under the pointer shows its resize cursor (`input/cursor`, 28d905ac6).
+        if let resize = windowResizeCursor() { return resize }
 
         var curIdx: Int?
         if let tp = pressedPath, let idx = nodeByPath[tp], !flatNodes[idx].effectiveInert {
@@ -17612,6 +17769,8 @@ public final class Runtime<State> {
         let wasVisible = liveVisible
         let changed = (visible != wasVisible)
         let wokeFromLiveWake = liveLane.setVisible(visible)
+        // A hidden or occluded window drops its caret blink wakes (`set_live_visible`, bf6616fc3).
+        if !visible { caretBlinkMachine.deactivate() }
         if !wokeFromLiveWake && visible && !wasVisible && liveLane.dirty {
             (customLiveWaker ?? waker).wake()
         }
@@ -17865,7 +18024,7 @@ public final class Runtime<State> {
         for idx in flatNodes.indices.reversed() {
             let node = flatNodes[idx]
             guard !node.effectiveInert,
-                  !subtreeExiting(idx),
+                  !subtreeExiting(idx), keyLayerAllows(idx),
                   let onEscape = node.el.handlers.onEscape else { continue }
             if isRepeat { return true }
             var tx = makeTx(at: now, isRepeat: false)
@@ -17936,7 +18095,8 @@ public final class Runtime<State> {
             return true
         }
         let restrictToInputsAndLists = !cxSettings.fullKeyboardAccess && !tabVisitsControls && !optionTab
-        let candidateIndices = tabOrderIndices().filter { idx in
+        let candidateIndices = modalScopeTabOrder(tabOrderIndices()).filter { idx in
+            guard keyLayerAllows(idx) else { return false }
             guard restrictToInputsAndLists else { return true }
             let node = flatNodes[idx]
             return node.el.handlers.editLens != nil ||
@@ -17976,6 +18136,8 @@ public final class Runtime<State> {
         if focusedPath != flatNodes[nextIdx].path {
             finishPreeditIfNeeded(forPath: focusedPath, at: currentTime)
         }
+        // Tab focus moves fire onFocusChange / onFocusWithinChange like upstream focus_changed.
+        let prevTabNode: FlatNode? = focusedPath.flatMap { p in nodeByPath[p].map { flatNodes[$0] } }
         assignFocusPath(flatNodes[nextIdx].path, keyboard: true)
         focusedKey = flatNodes[nextIdx].key
         inputMachines.focusMachine.highlightedPath = nil
@@ -17992,6 +18154,7 @@ public final class Runtime<State> {
         } else {
             focusedLinkIndex = nil
         }
+        handleKitFocusTransition(prevNode: prevTabNode, newPath: focusedPath, at: currentTime)
         return true
     }
 
@@ -17999,7 +18162,7 @@ public final class Runtime<State> {
         for idx in flatNodes.indices.reversed() {
             let node = flatNodes[idx]
             guard node.el.isDefaultButton, node.el.hasAuthoredHandlers, node.el.handlers.hasPress,
-                  !node.effectiveInert, !node.el.a11yDisabled, !subtreeExiting(idx),
+                  !node.effectiveInert, !node.el.a11yDisabled, !subtreeExiting(idx), keyLayerAllows(idx),
                   node.targetRect.width > 0, node.targetRect.height > 0 else { continue }
             var ancestor: Int? = idx
             while let i = ancestor, flatNodes[i].el.opacity > 0 {

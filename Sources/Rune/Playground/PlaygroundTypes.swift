@@ -508,6 +508,8 @@ internal final class TypedPlaygroundOwnStory<P, AppState>: AnyPlaygroundOwnStory
                 changed = true
                 switch due.action {
                 case .step(let fn):
+                    // `Play::after` steps ask for motion (upstream 0fe180b4b `stage.rs`).
+                    tx.askedMotion = true
                     var play = Play<P>(tx: tx, now: due.dueAt)
                     fn(&typed.value, &play)
                     tx = play.tx
@@ -536,6 +538,8 @@ internal final class TypedPlaygroundOwnStory<P, AppState>: AnyPlaygroundOwnStory
             count += 1
             switch due.action {
             case .step(let fn):
+                // `Play::after` steps ask for motion (upstream 0fe180b4b `stage.rs`).
+                tx.askedMotion = true
                 var play = Play<P>(tx: tx, now: due.dueAt)
                 fn(&typed.value, &play)
                 tx = play.tx

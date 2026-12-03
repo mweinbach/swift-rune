@@ -162,8 +162,12 @@ struct ElKitcStreamParityTests {
             #expect(first != nil, "\(name): expected reply to overflow")
             if let first {
                 let last = min(steps.count, Int(at[at.count - 1] * 120.0))
-                let rests = (first..<last).filter { steps[$0] < 0.005 }
-                #expect(rests.isEmpty, "\(name): rests \(rests.count) times, first at frame \(rests.first.map(String.init) ?? "-")")
+                // Drawn rects move in 1/128 pt steps, so at a wide window's slowest climb a single
+                // frame can round to no movement. A stop is a run of them: two quiet frames together
+                // (upstream 0fe180b4b).
+                let quiet = (first..<last).filter { steps[$0] < 0.005 }
+                let stalls = zip(quiet, quiet.dropFirst()).filter { $0.1 == $0.0 + 1 }
+                #expect(stalls.isEmpty, "\(name): rests \(quiet.count) times, stalls at \(stalls.prefix(8).map { "\($0.0)-\($0.1)" })")
             }
             if name != "fast" {
                 let most = lags.max() ?? 0

@@ -158,10 +158,13 @@ private final class AccessibilityProjectionRead {
     fileprivate struct VirtualIndex {
         let places: VirtualRowPlaces<String>
         let mounted: Range<Int>
+        /// `El.virtualRowSetPos` / eager `virtualize` set placement (upstream 42b15002b).
+        let setSource: VirtualA11ySetSource
 
         init(_ list: RuntimeVirtualListState) {
             places = list.rowPlaces
             mounted = list.lastMountedRange
+            setSource = list.a11ySetSource
         }
 
         func position(path: String, key: String?) -> Int? {
@@ -292,7 +295,7 @@ public extension AccessibilityTreeBuilder {
                 (info.role != .presentation || input?.explicitFocus == true)
             let role = AccessibilityRoleRules.projectedRole(
                 info.role,
-                keyed: info.key != nil,
+                keyed: info.key != nil || info.testId != nil,
                 labelled: AccessibilityNameSource.nonblank(info.label) != nil,
                 pressable: input?.rolePressable == true,
                 takesFocus: takesFocus,
@@ -555,6 +558,7 @@ public extension AccessibilityTreeBuilder {
                 children: controlChildren(childNodes, role: resolvedRole, name: isSecure ? nil : effectiveControlName)
             )
             projected.runtimePath = info.path
+            projected.testId = info.testId
             projected.keepsControlContent = input?.keepsControlContent == true
             return projected
         }
@@ -646,8 +650,9 @@ public extension Runtime {
         let presentedRectByPath = self.presentedRectByPath
         let presentedSlots = presentedRectByPath.indexedValues(at: layoutCommitGen)
         let focusedPath = self.focusedPath, focusedLinkIndex = self.focusedLinkIndex
-        let activeModalPath = self.activeModalPath
-        let modalMemberPaths = self.modalMemberPaths, modalAncestorPaths = self.modalAncestorPaths
+        // `El.modalScope` layers gate a11y like a window modal (e8ce021c5).
+        let activeModalPath = self.a11yModalGatePath
+        let modalMemberPaths = self.a11yModalMemberPaths, modalAncestorPaths = self.modalAncestorPaths
         let scrollOffsets = self.scrollOffsets, scrollMaxExtents = self.scrollMaxExtents
         let linkBoxesByPath = self.linkBoxesByPath, viewport = self.viewport
         let nodeTextLayouts = self.nodeTextLayouts
@@ -1154,6 +1159,8 @@ public extension Runtime {
                     editText = nil
                 }
             }
+            // `positionedText` reads its page text (`a11y_drawn_text`, 4713dca96).
+            if editText == nil, !isSecure, let ptValue = AccessibilityTreeBuilder.positionedTextValue(el) { editText = ptValue }
             let nodeId = node.key ?? node.path
 
             let parentCtx = semanticParentContext(for: idx)
@@ -1267,6 +1274,10 @@ public extension Runtime {
                     editSel = projected.selection
                 }
             }
+            // `positionedText` text runs (`a11y/text/positioned.rs`, 4713dca96).
+            if !isSecure, let runs = AccessibilityTreeBuilder.projectPositionedText(el, nodeId: nodeId, rect: rect) {
+                builtChildren.append(contentsOf: runs)
+            }
             if hasLinks, let boxes = linkBoxesByPath[node.path], !boxes.isEmpty {
                 let parentFocused = (node.path == focusedPath) && !node.el.isA11yHidden
                 let activeIdx = focusedLinkIndex ?? 0
@@ -1339,13 +1350,12 @@ public extension Runtime {
             let isOrderedSetContainer = AccessibilityRoleRules.orderedSet(role: resolvedRole, rawRole: el.a11yRawRole)
             let isTableContainer = AccessibilityRoleRules.tableContainer(resolvedRole)
             let virtualPos = parentList?.position(path: node.path, key: node.key)
-            let virtualParentLen = parentList?.places.keys.count
+            // `a11y_virtual_set_pos` (upstream 42b15002b): `El.virtualRowSetPos` / eager `virtualize` filtering.
+            let virtualSet = isSetItem ? virtualPos.flatMap {
+                parentList?.setSource.setPos(rowIndex: $0, containerIsOrderedSet: AccessibilityRoleRules.orderedSet(role: parentCtx.role, rawRole: parentCtx.rawRole))
+            } : nil
 
-            let resolvedPosInSet: Int? = {
-                if let explicit = el.a11yPosInSet?.position { return max(1, explicit) - 1 }
-                if isSetItem, let pos = virtualPos { return pos }
-                return nil
-            }()
+            let resolvedPosInSet = VirtualA11ySetResolver.positionInSet(explicit: el.a11yPosInSet?.position, virtual: virtualSet)
 
             // Propagate child `positionInSet(_, size)` up to ordered-set containers respecting level ordering
             // so deeper levelled items in a flat tree do not overwrite the top level's size.
@@ -1379,14 +1389,12 @@ public extension Runtime {
                     return explicit
                 }
                 if let containerSize = containerPropagatedSetSize { return containerSize }
-                if let ownerCount = virtualOwner?.places.keys.count, isOrderedSetContainer {
-                    return ownerCount
+                if isOrderedSetContainer, let ownerSize = virtualOwner?.setSource.containerSetSize(containerIsOrderedSet: true) {
+                    return ownerSize
                 }
                 // Virtual list items carry `sizeOfSet` for both ordered-set containers (`list`/`listbox`)
                 // and non-set containers (`article` in a virtual `log`/`region`/`scrollView`, commit 0ce3699cf).
-                if isSetItem, let vLen = virtualParentLen {
-                    return vLen
-                }
+                if let virtualSet { return virtualSet.size }
                 return nil
             }()
 
@@ -1411,7 +1419,7 @@ public extension Runtime {
             let effectiveRange = el.effectiveA11yRange
             let resolvedControls = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yControls)
             let resolvedOwns = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yOwns)
-            let exposedModal = el.isModal && (resolvedRole == .dialog || resolvedRole == .alertDialog)
+            let exposedModal = el.isModal && !isScopedModalPath(node.path) && (resolvedRole == .dialog || resolvedRole == .alertDialog)
             let customActionList = enabled ? el.resolvedCustomA11yActions.map(\.action) : []
 
             var projected = AccessibilityNode(
@@ -1493,12 +1501,14 @@ public extension Runtime {
             }
             #endif
             projected.runtimePath = node.path
+            projected.testId = el.a11yTestId
             projected.keepsControlContent = el.keepsControlContent
             // Bounds and focus are sampled from the current frame on every read. Fields,
             // links, grids, live bindings, relations, and custom/delegated actions depend on live state.
             changes += 1
             if reuseSemantic, el.liveText == nil, el._cold?.liveRangeValueBinding == nil,
                !hasScroll, !hasLinks, editLens == nil, el.terminalGridPayload == nil,
+               el._cold?.positionedTextPayload == nil,
                el.a11yLabelledBy == nil, el.a11yDescribedBy == nil,
                el._cold?.a11yControls == nil, el._cold?.a11yOwns == nil,
                el.a11yActionDelegate == nil, !parentCtx.delegatedA11y,

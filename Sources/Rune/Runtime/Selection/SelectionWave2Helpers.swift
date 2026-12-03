@@ -271,7 +271,8 @@ public enum CopyHTMLBuilder {
                         !marker.isEmpty && marker.utf8.reversed().drop(while: { $0 == 46 }).allSatisfy { (48...57).contains($0) }
                     } ?? false
                     return .item(list: list, item: j, ordered: ordered)
-                case "cell", "columnheader", "rowheader":
+                case "cell", "gridcell", "columnheader", "rowheader":
+                    // 21eaf61c6: grid cells (selectable Table cells) copy as HTML table cells too.
                     var row = j
                     var table: Int? = nil
                     var walk = nodes[j].parentIndex
@@ -280,13 +281,13 @@ public enum CopyHTMLBuilder {
                         if row == j && pRoleLower == "row" {
                             row = p
                         }
-                        if pRoleLower == "table" {
+                        if pRoleLower == "table" || pRoleLower == "grid" {
                             table = p
                             break
                         }
                         walk = nodes[p].parentIndex
                     }
-                    return .cell(table: table ?? row, row: row, cell: j, head: roleLower != "cell")
+                    return .cell(table: table ?? row, row: row, cell: j, head: roleLower != "cell" && roleLower != "gridcell")
                 default:
                     cur = nodes[j].parentIndex
                 }

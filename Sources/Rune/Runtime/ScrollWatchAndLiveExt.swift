@@ -75,12 +75,15 @@ internal extension Runtime {
         now: Double = 0.0,
         handler: (ScrollPos) -> Void
     ) {
-        let byHand = scrollMovedByHand.remove(path) != nil
+        // A `Tx.scrollToWithHand` glide in flight is the hand's for every report it causes
+        // (upstream `ScrollSource::Direct` stays noted while it glides, a32871137).
+        let handGlide = scrollOffsetAims[path]?.hand == true && scrollGlidingPaths.contains(path)
+        let byHand = scrollMovedByHand.remove(path) != nil || handGlide
         let prev = lastScrollObserverOffsets[path]
         lastScrollObserverOffsets[path] = pos.offset
-        let scrolled = byHand && prev.map {
+        let scrolled = byHand && (handGlide || prev.map {
             abs($0.x - pos.offset.x) > 0.01 || abs($0.y - pos.offset.y) > 0.01
-        } ?? false
+        } ?? false)
         ScrollWatchTLS.$current.withValue(ScrollWatchState(active: true, scrolled: scrolled, instant: instant, now: now)) {
             handler(pos)
         }

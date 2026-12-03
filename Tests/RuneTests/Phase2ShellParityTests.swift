@@ -645,7 +645,7 @@ struct Phase2ShellParityTests {
             }.get()
 
             let sink = sinkBox.receive()!
-            sink(id, "tok-77")
+            sink(id, .pressed, "tok-77")
             guardObj.withReceiving {
                 _ = shared.applyStateUpdates(to: rt, at: 0.0)
             }
@@ -1075,13 +1075,13 @@ struct Phase2ShellParityTests {
 
         let firstBefore = firstWakes.get()
         let secondBefore = secondWakes.get()
-        press?(1, nil)
+        press?(1, .pressed, nil)
         #expect(secondWakes.get() == secondBefore)
         #expect(firstWakes.get() == firstBefore + 1)
         #expect(shared.drain().orderedUpdates.count == 1)
 
         first.close()
-        press?(1, nil)
+        press?(1, .pressed, nil)
         #expect(firstWakes.get() == firstBefore + 1)
         #expect(shared.drain().orderedUpdates.isEmpty)
     }
@@ -1158,7 +1158,7 @@ struct Phase2ShellParityTests {
         let b = ShortcutGuard.attach(shared: shared, wake: Waker {}, headless: true)
         let rtB = app.makeRuntime()
         for n in 0..<50 {
-            press(UInt32.max - 3, nil)
+            press(UInt32.max - 3, .pressed, nil)
             if n % 2 == 0 {
                 b.withReceiving {
                     _ = shared.applyStateUpdates(to: rtB, at: Double(n) * 0.016)
@@ -1502,7 +1502,7 @@ struct Phase2ShellParityTests {
         #expect(heldOnA)
         #expect(!heldOnB)
 
-        sinkSlot.sinkA?(id, nil)
+        sinkSlot.sinkA?(id, .pressed, nil)
         let deliveredState = hostA.run { box -> Int in
             guard let g = box.guardObj, let rt = box.rt else { return -1 }
             g.withReceiving {

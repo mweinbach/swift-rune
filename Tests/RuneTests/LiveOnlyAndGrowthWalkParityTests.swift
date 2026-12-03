@@ -462,6 +462,7 @@ struct GrowthWalkParityTests {
         var paced: Bool = false
         var rate: Float = 0
         var ended: Float = 0
+        var restart: Float = 0
         var shut: Bool = false
 
         static func settled(_ h: Float) -> Dev {
@@ -489,8 +490,13 @@ struct GrowthWalkParityTests {
         mutating func retarget(_ newTarget: Float) {
             guard abs(newTarget - target) > 1e-4 else { return }
             let l = lift()
+            // differs from dev: a word after a real pause gets the higher floor (upstream 0fe180b4b).
+            let restart = streaming && !moving && age > 0.4
             if !moving { age = 0 }
-            if streaming { rate += max(0, newTarget - target) / 0.5 }
+            if streaming {
+                rate += max(0, newTarget - target) / 0.5
+                if restart { self.restart = 0.25 }
+            }
             target = newTarget
             span = abs(newTarget - h)
             stage = nil
@@ -534,6 +540,9 @@ struct GrowthWalkParityTests {
 
         mutating func setKind(streaming: Bool, whole: Bool, fold: (FoldGlide, Float)?) {
             self.streaming = streaming
+            if streaming && !paced {
+                restart = 0
+            }
             self.paced = self.paced || streaming
             self.whole = whole
             let fg = streaming ? nil : fold
@@ -550,7 +559,10 @@ struct GrowthWalkParityTests {
             let dt: Float = 1.0 / 240.0
             ended = streaming ? 0 : ended + dt
             let landing = min(1.0, ended / 0.15)
-            let w = min(40.0, max(2.5 + (18.0 - 2.5) * landing, rate / 4.0))
+            let boost = min(max(restart / 0.25, 0.0), 1.0)
+            let floor: Float = 3.0 + (10.0 - 3.0) * boost
+            restart = max(restart - dt, 0.0)
+            let w = min(40.0, max(floor + (18.0 - floor) * landing, rate / 5.2))
             let a = min(6000.0, max(-6000.0, w * w * rem - 2.0 * w * v))
             var cap: Float = rem > 240.0 ? 16.0 * 60.0 : 11.5 * 60.0
             if carryingTail { cap = min(cap, 7.5 * 60.0) }
@@ -566,6 +578,7 @@ struct GrowthWalkParityTests {
         }
 
         mutating func step(spring: Spring, edge: StreamEdge, carryingTail: Bool) {
+            let prevH = h
             let dt: Float = 1.0 / 240.0
             let sp = spring.withDuration(max(spring.duration, duration) * max(edge.duration, 0.05))
             let aim = stage ?? target
@@ -573,12 +586,14 @@ struct GrowthWalkParityTests {
             if stage != nil && abs(rem) < 1.0 {
                 restore += lift()
                 slide = nil
+                riding = false
                 h = target
                 v = 0
                 stage = nil
             } else if atRest(rem) {
                 h = target
                 v = 0
+                if paced { age += dt }
             } else if paced && rem > 0 {
                 climb(rem, carryingTail: carryingTail)
             } else if !streaming, let own = glide {
@@ -615,14 +630,26 @@ struct GrowthWalkParityTests {
                 age += dt
             }
             let left = max(0, target - h)
-            let mAim: Float = left > 0.25 ? min(edge.maskMax, max(edge.floor, 1.5 * left)) : 0
+            let mAim: Float
+            if left > 0.25 {
+                mAim = (streaming || paced)
+                    ? min(edge.maskMax, max(left * 2.0, min(edge.floor, left * 2.5)))
+                    : min(edge.maskMax, max(edge.floor, 1.5 * left))
+            } else {
+                mAim = 0
+            }
             if glide != nil && !streaming {
                 let leftAbs = abs(target - h)
                 let riding = self.riding
                 let fAim: Float = (leftAbs > 0.25 && !riding) ? min(feather ?? edge.maskMax, 1.5 * leftAbs) : 0
                 mask = fAim > mask ? min(mAim == mAim ? fAim : fAim, mask + 600.0 * dt) : fAim
             } else if mAim > mask {
-                mask = min(mAim, mask + (5.0 * 60.0) * dt)
+                if streaming || paced {
+                    let dh = max(0, h - prevH)
+                    mask = min(mAim, mask + min(dh, (5.0 * 60.0) * dt))
+                } else {
+                    mask = min(mAim, mask + (5.0 * 60.0) * dt)
+                }
             } else {
                 mask = max(mAim, mask - edge.shrink * dt)
             }
@@ -678,7 +705,8 @@ struct GrowthWalkParityTests {
         let foldSpring = Spring(duration: 0.18, bounce: 0.0)
         let alphabet: [Ev] = [
             .kind(streaming: false, whole: false, fold: nil),
-            .kind(streaming: true, whole: false, fold: nil),
+            // Upstream 0fe180b4b: the streaming climb is the C^2 controller now, which dev never
+            // had, so the walk leaves streaming kinds out (`walk.rs::alphabet`).
             .kind(streaming: false, whole: true, fold: nil),
             .kind(streaming: false, whole: false, fold: (FoldGlide(spring: foldSpring, feather: nil), 900.0)),
             .kind(streaming: false, whole: false, fold: (FoldGlide(spring: foldSpring, feather: 20.0), 400.0)),
@@ -726,7 +754,7 @@ struct GrowthWalkParityTests {
                 if firstFailure != nil { return }
             }
         }
-        // Depth 6 tests all 11^6 * 2 = 3,543,122 transitions against Dev bit-exact (matching growth/walk.rs DEPTH = 6).
+        // Depth 6 tests all 10^6 * 2 transitions against Dev bit-exact (matching growth/walk.rs DEPTH = 6).
         for from: Float in [0.0, 640.0] {
             explore(GrowTrack.settled(from), Dev.settled(from), left: 6)
         }

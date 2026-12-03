@@ -539,6 +539,7 @@ extension El {
         dst.hoverPassesBelow = src.hoverPassesBelow
         dst.wheelDismissBelow = src.wheelDismissBelow
         dst.touchDragHorizontal = src.touchDragHorizontal
+        dst.claimsDragAxis = src.claimsDragAxis
         dst.caretBrowsing = src.caretBrowsing
         dst.modalWheelOutside = src.modalWheelOutside
         dst.modalSecondaryRepost = src.modalSecondaryRepost
@@ -565,6 +566,7 @@ extension El {
         dst.a11yControls = src.a11yControls
         dst.a11yOwns = src.a11yOwns
         dst.a11yListStart = src.a11yListStart
+        dst.a11yTestId = src.a11yTestId
         dst.a11yRowCount = src.a11yRowCount
         dst.a11yColumnCount = src.a11yColumnCount
         dst.a11yRowIndex = src.a11yRowIndex
@@ -678,6 +680,16 @@ extension El {
         if let drop = srcBox.value.drop {
             hasHandler = true
             dstBox.value.drop = liftDropSpec(drop, lifter: lifter)
+        }
+        if let handles = srcBox.value.dropFileHandles {
+            hasHandler = true
+            var lifted = DropFileHandlesSpec<Parent>(
+                onDropFileHandles: lifter.wrap1(handles.onDropFileHandles, &hasHandler),
+                onDropRejectedFileHandles: lifter.wrap1(handles.onDropRejectedFileHandles, &hasHandler)
+            )
+            lifted.pathDrop = lifter.wrap1(handles.pathDrop, &hasHandler)
+            lifted.pathReject = lifter.wrap1(handles.pathReject, &hasHandler)
+            dstBox.value.dropFileHandles = lifted
         }
         if let dragOut = srcBox.value.dragOut {
             hasHandler = true
@@ -811,6 +823,8 @@ extension El {
         dstBox.value.onFocusChange = lifter.wrap1(srcBox.value.onFocusChange, &hasHandler)
         dstBox.value.onFocusWithinChange = lifter.wrap1(srcBox.value.onFocusWithinChange, &hasHandler)
         dstBox.value.onKeyPreview = lifter.wrapBool1(srcBox.value.onKeyPreview, &hasHandler)
+        dstBox.value.keyLayer = lifter.wrapBool1(srcBox.value.keyLayer, &hasHandler)
+        dstBox.value.keyLayerUp = lifter.wrapBool1(srcBox.value.keyLayerUp, &hasHandler)
         dstBox.value.onAnyPress = lifter.wrap2(srcBox.value.onAnyPress, &hasHandler)
         if !srcBox.value.edgeDrags.isEmpty {
             hasHandler = true

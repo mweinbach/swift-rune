@@ -112,6 +112,8 @@ public struct Drag: Sendable, Equatable {
     public var phase: DragPhase
     /// Whether the gesture ended cancelled (Escape / focus loss / taken away, `Drag::cancelled`).
     public var isCancelled: Bool
+    /// Whether Escape cancelled the gesture (`Drag::escaped`, eab1bc147). `isCancelled` is true as well.
+    public var isEscaped: Bool
     /// Pointer in desktop pixels when hosted in a native window (`Drag::screen_point`).
     public var screen: (Int32, Int32)?
     /// Edge that started an `onEdgeDrag` gesture, if any (`Drag::edge`).
@@ -129,6 +131,7 @@ public struct Drag: Sendable, Equatable {
         mods: Mods = .none,
         phase: DragPhase = .move,
         isCancelled: Bool = false,
+        isEscaped: Bool = false,
         screen: (Int32, Int32)? = nil,
         edge: SwipeEdge? = nil,
         direction: Direction = .ltr
@@ -142,6 +145,7 @@ public struct Drag: Sendable, Equatable {
         self.mods = mods
         self.phase = phase
         self.isCancelled = isCancelled
+        self.isEscaped = isEscaped
         self.screen = screen
         self.edge = edge
         self.direction = direction
@@ -157,6 +161,7 @@ public struct Drag: Sendable, Equatable {
             && lhs.mods == rhs.mods
             && lhs.phase == rhs.phase
             && lhs.isCancelled == rhs.isCancelled
+            && lhs.isEscaped == rhs.isEscaped
             && lhs.screen?.0 == rhs.screen?.0
             && lhs.screen?.1 == rhs.screen?.1
             && lhs.edge == rhs.edge
@@ -166,6 +171,13 @@ public struct Drag: Sendable, Equatable {
     /// True on gesture termination when aborted without a drop (`Drag::cancelled`).
     public func cancelled() -> Bool {
         isCancelled
+    }
+
+    /// On `.up`: Escape cancelled the gesture; `cancelled()` is true as well. A gesture cancelled any
+    /// other way (focus loss, lost or cancelled touch, a modal, a second press, a scroll or drag-axis
+    /// claim, `cancelPointer`) is not escaped (`Drag::escaped`, eab1bc147).
+    public func escaped() -> Bool {
+        isEscaped
     }
 
     /// Pointer coordinates from the window's top-left (`Drag::window_point`).
@@ -337,6 +349,10 @@ public struct Tx {
     public internal(set) var mods: Mods = .none
     public internal(set) var physicalKeyCode: PhysicalKeyCode? = nil
     public internal(set) var isKeyRepeat: Bool = false
+    /// `Tx.keyInferred()` (`e410b2f23`).
+    internal var keyInferredValue: Bool = false
+    /// `Tx.keyModifierState()` (`39ebfbf6f`).
+    internal var keyModifierStateValue = KeyModifierState()
     public internal(set) var focusedElementKey: String? = nil
     /// `Tx.textFocused()` (`#2983`): true only inside `App.onKeyCapture` when an editable text field has focus.
     public internal(set) var textFocusedValue: Bool = false
@@ -433,6 +449,10 @@ public struct Tx {
     public internal(set) var dragModsValue: Mods = .none
     public internal(set) var dragOperationsValue: DragOperations = []
     public internal(set) var dropOperationValue: DragOperation? = nil
+    /// `Tx.dragId()` (`Tx::drag_id`, upstream 08dee131e).
+    public internal(set) var dragIdValue: FileDragId? = nil
+    /// A desktop drop callback ran (`last_drop_claimed`, upstream bf28c3b5a).
+    internal var fileDropClaimedMark: Bool = false
     public internal(set) var keyDirectionValue: Direction = .ltr
 
     // Mutation request fields (merged in Tx.merge)
@@ -1233,6 +1253,8 @@ public struct ElementHandlers<State> {
     public var onDrag: ((inout State, Drag, inout Tx) -> Void)?
     public var onDragEnd: ((inout State, Bool, inout Tx) -> Void)?
     public var drop: DropSpec<State>?
+    /// `El.onDropFileHandles` / `El.onDropRejectedFileHandles` (upstream bf28c3b5a).
+    public var dropFileHandles: DropFileHandlesSpec<State>? = nil
     public var dragOut: ((State) -> DragItem?)?
     public var dragThreshold: Float?
     /// `El.touchDragsAtOnce` (`Handlers::touch_at_once`).
@@ -1297,6 +1319,9 @@ public struct ElementHandlers<State> {
     public var modalDismiss: ((inout State, inout Tx) -> Void)?
     /// `El.onEscape` (`#2984`): closes this open surface (e.g. a popover) on unmodified Escape.
     public var onEscape: ((inout State, inout Tx) -> Void)?
+    /// `El.keyLayer` / `El.keyLayerUp` (`1e4bd1e79`): popup key routing while focus stays elsewhere.
+    public var keyLayer: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    public var keyLayerUp: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onStep: ((inout State, Int, inout Tx) -> Void)?
     public var onStepLimit: ((inout State, Bool, inout Tx) -> Void)?
 
@@ -1804,6 +1829,7 @@ final class ElColdData<State> {
     var hoverPassesBelow: Bool = false
     var wheelDismissBelow: Bool = false
     var touchDragHorizontal: Bool? = nil
+    var claimsDragAxis: Bool? = nil
     var caretBrowsing: Bool? = nil
     var modalWheelOutside: Bool = false
     var modalSecondaryRepost: Bool = false
@@ -1830,6 +1856,8 @@ final class ElColdData<State> {
     var a11yControls: String? = nil
     var a11yOwns: String? = nil
     var a11yListStart: UInt64? = nil
+    /// Test selector identifier (`El.testId`, upstream `A11yMore::test_id`, 320e59160).
+    var a11yTestId: String? = nil
     var a11yRowCount: Int? = nil
     var a11yColumnCount: Int? = nil
     var a11yRowIndex: Int? = nil
@@ -1952,6 +1980,7 @@ final class ElColdData<State> {
         c.a11yControls = a11yControls
         c.a11yOwns = a11yOwns
         c.a11yListStart = a11yListStart
+        c.a11yTestId = a11yTestId
         c.a11yRowCount = a11yRowCount
         c.a11yColumnCount = a11yColumnCount
         c.a11yRowIndex = a11yRowIndex
@@ -3900,6 +3929,7 @@ public struct El<State> {
     ) -> Self {
         var copy = self
         copy.virtualRowsSource = VirtualRowSource(count: count, byteExactKeys: byteExactKeys, key: key, build: build)
+        copy.virtualAxis = .vertical
         return copy.virtualize(estimatedRowHeight)
     }
 
@@ -3918,6 +3948,7 @@ public struct El<State> {
     ) -> Self {
         var copy = self
         copy.virtualRowsSource = VirtualRowSource(count: count, byteExactKeys: false, key: key, buildContent: buildContent)
+        copy.virtualAxis = .vertical
         return copy.virtualize(estimatedRowHeight)
     }
 
@@ -4510,7 +4541,7 @@ public struct El<State> {
     public func onDropFiles(_ handler: @escaping (inout State, [URL], inout Tx) -> Void) -> Self {
         var copy = self
         copy.ensureDropSpec()
-        copy.handlers.drop?.onDropFiles = handler
+        copy.setDesktopDropFiles(handler)
         return copy
     }
 
@@ -4549,7 +4580,7 @@ public struct El<State> {
     public func onDropRejected(_ handler: @escaping (inout State, [URL], inout Tx) -> Void) -> Self {
         var copy = self
         copy.ensureDropSpec()
-        copy.handlers.drop?.onDropRejected = handler
+        copy.setDesktopDropRejected(handler)
         return copy
     }
 

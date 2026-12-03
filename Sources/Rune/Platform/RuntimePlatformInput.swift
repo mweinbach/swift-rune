@@ -68,6 +68,7 @@ extension Runtime {
                 lastEmittedDropMovePoint = movePt
                 var tx = Tx()
                 tx.dropPoint = makeDropPoint(windowPos: movePt, rect: hit.rect)
+                tx.dragIdValue = fileDragTxId
                 onMove(&state, files, &tx)
                 applyTx(tx, at: now)
                 if !tx.liveOnlyRequested {
@@ -192,6 +193,7 @@ extension Runtime {
                 if let cb = spec.onDropHover {
                     var tx = Tx()
                     tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
+                    tx.dragIdValue = fileDragTxId
                     cb(&state, true, &tx)
                     applyTx(tx, at: now)
                     if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
@@ -203,6 +205,7 @@ extension Runtime {
                 if let cb = spec.onDropRejectedHover {
                     var tx = Tx()
                     tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
+                    tx.dragIdValue = fileDragTxId
                     cb(&state, true, &tx)
                     applyTx(tx, at: now)
                     if !tx.liveOnlyRequested { dirtyCommit(at: now, why: CommitWhy.input) }
@@ -304,6 +307,7 @@ extension Runtime {
             lastEmittedDropMovePoint = movePt
             var tx = Tx()
             tx.dropPoint = makeDropPoint(windowPos: movePt, rect: hit.rect)
+            tx.dragIdValue = fileDragTxId
             onMove(&state, files, &tx)
             applyTx(tx, at: now)
             if !tx.liveOnlyRequested {
@@ -318,12 +322,14 @@ extension Runtime {
         endDropHover(at: now)
 
         var handledByElement = false
+        let dropDragId = fileDragIdForDrop()
         let resolvedHit: (path: String, key: String?, rect: MotionRect, spec: DropSpec<State>)? =
             targetPt.flatMap { dropTargetHitTest(at: $0, for: urls) } ?? (targetPt == nil ? rootDropTarget(for: urls) : nil)
         if let hit = resolvedHit {
             let (accepted, rejected) = hit.spec.split(urls)
             if !accepted.isEmpty, let onFiles = hit.spec.onDropFiles {
                 var tx = Tx()
+                tx.dragIdValue = dropDragId
                 if let pt = targetPt {
                     tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
                 }
@@ -334,6 +340,7 @@ extension Runtime {
             }
             if !rejected.isEmpty, let onRejected = hit.spec.onDropRejected {
                 var tx = Tx()
+                tx.dragIdValue = dropDragId
                 if let pt = targetPt {
                     tx.dropPoint = makeDropPoint(windowPos: pt, rect: hit.rect)
                 }

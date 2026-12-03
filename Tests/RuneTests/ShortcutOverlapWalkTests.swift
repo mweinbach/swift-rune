@@ -351,7 +351,7 @@ private final class NewOverlap: Overlap {
             ShortcutServiceEngine(
                 title: "Overlap",
                 wayland: true,
-                sink: { _, _ in },
+                sink: { _, _, _ in },
                 connect: { _, _ in rig.connect.map { ScriptedDriver(rig) as any ShortcutBackendDriver } },
                 bindings: .disconnected,
                 claims: claims

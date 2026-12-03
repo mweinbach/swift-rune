@@ -43,6 +43,10 @@ internal final class Slice2RuntimeState {
     var touchFinger: TouchFinger? = nil
     var touchOverscrollX: [String: Float] = [:]
     var touchOverscrollY: [String: Float] = [:]
+    /// Phased trackpad pan and release-velocity state machine (`runtime/scroll/trackpad.rs`).
+    var trackpad: TrackpadMomentum.State = .idle
+    /// Synthesize trackpad rubber-band and release coasting for hosts without OS momentum.
+    var trackpadMomentum: Bool = false
 
     var scrollModes: [String: ScrollMode] = [:]
     var scrollSlacks: [String: ScrollSlack] = [:]
@@ -145,7 +149,9 @@ extension Runtime {
     }
 
     internal var isTouchScrollActive: Bool {
-        slice2State.touchScroll != nil
+        // A trackpad's resting fingers hold the viewport without animating (93b148549).
+        guard let t = slice2State.touchScroll else { return false }
+        return t.coasting || slice2State.touchFinger != nil
     }
 
     internal func isTouchOwning(path: String, horizontal: Bool) -> Bool {
@@ -300,6 +306,14 @@ extension Runtime {
                     applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
                     finger.mode = .cancelled
                 }
+            } else if let claimer = touchDragClaim(
+                horizontal: horizontal,
+                sameAxisScroll: horizontal ? scrollNodeAt(origin, horizontal: true).map { flatNodes[$0].nodeId } : pendingScroll
+            ) {
+                // An `El.claimsDragAxis` ancestor takes the finger along its axis (`touch_machine.rs`, 3d05a2652).
+                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
+                claimPressDrag(nodeIndex: claimer, horizontal: horizontal, at: time)
+                finger.mode = .drag
             } else {
                 let across: (NodeId, Double)? = horizontal
                     ? scrollNodeAt(origin, horizontal: true).map { idx in
@@ -406,7 +420,7 @@ extension Runtime {
     }
 
     @discardableResult
-    private func applyTouchEffects(_ effects: Effects<TouchEffect>, at now: Double) -> Bool? {
+    internal func applyTouchEffects(_ effects: Effects<TouchEffect>, at now: Double) -> Bool? {
         var active: Bool? = nil
         for effect in effects {
             switch effect {
@@ -467,8 +481,16 @@ extension Runtime {
                 cancelPressedOnScrollIfNeeded(scrollNodeIndex: idx, at: now)
                 markScrollMovedByHand(path: path)
                 updateScrollPositionsWithoutClampingTouch(at: now)
-            case .hold(let id, _, _):
+            case .hold(let id, let horizontal, let overflow):
                 if let path = nodePath(forId: id) {
+                    // Reduced motion or a settling frame holds no overscroll (93b148549).
+                    if trackpadStopsDead, var cur = scrollOffsets[path] {
+                        let maxAxis = Float(max(0.0, overflow))
+                        if horizontal { cur.x = min(max(cur.x, 0), maxAxis); slice2State.touchOverscrollX.removeValue(forKey: path) }
+                        else { cur.y = min(max(cur.y, 0), maxAxis); slice2State.touchOverscrollY.removeValue(forKey: path) }
+                        scrollOffsets[path] = cur
+                        scrollStore.snap(NodeId.hash("scroll:" + path), Props.SCROLL, to: cur)
+                    }
                     updateScrollMode(forPath: path, event: .hold)
                 }
                 active = false
@@ -480,11 +502,15 @@ extension Runtime {
                 var v: Float = horizontal
                     ? (slice2State.scrollHorizontalVelocities[path] ?? 0)
                     : (slice2State.scrollModes[path]?.coast() ?? 0)
-                if !horizontal {
-                    updateScrollMode(forPath: path, event: .coast(moving: abs(v) > 1.0))
-                }
                 let edge = min(max(0.0, offset), maxAxis)
-                if abs(offset - edge) > 1e-4 {
+                if !horizontal {
+                    updateScrollMode(forPath: path, event: .coast(moving: abs(v) > 1.0 || offset != edge))
+                }
+                if trackpadStopsDead {
+                    // Reduced motion or a settling frame snaps to the edge and stops (93b148549).
+                    offset = edge
+                    v = 0
+                } else if abs(offset - edge) > 1e-4 {
                     (offset, v) = TouchScrollMachine.rebound(offset: offset, velocity: v, target: edge, dt: dt)
                     if abs(offset - edge) < 0.1 && abs(v) < 1.0 {
                         offset = edge
@@ -521,6 +547,13 @@ extension Runtime {
                 scrollMovedSinceLastFrame = true
                 updateScrollPositionsWithoutClampingTouch(at: now)
                 _ = TouchScrollMachine.step(&slice2State.touchScroll, .settled(moving: moving))
+                // `tracks.rs`: a stick-to-bottom viewport a coast left at its end follows it again.
+                if !moving, !horizontal, slice2State.touchScroll == nil,
+                   let idx = nodeByPath[path], flatNodes[idx].el.layout.stickBottom,
+                   Double(cur.y) >= maxAxis - 0.5 {
+                    updateScrollMode(forPath: path, event: .pin)
+                    wasPinnedToBottom.insert(path)
+                }
                 active = moving
             }
         }
@@ -586,9 +619,9 @@ extension Runtime {
 
     internal func resolveVirtualRowBounds(forKey key: String, scope: String?) -> (vIdx: Int, itemTop: Double, itemH: Double, itemLeft: Double, itemW: Double, cur: Vec2)? {
         for node in flatNodes {
-            guard let vState = virtualLists[node.path],
+            guard let vState = virtualLists[node.path], !vState.axis.horizontal,
                   Self.inScrollRevealScope(scope, path: node.path),
-                  let rowIdx = Self.virtualRevealRow(key, in: vState.rowPlaces, path: node.path),
+                  let rowIdx = vState.axis.gridRow(revealing: key, path: node.path) ?? Self.virtualRevealRow(key, in: vState.rowPlaces, path: node.path),
                   let foundVIdx = nodeByPath[vState.scrollPath],
                   !flatNodes[foundVIdx].el.layout.scrollAxes.isEmpty else { continue }
             let est = node.el.effectiveVirtualEstimate
@@ -618,7 +651,7 @@ extension Runtime {
         } else {
             target = nil
         }
-        guard let (tIdx, targetX, targetW) = target else { return nil }
+        guard let (tIdx, targetX, targetW) = target else { return virtualRevealRowX(scope: scope, key: key) }
         var curP = flatNodes[tIdx].parentIndex
         var foundVIdx: Int? = nil
         while let pi = curP {

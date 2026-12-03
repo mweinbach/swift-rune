@@ -74,7 +74,7 @@ extension Runtime {
 
     /// Whether an outbound OS drag completion is pending (`Runtime::drag_ends_pending`).
     public var dragEndsPending: Bool {
-        !inputMachines.dragEndSink.isEmpty
+        !inputMachines.dragEndSink.isEmpty || hasAppDragPending
     }
 
     // MARK: - Pointer Leave, Window Move, Cancel & Lost Release
@@ -89,6 +89,9 @@ extension Runtime {
             inputMachines.pressedLeft = true
         } else {
             pointerExit(at: now)
+        }
+        if appDragState.hasHover || appDragState.store.isGloballyActive {
+            appDragPointerLeave()
         }
     }
 
@@ -184,7 +187,9 @@ extension Runtime {
     /// Cancels an active pointer drag without firing press, emitting `DragPhase.up` with `isCancelled = true`
     /// and `onDragEnd(..., cancelled: true)` (`pointer.rs:122`).
     @discardableResult
-    internal func cancelActiveDrag(at point: Vec2? = nil, time now: Double) -> Bool {
+    internal func cancelActiveDrag(at point: Vec2? = nil, time now: Double, escaped: Bool = false) -> Bool {
+        // An in-app payload drag cancels first (`cancel_drag_with` -> `cancel_app_drag_with`).
+        if cancelAppDragWith(escaped: escaped) { return true }
         guard let drag = activeDrag else {
             guard selectionState.isDraggingSelection || selectionState.edgeScroll.isRunning else {
                 return false
@@ -239,6 +244,7 @@ extension Runtime {
                     mods: .none,
                     phase: .up,
                     isCancelled: true,
+                    isEscaped: escaped,
                     screen: screenPixels(at: pt),
                     direction: node.flow == .rtl ? .rtl : .ltr
                 )
@@ -313,6 +319,7 @@ extension Runtime {
     /// Captures a secondary press at `pos` without firing primary handlers (`Runtime::secondary_down`).
     public func secondaryDown(at pos: Vec2, at now: Double = 0.0) {
         if recordRawPointerButton(.secondary, pressed: true) { return }
+        interruptScrollCoast(nil)
         if slice2State.autoscroll.press(.secondary) { return }
         // A secondary press is input: a resting poll's change splits from it (#970).
         let inputMark = noteInput(at: now)

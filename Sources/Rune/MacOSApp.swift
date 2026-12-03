@@ -45,10 +45,14 @@ public enum MacOSApp {
         MediaPlaybackGate.enable()
         HeadlessRunner.registerFonts(appBuilder.fontData)
 
-        var initialState = appBuilder.makeState()
         var initTx = Tx()
-        if let sceneName = parsed.sceneName, let applyScene = appBuilder.scenes[sceneName] {
-            applyScene(&initialState, &initTx)
+        // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` apply after the first layout.
+        let (initialState, initialSceneSetup) = withSceneSetup { () -> State in
+            var s = appBuilder.makeState()
+            if let sceneName = parsed.sceneName, let applyScene = appBuilder.scenes[sceneName] {
+                applyScene(&s, &initTx)
+            }
+            return s
         }
         // Desktop dev-restart handoff (`App.devState`, `RUNE_DEV_STATE_FILE`, `51014376e`):
         // consumed once right after `init`, before `setup` and the first `view`.
@@ -95,10 +99,13 @@ public enum MacOSApp {
             view: appBuilder.view
         )
         runtime.windowTitle = appBuilder.title
+        runtime.mergeSceneSetup(initialSceneSetup)
         runtime.recordEvents = false
         runtime.urlOpener.headless = false
         runtime.srgbBlend = appBuilder.srgbBlendEnabled
         runtime.fontSmoothing = parsed.fontSmoothing ?? appBuilder.fontSmoothingMode
+        runtime.setWheelGlide(appBuilder.wheelGlideEnabled)
+        runtime.setWheelCurve(appBuilder.wheelCurveSetting)
         runtime.textDisplayPolicy = parsed.applyingTextDisplayOverrides(to: appBuilder.textDisplayPolicyValue)
         if let explicitDisplay = appBuilder.displayRenderingInfoValue {
             _ = runtime.setDisplayRenderingInfo(explicitDisplay)
@@ -114,6 +121,7 @@ public enum MacOSApp {
         runtime.onQuit = appBuilder.onQuitHook
         runtime.turnScope = appBuilder.turnScopeHook
         runtime.onReopen = appBuilder.onReopenHook
+        runtime.configurePanicRecovery(appBuilder.panicRecoveryConfig)
         runtime.onOpenUrl = appBuilder.onOpenUrlHook
         runtime.onAppFileDrop = onFileDrop
         runtime.onFileDrop = onFileDropPhase
@@ -539,7 +547,9 @@ public enum MacOSApp {
             }
             return true
         })
-        appBuilder.setupHook?(waker)
+        runtime.hotSetupHook = appBuilder.setupHook
+        let ((), setupSceneSetup) = withSceneSetup { appBuilder.setupHook?(waker) }
+        runtime.mergeSceneSetup(setupSceneSetup)
 
         // Launch-time restorable state (`MacWindowOptions.restorableState`, `067559462`): restore
         // AppKit's archived Space onto the still-hidden window, then re-apply explicit bounds.
