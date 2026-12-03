@@ -337,6 +337,10 @@ public struct Tx {
     public internal(set) var mods: Mods = .none
     public internal(set) var physicalKeyCode: PhysicalKeyCode? = nil
     public internal(set) var isKeyRepeat: Bool = false
+    /// `Tx.keyInferred()` (`e410b2f23`).
+    internal var keyInferredValue: Bool = false
+    /// `Tx.keyModifierState()` (`39ebfbf6f`).
+    internal var keyModifierStateValue = KeyModifierState()
     public internal(set) var focusedElementKey: String? = nil
     /// `Tx.textFocused()` (`#2983`): true only inside `App.onKeyCapture` when an editable text field has focus.
     public internal(set) var textFocusedValue: Bool = false
@@ -1297,6 +1301,9 @@ public struct ElementHandlers<State> {
     public var modalDismiss: ((inout State, inout Tx) -> Void)?
     /// `El.onEscape` (`#2984`): closes this open surface (e.g. a popover) on unmodified Escape.
     public var onEscape: ((inout State, inout Tx) -> Void)?
+    /// `El.keyLayer` / `El.keyLayerUp` (`1e4bd1e79`): popup key routing while focus stays elsewhere.
+    public var keyLayer: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    public var keyLayerUp: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onStep: ((inout State, Int, inout Tx) -> Void)?
     public var onStepLimit: ((inout State, Bool, inout Tx) -> Void)?
 

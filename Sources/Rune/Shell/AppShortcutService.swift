@@ -180,7 +180,9 @@ internal final class ShortcutHostWake: @unchecked Sendable {
     }
 }
 
-internal typealias ShortcutSink = @Sendable (UInt32, String?) -> Void
+/// What a backend calls when a registration transitions: `(id, phase, activationToken)`
+/// (`mod.rs::Sink`, phase added by b95c7652a). Press-only backends always pass `.pressed`.
+internal typealias ShortcutSink = @Sendable (UInt32, ShortcutPhase, String?) -> Void
 internal typealias ShortcutConnectFn = @Sendable (_ wayland: Bool, _ sink: @escaping ShortcutSink) -> Result<any ShortcutBackendDriver, ShortcutError>
 
 // MARK: - macOS Disabled Symbolic HotKey Fallback (`shortcuts/macos.rs`, `#1792`)
@@ -254,13 +256,46 @@ public enum MacOSShortcutFallback {
 // MARK: - Native macOS Driver Bridge
 
 #if os(macOS)
-internal final class MacOSGlobalHotKeyDriver: ShortcutBackendDriver {
+/// S3 hook (b95c7652a, `macos.rs`): a Carbon backend that also reports `kEventHotKeyReleased`
+/// conforms to this so hold-to-talk chords deliver `.released`. Decode the Carbon event kind with
+/// `GlobalShortcutKeyDecoding.carbonEventPhase(_:)`.
+@MainActor
+internal protocol MacOSGlobalHotKeyPhaseReporting: AnyObject {
+    func register(id: String, chord: Chord, onPhase: @escaping @Sendable (ShortcutPhase) -> Void) -> Result<Void, ShortcutError>
+}
+
+/// One raw `NSEvent` a modifier monitor observed (`macos.rs::dispatch_ns_event`).
+internal enum MacOSModifierMonitorEvent: Sendable {
+    /// `NSEventTypeFlagsChanged`: `keyCode`, raw `modifierFlags`, `timestamp` seconds.
+    case flagsChanged(keyCode: UInt16, flags: UInt64, timestampSeconds: Double)
+    /// `NSEventTypeKeyDown` of any key (cancels pending double-presses).
+    case keyDown
+}
+
+/// S3 hook (b95c7652a, `macos.rs::ensure_monitors`): a backend that can install `NSEvent` global +
+/// local monitors for `flagsChanged`/`keyDown` conforms to this. The returned token removes the
+/// monitors when released; until a backend conforms, double-press registration is `.unsupported`.
+@MainActor
+internal protocol MacOSGlobalModifierMonitoring: AnyObject {
+    func installModifierMonitors(_ onEvent: @escaping @Sendable (MacOSModifierMonitorEvent) -> Void) -> Result<AnyObject, ShortcutError>
+}
+
+/// Carries an opaque monitor token out of a main-actor closure; only the owning driver touches it.
+private final class MacOSModifierMonitorToken: @unchecked Sendable {
+    let token: AnyObject
+    init(_ token: AnyObject) { self.token = token }
+}
+
+internal final class MacOSGlobalHotKeyDriver: ShortcutPhaseBackendDriver {
     private var backend: MacOSGlobalHotKeyBackend?
     private let sink: ShortcutSink
     private var idStrings: [UInt32: String] = [:]
+    private let doubleTaps: ShortcutDoubleTapDispatcher
+    private var monitorToken: AnyObject?
 
     init(sink: @escaping ShortcutSink) throws {
         self.sink = sink
+        self.doubleTaps = ShortcutDoubleTapDispatcher(sink: sink)
         if Thread.isMainThread {
             self.backend = try MainActor.assumeIsolated {
                 try MacOSGlobalHotKeyBackend()
@@ -271,6 +306,10 @@ internal final class MacOSGlobalHotKeyDriver: ShortcutBackendDriver {
     }
 
     func register(id: UInt32, shortcut: ParsedShortcut) -> Result<Void, ShortcutError> {
+        register(id: id, shortcut: shortcut, details: .default)
+    }
+
+    func register(id: UInt32, shortcut: ParsedShortcut, details: ShortcutDetails) -> Result<Void, ShortcutError> {
         guard Thread.isMainThread, let backend else {
             return .failure(.rejectedByOS("Global hotkeys require main thread"))
         }
@@ -279,9 +318,14 @@ internal final class MacOSGlobalHotKeyDriver: ShortcutBackendDriver {
         }
         let idStr = "hub-\(id)"
         let sink = self.sink
-        let res = MainActor.assumeIsolated {
-            backend.register(id: idStr, chord: chord) {
-                sink(id, nil)
+        let res = MainActor.assumeIsolated { () -> Result<Void, ShortcutError> in
+            if details.wantsRelease, let phased = (backend as AnyObject) as? any MacOSGlobalHotKeyPhaseReporting {
+                return phased.register(id: idStr, chord: chord) { phase in
+                    sink(id, phase, nil)
+                }
+            }
+            return backend.register(id: idStr, chord: chord) {
+                sink(id, .pressed, nil)
             }
         }
         if case .success = res {
@@ -290,9 +334,52 @@ internal final class MacOSGlobalHotKeyDriver: ShortcutBackendDriver {
         return res
     }
 
+    func registerDoublePress(id: UInt32, trigger: DoublePress, wantsRelease: Bool) -> Result<Void, ShortcutError> {
+        guard Thread.isMainThread, let backend else {
+            return .failure(.rejectedByOS("Global hotkeys require main thread"))
+        }
+        let supported = MainActor.assumeIsolated {
+            (backend as AnyObject) is any MacOSGlobalModifierMonitoring
+        }
+        guard supported else { return .failure(.unsupported) }
+        if case .failure(let error) = doubleTaps.register(id, trigger) {
+            return .failure(error)
+        }
+        if monitorToken == nil {
+            let doubleTaps = self.doubleTaps
+            let installed: Result<MacOSModifierMonitorToken, ShortcutError> = MainActor.assumeIsolated {
+                guard let monitoring = (backend as AnyObject) as? any MacOSGlobalModifierMonitoring else {
+                    return .failure(.unsupported)
+                }
+                return monitoring.installModifierMonitors({ event in
+                    switch event {
+                    case let .flagsChanged(keyCode, flags, timestampSeconds):
+                        doubleTaps.handleMacOSFlagsChanged(keyCode: keyCode, flags: flags, timestampSeconds: timestampSeconds)
+                    case .keyDown:
+                        doubleTaps.handleOtherKeyDown()
+                    }
+                }).map(MacOSModifierMonitorToken.init)
+            }
+            switch installed {
+            case .success(let box):
+                monitorToken = box.token
+            case .failure(let error):
+                _ = doubleTaps.unregister(id)
+                return .failure(error)
+            }
+        }
+        _ = wantsRelease
+        return .success(())
+    }
+
     func unregister(id: UInt32) -> Result<Void, ShortcutError> {
         guard Thread.isMainThread, let backend else {
             return .failure(.rejectedByOS("Global hotkeys require main thread"))
+        }
+        if doubleTaps.contains(id) {
+            let result = doubleTaps.unregister(id)
+            if doubleTaps.isEmpty { monitorToken = nil }
+            return result
         }
         guard let idStr = idStrings.removeValue(forKey: id) else {
             return .failure(.unknownId("\(id)"))
@@ -351,15 +438,17 @@ internal final class ShortcutServiceEngine {
     let sink: ShortcutSink
     let connect: ShortcutConnectFn
     let claims: ShortcutProcessClaims
-    var bindings: ShortcutBindingsState<any ShortcutBackendDriver>
+    let doublePressClaims: ShortcutDoublePressClaims
+    var bindings: ShortcutTriggerBindingsState<any ShortcutBackendDriver>
 
     init(
         title: String,
         wayland: Bool,
         sink: @escaping ShortcutSink,
         connect: @escaping ShortcutConnectFn = defaultShortcutConnect,
-        bindings: ShortcutBindingsState<any ShortcutBackendDriver>,
-        claims: ShortcutProcessClaims = .shared
+        bindings: ShortcutTriggerBindingsState<any ShortcutBackendDriver>,
+        claims: ShortcutProcessClaims = .shared,
+        doublePressClaims: ShortcutDoublePressClaims = .shared
     ) {
         self.title = title
         self.wayland = wayland
@@ -367,6 +456,7 @@ internal final class ShortcutServiceEngine {
         self.connect = connect
         self.bindings = bindings
         self.claims = claims
+        self.doublePressClaims = doublePressClaims
     }
 
     deinit {
@@ -376,17 +466,33 @@ internal final class ShortcutServiceEngine {
     private var engineID: ObjectIdentifier { ObjectIdentifier(self) }
 
     func register(id: UInt32, shortcut: ParsedShortcut) -> Result<Void, ShortcutError> {
+        registerTrigger(id: id, trigger: .chord(shortcut), details: .default)
+    }
+
+    /// Another App in this process holding a conflicting trigger refuses the registration even
+    /// when the backend would not (`service.rs::Engine::register_trigger`).
+    func registerTrigger(id: UInt32, trigger: ShortcutTrigger, details: ShortcutDetails) -> Result<Void, ShortcutError> {
         let alreadyClaimed: Bool
         if case .virtual = bindings {
             alreadyClaimed = false
         } else {
-            alreadyClaimed = claims.isClaimed(shortcut)
+            switch trigger {
+            case .chord(let shortcut): alreadyClaimed = claims.isClaimed(shortcut)
+            case .doublePress(let doublePress): alreadyClaimed = doublePressClaims.isClaimed(doublePress)
+            }
         }
-        return apply(.register(id: id, shortcut: shortcut, claimed: alreadyClaimed))
+        return apply(.register(id: id, trigger: trigger, claimed: alreadyClaimed), details: details)
+    }
+
+    /// Who holds a conflicting double-press: this App or another Rune App in the process.
+    func owner(ofDoublePress trigger: DoublePress) -> String? {
+        if bindings.hasConflict(.doublePress(trigger)) { return title }
+        if case .virtual = bindings { return nil }
+        return doublePressClaims.owner(conflictingWith: trigger)
     }
 
     func unregister(id: UInt32) -> Result<Void, ShortcutError> {
-        apply(.unregister(id))
+        apply(.unregister(id), details: .default)
     }
 
     func owner(of shortcut: ParsedShortcut) -> String? {
@@ -400,37 +506,43 @@ internal final class ShortcutServiceEngine {
     }
 
     func release() {
-        _ = apply(.release)
+        _ = apply(.release, details: .default)
     }
 
-    private func apply(_ event: ShortcutBindEvent<any ShortcutBackendDriver>) -> Result<Void, ShortcutError> {
+    private func apply(
+        _ event: ShortcutTriggerBindEvent<any ShortcutBackendDriver>,
+        details: ShortcutDetails
+    ) -> Result<Void, ShortcutError> {
         var answer: Result<Void, ShortcutError> = .success(())
-        for effect in stepShortcutBindings(&bindings, event: event) {
+        for effect in stepShortcutTriggerBindings(&bindings, event: event) {
             switch effect {
             case .refuse(let err):
                 if case .alreadyInUse(owner: nil) = err,
-                   case .register(_, let sc, _) = event {
-                    answer = .failure(.alreadyInUse(owner: owner(of: sc)))
+                   case .register(_, let trigger, _) = event {
+                    switch trigger {
+                    case .chord(let sc): answer = .failure(.alreadyInUse(owner: owner(of: sc)))
+                    case .doublePress(let dp): answer = .failure(.alreadyInUse(owner: owner(ofDoublePress: dp)))
+                    }
                 } else {
                     answer = .failure(err)
                 }
-            case let .connect(id, shortcut):
+            case let .connect(id, trigger):
                 switch connect(wayland, sink) {
                 case .success(let driver):
-                    answer = apply(.opened(native: driver, id: id, shortcut: shortcut))
+                    answer = apply(.opened(native: driver, id: id, trigger: trigger), details: details)
                 case .failure(let err):
                     answer = .failure(err)
                 }
-            case let .bind(id, shortcut):
+            case let .bind(id, trigger):
                 guard case .connected(let driver, _) = bindings else {
                     answer = .failure(.rejectedByOS("not connected"))
                     continue
                 }
-                switch driver.register(id: id, shortcut: shortcut) {
+                switch registerShortcutTrigger(on: driver, id: id, trigger: trigger, details: details) {
                 case .success:
-                    answer = apply(.bound(id: id, shortcut: shortcut))
+                    answer = apply(.bound(id: id, trigger: trigger), details: details)
                 case .failure(let err):
-                    answer = apply(.rejected(err))
+                    answer = apply(.rejected(err), details: details)
                 }
             case .unbind(let id):
                 guard case .connected(let driver, _) = bindings else {
@@ -439,16 +551,23 @@ internal final class ShortcutServiceEngine {
                 }
                 switch driver.unregister(id: id) {
                 case .success:
-                    answer = apply(.unbound(id))
+                    answer = apply(.unbound(id), details: details)
                 case .failure(let err):
                     answer = .failure(err)
                 }
-            case let .claim(id, shortcut):
-                claims.claim(shortcut: shortcut, engineID: engineID, regID: id, owner: title)
+            case let .claim(id, trigger):
+                switch trigger {
+                case .chord(let shortcut):
+                    claims.claim(shortcut: shortcut, engineID: engineID, regID: id, owner: title)
+                case .doublePress(let doublePress):
+                    doublePressClaims.claim(doublePress, engineID: engineID, regID: id, owner: title)
+                }
             case .disclaim(let id):
                 claims.disclaim(engineID: engineID, regID: id)
+                doublePressClaims.disclaim(engineID: engineID, regID: id)
             case .disclaimAll:
                 claims.disclaimAll(engineID: engineID)
+                doublePressClaims.disclaimAll(engineID: engineID)
             case .disconnect:
                 // Driver drops as `bindings` transitioned to `.disconnected` / `effect` goes out of scope.
                 break
@@ -709,25 +828,30 @@ private final class ShortcutReplyBox<T>: @unchecked Sendable {
 
 internal final class ShortcutHandlersBox<State>: @unchecked Sendable {
     private let lock = NSLock()
-    private var storage: [UInt32: (stamp: ShortcutStamp, handler: @Sendable (inout State, inout Tx) -> Void)] = [:]
+    private var storage: [UInt32: (stamp: ShortcutStamp, handler: ShortcutHandler<State>)] = [:]
 
     func insert(
         id: UInt32,
         stamp: ShortcutStamp,
         handler: @escaping @Sendable (inout State, inout Tx) -> Void
     ) {
+        insert(id: id, stamp: stamp, entry: .press(handler))
+    }
+
+    func insert(id: UInt32, stamp: ShortcutStamp, entry: ShortcutHandler<State>) {
         lock.lock()
-        storage[id] = (stamp, handler)
+        storage[id] = (stamp, entry)
         lock.unlock()
     }
 
-    func remove(id: UInt32) {
+    @discardableResult
+    func remove(id: UInt32) -> ShortcutHandler<State>? {
         lock.lock()
-        storage.removeValue(forKey: id)
-        lock.unlock()
+        defer { lock.unlock() }
+        return storage.removeValue(forKey: id)?.handler
     }
 
-    func handler(for id: UInt32) -> (@Sendable (inout State, inout Tx) -> Void)? {
+    func handler(for id: UInt32) -> ShortcutHandler<State>? {
         lock.lock()
         defer { lock.unlock() }
         return storage[id]?.handler
@@ -758,8 +882,11 @@ internal final class ShortcutHandlersBox<State>: @unchecked Sendable {
 public final class ShortcutHub<State>: @unchecked Sendable {
     internal let control = ShortcutControl()
     internal let handlers = ShortcutHandlersBox<State>()
+    /// The newest host's delivery, so `unregister` can synthesize a clean `.released` for a held
+    /// phase-aware registration (`service.rs::Hub::active_delivery`).
+    internal let activeDelivery = ShortcutActiveDelivery<State>()
     private let lock = NSLock()
-    private var pendingEntries: [(Result<ParsedShortcut, ShortcutError>, @Sendable (inout State, inout Tx) -> Void)] = []
+    private var pendingEntries: [ShortcutPendingEntry<State>] = []
     private var configuredEntries: Bool = false
     private var errorsList: [ShortcutError] = []
     private var titleValue: String = ""
@@ -814,13 +941,21 @@ public final class ShortcutHub<State>: @unchecked Sendable {
         _ shortcut: Result<ParsedShortcut, ShortcutError>,
         handler: @escaping @Sendable (inout State, inout Tx) -> Void
     ) {
+        enqueuePending(shortcut.map(ShortcutTrigger.chord), details: .default, handler: .press(handler))
+    }
+
+    internal func enqueuePending(
+        _ trigger: Result<ShortcutTrigger, ShortcutError>,
+        details: ShortcutDetails,
+        handler: ShortcutHandler<State>
+    ) {
         lock.lock()
         configuredEntries = true
-        pendingEntries.append((shortcut, handler))
+        pendingEntries.append(ShortcutPendingEntry(trigger: trigger, details: details, handler: handler))
         lock.unlock()
     }
 
-    internal func takePending() -> [(Result<ParsedShortcut, ShortcutError>, @Sendable (inout State, inout Tx) -> Void)] {
+    internal func takePending() -> [ShortcutPendingEntry<State>] {
         lock.lock()
         let out = pendingEntries
         pendingEntries.removeAll()
@@ -846,14 +981,28 @@ public final class ShortcutHub<State>: @unchecked Sendable {
         _ shortcut: ParsedShortcut,
         handler: @escaping @Sendable (inout State, inout Tx) -> Void
     ) -> Result<UInt32, ShortcutError> {
-        if !isUnmodifiedAllowed {
-            do {
-                try shortcut.requireModifier()
-            } catch let err as ShortcutError {
-                return .failure(err)
-            } catch {
-                return .failure(.invalidAccelerator("\(error)"))
+        register(trigger: .chord(shortcut), details: .default, handler: .press(handler))
+    }
+
+    /// Registers any trigger kind with its handler (`service.rs::Hub::register`).
+    internal func register(
+        trigger: ShortcutTrigger,
+        details: ShortcutDetails,
+        handler: ShortcutHandler<State>
+    ) -> Result<UInt32, ShortcutError> {
+        switch trigger {
+        case .chord(let shortcut):
+            if !isUnmodifiedAllowed {
+                do {
+                    try shortcut.requireModifier()
+                } catch let err as ShortcutError {
+                    return .failure(err)
+                } catch {
+                    return .failure(.invalidAccelerator("\(error)"))
+                }
             }
+        case .doublePress(let doublePress):
+            if case .failure(let err) = doublePress.validate() { return .failure(err) }
         }
         let id: UInt32
         switch shortcutGlobalCounters.takeId() {
@@ -861,9 +1010,9 @@ public final class ShortcutHub<State>: @unchecked Sendable {
         case .failure(let err): return .failure(err)
         }
         let stamp = ShortcutStamp()
-        handlers.insert(id: id, stamp: stamp, handler: handler)
+        handlers.insert(id: id, stamp: stamp, entry: handler)
         let res = control.callStamped(stamp) { engine in
-            engine.register(id: id, shortcut: shortcut)
+            engine.registerTrigger(id: id, trigger: trigger, details: details)
         }
         if case .failure(let err) = res {
             handlers.remove(id: id)
@@ -872,12 +1021,19 @@ public final class ShortcutHub<State>: @unchecked Sendable {
         return .success(id)
     }
 
+    /// Releases `id`. A phase-aware registration whose handler already observed `.pressed`
+    /// gets exactly one synthesized `.released` (`service.rs::Hub::unregister`).
     public func unregister(_ id: UInt32) -> Result<Void, ShortcutError> {
         let handlers = self.handlers
+        let activeDelivery = self.activeDelivery
         return control.call { engine in
             let res = engine.unregister(id: id)
-            if case .success = res {
-                handlers.remove(id: id)
+            if case .success = res,
+               let removed = handlers.remove(id: id),
+               removed.wantsRelease,
+               let delivery = activeDelivery.current,
+               delivery.cancelHeld(id) == .released {
+                queueShortcutSyntheticRelease(delivery: delivery, id: id, handler: removed)
             }
             return res
         }
@@ -894,6 +1050,12 @@ public final class ShortcutHub<State>: @unchecked Sendable {
     }
 
     public func fire(_ shortcut: ParsedShortcut) -> Result<Void, ShortcutError> {
+        firePhase(shortcut, .pressed)
+    }
+
+    /// Presses or releases `shortcut` as a backend would, holding nothing, so the wake runs under
+    /// no lock (`service.rs::HubCore::fire_phase`).
+    public func firePhase(_ shortcut: ParsedShortcut, _ phase: ShortcutPhase) -> Result<Void, ShortcutError> {
         let res: Result<(UInt32, ShortcutSink), ShortcutError> = control.call { engine in
             guard let id = engine.bindings.find(shortcut) else {
                 return .failure(.unknownId("\(shortcut)"))
@@ -902,11 +1064,54 @@ public final class ShortcutHub<State>: @unchecked Sendable {
         }
         switch res {
         case .success(let (id, sink)):
-            sink(id, nil)
+            sink(id, phase, nil)
             return .success(())
         case .failure(let err):
             return .failure(err)
         }
+    }
+
+    /// Delivers `phase` for the double-press registration matching physical `modifier`, as a
+    /// backend's detector would (`service.rs::HubCore::fire_double_press`).
+    public func fireDoublePress(_ modifier: ShortcutModifier, _ phase: ShortcutPhase) -> Result<Void, ShortcutError> {
+        let res: Result<(UInt32, ShortcutSink), ShortcutError> = control.call { engine in
+            guard let id = engine.bindings.findDoublePress(modifier) else {
+                return .failure(.unknownId("double-\(modifier)"))
+            }
+            return .success((id, engine.sink))
+        }
+        switch res {
+        case .success(let (id, sink)):
+            sink(id, phase, nil)
+            return .success(())
+        case .failure(let err):
+            return .failure(err)
+        }
+    }
+}
+
+/// A startup registration waiting for the first host (`service.rs::Pending<S>`).
+internal struct ShortcutPendingEntry<State>: Sendable {
+    var trigger: Result<ShortcutTrigger, ShortcutError>
+    var details: ShortcutDetails
+    var handler: ShortcutHandler<State>
+}
+
+/// Weak, lock-guarded pointer to the newest host's `ShortcutDelivery`.
+internal final class ShortcutActiveDelivery<State>: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var delivery: ShortcutDelivery<State>?
+
+    var current: ShortcutDelivery<State>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return delivery
+    }
+
+    func set(_ next: ShortcutDelivery<State>) {
+        lock.lock()
+        delivery = next
+        lock.unlock()
     }
 }
 
@@ -918,7 +1123,14 @@ internal final class ShortcutDelivery<State>: @unchecked Sendable {
     let wake: Waker
     weak var live: ShortcutLiveToken?
     private let pressedLock = NSLock()
-    private var pressed: [(id: UInt32, token: String?)] = []
+    /// The host's transitions, oldest first. Each update queued for them runs the oldest, so
+    /// however hosts pass updates along, this host runs its transitions in arrival order.
+    private var pressed: [(id: UInt32, phase: ShortcutPhase, token: String?)] = []
+    /// Which phase-aware shortcuts have been delivered `.pressed` and not yet `.released`, so
+    /// repeats/orphans are deduplicated and `unregister` synthesizes a clean `.released` iff the
+    /// handler actually observed `.pressed` (`delivery.rs::Delivery::held`).
+    private let heldLock = NSLock()
+    private var held = ShortcutHoldTracker()
 
     var pressedCount: Int {
         pressedLock.lock()
@@ -933,26 +1145,80 @@ internal final class ShortcutDelivery<State>: @unchecked Sendable {
         self.live = live
     }
 
-    func push(id: UInt32, token: String?) {
+    func push(id: UInt32, phase: ShortcutPhase = .pressed, token: String?) {
         pressedLock.lock()
-        pressed.append((id, token))
+        pressed.append((id, phase, token))
         pressedLock.unlock()
     }
 
-    func popFront() -> (id: UInt32, token: String?)? {
+    func popFront() -> (id: UInt32, phase: ShortcutPhase, token: String?)? {
         pressedLock.lock()
         defer { pressedLock.unlock() }
         guard !pressed.isEmpty else { return nil }
         return pressed.removeFirst()
     }
+
+    /// Applies a backend transition to the hold tracker, returning the phase to deliver.
+    func transitionHeld(_ id: UInt32, _ phase: ShortcutPhase) -> ShortcutPhase? {
+        heldLock.lock()
+        defer { heldLock.unlock() }
+        return held.transition(id, phase)
+    }
+
+    /// Cancels `id`'s hold, returning `.released` iff its handler had observed `.pressed`.
+    func cancelHeld(_ id: UInt32) -> ShortcutPhase? {
+        heldLock.lock()
+        defer { heldLock.unlock() }
+        return held.cancel(id)
+    }
+
+    func isHeld(_ id: UInt32) -> Bool {
+        heldLock.lock()
+        defer { heldLock.unlock() }
+        return held.isHeld(id)
+    }
 }
 
+/// What a backend calls when its shortcut transitions: it queues the event and wakes the
+/// engine's own host, never the window that connected last (`delivery.rs::sink`).
 internal func makeShortcutSink<State>(delivery: ShortcutDelivery<State>) -> ShortcutSink {
-    return { id, token in
+    return { id, phase, token in
         guard delivery.live != nil, let shared = delivery.shared else { return }
-        delivery.push(id: id, token: token)
+        delivery.push(id: id, phase: phase, token: token)
         shared.queueUpdateIfWithoutWake(makeShortcutDeliverUpdate(delivery: delivery))
         delivery.wake.wake()
+    }
+}
+
+/// Queues a synthetic `.released` for `id` when a held shortcut is unregistered after its handler
+/// observed `.pressed` (`delivery.rs::queue_synthetic_release`).
+internal func queueShortcutSyntheticRelease<State>(
+    delivery: ShortcutDelivery<State>,
+    id: UInt32,
+    handler: ShortcutHandler<State>
+) {
+    guard delivery.live != nil, let shared = delivery.shared else { return }
+    shared.queueUpdateIfWithoutWake(makeShortcutSyntheticReleaseUpdate(delivery: delivery, id: id, handler: handler))
+    delivery.wake.wake()
+}
+
+private func makeShortcutSyntheticReleaseUpdate<State>(
+    delivery: ShortcutDelivery<State>,
+    id: UInt32,
+    handler: ShortcutHandler<State>
+) -> @Sendable (_ state: inout State, _ tx: inout Tx) -> Bool {
+    return { state, tx in
+        guard let shared = delivery.shared,
+              shared.shortcuts.control.isCurrent(delivery.generation) else {
+            return false
+        }
+        guard ShortcutReceiving.current == delivery.generation else {
+            guard delivery.live != nil else { return false }
+            shared.queueUpdateIfWithoutWake(makeShortcutSyntheticReleaseUpdate(delivery: delivery, id: id, handler: handler))
+            delivery.wake.wake()
+            return false
+        }
+        return handler.invoke(id: id, phase: .released, state: &state, tx: &tx)
     }
 }
 
@@ -978,16 +1244,24 @@ private func makeShortcutDeliverUpdate<State>(
             delivery.wake.wake()
             return false
         }
-        guard let (id, token) = delivery.popFront() else {
+        guard let (id, rawPhase, token) = delivery.popFront() else {
             return false
         }
         guard let handler = shared.shortcuts.handlers.handler(for: id) else {
             return false
         }
+        let phase: ShortcutPhase
+        if handler.wantsRelease {
+            guard let next = delivery.transitionHeld(id, rawPhase) else { return false }
+            phase = next
+        } else {
+            guard rawPhase == .pressed else { return false }
+            phase = rawPhase
+        }
         tx.shortcutActivationToken = token
-        handler(&state, &tx)
+        let ran = handler.invoke(id: id, phase: phase, state: &state, tx: &tx)
         tx.shortcutActivationToken = nil
-        return true
+        return ran
     }
 }
 
@@ -1046,11 +1320,11 @@ internal final class ShortcutAttaching {
             live: live,
             closesWake: closesWake
         )
-        for (shortcutResult, handler) in shared.shortcuts.takePending() {
+        for pending in shared.shortcuts.takePending() {
             let outcome: Result<Void, ShortcutError>
-            switch shortcutResult {
-            case .success(let sc):
-                outcome = shared.shortcuts.register(sc, handler: handler).map { _ in () }
+            switch pending.trigger {
+            case .success(let trigger):
+                outcome = shared.shortcuts.register(trigger: trigger, details: pending.details, handler: pending.handler).map { _ in () }
             case .failure(let err):
                 outcome = .failure(err)
             }
@@ -1122,11 +1396,12 @@ public final class ShortcutGuard {
     ) -> ShortcutAttaching {
         let control = shared.shortcuts.control
         let title = shared.shortcuts.currentTitle()
-        let bindings: ShortcutBindingsState<any ShortcutBackendDriver> = headless ? .virtual([:]) : .disconnected
+        let bindings: ShortcutTriggerBindingsState<any ShortcutBackendDriver> = headless ? .virtual([:]) : .disconnected
         let live = ShortcutLiveToken()
         let (hostWake, closer) = ShortcutHostWake.make(wake)
         let generation = shortcutGlobalCounters.takeGeneration()
         let delivery = ShortcutDelivery(shared: shared, generation: generation, wake: hostWake, live: live)
+        shared.shortcuts.activeDelivery.set(delivery)
         let engine = ShortcutServiceEngine(
             title: title,
             wayland: wayland,

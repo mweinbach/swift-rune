@@ -578,6 +578,7 @@ public struct ShortcutRecorder<State> {
         case .altLeft, .altRight: "option"
         case .superLeft, .superRight: "command"
         case .fn: "fn"
+        case .hyper: "hyper"
         case .arrowLeft: "left"
         case .arrowRight: "right"
         case .arrowUp: "up"
@@ -651,7 +652,11 @@ public struct ShortcutRecorder<State> {
         case .f(let n): keyName = "F\(n)"
         case .contextMenu: keyName = "contextMenu"
         case .printScreen: keyName = "printScreen"
+        case .capsLock: keyName = "capsLock"
+        case .numLock: keyName = "numLock"
         case .scrollLock: keyName = "scrollLock"
+        case .modeChange: keyName = "modeChange"
+        case .groupNext: keyName = "groupNext"
         case .pause: keyName = "pause"
         case .modifier: return .modifiersChanged(mods)
         case .text(let s):

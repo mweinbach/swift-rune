@@ -2443,7 +2443,11 @@ public struct ShortcutSequence: Sendable, Hashable {
         case .f(let n): return "F\(n)"
         case .contextMenu: return "Menu"
         case .printScreen: return "Print Screen"
+        case .capsLock: return macOSSymbols ? "⇪" : "Caps Lock"
+        case .numLock: return "Num Lock"
         case .scrollLock: return "Scroll Lock"
+        case .modeChange: return "Mode Change"
+        case .groupNext: return "Group Next"
         case .pause: return "Pause"
         case .modifier: return ""
         }

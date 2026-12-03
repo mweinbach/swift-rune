@@ -52,6 +52,10 @@ public enum ChordMod: Sendable, Hashable {
     case shift
     /// `"super"` / `"cmd"` / `"command"` / `"meta"` / `"win"` / `"logo"`: ⌘ on macOS (where it equals `.primary`).
     case `super`
+    /// `"hyper"`: the Hyper modifier (Linux XKB `Hyper` on `Mod3`/`Mod4`, distinct from `Super`, or
+    /// browser DOM `"Hyper"`). Match with `Chord.matchesTx` so Rune reads `Tx.keyModifierState()`
+    /// (`bcd0aec10`).
+    case hyper
 
     internal var bit: UInt8 {
         switch self {
@@ -60,6 +64,7 @@ public enum ChordMod: Sendable, Hashable {
         case .alt: return ChordBits.alt
         case .shift: return ChordBits.shift
         case .super: return ChordBits.super
+        case .hyper: return ChordBits.hyper
         }
     }
 }
@@ -84,7 +89,11 @@ public enum ChordKey: Sendable, Hashable {
     case function(UInt8)
     case contextMenu
     case printScreen
+    case capsLock
+    case numLock
     case scrollLock
+    case modeChange
+    case groupNext
     case pause
 }
 
@@ -105,12 +114,25 @@ public enum ModifierKey: Sendable, Hashable {
     case superLeft
     case superRight
     case fn
+    /// AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`), sent when the layout maps a physical key
+    /// (typically Right Alt) to third-level shift rather than plain Right Alt (`39ebfbf6f`).
+    case altGraph
+    /// Left Hyper (`Hyper_L` / W3C `"Hyper"`), distinct from `superLeft` (`bcd0aec10`).
+    case hyperLeft
+    /// Right Hyper (`Hyper_R`), distinct from `superRight`.
+    case hyperRight
+    /// Left XKB Meta (`Meta_L`), sent when the layout maps a key directly to Meta rather than
+    /// shifted Alt.
+    case metaLeft
+    /// Right XKB Meta (`Meta_R`).
+    case metaRight
 
+    /// Which side of the keyboard the key is on; `nil` for `fn` and `altGraph`.
     public var side: KeySide? {
         switch self {
-        case .shiftLeft, .controlLeft, .altLeft, .superLeft: return .left
-        case .shiftRight, .controlRight, .altRight, .superRight: return .right
-        case .fn: return nil
+        case .shiftLeft, .controlLeft, .altLeft, .superLeft, .hyperLeft, .metaLeft: return .left
+        case .shiftRight, .controlRight, .altRight, .superRight, .hyperRight, .metaRight: return .right
+        case .fn, .altGraph: return nil
         }
     }
 }
@@ -131,6 +153,8 @@ internal enum ChordBits {
     static let alt: UInt8 = 4
     static let shift: UInt8 = 8
     static let `super`: UInt8 = 16
+    /// `ChordMod.hyper` (`rune_edit::HYPER`, `bcd0aec10`): read from `KeyModifierState`, never `Mods`.
+    static let hyper: UInt8 = 32
 
     /// Merges the platform-equivalent modifier (`super` -> `primary` on macOS, `ctrl` -> `primary` elsewhere).
     static func fold(_ bits: UInt8, platform: KeyPlatform) -> UInt8 {
@@ -200,6 +224,7 @@ internal enum ChordTable {
         case "alt", "option", "opt": return .alt
         case "shift": return .shift
         case "super", "cmd", "command", "meta", "win", "logo": return .super
+        case "hyper": return .hyper
         default: return nil
         }
     }
@@ -268,7 +293,11 @@ internal enum ChordTable {
         case "down", "arrowdown": return .arrowDown
         case "contextmenu", "menu": return .contextMenu
         case "printscreen", "prtsc": return .printScreen
+        case "capslock": return .capsLock
+        case "numlock": return .numLock
         case "scrolllock": return .scrollLock
+        case "modechange": return .modeChange
+        case "groupnext": return .groupNext
         case "pause", "break": return .pause
         default:
             if let ch = charNamed(lower) {
@@ -311,7 +340,11 @@ internal enum ChordTable {
         case .f(let n): return .function(n)
         case .contextMenu: return .contextMenu
         case .printScreen: return .printScreen
+        case .capsLock: return .capsLock
+        case .numLock: return .numLock
         case .scrollLock: return .scrollLock
+        case .modeChange: return .modeChange
+        case .groupNext: return .groupNext
         case .pause: return .pause
         case .modifier: return nil
         }
@@ -338,7 +371,11 @@ internal enum ChordTable {
         case .function(let n): return .f(n)
         case .contextMenu: return .contextMenu
         case .printScreen: return .printScreen
+        case .capsLock: return .capsLock
+        case .numLock: return .numLock
         case .scrollLock: return .scrollLock
+        case .modeChange: return .modeChange
+        case .groupNext: return .groupNext
         case .pause: return .pause
         }
     }

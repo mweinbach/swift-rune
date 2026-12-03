@@ -137,6 +137,8 @@ extension Runtime {
     /// Notifies the runtime of OS window activation/blur (`Runtime::window_focus`).
     public func windowFocus(_ focused: Bool, at now: Double? = nil) {
         let t = now ?? currentTime
+        // Window blur ends upstream's same-frame lookahead: deferred modifier releases land first.
+        if !focused { flushDeferredModifierReleases(at: t) }
         let transitionChanged = kitHooks.windowFocusReportedState != focused
         kitHooks.windowFocusReportedState = focused
         if windowFocused != focused {

@@ -379,7 +379,8 @@ extension Runtime {
         }
 
         // 4. Direct focus-group keyboard navigation: arrows, Home/End, PageUp/PageDown, TypeSelect.
-        guard let groupIdx = findFocusGroupAncestor(of: fIdx) else {
+        // Inside an active `El.keyLayer`, only a group within the layer navigates (`1e4bd1e79`).
+        guard let groupIdx = findFocusGroupAncestor(of: fIdx), keyLayerAllows(groupIdx) else {
             return false
         }
         return navigateGroupContainer(groupIdx, focusedNode: fNode, ev: ev, isRepeat: isRepeat, at: now)

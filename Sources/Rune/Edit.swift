@@ -88,7 +88,15 @@ public enum Key: Sendable, Hashable {
     case f(UInt8)
     case contextMenu
     case printScreen
+    /// Caps Lock (`39ebfbf6f`). Text fields ignore it; apps can bind it.
+    case capsLock
+    /// Num Lock. Text fields ignore it; apps can bind it.
+    case numLock
     case scrollLock
+    /// Mode change / layout mode switch (`Mode_switch`, DOM `"ModeChange"`). Text fields ignore it.
+    case modeChange
+    /// Next keyboard layout group (`ISO_Next_Group`, DOM `"GroupNext"`). Text fields ignore it.
+    case groupNext
     case pause
     case modifier(ModifierKey, pressed: Bool)
 
@@ -151,6 +159,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
         if (parsed.chordModBits & ChordBits.alt) != 0 { list.append(.alt) }
         if (parsed.chordModBits & ChordBits.shift) != 0 { list.append(.shift) }
         if (parsed.chordModBits & ChordBits.super) != 0 { list.append(.super) }
+        if (parsed.chordModBits & ChordBits.hyper) != 0 { list.append(.hyper) }
         return Chord(chordMods: list, key: parsed.chordKey, platform: platform)
     }
 
@@ -227,6 +236,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
         if (bits & ChordBits.alt) != 0 { modsList.append(.alt) }
         if (bits & ChordBits.shift) != 0 { modsList.append(.shift) }
         if (bits & ChordBits.super) != 0 { modsList.append(.super) }
+        if (bits & ChordBits.hyper) != 0 { modsList.append(.hyper) }
         return Chord(chordMods: modsList, key: parsedChordKey)
     }
 
@@ -269,8 +279,8 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
     public func mods(on platform: KeyPlatform = .current) -> [ChordMod] {
         let bits = ChordBits.fold(chordModBits, platform: platform)
         let order: [ChordMod] = platform.isMac
-            ? [.ctrl, .alt, .shift, .primary, .super]
-            : [.primary, .ctrl, .alt, .shift, .super]
+            ? [.ctrl, .alt, .shift, .primary, .super, .hyper]
+            : [.primary, .ctrl, .alt, .shift, .super, .hyper]
         return order.filter { (bits & $0.bit) != 0 }
     }
 
@@ -287,6 +297,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
             case (.shift, _): return "Shift"
             case (.super, .windows): return "Win"
             case (.super, .linux): return "Super"
+            case (.hyper, _): return "Hyper"
             }
         }
         if platform.isMac,
@@ -300,6 +311,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
                    case .ctrl: acc.ctrl = true
                    case .alt: acc.alt = true
                    case .shift: acc.shift = true
+                   case .hyper: break
                    }
                })
            ) {
@@ -321,6 +333,7 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
         if (chordModBits & ChordBits.alt) != 0 { parts.append("alt") }
         if (chordModBits & ChordBits.shift) != 0 { parts.append("shift") }
         if (chordModBits & ChordBits.super) != 0 { parts.append("super") }
+        if (chordModBits & ChordBits.hyper) != 0 { parts.append("hyper") }
         parts.append(Self.canonicalKeyToken(chordKey))
         return parts.joined(separator: "+")
     }
@@ -362,7 +375,11 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
         case .function(let n): return "f\(n)"
         case .contextMenu: return "contextmenu"
         case .printScreen: return "printscreen"
+        case .capsLock: return "capslock"
+        case .numLock: return "numlock"
         case .scrollLock: return "scrolllock"
+        case .modeChange: return "modechange"
+        case .groupNext: return "groupnext"
         case .pause: return "pause"
         }
     }
@@ -389,7 +406,11 @@ public struct Chord: Sendable, Hashable, CustomStringConvertible {
         case .function(let n): return "F\(n)"
         case .contextMenu: return "Menu"
         case .printScreen: return "Print Screen"
+        case .capsLock: return mac ? "⇪" : "Caps Lock"
+        case .numLock: return "Num Lock"
         case .scrollLock: return "Scroll Lock"
+        case .modeChange: return "Mode Change"
+        case .groupNext: return "Group Next"
         case .pause: return "Pause"
         }
     }

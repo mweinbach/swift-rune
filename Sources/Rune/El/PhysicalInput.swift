@@ -8,6 +8,8 @@ public enum PhysicalKeyCode: String, Sendable, Hashable, Codable {
     case escape, enter, tab, backspace, space, insert, delete
     case minus, equal, bracketLeft, bracketRight, backslash, semicolon, quote, backquote, comma, period, slash
     case capsLock, shiftLeft, shiftRight, controlLeft, controlRight, altLeft, altRight, superLeft, superRight, fn
+    /// A dedicated Hyper key (winit `KeyCode::Hyper`, `bcd0aec10`).
+    case hyper
     case arrowLeft, arrowRight, arrowUp, arrowDown, home, end, pageUp, pageDown
     case f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
     case f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24
