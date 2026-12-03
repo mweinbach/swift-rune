@@ -5,6 +5,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.SpannableStringBuilder;
+import android.text.TextUtils;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
@@ -86,6 +87,10 @@ final class RuneField {
         } else if (multiline) info.inputType |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
         info.imeOptions |= multiline ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE;
         info.initialSelStart = anchor; info.initialSelEnd = focus;
+        // Seed auto-capitalization from the model text so the first keystroke after focus gets the
+        // right shift state (upstream RuneView.kt `outAttrs.initialCapsMode`).
+        int capsOffset = Math.max(0, Math.min(Math.min(anchor, focus), text.length()));
+        info.initialCapsMode = secure ? 0 : TextUtils.getCapsMode(text, capsOffset, info.inputType);
         if (connection != null) connection.retire();
         connection = Build.VERSION.SDK_INT >= 34 ? new ModernConnection() : new Connection();
         return connection;

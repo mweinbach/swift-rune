@@ -1387,6 +1387,8 @@ public struct App<State> {
     public var webCanvasID: String?
     public var usesFullViewport = false
     public var isWebDocument: Bool = false
+    /// `App.webAutomation(_:)` (upstream efdfd97e1); builder in A11y/WebA11yTestId.swift.
+    public var isWebAutomation: Bool = false
     public var fontURLStrings: [String] = []
     public var lateFontURLStrings: [String] = []
 

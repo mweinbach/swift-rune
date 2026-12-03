@@ -550,6 +550,17 @@ public struct WebFileDescriptor: Codable, Sendable, Equatable, Hashable {
         self.type = type
         self.size = size
     }
+
+    private enum CodingKeys: String, CodingKey { case id, name, type, size }
+
+    /// Picker answers carry only `id`/`name`; drops and pastes add `type`/`size` (`bf28c3b5a`).
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt32.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
+        size = (try? c.decodeIfPresent(UInt64.self, forKey: .size)) ?? 0
+    }
 }
 
 /// Thread-safe handle store backing `WebFile` and web-picked `RuneFileHandle` instances on both
@@ -627,11 +638,17 @@ public final class WebFileRegistry: @unchecked Sendable {
 public final class WebFileHandleProvider: FileHandleProvider, @unchecked Sendable {
     public let id: UInt32
     public let maxReadBytes: Int
+    /// The browser `File.type`, when non-empty (`bf28c3b5a`, `FileHandleProvider.mime`).
+    public let mime: String?
+    /// The browser `File.size`, when reported (`bf28c3b5a`).
+    public let size: UInt64?
     private let registry: WebFileRegistry
 
-    public init(id: UInt32, maxReadBytes: Int = 256 * 1024 * 1024, registry: WebFileRegistry = .shared) {
+    public init(id: UInt32, maxReadBytes: Int = 256 * 1024 * 1024, mime: String? = nil, size: UInt64? = nil, registry: WebFileRegistry = .shared) {
         self.id = id
         self.maxReadBytes = maxReadBytes
+        self.mime = mime
+        self.size = size
         self.registry = registry
     }
 
@@ -691,6 +708,20 @@ public extension RuneFileHandle {
     static func fromWeb(id: UInt32, name: String, registry: WebFileRegistry = .shared) -> RuneFileHandle {
         RuneFileHandle(name: name, path: nil, provider: WebFileHandleProvider(id: id, registry: registry))
     }
+
+    /// Creates a browser-picked or dropped handle that also records the `File`'s MIME type and byte
+    /// size when the browser reported them (`FileHandle::from_web(id, name, mime, size)`, `bf28c3b5a`).
+    /// Empty MIME strings and unknown sizes are dropped, as upstream filters them.
+    static func fromWeb(id: UInt32, name: String, mimeType: String?, size: UInt64?, registry: WebFileRegistry = .shared) -> RuneFileHandle {
+        let mime = mimeType.flatMap { $0.isEmpty ? nil : $0 }
+        return RuneFileHandle(name: name, path: nil, provider: WebFileHandleProvider(id: id, mime: mime, size: size, registry: registry))
+    }
+
+    /// The browser-reported MIME type of a web-backed handle (`FileHandle::mime`), if any.
+    var webMimeType: String? { (provider as? WebFileHandleProvider)?.mime }
+
+    /// The browser-reported byte size of a web-backed handle (`FileHandle::size`), if known.
+    var webSize: UInt64? { (provider as? WebFileHandleProvider)?.size }
 }
 
 /// Outbound JSON payload emitted to the browser host to open `<input type="file">` / File System Access picker.
@@ -710,13 +741,28 @@ public struct WebFileDialogRequest: Codable, Sendable, Equatable {
     public var multiple: Bool
     public var filters: [Filter]
     public var fileName: String
+    /// `FileDialogOptions.title`, the hidden `<input type="file">`'s `aria-label` (`658d9af5b`).
+    public var title: String
 
-    public init(id: UInt64, kind: String, multiple: Bool, filters: [Filter] = [], fileName: String = "") {
+    public init(id: UInt64, kind: String, multiple: Bool, filters: [Filter] = [], fileName: String = "", title: String = "") {
         self.id = id
         self.kind = kind
         self.multiple = multiple
         self.filters = filters
         self.fileName = fileName
+        self.title = title
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, kind, multiple, filters, fileName, title }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        kind = try c.decode(String.self, forKey: .kind)
+        multiple = try c.decode(Bool.self, forKey: .multiple)
+        filters = try c.decodeIfPresent([Filter].self, forKey: .filters) ?? []
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
     }
 }
 
@@ -773,7 +819,8 @@ public final class WebFileDialogBridge: @unchecked Sendable {
                 kind: kindStr,
                 multiple: multiple,
                 filters: filters,
-                fileName: options.fileName ?? ""
+                fileName: options.fileName ?? "",
+                title: options.title
             ))
             pending[id] = onResult
             return id
@@ -819,7 +866,7 @@ public final class WebFileDialogBridge: @unchecked Sendable {
         handles.reserveCapacity(files.count)
         for file in files {
             if requireClaim && !registry.claim(id: file.id) { continue }
-            handles.append(.fromWeb(id: file.id, name: file.name, registry: registry))
+            handles.append(.fromWeb(id: file.id, name: file.name, mimeType: file.type, size: file.size, registry: registry))
         }
         callback(.success(handles))
         return true

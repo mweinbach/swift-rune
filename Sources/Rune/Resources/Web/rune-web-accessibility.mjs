@@ -11,7 +11,8 @@ const roles = {
 };
 // Keys and inherited scroll-into-view keep a layout box addressable. Without other
 // semantics its children can be read directly. Unknown packet fields retain the group.
-const layoutFields = new Set(['role', 'key', 'path', 'bounds', 'actions', 'states']);
+// A test selector id (`El.testId`) keeps the box as a role-less presentation `<div>`.
+const layoutFields = new Set(['role', 'key', 'path', 'bounds', 'actions', 'states', 'testId']);
 function isLayoutGroup(node) {
     return node.role === 'group' && !node.states?.length &&
         (!node.actions || node.actions.every(action => action === 'scroll-into-view')) &&
@@ -36,12 +37,51 @@ function attribute(element, name, value) {
 
 let nextMount = 0;
 
-export function mountRuneAccessibility(canvas, send, documentMode = false) {
+// `App.testIdAttribute` names the attribute carrying `El.testId` (upstream 320e59160).
+const RESERVED_TEST_ID_ATTRS = new Set([
+    'id', 'class', 'style', 'role', 'href', 'src', 'srcset', 'sizes',
+    'alt', 'title', 'type', 'name', 'value', 'tabindex', 'inert',
+    'hidden', 'disabled', 'readonly', 'required', 'placeholder',
+    'autocomplete', 'autocorrect', 'autocapitalize', 'inputmode',
+    'spellcheck', 'dir', 'lang', 'start', 'target', 'rel',
+    'width', 'height', 'loading', 'decoding', 'wrap', 'novalidate',
+    'slot', 'is', 'contenteditable', 'draggable', 'popover',
+]);
+
+export function safeTestIdAttr(name) {
+    if (typeof name !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) return 'data-testid';
+    const lower = name.toLowerCase();
+    if ((lower.startsWith('on') && !lower.includes('-')) || lower.startsWith('aria-') ||
+        lower.startsWith('data-rune-') || RESERVED_TEST_ID_ATTRS.has(lower)) {
+        return 'data-testid';
+    }
+    return lower;
+}
+
+// `globalThis.RUNE_AUTOMATION` read at mount overrides `App.webAutomation` (upstream efdfd97e1).
+export function resolveAutomation(option = false) {
+    const value = globalThis.RUNE_AUTOMATION;
+    if (value !== undefined) {
+        if (typeof value === 'string') {
+            const s = value.trim().toLowerCase();
+            return s !== '' && s !== '0' && s !== 'false' && s !== 'off';
+        }
+        return Boolean(value);
+    }
+    return Boolean(option);
+}
+
+const isPrintableKey = event => event.key.length === 1 || /^[^\x00-\x7f]$/u.test(event.key);
+
+export function mountRuneAccessibility(canvas, send, documentMode = false, options = {}) {
+    const testIdAttr = safeTestIdAttr(options.testIdAttribute);
+    const automation = resolveAutomation(options.automation);
     const doc = canvas.ownerDocument;
     const root = doc.createElement('div');
     root.setAttribute('data-rune-a11y', '');
     root.style.cssText = 'position:absolute;opacity:0;pointer-events:none;overflow:hidden;transform-origin:top left;contain:layout style';
     root.setAttribute('role', 'document');
+    if (automation) root.setAttribute('data-rune-automation', '');
     if (documentMode) {
         root.style.opacity = '1';
         root.style.color = 'transparent';
@@ -143,7 +183,9 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
         }
         if (control.localName === 'button') control.disabled = states.has('disabled');
         if (role === 'text') {
-            if (!record.inlineFlow && (!page || node.documentText == null) && record.text.data !== (node.name ?? '')) record.text.data = node.name ?? '';
+            const name = Array.isArray(node.runs) ? '' : node.name ?? '';
+            if (!record.inlineFlow && (!page || node.documentText == null) && record.text.data !== name) record.text.data = name;
+            applyRuns(record, node);
         } else {
             attribute(control, 'aria-label', node.name);
         }
@@ -168,7 +210,8 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
         attribute(control, 'aria-multiline', (node.role === 'multiline-text-input' || node.multiline) ? 'true' : null);
         attribute(control, 'aria-level', node.level ?? (role === 'heading' ? 2 : null));
         attribute(control, 'aria-posinset', node.position ?? null);
-        attribute(control, 'aria-setsize', node.setSize ?? null);
+        // A known position without a total (virtual rows, upstream 42b15002b) is `aria-setsize="-1"`.
+        attribute(control, 'aria-setsize', node.setSize ?? (node.position != null ? -1 : null));
         attribute(control, 'aria-rowcount', node.rowCount ?? null);
         attribute(control, 'aria-colcount', node.colCount ?? null);
         attribute(control, 'aria-rowindex', node.rowIndex ?? null);
@@ -235,23 +278,74 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
             control.disabled = states.has('disabled');
         }
         if (page) applyDocumentNode(record, node, send);
+        // The active editor carries the field's selector while it occupies the slot (`fti`).
+        attribute(control, testIdAttr, editorPath === node.path && editor && record.field && !automation &&
+            node.role !== 'combobox' ? null : node.testId || null);
+        if (automation) {
+            // Playwright actionability: enabled controls take the pointer and forward it to the canvas.
+            const actionable = !states.has('disabled') && !node.ariaDisabled &&
+                (record.field || record.range || box.localName === 'a' || reachable || actions.includes('press'));
+            const events = actionable ? 'auto' : 'none';
+            if (box.style.pointerEvents !== events) box.style.pointerEvents = events;
+            if (control !== box && control.style.pointerEvents !== events) control.style.pointerEvents = events;
+        }
         record.node = node;
         record.bounds = node.bounds;
+    }
+
+    // `positionedText` lines and inline links sit at their own scaled boxes over the canvas
+    // (upstream 4713dca96); their concatenated text is the exact reading-order source text.
+    function applyRuns(record, node) {
+        const runs = Array.isArray(node.runs) ? node.runs : null;
+        const signature = runs ? JSON.stringify(runs) : '';
+        if (record.runsSignature === signature) return;
+        record.runsSignature = signature;
+        for (const element of record.runElements ?? []) element.remove();
+        record.runElements = [];
+        if (!runs) return;
+        for (const run of runs) {
+            const linked = run.link != null && run.path != null;
+            const element = doc.createElement(linked ? 'a' : 'span');
+            let css = 'white-space:pre;margin:0;padding:0;border:0;';
+            if (Array.isArray(run.rect)) {
+                const [x, y, w, h] = run.rect;
+                css += `position:absolute;left:${x}px;top:${y}px;width:${Math.max(0, w)}px;height:${Math.max(0, h)}px;` +
+                    `line-height:${Math.max(0, h)}px;overflow:hidden;`;
+            }
+            css += `pointer-events:${(page || automation) && linked ? 'auto' : 'none'};`;
+            element.style.cssText = css;
+            element.textContent = run.text ?? '';
+            if (linked) {
+                const href = safeHref(run.href);
+                if (href) element.setAttribute('href', href);
+                else { element.setAttribute('role', 'link'); element.tabIndex = 0; }
+                element.dataset.runeLink = String(run.link);
+                attribute(element, 'aria-description', run.description ?? null);
+            }
+            record.box.append(element);
+            record.runElements.push(element);
+        }
     }
 
     function attachEditor(next, key) {
         if (editorPath !== key) {
             const old = slots.get(editorPath);
-            if (old?.field) old.control.hidden = false;
+            if (old?.field) {
+                old.control.hidden = false;
+                attribute(old.control, testIdAttr, old.node.testId || null);
+            }
         }
         editor = next;
         editorPath = key;
         const slot = slots.get(key);
         if (!editor) return;
-        if (!slot?.field) {
+        if (!slot?.field || automation) {
+            // Automation keeps the mirror <input>/<textarea> mounted while focused so fill(),
+            // inputValue() and toHaveValue() resolve one stable control (upstream efdfd97e1).
             if (editor.parentNode !== doc.body) doc.body.append(editor);
             editor.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px';
             editor.tabIndex = -1;
+            attribute(editor, testIdAttr, null);
             return;
         }
         const secure = isSecureNode(slot.node);
@@ -268,6 +362,10 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
         for (const name of popupAttrs) {
             attribute(editor, name, secure ? null : slot.control.getAttribute(name));
         }
+        // The focused text input proxy owns the selector; a mirrored combobox keeps its own (`fti`).
+        const testId = slot.node.role !== 'combobox' ? slot.node.testId || null : null;
+        attribute(editor, testIdAttr, testId);
+        attribute(slot.control, testIdAttr, testId ? null : slot.node.testId || null);
         editor.readOnly = slot.control.readOnly;
     }
 
@@ -540,14 +638,31 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
         if (event.type === 'input') {
             if (record.range && actions.includes('set-value') && Number.isFinite(target.valueAsNumber)) {
                 send({kind: 'accessibility', action: 'set-value', key: record.node.path, number: target.valueAsNumber});
+            } else if (automation && record.field) {
+                // Direct value replacement for fill()/type() on the mounted mirror control (`a11y_value`).
+                send({kind: 'accessibility', action: 'set-value', key: record.node.path, text: target.value});
             }
             return;
         }
+        // A forwarded pointer already pressed the control through the canvas pipeline.
+        if (automation && (event.type === 'click' || event.type === 'focusin') && forwarded(event)) {
+            if (event.type === 'click' && !(record.box.localName === 'a' && record.box.hasAttribute('href'))) event.preventDefault();
+            return;
+        }
         let action;
+        // An inline link run of a positioned text activates its own `TextLink` (`a11y_link`).
+        const linkRun = event.target.closest?.('[data-rune-link]');
+        if (linkRun && (event.type === 'click' || event.type === 'keydown' && (event.key === 'Enter' || event.key === ' '))) {
+            const key = record.node.path + '#link-' + linkRun.dataset.runeLink;
+            if (send({ kind: 'accessibility', key, action: 'press' })) event.preventDefault();
+            return;
+        }
         if (event.type === 'focusin') action = actions.includes('focus') ? 'focus' : record.field ? 'press' : undefined;
         else if (event.type === 'click') action = 'press';
         else if (event.type === 'keydown') {
             if (event.key === 'Tab' || event.isComposing) return;
+            // The mirror control edits its own value; its `input` event carries the replacement.
+            if (automation && record.field && (isPrintableKey(event) || event.key === 'Backspace' || event.key === 'Delete')) return;
             if (event.key === 'Enter' || event.key === ' ') {
                 if (event.repeat) { event.preventDefault(); return; }
                 action = 'press';
@@ -570,8 +685,59 @@ export function mountRuneAccessibility(canvas, send, documentMode = false) {
     }
 
     for (const type of ['focusin', 'click', 'keydown', 'input']) root.addEventListener(type, handle, { signal: listeners.signal });
+
+    // Automation mode (upstream efdfd97e1): a pointer on a mirrored control reaches Rune through the
+    // canvas pipeline exactly once, so hover, press, drag and secondary menus behave as on the canvas.
+    const pointers = new Map();
+    let forwardedClick = -Infinity;
+    function forwarded(event) {
+        if (pointers.size) return true;
+        return event.type === 'click' && performance.now() - forwardedClick < 500;
+    }
+    function forwardPointer(type, event) {
+        const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: event.clientX, clientY: event.clientY, screenX: event.screenX, screenY: event.screenY,
+            button: event.button, buttons: event.buttons, pointerId: event.pointerId ?? 1,
+            pointerType: event.pointerType || 'mouse', isPrimary: event.isPrimary ?? true,
+            pressure: event.pressure ?? 0, width: event.width ?? 1, height: event.height ?? 1,
+            shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey,
+        };
+        canvas.dispatchEvent(new PointerEvent(type, init));
+    }
+    function mirroredTarget(event) {
+        const target = event.target?.closest?.('[data-rune-target]');
+        const record = target && root.contains(target) && slots.get(target.dataset.runeTarget);
+        return record && !record.node.states?.includes('disabled') && !record.node.ariaDisabled ? record : null;
+    }
+    if (automation && !documentMode) {
+        const secondary = event => event.button === 2 || (event.button === 0 && event.ctrlKey && /Mac/.test(navigator.platform));
+        root.addEventListener('pointerdown', event => {
+            const record = mirroredTarget(event);
+            if (!record) return;
+            // A plain primary press on a real link keeps the browser's own navigation.
+            if (record.box.localName === 'a' && record.box.hasAttribute('href') && !secondary(event)) return;
+            pointers.set(event.pointerId ?? 1, record.node.path);
+            forwardPointer('pointerdown', event);
+        }, { capture: true, signal: listeners.signal });
+        root.addEventListener('pointermove', event => {
+            if (pointers.has(event.pointerId ?? 1) || mirroredTarget(event)) forwardPointer('pointermove', event);
+        }, { capture: true, passive: true, signal: listeners.signal });
+        for (const type of ['pointerup', 'pointercancel']) {
+            doc.addEventListener(type, event => {
+                const id = event.pointerId ?? 1;
+                if (!pointers.has(id)) return;
+                pointers.delete(id);
+                if (type === 'pointerup') forwardedClick = performance.now();
+                forwardPointer(type, event);
+            }, { capture: true, signal: listeners.signal });
+        }
+        root.addEventListener('contextmenu', event => {
+            if (mirroredTarget(event)) event.preventDefault();
+        }, { capture: true, signal: listeners.signal });
+    }
     return {
-        root, sync, syncScrollX, place, attachEditor,
+        root, sync, syncScrollX, place, attachEditor, automation, testIdAttribute: testIdAttr,
         dispose() {
             listeners.abort();
             slots.clear();

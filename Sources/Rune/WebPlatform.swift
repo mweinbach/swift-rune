@@ -188,6 +188,11 @@ public struct WebAppConfig: Sendable, Equatable, Encodable {
     public var transparent: Bool
     public var fontUrls: [String]
     public var lateFontUrls: [String]
+    /// The DOM attribute the accessibility mirror writes `El.testId` values to (`320e59160`,
+    /// `App.testIdAttribute`; already normalized, default `data-testid`).
+    public var testIdAttribute: String = "data-testid"
+    /// `App.webAutomation` (`efdfd97e1`): keeps mirrored controls actionable for Playwright.
+    public var webAutomation: Bool = false
 
     public init(
         canvasId: String? = nil,
@@ -445,6 +450,27 @@ public final class WebAppHost<State> {
     public let mediaKeysEnabled: Bool
     public var onGpuFallback: ((GpuFallback) -> Void)?
     public var onFrameDrawn: ((Runtime<State>) -> Void)?
+    /// `App.onFrameEncoded`'s reports: each frame the page draws, numbered from its step's start
+    /// to its submission (`758bb9eb9`, `platform/web/frame.rs` `settle`).
+    public let frameReports: FrameReports<State>
+    /// The latest browser modifier and lock-key snapshot (`39ebfbf6f`, `bcd0aec10`).
+    public internal(set) var keyModifierState = WebKeyModifierState()
+    /// Receives modifier/lock state changes, for `Tx`-level key modifier state.
+    public var onKeyModifierState: ((WebKeyModifierState) -> Void)?
+    /// `App.devState`'s save/restore hooks (`2f975a394`); `nil` installs no reload save hook.
+    public var devState: WebDevStateHooks<State>?
+    /// The app title the dev-state key is scoped to, captured at startup.
+    public internal(set) var devStateTitle: String = ""
+    /// Canvas drop routing (`bf28c3b5a`); `nil` uses the runtime's file-drag API.
+    public var dropRouting: (any WebDropRouting)?
+    /// The effect/claim word the page reads after a drop event (`WebDrop.stateCode`).
+    public internal(set) var dropState: Int32 = 0
+    /// Screen Wake Lock state (`38695c064`).
+    public internal(set) var keepAwake = WebKeepAwake()
+    /// Drains a pending keep-awake request from the runtime each frame (`Tx.setKeepAwake`).
+    public var keepAwakeSource: (() -> Bool?)?
+    /// Print jobs the page has not drained yet (`26e7915b1`).
+    public internal(set) var printJobs: [WebPrint.Job] = []
     public var popupMenuStyle: PopupMenuStyle?
     /// Explicit web GPU lifecycle state machines (`web_math`).
     public var drawMode: WebDrawMode
@@ -513,7 +539,8 @@ public final class WebAppHost<State> {
             gpuLossPolicy: app.gpuLossPolicyValue,
             mediaKeys: app.mediaKeysEnabled,
             onGpuFallback: app.onGpuFallbackHook,
-            onFrameDrawn: app.onFrameInspectHook
+            onFrameDrawn: app.onFrameInspectHook,
+            onFrameEncoded: app.onFrameEncodedHook
         )
         appShared = app.sharedHandle.shared
     }
@@ -529,9 +556,12 @@ public final class WebAppHost<State> {
         gpuLossPolicy: GpuLossPolicy = .default,
         mediaKeys: Bool = false,
         onGpuFallback: ((GpuFallback) -> Void)? = nil,
-        onFrameDrawn: ((Runtime<State>) -> Void)? = nil
+        onFrameDrawn: ((Runtime<State>) -> Void)? = nil,
+        onFrameEncoded: ((FrameEncoded) -> Void)? = nil
     ) {
         self.runtime = runtime
+        self.frameReports = FrameReports<State>(onFrameEncoded: onFrameEncoded)
+        self.devStateTitle = runtime.windowTitle ?? ""
         runtime.recordEvents = false
         if config.transparent {
             runtime.clearColor = Color(r: 0, g: 0, b: 0, a: 0)
@@ -826,6 +856,7 @@ public final class WebAppHost<State> {
     }
 
     func renderGPUFrame(at now: Double, allowCycle: Bool = false) throws -> RenderFrame {
+        let reportStarted = RuneExecutionContext.hostUptime
         gpuFrames = true
         sampledCycleFrame = false
         appWakeGate.clear()
@@ -839,12 +870,14 @@ public final class WebAppHost<State> {
                 try compose(at: now, started: ProcessInfo.processInfo.systemUptime,
                             width: cycleFrame!.width, height: cycleFrame!.height)
             }
+            reportDrawn(started: reportStarted, updateEnded: reportStarted)
             onFrameDrawn?(runtime)
             return cycleFrame!
         }
         cycleFrame = nil
         let started = ProcessInfo.processInfo.systemUptime
         var frame = runtime.renderFrame(at: now)
+        let updateEnded = RuneExecutionContext.hostUptime
         syncField(activate: false)
         syncPointerLockState()
         try compose(at: now, started: started, width: frame.width, height: frame.height)
@@ -865,14 +898,28 @@ public final class WebAppHost<State> {
             cycleFrameSerial = runtime.cyclePaint.serial
             cycleFrameCommit = runtime.viewCommitCount
         }
+        reportDrawn(started: reportStarted, updateEnded: updateEnded)
         onFrameDrawn?(runtime)
         return frame
     }
 
+    /// Reports a drawn frame to `App.onFrameEncoded` at its submission, before anything that runs
+    /// because it drew (`758bb9eb9`): `started` is the step's start, `updateEnded` when the
+    /// runtime finished its update (view, layout, paint list).
+    func reportDrawn(started: Double, updateEnded: Double) {
+        guard let at = frameReports.stamp() else {
+            frameReports.drawn(at: nil, started: started, updateMs: 0)
+            return
+        }
+        frameReports.drawn(at: at, started: started, updateMs: max(0, updateEnded - started) * 1000)
+    }
+
     public func renderFrame(at now: Double) throws -> Frame {
+        let reportStarted = RuneExecutionContext.hostUptime
         gpuFrames = false
         let started = ProcessInfo.processInfo.systemUptime
         var scene = renderScene(at: now)
+        let updateEnded = RuneExecutionContext.hostUptime
         try compose(at: now, started: started, width: scene.width, height: scene.height)
         let rendered: Frame
         if uiPasses == 0 {
@@ -882,6 +929,7 @@ public final class WebAppHost<State> {
             let surfaces = try NativeSurfaceReference.capture(runtime.surfaces, srgbBlend: runtime.srgbBlend)
             rendered = try RuneRef.render(scene, surfaces: surfaces)
         }
+        reportDrawn(started: reportStarted, updateEnded: updateEnded)
         onFrameDrawn?(runtime)
         return rendered
     }

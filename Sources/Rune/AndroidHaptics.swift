@@ -161,6 +161,14 @@ public enum AndroidHaptics {
         }
     }
 
+    /// Plays the haptic cues a drawn frame queued on the native `RuneView` (upstream f3e914e86:
+    /// `TypedPage::take_haptics` drains `core.host.haptics` after every draw). Draining every frame
+    /// also keeps the runtime's pending queue bounded when no view bridge is bound.
+    public static func flushDrawn(_ haptics: [Haptic]) {
+        guard !haptics.isEmpty else { return }
+        flushWith(haptics, apiLevel: sdkInt(), play: true) { performNative(constant: $0) }
+    }
+
     /// Reads `android.os.Build.VERSION.SDK_INT` on Android, or returns `0` on non-Android hosts.
     public static func sdkInt() -> Int32 {
         #if os(Android)

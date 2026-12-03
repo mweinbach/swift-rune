@@ -11,6 +11,11 @@ import { mountRuneClipboard } from './rune-clipboard.mjs';
 import { mountRuneAccessibility } from './rune-web-accessibility.mjs';
 import { mountRuneTextFonts, runeTextFontsReady, withRuneTextSceneBatch } from './rune-web-text.mjs';
 import { createRuneImageDecoder } from './rune-web-images.mjs';
+import { formatFsaTypes, formatPickerAccept, pickerAriaLabel, pickerRequests } from './rune-web-file-picker.mjs';
+import { FIELD_CONTROL_KEYS, webModifierState } from './rune-web-keys.mjs';
+import { mountRuneDevState } from './rune-web-dev-state.mjs';
+import { createRuneWakeLock } from './rune-web-wake-lock.mjs';
+import { printRuneJob } from './rune-web-print.mjs';
 export { createRuneTextImports, instantiateRuneBrowser } from './rune-web-text.mjs';
 export { claimWebFile, webFile, releaseWebFile, readWebFile } from './rune-clipboard.mjs';
 
@@ -173,40 +178,14 @@ function applyInputSemantics(field, inputMode, autofill, secure) {
 }
 
 function keyEvent(event) {
+    // Lock keys, AltGraph and Hyper ride along so the host's key modifier state tracks them (39ebfbf6f, bcd0aec10).
     return { kind: 'key', code: event.code, key: event.key, repeated: event.repeat, shift: event.shiftKey,
-        ctrl: event.ctrlKey, alt: event.altKey, cmd: event.metaKey,
-        altGraph: Boolean(event.getModifierState?.('AltGraph')), isMac: IS_MAC };
+        ctrl: event.ctrlKey, alt: event.altKey, cmd: event.metaKey, ...webModifierState(event), isMac: IS_MAC };
 }
 
 // Browser file handles opened through optional web file dialog bridge (#2635).
 const pickedFiles = new Map();
 let nextPickedFile = 1;
-
-function formatPickerAccept(filters) {
-    const exts = [];
-    for (const f of filters ?? []) {
-        for (const raw of f?.extensions ?? []) {
-            const ext = String(raw ?? '').replace(/^[* .]+/, '').trim();
-            if (ext && ext !== '*') exts.push(`.${ext}`);
-        }
-    }
-    return [...new Set(exts)].join(',');
-}
-
-function formatFsaTypes(filters) {
-    const out = [];
-    for (const f of filters ?? []) {
-        const exts = [];
-        for (const raw of f?.extensions ?? []) {
-            const ext = String(raw ?? '').replace(/^[* .]+/, '').trim();
-            if (ext && ext !== '*') exts.push(`.${ext}`);
-        }
-        if (!exts.length) continue;
-        const description = String(f?.name ?? '').trim() || exts.join(', ');
-        out.push({ description, accept: { 'application/octet-stream': [...new Set(exts)] } });
-    }
-    return out;
-}
 
 function offerPickedFiles(entries) {
     const out = [];
@@ -510,7 +489,7 @@ export function mountRuneFields(canvas, send, placeEditor, { isPopupOpen, isPage
                 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
             if (!inField) {
                 // Hidden proxy still focused for a turn after blur: Space & control keys go to Rune (#2590).
-                editing.push(' ', 'Backspace', 'Delete', 'Insert', 'ContextMenu', 'PrintScreen', 'ScrollLock', 'Pause');
+                editing.push(...FIELD_CONTROL_KEYS);
             } else if (isSecure) {
                 editing.push('Backspace', 'Delete');
             } else {
@@ -786,6 +765,12 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         throw error;
     }
     const page = layout.page;
+    // `App.devState`: restore a reload's snapshot before the first frame and save on reload (2f975a394).
+    const devState = mountRuneDevState(wasm, { encoder, decoder });
+    // Declared before any event can reach `syncKeepAwake`.
+    const wakeLock = typeof wasm.rune_web_keep_awake === 'function'
+        ? createRuneWakeLock({ doc: canvas.ownerDocument, nav: canvas.ownerDocument?.defaultView?.navigator ?? globalThis.navigator })
+        : null;
     const transparent = Boolean(config.transparent);
     if (!page && (layout.full || config.canvasId || config.fitContentHeight) && resizeTo === undefined) resizeTo = canvas;
     let cpu = backend === 'cpu' ? canvas.getContext('2d', { alpha: transparent }) : null;
@@ -805,7 +790,10 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
     let force = true;
     let scale = 1;
     let lastSize, lastInsets;
-    const accessibility = wasm.rune_web_accessibility ? mountRuneAccessibility(canvas, send, Boolean(page)) : null;
+    // `App.testIdAttribute` (320e59160) and `App.webAutomation` (efdfd97e1) reach the mirror through the config.
+    const accessibility = wasm.rune_web_accessibility
+        ? mountRuneAccessibility(canvas, send, Boolean(page), { testIdAttribute: config.testIdAttribute, automation: config.webAutomation })
+        : null;
     const cursor = wasm.rune_web_cursor && mountRuneCursor(canvas);
     const listeners = new AbortController();
     const options = { signal: listeners.signal };
@@ -820,7 +808,17 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         if (!size) return null;
         const bytes = new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size);
         return JSON.parse(decoder.decode(bytes));
-    }, listeners.signal);
+    }, listeners.signal, {
+        // Canvas drop routing (bf28c3b5a): the host answers each drag event with an effect/claim word.
+        dropState: () => wasm.rune_web_drop_state?.() ?? 0,
+        point: event => {
+            if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
+            const rect = canvas.getBoundingClientRect();
+            if (!rect.width || !rect.height) return null;
+            return { x: (event.clientX - rect.left) * canvas.width / (rect.width * scale),
+                     y: (event.clientY - rect.top) * canvas.height / (rect.height * scale) };
+        },
+    });
     const initialTab = canvas.getAttribute('tabindex');
     if (initialTab === null) canvas.tabIndex = accessibility ? -1 : 0;
     const started = runePageNow();
@@ -946,10 +944,13 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         if (typeof wasm.rune_web_file_dialog !== 'function') return;
         const size = wasm.rune_web_file_dialog();
         if (!size) return;
-        const req = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size)));
-        openFilePicker(req.id, req.kind, Boolean(req.multiple), req.filters ?? [], req.fileName ?? '');
+        const payload = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size)));
+        // The host drains every queued request as one JSON array; a newer request replaces an open picker.
+        for (const req of pickerRequests(payload)) {
+            openFilePicker(req.id, req.kind, Boolean(req.multiple), req.filters ?? [], req.fileName ?? '', req.title ?? '');
+        }
     }
-    function openFilePicker(id, kind, multiple, filters, fileName) {
+    function openFilePicker(id, kind, multiple, filters, fileName, title = '') {
         cancelFilePicker?.();
         const doc = canvas.ownerDocument;
         const win = doc.defaultView ?? window;
@@ -994,6 +995,8 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         const input = doc.createElement('input');
         input.type = 'file';
         input.multiple = multiple;
+        // `FileDialogOptions.title` labels the hidden input for assistive technology (658d9af5b).
+        input.setAttribute('aria-label', pickerAriaLabel(title, multiple));
         const accept = formatPickerAccept(filters);
         if (accept) input.accept = accept;
         input.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
@@ -1111,10 +1114,29 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         }
     }
     function syncPointerLock() {
+        syncKeepAwake();
+        syncPrint();
         if (typeof wasm.rune_web_pointer_lock !== 'function') return;
         const desired = wasm.rune_web_pointer_lock();
         if (desired > 0 && !pointerLocked && !pointerLockPending) requestPointerLock();
         else if (desired < 0 && (pointerLocked || pointerLockPending)) exitPointerLock();
+    }
+
+    // `App.keepAwake` / `Tx.setKeepAwake` hold a Screen Wake Lock while wanted (38695c064):
+    // the host answers 1 (acquire), 0 (release) or -1 (unchanged) after each event and frame.
+    function syncKeepAwake() {
+        if (!wakeLock) return;
+        const desired = wasm.rune_web_keep_awake();
+        if (desired >= 0) wakeLock.sync(desired > 0);
+    }
+    // `print` jobs queued by the app run in a hidden iframe (26e7915b1).
+    function syncPrint() {
+        if (typeof wasm.rune_web_print !== 'function') return;
+        const size = wasm.rune_web_print();
+        if (!size) return;
+        let jobs = [];
+        try { jobs = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size))); } catch { jobs = []; }
+        for (const job of Array.isArray(jobs) ? jobs : [jobs]) printRuneJob(job);
     }
 
     // Touch long-press confirmation after 2 animation frames + trailing background task (#1822, #1827, #1873).
@@ -1493,6 +1515,8 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
     function dispose() {
         if (disposed) return;
         disposed = true;
+        devState?.();
+        wakeLock?.dispose();
         cancelFilePicker?.();
         exitPointerLock();
         cancelTouchHoldConfirm();
