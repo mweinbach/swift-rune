@@ -1,4 +1,5 @@
 #include "frame_damage.h"
+#include "RuneGLPresentDamage.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -179,7 +180,8 @@ static int diff(RuneDamageHistory *h, const unsigned char *old, size_t old_n, co
     }
     int64_t pixels = 0;
     for (int k = 0; k < n; k++) pixels += area(rects[k]);
-    return pixels > 0.6 * w * height ? -1 : n;
+    /* Widen before multiplying so huge surfaces cannot overflow int (upstream c756b5a9e). */
+    return (double)pixels > 0.6 * (double)w * (double)height ? -1 : n;
 }
 
 /* Small consecutive paint-order blocks bound a scissor replay without sorting or changing
@@ -283,4 +285,84 @@ void rune_damage_release(RuneDamageHistory *h) {
     free(h->last);
     free(h->table);
     memset(h, 0, sizeof *h);
+}
+
+/* Present-only damage (`window/surface/damage.rs::PresentDamage`, upstream c756b5a9e). */
+struct RunePresentDamage {
+    RuneDamageHistory history;
+    int has_shape, width, height;
+    uint64_t swap, atlas_resets, atlas_rasterized;
+    uint32_t fade_bits[2];
+};
+
+static uint32_t fade_bits(float v) {
+    uint32_t bits;
+    if (v == 0.0f) v = 0.0f;
+    memcpy(&bits, &v, sizeof bits);
+    return bits;
+}
+
+RunePresentDamage *rune_present_damage_create(void) { return calloc(1, sizeof(RunePresentDamage)); }
+
+void rune_present_damage_destroy(RunePresentDamage *d) {
+    if (!d) return;
+    rune_damage_release(&d->history);
+    free(d);
+}
+
+void rune_present_damage_reset(RunePresentDamage *d) {
+    if (!d) return;
+    d->has_shape = 0;
+    d->history.valid = 0;
+    d->history.count = 0;
+}
+
+int rune_present_damage_plan(RunePresentDamage *d, const void *instances, size_t count,
+                             const RunePresentInput *in, int whole_frames, int32_t out[16]) {
+    if (!d || !in) return -1;
+    if (in->width <= 0 || in->height <= 0 || whole_frames || !in->instances_only) {
+        rune_present_damage_reset(d);
+        return -1;
+    }
+    uint32_t fade[2] = {fade_bits(in->fade_lo), fade_bits(in->fade_hi)};
+    int same = d->has_shape && d->width == in->width && d->height == in->height && d->swap == in->swap &&
+               d->atlas_resets == in->atlas_resets && d->fade_bits[0] == fade[0] && d->fade_bits[1] == fade[1];
+    uint64_t prev_rasterized = d->atlas_rasterized;
+    /* Glyph masks waiting for a refill while their instance bytes stay put. */
+    int glyph_refill = in->atlas_pending_fills && in->atlas_rasterized == prev_rasterized;
+    if (!same || glyph_refill) d->history.valid = 0;
+    static const float clear[4] = {0, 0, 0, 0};
+    RuneDamageRect rects[4];
+    int n = rune_damage_plan(&d->history, instances, count, in->width, in->height, clear, 0, rects);
+    d->has_shape = 1;
+    d->width = in->width;
+    d->height = in->height;
+    d->swap = in->swap;
+    d->atlas_resets = in->atlas_resets;
+    d->fade_bits[0] = fade[0];
+    d->fade_bits[1] = fade[1];
+    d->atlas_rasterized = in->atlas_rasterized;
+    if (!same || glyph_refill || n < 0) return -1;
+    if (n == 0) {
+        /* Unchanged instances over a changed atlas still present whole. */
+        if (in->atlas_dirty_rows || in->atlas_pending_fills || in->atlas_rasterized != prev_rasterized) return -1;
+        /* Nothing changed: one pixel keeps the present narrow instead of a whole-frame hint. */
+        rects[0] = (RuneDamageRect){0, 0, 1, 1};
+        n = 1;
+    }
+    for (int i = 0; i < n; i++) {
+        out[i * 4 + 0] = rects[i].left;
+        out[i * 4 + 1] = rects[i].top;
+        out[i * 4 + 2] = rects[i].right;
+        out[i * 4 + 3] = rects[i].bottom;
+    }
+    return n;
+}
+
+int rune_parse_whole_frames(const char *value) { return value && strcmp(value, "1") == 0; }
+
+int rune_whole_frames(void) { return rune_parse_whole_frames(getenv("RUNE_WHOLE_FRAMES")); }
+
+int rune_overlay_present_damage_enabled(int is_layer, int surface_presents_rects, int whole_frames) {
+    return is_layer && surface_presents_rects && !whole_frames;
 }
