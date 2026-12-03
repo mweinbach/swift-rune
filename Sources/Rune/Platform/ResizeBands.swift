@@ -6,31 +6,7 @@ import Foundation
 // server_resize_edges}`, `window/titlebar/caption.rs::resize_edges_frame`.
 // =============================================================================
 
-/// Controls whether Rune adds interior pointer resize bands inside a window's edges when the
-/// Wayland compositor draws server-side decorations (`DecorationMode::Server`)
-/// (`rune::ResizeEdges`).
-///
-/// Interior resize bands are always skipped when the window is full screen, maximized,
-/// non-resizable, borderless, or already using Rune's own client-side frame. Unlike Rune's own
-/// client-side frame edges, server-decoration resize bands stay outside modal scope so a press
-/// near a window edge while a modal is open dismisses the modal instead of resizing.
-///
-/// Ignored on macOS, Windows, X11, Wayland `DecorationMode::Client`, iOS, Android, and web.
-public enum ResizeEdges: Sendable, Equatable, Hashable {
-    /// Framework default: enable interior resize bands (including on tiled sides) on Wayland
-    /// `DecorationMode::Server` compositors that draw a frame without exterior grab borders
-    /// (currently niri, detected via `NIRI_SOCKET` or `XDG_CURRENT_DESKTOP` containing `niri`),
-    /// leaving compositors with outer grab handles (KWin, labwc) untouched.
-    case auto
-    /// Always add interior resize bands on resizable, non-maximized, non-full-screen Wayland
-    /// `DecorationMode::Server` windows, regardless of compositor.
-    case always
-    /// Never add Rune's interior resize bands in `DecorationMode::Server`, for apps that draw
-    /// their own `.windowResize()` edges.
-    case never
-
-    public static let `default`: ResizeEdges = .auto
-}
+// `ResizeEdges` itself lives in Runtime/ResizeEdges.swift (S1); this file adds the S3 builders.
 
 public extension App {
     /// Controls whether Rune adds interior pointer resize bands inside this window's edges when
