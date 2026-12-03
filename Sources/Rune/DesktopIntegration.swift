@@ -5296,6 +5296,8 @@ public struct ConfiguredOverlay<State> {
     public var setup: ((inout State, Waker) -> Void)?
     /// Layer-shell outside-press callback from `outside(_:onPress:)` (`1c21eea40`).
     public var onOutsidePress: ((inout State, PointerButton, inout Tx) -> Void)?
+    /// Wayland surface role (`918f497da` `OverlayOptions::wayland`), default `.layer`.
+    public var waylandSurface: WaylandSurface = .layer
 
     public init(spec: OverlaySpec<State>, options: OverlayOptions? = nil) {
         self.spec = spec

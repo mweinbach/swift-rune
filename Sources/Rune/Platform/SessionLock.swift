@@ -287,3 +287,14 @@ extension AppHandle {
         #endif
     }
 }
+
+extension ConfiguredOverlay {
+    /// Wayland surface role (defaults to `.layer`); `.sessionLock` binds
+    /// `ext_session_lock_surface_v1` to the active `AppHandle.lockSession` lock, never falling
+    /// back (`OverlayOptions::wayland`, `918f497da`).
+    public func wayland(_ surface: WaylandSurface) -> Self {
+        var copy = self
+        copy.waylandSurface = surface
+        return copy
+    }
+}
