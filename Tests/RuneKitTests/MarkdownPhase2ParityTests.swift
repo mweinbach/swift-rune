@@ -44,12 +44,14 @@ struct MarkdownPhase2ParityTests {
 
         #expect(streamingTexts.count == 2)
         #expect(settledTexts.count == 2)
+        // Upstream 0fe180b4b: paragraphs always wrap greedily (browser prose layout), so a
+        // streamed reply never re-breaks lines or changes height on the frame streaming ends.
         if streamingTexts.count == 2 {
-            #expect(streamingTexts[0].isWrapGreedy == false)
-            #expect(streamingTexts[1].isWrapGreedy == false)
+            #expect(streamingTexts[0].isWrapGreedy == true)
+            #expect(streamingTexts[1].isWrapGreedy == true)
         }
         for el in settledTexts {
-            #expect(el.isWrapGreedy == false)
+            #expect(el.isWrapGreedy == true)
         }
     }
 

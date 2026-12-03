@@ -359,7 +359,9 @@ struct MarkdownCloseoutParityTests {
         #expect(cache.fullParseCount == parses)
         _ = cache.streamCached(new + " arrives")
         #expect(cache.peek(new, streaming: true) == nil)
-        #expect(cache.peek(old, streaming: true) != nil)
+        // Upstream 0fe180b4b: every recent prefix the new string grows is dropped unless drawn
+        // this commit, so `old` (also a prefix, last drawn a commit ago) goes with `new`.
+        #expect(cache.peek(old, streaming: true) == nil)
         commit()
         _ = cache.docCached("Another document")
         #expect(cache.peek(old, streaming: true) == nil)

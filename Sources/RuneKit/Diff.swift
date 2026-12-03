@@ -1879,6 +1879,7 @@ private struct DiffRowStyle: Equatable {
     let wrap: Bool
     let forcedMode: DiffMode?
     let hasComment: Bool
+    let columnAdvance: Float
 }
 
 private struct DiffRowAppearance: Equatable {
@@ -1907,14 +1908,8 @@ private final class DiffLineHeightBox: @unchecked Sendable {
 // A structural edit replaces the cache on that DiffState value. Unedited copies, scrolls,
 // selections, and alternate-mode views can share their immutable row indexes.
 private final class DiffRowCache: @unchecked Sendable {
-    private struct WidthKey: Hashable {
-        let tabSize: Int
-        let advanceBits: UInt32
-    }
-
     private let lock = NSLock()
     private var byMode: [DiffMode: DiffRowIndex] = [:]
-    private var widthsByKey: [WidthKey: Float] = [:]
 
     private var lastStyle: (value: DiffRowStyle, version: UUID)?
 
@@ -1925,19 +1920,6 @@ private final class DiffRowCache: @unchecked Sendable {
             lastStyle = (value, version)
             return version
         }
-    }
-
-    func contentWidth(for state: DiffState, index: DiffRowIndex, tabSize: Int, advance: Float = DiffLayout.columnAdvance) -> Float {
-        let key = WidthKey(tabSize: tabSize, advanceBits: advance.bitPattern)
-        lock.lock()
-        defer { lock.unlock() }
-        if let width = widthsByKey[key] { return width }
-        let digits = index.sections.lazy.map(\.digits).max() ?? 3
-        let columns = state.files.lazy.map { $0.textColumns(tabSize: tabSize) }.max() ?? 0
-        let width = DiffLayout.barWidth + 2 * DiffLayout.numberWidth(digits, advance: advance)
-            + Float(columns) * advance + DiffLayout.codeLeading + DiffLayout.codeTrailing
-        widthsByKey[key] = width
-        return width
     }
 
     func index(for state: DiffState) -> DiffRowIndex {
@@ -2110,6 +2092,7 @@ public struct DiffState: Sendable, Equatable {
         didSet {
             invalidateRows()
             highlightCache = DiffHighlightCache()
+            measuredWidths = DiffMeasuredWidths()
             if ui.count > files.count { ui.removeLast(ui.count - files.count) }
             if ui.count < files.count { ui += Array(repeating: DiffFileUI(), count: files.count - ui.count) }
             visibleFile = min(visibleFile, max(0, files.count - 1))
@@ -2119,7 +2102,14 @@ public struct DiffState: Sendable, Equatable {
         didSet { if mode != oldValue { navigationRow = nil } }
     }
     public var wrap: Bool
-    fileprivate var wraps: Bool { wrap || mode == .split }
+    /// Whether long lines wrap as drawn, in both `DiffMode.unified` and `DiffMode.split` (`DiffState::wraps`).
+    var wraps: Bool { wrap }
+    /// Per file, widest rendered unwrapped code line in points, cached per `(font, fontEpoch)`
+    /// (`DiffState::file_widths`).
+    internal var measuredWidths = DiffMeasuredWidths()
+    /// Horizontal code shift `[-scrollX, 0]` for unwrapped split mode, updated live from the
+    /// viewport's `onScrollOffset` with zero view commits (`DiffState::split_scroll_x`).
+    internal let splitScrollX = Live<Vec2>(Vec2(0, 0))
     public var annotations: [DiffAnnotation] {
         didSet { invalidateRows() }
     }
@@ -2255,9 +2245,6 @@ public struct DiffState: Sendable, Equatable {
     private var rowCache = DiffRowCache()
     fileprivate func styleVersion(for style: DiffRowStyle) -> UUID { rowCache.styleVersion(for: style) }
     fileprivate var rowIndex: DiffRowIndex { rowCache.index(for: self) }
-    fileprivate func contentWidth(index: DiffRowIndex, tabSize: Int, advance: Float = DiffLayout.columnAdvance) -> Float {
-        rowCache.contentWidth(for: self, index: index, tabSize: tabSize, advance: advance)
-    }
     fileprivate var stickyFile: Int?
     fileprivate var firstVisibleRow: Int?
     fileprivate var hasInlineHeaders = true
@@ -2382,6 +2369,8 @@ public struct DiffState: Sendable, Equatable {
         self.mode = mode
     }
 
+    /// Wrap long lines (rows grow), or keep them on one line and scroll sideways (the default),
+    /// in both `DiffMode.unified` and `DiffMode.split` (`DiffState::set_wrap`).
     public mutating func setWrap(_ wrap: Bool) {
         self.wrap = wrap
     }
@@ -3188,7 +3177,7 @@ public struct DiffView<State>: Sendable {
 
     /// The face code and line numbers draw in (`DiffView::code_font`).
     /// Each code line is the font's line height tall (`ceil(1.25 * size)` when `lineHeight <= 0`),
-    /// and a column is `0.6 * size` wide.
+    /// and horizontal scroll extents and line-number gutters follow the font's measured glyph widths.
     public func codeFont(_ font: TextStyle) -> Self {
         var c = self
         c.customCodeFont = font
@@ -3204,8 +3193,8 @@ public struct DiffView<State>: Sendable {
     }
 
     /// Draws kit scroll bars on the diff's viewport when `on` is true (`DiffView::scroll_bar`).
-    /// In unwrapped unified mode, both vertical and horizontal bars are attached; when lines wrap
-    /// (or in `DiffMode.split`), only a vertical bar is attached. Off by default.
+    /// When lines are unwrapped (unified or split), both vertical and horizontal bars are
+    /// attached; when lines wrap, only a vertical bar is attached. Off by default.
     public func scrollBar(_ on: Bool = true) -> Self {
         var c = self
         c.scrollBarMode = on ? .kit : .none
@@ -3213,8 +3202,8 @@ public struct DiffView<State>: Sendable {
     }
 
     /// Draws scroll bars on the diff's viewport in `style` (`DiffView::scroll_bar_styled`).
-    /// In unwrapped unified mode, the vertical bar uses `style` and the horizontal bar uses
-    /// `style.horizontal()`; when lines wrap (or in `DiffMode.split`), only the vertical bar is attached.
+    /// When lines are unwrapped (unified or split), the vertical bar uses `style` and the horizontal
+    /// bar uses `style.horizontal()`; when lines wrap, only the vertical bar is attached.
     public func scrollBarStyled(_ style: KitScrollBarStyle) -> Self {
         var c = self
         c.scrollBarMode = .styled(style)
@@ -3382,7 +3371,8 @@ public struct DiffView<State>: Sendable {
             baseLineH = DiffLayout.lineHeight
         }
         let lineH = baseLineH * look.lineHeightMultiplier
-        let columnAdvance: Float = customCodeFont != nil ? 0.6 * font.size : DiffLayout.columnAdvance
+        // Line-number gutters follow the font's measured digit advance (`Look::adv`, upstream a916e15cb).
+        let columnAdvance = DiffMeasure.monoAdvance(font)
         let plusY: Float = max(0, (lineH - 16) / 2)
         st.setLineHeight(lineH)
 
@@ -3418,10 +3408,10 @@ public struct DiffView<State>: Sendable {
         let inlineHeaders = singleInteractiveHeader || (multiple && look.showHeader)
         let fixedHeader = !st.files.isEmpty && !multiple && !inlineHeaders && look.showHeader
         let entries = inlineHeaders ? index.entries : index.withoutHeaders
-        let contentWidth = st.wraps ? 0 : st.contentWidth(index: index, tabSize: look.tabSize, advance: columnAdvance)
         let bodyKey = "\(key)-body"
         let measuredWidth = cx.layoutWith(bodyKey, token: "diff-width") { $0[2] }
         let width = measuredWidth ?? max(0, cx.viewport.x - 2)
+        let contentWidth = st.wraps ? 0 : unwrappedContentWidth(st, index: index, font: font, columnAdvance: columnAdvance, viewWidth: width)
 
         if fixedHeader {
             container = container.child(buildHeader(hostState: hostState, fileIndex: 0, state: st, diff: st.diff,
@@ -3447,7 +3437,8 @@ public struct DiffView<State>: Sendable {
                                     labelsVersion: labelsVersion,
                                     highlighter: Data((hasCustomHighlighter ? highlighter : st.highlighter).id.utf8),
                                     highlightVersion: st.highlightVersion, pixelScale: cx.pixelScale,
-                                    wrap: st.wraps, forcedMode: forcedMode, hasComment: onCommentHandler != nil)
+                                    wrap: st.wraps, forcedMode: forcedMode, hasComment: onCommentHandler != nil,
+                                    columnAdvance: columnAdvance)
         let styleVersion = st.styleVersion(for: rowStyle)
         let rowDefinition = RowDefinition(self)
         let uncachedView = withRowActions(RowActions(rowDefinition))
@@ -3573,7 +3564,18 @@ public struct DiffView<State>: Sendable {
             }
         }
         var body = El<State>(direction: .column).key(bodyKey).wFull()
-        body = st.wraps ? body.scrollY() : body.scrollXY()
+        if st.wraps {
+            body = body.scrollY()
+        } else if st.mode == .split {
+            // Unwrapped split panes stay pinned inside the viewport; both code columns follow the
+            // viewport's horizontal offset live, with zero view commits.
+            let sx = st.splitScrollX
+            body = body.scrollXY().onScrollOffset { at in
+                sx.set(Vec2(-at.offset.x, 0))
+            }
+        } else {
+            body = body.scrollXY()
+        }
         if scrollBarStyle != nil {
             body = body.grow(1).minH(0)
         }
@@ -3629,6 +3631,39 @@ public struct DiffView<State>: Sendable {
         return container.child(scrollableBody)
     }
 
+    /// How wide unwrapped content is, so the list doesn't change width as rows are built
+    /// (`View::content_width`). Uses measured rendered line widths (cached per `(font, fontEpoch)`)
+    /// so the trailing end of every line is reachable regardless of platform monospace metrics,
+    /// wide scripts, tabs, or custom `codeFont` settings. In split mode, both panes stay inside the
+    /// viewport while the list grows by the widest pane's horizontal overflow so `scrollXY` drives
+    /// synchronized horizontal scrolling.
+    private func unwrappedContentWidth(
+        _ st: DiffState, index: DiffRowIndex, font: TextStyle, columnAdvance: Float, viewWidth w: Float
+    ) -> Float {
+        let pads = DiffLayout.codeLeading + DiffLayout.codeTrailing
+        func digits(_ f: Int) -> Int { index.sections.indices.contains(f) ? index.sections[f].digits : 3 }
+        if st.mode == .split {
+            let halfW = max(0, (w - 1) / 2)
+            var overflow: Float = 0
+            for f in st.files.indices {
+                let lineW = st.fileCodeWidth(file: f, font: font, tabSize: look.tabSize)
+                guard lineW > 0 else { continue }
+                let codeW = lineW + pads
+                let colW = st.singleColumn(file: f) != nil ? w : halfW
+                let gutterW = DiffLayout.barWidth + DiffLayout.numberWidth(digits(f), advance: columnAdvance)
+                overflow = max(overflow, max(0, codeW - max(0, colW - gutterW)))
+            }
+            return w + overflow
+        }
+        var widest: Float = 0
+        for f in st.files.indices {
+            let lineW = st.fileCodeWidth(file: f, font: font, tabSize: look.tabSize)
+            guard lineW > 0 else { continue }
+            widest = max(widest, DiffLayout.barWidth + 2 * DiffLayout.numberWidth(digits(f), advance: columnAdvance) + lineW + pads)
+        }
+        return widest
+    }
+
     private func renderRow(
         hostState: State?,
         fileIndex: Int,
@@ -3660,7 +3695,8 @@ public struct DiffView<State>: Sendable {
             if annotationStickyLeft { note = note.stickyLeft(0) }
             return annotationFixedWidth.map { note.w($0) } ?? note.wFull()
         case let .splitAnnotations(owner, old, new):
-            return buildSplitAnnotations(hostState: hostState, prefix: prefix, owner: owner, old: old, new: new, single: st.singleColumn(file: fileIndex))
+            return buildSplitAnnotations(hostState: hostState, prefix: prefix, owner: owner, old: old, new: new,
+                                         single: st.singleColumn(file: fileIndex), viewWidth: annotationFixedWidth)
         case let .unified(line, intraOld, intraNew):
             return buildUnifiedRow(
                 prefix: prefix,
@@ -3694,7 +3730,8 @@ public struct DiffView<State>: Sendable {
                 useSingleNodeNumbers: useSingleNodeNumbers,
                 gutterWidth: gutterWidth,
                 lineH: lineH,
-                palette: palette
+                palette: palette,
+                viewWidth: annotationFixedWidth
             )
         case .splitOnly(let line):
             return buildSplitOnlyRow(
@@ -3709,7 +3746,8 @@ public struct DiffView<State>: Sendable {
                 useSingleNodeNumbers: useSingleNodeNumbers,
                 gutterWidth: gutterWidth,
                 lineH: lineH,
-                palette: palette
+                palette: palette,
+                viewWidth: annotationFixedWidth
             )
         }
     }
@@ -4102,14 +4140,18 @@ public struct DiffView<State>: Sendable {
     }
 
     private func buildSplitAnnotations(
-        hostState: State?, prefix: String, owner: DiffLineRef, old: [DiffAnnotation], new: [DiffAnnotation], single: DiffSide?
+        hostState: State?, prefix: String, owner: DiffLineRef, old: [DiffAnnotation], new: [DiffAnnotation], single: DiffSide?,
+        viewWidth: Float? = nil
     ) -> El<State> {
         var row = El<State>(direction: .row)
             .key("\(prefix)-split-\(owner.side.rawValue)-\(owner.line)-notes")
             .wFull()
             .itemsStart()
+        // Unwrapped, the notes pin inside their respective halves of the viewport (`View::line`).
+        if let viewWidth { row = row.w(viewWidth).stickyLeft(0) }
         for side in [DiffSide.old, .new] where single == nil || single == side {
             var column = El<State>(direction: .column).key(side.rawValue).wFrac(single == nil ? 0.5 : 1).minW(0)
+            if let viewWidth { column = column.maxW(single == nil ? (viewWidth / 2).rounded(.down) : viewWidth) }
             for ann in side == .old ? old : new {
                 column = column.child(buildAnnotation(hostState: hostState, prefix: prefix, ann: ann).wFull())
             }
@@ -4286,11 +4328,13 @@ public struct DiffView<State>: Sendable {
         return El<State>(direction: .column).w(DiffLayout.barWidth).minH(height).selfStretch().shrink(0).bg(color).a11yHidden()
     }
 
-    private func noNewlineNote() -> El<State> {
-        El<State>(direction: .row)
+    private func noNewlineNote(liveOffset: Binding<Vec2>? = nil) -> El<State> {
+        var note: El<State> = text(resolveLabel(.noNewlineAtEndOfFile)).font(kit.ty.caption()).color(kit.c.textMuted).opacity(0.6)
+        if let liveOffset { note = note.noWrap().liveOffset(liveOffset) }
+        return El<State>(direction: .row)
             .key("eof")
             .pb(2)
-            .child(text(resolveLabel(.noNewlineAtEndOfFile)).font(kit.ty.caption()).color(kit.c.textMuted).opacity(0.6))
+            .child(note)
     }
 
     private struct CodeAppearance: Equatable {
@@ -4353,6 +4397,11 @@ public struct DiffView<State>: Sendable {
             codeEl = codeEl.selectable()
             codeEl.selectionColor = selection
         }
+        // Unwrapped split panes translate both sides synchronously from the viewport's live
+        // horizontal offset, inside a soft-clipped code box (upstream 3be7f0191).
+        let splitUnwrapped = !wrap && state.mode == .split
+        let shift: Binding<Vec2>? = splitUnwrapped ? state.splitScrollX.binding : nil
+        if let shift { codeEl = codeEl.liveOffset(shift) }
         let events = eventSource
         let hoverHandler: (inout State, Bool, inout Tx) -> Void = { s, inside, tx in
             let actions = events.current
@@ -4362,7 +4411,8 @@ public struct DiffView<State>: Sendable {
             if !changedSide { tx.liveOnly() }
         }
         var content = El<State>(direction: .column).child(codeEl.key("\(cellKey)-text"))
-        if line.noNewline { content = content.child(noNewlineNote()) }
+        if line.noNewline { content = content.child(noNewlineNote(liveOffset: shift)) }
+        if splitUnwrapped { content = content.itemsStart().clipSoft(0) }
         return content.key(cellKey).grow(1).minW(0).minH(lineH)
             .pl(DiffLayout.codeLeading).pr(DiffLayout.codeTrailing).onHoverChange(hoverHandler)
     }
@@ -4485,8 +4535,16 @@ public struct DiffView<State>: Sendable {
         useSingleNodeNumbers: Bool,
         gutterWidth: Float,
         lineH: Float,
-        palette: DiffRowPalette
+        palette: DiffRowPalette,
+        viewWidth: Float? = nil
     ) -> El<State> {
+        // Unwrapped, the row's viewport-width frame (left pane, divider, right pane) stays pinned
+        // while the code inside each pane scrolls sideways (`View::split`, upstream 3be7f0191).
+        func frame(_ key: String) -> El<State> {
+            let row = El<State>(direction: .row).key(key).wFull().minH(lineH).itemsStretch()
+            guard let viewWidth else { return row }
+            return row.w(viewWidth).stickyLeft(0)
+        }
         let oldColors = palette.row(.deletion, selected: st.rowSelected(rowIdx, file: file, side: .old))
         let newColors = palette.row(.addition, selected: st.rowSelected(rowIdx, file: file, side: .new))
 
@@ -4494,7 +4552,7 @@ public struct DiffView<State>: Sendable {
         let newCode = codeBlock(cellKey: "\(prefix)-scode-n-\(rowIdx)", state: st, file: file, side: .new, line: newLine, changed: newChanged, wordBg: newColors.word, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
 
         let leftPane = El<State>(direction: .row)
-            .wFrac(0.5).minW(0)
+            .grow(1).minW(0)
             .minH(lineH)
             .selfStretch()
             .bg(oldColors.line)
@@ -4504,7 +4562,7 @@ public struct DiffView<State>: Sendable {
             .child(oldCode)
 
         let rightPane = El<State>(direction: .row)
-            .wFrac(0.5).minW(0)
+            .grow(1).minW(0)
             .minH(lineH)
             .selfStretch()
             .bg(newColors.line)
@@ -4513,11 +4571,7 @@ public struct DiffView<State>: Sendable {
             .child(numberCell(cellKey: "\(prefix)-sn-\(rowIdx)", number: newLine.newNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: newColors))
             .child(newCode)
 
-        return El<State>(direction: .row)
-            .key("\(prefix)-srow-\(rowIdx)")
-            .wFull()
-            .minH(lineH)
-            .itemsStretch()
+        return frame("\(prefix)-srow-\(rowIdx)")
             .child(splitPane(leftPane, numberKey: "\(prefix)-so-\(rowIdx)", side: .old, line: oldLine,
                                 file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers))
             .child(splitDivider("\(prefix)-srow-\(rowIdx)"))
@@ -4537,12 +4591,20 @@ public struct DiffView<State>: Sendable {
         useSingleNodeNumbers: Bool,
         gutterWidth: Float,
         lineH: Float,
-        palette: DiffRowPalette
+        palette: DiffRowPalette,
+        viewWidth: Float? = nil
     ) -> El<State> {
+        // Unwrapped, the row's viewport-width frame (left pane, divider, right pane) stays pinned
+        // while the code inside each pane scrolls sideways (`View::split`, upstream 3be7f0191).
+        func frame(_ key: String) -> El<State> {
+            let row = El<State>(direction: .row).key(key).wFull().minH(lineH).itemsStretch()
+            guard let viewWidth else { return row }
+            return row.w(viewWidth).stickyLeft(0)
+        }
         let emptySide = { (sideKey: String, bg: Color) -> El<State> in
             El<State>(direction: .row)
                 .key(sideKey)
-                .wFrac(0.5).minW(0)
+                .grow(1).minW(0)
                 .minH(lineH)
                 .selfStretch()
                 .bg(bg)
@@ -4557,16 +4619,16 @@ public struct DiffView<State>: Sendable {
             let leftCode = codeBlock(cellKey: "\(prefix)-ccode-o-\(rowIdx)", state: st, file: file, side: .old, line: line, displayText: oldText, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
             let rightCode = codeBlock(cellKey: "\(prefix)-ccode-n-\(rowIdx)", state: st, file: file, side: .new, line: line, displayText: newText, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
             let leftPane = El<State>(direction: .row)
-                .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(oldColors.line).itemsStart()
+                .grow(1).minW(0).minH(lineH).selfStretch().bg(oldColors.line).itemsStart()
                 .pl(DiffLayout.barWidth)
                 .child(numberCell(cellKey: "\(prefix)-co-\(rowIdx)", number: line.oldNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: oldColors))
                 .child(leftCode)
             let rightPane = El<State>(direction: .row)
-                .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(newColors.line).itemsStart()
+                .grow(1).minW(0).minH(lineH).selfStretch().bg(newColors.line).itemsStart()
                 .pl(DiffLayout.barWidth)
                 .child(numberCell(cellKey: "\(prefix)-cn-\(rowIdx)", number: line.newNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: newColors))
                 .child(rightCode)
-            return El<State>(direction: .row).key("\(prefix)-crow-\(rowIdx)").wFull().minH(lineH).itemsStretch()
+            return frame("\(prefix)-crow-\(rowIdx)")
                 .child(splitPane(leftPane, numberKey: "\(prefix)-co-\(rowIdx)", side: .old, line: line, displayText: oldText,
                                 file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers))
                 .child(splitDivider("\(prefix)-crow-\(rowIdx)"))
@@ -4577,11 +4639,11 @@ public struct DiffView<State>: Sendable {
             let colors = palette.row(line.kind, selected: st.rowSelected(rowIdx, file: file, side: .old))
             let code = codeBlock(cellKey: "\(prefix)-dcode-\(rowIdx)", state: st, file: file, side: .old, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
             let leftPane = El<State>(direction: .row)
-                .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(colors.line).itemsStart()
+                .grow(1).minW(0).minH(lineH).selfStretch().bg(colors.line).itemsStart()
                 .child(gutterBar(.deletion, height: lineH))
                 .child(numberCell(cellKey: "\(prefix)-do-\(rowIdx)", number: line.oldNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .old, lineH: lineH, colors: colors))
                 .child(code)
-            let row = El<State>(direction: .row).key("\(prefix)-drow-\(rowIdx)").wFull().minH(lineH).itemsStretch()
+            let row = frame("\(prefix)-drow-\(rowIdx)")
             let content = splitPane(leftPane, numberKey: "\(prefix)-do-\(rowIdx)", side: .old, line: line,
                                     file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers)
             if st.singleColumn(file: file) == .old { return row.child(content.wFull()) }
@@ -4592,11 +4654,11 @@ public struct DiffView<State>: Sendable {
             let colors = palette.row(line.kind, selected: st.rowSelected(rowIdx, file: file, side: .new))
             let code = codeBlock(cellKey: "\(prefix)-acode-\(rowIdx)", state: st, file: file, side: .new, line: line, changed: [], wordBg: .transparent, syntaxTheme: syntaxTheme, font: font, lineH: lineH, wrap: st.wraps)
             let rightPane = El<State>(direction: .row)
-                .wFrac(0.5).minW(0).minH(lineH).selfStretch().bg(colors.line).itemsStart()
+                .grow(1).minW(0).minH(lineH).selfStretch().bg(colors.line).itemsStart()
                 .child(gutterBar(.addition, height: lineH))
                 .child(numberCell(cellKey: "\(prefix)-an-\(rowIdx)", number: line.newNumber, font: font, useSingleNodeNumbers: useSingleNodeNumbers, width: gutterWidth, rowIdx: rowIdx, file: file, side: .new, lineH: lineH, colors: colors))
                 .child(code)
-            let row = El<State>(direction: .row).key("\(prefix)-arow-\(rowIdx)").wFull().minH(lineH).itemsStretch()
+            let row = frame("\(prefix)-arow-\(rowIdx)")
             let content = splitPane(rightPane, numberKey: "\(prefix)-an-\(rowIdx)", side: .new, line: line,
                                     file: file, gutterWidth: gutterWidth, plusY: plusY, centeredIcon: useSingleNodeNumbers)
             if st.singleColumn(file: file) == .new { return row.child(content.wFull()) }

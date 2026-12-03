@@ -1398,8 +1398,19 @@ struct Sync2921KitOverlaysDiffTests {
             s.diff.setMode(.split)
         }
         Self.settle(rtModes, time: &t, frames: 12)
+        // Split mode respects wrap (upstream 3be7f0191): unwrapped mounts both bars; wrapped drops horizontal.
         #expect(rtModes.element(byKey: "scroll-bar") != nil)
-        #expect(rtModes.element(byKey: "scroll-bar-x") == nil)
+        let splitH = try #require(rtModes.element(byKey: "scroll-bar-x"), "unwrapped split mounts horizontal bar").rect
+        #expect(splitH[2] > 200, "unwrapped split horizontal track overflows: \(splitH)")
+
+        rtModes.update(at: t) { s, _ in s.diff.setWrap(true) }
+        Self.settle(rtModes, time: &t, frames: 12)
+        #expect(rtModes.element(byKey: "scroll-bar") != nil)
+        #expect(rtModes.element(byKey: "scroll-bar-x") == nil, "wrapped split drops horizontal bar")
+
+        rtModes.update(at: t) { s, _ in s.diff.setWrap(false) }
+        Self.settle(rtModes, time: &t, frames: 12)
+        #expect(rtModes.element(byKey: "scroll-bar-x") != nil, "unwrapping split restores horizontal bar")
 
         rtModes.update(at: t) { s, _ in s.diff.setMode(.unified) }
         Self.settle(rtModes, time: &t, frames: 6)
