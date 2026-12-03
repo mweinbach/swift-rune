@@ -8,6 +8,15 @@ import simd
 @preconcurrency import Metal
 import QuartzCore
 
+/// What a compositor that paints only through the renderer (`Compositor.partialFrames`) said of
+/// this frame (`damaged.rs::Slots`, `73a372dd6`): none (draws whole), its frame (armed rectangles;
+/// effect slots draw it whole), or its frame with unchanged slots (`effectsUnchanged`).
+public enum DamageSlots: Sendable, Equatable {
+    case off
+    case armed
+    case unchanged
+}
+
 /// Upstream-parity GPU rendering engine for `RenderFrame` (`render.rs` + `pass.rs` + `layers.rs` + `backdrop_blur.rs` + `layer_blur.rs`).
 internal final class RenderFrameEngine {
     let device: MTLDevice
@@ -90,6 +99,8 @@ internal final class RenderFrameEngine {
         var heldPaint: UInt64?
         var heldInstances: [RenderInstance] = []
         var looped: Bool = false
+        /// What a compositor that opted in to partial frames said of this frame (`Slots`, `73a372dd6`).
+        var slots: DamageSlots = .off
 
         mutating func clearRetained() {
             retained = nil
@@ -1208,7 +1219,7 @@ internal final class RenderFrameEngine {
                         }
                     }
                 }
-                let site = EffectSite(
+                var site = EffectSite(
                     index: effectCounter,
                     instance: inst,
                     mark: mark,
@@ -1224,6 +1235,7 @@ internal final class RenderFrameEngine {
                     backdrop: backdropSnap,
                     fadeStops: frame.fadeStops
                 )
+                site.scissor = SIMD4(UInt32(x0), UInt32(y0), UInt32(x1 - x0), UInt32(y1 - y0))
 
                 if let bh = backdropHook, wantsBackdrop {
                     bh(.backdrop(commandBuffer), site)
@@ -1405,6 +1417,11 @@ extension MetalRenderer {
     ) -> Result<Void, Error> {
         if hook == nil && backdropHook == nil && renderEngine.isDamageArmed {
             if drawArmed(frame: frame, into: target, commandBuffer: commandBuffer) {
+                return .success(())
+            }
+        } else if let hook, backdropHook == nil, renderEngine.isDamageArmed, renderEngine.armedForCompositor {
+            // An opted-in compositor's `drawUI(withEffects:)` redraws only the armed rectangles (`73a372dd6`).
+            if drawArmed(frame: frame, into: target, commandBuffer: commandBuffer, hook: hook, clear: frame.clearColor) {
                 return .success(())
             }
         }
@@ -1699,6 +1716,50 @@ extension MetalRenderer {
         renderEngine.damageDrawn()
     }
 
+    // MARK: Partial frames for an opted-in compositor (`Compositor::partial_frames`, `73a372dd6`)
+
+    /// Marks whether the frame about to be armed is a compositor's that opted in to partial frames
+    /// (`Compositor.partialFrames`); hosts set it every frame before arming (`Renderer::arm_for_compositor`).
+    public func armForCompositor(_ on: Bool) {
+        renderEngine.armForCompositor(on)
+    }
+
+    /// Every effect slot of this frame paints what it painted in the last
+    /// (`Frame::effects_unchanged`): `drawArmed(frame:into:commandBuffer:hook:clear:)` then
+    /// redraws only the regions that changed, calling the hook only for slots that reach one.
+    /// Without `armForCompositor(true)` it does nothing.
+    public func effectsUnchanged() {
+        renderEngine.effectsUnchanged()
+    }
+
+    /// Whether the armed frame is an opted-in compositor's.
+    public var armedForCompositor: Bool {
+        renderEngine.armedForCompositor
+    }
+
+    /// `drawArmed` for a compositor's `drawUI(withEffects:)` (`Renderer::draw_armed_with`): the
+    /// opted-in compositor's effect slots that paint what they painted in the last frame are
+    /// drawn by `hook` where they reach an armed rectangle (inside `EffectSite.scissor`) and left
+    /// as kept elsewhere. A frame whose slots changed, asks for a backdrop, or is drawn on another
+    /// `clear` than the armed one declines and must draw whole.
+    @discardableResult
+    public func drawArmed(
+        frame: RenderFrame,
+        into target: MTLTexture,
+        commandBuffer: MTLCommandBuffer,
+        hook: @escaping EffectHook,
+        clear: SIMD4<Float>
+    ) -> Bool {
+        renderEngine.drawArmed(
+            frame: frame,
+            into: target,
+            commandBuffer: commandBuffer,
+            surfaceRenderer: acquireSurfaceRenderer(pixelFormat: target.pixelFormat),
+            hook: hook,
+            clear: clear
+        )
+    }
+
     /// Drops retained damage textures and cached pipelines (`Renderer::invalidate_damage`).
     public func invalidateDamage() {
         renderEngine.invalidateDamage()
@@ -1711,6 +1772,55 @@ extension MetalRenderer {
 }
 
 internal extension RenderFrameEngine {
+    /// Whether the frame about to be armed is an opted-in compositor's, set every frame before
+    /// arming (`Renderer::arm_for_compositor`, `73a372dd6`).
+    func armForCompositor(_ on: Bool) {
+        damageLock.lock()
+        damage.slots = on ? .armed : .off
+        damageLock.unlock()
+    }
+
+    /// This frame's effect slots paint what they painted in the last (`Frame::effects_unchanged`);
+    /// nothing unless it's an opted-in compositor's frame (`Renderer::effects_unchanged`).
+    func effectsUnchanged() {
+        damageLock.lock()
+        if damage.slots == .armed { damage.slots = .unchanged }
+        damageLock.unlock()
+    }
+
+    /// Whether the armed frame is an opted-in compositor's (`Renderer::armed_for_compositor`).
+    var armedForCompositor: Bool {
+        damageLock.lock()
+        defer { damageLock.unlock() }
+        return damage.slots != .off
+    }
+
+    var damageSlots: DamageSlots {
+        damageLock.lock()
+        defer { damageLock.unlock() }
+        return damage.slots
+    }
+
+    /// Whether `frame` can redraw only part of its target as far as effect slots go
+    /// (`Renderer::redraws_in_place`): a frame with effect slots draws whole, unless `slots` (an
+    /// opted-in compositor said they paint what they painted last frame) and none of them asks
+    /// for a backdrop, which needs the whole target up to it.
+    static func redrawsInPlace(_ frame: RenderFrame, slots: Bool) -> Result<Void, LoopDamageDecline> {
+        var hasEffect = false
+        var backdrop = false
+        for inst in frame.instances {
+            let kind = inst.params.y
+            if kind == KIND_EFFECT {
+                hasEffect = true
+                if inst.params.x != 0 { backdrop = true }
+            } else if kind == KIND_BACKDROP_BLUR {
+                backdrop = true
+            }
+        }
+        if hasEffect && !(slots && !backdrop) { return .failure(LoopDamageDecline("effect")) }
+        return .success(())
+    }
+
     func recordHeldInstances(paint: UInt64, instances: [RenderInstance]) {
         damageLock.lock()
         damage.heldPaint = paint
@@ -2074,10 +2184,13 @@ internal extension RenderFrameEngine {
         frame: RenderFrame,
         into dst: MTLTexture,
         commandBuffer: MTLCommandBuffer,
-        surfaceRenderer: SurfaceRenderer?
+        surfaceRenderer: SurfaceRenderer?,
+        hook: EffectHook? = nil,
+        clear asked: SIMD4<Float>? = nil
     ) -> Bool {
         damageLock.lock()
         let rects = damage.armed
+        let slotsState = damage.slots
         damage.armed.removeAll(keepingCapacity: true)
         damage.looped = false
         guard !rects.isEmpty else {
@@ -2088,6 +2201,19 @@ internal extension RenderFrameEngine {
         guard supportsDamageClear(clear) else {
             damage.runs = nil
             damage.drawn = .failure(LoopDamageDecline("clear"))
+            damageLock.unlock()
+            return false
+        }
+        // A clear other than the armed one: the kept frame was drawn on another ground (`draw_armed_with`).
+        if let asked, asked != clear {
+            damage.runs = nil
+            damage.drawn = .failure(LoopDamageDecline("clear"))
+            damageLock.unlock()
+            return false
+        }
+        if case .failure(let why) = Self.redrawsInPlace(frame, slots: hook != nil && slotsState == .unchanged) {
+            damage.runs = nil
+            damage.drawn = .failure(why)
             damageLock.unlock()
             return false
         }
@@ -2119,7 +2245,7 @@ internal extension RenderFrameEngine {
                 into: kept.texture,
                 commandBuffer: commandBuffer,
                 surfaceRenderer: surfaceRenderer,
-                hook: nil,
+                hook: hook,
                 backdropHook: nil,
                 range: nil,
                 defaultUI: true,
@@ -2161,7 +2287,7 @@ internal extension RenderFrameEngine {
                             into: kept.texture,
                             commandBuffer: commandBuffer,
                             surfaceRenderer: surfaceRenderer,
-                            hook: nil,
+                            hook: hook,
                             backdropHook: nil,
                             range: run,
                             defaultUI: true,
@@ -2178,7 +2304,7 @@ internal extension RenderFrameEngine {
                         into: kept.texture,
                         commandBuffer: commandBuffer,
                         surfaceRenderer: surfaceRenderer,
-                        hook: nil,
+                        hook: hook,
                         backdropHook: nil,
                         range: nil,
                         defaultUI: true,
@@ -2249,6 +2375,7 @@ internal extension RenderFrameEngine {
         damage.armed.removeAll(keepingCapacity: true)
         damage.runs = nil
         damage.looped = false
+        damage.slots = .off
         let result = damage.drawn ?? .failure(LoopDamageDecline("not armed"))
         damage.drawn = nil
         if case .failure = result {

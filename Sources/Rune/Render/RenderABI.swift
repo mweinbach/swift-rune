@@ -1131,6 +1131,11 @@ public struct EffectSite {
     public let srgbBlend: Bool
     /// Packed explicit scroll-fade stops (`Globals::flags.zw`), matching `EffectSite::fade_stops`.
     public let fadeStops: SIMD2<Float>
+    /// The scissor Rune set for the slot (`[x, y, width, height]` in this pass's target pixels):
+    /// its clip rectangle, cut to the region the frame redraws. A hook that sets a scissor of its
+    /// own keeps inside this one: on a partial frame (`Compositor.partialFrames`), drawing outside
+    /// it would paint over pixels the frame keeps from the last (`EffectSite::scissor`, `73a372dd6`).
+    public internal(set) var scissor: SIMD4<UInt32> = .zero
     #if canImport(Metal)
     public let pixelFormat: MTLPixelFormat
     public let backdrop: MTLTexture?
