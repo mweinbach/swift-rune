@@ -565,6 +565,7 @@ extension El {
         dst.a11yControls = src.a11yControls
         dst.a11yOwns = src.a11yOwns
         dst.a11yListStart = src.a11yListStart
+        dst.a11yTestId = src.a11yTestId
         dst.a11yRowCount = src.a11yRowCount
         dst.a11yColumnCount = src.a11yColumnCount
         dst.a11yRowIndex = src.a11yRowIndex

@@ -447,6 +447,7 @@ extension Runtime {
         guard let idx = nodeByPath[info.path], flatNodes.indices.contains(idx) else { return }
         let snap = flatNodes[idx]
         let el = snap.el
+        info.testId = el.a11yTestId
 
         // Effective layerOpacity (product down the ancestor chain).
         var effLayerOpacity = el.elLayerOpacity
@@ -542,6 +543,7 @@ extension Runtime {
     ) {
         let el = snap.el
         info.a11yInput = ElementA11yInput(el, edit: editValue, modalMember: modalMember)
+        info.testId = el.a11yTestId
         var effLayerOpacity = el.elLayerOpacity
         var cur = snap.parentIndex
         while let pi = cur, flatNodes.indices.contains(pi) {

@@ -402,7 +402,8 @@ public enum AccessibilityRoleRules {
         let hasCustom = !el.resolvedCustomA11yActions.isEmpty
         return projectedRole(
             el.role,
-            keyed: el.keyId != nil,
+            // A container carrying `El.testId` stays in the tree as a role-less group (320e59160).
+            keyed: el.keyId != nil || el.a11yTestId != nil,
             labelled: AccessibilityNameSource.nonblank(el.a11yLabel) != nil,
             pressable: el.a11yPressable,
             takesFocus: takesFocus,

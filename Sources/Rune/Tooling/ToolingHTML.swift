@@ -270,7 +270,8 @@ public enum ToolingHTML {
         fitHeight: Bool = false,
         document: Bool = false,
         template: String? = nil,
-        sceneName: String? = nil
+        sceneName: String? = nil,
+        testIdAttribute: String? = nil
     ) throws -> (html: String, elementCount: Int, widths: [Float]) {
         var resolvedWidths = widths.isEmpty ? [spec.size.x] : widths
         resolvedWidths.sort()
@@ -304,6 +305,7 @@ public enum ToolingHTML {
         runtime.applyCapturePresets()
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
         runtime.fitHeight = fitHeight
+        runtime.setTestIdAttribute(testIdAttribute)
         if document { runtime.setPageMode(true) }
 
         var taken: [(Float, [ExportNode])] = []
@@ -330,7 +332,8 @@ public enum ToolingHTML {
         fitHeight: Bool = false,
         document: Bool = false,
         templatePath: String? = nil,
-        sceneName: String? = nil
+        sceneName: String? = nil,
+        testIdAttribute: String? = nil
     ) throws -> (elementCount: Int, widths: [Float]) {
         let tpl: String?
         if let templatePath {
@@ -347,7 +350,8 @@ public enum ToolingHTML {
             fitHeight: fitHeight,
             document: document,
             template: tpl,
-            sceneName: sceneName
+            sceneName: sceneName,
+            testIdAttribute: testIdAttribute
         )
         let url = URL(fileURLWithPath: outputPath)
         let dir = url.deletingLastPathComponent()
@@ -1176,6 +1180,10 @@ public extension Runtime {
             } else if let l = nonEmptyLabel, !hasText, tag != "a" {
                 let roleAttr = (roleStr == "image" || roleStr == "img") ? " role=\"img\"" : ""
                 attrs += "\(roleAttr) aria-label=\"\(ToolingHTML.escape(l))\""
+            }
+            // `El.testId` under `App.testIdAttribute` (`runtime/web/export.rs`, 320e59160).
+            if !el.isA11yHidden, let ti = el.a11yTestId {
+                attrs += " \(testIdAttribute)=\"\(ToolingHTML.escape(ti))\""
             }
             if el.isA11yHidden {
                 attrs += " aria-hidden=\"true\""
