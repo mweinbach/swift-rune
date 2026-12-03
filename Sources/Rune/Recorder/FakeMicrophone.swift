@@ -16,6 +16,10 @@ public enum MediaPlaybackGate {
         #elseif canImport(CRuneMedia)
         Player.startPreexistingDesktopPlayers()
         #endif
+        #if os(WASI)
+        // Browser audio clips created before playback was allowed start now (upstream dad596564).
+        WebVideoRegistry.enable(now: Double(RuneExecutionContext.uptimeNanoseconds) / 1_000_000_000.0)
+        #endif
     }
 
     public static func setEnabled(_ enabled: Bool) {
