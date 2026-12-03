@@ -1,0 +1,100 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rune mirror test ids, positioned runs and automation</title>
+<canvas width="300" height="240"></canvas>
+<pre id="result">Running…</pre>
+<script type="module">
+import { mountRuneAccessibility, safeTestIdAttr, resolveAutomation } from '../../Sources/Rune/Resources/Web/rune-web-accessibility.mjs';
+
+const result = document.querySelector('#result');
+const canvas = document.querySelector('canvas');
+function expect(value, message) { if (!value) throw Error(message); }
+try {
+    // `App.testIdAttribute` validation mirrors upstream safeTestIdAttr (320e59160).
+    expect(safeTestIdAttr('data-QA') === 'data-qa', 'Attribute names are lowercased');
+    for (const bad of ['onclick', 'aria-label', 'data-rune-a11y', 'id', 'bad attr', '', undefined]) {
+        expect(safeTestIdAttr(bad) === 'data-testid', `Unsafe attribute ${bad} falls back`);
+    }
+    globalThis.RUNE_AUTOMATION = 'off';
+    expect(!resolveAutomation(true), 'RUNE_AUTOMATION=off overrides the app');
+    globalThis.RUNE_AUTOMATION = '1';
+    expect(resolveAutomation(false), 'RUNE_AUTOMATION=1 overrides the app');
+    delete globalThis.RUNE_AUTOMATION;
+    expect(resolveAutomation(true) && !resolveAutomation(), 'Without the global the option decides');
+
+    const events = [];
+    const send = event => { events.push(event); return true; };
+    const host = mountRuneAccessibility(canvas, send, false, { testIdAttribute: 'data-qa', automation: true });
+    expect(host.automation && host.testIdAttribute === 'data-qa', 'Options reach the mirror');
+    const canvasEvents = [];
+    for (const type of ['pointerdown', 'pointerup', 'pointermove']) canvas.addEventListener(type, e => canvasEvents.push(e.type));
+
+    const pane = { role: 'group', path: 'root/pane', key: 'pane', bounds: [0, 0, 300, 60], testId: 'pane-wrap', children: [
+        { role: 'button', name: 'Open', path: 'root/pane/open', key: 'open', bounds: [10, 10, 80, 24], actions: ['press', 'focus'], testId: 'open-btn' },
+    ] };
+    const option = { role: 'option', name: 'Row 3', path: 'root/opt', key: 'opt', bounds: [0, 70, 120, 20], position: 3, actions: ['press'] };
+    const email = { role: 'textbox', name: 'Email', path: 'root/email', key: 'email', bounds: [0, 100, 150, 24],
+        value: 'a@b.c', actions: ['focus', 'press', 'set-value'], testId: 'email-input' };
+    const pdf = { role: 'text', path: 'root/pdf', key: 'pdf', bounds: [0, 130, 300, 100], runs: [
+        { text: 'Header line\n', rect: [10, 20, 88, 14] },
+        { text: 'docs', rect: [58, 50, 32, 14], href: 'https://example.com/docs', path: 'root/pdf', link: 0, description: 'Open docs' },
+    ] };
+    host.sync({ width: 300, height: 240, root: { role: 'group', path: 'root', key: 'root', bounds: [0, 0, 300, 240],
+        children: [pane, option, email, pdf] } });
+
+    const paneEl = document.querySelector('[data-qa="pane-wrap"]');
+    expect(paneEl && paneEl.getAttribute('role') === 'presentation', 'A test-id container stays a role-less div');
+    const open = document.querySelector('[data-qa="open-btn"]');
+    expect(open?.localName === 'button' && open.getAttribute('role') === 'button', 'Controls carry the configured attribute');
+    expect(!document.querySelector('[data-testid]'), 'The default attribute is not used when configured');
+    const opt = document.querySelector('[role=option]');
+    expect(opt.getAttribute('aria-posinset') === '3' && opt.getAttribute('aria-setsize') === '-1',
+        'A position without a total is aria-setsize=-1 (42b15002b)');
+
+    const runs = document.querySelectorAll('[data-rune-target="root/pdf"] > span, [data-rune-target="root/pdf"] > a');
+    expect(runs.length === 2, 'Positioned runs render one element per line or link');
+    expect(runs[0].textContent === 'Header line\n' && runs[0].style.left === '10px' && runs[0].style.top === '20px',
+        'Positioned lines sit at their scaled boxes');
+    const link = runs[1];
+    expect(link.localName === 'a' && link.getAttribute('href') === 'https://example.com/docs' &&
+        link.getAttribute('aria-description') === 'Open docs', 'Link runs are real anchors');
+    link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(events.at(-1).key === 'root/pdf#link-0' && events.at(-1).action === 'press', 'Link runs press their TextLink');
+
+    // Automation: controls take the pointer and forward it to the canvas exactly once.
+    expect(open.style.pointerEvents === 'auto', 'Automation makes enabled controls pointer-actionable');
+    const before = events.length;
+    const rect = open.getBoundingClientRect();
+    const at = { bubbles: true, cancelable: true, clientX: rect.left + 5, clientY: rect.top + 5, pointerId: 1, button: 0, buttons: 1 };
+    open.dispatchEvent(new PointerEvent('pointerdown', at));
+    open.dispatchEvent(new PointerEvent('pointerup', { ...at, buttons: 0 }));
+    open.dispatchEvent(new MouseEvent('click', at));
+    expect(canvasEvents.includes('pointerdown') && canvasEvents.includes('pointerup'), 'Pointer reaches the canvas pipeline');
+    expect(events.length === before, 'A forwarded click does not also send a press action');
+
+    // fill(): direct value replacement on the mounted mirror input.
+    const input = document.querySelector('[data-qa="email-input"]');
+    expect(input?.localName === 'input' && input.value === 'a@b.c', 'Fields mirror as value-synced inputs');
+    input.value = 'new@b.c';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(events.at(-1).action === 'set-value' && events.at(-1).text === 'new@b.c' && events.at(-1).key === 'root/email',
+        'Automation input replaces the field value');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', bubbles: true, cancelable: true }));
+    expect(events.at(-1).action === 'set-value', 'Printable keys stay in the mirror control');
+
+    // A non-automation mirror moves the field's selector onto the attached editor (fti).
+    const plain = mountRuneAccessibility(canvas, () => true);
+    plain.sync({ width: 300, height: 240, root: { role: 'group', path: 'r', key: 'r', bounds: [0, 0, 300, 240],
+        children: [{ ...email, path: 'r/email', testId: 'email-input', children: undefined }] } });
+    const editor = document.createElement('textarea');
+    plain.attachEditor(editor, 'r/email');
+    expect(editor.getAttribute('data-testid') === 'email-input', 'The editor proxy carries the field test id');
+    expect(plain.root.querySelectorAll('[data-testid="email-input"]').length === 1, 'The selector is never duplicated');
+    plain.attachEditor(null, null);
+    plain.dispose();
+    host.dispose();
+    result.textContent = 'PASS test ids, unknown set size, positioned runs, automation forwarding and value replacement';
+} catch (error) {
+    result.textContent = 'FAIL ' + error.message;
+}
+</script>

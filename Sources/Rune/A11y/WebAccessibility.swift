@@ -289,13 +289,52 @@ private struct WebAccessibilityPatchNode {
     let semantic: AccessibilityNode
     let path: String
     let bounds: SIMD4<Float>
+    var runs: [WebA11yRun]? = nil
 
     func write(to writer: inout WebAccessibilityJSONWriter) throws(WebAccessibilityJSONError) {
         writer.beginObject()
         writer.writeFieldKey(.bounds)
         try writer.writeBounds(bounds)
         try AccessibilityDump.writeShallow(semantic, isRoot: false, forBrowser: true, syntheticPath: path, to: &writer)
+        if let runs { try writer.writeRuns(runs) }
         writer.endObject()
+    }
+}
+
+extension WebAccessibilityJSONWriter {
+    /// `"runs":[{"text","rect"?,"href"?,"path"?,"link"?,"description"?}]` for `positionedText` (4713dca96).
+    fileprivate mutating func writeRuns(_ runs: [WebA11yRun]) throws(WebAccessibilityJSONError) {
+        writeASCIIKey("runs")
+        bytes.append(0x5B)
+        for i in runs.indices {
+            if i > 0 { bytes.append(0x2C) }
+            let run = runs[i]
+            bytes.append(0x7B)
+            bytes.append(contentsOf: Array("\"text\":".utf8))
+            writeString(run.text)
+            if let rect = run.rect, rect.count == 4 {
+                bytes.append(contentsOf: Array(",\"rect\":".utf8))
+                try writeBounds(SIMD4(rect[0], rect[1], rect[2], rect[3]))
+            }
+            if let href = run.href {
+                bytes.append(contentsOf: Array(",\"href\":".utf8))
+                writeString(href)
+            }
+            if let path = run.path {
+                bytes.append(contentsOf: Array(",\"path\":".utf8))
+                writeString(path)
+            }
+            if let link = run.link {
+                bytes.append(contentsOf: Array(",\"link\":".utf8))
+                writeInt(link)
+            }
+            if let description = run.description {
+                bytes.append(contentsOf: Array(",\"description\":".utf8))
+                writeString(description)
+            }
+            bytes.append(0x7D)
+        }
+        bytes.append(0x5D)
     }
 }
 
@@ -395,6 +434,7 @@ final class WebAccessibilityProjection {
         var semantic: AccessibilityNode
         var bounds: SIMD4<Float>
         var children: [String]
+        var runs: [WebA11yRun]?
         var geometryRange: Range<Int> = 0..<0
         var visited: UInt64
 
@@ -442,6 +482,11 @@ final class WebAccessibilityProjection {
     private var spokenCount: UInt32?
     private var patches = false
     private var flushDemanded = false
+    /// `positionedText` runs by runtime path, and the digest of their drawn sizes and scales
+    /// (`sync.rs::positioned_digest`): zero-commit `liveScale` zoom still refreshes the mirror.
+    private var positionedRuns: [String: [WebA11yRun]] = [:]
+    private var positionedDigest: Int = 0
+    private var legacyRuns: [String: [WebA11yRun]] = [:]
 
     func enablePatches() {
         patches = true
@@ -471,6 +516,51 @@ final class WebAccessibilityProjection {
         entry.handler(&runtime.state, &tx)
         runtime.applyTx(tx, at: now)
         runtime.dirtyCommit(at: now, why: CommitWhy.input)
+        return true
+    }
+
+    /// Routes a mirrored inline link (`<path>#link-<k>`): document anchors, then `positionedText`
+    /// link runs (`a11y_link`, upstream 4713dca96). `nil` when `path` names no mirrored link.
+    @MainActor
+    static func performLinkAction<State>(
+        _ path: String,
+        action: AccessibilityAction,
+        in runtime: Runtime<State>,
+        at now: Double
+    ) -> Bool? {
+        if let handled = WebAccessibilityDocument(runtime)?.performLinkAction(path, action: action, at: now) {
+            return handled
+        }
+        guard runtime.nodeByPath[path] == nil, let marker = path.range(of: "#link-", options: .backwards),
+              let k = Int(path[marker.upperBound...]), let index = runtime.nodeByPath[String(path[..<marker.lowerBound])]
+        else { return nil }
+        let model = runtime.flatNodes[index]
+        let el = model.el
+        guard let pt = el._cold?.positionedTextPayload, !pt.isEmpty else { return nil }
+        guard el.textLinks.indices.contains(k), !el.isSecure, runtime.a11yAllowed(index), !el.a11yDisabled,
+              !model.effectiveInert else { return false }
+        var ancestor: Int? = index
+        while let i = ancestor {
+            let n = runtime.flatNodes[i]
+            if n.el.isA11yHidden || n.el.opacity <= 0.01 { return false }
+            ancestor = n.parentIndex
+        }
+        let link = el.textLinks[k]
+        guard !WebA11yPositionedRuns.slice(pt.text, link.byteRange).isEmpty else { return false }
+        switch action {
+        case .focus where el.focusable && runtime.canFocusIndex(index):
+            runtime.setFocus(path: model.path, keyboard: true, at: now)
+            runtime.focusedLinkIndex = k
+            runtime.focusedKey = link.id
+            runtime.dirtyCommit(at: now)
+        case .press:
+            guard let onLink = el.handlers.onLink else { return false }
+            var tx = runtime.makeTx(at: now)
+            onLink(&runtime.state, link.id, &tx)
+            runtime.applyTx(tx, at: now)
+            runtime.dirtyCommit(at: now, why: CommitWhy.input)
+        default: return false
+        }
         return true
     }
 
@@ -525,6 +615,8 @@ final class WebAccessibilityProjection {
         let rootDir: String = (runtime.flatNodes.first?.flow == .rtl) ? "rtl" : "ltr"
         let rootLang: String? = runtime.systemLanguages().first.flatMap { $0.isEmpty ? nil : $0 }
         let reset = lastCommit == nil || viewport != size || documentMode != (doc != nil) || lastZoom != zoom
+        let positioned = Self.positionedText(runtime, zoom: zoom)
+        let positionedChanged = positioned.digest != positionedDigest
         let commit = runtime.commitCount
         let live = runtime.accessibilityLiveRevision
         let focused = runtime.focusedPath
@@ -535,7 +627,7 @@ final class WebAccessibilityProjection {
         let follow = animating != moving || (animating && (now < lastBuild || now - lastBuild >= 0.1))
         let rootMetaChanged = lastRootDir != rootDir || lastRootLang != rootLang
         let changed = reset || lastCommit != commit || lastLive != live || lastFocus != focused || lastLink != link ||
-            lastScroll != runtime.scrollOffsets || follow || rootMetaChanged
+            lastScroll != runtime.scrollOffsets || follow || rootMetaChanged || positionedChanged
         let spoken = runtime.a11yAnnouncement
         var packet: [String: Any] = [:]
         var patch = WebAccessibilityPatch()
@@ -548,10 +640,11 @@ final class WebAccessibilityProjection {
             spokenCount = spoken.count
             return try? JSONSerialization.data(withJSONObject: packet)
         }
-        let geometryOnly = patches && !reset && !rootMetaChanged && lastCommit == commit && lastLive == live &&
+        let geometryOnly = patches && !reset && !rootMetaChanged && !positionedChanged && lastCommit == commit && lastLive == live &&
             lastFocus == focused && lastLink == link && doc == nil && canUpdateGeometry &&
             flatCount == runtime.flatNodes.count && geometryDelta(runtime, zoom: zoom, patch: &patch)
         if !geometryOnly {
+            positionedRuns = positioned.runs
             deferred.removeAll(keepingCapacity: true)
             let reuse = patches && !reset && doc == nil && lastFocus == focused && lastLink == link &&
                 uniqueMirrorPaths && !geometry.isEmpty && !runtime.virtualLists.isEmpty && runtime.linkBoxesByPath.isEmpty &&
@@ -580,19 +673,21 @@ final class WebAccessibilityProjection {
                 root = runtime.accessibilitySnapshot()
             }
             doc?.project(&root)
+            if !positionedRuns.isEmpty { Self.stripPositionedRuns(&root, runs: positionedRuns) }
             Self.sanitizeSecureSubtree(&root)
             if abs(zoom - 1.0) > 1e-4 {
                 Self.scaleSubtree(&root, by: zoom)
             }
             lastWebRead = runtime.accessibilityProjectionCache?.completedRead
             if !patches {
-                if reset || root != legacyPrevious || !packet.isEmpty || rootMetaChanged {
-                    packet["root"] = AccessibilityDump.dictionary(from: root, isRoot: true, forBrowser: true)
+                if reset || root != legacyPrevious || !packet.isEmpty || rootMetaChanged || positioned.runs != legacyRuns {
+                    packet["root"] = rootDictionary(root)
                 }
                 legacyPrevious = root
+                legacyRuns = positioned.runs
             } else if reset || rootPath != path {
                 delta(root, runtime: runtime, zoom: zoom, replace: true, patch: &patch)
-                packet["root"] = AccessibilityDump.dictionary(from: root, isRoot: true, forBrowser: true)
+                packet["root"] = rootDictionary(root)
             } else {
                 delta(root, runtime: runtime, zoom: zoom, replace: false, patch: &patch)
             }
@@ -618,6 +713,7 @@ final class WebAccessibilityProjection {
         lastFocus = focused
         lastLink = link
         lastScroll = runtime.scrollOffsets
+        positionedDigest = positioned.digest
         moving = animating
         lastBuild = now
         spokenCount = spoken.count
@@ -629,6 +725,73 @@ final class WebAccessibilityProjection {
             lastCommit = nil
             return nil
         }
+    }
+
+    /// The DOM mirror places `positionedText` lines itself (`runs`), so native AccessKit-style
+    /// text-run children and the duplicate whole-text label never reach the browser.
+    private static func stripPositionedRuns(_ node: inout AccessibilityNode, runs: [String: [WebA11yRun]]) {
+        if let path = node.runtimePath, runs[path] != nil {
+            node.children.removeAll()
+            node.label = nil
+            node.value = nil
+            return
+        }
+        for i in node.children.indices { stripPositionedRuns(&node.children[i], runs: runs) }
+    }
+
+    /// Full-snapshot dictionary with `positionedText` runs attached by path.
+    private func rootDictionary(_ root: AccessibilityNode) -> [String: Any] {
+        var dict = AccessibilityDump.dictionary(from: root, isRoot: true, forBrowser: true)
+        guard !positionedRuns.isEmpty else { return dict }
+        func attach(_ node: inout [String: Any]) {
+            if let path = node["path"] as? String, let runs = positionedRuns[path] {
+                node["runs"] = WebA11yPositionedRuns.json(runs)
+            }
+            if var children = node["children"] as? [[String: Any]] {
+                for i in children.indices { attach(&children[i]) }
+                node["children"] = children
+            }
+        }
+        attach(&dict)
+        return dict
+    }
+
+    /// Mirror runs for every visible, non-secure `positionedText` (`tree.rs` positioned branch):
+    /// a view box scales source coordinates to the drawn box, otherwise drawn scale times zoom.
+    static func positionedText<State>(_ runtime: Runtime<State>, zoom: Float) -> (runs: [String: [WebA11yRun]], digest: Int) {
+        var runs: [String: [WebA11yRun]] = [:]
+        var hasher: Hasher? = nil
+        let presented = runtime.presentedRectByPath
+        for model in runtime.flatNodes {
+            guard let pt = model.el._cold?.positionedTextPayload, !pt.isEmpty else { continue }
+            let el = model.el
+            if el.isSecure || el.isA11yHidden { continue }
+            let path = model.path
+            let z = runtime.presentedScales[path] ?? Vec2(1, 1)
+            let frame = presented[path] ?? model.targetRect
+            let pad = el.layout.padding
+            let w = max(0, frame.width - (pad.left + pad.right) * z.x) * zoom
+            let h = max(0, frame.height - (pad.top + pad.bottom) * z.y) * zoom
+            let scale: [Float] = pt.viewBox != nil
+                ? pt.scaleFor(contentW: w, contentH: h)
+                : [z.x * zoom, z.y * zoom]
+            var list = WebA11yPositionedRuns.runs(path: path, text: pt, links: el.textLinks, scale: scale)
+            if pad.left != 0 || pad.top != 0 {
+                let dx = pad.left * z.x * zoom, dy = pad.top * z.y * zoom
+                for i in list.indices {
+                    guard let r = list[i].rect else { continue }
+                    list[i].rect = [((r[0] + dx) * 10).rounded() / 10, ((r[1] + dy) * 10).rounded() / 10, r[2], r[3]]
+                }
+            }
+            if hasher == nil { hasher = Hasher() }
+            hasher?.combine(path)
+            hasher?.combine(pt.id)
+            hasher?.combine(scale)
+            hasher?.combine(w)
+            hasher?.combine(h)
+            if !list.isEmpty { runs[path] = list }
+        }
+        return (runs, hasher?.finalize() ?? 0)
     }
 
     private static func scaleSubtree(_ node: inout AccessibilityNode, by zoom: Float) {
@@ -691,7 +854,7 @@ final class WebAccessibilityProjection {
                     entry.semantic.scrollX = offset.x
                     entry.semantic.scrollY = offset.y
                     entry.semantic.scrollYMax = maximum
-                    nodes.append(WebAccessibilityPatchNode(semantic: entry.semantic, path: path, bounds: local))
+                    nodes.append(WebAccessibilityPatchNode(semantic: entry.semantic, path: path, bounds: local, runs: entry.runs))
                     continue
                 }
             }
@@ -780,6 +943,7 @@ final class WebAccessibilityProjection {
             shallow.children = []
             shallow.frame = .zero
             let prior = entries[path]
+            let runs = node.runtimePath.flatMap { positionedRuns[$0] }
             let previousChildren = prior?.children ?? []
             // Most children keep their position when virtual rows cross the viewport.
             // Only allocate a replacement order after seeing the first different path.
@@ -801,9 +965,10 @@ final class WebAccessibilityProjection {
             if let prior {
                 entry = prior
                 prior.visited = generation
-                if prior.semantic != shallow {
+                if prior.semantic != shallow || prior.runs != runs {
                     prior.semantic = shallow
-                    if !replace { nodes.append(WebAccessibilityPatchNode(semantic: shallow, path: path, bounds: local)) }
+                    prior.runs = runs
+                    if !replace { nodes.append(WebAccessibilityPatchNode(semantic: shallow, path: path, bounds: local, runs: runs)) }
                 } else if !replace && prior.bounds != local {
                     bounds[path] = local
                 }
@@ -815,9 +980,10 @@ final class WebAccessibilityProjection {
             } else {
                 let order = changedChildren ?? []
                 entry = Entry(shallow, bounds: local, children: order, visited: generation)
+                entry.runs = runs
                 entries[path] = entry
                 if !replace {
-                    nodes.append(WebAccessibilityPatchNode(semantic: shallow, path: path, bounds: local))
+                    nodes.append(WebAccessibilityPatchNode(semantic: shallow, path: path, bounds: local, runs: runs))
                     if !order.isEmpty { children[path] = order }
                 }
             }
@@ -1018,16 +1184,21 @@ public struct WebA11yRun: Sendable, Equatable, Hashable {
     public var path: String?
     public var link: Int?
     public var description: String?
+    /// Optional `[x, y, w, h]` box in CSS pixels relative to the parent item's content origin
+    /// (set for `positionedText` lines and inline links, upstream 4713dca96).
+    public var rect: [Float]?
 
-    public init(text: String, href: String? = nil, path: String? = nil, link: Int? = nil, description: String? = nil) {
+    public init(text: String, href: String? = nil, path: String? = nil, link: Int? = nil, description: String? = nil,
+                rect: [Float]? = nil) {
         self.text = text
         self.href = href
         self.path = path
         self.link = link
         self.description = description
+        self.rect = rect
     }
 
-    public var isPlain: Bool { href == nil && path == nil && link == nil }
+    public var isPlain: Bool { href == nil && path == nil && link == nil && rect == nil }
 }
 
 /// Flat semantic mirror item keyed by `"{tag}:{path}"` (with `\u{001F}{customAction}` suffix when present).
@@ -1051,7 +1222,9 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
     public var pressed: String? = nil
     public var selected: Bool? = nil
     public var checked: String? = nil
-    public var setPosition: (Int, Int)? = nil
+    /// 1-based `(position, size)`; a `nil` size (unknown virtual total, upstream 42b15002b)
+    /// serializes as `-1` (`aria-setsize="-1"`).
+    public var setPosition: (Int, Int?)? = nil
     public var live: String? = nil
     public var range: [Double]? = nil
     public var valueText: String = ""
@@ -1061,6 +1234,10 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
     public var aria = WebA11yMirrorAria()
     public var dir: String? = nil
     public var customAction: String? = nil
+    /// Test selector identifier (`El.testId`, upstream 320e59160).
+    public var testId: String? = nil
+    /// Secure password textbox marker (`sec: true` in web automation mode; value stays empty).
+    public var secure: Bool = false
 
     public init(kind: String, path: String, rect: [Float]) {
         self.kind = kind
@@ -1070,11 +1247,11 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
 
     public var htmlTag: String {
         switch kind {
-        case "group": return tag ?? "div"
+        case "group", "textbox": return tag ?? "div"
         case "heading": return "h\(level ?? 2)"
         case "button": return "button"
         case "link": return "a"
-        case "image", "progressbar", "scroll_x", "textbox": return "div"
+        case "image", "progressbar", "scroll_x": return "div"
         default: return "p"
         }
     }
@@ -1097,6 +1274,7 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
             && lhs.live == rhs.live && lhs.range == rhs.range && lhs.valueText == rhs.valueText
             && lhs.disabled == rhs.disabled && lhs.busy == rhs.busy && lhs.scroll == rhs.scroll
             && lhs.aria == rhs.aria && lhs.dir == rhs.dir && lhs.customAction == rhs.customAction
+            && lhs.testId == rhs.testId && lhs.secure == rhs.secure
     }
 }
 
@@ -1206,7 +1384,7 @@ public struct WebA11yPatchState: Sendable {
         if let pr = item.pressed { obj["pr"] = pr }
         if let se = item.selected { obj["se"] = se }
         if let c = item.checked { obj["c"] = c }
-        if let n = item.setPosition { obj["n"] = [n.0, n.1] }
+        if let n = item.setPosition { obj["n"] = [n.0, n.1 ?? -1] }
         if let lv = item.live { obj["lv"] = lv }
         if let rg = item.range { obj["rg"] = rg }
         if !item.valueText.isEmpty { obj["vt"] = item.valueText }
@@ -1238,6 +1416,8 @@ public struct WebA11yPatchState: Sendable {
         if let st = item.aria.listStart { obj["st"] = st }
         if let dir = item.dir { obj["dir"] = dir }
         if let ca = item.customAction { obj["ca"] = ca }
+        if let ti = item.testId { obj["ti"] = ti }
+        if item.secure { obj["sec"] = true }
         if !item.runs.isEmpty {
             obj["u"] = item.runs.map { r -> [String: Any] in
                 var ro: [String: Any] = ["t": r.text]
@@ -1245,6 +1425,7 @@ public struct WebA11yPatchState: Sendable {
                 if let p = r.path { ro["p"] = p }
                 if let i = r.link { ro["i"] = i }
                 if let d = r.description { ro["d"] = d }
+                if let rect = r.rect { ro["r"] = rect }
                 return ro
             }
         }
