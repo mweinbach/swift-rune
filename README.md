@@ -38,7 +38,7 @@ let package = Package(
         .visionOS(.v1),
     ],
     dependencies: [
-        .package(url: "https://github.com/mweinbach/swift-rune.git", from: "0.1.0"),
+        .package(url: "https://github.com/mweinbach/swift-rune.git", from: "0.2.0"),
         // Or track the latest commits on main:
         // .package(url: "https://github.com/mweinbach/swift-rune.git", branch: "main"),
     ],

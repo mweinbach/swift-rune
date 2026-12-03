@@ -31,7 +31,7 @@ let package = Package(
         .visionOS(.v1),
     ],
     dependencies: [
-        .package(url: "https://github.com/mweinbach/swift-rune.git", from: "0.1.0"),
+        .package(url: "https://github.com/mweinbach/swift-rune.git", from: "0.2.0"),
         // Or track main directly:
         // .package(url: "https://github.com/mweinbach/swift-rune.git", branch: "main"),
     ],
@@ -61,7 +61,7 @@ By default, `swift-rune` enables the `DesktopMedia` package trait for audio/vide
 ```swift
 .package(
     url: "https://github.com/mweinbach/swift-rune.git",
-    from: "0.1.0",
+    from: "0.2.0",
     traits: []
 )
 ```
