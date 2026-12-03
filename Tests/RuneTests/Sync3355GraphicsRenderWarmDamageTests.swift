@@ -171,7 +171,7 @@ final class Sync3355GraphicsRenderWarmDamageTests: XCTestCase {
         XCTAssertNil(plan(d, f2, pending), "a glyph refill under unchanged rasterization")
         var dirty = resets
         dirty.atlas_dirty_rows = 1
-        XCTAssertNil(plan(d, f2, resets))
+        XCTAssertEqual(plan(d, f2, resets), [[0, 0, 1, 1]], "the refilled frame is the new baseline")
         XCTAssertNil(plan(d, f2, dirty), "unchanged instances over dirty atlas rows")
         XCTAssertNotNil(plan(d, f1, resets))
 

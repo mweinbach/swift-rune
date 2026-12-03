@@ -11353,7 +11353,7 @@ public final class Runtime<State> {
         let steps = inh.snap.steps || el.motionSnapsEnabled
         // `El.paintContainedSelf` and paint-only whole-pixel offset snapping (`build.rs`,
         // upstream `98a4aa3a1` / `798ef62cd` / `e598e8f9b`).
-        let isFlightNode = flyingRootIds.contains(p.id)
+        let isFlightNode = input.flightCover != nil
         let offAnim = scene.store.isAnimating(p.id, Props.OFFSET)
         let nodeRigid = paintNodeRigid(
             el: el, snap: &boxSnap,

@@ -326,7 +326,7 @@ final class Sync3355GraphicsPaintSnapTests: XCTestCase {
         let inner = Color(r: 0, g: 0, b: 1, a: 1)
         func make(_ contained: Bool) -> Runtime<Void> {
             Runtime<Void>(state: (), viewport: Vec2(200, 120), pixelScale: 1.25, view: { _, _ in
-                var p = el().absolute(x: 10, y: 8).size(80, 60).bg(panel).padding(3.6)
+                var p: El<Void> = el().absolute(x: 10, y: 8).size(80, 60).bg(panel).p(3.6)
                     .child(el().size(20, 20).bg(inner))
                 if contained { p = p.paintContainedSelf() }
                 return el().size(200, 120).child(p)

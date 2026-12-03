@@ -71,6 +71,9 @@ extension Runtime {
         offsetAnimating: Bool,
         scale: Float
     ) -> PixelSnap.NodeRigid {
+        // A static `El.offset` the scene holds no track for yet still lands where its track would
+        // (`prop::OFFSET` carries every `El::offset` upstream).
+        let offsetNow = offsetNow ?? (el.offset != .zero ? el.offset : nil)
         // Nothing above or here snaps rigidly: the common case pays nothing more.
         if snap.offsetSnap == .zero, snap.offsetSnapNow == nil, snap.selfOrigin == .zero, snap.selfDelta == .zero,
            offsetNow == nil || offsetNow == .zero, !el.paintContainsSelf {
