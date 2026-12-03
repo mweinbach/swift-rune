@@ -202,6 +202,29 @@ extension TableState {
 
 // MARK: - Horizontal Column Windowing & Frozen Columns (`containers/table/window.rs`)
 
+/// Horizontal step in points for Left/Right keys on a `scrollWide` table, matching Rune's
+/// `scroller_key` `LINE` constant and Blink's `kPixelsPerLineStep` (`window.rs::HORIZONTAL_KEY_STEP`).
+internal let tableHorizontalKeyStep: Float = 40.0
+
+/// Live `(offsetX, maxX)` of a wide table's viewport from `chainScrollOffset`, shared across
+/// `TableState` copies like upstream's `Rc<Cell<(f32, f32)>>` and never read by `build`.
+internal final class ColumnLiveX: @unchecked Sendable {
+    private let lock = NSLock()
+    private var offset: Float = 0.0
+    private var maxX: Float = 0.0
+
+    func get() -> (offset: Float, max: Float) {
+        lock.lock(); defer { lock.unlock() }
+        return (offset, maxX)
+    }
+
+    func set(offset: Float, max: Float) {
+        lock.lock(); defer { lock.unlock() }
+        self.offset = offset
+        self.maxX = max
+    }
+}
+
 /// Horizontal column windowing state owned by `TableState` (`table::window::ColumnWindow`).
 internal struct ColumnWindow: Sendable, Equatable {
     /// Assumed viewport width before `viewport` has laid out on frame 0.
@@ -214,11 +237,54 @@ internal struct ColumnWindow: Sendable, Equatable {
     static let edgeRatio: Float = 0.5
 
     var viewportX: Float = 0.0
+    /// Viewport width in window points (updated from `viewport`'s `onLayoutTx`). Never read by `build`.
+    var viewportW: Float = 0.0
+    /// Live `(offsetX, maxX)` from `viewport`'s scroll offset, updated without view rebuilds.
+    let liveX = ColumnLiveX()
     var anchorX: Float = 0.0
     var focusedColumn: String? = nil
 
-    mutating func setViewportX(_ x: Float) {
+    static func == (a: ColumnWindow, b: ColumnWindow) -> Bool {
+        a.viewportX == b.viewportX && a.viewportW == b.viewportW && a.anchorX == b.anchorX
+            && a.focusedColumn == b.focusedColumn
+    }
+
+    mutating func setViewportBounds(x: Float, width: Float) {
         viewportX = x
+        viewportW = width
+    }
+
+    /// Scrolls a `scrollWide` viewport horizontally on plain Left/Right when its columns exceed
+    /// the viewport, respecting RTL direction. Returns `false` when the key is not a plain
+    /// horizontal arrow or when the table does not overflow horizontally
+    /// (`ColumnWindow::step_horizontal_key`, upstream `21eaf61c6`).
+    func stepHorizontalKey(_ ev: KeyEvent, viewportPath: String, totalWidth: Float, tx: inout Tx) -> Bool {
+        guard ev.key == .arrowLeft || ev.key == .arrowRight,
+              !ev.mods.shift, !ev.mods.cmd, !ev.mods.alt, !ev.mods.ctrl else {
+            return false
+        }
+        let (curX, liveMax) = liveX.get()
+        let maxX = liveMax > 0.0 ? liveMax : max(totalWidth - viewportW, 0.0)
+        if maxX <= 0.5 {
+            return false
+        }
+        let forward: Bool = switch tx.keyDirection() {
+        case .rtl: ev.key == .arrowLeft
+        case .ltr, .auto: ev.key == .arrowRight
+        }
+        let next = forward
+            ? min(curX + tableHorizontalKeyStep, maxX)
+            : max(curX - tableHorizontalKeyStep, 0.0)
+        liveX.set(offset: next, max: maxX)
+        tx.scrollToX(viewportPath, next)
+        // Upstream also calls `tx.live_only()` here so the key never rebuilds the view. Swift's
+        // `Runtime.applyTx` (Runtime.swift, `if tx.liveOnlyRequested { … }` after
+        // `hasCommitRequests`) queues a live-only `scrollToX` into `pendingScrollOffsets` without
+        // committing whenever virtual lists are mounted (the table's rows always are), so the
+        // offset would not land until some later commit.
+        // TODO(sync 21eaf61c6): restore `tx.liveOnly()` once the core runtime applies or commits
+        // live-only scroll-offset requests with virtual lists mounted.
+        return true
     }
 
     mutating func setFocusedColumn(
@@ -544,6 +610,8 @@ internal struct TableRowSpec {
     let bg: Color
     let zebra: Bool
     let cursorOutline: Bool
+    let selectableCells: Bool
+    let selection: Color
     let focus: Color
     let hoverMotion: (Anim<Float>, Anim<Float>)?
 }
@@ -569,7 +637,9 @@ internal enum TableRender {
         _ c: TableCol,
         widthSpec: TableColumnWidth,
         cell: TableCell<State>,
-        style: TableStyle
+        style: TableStyle,
+        selectable: Bool = false,
+        selection: Color = .transparent
     ) -> El<State> {
         let inner: El<State>
         switch cell.content {
@@ -581,13 +651,14 @@ internal enum TableRender {
             case .center: .center
             case .end: .trailing
             }
-            inner = text(t)
+            let e: El<State> = text(t)
                 .font(font.aligned(textAlign))
                 .color(color)
                 .truncate()
                 .shrink(1.0)
                 .minW(0.0)
                 .helpWhenTruncated(t)
+            inner = selectable ? e.selectable(true).selectionColor(selection) : e
         case .element(let e):
             inner = e
         }
@@ -656,7 +727,14 @@ internal enum TableRender {
                 r = r.child(ColumnWindowMath.spacerEl(key: key, width: width))
             case .col(let j, let stickyLeft, let frozenLast, let inBaseWindow):
                 let c = spec.cols[j]
-                var el = buildCellEl(c, widthSpec: spec.sizes[j], cell: cell(c.id), style: style)
+                var el = buildCellEl(
+                    c,
+                    widthSpec: spec.sizes[j],
+                    cell: cell(c.id),
+                    style: style,
+                    selectable: spec.selectableCells,
+                    selection: spec.selection
+                )
                     .key(c.id, byteExact: true)
                 if spec.plan.gridCoords {
                     el = el.columnIndex(j + 1)
@@ -746,7 +824,7 @@ internal enum TableRender {
                     colDef.applyWidth(
                         row()
                             .role(.columnHeader)
-                            .label(colDef.title)
+                            .label(colDef.accessibleLabel)
                             .hFull()
                             .px(style.cellPad)
                             .itemsCenter(),
@@ -885,7 +963,7 @@ internal enum TableRender {
             .key("\(colId)-resize", byteExact: true)
             .role(.splitter)
             .cursor(.resizeColumn)
-            .label("Resize \(c.title)")
+            .label("Resize \(c.accessibleLabel)")
             .pin(top: 6.0, right: -4.0, bottom: 6.0)
             .w(9.0)
             .justifyCenter()
