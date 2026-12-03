@@ -10,6 +10,7 @@
 // preserves partial damage rects, and skips flat holds via `SVGIconAnimState.waitingUntil`.
 
 import Foundation
+import RuneMotion
 #if os(Android)
 import Android
 #endif
@@ -69,6 +70,23 @@ public struct AnimatedIconQuad: Equatable, Sendable {
     }
 }
 
+/// Playback sampling inputs for `SVGAnimatedIcons.frameQuad` / `TextSystem.animatedIconQuad`
+/// (`icon/anim/mod.rs` `PlaybackInput`, upstream 2ba27b264).
+public struct IconPlaybackInput: Sendable, Equatable {
+    public var playback: AnimPlayback
+    public var clock: PlaybackClock
+    public var reducedMotion: Bool
+
+    public init(playback: AnimPlayback, clock: PlaybackClock = PlaybackClock(), reducedMotion: Bool = false) {
+        self.playback = playback
+        self.clock = clock
+        self.reducedMotion = reducedMotion
+    }
+
+    /// Default automatic SMIL playback (`PlaybackInput::auto`).
+    public static let auto = IconPlaybackInput(playback: .auto)
+}
+
 /// Result of rendering an icon's static `t = 0` resting frame when SMIL tags are present.
 internal enum SVGIconRestCoverage: Sendable {
     /// Compiled animated SVG rendered at `t = 0.0`.
@@ -84,10 +102,10 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
     static let maxCachedPlans: Int = 256
     /// CPU byte budget for cached last-frame coverage buffers (`lastCov`) before frame-boundary eviction.
     static let coverageBudget: Int = 2 * 1024 * 1024
-    /// Maximum cadence for animated monochrome SVG icons (matches Rune's `Cycle` spinner at 30 Hz).
+    /// Default maximum cadence for animated monochrome SVG icons (`AnimRate.iconDefault`, 30 Hz).
     /// Combined with next-pixel-change probing so wakes fire only when quantized coverage bytes differ.
-    static let iconAnimStep: Double = 1.0 / 30.0
-    /// Maximum forward probes per frame when scanning for the next quantized pixel change (12 × 33.3 ms = 0.4 s).
+    static let iconAnimStep: Double = AnimRate.iconDefault.stepSecs ?? (1.0 / 30.0)
+    /// Maximum forward probes per frame when scanning for the next quantized pixel change.
     static let maxPixelProbes: Int = 12
 
     /// User-space composed transform safety bound (enforced inside `parseTransformBounded` and
@@ -101,7 +119,11 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
     private struct SlotKey: Hashable {
         var icon: SVGIcon
         var pxPacked: UInt32
-        /// `0` for indefinite lockstep icons (shared across all instances); node id for finite icons.
+        /// Canonical `AnimRate.fps` bit pattern so instances with distinct rates never alias
+        /// (upstream d2a6e65a9).
+        var rateBits: UInt32
+        /// `0` for default lockstep indefinite icons (shared across instances); per-instance id
+        /// for finite or application-controlled playback icons.
         var scope: UInt64
     }
 
@@ -116,6 +138,8 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         var lastT: Double
         var lastSampleT: Double
         var lastState: SVGIconAnimState
+        var lastHoldEnd: Bool = false
+        var lastPlayback: AnimPlayback = .auto
         var used: Bool
 
         subscript(slot index: Int) -> GlyphAtlas.BorderedSlot? {
@@ -135,13 +159,16 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         }
 
         @inline(__always)
-        func canReuse(t: Double, sampleT: Double) -> Bool {
-            let sameTS = abs(lastSampleT - sampleT) <= 1e-9
+        func canReuse(t: Double, sampleT: Double, playback: AnimPlayback, holdEnd: Bool) -> Bool {
+            if lastPlayback != playback || lastHoldEnd != holdEnd {
+                return false
+            }
+            let sameTS = abs(lastSampleT - sampleT) <= 1e-9 && abs(lastT - t) <= 1e-9
             let stillWaiting: Bool
-            if sampleT >= lastSampleT && t >= lastT {
+            if t >= lastT {
                 switch lastState {
                 case .finished:
-                    stillWaiting = true
+                    stillWaiting = playback.isAuto || abs(lastSampleT - sampleT) <= 1e-9
                 case .waitingUntil(let wake):
                     stillWaiting = t + 1e-6 < wake
                 case .moving:
@@ -166,6 +193,14 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
     private var scratchOverrides: [NodeOverrides] = []
     private var scratchScopes: [RenderScope] = []
     private var hasAnyFlag: Bool = false
+    /// Total CPU coverage rasterizations (current frame + forward probes) for tests and perf
+    /// probes (`AnimatedIcons::rasterizations`).
+    private var rasterizations: Int = 0
+
+    /// Total CPU coverage rasterizations performed so far (`AnimatedIcons::rasterizations`).
+    var rasterizationTotal: Int {
+        lock.withLock { rasterizations }
+    }
 
     init() {}
 
@@ -224,6 +259,43 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         }
     }
 
+    /// Natural clip duration (seconds) and whether any track repeats indefinitely
+    /// (`AnimatedIcons::clip_info`, upstream 2ba27b264).
+    func clipInfo(_ icon: SVGIcon) -> (duration: Double, isIndefinite: Bool)? {
+        lock.withLock {
+            guard let plan = plans[icon] else { return nil }
+            return (plan.clipDuration, plan.hasIndefinite)
+        }
+    }
+
+    /// Whether the animation for `icon` is live under `input` at runtime time `t`
+    /// (`AnimatedIcons::is_live_controlled`, upstream 2ba27b264).
+    func isLiveControlled(_ icon: SVGIcon, at t: Double, input: IconPlaybackInput) -> Bool {
+        lock.withLock {
+            guard let plan = plans[icon] else { return false }
+            if input.playback.isAuto {
+                if input.reducedMotion {
+                    return false
+                }
+                let sample = input.clock.peek(
+                    input.playback,
+                    duration: plan.clipDuration,
+                    isIndefinite: plan.hasIndefinite,
+                    now: t,
+                    reducedMotion: false
+                )
+                return plan.stateAt(sampleT: sample.sampleT, runtimeT: t) != .finished
+            }
+            return input.clock.isLive(
+                input.playback,
+                duration: plan.clipDuration,
+                isIndefinite: plan.hasIndefinite,
+                now: t,
+                reducedMotion: input.reducedMotion
+            )
+        }
+    }
+
     /// Renders `body`'s `t = 0.0` resting frame (for reduced motion / static fallback),
     /// distinguishing hostile-cap rejection from benign SVGs with unsupported SMIL attributes.
     static func renderRestCoverage(
@@ -272,6 +344,7 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         pixelSize px: Int,
         drawnSize: Float? = nil,
         mirrored: Bool = false,
+        rate: AnimRate = .iconDefault,
         at t: Double,
         mountTime mountT: Double = 0.0
     ) -> (coverage: [UInt8], state: SVGIconAnimState)? {
@@ -287,8 +360,12 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             px: px,
             snappedSize: snappedSize,
             mirrored: mirrored,
+            rate: rate,
             t: t,
-            sampleT: sampleT
+            sampleT: sampleT,
+            holdEnd: false,
+            advancing: true,
+            input: .auto
         ) else {
             return nil
         }
@@ -304,6 +381,8 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         pixelSize px: Int,
         drawnSize: Float?,
         mirrored: Bool,
+        rate: AnimRate = .iconDefault,
+        playback: AnimPlayback = .auto,
         scopeID: UInt64
     ) -> Bool {
         lock.lock()
@@ -316,7 +395,9 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             px: px,
             size: size,
             mirrored: mirrored,
+            rate: rate,
             isIndefinite: plan.hasIndefinite,
+            playback: playback,
             scopeID: scopeID
         )
         guard let entry = slots[key],
@@ -329,28 +410,36 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             && atlas.pageGen(s1.page) == s1.pageGen
     }
 
-    /// Evaluates `icon`'s compiled AST at `(t, sampleT)` into `scratchCov` and paces
-    /// `.moving` into `.waitingUntil` at the next quantized pixel change (at <= 30 Hz).
+    /// Evaluates `icon`'s compiled AST at `(t, sampleT, holdEnd)` into `scratchCov` and paces
+    /// `.moving` into `.waitingUntil` at the next quantized pixel change at `rate`, probing
+    /// forward along the active playback direction/speed (upstream d2a6e65a9 / 2ba27b264).
+    /// Under `AnimRate.displayRate` active motion returns `.moving` with zero forward probes.
     /// Pure CPU evaluation; never touches the glyph atlas.
     private func evalIntoScratchLocked(
         icon: SVGIcon,
         px: Int,
         snappedSize: Float,
         mirrored: Bool,
+        rate: AnimRate,
         t: Double,
-        sampleT: Double
+        sampleT: Double,
+        holdEnd: Bool,
+        advancing: Bool,
+        input: IconPlaybackInput
     ) -> SVGIconAnimState? {
         guard let plan = plans[icon] else { return nil }
         let (needed, overflow) = px.multipliedReportingOverflow(by: px)
         guard !overflow else { return nil }
         Self.resizeZero(&scratchCov, to: needed)
         Self.resizeZero(&scratchBuf, to: needed)
-        let rawState = plan.renderInto(
+        rasterizations &+= 1
+        let renderedState = plan.renderInto(
             px: px,
             size: snappedSize,
             origin: .zero,
             sampleT: sampleT,
             runtimeT: t,
+            holdEnd: holdEnd,
             acc: &scratchCov,
             buf: &scratchBuf,
             layers: &scratchLayers,
@@ -360,23 +449,50 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         if mirrored {
             Self.mirrorRows(&scratchCov, px: px)
         }
+        let rawState: SVGIconAnimState
+        if input.playback.isAuto {
+            rawState = renderedState
+        } else {
+            rawState = advancing ? .moving : .finished
+        }
 
-        // Pace `.moving` through `.waitingUntil` at <= 30 Hz, probing ahead so the next wake lands
-        // on a timestamp where quantized coverage bytes actually differ from `scratchCov`.
         switch rawState {
         case .moving:
+            // Display-rate mode: ride the display link (1 raster per vsync, zero forward probes),
+            // letting callers skip atlas writes and UV flips whenever quantized pixels are unchanged.
+            guard let step = rate.stepSecs, t + step > t else {
+                return .moving
+            }
+            // Pace `.moving` through `.waitingUntil` at `rate`, probing ahead along the active
+            // playback trajectory so the next wake lands where quantized coverage bytes differ.
             Self.resizeZero(&scratchProbeCov, to: needed)
-            var chosen = SVGIconAnimState.waitingUntil(t + Double(Self.maxPixelProbes) * Self.iconAnimStep)
+            let dur = plan.clipDuration
+            let isIndef = plan.hasIndefinite
+            var chosen = SVGIconAnimState.waitingUntil(t + Double(Self.maxPixelProbes) * step)
             for k in 1...Self.maxPixelProbes {
-                let dt = Double(k) * Self.iconAnimStep
-                let pt = sampleT + dt
+                let dt = Double(k) * step
                 let rt = t + dt
-                let ps = plan.renderInto(
+                let pt: Double
+                let pHold: Bool
+                let pAdv: Bool
+                if input.playback.isAuto {
+                    pt = sampleT + dt
+                    pHold = false
+                    pAdv = true
+                } else {
+                    let s = input.clock.peek(input.playback, duration: dur, isIndefinite: isIndef, now: rt, reducedMotion: input.reducedMotion)
+                    pt = s.sampleT
+                    pHold = s.holdEnd
+                    pAdv = s.advancing
+                }
+                rasterizations &+= 1
+                let rs = plan.renderInto(
                     px: px,
                     size: snappedSize,
                     origin: .zero,
                     sampleT: pt,
                     runtimeT: rt,
+                    holdEnd: pHold,
                     acc: &scratchProbeCov,
                     buf: &scratchBuf,
                     layers: &scratchLayers,
@@ -386,17 +502,16 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
                 if mirrored {
                     Self.mirrorRows(&scratchProbeCov, px: px)
                 }
+                let ps: SVGIconAnimState = input.playback.isAuto ? rs : (pAdv ? .moving : .finished)
                 if scratchProbeCov != scratchCov {
                     chosen = .waitingUntil(rt)
                     break
                 }
                 switch ps {
                 case .finished:
-                    chosen = .finished
-                    return chosen
+                    return .finished
                 case .waitingUntil(let w):
-                    chosen = .waitingUntil(w)
-                    return chosen
+                    return .waitingUntil(w)
                 case .moving:
                     break
                 }
@@ -413,13 +528,28 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         maxBorderedIconSize: Int,
         drawnSize: Float?,
         mirrored: Bool,
+        rate: AnimRate,
         at t: Double,
         mountTime mountT: Double,
+        input: IconPlaybackInput,
         scopeID: UInt64
-    ) -> (key: SlotKey, sampleT: Double, snappedSize: Float)? {
+    ) -> (key: SlotKey, sampleT: Double, holdEnd: Bool, advancing: Bool, snappedSize: Float)? {
         guard px > 0, px <= maxBorderedIconSize else { return nil }
-        guard let isIndefinite = plans[icon]?.hasIndefinite else { return nil }
-        let sampleT = isIndefinite ? t : max(0.0, t - mountT)
+        guard let plan = plans[icon] else { return nil }
+        let isIndefinite = plan.hasIndefinite
+        let sampleT: Double
+        let holdEnd: Bool
+        let advancing: Bool
+        if input.playback.isAuto {
+            sampleT = isIndefinite ? t : max(0.0, t - mountT)
+            holdEnd = false
+            advancing = true
+        } else {
+            let s = input.clock.peek(input.playback, duration: plan.clipDuration, isIndefinite: isIndefinite, now: t, reducedMotion: input.reducedMotion)
+            sampleT = s.sampleT
+            holdEnd = s.holdEnd
+            advancing = s.advancing
+        }
         let size = drawnSize ?? Float(px)
         let short = UInt32(min(63, max(0, Int(((Float(px) - size) * 64.0).rounded()))))
         let snappedSize = Float(px) - Float(short) / 64.0
@@ -428,10 +558,12 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             px: px,
             size: size,
             mirrored: mirrored,
+            rate: rate,
             isIndefinite: isIndefinite,
+            playback: input.playback,
             scopeID: scopeID
         )
-        return (key, sampleT, snappedSize)
+        return (key, sampleT, holdEnd, advancing, snappedSize)
     }
 
     private func recordWrittenLocked(
@@ -441,11 +573,15 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         uploadGen: UInt64,
         t: Double,
         sampleT: Double,
+        holdEnd: Bool,
+        playback: AnimPlayback,
         state: SVGIconAnimState
     ) {
         entry.used = true
         entry.lastT = t
         entry.lastSampleT = sampleT
+        entry.lastHoldEnd = holdEnd
+        entry.lastPlayback = playback
         entry.lastState = state
         entry.cur = nextIdx
         entry.lastWriteGen = uploadGen
@@ -466,20 +602,24 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         drawnSize: Float?,
         origin: SIMD2<Float>,
         mirrored: Bool,
+        rate: AnimRate = .iconDefault,
         at t: Double,
         mountTime mountT: Double,
+        playback input: IconPlaybackInput = .auto,
         scopeID: UInt64
     ) -> AnimatedIconQuad? {
         lock.lock()
         defer { lock.unlock() }
-        guard let (key, sampleT, snappedSize) = quadInputsLocked(
+        guard let (key, sampleT, holdEnd, advancing, snappedSize) = quadInputsLocked(
             icon: icon,
             px: px,
             maxBorderedIconSize: atlas.maxBorderedIconSize,
             drawnSize: drawnSize,
             mirrored: mirrored,
+            rate: rate,
             at: t,
             mountTime: mountT,
+            input: input,
             scopeID: scopeID
         ) else {
             return nil
@@ -490,7 +630,7 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         if var entry = slots[key],
            let slot = entry[slot: entry.cur],
            atlas.pageGen(slot.page) == slot.pageGen,
-           entry.canReuse(t: t, sampleT: sampleT) {
+           entry.canReuse(t: t, sampleT: sampleT, playback: input.playback, holdEnd: holdEnd) {
             entry.used = true
             slots[key] = entry
             Self.touchEntrySlots(atlas: atlas, slot0: entry.slot0, slot1: entry.slot1)
@@ -503,8 +643,12 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             px: px,
             snappedSize: snappedSize,
             mirrored: mirrored,
+            rate: rate,
             t: t,
-            sampleT: sampleT
+            sampleT: sampleT,
+            holdEnd: holdEnd,
+            advancing: advancing,
+            input: input
         ) else {
             return nil
         }
@@ -521,6 +665,8 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
                 entry.used = true
                 entry.lastT = t
                 entry.lastSampleT = sampleT
+                entry.lastHoldEnd = holdEnd
+                entry.lastPlayback = input.playback
                 entry.lastState = state
                 slots[key] = entry
                 Self.touchEntrySlots(atlas: atlas, slot0: entry.slot0, slot1: entry.slot1)
@@ -560,6 +706,8 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
                 uploadGen: uploadGen,
                 t: t,
                 sampleT: sampleT,
+                holdEnd: holdEnd,
+                playback: input.playback,
                 state: state
             )
             return Self.makeAnimatedQuad(slot: placed, origin: origin, px: px, state: state, changed: true)
@@ -600,6 +748,8 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             lastT: t,
             lastSampleT: sampleT,
             lastState: state,
+            lastHoldEnd: holdEnd,
+            lastPlayback: input.playback,
             used: true
         )
         return Self.makeAnimatedQuad(slot: active, origin: origin, px: px, state: state, changed: true)
@@ -614,20 +764,24 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         drawnSize: Float?,
         origin: SIMD2<Float>,
         mirrored: Bool,
+        rate: AnimRate = .iconDefault,
         at t: Double,
         mountTime mountT: Double,
+        playback input: IconPlaybackInput = .auto,
         scopeID: UInt64
     ) -> AnimatedIconQuad? {
         lock.lock()
         defer { lock.unlock() }
-        guard let (key, sampleT, snappedSize) = quadInputsLocked(
+        guard let (key, sampleT, holdEnd, advancing, snappedSize) = quadInputsLocked(
             icon: icon,
             px: px,
             maxBorderedIconSize: atlas.maxBorderedIconSize,
             drawnSize: drawnSize,
             mirrored: mirrored,
+            rate: rate,
             at: t,
             mountTime: mountT,
+            input: input,
             scopeID: scopeID
         ) else {
             return nil
@@ -636,7 +790,7 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         if var entry = slots[key],
            let slot = entry[slot: entry.cur],
            atlas.pageGen(slot.page) == slot.pageGen,
-           entry.canReuse(t: t, sampleT: sampleT) {
+           entry.canReuse(t: t, sampleT: sampleT, playback: input.playback, holdEnd: holdEnd) {
             entry.used = true
             slots[key] = entry
             let pending = entry.pendingUpload(atlas.uploadGen)
@@ -649,8 +803,12 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             px: px,
             snappedSize: snappedSize,
             mirrored: mirrored,
+            rate: rate,
             t: t,
-            sampleT: sampleT
+            sampleT: sampleT,
+            holdEnd: holdEnd,
+            advancing: advancing,
+            input: input
         ) else {
             return nil
         }
@@ -664,6 +822,8 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             entry.used = true
             entry.lastT = t
             entry.lastSampleT = sampleT
+            entry.lastHoldEnd = holdEnd
+            entry.lastPlayback = input.playback
             entry.lastState = state
             slots[key] = entry
             let pending = entry.pendingUpload(uploadGen)
@@ -681,6 +841,8 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
             uploadGen: uploadGen,
             t: t,
             sampleT: sampleT,
+            holdEnd: holdEnd,
+            playback: input.playback,
             state: state
         )
         return Self.makeAnimatedQuad(slot: slot, origin: origin, px: px, state: state, changed: true)
@@ -704,13 +866,15 @@ internal final class SVGAnimatedIcons: @unchecked Sendable {
         px: Int,
         size: Float,
         mirrored: Bool,
+        rate: AnimRate,
         isIndefinite: Bool,
+        playback: AnimPlayback,
         scopeID: UInt64
     ) -> SlotKey {
         let short = UInt32(min(63, max(0, Int(((Float(px) - size) * 64.0).rounded()))))
         let pxPacked = UInt32(px) | (short << 24) | (mirrored ? (UInt32(1) << 31) : 0)
-        let scope: UInt64 = isIndefinite ? 0 : scopeID
-        return SlotKey(icon: icon, pxPacked: pxPacked, scope: scope)
+        let scope: UInt64 = (playback.isAuto && isIndefinite) ? 0 : scopeID
+        return SlotKey(icon: icon, pxPacked: pxPacked, rateBits: rate.bits, scope: scope)
     }
 
     private static func makeAnimatedQuad(
@@ -843,6 +1007,28 @@ private struct ResolvedPaint {
 // MARK: - Compiled AST Evaluation & Rendering
 
 extension SVGCompiledAnim {
+    /// Natural clip duration in seconds: maximum end time across all tracks (single-cycle end
+    /// time `begin + dur` for indefinite tracks, `begin + dur * repeat` for finite tracks)
+    /// (`eval.rs` `CompiledAnim::duration`, upstream 2ba27b264).
+    var clipDuration: Double {
+        var maxEnd = 0.0
+        for tr in tracks {
+            let begin = max(Double(tr.begin), 0.0)
+            let end: Double
+            if tr.isSet {
+                end = begin + (tr.dur.map { max(Double($0), 0.0) } ?? 0.0)
+            } else {
+                let dur = max(Double(tr.dur ?? 1.0), 0.0)
+                let rep = tr.repeatCount.map { max(Double($0), 0.0) } ?? 1.0
+                end = begin + dur * rep
+            }
+            if end.isFinite && end > maxEnd {
+                maxEnd = end
+            }
+        }
+        return maxEnd
+    }
+
     func stateAt(sampleT: Double, runtimeT: Double) -> SVGIconAnimState {
         var state = SVGIconAnimState.finished
         for tr in tracks {
@@ -852,12 +1038,15 @@ extension SVGCompiledAnim {
         return state
     }
 
+    /// `holdEnd`: an indefinite track sampled at its cycle end evaluates `u = 1.0` instead of
+    /// wrapping to `0.0` (`render_into_at`, upstream 2ba27b264).
     fileprivate func renderInto(
         px: Int,
         size: Float,
         origin: GPoint,
         sampleT: Double,
         runtimeT: Double,
+        holdEnd: Bool = false,
         acc: inout [UInt8],
         buf: inout [UInt8],
         layers: inout [([UInt8], Float)],
@@ -879,7 +1068,7 @@ extension SVGCompiledAnim {
 
         var combinedState = SVGIconAnimState.finished
         for tr in tracks {
-            let (val, st) = tr.sample(sampleT: sampleT, runtimeT: runtimeT)
+            let (val, st) = tr.sample(sampleT: sampleT, runtimeT: runtimeT, holdEnd: holdEnd)
             combinedState = mergeState(combinedState, st)
             let idx = Int(tr.target)
             if let kv = val, idx < overrides.count {
@@ -1111,8 +1300,9 @@ private func mergeState(_ a: SVGIconAnimState, _ b: SVGIconAnimState) -> SVGIcon
 
 extension SVGAnimTrack {
     /// Evaluates the track at `sampleT` (with `runtimeT` used to express `.waitingUntil` in the
-    /// runtime clock domain).
-    func sample(sampleT: Double, runtimeT: Double) -> (SVGAnimKeyVal?, SVGIconAnimState) {
+    /// runtime clock domain). When `holdEnd` is true, an indefinite track sampled at its cycle
+    /// end evaluates `u = 1.0` instead of wrapping to `0.0` (upstream 2ba27b264).
+    func sample(sampleT: Double, runtimeT: Double, holdEnd: Bool = false) -> (SVGAnimKeyVal?, SVGIconAnimState) {
         let beginD = Double(begin)
         if sampleT < beginD {
             let delta = max(0.0, beginD - sampleT)
@@ -1148,6 +1338,9 @@ extension SVGAnimTrack {
             }
         }
 
+        if holdEnd && repeatCount == nil && elapsed >= durD - 1e-9 {
+            return (evalU(1.0), .finished)
+        }
         let cycle = floor(elapsed / durD)
         let cycleStart = beginD + cycle * durD
         let local = min(durD, max(0.0, elapsed - cycle * durD))

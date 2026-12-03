@@ -850,6 +850,7 @@ public enum HTMLCSSExporter {
         if (el.runtimeExtras["htmlTextJustify"] as? Bool) == true {
             d.append(Decl("text-align", "justify"))
         }
+        textFxCSS(el, into: &d)
         if s.wrap == .ellipsis {
             d.append(Decl("white-space", "pre"))
             d.append(Decl("overflow", "hidden"))

@@ -990,6 +990,7 @@ extension Runtime {
             labelDrawCommit = viewCommitCount
         }
         var nextLabelDraws: [NodeId: RetainedLabelDraws] = [:]
+        textFx.beginFrame()
         if !freshRaster {
             swap(&nextLabelDraws, &spareLabelDraws)
             nextLabelDraws.removeAll(keepingCapacity: true)
@@ -1257,6 +1258,9 @@ extension Runtime {
         func hasLiveAnimatedIconOnNode(_ n: UnsafePointer<FlatNode>, el: UnsafePointer<El<State>>) -> Bool {
             guard !reducedMotion, textSystem.hasAnimatedIcons else { return false }
             let nid = n.pointee.nodeId
+            if let controlled = controlledIconAnimLive(nodeId: nid, el: el.pointee, icons: el.pointee.iconPayload.map { [$0.0] } ?? [], at: scaledAnimNow) {
+                return controlled
+            }
             if let (svg, _) = el.pointee.iconPayload {
                 let mountT = iconMountTime(node: nid, icon: svg, fallback: scaledAnimNow)
                 if textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: mountT) {
@@ -1567,6 +1571,37 @@ extension Runtime {
                 uv: uv, clip: clip, fade: fade
             ))
             marks.append(0)
+        }
+
+        /// Appends `El.textGradient` glyph draws (Render/TextFxPaint.swift) with their atlas fixups.
+        func appendTextFx(_ draw: TextFxDraw, forceScaled: Bool) {
+            if let page = draw.glyphPage {
+                glyphFixups.append((instances.count, draw.instance.uv, draw.instance.rect.z, draw.instance.rect.w, page, forceScaled))
+            } else if let edges = draw.imageEdges {
+                imageFixups.append((instances.count, edges, draw.imageSize.x, draw.imageSize.y))
+            }
+            instances.append(draw.instance)
+            marks.append(0)
+        }
+        /// Inserts `El.textShadow` / `El.textStroke` passes at `start`, behind the text's fills.
+        func spliceTextFx(_ draws: [TextFxDraw], at start: Int, glyphFixupStart: Int, imageFixupStart: Int, forceScaled: Bool) {
+            guard !draws.isEmpty, start <= instances.count else { return }
+            let n = draws.count
+            for i in glyphFixupStart..<glyphFixups.count where glyphFixups[i].index >= start { glyphFixups[i].index += n }
+            for i in imageFixupStart..<imageFixups.count where imageFixups[i].index >= start { imageFixups[i].index += n }
+            var glyphFix: [GlyphUVFixup] = []
+            var imageFix: [(index: Int, texelEdges: SIMD4<Float>, imgW: Float, imgH: Float)] = []
+            for (k, d) in draws.enumerated() {
+                if let page = d.glyphPage {
+                    glyphFix.append((start + k, d.instance.uv, d.instance.rect.z, d.instance.rect.w, page, forceScaled))
+                } else if let edges = d.imageEdges {
+                    imageFix.append((start + k, edges, d.imageSize.x, d.imageSize.y))
+                }
+            }
+            glyphFixups.insert(contentsOf: glyphFix, at: min(glyphFixupStart, glyphFixups.count))
+            imageFixups.insert(contentsOf: imageFix, at: min(imageFixupStart, imageFixups.count))
+            instances.insert(contentsOf: draws.map(\.instance), at: start)
+            marks.insert(contentsOf: repeatElement(0, count: n), at: min(start, marks.count))
         }
 
         #if DEBUG
@@ -3261,6 +3296,9 @@ extension Runtime {
                 } else {
                     labelGlyphs = shaped.glyphs
                 }
+                // `El.textGradient` / `El.textStroke` / `El.textShadow` (Render/TextFxPaint.swift).
+                let labelTextGradient = elPtr.pointee.textGradientSpec
+                let labelGlyphEffects = elPtr.pointee.hasGlyphEffects
                 let canRetain = !freshRaster && restsExact && !labelHasParagraphs && !forceScaled && !isRotatedScope && !inCacheScope
                     && glide == .zero && raster == nil && outlineMode == nil && !lcdMask
                     && inkMode == textSystem.smoothing && motionRasterGlyphs == nil
@@ -3268,6 +3306,7 @@ extension Runtime {
                     && elPtr.pointee.advanceInRun == nil && !elPtr.pointee.isSecure && elPtr.pointee.textHighlights == nil
                     && wordFadeMask == nil && linkInks.isEmpty && !labelGlyphs.isEmpty
                     && shaped.lineGlyphRanges.count == 1
+                    && labelTextGradient == nil && !labelGlyphEffects
                 let runInk = premulSIMD4(defaultTextColor, opacity: localOpacity, srgb: srgbBlend)
                 let visible = SIMD4<Float>(glyphClipEdges.x, shownY0, glyphClipEdges.z, shownY1)
                 let emitResets = textSystem.glyphAtlas.resets
@@ -3282,6 +3321,14 @@ extension Runtime {
                 } else {
                     let firstDraw = instances.count
                     let firstFixup = glyphFixups.count
+                    let firstImageFixup = imageFixups.count
+                    var fxGlyphs: [(glyph: PositionedGlyph, rect: SIMD4<Float>, alpha: Float)] = []
+                    let gradSampler = labelTextGradient.flatMap { grad in
+                        TextGradientSampler(grad, box: SIMD4<Float>(
+                            boxLeft * scale - glideOffset.x, restY,
+                            max(drawnInnerW, shaped.size.x * sc.x) * scale, max(drawnInnerH, shaped.size.y * sc.y) * scale
+                        ), srgb: srgbBlend)
+                    }
                     var runBounds = SIMD4<Float>(.infinity, .infinity, -.infinity, -.infinity)
                     let baselines = (restsExact && !labelHasParagraphs) ? TextBoxGeometry.roundedBaselines(originYPx: restOrigin.y, shaped: shaped) : []
                     let placements = TextBoxGeometry.GlyphPlacementBatch(shaped: shaped, atlas: textSystem.glyphAtlas,
@@ -3297,6 +3344,7 @@ extension Runtime {
                             restsExact: restsExact && !labelHasParagraphs, baselines: baselines, line: &baselineLine, atlas: textSystem.glyphAtlas,
                             raster: labelHasParagraphs ? nil : raster, placements: placements
                         )
+                        if labelGlyphEffects { fxGlyphs.append((gq, placement, gAlpha)) }
                         if !isRotatedScope && (placement.y + placement.w < shownY0 || placement.y > shownY1 ||
                                                placement.x + placement.z < glyphClipEdges.x || placement.x > glyphClipEdges.z) { continue }
                         if canRetain {
@@ -3316,9 +3364,23 @@ extension Runtime {
                             desktopOutline = native.outlineGroup(for: gq, line: baselineLine, shaped: shaped, atlas: textSystem.glyphAtlas)
                         }
                         #endif
+                        if let gradSampler, gq.color == nil, selectionInk?.color(for: glyph) == nil,
+                           linkInkColor(for: glyph, ranges: linkInks) == nil,
+                           let draw = textGradientGlyph(gq, rect: placement, sampler: gradSampler, alpha: gAlpha,
+                                                        gamma: { textSystem.coverageExponent($0, mode: inkMode, srgbBlend: srgbBlend) },
+                                                        clip: glyphClipEdges, fade: glyphFade) {
+                            appendTextFx(draw, forceScaled: forceScaled)
+                            continue
+                        }
                         appendTextGlyph(gq, rect: placement, ink: gcol, clip: glyphClipEdges, fade: glyphFade,
                                         forceScaled: forceScaled, outlineMode: outlineMode, desktopOutline: desktopOutline,
                                         lcdLayout: lcdLayout, lcdFilter: lcdFilter, lcdMask: lcdMask, styleMode: inkMode)
+                    }
+                    if labelGlyphEffects, !fxGlyphs.isEmpty {
+                        let draws = textEffectDraws(stroke: elPtr.pointee.textStrokeSpec, shadows: elPtr.pointee.textShadowSpecs,
+                                                    glyphs: fxGlyphs, pxPerPt: scale * sc.x, srgb: srgbBlend,
+                                                    clip: glyphClipEdges, fade: glyphFade)
+                        spliceTextFx(draws, at: firstDraw, glyphFixupStart: firstFixup, imageFixupStart: firstImageFixup, forceScaled: forceScaled)
                     }
                     if canRetain, instances.count - firstDraw == labelGlyphs.count,
                        glyphFixups.count - firstFixup == labelGlyphs.count,
@@ -5310,7 +5372,7 @@ extension Runtime {
                 default: return false
                 }
             }()
-            if iconKind == .animatedMono, !reducedMotion {
+            if iconKind == .animatedMono, !reducedMotion || iconPlaybackHonoredUnderReducedMotion(nid) {
                 let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
                 let rotated = parentIsRotated || abs(el.rotate) > 1e-4
                 let exactSide = min(effRect.width, effRect.height) * scale
