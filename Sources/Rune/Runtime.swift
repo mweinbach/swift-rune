@@ -1633,6 +1633,8 @@ public final class Runtime<State> {
     /// Atlas-space coverage adjustments collected only while a motion gate is recording.
     internal var motionRasterGlyphs: MotionGateRasterGlyphs?
     internal var imagePacker = ImageAtlasPacker()
+    /// `El.textGradient` glyph cache and `El.textStroke` / `El.textShadow` masks (Render/TextFxPaint.swift).
+    internal let textFx = TextFxPaintState()
     private var imagePlayback = ImagePlayback()
     private var shownPixelIDs: Set<UInt64> = []
     internal var fieldSpelling = FieldSpelling()
