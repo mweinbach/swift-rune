@@ -4,8 +4,9 @@
 // (`named_keysym`, `modifier_keysym`, `key_mods`, `key_modifier_state`), tested headless.
 //
 // The core `Key` / `Modifier` / `KeyModifierState` / `ResolvedModMasks` types belong to the
-// input layer (`input/xkb_mods.rs`, `edit/keys.rs`), so these helpers speak in small local
-// vocabularies and plain booleans/bitmasks that any XKB- or GDK-backed host can feed.
+// input layer (`input/xkb_mods.rs`, `edit/keys.rs`); `ModMasks` is the input layer's
+// `XkbResolvedModMasks`, and `LockKey.key` / `ModifierState.keyModifierState`
+// (Input/HostKeyModifierState.swift) bridge the local vocabularies to `Key` / `KeyModifierState`.
 
 /// Pure XKB keysym and modifier-state decisions for Wayland layer-shell keyboards.
 public enum WaylandKeymapKeys {
@@ -50,35 +51,11 @@ public enum WaylandKeymapKeys {
         }
     }
 
-    /// Disjoint real-modifier bitmasks for `xkb_state_serialize_mods(EFFECTIVE)`; mirrors
-    /// `input/xkb_mods.rs::ResolvedModMasks` field-for-field so a host can pass the input
-    /// layer's resolution straight through.
-    public struct ModMasks: Sendable, Equatable {
-        public var alt: UInt32
-        public var superMod: UInt32
-        public var hyper: UInt32
-        public var meta: UInt32
-
-        public init(alt: UInt32, superMod: UInt32, hyper: UInt32, meta: UInt32) {
-            self.alt = alt
-            self.superMod = superMod
-            self.hyper = hyper
-            self.meta = meta
-        }
-
-        /// `ResolvedModMasks::fallback()`: before a keymap arrives (or when it fails to compile),
-        /// `Alt = Mod1`, `Super = Mod4`.
-        public static let fallback = ModMasks(alt: 1 << 3, superMod: 1 << 6, hyper: 0, meta: 0)
-
-        private static func active(_ mask: UInt32, _ effective: UInt32) -> Bool {
-            mask != 0 && effective & mask == mask
-        }
-
-        public func altActive(_ effective: UInt32) -> Bool { Self.active(alt, effective) }
-        public func superActive(_ effective: UInt32) -> Bool { Self.active(superMod, effective) }
-        public func hyperActive(_ effective: UInt32) -> Bool { Self.active(hyper, effective) }
-        public func metaActive(_ effective: UInt32) -> Bool { Self.active(meta, effective) }
-    }
+    /// Disjoint real-modifier bitmasks for `xkb_state_serialize_mods(EFFECTIVE)`: the input
+    /// layer's `XkbResolvedModMasks` (`input/xkb_mods.rs::ResolvedModMasks`, `bcd0aec10`), so a host
+    /// passes `XkbModMasks.resolve(_:)`'s result straight through. `.fallback` is
+    /// `ResolvedModMasks::fallback()` (`Alt = Mod1`, `Super = Mod4`) before a keymap arrives.
+    public typealias ModMasks = XkbResolvedModMasks
 
     /// `key_mods(state, masks)`: Shift and Control come from their named modifiers; Alt and Super
     /// come from the keymap's resolved masks so Hyper/Meta layouts never set `Mods.alt`/`.logo`.

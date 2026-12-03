@@ -263,6 +263,10 @@ public enum LinuxKeyMap {
         case 0xFF63, 0xFF9E: return .insert          // XK_Insert, XK_KP_Insert
         case 0xFF61, 0xFF15: return .printScreen     // XK_Print, XK_Sys_Req
         case 0xFF14: return .scrollLock              // XK_Scroll_Lock
+        case 0xFFE5: return .capsLock                // XK_Caps_Lock (`39ebfbf6f`)
+        case 0xFF7F: return .numLock                 // XK_Num_Lock
+        case 0xFF7E: return .modeChange              // XK_Mode_switch
+        case 0xFE08: return .groupNext               // XK_ISO_Next_Group
         case 0xFF13, 0xFF6B: return .pause           // XK_Pause, XK_Break
         case 0xFF91...0xFF94:                        // XK_KP_F1..XK_KP_F4
             return .f(UInt8(symbol - 0xFF91 + 1))
@@ -302,6 +306,9 @@ enum LinuxDesktopKey {
         case 0x40000068...0x40000073: return .f(UInt8(code - 0x40000068 + 13))
         case 0x40000046: return .printScreen
         case 0x40000047: return .scrollLock
+        case 0x40000039: return .capsLock     // SDLK_CAPSLOCK (`39ebfbf6f`)
+        case 0x40000053: return .numLock      // SDLK_NUMLOCKCLEAR
+        case 0x40000101: return .modeChange   // SDLK_MODE (Mode_switch / AltGr on some layouts)
         case 0x40000048: return .pause
         case 0x40000049: return .insert
         case 0x4000004a: return .home
@@ -455,6 +462,8 @@ final class LinuxWindowSession<State> {
     private var windowHooks: WindowHooks
     private let primaryReplies = LinuxPrimaryReplies()
     let accessibility: LinuxAccessibilityHost
+    /// `App.keepAwake` / `Tx.setKeepAwake` hold for this window (`38695c064`).
+    private var keepAwakeHost: DesktopKeepAwakeHost<State>?
     private let dragSource = LinuxDragSource()
     private let appearance: LinuxAppearanceObserver
     let reports: FrameReports<State>
@@ -562,6 +571,9 @@ final class LinuxWindowSession<State> {
                                         waker: waker, sceneName: parsed.sceneName)
         // Linux/BSD hosts get no OS trackpad momentum: Rune synthesizes it (window/host.rs, 93b148549).
         runtime.setTrackpadMomentum(TrackpadMomentum.nativeDefault)
+        // Interior resize bands under server decorations (`App.resizeEdges`, upstream 28d905ac6).
+        runtime.setResizeEdgesConfig(app.resizeEdgesValue,
+                                     borderless: app.windowOptionsValue.borderless || app.chromeStyle.borderless)
         runtime.hotContentViewSetter = { newView in
             rootBox.content = newView
         }
@@ -593,6 +605,9 @@ final class LinuxWindowSession<State> {
         reports = FrameReports(onFrameEncoded: app.onFrameEncodedHook, onFrameDrawn: app.onFrameDrawnHook,
                                onInspectDrawn: app.onFrameInspectHook)
         app.sharedHandle.shared.setVisible(visible)
+        keepAwakeHost = DesktopKeepAwakeHost(handle: handle, runtime: runtime,
+                                             requested: app.keepAwakeValue, reason: app.title)
+        keepAwakeHost?.sync(shown: visible)
         syncWindowOrigin(at: 0)
         _ = cover.setOccluded(!visible, runtime: runtime, at: 0)
         runtime.fitHeight = app.isFitContentHeight
@@ -664,6 +679,7 @@ final class LinuxWindowSession<State> {
         DesktopServices.disconnectLinuxHost(windowID: rune_linux_id(window))
         waker.setCallback {}
         app.sharedHandle.shared.setVisible(false)
+        keepAwakeHost?.close()
         handle.unbind()
         if rune_linux_make_current(window) { renderer.close() } else { renderer.abandon() }
         rune_linux_free_cursor(nativeCursor)
@@ -958,6 +974,13 @@ final class LinuxWindowSession<State> {
                         alt: event.modifiers & UInt32(RuneLinuxAlt) != 0,
                         logo: event.modifiers & UInt32(RuneLinuxSuper) != 0)
         switch event.kind {
+        case RuneLinuxMotion, RuneLinuxButton, RuneLinuxWheel, RuneLinuxKey, RuneLinuxText, RuneLinuxPreedit:
+            // `SDL_GetModState` / key `mod` lock and AltGr bits (`39ebfbf6f`); wake and touch
+            // events carry no modifier state.
+            runtime.setKeyModifierState(HostKeyModifierState.linux(event.modifiers))
+        default: break
+        }
+        switch event.kind {
         case RuneLinuxKey: key(event, mods: mods, at: now)
         case RuneLinuxText:
             guard !popup.isOpen, menu.activeSection == nil, !suppressText, let utf8 = event.text else { return }
@@ -1035,6 +1058,7 @@ final class LinuxWindowSession<State> {
             if !event.active { surfaceMeter.setPacing(.idle) }
             if !event.active { popup.cancelAll(at: now) }
             app.sharedHandle.shared.setVisible(event.active)
+            keepAwakeHost?.sync(shown: event.active)
             accessibility.setVisible(event.active)
             _ = cover.setOccluded(!event.active, runtime: runtime, at: now)
             if !event.active { stepRest(.unseen, at: now) }

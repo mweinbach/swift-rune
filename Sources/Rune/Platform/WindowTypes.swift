@@ -1218,6 +1218,19 @@ internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     func hidesCursor(runtimeObj: AnyObject) -> Bool
     func wantsRawPointerMotion(runtimeObj: AnyObject) -> Bool
     func pointerMotion(runtimeObj: AnyObject, dx: Float, dy: Float, at: Double)
+    /// Host-reported lock / AltGr / Hyper / XKB Meta state (`Runtime::set_key_modifier_state`, `39ebfbf6f`).
+    func setKeyModifierState(runtimeObj: AnyObject, state: KeyModifierState)
+    /// Desktop pixels for `point` when this window owns an active in-app drag outside its bounds
+    /// (`AnyHost::app_drag_outside_screen`, `08fd995bc`).
+    func appDragOutsideScreenPoint(runtimeObj: AnyObject, point: Vec2) -> (Int32, Int32)?
+    /// The last pointer position as desktop pixels while this window's in-app drag is outside it
+    /// (`AnyHost::app_drag_last_outside_screen`).
+    func appDragLastOutsideScreenPoint(runtimeObj: AnyObject) -> (Int32, Int32)?
+    /// Delivers a cross-window in-app drag move / release (`AnyHost::deliver_cross_window_app_drag`).
+    func deliverCrossWindowAppDrag(runtimeObj: AnyObject, screenX: Int32, screenY: Int32, release: Bool,
+                                   at: Double) -> CrossWindowAppDragDelivery
+    /// Whether an OS drag-out or in-app drag end awaits this window's next frame (`Runtime::drag_ends_pending`).
+    func dragEndsPending(runtimeObj: AnyObject) -> Bool
     func currentImePurpose(runtimeObj: AnyObject) -> ImePurpose
     func fireOnWindowReleased()
     #if os(macOS)
@@ -1228,6 +1241,8 @@ internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     @MainActor func applyMacAppUpdates(runtimeObj: AnyObject, at now: Double, shortcuts: ShortcutGuard?,
                                        dispatch: (WindowHandleRequest) -> Void)
     @MainActor func applyMacShellRequests(runtimeObj: AnyObject, window: NSWindow?) -> Bool
+    /// Attaches the typed keep-awake host (`App.keepAwake` / `Tx.setKeepAwake`, `38695c064`).
+    @MainActor func attachKeepAwake(runtimeObj: AnyObject, window: NSWindow)
     func setWindowTitle(_ title: String, runtimeObj: AnyObject)
     func updateWindowOrigin(runtimeObj: AnyObject, origin: MacOSWindowOrigin?)
     func inputPoint(runtimeObj: AnyObject, fromWindow: Vec2) -> Vec2
@@ -1246,6 +1261,12 @@ internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     func present(_ frame: RenderFrame, drawable: CAMetalDrawable, renderer: MetalRenderer, runtimeObj: AnyObject,
                  dt: Float, started: Double, updateMs: Double, synchronized: Bool, committed: Bool,
                  target: Double?, refreshHz: Double?) -> Double?
+    /// The app-owned GPU this window renders on (`App.withGpu` / `AppWindowSpec.withGpu`, `e698c68d8`).
+    var externalGpu: ExternalGpu? { get }
+    /// Whether a `Tx.captureFrame*` waits for this window's next presented frame (`a06ef8f49`).
+    func hasPendingFrameCaptures(runtimeObj: AnyObject) -> Bool
+    /// Answers pending captures with `error` and releases the hosted queue (`frame_capture_cancel`).
+    func cancelCaptures(runtimeObj: AnyObject, error: CaptureError)
     #endif
 }
 
@@ -1278,6 +1299,12 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
     }
     @MainActor func applyMacShellRequests(runtimeObj: AnyObject, window: NSWindow?) -> Bool {
         rt(runtimeObj).applyMacShellRequests(to: window, launcher: macosWindow.launcher)
+    }
+    @MainActor func attachKeepAwake(runtimeObj: AnyObject, window: NSWindow) {
+        _ = MacKeepAwakeWindowHost.attach(
+            window: window, handle: handle, runtime: rt(runtimeObj),
+            requested: spec.keepAwakeValue, reason: title
+        )
     }
     func setWindowTitle(_ title: String, runtimeObj: AnyObject) {
         rt(runtimeObj).windowTitle = title
@@ -1421,7 +1448,8 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
                  target: Double?, refreshHz: Double?) -> Double? {
         let runtime = rt(runtimeObj)
         guard let count = renderer.present(frame: frame, drawable: drawable, compositor: spec.compositor, runtime: runtime,
-                                           dt: dt, updateMilliseconds: updateMs, synchronized: synchronized) else {
+                                           dt: dt, updateMilliseconds: updateMs, synchronized: synchronized,
+                                           hostsCaptures: true) else {
             reports?.skipped()
             return nil
         }
@@ -1431,6 +1459,16 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
                            committed: committed, runtime: runtime, compositor: spec.compositor, target: target,
                            refreshHz: refreshHz, submitted: submitted)
         return submitted
+    }
+
+    var externalGpu: ExternalGpu? { spec.externalGpu }
+
+    func hasPendingFrameCaptures(runtimeObj: AnyObject) -> Bool {
+        rt(runtimeObj).hasPendingFrameCaptures
+    }
+
+    func cancelCaptures(runtimeObj: AnyObject, error: CaptureError) {
+        FrameCaptureHosting.cancel(rt(runtimeObj), error)
     }
     #endif
 
@@ -1691,6 +1729,27 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
 
     func pointerMotion(runtimeObj: AnyObject, dx: Float, dy: Float, at time: Double) {
         rt(runtimeObj).pointerMotion(dx: dx, dy: dy, at: time)
+    }
+
+    func setKeyModifierState(runtimeObj: AnyObject, state: KeyModifierState) {
+        rt(runtimeObj).setKeyModifierState(state)
+    }
+
+    func appDragOutsideScreenPoint(runtimeObj: AnyObject, point: Vec2) -> (Int32, Int32)? {
+        rt(runtimeObj).appDragOutsideScreenPoint(point)
+    }
+
+    func appDragLastOutsideScreenPoint(runtimeObj: AnyObject) -> (Int32, Int32)? {
+        rt(runtimeObj).appDragLastOutsideScreenPoint()
+    }
+
+    func deliverCrossWindowAppDrag(runtimeObj: AnyObject, screenX: Int32, screenY: Int32, release: Bool,
+                                   at time: Double) -> CrossWindowAppDragDelivery {
+        CrossWindowAppDragDelivery.deliver(to: rt(runtimeObj), screenX: screenX, screenY: screenY, release: release, at: time)
+    }
+
+    func dragEndsPending(runtimeObj: AnyObject) -> Bool {
+        rt(runtimeObj).dragEndsPending
     }
 
     func currentImePurpose(runtimeObj: AnyObject) -> ImePurpose {

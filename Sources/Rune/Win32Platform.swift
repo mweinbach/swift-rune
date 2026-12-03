@@ -111,6 +111,9 @@ public enum Win32KeyMap {
         case 0x5D: return .contextMenu // VK_APPS
         case 0x13: return .pause       // VK_PAUSE
         case 0x91: return .scrollLock  // VK_SCROLL
+        case 0x14: return .capsLock    // VK_CAPITAL (`39ebfbf6f`)
+        case 0x90: return .numLock     // VK_NUMLOCK
+        case 0x1F: return .modeChange  // VK_MODECHANGE
         case 0x70...0x87:              // VK_F1..VK_F24
             return .f(UInt8(vk - 0x70 + 1))
         case 0x30...0x39:              // '0'..'9'
@@ -388,6 +391,8 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
     private let nativeTrace: NativeWindowTrace?
     private let handle: WindowHandle
     private let surfaceMeter: SurfaceMeter
+    /// `App.keepAwake` / `Tx.setKeepAwake` hold via SetThreadExecutionState (`38695c064`).
+    private var keepAwakeHost: DesktopKeepAwakeHost<State>?
     private let wake: Win32Wake
     private var windowHooks: WindowHooks
     private var finished = false
@@ -476,6 +481,8 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         self.taskbar = WindowsTaskbar(window: rune_win_hwnd(window))
         if renderer != nil { WindowsGPUWindows.active += 1 }
         runtime.wallStart = self.timeScale == 1 ? startedAt : nil
+        keepAwakeHost = DesktopKeepAwakeHost(handle: handle, runtime: runtime,
+                                             requested: app.keepAwakeValue, reason: app.title)
     }
 
     private func syncCaption() {
@@ -590,6 +597,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         AppMenuBridge.markRunning(shared, running: false)
         menus.close()
         runSessionQuitHook()
+        keepAwakeHost?.close()
         accessibility?.close()
         taskbar.close()
         #if canImport(CRuneMedia)
@@ -984,6 +992,12 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         let scale = Win32DpiScale.scaleFactor(forDPI: dpi)
         let point = runtime.inputPoint(fromWindow: Vec2(physical.x / scale, physical.y / scale))
         let altGr = mods.ctrl && event.mods & 16 != 0
+        switch event.kind {
+        case RUNE_WIN_KEY_DOWN, RUNE_WIN_KEY_UP, RUNE_WIN_CHAR, RUNE_WIN_MOVE, RUNE_WIN_DOWN, RUNE_WIN_UP, RUNE_WIN_WHEEL:
+            // Lock toggles and AltGr from `GetKeyState` (`39ebfbf6f`); only events that carry `modifiers()`.
+            runtime.setKeyModifierState(HostKeyModifierState.win32(event.mods))
+        default: break
+        }
 
         switch event.kind {
         case RUNE_WIN_MOVE, RUNE_WIN_DOWN, RUNE_WIN_UP, RUNE_WIN_WHEEL,
@@ -1035,6 +1049,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
                 windowUnseen()
             }
             shared.setVisible(visible)
+            keepAwakeHost?.sync(shown: visible)
             runtime.setLiveVisible(visible && cover.canDraw, at: now)
         case RUNE_WIN_FOCUS:
             if event.value == 0 {

@@ -993,6 +993,8 @@ private final class HostedWindowSlot: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard !entry.secondary else { return }
         entry.fireOnWindowReleased()
+        // `close.rs` `frame_capture_cancel(WindowClosed)` (`a06ef8f49`, `ed5a47449`).
+        entry.cancelCaptures(runtimeObj: runtime, error: .windowClosed)
         RuneStartup.started { try view.finishTrace() }
         view.stopTimer()
         view.cancelPreparedText()
@@ -1324,6 +1326,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
         let isAnimating = needsNext || timerWantsFrame
         _ = AppIconRegistry.settle(isLaunching: false)
         let canRest = wakeAt != nil && !isAnimating && paced && !nativeMaterials && nativeTrace == nil && !entry.compositorDrawsOwnContent
+            && !entry.hasPendingFrameCaptures(runtimeObj: runtime)
         let restingFrame = canRest ? SettledWindowFrame(renderFrame, scale: Float(metalLayer.contentsScale)) : nil
         surfaceMeter.redraw(paced: targetTimestamp != nil || displayLinkDriver.isDeadlineTick)
         if displayLinkDriver.isDeadlineTick, let restingFrame, settledFrame == restingFrame {
@@ -1577,7 +1580,50 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
         entry.hostInput(runtimeObj: runtime, kind: kind, eventTimestamp: MacOSInputEvents.timestamp(kind, event), body)
     }
 
+    // MARK: Cross-window in-app drag (`08fd995bc`, `window/handler.rs`)
+
+    /// The other shown windows' views, set by `RuneMultiWindowHost` per slot: the type-erased fan-out
+    /// target list for cross-window in-app drags.
+    var crossWindowPeers: (() -> [RuneHostedMetalView])?
+
+    /// Takes a cross-window in-app drag move / release another window routed here at desktop pixels
+    /// (`host_deliver_cross_window_app_drag`); returns whether this window took it.
+    func receiveCrossWindowAppDrag(screenX: Int32, screenY: Int32, release: Bool) -> Bool {
+        displayLinkDriver.cancelPreparedFrame()
+        let delivery = entry.deliverCrossWindowAppDrag(runtimeObj: runtime, screenX: screenX, screenY: screenY,
+                                                       release: release, at: nowSeconds())
+        if delivery.needsRedraw { requestRender() }
+        return delivery.took
+    }
+
+    /// `host_wake_if_app_drag_pending`.
+    func redrawIfDragEndsPending() {
+        if entry.dragEndsPending(runtimeObj: runtime) { requestRender() }
+    }
+
+    /// Fans this window's pointer `event` out to the other windows when it owns an in-app drag that
+    /// left its bounds; the caller skips its own handling when `sourceHandlesEvent` is false.
+    private func routeCrossWindowAppDrag(_ event: CrossWindowAppDragRouting.SourceEvent) -> CrossWindowAppDragRouting.Outcome {
+        guard let peers = crossWindowPeers?(), !peers.isEmpty else { return .passThrough }
+        return CrossWindowAppDragRouting.route(
+            event,
+            outside: { entry.appDragOutsideScreenPoint(runtimeObj: runtime, point: $0) },
+            lastOutside: { entry.appDragLastOutsideScreenPoint(runtimeObj: runtime) },
+            peers: peers.map { peer in { peer.receiveCrossWindowAppDrag(screenX: $0, screenY: $1, release: $2) } }
+        )
+    }
+
+    /// After this window handled (or skipped) its own event, redraws every window with pending drag ends.
+    private func finishCrossWindowAppDrag(_ event: CrossWindowAppDragRouting.SourceEvent,
+                                          _ outcome: CrossWindowAppDragRouting.Outcome) {
+        guard CrossWindowAppDragRouting.wakesPendingWindows(event, after: outcome), let peers = crossWindowPeers?() else { return }
+        for peer in peers { peer.redrawIfDragEndsPending() }
+        redrawIfDragEndsPending()
+    }
+
     override func mouseMoved(with event: NSEvent) {
+        let routeEvent = CrossWindowAppDragRouting.SourceEvent.move(localPoint(for: event))
+        let routed = routeCrossWindowAppDrag(routeEvent)
         arrived(.pointer, event) {
             let t = nowSeconds()
             if entry.wantsRawPointerMotion(runtimeObj: runtime) {
@@ -1585,6 +1631,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
             }
             entry.pointerMove(runtimeObj: runtime, to: localPoint(for: event), mods: mods(for: event), at: t)
         }
+        finishCrossWindowAppDrag(routeEvent, routed)
         requestRender()
     }
 
@@ -1594,6 +1641,8 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        let routeEvent = CrossWindowAppDragRouting.SourceEvent.move(localPoint(for: event))
+        let routed = routeCrossWindowAppDrag(routeEvent)
         arrived(.pointer, event) {
             let t = nowSeconds()
             if entry.wantsRawPointerMotion(runtimeObj: runtime) {
@@ -1601,6 +1650,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
             }
             entry.pointerMove(runtimeObj: runtime, to: localPoint(for: event), mods: mods(for: event), at: t)
         }
+        finishCrossWindowAppDrag(routeEvent, routed)
         requestRender()
     }
 
@@ -1625,7 +1675,11 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
     }
 
     override func mouseUp(with event: NSEvent) {
-        arrived(.pointer, event) { entry.pointerUp(runtimeObj: runtime, at: localPoint(for: event), button: .primary, mods: mods(for: event), at: nowSeconds()) }
+        let routed = routeCrossWindowAppDrag(.primaryRelease)
+        if routed.sourceHandlesEvent {
+            arrived(.pointer, event) { entry.pointerUp(runtimeObj: runtime, at: localPoint(for: event), button: .primary, mods: mods(for: event), at: nowSeconds()) }
+        }
+        finishCrossWindowAppDrag(.primaryRelease, routed)
         requestRender()
     }
 
@@ -1646,6 +1700,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
     }
 
     override func keyDown(with event: NSEvent) {
+        syncKeyModifierState(event)
         let focused = window?.isKeyWindow ?? true
         let imeAllowed = entry.hasImeTarget(runtimeObj: runtime) && !entry.hasSecureFocus(runtimeObj: runtime) && focused
         let optionAsAlt = imeAllowed && entry.imeOptionAsAlt(runtimeObj: runtime)
@@ -1686,7 +1741,14 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
         requestRender()
     }
 
+    /// Caps Lock for `Tx.keyModifierState()` on every AppKit key / modifier-flags event
+    /// (`39ebfbf6f`, winit `event_mods` `CAPS_LOCK`).
+    private func syncKeyModifierState(_ event: NSEvent) {
+        entry.setKeyModifierState(runtimeObj: runtime, state: HostKeyModifierState.appKit(modifierFlags: event.modifierFlags.rawValue))
+    }
+
     private func dispatchFlagsChanged(_ event: NSEvent) {
+        syncKeyModifierState(event)
         let now = nowSeconds()
         let fnTransitions = fnKeyMonitor.take()
         if !fnTransitions.isEmpty {
@@ -1990,7 +2052,9 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
             macos: specEntry.macosWindow,
             openAs: specEntry.openAs
         )
-        let renderer = try MetalRenderer.adoptPrewarmedOrCreate(for: MetalAdapterPicker.forScreen(window.screen))
+        // `App.withGpu` / `AppWindowSpec.withGpu` (`e698c68d8`): render on the app's device.
+        let renderer = try MetalRenderer.forWindow(externalGpu: specEntry.externalGpu,
+                                                   preferredDevice: MetalAdapterPicker.forScreen(window.screen))
         let respectSysDark = parsed.darkOverride == nil && specEntry.darkOverride == nil
         let contentRect = window.contentRect(forFrameRect: window.frame)
         let viewport = Vec2(Float(contentRect.width), Float(contentRect.height))
@@ -2024,6 +2088,15 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
         slot.overlays = specEntry.createAttachedOverlays()
         slot.host = self
         view.slot = slot
+        // Cross-window in-app drag fan-out (`08fd995bc`): every other shown, live window.
+        view.crossWindowPeers = { [weak self, weak view] in
+            guard let self, let view else { return [] }
+            return slots.compactMap { other in
+                guard other.view !== view, !other.isTornDown, !other.isHiddenOrClosed,
+                      other.window.isVisible, !other.window.isMiniaturized else { return nil }
+                return other.view
+            }
+        }
         view.watchSystemDisplayOptions(forceReducedMotion: parsed.reducedMotion)
         window.delegate = slot
         RuneMaterialHost.install(view, in: window)
@@ -2094,6 +2167,8 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
             }
         )
 
+        // `App.keepAwake` / `Tx.setKeepAwake` per window (`38695c064`).
+        specEntry.attachKeepAwake(runtimeObj: rt, window: window)
         specEntry.handle.updateVisibility(specEntry.options.visible)
         specEntry.fireOnCreated()
 

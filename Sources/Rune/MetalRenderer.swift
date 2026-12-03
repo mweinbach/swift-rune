@@ -143,6 +143,18 @@ public final class MetalRenderer {
         )
     }
 
+    /// Renders on an app-owned `ExternalGpu` (`App.withGpu`, `e698c68d8`): its device, queue,
+    /// loss tracker and `DeviceKey`, so a compositor's `GpuHandle` is the app's own device.
+    public convenience init(gpu: ExternalGpu) throws {
+        try self.init(
+            device: gpu.device,
+            commandQueue: gpu.commandQueue,
+            tracker: gpu.tracker,
+            ownedLease: gpu.lease,
+            deviceKey: gpu.key
+        )
+    }
+
     private init(
         device dev: MTLDevice,
         commandQueue queue: MTLCommandQueue,

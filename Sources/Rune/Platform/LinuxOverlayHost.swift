@@ -410,6 +410,8 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
                 }
                 else { runtime.pointerUp(at: point, button: button, mods: mods, at: time) }
             case RuneOverlayKey:
+                // GDK lock state (`GDK_LOCK_MASK`, keymap Num Lock) for `Tx.keyModifierState()` (`39ebfbf6f`).
+                runtime.setKeyModifierState(HostKeyModifierState.linux(event.modifiers))
                 if mods != modifiers { runtime.dispatchModifiers(mods, at: time); modifiers = mods }
                 let key = LinuxKeyMap.namedKeysym(UInt32(bitPattern: event.code)) ??
                     LinuxDesktopKey.logical(Int32(bitPattern: event.unicode), mods: mods)

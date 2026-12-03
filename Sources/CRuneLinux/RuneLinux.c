@@ -306,7 +306,12 @@ void rune_linux_free(void *data) { SDL_free(data); }
 static unsigned translate_modifiers(unsigned m) {
     return (m & KMOD_SHIFT ? RuneLinuxShift : 0) | (m & KMOD_CTRL ? RuneLinuxControl : 0)
         | (m & KMOD_ALT ? RuneLinuxAlt : 0) | (m & KMOD_GUI ? RuneLinuxSuper : 0)
-        | (m & KMOD_MODE ? RuneLinuxAltGr : 0);
+        | (m & KMOD_MODE ? RuneLinuxAltGr : 0)
+        | (m & KMOD_CAPS ? RuneLinuxCapsLock : 0) | (m & KMOD_NUM ? RuneLinuxNumLock : 0)
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        | (m & KMOD_SCROLL ? RuneLinuxScrollLock : 0)
+#endif
+        ;
 }
 
 /* SDL2 reports the physical right Alt bit even when the active layout uses it
