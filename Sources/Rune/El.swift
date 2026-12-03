@@ -112,6 +112,8 @@ public struct Drag: Sendable, Equatable {
     public var phase: DragPhase
     /// Whether the gesture ended cancelled (Escape / focus loss / taken away, `Drag::cancelled`).
     public var isCancelled: Bool
+    /// Whether Escape cancelled the gesture (`Drag::escaped`, eab1bc147). `isCancelled` is true as well.
+    public var isEscaped: Bool
     /// Pointer in desktop pixels when hosted in a native window (`Drag::screen_point`).
     public var screen: (Int32, Int32)?
     /// Edge that started an `onEdgeDrag` gesture, if any (`Drag::edge`).
@@ -129,6 +131,7 @@ public struct Drag: Sendable, Equatable {
         mods: Mods = .none,
         phase: DragPhase = .move,
         isCancelled: Bool = false,
+        isEscaped: Bool = false,
         screen: (Int32, Int32)? = nil,
         edge: SwipeEdge? = nil,
         direction: Direction = .ltr
@@ -142,6 +145,7 @@ public struct Drag: Sendable, Equatable {
         self.mods = mods
         self.phase = phase
         self.isCancelled = isCancelled
+        self.isEscaped = isEscaped
         self.screen = screen
         self.edge = edge
         self.direction = direction
@@ -157,6 +161,7 @@ public struct Drag: Sendable, Equatable {
             && lhs.mods == rhs.mods
             && lhs.phase == rhs.phase
             && lhs.isCancelled == rhs.isCancelled
+            && lhs.isEscaped == rhs.isEscaped
             && lhs.screen?.0 == rhs.screen?.0
             && lhs.screen?.1 == rhs.screen?.1
             && lhs.edge == rhs.edge
@@ -166,6 +171,13 @@ public struct Drag: Sendable, Equatable {
     /// True on gesture termination when aborted without a drop (`Drag::cancelled`).
     public func cancelled() -> Bool {
         isCancelled
+    }
+
+    /// On `.up`: Escape cancelled the gesture; `cancelled()` is true as well. A gesture cancelled any
+    /// other way (focus loss, lost or cancelled touch, a modal, a second press, a scroll or drag-axis
+    /// claim, `cancelPointer`) is not escaped (`Drag::escaped`, eab1bc147).
+    public func escaped() -> Bool {
+        isEscaped
     }
 
     /// Pointer coordinates from the window's top-left (`Drag::window_point`).
@@ -437,6 +449,10 @@ public struct Tx {
     public internal(set) var dragModsValue: Mods = .none
     public internal(set) var dragOperationsValue: DragOperations = []
     public internal(set) var dropOperationValue: DragOperation? = nil
+    /// `Tx.dragId()` (`Tx::drag_id`, upstream 08dee131e).
+    public internal(set) var dragIdValue: FileDragId? = nil
+    /// A desktop drop callback ran (`last_drop_claimed`, upstream bf28c3b5a).
+    internal var fileDropClaimedMark: Bool = false
     public internal(set) var keyDirectionValue: Direction = .ltr
 
     // Mutation request fields (merged in Tx.merge)
@@ -1237,6 +1253,8 @@ public struct ElementHandlers<State> {
     public var onDrag: ((inout State, Drag, inout Tx) -> Void)?
     public var onDragEnd: ((inout State, Bool, inout Tx) -> Void)?
     public var drop: DropSpec<State>?
+    /// `El.onDropFileHandles` / `El.onDropRejectedFileHandles` (upstream bf28c3b5a).
+    public var dropFileHandles: DropFileHandlesSpec<State>? = nil
     public var dragOut: ((State) -> DragItem?)?
     public var dragThreshold: Float?
     /// `El.touchDragsAtOnce` (`Handlers::touch_at_once`).
@@ -1811,6 +1829,7 @@ final class ElColdData<State> {
     var hoverPassesBelow: Bool = false
     var wheelDismissBelow: Bool = false
     var touchDragHorizontal: Bool? = nil
+    var claimsDragAxis: Bool? = nil
     var caretBrowsing: Bool? = nil
     var modalWheelOutside: Bool = false
     var modalSecondaryRepost: Bool = false
@@ -4517,7 +4536,7 @@ public struct El<State> {
     public func onDropFiles(_ handler: @escaping (inout State, [URL], inout Tx) -> Void) -> Self {
         var copy = self
         copy.ensureDropSpec()
-        copy.handlers.drop?.onDropFiles = handler
+        copy.setDesktopDropFiles(handler)
         return copy
     }
 
@@ -4556,7 +4575,7 @@ public struct El<State> {
     public func onDropRejected(_ handler: @escaping (inout State, [URL], inout Tx) -> Void) -> Self {
         var copy = self
         copy.ensureDropSpec()
-        copy.handlers.drop?.onDropRejected = handler
+        copy.setDesktopDropRejected(handler)
         return copy
     }
 

@@ -499,6 +499,7 @@ extension Runtime {
         hoveredPath = nil
         hoveredKey = nil
         dragFilesLeave(at: now)
+        appDragState.clearForStage()
     }
 
     internal func buildPlaygroundViewIfAttached(cx: inout Cx<State>) -> El<State> {

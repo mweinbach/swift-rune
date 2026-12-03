@@ -1001,7 +1001,11 @@ public final class Runtime<State> {
     internal var dropHoverKey: String? = nil
     internal var dropHoverAccepted: Bool = false
     internal var activeDropHoverEnd: ((inout State, inout Tx) -> Void)? = nil
-    internal var draggedFiles: [URL]? = nil
+    internal var draggedFiles: [URL]? = nil {
+        didSet { fileDragPayloadDidChange(from: oldValue) }
+    }
+    /// `FileDragId` allocation, `onFileDrag`, and handle drags (`Runtime/FileDragSession.swift`).
+    internal var fileDragSession = FileDragSessionState<State>()
     internal var draggedFilesPoint: Vec2? = nil
     internal var filesHeld: Bool = false
     internal var pendingDropMovePoint: Vec2? = nil
@@ -1009,6 +1013,8 @@ public final class Runtime<State> {
     internal var armedDragOut: (path: String, key: String?, startWindow: Vec2, bounds: MotionRect, threshold: Float)? = nil
     internal var activeDragOut: (path: String, key: String?, onEnd: ((inout State, DragOutcome, inout Tx) -> Void)?)? = nil
     internal var pendingDragOutStart: DragOutStart? = nil
+    /// In-app typed payload drag and drop state (`runtime/input/app_drag.rs`, `Runtime/AppDragRuntime.swift`).
+    internal let appDragState = AppDragState<State>()
     /// Whether standalone physical modifier transitions (`ModifierKey`) are tracked and dispatched (`keys.rs`).
     public var modifierKeysEnabled: Bool {
         get { inputMachines.modifierKeys.enabled }
@@ -1113,6 +1119,8 @@ public final class Runtime<State> {
     private var lastClickPos: Vec2 = Vec2(-10000, -10000)
     internal var clickCount: Int = 0
     internal var activeDrag: DragSession? = nil
+    /// `El.claimsDragAxis` decision state for the held primary press (`Held::claim`, 3d05a2652).
+    internal var dragClaimPress = DragClaimPress()
     internal var primaryPointerHeld: Bool = false
     internal var secondaryPointerHeld: Bool = false
     internal var hasActivePointerDrag: Bool { activeDrag != nil || armedDragOut != nil }
@@ -1333,6 +1341,8 @@ public final class Runtime<State> {
     internal var modalMemberPaths: Set<String> = []
     internal var modalAncestorPaths: Set<String> = []
     internal var activeModalPath: String? = nil
+    /// Host-scoped modal layers (`El.modalScope`, `Runtime/ModalScope.swift`).
+    internal var modalScopeState = ModalScopeState()
     private var viewHelpLook: HelpLook? = nil
     private var helpState = HelpRuntimeState()
     internal var isTooltipWaiting: Bool {
@@ -1997,7 +2007,7 @@ public final class Runtime<State> {
     public var hasPendingCommit: Bool { needsCommit || textSystem.windowFontFamiliesBehind }
 
     /// Whether any deferred layout or paint observer callbacks await the next frame.
-    public var hasPendingActions: Bool { !pendingLayoutActions.isEmpty || !pendingPaintHovers.isEmpty }
+    public var hasPendingActions: Bool { !pendingLayoutActions.isEmpty || !pendingPaintHovers.isEmpty || hasQueuedAppDragActions }
 
     /// Supplies the native content origin in physical desktop pixels for drag reports.
     public func setWindowPixels(_ origin: (Int32, Int32)?) {
@@ -2311,6 +2321,7 @@ public final class Runtime<State> {
         frameLandingHoldIds.removeAll(keepingCapacity: true)
         finishKeeps(cut: false)
         finishPostFrameHooks(at: now)
+        observeAppDragModal()
         if rewindRecorder != nil {
             captureRewindFrame(at: now)
         }
@@ -2538,6 +2549,8 @@ public final class Runtime<State> {
         frameTookDispatchedInput()
         dispatchPendingPaintHover(at: now, allowSettleBeforeInput: false)
         flushPlatformFrameWork(at: now)
+        flushFileDragSession(at: now)
+        flushAppDragFrameWork(at: now)
         pollPlaygroundIfNeeded(at: now)
         applyPlaygroundIfNeeded(at: now)
         flushPendingPasteRequests(at: now)
@@ -5554,7 +5567,8 @@ public final class Runtime<State> {
         var newModalMembers: Set<String> = []
         modalAncestorPaths.removeAll(keepingCapacity: true)
         var newActiveModalPath: String? = nil
-        if let modalRootIdx = roles.indices.last(where: { roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal }) {
+        let modalScopePlan = planModalScopes(pass.nodes, isModal: { roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal })
+        if let modalRootIdx = modalScopePlan.windowIndex {
             let modalPrefix = pass.nodes[modalRootIdx].path
             newActiveModalPath = modalPrefix
             var memberIndices = Set<Int>()
@@ -5616,7 +5630,7 @@ public final class Runtime<State> {
             }
             var newOuterNonMenuMembers: Set<String> = []
             if passIsMenuModal(modalRootIdx),
-               let outerIdx = roles.indices.last(where: { $0 != modalRootIdx && roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal && !passIsMenuModal($0) }) {
+               let outerIdx = roles.indices.last(where: { $0 != modalRootIdx && roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal && !modalScopePlan.scopedIndices.contains($0) && !passIsMenuModal($0) }) {
                 let outerPrefix = pass.nodes[outerIdx].path
                 for i in outerIdx..<pass.nodes.count {
                     let p = pass.nodes[i].path
@@ -5631,6 +5645,7 @@ public final class Runtime<State> {
         }
         modalMemberPaths = newModalMembers
         activeModalPath = newActiveModalPath
+        applyScopedModalLayers(pass, plan: modalScopePlan)
 
         var specs = pass.specs
 
@@ -7778,6 +7793,9 @@ public final class Runtime<State> {
         if activeModalPath == nil && !poppedReturns.isEmpty {
             inputMachines.focusMachine.resetForModalClose()
         }
+        // A closed modal whose focus return resolved to nothing leaves focus nowhere (c2cf59210).
+        let modalReturnedNowhere = !txBlur && nextIdx == nil && poppedReturns.contains(where: { $0.isModal })
+        if modalReturnedNowhere { dropFocusHandoffAfterModalReturnedNowhere() }
 
         if txFocusKey == nil && nextIdx == nil {
             for i in layoutObservers.autofocus where canFocusIndex(i) {
@@ -7825,11 +7843,13 @@ public final class Runtime<State> {
             }
         }
 
+        nextIdx = reconcileScopedModalFocus(current: nextIdx, prevFocusedPath: prevFocusedPath, apply: !txBlur, tabOrder: { self.tabOrderIndices() })
+
         if !txBlur && nextIdx == nil && activeModalPath != nil && (prevFocusedPath != nil || !poppedReturns.isEmpty || cxSettings.viewDefaults.webFocus || (openedModalThisCommit && !openedModalHasMenuOrListbox)) {
             nextIdx = tabOrderIndices().first
         }
 
-        if !txBlur && nextIdx == nil {
+        if !txBlur && nextIdx == nil && !modalReturnedNowhere {
             if let fallbackIdx = focusFallback(prevNodes: prevNodes, prevByPath: prevByPath, prevFocusedPath: prevFocusedPath) {
                 nextIdx = fallbackIdx
                 focusVisible = focusKeyboard
@@ -8008,8 +8028,7 @@ public final class Runtime<State> {
         if prevFocusedPath == nil && !(atNode.el.handlers.editLens != nil || atNode.el.role == .textInput) {
             return nil
         }
-        if let modalPrefix = activeModalPath,
-           (atNode.path == modalPrefix || atNode.path.hasPrefix(modalPrefix + "/")) {
+        if modalContainingPath(atNode.path) != nil {
             return nil
         }
 
@@ -13005,7 +13024,7 @@ public final class Runtime<State> {
             focused: isFocused,
             focusVisible: (isFocused && focusVisible) || (forceFocusRings && nodeTakesFocus(el)),
             inert: snap.effectiveInert || nodeExiting,
-            modalAncestor: activeModalPath != nil && modalAncestorPaths.contains(snap.path),
+            modalAncestor: a11yModalAncestor(snap.path),
             moving: infoMoving,
             exiting: nodeExiting,
             hover: nodeExiting ? 0.0 : hoverFrac,
@@ -13065,7 +13084,7 @@ public final class Runtime<State> {
             nodeIsSecure: nodeIsSecure,
             elementTextSize: elementTextSize,
             elementTextCut: elementTextCut,
-            modalMember: activeModalPath == nil ? nil : modalMemberPaths.contains(snap.path)
+            modalMember: a11yModalMember(snap.path)
         )
         if shouldEmit && !nodeExiting && !snap.effectiveInert {
             if el.isImeCursor && !hasFocusedTextInput && nextImeCursorArea == nil {
@@ -13406,6 +13425,7 @@ public final class Runtime<State> {
         canRepaintDuringQuery: Bool = false,
         predicate: ((FlatNode) -> Bool)? = nil
     ) -> (node: FlatNode, rect: MotionRect, localPoint: Vec2)? {
+        if scopedModalBlocksHit(at: point) { return nil }
         let orderedPaths: [String]
         if hasPaintOrder {
             orderedPaths = canRepaintDuringQuery ? paintOrderPaths :
@@ -13489,6 +13509,7 @@ public final class Runtime<State> {
         at point: Vec2,
         predicate: (FlatNode) -> Bool
     ) -> [(node: FlatNode, rect: MotionRect, localPoint: Vec2)] {
+        if scopedModalBlocksHit(at: point) { return [] }
         let orderedPaths: [String]
         if hasPaintOrder {
             orderedPaths = pickCandidates.inputPaths(at: point, geometry: hitGeometryByPath,
@@ -13868,7 +13889,7 @@ public final class Runtime<State> {
         let h = node.el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onBackgroundPress != nil || h.onDoubleClick != nil ||
             h.onPointerDown != nil || h.onDrag != nil || h.dragOut != nil || h.pointerLockHandler != nil ||
-            node.el.attachedDragOutItem != nil || h.editLens != nil ||
+            node.el.attachedDragOutItem != nil || node.el.appDragSource != nil || h.editLens != nil ||
             nodeTakesFocus(node.el) || node.el.pressBg != nil || node.el.pressColor != nil || node.el.pressScaleFactor != nil ||
             node.el.isModal || node.el.pressFocusesBelow || (node.el.role == .button && node.el.explicitHit)
     }
@@ -13961,6 +13982,7 @@ public final class Runtime<State> {
             }
         }
 
+        if appDragState.store.isGloballyActive { appDragPointerMove(to: pos) }
         let moveHits = hitTestAll(at: pos, predicate: { $0.el.handlers.onPointerMove != nil })
         var moveDispatched = false
         var moveAllLiveOnly = true
@@ -13987,6 +14009,11 @@ public final class Runtime<State> {
         if checkArmedDragOutMove(to: pos, at: now) {
             return
         }
+        if stepPendingAppDrag(to: pos, at: now) {
+            return
+        }
+        // An `El.claimsDragAxis` ancestor may take the press over (`cursor.rs`, 3d05a2652).
+        if moved { tryClaimMouseDrag(to: pos, at: now) }
 
         if handleSelectablePointerMove(to: pos, mods: mods, at: now) {
             return
@@ -14279,6 +14306,8 @@ public final class Runtime<State> {
         // last position before targeting the new press (`13c24067e`).
         if button == .primary {
             pressDownEndPriorPrimaryPress(at: now, mouse: mouse)
+            cancelAppDragWith(escaped: false)
+            dragClaimPress.begin(at: pos)
         }
         if button != .secondary {
             primaryPointerHeld = true
@@ -14425,10 +14454,19 @@ public final class Runtime<State> {
         }
     }
 
+    /// A press inside a host-scoped modal's isolated host (`El.modalScope`, `ModalScope.swift`).
+    private func pressDownScopedModalOutcome(at pos: Vec2, button: PointerButton, at now: Double) -> PressDownModalOutcome {
+        switch pressDownCheckScopedModal(at: pos, button: button, at: now) {
+        case .proceed: return .proceed
+        case .swallowed: return .swallowed
+        case .repostSecondary: return .repostSecondary
+        }
+    }
+
     @inline(never)
     private func pressDownCheckModalOutsideClick(at pos: Vec2, button: PointerButton, at now: Double) -> PressDownModalOutcome {
         guard let mPath = activeModalPath, let mIdx = nodeByPath[mPath] else {
-            return .proceed
+            return pressDownScopedModalOutcome(at: pos, button: button, at: now)
         }
         let hitInsideModalMember: Bool = modalMemberPaths.contains { memberPath in
             if let geom = hitGeometryByPath[memberPath] {
@@ -14446,7 +14484,7 @@ public final class Runtime<State> {
             }
             return false
         }
-        guard !hitInsideModalMember else { return .proceed }
+        guard !hitInsideModalMember else { return pressDownScopedModalOutcome(at: pos, button: button, at: now) }
         let modalEl = flatNodes[mIdx].el
         let repostSecondary = (button == .secondary && modalEl._cold?.modalSecondaryRepost == true)
         if modalEl.modalClickOutside || repostSecondary, let dismiss = modalEl.handlers.modalDismiss {
@@ -14951,8 +14989,13 @@ public final class Runtime<State> {
         } else {
             armedDragOut = nil
         }
+        // An in-app payload drag source arms instead of `onDrag` (`press.rs` `app_drag_threshold`).
+        let armsAppDrag = optedButton && button == .primary && !hasDragOut && node.el.appDragSource != nil
+        if armsAppDrag {
+            armAppDrag(path: node.path, origin: pos, threshold: node.el.handlers.dragThreshold ?? DragItem.defaultThreshold)
+        }
 
-        if optedButton && node.el.handlers.onDrag != nil && !hasDragOut {
+        if optedButton && node.el.handlers.onDrag != nil && !hasDragOut && !armsAppDrag {
             let dragLiveOnly = pressDownStartDrag(
                 nodeIndex: nodeIndex,
                 at: pos,
@@ -14999,6 +15042,11 @@ public final class Runtime<State> {
             primaryPointerHeld = false
             return
         }
+        if button == .primary, finishAppDragOnUp(at: pos) {
+            pointerPosition = pos
+            primaryPointerHeld = false
+            return
+        }
         let pointerMovedAtUp = (pos != pointerPosition)
         let prevMods = slice2State.currentMods
         let prevTime = slice2State.currentInputTime
@@ -15033,7 +15081,8 @@ public final class Runtime<State> {
             }
             return
         }
-        let releasedPath = pressedPath
+        // A press an `El.claimsDragAxis` ancestor took over clicks nothing (3d05a2652).
+        let releasedPath = dragClaimPress.release() ? nil : pressedPath
         let alreadyActivated = releasedPath != nil && activatedOnPointerDown
         let touchTap = releasedPath != nil && pressedByTouch
         activatedOnPointerDown = false
@@ -15377,7 +15426,8 @@ public final class Runtime<State> {
         defer {
             activeByKeys = prevByKeys
         }
-        if case .key(let code, _, true, _) = event, code == .escape, cancelActiveDrag(at: nil, time: now) {
+        // Escape cancels a held drag (marked `Drag.escaped`), or releases pointer lock (eab1bc147).
+        if case .key(let code, _, true, _) = event, code == .escape, escapeDrag(at: now) || releasePointerLock(at: now) {
             return true
         }
 
@@ -15517,10 +15567,8 @@ public final class Runtime<State> {
         defer { sync2921.activeKeyDirection = prevKeyDir }
         dismissHelp(at: now)
         // 1. Escape releases pointer lock or cancels an in-progress drag (`DragPhase.up`, `isCancelled = true`)
-        if ev.key == .escape, releasePointerLock(at: now) {
-            return true
-        }
-        if ev.key == .escape, cancelActiveDrag(at: nil, time: now) {
+        // Escape cancels a held drag first (marked `Drag.escaped`, eab1bc147), or releases pointer lock.
+        if ev.key == .escape, escapeDrag(at: now) || releasePointerLock(at: now) {
             return true
         }
         if !isRepeat {
@@ -15736,7 +15784,7 @@ public final class Runtime<State> {
                         return true
                     }
                     if runKeyLayerEscape(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
-                    if edit.didRequestBlur && activeModalPath == nil {
+                    if edit.didRequestBlur && escapeModalPath() == nil {
                         if !isRepeat {
                             inputMachines.focusMachine.suppressedRepeatKey = ev.key
                             let prevFp = focusedPath
@@ -15895,7 +15943,7 @@ public final class Runtime<State> {
 
         // 2b. Unhandled Escape inside an active modal blurs focus and dismisses the innermost modal
         // (blocking key repeat so held Escape never cascades through stacked modals).
-        if ev.key == .escape, let mPath = activeModalPath, let mIdx = nodeByPath[mPath] {
+        if ev.key == .escape, let mPath = escapeModalPath(), let mIdx = nodeByPath[mPath] {
             if isRepeat {
                 return true
             }
@@ -15929,7 +15977,7 @@ public final class Runtime<State> {
                 dirtyCommit(at: now, why: CommitWhy.input)
                 return true
             }
-            if activeModalPath != nil {
+            if activeModalPath != nil || modalScopeTabTrap != nil {
                 return true
             }
         }
@@ -16380,6 +16428,7 @@ public final class Runtime<State> {
             for path in entering {
                 if let idx = nodeByPath[path], let onWithin = flatNodes[idx].el.handlers.drop?.onDropHoverWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onWithin(&state, true, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16391,6 +16440,9 @@ public final class Runtime<State> {
             sync2921.activeDragPaths = urls
             sync2921.activeDragMods = slice2State.currentMods
             sync2921.activeDragOperations = .copy
+            // `notify_file_drag_enter` runs ahead of the step's hover callbacks (08dee131e).
+            setFileDragMeta(FileDragMeta(mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations), paths: urls)
+            notifyFileDragEnter(id: fileDragSession.currentOrAllocId(), payload: .paths(urls), meta: fileDragSession.meta, at: now)
             updateDropHoverWithin(at: pt)
             if let hit = hitTestDetailed(at: pt, predicate: { $0.el.handlers.drop != nil }),
                let spec = hit.node.el.handlers.drop {
@@ -16414,6 +16466,7 @@ public final class Runtime<State> {
                 }
                 if let onMoveWithin = spec.onDropMoveWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onMoveWithin(&state, pEv, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16444,6 +16497,7 @@ public final class Runtime<State> {
                 }
                 if let onMoveWithin = spec.onDropMoveWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onMoveWithin(&state, pEv, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16542,6 +16596,7 @@ public final class Runtime<State> {
         countAsInput: Bool = true
     ) {
         claimPreparedText(from: tx)
+        if tx.fileDropClaimedMark { fileDragSession.lastDropClaimed = true }
         if countAsInput { inputHandlerRuns &+= 1 }
         var resolvedTx = tx
         if runPicks {
@@ -17977,7 +18032,7 @@ public final class Runtime<State> {
             return true
         }
         let restrictToInputsAndLists = !cxSettings.fullKeyboardAccess && !tabVisitsControls && !optionTab
-        let candidateIndices = tabOrderIndices().filter { idx in
+        let candidateIndices = modalScopeTabOrder(tabOrderIndices()).filter { idx in
             guard keyLayerAllows(idx) else { return false }
             guard restrictToInputsAndLists else { return true }
             let node = flatNodes[idx]

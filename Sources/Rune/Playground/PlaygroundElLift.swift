@@ -539,6 +539,7 @@ extension El {
         dst.hoverPassesBelow = src.hoverPassesBelow
         dst.wheelDismissBelow = src.wheelDismissBelow
         dst.touchDragHorizontal = src.touchDragHorizontal
+        dst.claimsDragAxis = src.claimsDragAxis
         dst.caretBrowsing = src.caretBrowsing
         dst.modalWheelOutside = src.modalWheelOutside
         dst.modalSecondaryRepost = src.modalSecondaryRepost
@@ -678,6 +679,16 @@ extension El {
         if let drop = srcBox.value.drop {
             hasHandler = true
             dstBox.value.drop = liftDropSpec(drop, lifter: lifter)
+        }
+        if let handles = srcBox.value.dropFileHandles {
+            hasHandler = true
+            var lifted = DropFileHandlesSpec<Parent>(
+                onDropFileHandles: lifter.wrap1(handles.onDropFileHandles, &hasHandler),
+                onDropRejectedFileHandles: lifter.wrap1(handles.onDropRejectedFileHandles, &hasHandler)
+            )
+            lifted.pathDrop = lifter.wrap1(handles.pathDrop, &hasHandler)
+            lifted.pathReject = lifter.wrap1(handles.pathReject, &hasHandler)
+            dstBox.value.dropFileHandles = lifted
         }
         if let dragOut = srcBox.value.dragOut {
             hasHandler = true

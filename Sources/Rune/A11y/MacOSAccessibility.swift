@@ -646,8 +646,9 @@ public extension Runtime {
         let presentedRectByPath = self.presentedRectByPath
         let presentedSlots = presentedRectByPath.indexedValues(at: layoutCommitGen)
         let focusedPath = self.focusedPath, focusedLinkIndex = self.focusedLinkIndex
-        let activeModalPath = self.activeModalPath
-        let modalMemberPaths = self.modalMemberPaths, modalAncestorPaths = self.modalAncestorPaths
+        // `El.modalScope` layers gate a11y like a window modal (e8ce021c5).
+        let activeModalPath = self.a11yModalGatePath
+        let modalMemberPaths = self.a11yModalMemberPaths, modalAncestorPaths = self.modalAncestorPaths
         let scrollOffsets = self.scrollOffsets, scrollMaxExtents = self.scrollMaxExtents
         let linkBoxesByPath = self.linkBoxesByPath, viewport = self.viewport
         let nodeTextLayouts = self.nodeTextLayouts
@@ -1411,7 +1412,7 @@ public extension Runtime {
             let effectiveRange = el.effectiveA11yRange
             let resolvedControls = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yControls)
             let resolvedOwns = isSecure ? [] : a11yRelatedTarget(from: idx, key: el._cold?.a11yOwns)
-            let exposedModal = el.isModal && (resolvedRole == .dialog || resolvedRole == .alertDialog)
+            let exposedModal = el.isModal && !isScopedModalPath(node.path) && (resolvedRole == .dialog || resolvedRole == .alertDialog)
             let customActionList = enabled ? el.resolvedCustomA11yActions.map(\.action) : []
 
             var projected = AccessibilityNode(

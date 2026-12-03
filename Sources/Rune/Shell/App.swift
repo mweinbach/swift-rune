@@ -1331,6 +1331,8 @@ public struct App<State> {
     public var onFocusHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onModifiersHook: ((inout State, Mods, inout Tx) -> Void)? = nil
     public var onVisibilityHook: ((inout State, Bool, inout Tx) -> Void)? = nil
+    /// `App.onFileDrag` (`App::on_file_drag`, upstream 08dee131e).
+    public var onFileDragHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onRestHook: ((inout State, inout Tx) -> Bool)? = nil
     public var onImeHook: ((inout State, Ime, inout Tx) -> Bool)? = nil
     public var onCloseHook: ((inout State, inout Tx) -> Bool)? = nil
@@ -1737,6 +1739,14 @@ public struct App<State> {
     public func onVisibility(_ hook: @escaping (inout State, Bool, inout Tx) -> Void) -> App<State> {
         var copy = self
         copy.onVisibilityHook = hook
+        return copy
+    }
+
+    /// Called once when a file drag from another app enters the window (`true`) and once when it
+    /// leaves or drops (`false`) (`App::on_file_drag`); see `Runtime.onFileDrag`.
+    public func onFileDrag(_ hook: @escaping (inout State, Bool, inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onFileDragHook = hook
         return copy
     }
 
@@ -2248,6 +2258,7 @@ public struct App<State> {
         runtime.onFocus = onFocusHook
         runtime.onModifiers = onModifiersHook
         runtime.onVisibility = onVisibilityHook
+        runtime.onFileDrag = onFileDragHook
         runtime.onRest = onRestHook
         runtime.onIme = onImeHook
         runtime.onClose = onCloseHook
