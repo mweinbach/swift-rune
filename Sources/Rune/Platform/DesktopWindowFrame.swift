@@ -12,13 +12,18 @@ final class DesktopWindowFrame {
     private let minimum: (Float, Float)
     private let maximum: (Float, Float)?
     private var move: WindowFrameMove?
+    /// Active content aspect ratio `(w, h)` (`App.aspectRatio` / `Tx.setWindowAspectRatio` /
+    /// `WindowHandle.setAspectRatio`): oversized programmatic resizes scale proportionally (`2a85fdc73`).
+    var aspectRatio: (Float, Float)?
 
     init(limits: ((Float, Float), (Float, Float)?)) {
         (minimum, maximum) = limits
     }
 
     func apply(_ request: WindowFrameRequest, to window: OpaquePointer) {
-        let size = request.size.map { WindowFrame.clampSize($0, min: minimum, max: maximum) }
+        let size = request.size.map {
+            WindowFrame.clampSizeWithAspect($0, min: minimum, max: maximum, aspectRatio: aspectRatio)
+        }
         // The native resize can synchronously dispatch WM_SIZE.
         let origin = targetOrigin(for: size, center: request.center, of: window)
         if let size { move = .jumped(size) }
@@ -73,7 +78,11 @@ final class DesktopWindowFrame {
             (width * Float(placement.scale) + max(0, Float(outerWidth) - Float(placement.width)),
              height * Float(placement.scale) + max(0, Float(outerHeight) - Float(placement.height)))
         }
-        let target = WindowFrame.target(current: current, outer: outer, center: center, visible: visible)
+        // `window/host/stepping.rs` (`2a85fdc73`): chrome = outer − content, in physical pixels.
+        let chrome = (max(0, Float(outerWidth) - Float(placement.width)),
+                      max(0, Float(outerHeight) - Float(placement.height)))
+        let aspect = aspectRatio.map { WindowAspectConstraint(ratio: $0, chrome: chrome) }
+        let target = WindowFrame.target(current: current, outer: outer, center: center, visible: visible, aspect: aspect)
         guard target[0] != current[0] || target[1] != current[1] else { return nil }
         func coordinate(_ value: Float) -> Int32 {
             Int32(max(Double(Int32.min), min(Double(Int32.max), Double(value).rounded())))

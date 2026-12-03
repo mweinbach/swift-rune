@@ -295,6 +295,33 @@ struct Sync3355DesktopWindowTests {
         }
     }
 
+    @Test func win32PlanWindowPosPreservesContentRatioWithNonClientBorders() {
+        // Standard Win32 frame (16 px horizontal, 39 px vertical) on a 1920x1040 work area.
+        let aspect = WindowAspectConstraint(ratio: (9, 19.5), chrome: (16, 39))
+        let plan = Win32Placement.planWindowPos(
+            current: [100, 100, 376, 819],
+            outer: (916, 1989), // 900x1950 content + borders
+            minOuter: (216, 239),
+            center: false,
+            visible: [0, 0, 1920, 1040],
+            anchor: .topLeft,
+            aspect: aspect
+        )
+        #expect(plan.cy == 1040, "outer height clamps to rcWork")
+        let cw = Float(plan.cx - 16)
+        let ch = Float(plan.cy - 39)
+        #expect(ch == 1001)
+        #expect(cw == Float((1001.0 * 9.0 / 19.5).rounded()))
+        #expect(abs((cw / ch) - Float(9.0 / 19.5)) < 2e-3)
+
+        // Without an aspect constraint the per-axis clamp is unchanged.
+        let plain = Win32Placement.planWindowPos(
+            current: [100, 100, 376, 819], outer: (916, 1989), minOuter: (216, 239),
+            center: false, visible: [0, 0, 1920, 1040], anchor: .topLeft
+        )
+        #expect(plain.cx == 916 && plain.cy == 1040)
+    }
+
     @Test func clampSizeWithAspectScalesAgainstMaxSizeWithoutViolatingMin() {
         let (w, h) = WindowFrame.clampSizeWithAspect((900, 1950), min: (200, 200), max: (1728, 1084), aspectRatio: (9, 19.5))
         #expect(h == 1084)
