@@ -796,6 +796,7 @@ internal extension Runtime {
         let interactiveTakesDrag: Bool = {
             guard let h = hitInteractiveNode?.el.handlers else { return false }
             return h.onDrag != nil || h.dragOut != nil || hitInteractiveNode?.el.attachedDragOutItem != nil
+                || hitInteractiveNode?.el.appDragSource != nil
         }()
 
         // `selection_down`: Shift extends the selection whose holder is this text or shares its

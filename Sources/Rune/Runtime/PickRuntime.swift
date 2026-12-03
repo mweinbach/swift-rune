@@ -48,7 +48,7 @@ extension Runtime {
         let el = node.el
         if el.a11yDisabled { return false }
         if el.explicitHit || el.focusable || el.isSelectable || el.isModal || el.isWindowDrag
-            || el.role == .textInput || el.attachedDragOutItem != nil || el._cold?.windowResizeEdge != nil {
+            || el.role == .textInput || el.attachedDragOutItem != nil || el.appDragSource != nil || el._cold?.windowResizeEdge != nil {
             return true
         }
         if !el.textLinks.isEmpty { return true }
@@ -69,6 +69,8 @@ extension Runtime {
         if node.effectiveInert || subtreeExiting(i) || !hoverAllowed(i) { return false }
         let el = node.el
         if el.a11yDisabled { return false }
+        // In-app payload drop targets are drop hits too (`hit.rs` `h.drop.is_some() || h.app_drop.is_some()`).
+        if el.appDropTarget != nil { return true }
         guard el.hasAuthoredHandlers, let drop = el.handlers.drop else { return false }
         return drop.onDropFiles != nil || drop.onDropHover != nil || drop.onDropMove != nil
             || drop.onDropHoverWithin != nil || drop.onDropMoveWithin != nil

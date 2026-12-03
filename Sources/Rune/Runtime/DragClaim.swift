@@ -199,7 +199,8 @@ extension Runtime {
             return ClaimCandidates()
         }
         let n = flatNodes[i]
-        if n.el.handlers.onDrag != nil || claimNodeDragsOut(i) || n.el.isSelectable || n.el.handlers.editLens != nil {
+        if n.el.handlers.onDrag != nil || claimNodeDragsOut(i) || n.el.appDragSource != nil
+            || n.el.isSelectable || n.el.handlers.editLens != nil {
             return ClaimCandidates()
         }
         var candidates = ClaimCandidates()
@@ -229,7 +230,7 @@ extension Runtime {
               armedDragOut == nil,
               let i = nodeByPath[path] else { return nil }
         let n = flatNodes[i]
-        if n.el.handlers.onDrag != nil || claimNodeDragsOut(i) { return nil }
+        if n.el.handlers.onDrag != nil || claimNodeDragsOut(i) || n.el.appDragSource != nil { return nil }
         var p = n.parentIndex
         while let a = p {
             if claimAncestorEligible(a), flatNodes[a].el._cold?.claimsDragAxis == horizontal {

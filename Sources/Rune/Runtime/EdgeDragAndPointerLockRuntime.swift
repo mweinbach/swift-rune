@@ -172,6 +172,7 @@ extension Runtime {
     /// `.up` with `Drag.escaped()` as well as `Drag.cancelled()`. False when no drag is held.
     @discardableResult
     internal func escapeDrag(at now: Double) -> Bool {
+        if cancelAppDragWith(escaped: true) { return true }
         if cancelActiveEdgeDrag(at: now, escaped: true) { return true }
         return cancelActiveDrag(at: nil, time: now, escaped: true)
     }
