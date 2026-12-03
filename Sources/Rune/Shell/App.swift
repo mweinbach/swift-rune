@@ -1321,6 +1321,10 @@ public struct App<State> {
     public var windowFactory: ((String) -> AnyWindowSpec?)? = nil
     public var childWindows: [AnyWindowSpec] = []
     public var compositorValue: AnyCompositor<State>? = nil
+    #if canImport(Metal)
+    /// App-owned GPU set by `withGpu(_:)` (`App::with_gpu`, `e698c68d8`).
+    public var externalGpuValue: ExternalGpu? = nil
+    #endif
     public var playgroundHost: PlaygroundHost<State>? = nil
 
     public var setupHook: ((Waker) -> Void)? = nil
