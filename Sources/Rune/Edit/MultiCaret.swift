@@ -478,7 +478,8 @@ extension TextEdit {
     internal mutating func normalizeCarets() {
         let clampedA = clampScalarBoundary(anchor)
         let clampedC = clampScalarBoundary(cursor)
-        let (pa, pf) = snapPairToPills(clampedA, clampedC)
+        let (pa0, pf0) = snapPairToPills(clampedA, clampedC)
+        let (pa, pf) = snapPairToDisplayTransforms(pa0, pf0)
         setSelectionRaw(anchor: pa, cursor: pf)
         if isSecure {
             secondaryCaretsStorage.removeAll()
@@ -500,7 +501,8 @@ extension TextEdit {
         for c in prevSecondary {
             let ca = clampScalarBoundary(c.anchor)
             let cf = clampScalarBoundary(c.focus)
-            let (sa, sf) = snapPairToPills(ca, cf)
+            let (sa0, sf0) = snapPairToPills(ca, cf)
+            let (sa, sf) = snapPairToDisplayTransforms(sa0, sf0)
             entries.append(MultiCaretEntry(
                 primary: false,
                 anchor: sa,
@@ -748,6 +750,8 @@ extension TextEdit {
                 from = edit.lineStartUTF8(for: a)
             } else if word {
                 from = edit.prevWord(a)
+            } else if edit.hasDisplayTransforms {
+                from = edit.displayBackspaceFrom(a)
             } else {
                 from = edit.prevBackspaceUTF8(from: a)
             }
@@ -759,7 +763,7 @@ extension TextEdit {
         let kind: EditKind = word ? .deleteRun : .delete
         multiErase(kind: kind) { edit, a in
             guard a < edit.text.utf8.count else { return (a, a) }
-            let to = word ? edit.nextWord(a) : edit.nextGraphemeUTF8(from: a)
+            let to = word ? edit.nextWord(a) : (edit.hasDisplayTransforms ? edit.displayDeleteTo(a) : edit.nextGraphemeUTF8(from: a))
             return (a, to)
         }
     }
