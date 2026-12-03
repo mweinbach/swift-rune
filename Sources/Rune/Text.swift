@@ -5882,6 +5882,7 @@ public final class TextSystem: @unchecked Sendable {
             let globalTag = TextLanguageRegistry.currentLanguageTag()
             if languageTagOverride != globalTag {
                 languageTagOverride = globalTag
+                languageShapedEpoch &+= 1
                 measureCache.removeAll(keepingCapacity: true)
                 shapeCache.removeAll(keepingCapacity: true)
                 elisionCache.removeAll(keepingCapacity: true)

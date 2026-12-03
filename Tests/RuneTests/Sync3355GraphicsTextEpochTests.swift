@@ -22,10 +22,11 @@ struct Sync3355GraphicsTextEpochTests {
         #expect(!text.setLanguage(target))
         #expect(text.textEpoch == afterLanguage, "re-selecting the same language keeps the epoch")
 
+        // New faces for the same family slots (a family/face/fallback change) drop shaped text
+        // too; per-instance, so free measurement in parallel tests is untouched.
         let fontBefore = text.currentFontEpoch
-        if text.setFamilies(sans: "Helvetica", mono: "Menlo") {
-            #expect(text.currentFontEpoch != fontBefore)
-            #expect(text.textEpoch != afterLanguage, "a family switch drops shaped text")
-        }
+        text.invalidateWindowFontFaces()
+        #expect(text.currentFontEpoch != fontBefore)
+        #expect(text.textEpoch != afterLanguage, "a face change drops shaped text")
     }
 }
