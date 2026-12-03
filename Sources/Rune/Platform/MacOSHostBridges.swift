@@ -917,8 +917,17 @@ public final class MacOSWindowFrameDriver {
         anchor: ResizeAnchor = .topLeft,
         stepViewport: (Vec2, Float) -> Void
     ) {
+        // The active content aspect ratio (`NSWindow.contentAspectRatio`, set by `App.aspectRatio`
+        // / `Tx.setWindowAspectRatio` / `WindowHandle.setAspectRatio`) also scales programmatic
+        // resizes that overflow `maxSize` or the usable area proportionally (`2a85fdc73`).
+        let ratioSize = window.contentAspectRatio
+        let aspectRatio: (Float, Float)? = (ratioSize.width > 0 && ratioSize.height > 0
+            && ratioSize.width.isFinite && ratioSize.height.isFinite)
+            ? (Float(ratioSize.width), Float(ratioSize.height)) : nil
+        var clampedContent: (Float, Float)?
         let outer: (Float, Float)? = req.size.map { reqSize in
-            let clamped = WindowFrame.clampSize(reqSize, min: minSize, max: maxSize)
+            let clamped = WindowFrame.clampSizeWithAspect(reqSize, min: minSize, max: maxSize, aspectRatio: aspectRatio)
+            clampedContent = clamped
             let frameSz = window.frameRect(
                 forContentRect: NSRect(x: 0, y: 0, width: CGFloat(clamped.0), height: CGFloat(clamped.1))
             ).size
@@ -944,7 +953,16 @@ public final class MacOSWindowFrameDriver {
                 minOuter: minOuter,
                 center: req.center,
                 visible: visible,
-                anchor: anchor
+                anchor: anchor,
+                aspect: aspectRatio.map { ratio in
+                    let chrome: (Float, Float)
+                    if let content = clampedContent, let outer {
+                        chrome = (Swift.max(outer.0 - content.0, 0), Swift.max(outer.1 - content.1, 0))
+                    } else {
+                        chrome = (0, 0)
+                    }
+                    return WindowAspectConstraint(ratio: ratio, chrome: chrome)
+                }
             ),
             scale: scale,
             anchor: anchor

@@ -180,21 +180,65 @@ public struct WindowFrameAnim: Sendable, Equatable {
     }
 }
 
+/// Content aspect-ratio constraint applied when a programmatic resize overflows its bounds (the
+/// screen's usable area or `maxSize`): `ratio` is the content width-to-height ratio `(w, h)` and
+/// `chrome` the non-client frame delta `(outer - content)` in the same units
+/// (`window/state/frame.rs::AspectConstraint`, `2a85fdc73`).
+public struct WindowAspectConstraint: Sendable, Equatable {
+    public var ratio: (Float, Float)
+    public var chrome: (Float, Float)
+
+    public init(ratio: (Float, Float), chrome: (Float, Float)) {
+        self.ratio = ratio
+        self.chrome = chrome
+    }
+
+    public static func == (lhs: WindowAspectConstraint, rhs: WindowAspectConstraint) -> Bool {
+        lhs.ratio == rhs.ratio && lhs.chrome == rhs.chrome
+    }
+}
+
 /// Pure window frame placement, clamping, pixel snapping, and rescale helpers (`window/state/frame.rs`).
 public enum WindowFrame {
-    /// Clamps a requested outer size to the screen's usable area without shrinking below `minOuter` (`#2838`).
+    /// Clamps a requested outer size to the screen's usable area without shrinking below `minOuter`
+    /// (`#2838`, `clamp_outer_to_visible`).
+    ///
+    /// When `aspect` carries a positive finite content ratio and at least one axis overflows
+    /// `visibleSize`, the content area (`outer - chrome`) scales down proportionally at that ratio
+    /// to fit inside the available content space (`visibleSize - chrome`), never shrinking below
+    /// `minOuter` or exceeding the requested size (`2a85fdc73`).
     public static func clampOuterToVisible(
         outer: (Float, Float),
         minOuter: (Float, Float),
-        visibleSize: (Float, Float)
+        visibleSize: (Float, Float),
+        aspect: WindowAspectConstraint? = nil
     ) -> (Float, Float) {
         func clampAxis(_ v: Float, _ minVal: Float, _ avail: Float) -> Float {
             avail > 0 ? min(v, max(avail, minVal)) : v
         }
-        return (
+        let clamped = (
             clampAxis(outer.0, minOuter.0, visibleSize.0),
             clampAxis(outer.1, minOuter.1, visibleSize.1)
         )
+        guard let aspect else { return clamped }
+        let r = Double(aspect.ratio.0) / Double(aspect.ratio.1)
+        guard aspect.ratio.0.isFinite, aspect.ratio.1.isFinite,
+              aspect.ratio.0 > 0, aspect.ratio.1 > 0,
+              r.isFinite, r > 0
+        else { return clamped }
+        if clamped == outer { return outer }
+        let chromeW = aspect.chrome.0.isFinite ? Double(Swift.max(aspect.chrome.0, 0)) : 0
+        let chromeH = aspect.chrome.1.isFinite ? Double(Swift.max(aspect.chrome.1, 0)) : 0
+        let reqCW = Swift.max(Double(outer.0) - chromeW, 0)
+        let reqCH = Swift.max(Double(outer.1) - chromeH, 0)
+        let boxCW = Swift.max(Double(clamped.0) - chromeW, 0)
+        let boxCH = Swift.max(Double(clamped.1) - chromeH, 0)
+        let minCW = Swift.min(Swift.max(Double(minOuter.0) - chromeW, 0), reqCW)
+        let minCH = Swift.min(Swift.max(Double(minOuter.1) - chromeH, 0), reqCH)
+        let fit: (Double, Double) = boxCW <= boxCH * r ? (boxCW, boxCW / r) : (boxCH * r, boxCH)
+        let cw = Swift.min(Swift.max(fit.0, minCW), boxCW)
+        let ch = Swift.min(Swift.max(fit.1, minCH), boxCH)
+        return (Float(cw + chromeW), Float(ch + chromeH))
     }
 
     /// Computes the destination top-down outer frame `[x, y, w, h]` preserving `anchor` and clamping to `visible`.
@@ -204,12 +248,13 @@ public enum WindowFrame {
         minOuter: (Float, Float) = (0, 0),
         center: Bool,
         visible: [Float],
-        anchor: ResizeAnchor = .topLeft
+        anchor: ResizeAnchor = .topLeft,
+        aspect: WindowAspectConstraint? = nil
     ) -> [Float] {
         let vx = visible[0], vy = visible[1], vw = visible[2], vh = visible[3]
         let (w, h): (Float, Float)
         if let outer {
-            (w, h) = clampOuterToVisible(outer: outer, minOuter: minOuter, visibleSize: (vw, vh))
+            (w, h) = clampOuterToVisible(outer: outer, minOuter: minOuter, visibleSize: (vw, vh), aspect: aspect)
         } else {
             (w, h) = (current[2], current[3])
         }
@@ -262,6 +307,27 @@ public enum WindowFrame {
         return (
             Swift.min(Swift.max(size.0, minSize.0), maxW),
             Swift.min(Swift.max(size.1, minSize.1), maxH)
+        )
+    }
+
+    /// Like `clampSize`, scaling down proportionally at `aspectRatio` when `max` constrains an
+    /// oversized request, without shrinking below `min` (`clamp_size_with_aspect`, `2a85fdc73`).
+    public static func clampSizeWithAspect(
+        _ size: (Float, Float),
+        min minSize: (Float, Float),
+        max maxSize: (Float, Float)?,
+        aspectRatio: (Float, Float)?
+    ) -> (Float, Float) {
+        guard let ratio = aspectRatio else {
+            return clampSize(size, min: minSize, max: maxSize)
+        }
+        let floored = (Swift.max(size.0, minSize.0), Swift.max(size.1, minSize.1))
+        guard let maxSize else { return floored }
+        return clampOuterToVisible(
+            outer: floored,
+            minOuter: minSize,
+            visibleSize: maxSize,
+            aspect: WindowAspectConstraint(ratio: ratio, chrome: (0, 0))
         )
     }
 
