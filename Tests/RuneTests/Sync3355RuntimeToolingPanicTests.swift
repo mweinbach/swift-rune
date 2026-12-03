@@ -574,6 +574,43 @@ final class Sync3355RuntimeToolingPanicTests: XCTestCase {
         XCTAssertEqual(PanicPhase.allCases.map(\.description), ["view", "poll", "handler", "update"])
     }
 
+    func testAppAndWindowSpecBuildersConfigureRuntime() {
+        struct S { var broken = true; var seen = 0 }
+        let view: (S, inout Cx<S>) -> El<S> = { s, _ in
+            if s.broken {
+                runePanic("app view failed")
+                return el()
+            }
+            return text("fine").key("fine")
+        }
+        let base = App(title: "panic-app", state: S(), view: view)
+        XCTAssertFalse(base.panicRecoveryConfig.recoverPanics)
+        XCTAssertFalse(base.headlessRuntime(size: Vec2(400, 300)).recoversPanics)
+
+        let rt = base.recoverPanics(true).onPanic { s, _, _ in s.seen += 1 }.headlessRuntime(size: Vec2(400, 300))
+        XCTAssertTrue(rt.recoversPanics)
+        _ = rt.frame(at: 0)
+        XCTAssertTrue(hasKey(rt, "rune-panic-fallback"))
+        XCTAssertEqual(rt.panicReport?.message, "app view failed")
+        XCTAssertEqual(rt.state.seen, 1)
+
+        let custom = base.recoverPanicsWith { _, r, _ in text(r.details).key("custom") }.headlessRuntime(size: Vec2(400, 300))
+        _ = custom.frame(at: 0)
+        XCTAssertEqual(textOf(custom, "custom"), "[view] app view failed")
+
+        // WindowSpec forwarders carry the option into the window's runtime configuration.
+        let spec = AppWindowSpec(app: base, key: "w").recoverPanics(true).onPanic { s, _, _ in s.seen += 10 }
+        #if os(Windows) || os(Linux) || os(macOS)
+        XCTAssertEqual(spec.desktopBuilder?.panicRecoveryConfig.recoverPanics, true)
+        #endif
+        let windowRt = Runtime<S>(state: S(), viewport: Vec2(400, 300), pixelScale: 1, view: view)
+        spec.configureRuntime?(windowRt)
+        XCTAssertTrue(windowRt.recoversPanics)
+        _ = windowRt.frame(at: 0)
+        XCTAssertTrue(hasKey(windowRt, "rune-panic-fallback"))
+        XCTAssertEqual(windowRt.state.seen, 10)
+    }
+
     func testExplicitReportPanicEntryPointAndRuntimeRecover() {
         struct S { var notes: [String] = [] }
         let rt = makeRuntime(S()) { _, _ in el().key("root").size(50, 50) }
