@@ -46,3 +46,22 @@ public enum WebTestIdAttribute {
     @inline(__always) private static func isASCIIAlpha(_ b: UInt8) -> Bool { isASCIIUpper(b) || (b >= 0x61 && b <= 0x7A) }
     @inline(__always) private static func isASCIIDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
 }
+
+// MARK: - Web Automation Mode (`App::web_automation`, upstream efdfd97e1)
+
+extension App {
+    /// On web, opts into Playwright-compatible automation mode on the accessibility mirror:
+    /// mirrored controls become pointer-actionable (`pointer-events: auto`) with pointer and
+    /// secondary-button forwarding into the canvas pipeline without double-firing, and mirrored
+    /// text fields stay mounted as value-synced `<input>`/`<textarea>` controls (password fields
+    /// keep an empty DOM value) with direct value replacement for `fill()`, `inputValue()` and
+    /// `toHaveValue()`. Ignored on native.
+    ///
+    /// `globalThis.RUNE_AUTOMATION` read at mount overrides this setting without a rebuild
+    /// (truthy values other than `"0"`, `"false"` and `"off"` enable it). Defaults to `false`.
+    public func webAutomation(_ enabled: Bool) -> App<State> {
+        var copy = self
+        copy.isWebAutomation = enabled
+        return copy
+    }
+}
