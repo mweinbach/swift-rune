@@ -42,7 +42,7 @@ function bindMarker(gl, layer, marker, isGroup, fadeStops) {
     gl.uniform4fv(u.uRect, marker, 0, 4);
     gl.uniform4fv(u.uRadii, marker, 4, 4);
     // Cached layers use radii to encode their identity rather than a radial hole.
-    if (isGroup && marker[19] < 0.5) gl.uniform4fv(u.uHole, marker, 4, 4);
+    if (isGroup && !(marker[19] >= 0.5 && marker[19] < 1.5)) gl.uniform4fv(u.uHole, marker, 4, 4);
     else gl.uniform4f(u.uHole, 0, 0, 0, 0);
     gl.uniform4f(u.uPose, marker[14], marker[15], marker[13], marker[11]);
 }
@@ -327,7 +327,7 @@ export class RuneWebFrameRenderer {
                     let target = null;
                     if (stack.at(-1).target && rect && rect[2] > 0 && rect[3] > 0) {
                         const parent = stack.at(-1);
-                        const hit = marker[19] >= 0.5 && this.cache.lookup(marker);
+                        const hit = marker[19] >= 0.5 && marker[19] < 1.5 && this.cache.lookup(marker);
                         if (hit) {
                             bindMarker(gl, driver.layer, marker, true, fadeStops);
                             driver.fullscreen(1, parent.target, hit, hit, parent.additive);
@@ -348,7 +348,7 @@ export class RuneWebFrameRenderer {
                         group.additive, [0, 0, group.target.width, group.target.height]) : group.target;
                     bindMarker(gl, driver.layer, group.marker, true, fadeStops);
                     driver.fullscreen(1, parent.target, source, source, parent.additive);
-                    if (group.marker[19] >= 0.5) this.cache.store(group.marker, source);
+                    if (group.marker[19] >= 0.5 && group.marker[19] < 1.5) this.cache.store(group.marker, source);
                     source.inUse = group.target.inUse = false;
                 } else if (!stack.at(-1).target) {
                     continue;

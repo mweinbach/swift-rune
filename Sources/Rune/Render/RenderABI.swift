@@ -1345,6 +1345,8 @@ public struct RenderFrame: Sendable {
     public var residentTracker: ResidentLayerTracker?
     /// Packed 2D subpixel geometry uniforms for non-stripe displays (PenTile, QD-OLED, S-Stripe, WOLED, custom).
     public var subpixelGeometry: RenderSubpixelGeometry
+    /// Custom `El.shader` passes for this frame's layer markers (`Runtime::element_shaders`).
+    public var elementShaders: [ElementShaderDraw] = []
 
     public init(
         width: Int,

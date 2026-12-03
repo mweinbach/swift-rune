@@ -29,6 +29,8 @@ public struct LayerPlanScope: Sendable, Equatable {
     public var free: Bool
     public var frame: SIMD4<Float>
     public var hole: SIMD4<Float>
+    /// The layer runs a custom `El.shader` pass, so it always isolates (`Layer::shader`).
+    public var shader: Bool
 
     public init(
         begin: UInt32,
@@ -48,7 +50,8 @@ public struct LayerPlanScope: Sendable, Equatable {
         turn: (Float, SIMD2<Float>)? = nil,
         free: Bool = false,
         frame: SIMD4<Float>? = nil,
-        hole: SIMD4<Float> = .zero
+        hole: SIMD4<Float> = .zero,
+        shader: Bool = false
     ) {
         self.begin = begin
         self.end = end
@@ -68,6 +71,7 @@ public struct LayerPlanScope: Sendable, Equatable {
         self.free = free
         self.frame = frame ?? edges
         self.hole = hole
+        self.shader = shader
     }
 
     public static func == (lhs: LayerPlanScope, rhs: LayerPlanScope) -> Bool {
@@ -90,7 +94,8 @@ public struct LayerPlanScope: Sendable, Equatable {
         lhs.turn?.1 == rhs.turn?.1 &&
         lhs.free == rhs.free &&
         lhs.frame == rhs.frame &&
-        lhs.hole == rhs.hole
+        lhs.hole == rhs.hole &&
+        lhs.shader == rhs.shader
     }
 }
 
@@ -525,6 +530,7 @@ public struct LayerPlanner: @unchecked Sendable {
                 abs(layer.clip.w - round(layer.clip.w)) < 1e-3
             )
             if cache == nil &&
+                !layer.shader &&
                 layer.opacity == 1.0 &&
                 layer.blend == .sourceOver &&
                 !additiveParent &&

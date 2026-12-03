@@ -1076,16 +1076,28 @@ internal final class RenderFrameEngine {
 
                     layersPool.recordExtraPass(1)
                     var compositedSource = finished.texture
+                    // `El.shader` (params.w == 2) runs ahead of the layer blur (`layers/encode.rs`).
+                    if scopeInst.params.w >= 1.5, finished.cacheNodeId == nil,
+                       let shaded = layersPool.encodeElementShader(
+                           frame: frame, scopeIndex: finished.scopeIndex, source: finished.texture,
+                           layerOrigin: finished.origin, contentSize: finished.contentSize,
+                           device: device, commandBuffer: commandBuffer
+                       ) {
+                        compositedSource = shaded
+                    }
                     if finished.blurSigma > 0.05,
                        let blurPipeline = breakers.checkingGpu(.layerBlur, { try ensureLayerBlurPipeline() }) {
                         if let blurred = blurPipeline.encode(
                             device: device,
                             commandBuffer: commandBuffer,
                             pool: layersPool,
-                            source: finished.texture,
+                            source: compositedSource,
                             sigma: finished.blurSigma,
                             additive: finished.additive
                         ) {
+                            if blurred !== compositedSource, compositedSource !== finished.texture {
+                                layersPool.recycleTarget(compositedSource)
+                            }
                             compositedSource = blurred
                         }
                     }
@@ -1111,7 +1123,7 @@ internal final class RenderFrameEngine {
                         contentSize: finished.contentSize,
                         scopeInst: scopeInst,
                         clampSource: scopeInst.params.x >= 0.5,
-                        radiiOverride: (finished.cacheNodeId != nil || scopeInst.params.w >= 0.5) ? .zero : scopeInst.radii,
+                        radiiOverride: (finished.cacheNodeId != nil || (scopeInst.params.w >= 0.5 && scopeInst.params.w < 1.5)) ? .zero : scopeInst.radii,
                         clearIndex: i
                     )
                     if finished.cacheNodeId == nil, compositedSource !== finished.texture {

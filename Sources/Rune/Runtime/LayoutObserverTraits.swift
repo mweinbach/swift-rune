@@ -37,7 +37,7 @@ struct LayoutObserverTraits {
             if el.layout.aspectRatio == nil, (el.layout.width == .auto) != (el.layout.height == .auto) {
                 add(.pictureAspect)
             }
-        } else if el.liveText != nil || !el.liveBindings.isEmpty {
+        } else if el.liveText != nil || !el.liveBindings.isEmpty || el.elementShader?.hasLive == true {
             add(.liveSource)
         }
         if el.isFocusSelected { add(.focusSelected) }

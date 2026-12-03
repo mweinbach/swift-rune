@@ -314,7 +314,7 @@ void rune_layers_cache_begin(RuneGLLayers *layers) {
         const float *p = plan->begin;
         // Only protect textures the painter will sample. Hidden subtrees and
         // the children of a hit must remain eligible for LRU eviction.
-        if (plan->hidden || (p[19] >= 0.5f && rune_cache_pin(layers->cache, rune_cache_key(p)))) {
+        if (plan->hidden || (p[19] >= 0.5f && p[19] < 1.5f && rune_cache_pin(layers->cache, rune_cache_key(p)))) {
             i = plan->subtree_end;
         } else {
             i++;
@@ -555,11 +555,12 @@ static FrameStyle unpack_style(int kind, const void *instance128) {
     memcpy(packed, (const unsigned char *)instance128 + sizeof(lanes), sizeof(packed));
     style.enabled = 1;
     style.additive = kind == 8 && lanes[16] >= 0.5f;
-    style.cached = kind == 8 && lanes[19] >= 0.5f;
+    // params.w: 1 = El.cache layer, 2 = El.shader layer (drawn unshaded on GL).
+    style.cached = kind == 8 && lanes[19] >= 0.5f && lanes[19] < 1.5f;
     if (style.cached) style.cache_key = rune_cache_key(lanes);
     memcpy(style.clip, lanes + 24, sizeof(style.clip));
     // Cached markers use radii for the cache key.
-    if (kind == 8 && lanes[19] < 0.5f) memcpy(style.hole, lanes + 4, sizeof(style.hole));
+    if (kind == 8 && !style.cached) memcpy(style.hole, lanes + 4, sizeof(style.hole));
     style.pose[0] = lanes[14];
     style.pose[1] = lanes[15];
     style.pose[2] = lanes[13];
@@ -714,7 +715,8 @@ static void swap_target(Target *a, Target *b) {
 }
 
 int rune_layers_cache_composite(RuneGLLayers *layers, const float *marker, const void *instance128) {
-    if (((const float *)instance128)[19] < 0.5f) return 0;
+    const float cache_flag = ((const float *)instance128)[19];
+    if (cache_flag < 0.5f || cache_flag >= 1.5f) return 0;
     FrameStyle style = unpack_style(8, instance128);
     GLuint texture = rune_cache_lookup(layers->cache, style.cache_key);
     if (!texture) return 0;

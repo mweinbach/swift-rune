@@ -66,7 +66,7 @@ function beginScope(p, base, index, parent, viewport) {
     return {
         index, parent, clip, grow, angle, pivotX, pivotY, free, frame, limit,
         support: (parent?.support ?? 0) + grow,
-        cached: p[base + 19] >= 0.5,
+        cached: p[base + 19] >= 0.5 && p[base + 19] < 1.5, // 2 = El.shader layer
         hidden: p[base + 11] <= 0,
         edges: [x, y, f(x + p[base + 2]), f(y + p[base + 3])],
     };

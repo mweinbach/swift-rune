@@ -517,6 +517,8 @@ public final class LayersPool {
     public private(set) var frameNumber: UInt64 = 0
     public private(set) var peakBytes: UInt64 = 0
     public var planner = LayerPlanner()
+    /// Compiled `El.shader` pipelines (bounded LRU, `element_shader::Cache`), created on first use.
+    var elementShaderCache: MetalElementShaderCache?
 
     public var spareCount: Int { spare.count }
     public var retainedCount: Int { retainedList.count }
@@ -800,7 +802,9 @@ public final class LayersPool {
                 } ?? NO_CLIP
                 let rawSigma = min(max(inst.params.z, 0.0), LayerBlurConstants.maxSigma)
                 let sigma: Float = rawSigma >= 0.05 ? rawSigma : 0.0
-                let isCached = inst.params.w >= 0.5
+                // `params.w`: 1 = `El.cache` layer, 2 = `El.shader` layer (`LAYER_SHADER_PARAM`).
+                let isCached = inst.params.w >= 0.5 && inst.params.w < 1.5
+                let isShaded = inst.params.w >= 1.5
                 let cacheKey: (UInt64, UInt64)? = isCached
                     ? (unpackFloat4ToU64(inst.radii), unpackFloat4ToU64(inst.uv))
                     : nil
@@ -852,7 +856,8 @@ public final class LayersPool {
                     turn: turn,
                     free: free,
                     frame: frame,
-                    hole: isCached ? .zero : inst.radii
+                    hole: isCached ? .zero : inst.radii,
+                    shader: isShaded
                 )
                 let sIdx = scopes.count
                 beginInstanceToScopeIndex[idx] = sIdx

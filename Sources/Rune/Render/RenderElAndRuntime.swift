@@ -968,6 +968,8 @@ extension Runtime {
         syncTextDisplayContext()
         let displayCtx = textSystem.displayContext
         cyclePaint.begin(generation: viewCommitCount)
+        paintElementShaders.removeAll(keepingCapacity: true)
+        paintShaderClocksActive = false
         if publishHitGeometry { kitHooks.unseenPresence.beginFrame() }
         activePaintedLoopWake = nil
         activePaintedLoopsAnimating = false
@@ -1353,6 +1355,7 @@ extension Runtime {
                 || n.el.runtimeExtra(RenderExtrasKey.effectSpec) != nil
                 || n.el.runtimeExtra("systemMaterial") != nil
                 || n.el.backdropBlur > 0
+                || (n.el.elementShader.map { $0.usesClock || $0.hasLive } ?? false)
                 || withUnsafePointer(to: n) { nPtr in
                     nPtr.pointee.element.withValuePointer { hasLiveAnimatedIconOnNode(nPtr, el: $0) }
                 }
@@ -2315,7 +2318,8 @@ extension Runtime {
                 frameFadeStops: &frameFadeStops,
                 savedNodeStates: &savedNodeStates,
                 instances: &instances,
-                marks: &marks
+                marks: &marks,
+                now: now
             )
             let blurHole = layerSetup.blurHole
             let layerStartIdx = layerSetup.layerStartIdx
@@ -3983,6 +3987,13 @@ extension Runtime {
             animSources |= AnimSource.loop
         }
         finishAnimatedIconFrame(at: now)
+        if paintShaderClocksActive && cxSettings.viewTimeScale > 0 {
+            // A visible clocked `El::shader` keeps drawing frames (`AnimSource::SHADER_CLOCK`).
+            isAnimating = true
+            animSources |= AnimSource.shaderClock
+        } else {
+            animSources &= ~AnimSource.shaderClock
+        }
 
         let clear = clearColor.simd4(srgb: srgbBlend)
         var output = RenderFrame(
@@ -4018,6 +4029,8 @@ extension Runtime {
         output.glyphPagePatches = glyphAtlas.patches
         output.rawGlyphPagePatches = glyphAtlas.rawPatches
         output.elidedLayers = elidedLayers
+        paintElementShaders = ElementShaderDraw.remap(paintElementShaders, to: output.instances)
+        output.elementShaders = paintElementShaders
         imagePacker.publish(into: &output)
         if publishHitGeometry {
             lastPaintInstanceCount = instances.count
@@ -4438,6 +4451,7 @@ extension Runtime {
             && el.backdropBlur <= 0
             && el.runtimeExtra(RenderExtrasKey.effectSpec) == nil
             && el.runtimeExtra("systemMaterial") == nil
+            && el.runtimeExtra(RenderExtrasKey.elementShader) == nil
             && !hasDynamicInSubtree()
         let effScale = sc.x * scale
         var nodePaintHash: UInt64 = 0xCBF2_9CE4_8422_2325
@@ -5999,7 +6013,8 @@ extension Runtime {
         frameFadeStops: inout SIMD2<Float>,
         savedNodeStates: inout [NodeId: SavedRaisedNodeState],
         instances: inout [RenderInstance],
-        marks: inout [UInt32]
+        marks: inout [UInt32],
+        now: Double
     ) -> PaintHeaderLayerSetup {
         var rectClip = initialRectClip
         var mergedFadeWidth = initialMergedFadeWidth
@@ -6144,7 +6159,10 @@ extension Runtime {
         let layerOp = el.elLayerOpacity
         let paintEffOpacity = (effOpacity * layerOp).clamped(to: 0...1)
         let layerOpacityNeedsLayer = paintEffOpacity > 0.001 && paintEffOpacity < 0.999 && layerOp < 0.999 && (hasChildren || ownPaintsCount >= 2)
-        let needsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer
+        // `El::shader` isolates its subtree so the fragment shader can sample it (paint/build/layers.rs).
+        let ownShader = el.elementShader
+        let shaderIsolate = ownShader != nil && paintEffOpacity > 0.001 && rectPx.z > 0 && rectPx.w > 0
+        let needsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer || shaderIsolate
 
         var nextChildClip: RenderClipState
         if needsLayer {
@@ -6260,7 +6278,7 @@ extension Runtime {
 
         // 1b. Self-fading backdrop effect slot (`b171244f2`, `layers.rs:419-442` + `slots.rs::push_backdrop_effect`):
         let ownLayerIsNonOpacity = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4
-            || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer
+            || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer || shaderIsolate
         var effectEmitted = false
         if !ownLayerIsNonOpacity,
            let eff = effectSpec,
@@ -6351,6 +6369,24 @@ extension Runtime {
                     angle: el.rotate,
                     pivot: turnPivot
                 )
+            }
+            if shaderIsolate, let shader = ownShader {
+                let effScale = max(sc.x * scale, 1e-4)
+                let resolved = shader.uniformData.resolve()
+                let draw = ElementShaderDraw(
+                    layerInstance: UInt32(instances.count),
+                    spec: shader.spec,
+                    logicalSize: SIMD2<Float>(rectPx.z / effScale, rectPx.w / effScale),
+                    elementRect: rectPx,
+                    scale: effScale,
+                    time: shader.usesClock ? Float(now) : 0,
+                    params: resolved.params,
+                    paramCount: resolved.count
+                )
+                if shader.usesClock { paintShaderClocksActive = true }
+                scopeInst.params.w = layerShaderParam
+                scopeInst.uv = packU64ToFloat4(draw.stateHash)
+                paintElementShaders.append(draw)
             }
             innerLayerStartIdx = instances.count
             instances.append(scopeInst)

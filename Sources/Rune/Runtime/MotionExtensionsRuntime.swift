@@ -283,6 +283,7 @@ extension Runtime {
                 (AnimSource.scaleSettle, "motion: scale settle"),
                 (AnimSource.video, "motion: video"),
                 (AnimSource.textFill, "motion: text fill"),
+                (AnimSource.shaderClock, "motion: a shader clock"),
             ]
             let why: String = otherReasons.first(where: { (nonLoopSources & $0.0) != 0 }).map { $0.1 } ?? "motion: unknown"
             return .failure(LoopStepRefusal(why))
