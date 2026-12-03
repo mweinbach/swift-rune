@@ -1115,7 +1115,8 @@ public enum Win32Placement {
         minOuter: (Int32, Int32),
         center: Bool,
         visible: [Int32],
-        anchor: ResizeAnchor
+        anchor: ResizeAnchor,
+        aspect: WindowAspectConstraint? = nil
     ) -> WindowPosPlan {
         guard current.count == 4, visible.count == 4 else {
             let x = current.count > 0 ? current[0] : 0
@@ -1137,10 +1138,13 @@ public enum Win32Placement {
         let w: Float
         let h: Float
         if let o = outer {
+            // Aspect-preserving clamp when the content ratio is active (`2a85fdc73`
+            // `plan_window_pos(..., aspect)`; chrome = window border sums).
             let ow = Float(max(o.0, 1))
             let oh = Float(max(o.1, 1))
-            w = vw > 0 ? min(ow, max(vw, minO.0)) : ow
-            h = vh > 0 ? min(oh, max(vh, minO.1)) : oh
+            (w, h) = WindowFrame.clampOuterToVisible(
+                outer: (ow, oh), minOuter: minO, visibleSize: (vw, vh), aspect: aspect
+            )
         } else {
             w = cur[2]
             h = cur[3]

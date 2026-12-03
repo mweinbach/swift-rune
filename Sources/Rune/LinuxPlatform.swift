@@ -487,6 +487,7 @@ final class LinuxWindowSession<State> {
         let appMin = app.minSize.map { ($0.x, $0.y) }
         let limits = opts.sizeLimits(appMin: app.isFitContentHeight ? opts.fitMinSize(appMin: appMin) : appMin)
         let frame = DesktopWindowFrame(limits: limits)
+        frame.aspectRatio = app.contentAspectRatioValue.flatMap { $0.0 > 0 && $0.1 > 0 ? $0 : nil }
         windowFrame = frame
         let visible = opts.visible && !app.isWindowless
         let options = RuneLinuxWindowOptions(

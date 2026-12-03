@@ -421,6 +421,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
          app: App<State>, handle: WindowHandle, wake: Win32Wake, parsed: ToolingArgs,
          limits: ((Float, Float), (Float, Float)?)) throws {
         let frame = DesktopWindowFrame(limits: limits)
+        frame.aspectRatio = app.contentAspectRatioValue.flatMap { $0.0 > 0 && $0.1 > 0 ? $0 : nil }
         windowFrame = frame
         // Standard OS-decorated windows get a Win32 menu bar; custom-titlebar and borderless
         // windows keep it unattached so Rune's custom chrome is not clobbered. It attaches while
