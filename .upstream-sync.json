@@ -1,9 +1,9 @@
 {
   "swiftExecutables" : 99,
   "swiftTargets" : 19,
-  "syncedAt" : "2026-12-01T18:25:24Z",
-  "syncedCommit" : "1f3a963069563315d5488fd8d3c26270d870f40c",
-  "syncedCommitDate" : "2026-12-01T07:07:42-06:00",
-  "syncedCommitSubject" : "feat(wayland): support idle inhibition on layer-shell overlays (#3056) (#3080)",
+  "syncedAt" : "2026-12-03T12:04:12Z",
+  "syncedCommit" : "dc55e616eab6fbc9512af17c9af13e5d7292e9fd",
+  "syncedCommitDate" : "2026-12-02T18:54:07-06:00",
+  "syncedCommitSubject" : "fix(ios): update keys_tests background expectations for lifecycle effects (#3354)",
   "upstreamRepo" : "https:\/\/github.com\/anomalyco\/rune"
 }
