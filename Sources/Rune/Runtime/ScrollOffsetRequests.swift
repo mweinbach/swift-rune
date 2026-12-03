@@ -62,7 +62,7 @@ extension Runtime {
     /// own motion only. App requests arm the viewport's hover hold after a jump of more than
     /// 1e-3 (`st.nudge.arm(now)`). Keyboard paging releases that hold. Returns whether a jump moved it.
     @discardableResult
-    internal func applyScrollOffsetRequest(path: String, x reqX: Float?, y reqY: Float?, glide: Spring?, cut: Bool, animNow: Double, holdHover: Bool = true, recordJump: Bool = false) -> Bool {
+    internal func applyScrollOffsetRequest(path: String, x reqX: Float?, y reqY: Float?, glide: Spring?, cut: Bool, animNow: Double, holdHover: Bool = true, recordJump: Bool = false, hand: Bool = false) -> Bool {
         let axes = nodeByPath[path].map { flatNodes[$0].el.layout.scrollAxes } ?? .both
         let want: [Float?] = [
             axes.contains(.horizontal) ? reqX : nil,
@@ -143,6 +143,9 @@ extension Runtime {
             )
             var aims = scrollOffsetAims[path] ?? ScrollOffsetAims(spring: spring)
             aims.spring = spring
+            // `ScrollMode::Glide { direct }` / `XMotion::Glide { direct }` (a32871137): a hand
+            // glide's steps are the hand's moves; a later programmatic request makes it the app's.
+            aims.hand = hand
             for a in 0..<2 where want[a] != nil {
                 aims.lanes[a] = glides[a].map { ScrollOffsetAims.Lane(aim: $0.aim, set: $0.end) }
             }
@@ -181,10 +184,31 @@ extension Runtime {
                 pendingScrollJumpPaths.insert(path)
             }
         }
-        if moved && holdHover {
+        // `apply_jumps`: a hand jump (`Tx.scrollToWithHand` under reduced motion or a settled
+        // frame) arms no hover hold (`moved > 1e-3 && !hand`).
+        if moved && holdHover && !hand {
             armScrollNudge(path: path, at: currentTime)
         }
         return moved
+    }
+
+    /// One `Tx.scrollToWithHand` request after `applyScrollOffsetRequest` moved or started a glide
+    /// on viewport `path` (`offset.rs::scroll_to_offsets` `any_hand` / `hand_moved`, a32871137):
+    /// run after entering the glide so `releaseHoverHold` sees layout moving and hover follows
+    /// rows carried under a still pointer, help closes, and a held press inside the scrolled
+    /// viewport is cancelled so releasing after scrolling does not click it.
+    internal func handScrollBegan(path: String, moved: Bool, at now: Double) {
+        let nid = NodeId.hash("scroll:\(path)")
+        let gliding = scrollGlidingPaths.contains(path) && scrollOffsetAims[path]?.hand == true
+            && scrollStore.isMoving(nid, Props.SCROLL)
+        if gliding || moved {
+            markScrollMovedByHand(path: path)
+        }
+        releaseHoverHold()
+        dismissHelp(at: now)
+        if (gliding || moved), let scrollIdx = nodeByPath[path] {
+            cancelPressedOnScrollIfNeeded(scrollNodeIndex: scrollIdx, at: now)
+        }
     }
 
     /// The scroll range includes the space closing rows still occupy. The natural layout supplies
@@ -358,6 +382,9 @@ internal struct ScrollOffsetAims: Sendable, Equatable {
     }
     var lanes: [Lane?] = [nil, nil]
     var spring: Spring
+    /// Driven as a hand scroll (`Tx.scrollToWithHand`): its steps mark the viewport scrolled by
+    /// hand (`ScrollSource::Direct`, `st.moved()`), as a wheel's ease does.
+    var hand: Bool = false
 
     init(spring: Spring) { self.spring = spring }
 }

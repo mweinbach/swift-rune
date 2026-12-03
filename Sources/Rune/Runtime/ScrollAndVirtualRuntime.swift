@@ -3204,8 +3204,9 @@ extension Runtime {
         }
 
         /// `offset.rs::scroll_to_offsets` + `apply_jumps` (`ScrollOffsetRequests.swift`).
-        func applyOffsetRequest(path: String, x: Float?, y: Float?, glide: Spring?) {
-            applyScrollOffsetRequest(path: path, x: x, y: y, glide: glide, cut: cut, animNow: now, recordJump: true)
+        func applyOffsetRequest(path: String, x: Float?, y: Float?, glide: Spring?, hand: Bool = false) {
+            let moved = applyScrollOffsetRequest(path: path, x: x, y: y, glide: glide, cut: cut, animNow: now, recordJump: true, hand: hand)
+            if hand { handScrollBegan(path: path, moved: moved, at: now) }
         }
 
         for landing in offsets {
@@ -3241,7 +3242,7 @@ extension Runtime {
             } else if let vIdx = scrollViewportForOffset(key: req.key, x: req.x, y: req.y) {
                 let path = flatNodes[vIdx].path
                 // Only the axes the request names move (`offset.rs`: `r.x` / `r.y`).
-                applyOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide)
+                applyOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, hand: req.hand)
             }
         }
 

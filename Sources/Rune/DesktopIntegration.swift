@@ -4661,6 +4661,7 @@ public struct OverlayOptions: Sendable, Equatable {
     public var maxSize: Vec2? = nil
     public var fontSmoothing: FontSmoothing? = nil
     public var wheelGlide: Bool? = nil
+    public var wheelCurve: WheelCurve? = nil
     public var wheelLine: Float? = nil
     public var macosColorSpace: MacColorSpace = .srgb
     public var windowBackdrop: WindowBackdrop = .none
@@ -5105,6 +5106,8 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         if let smoothing = opts.fontSmoothing {
             rt.fontSmoothing = smoothing
         }
+        if let glide = opts.wheelGlide { rt.setWheelGlide(glide) }
+        if let curve = opts.wheelCurve { rt.setWheelCurve(curve) }
         rt.clearColor = Color.transparent
         rt.setSystemContrast(prefs.contrast)
         rt.setLiveVisible(false)

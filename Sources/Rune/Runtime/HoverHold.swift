@@ -69,15 +69,17 @@ internal struct HoverHold: Sendable, Equatable {
 extension Runtime {
     // MARK: Scroll carries & nudges (`hover.rs::scroll_carries`, `offset.rs::step_nudges`)
 
-    /// A glide, an instant scroll or stick-bottom slack carries content under a still pointer.
+    /// A glide, a wheel's ease, an instant scroll or stick-bottom slack carries content under a
+    /// still pointer (`hover.rs::scroll_carries`: `s.mode.wheel().is_some()` / `XMotion::Wheel`).
     internal func scrollCarries(path: String, at now: Double) -> Bool {
         scrollGlidingPaths.contains(path)
+            || wheelCurvesY[path] != nil || wheelCurvesX[path] != nil
             || scrollNudges[path]?.holdAt(now: now) == true
             || slice2State.scrollSlacks[path]?.moving == true
     }
 
     internal func anyScrollCarries(at now: Double) -> Bool {
-        !scrollGlidingPaths.isEmpty || isHoverHeldByNudge(at: now)
+        !scrollGlidingPaths.isEmpty || hasActiveWheelGlides || isHoverHeldByNudge(at: now)
             || slice2State.scrollSlacks.values.contains(where: \.moving)
     }
 

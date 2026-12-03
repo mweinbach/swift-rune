@@ -1154,8 +1154,10 @@ public final class Runtime<State> {
     internal var scrollGlidingPaths: Set<String> = []
     /// Chromium-style notched mouse wheel glide toggle (`Runtime::set_wheel_glide`, `#1150`).
     internal var wheelGlideEnabled: Bool = true
-    internal var wheelCurvesY: [String: WheelCurve] = [:]
-    internal var wheelCurvesX: [String: WheelCurve] = [:]
+    /// Easing curve for whole wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`, a32871137).
+    internal var wheelCurveSetting: WheelCurve = .chromium
+    internal var wheelCurvesY: [String: WheelEase] = [:]
+    internal var wheelCurvesX: [String: WheelEase] = [:]
     private var lastWheelGlideTime: Double? = nil
     internal var directScrolledPaths: Set<String> = []
     internal var virtualLists: [String: RuntimeVirtualListState] = [:]
@@ -2712,6 +2714,7 @@ public final class Runtime<State> {
                 let nid = NodeId.hash("scroll:" + path)
                 if var cur = scrollStore.get(nid, Props.SCROLL) {
                     var wasGliding = false
+                    let handGlide = scrollOffsetAims[path]?.hand == true
                     if scrollGlidingPaths.contains(path), let landed = landScrollGlideLanes(path: path) {
                         // Upstream `offset.rs::glide_axis` (`LAND = 0.1`, `|v| < 40 * LAND`) lands
                         // each axis of a glide at its exact end on its own.
@@ -2729,7 +2732,7 @@ public final class Runtime<State> {
                     if scrollOffsets[path] != clamped {
                         scrollOffsets[path] = clamped
                         frameMovedScrollPaths.insert(path)
-                        if !wasGliding && !scrollGlidingPaths.contains(path) {
+                        if handGlide || (!wasGliding && !scrollGlidingPaths.contains(path)) {
                             markScrollMovedByHand(path: path)
                         }
                         anyScrollMoved = true
@@ -16639,6 +16642,7 @@ public final class Runtime<State> {
         if let (sans, mono) = tx.runtimeActions["fontFamilies"] as? (String, String) {
             setFontFamilies(sans, mono)
         }
+        applyTxWheelSettings(tx)
         var blurDroppedFocus = false
         if tx.blurFocusRequested {
             blurDroppedFocus = (focusedPath != nil || focusedKey != nil)
@@ -16758,7 +16762,8 @@ public final class Runtime<State> {
                 guard let index = scrollViewportForOffset(key: req.key, x: req.x, y: req.y) else { continue }
                 let path = flatNodes[index].path
                 let cur = scrollOffsets[path] ?? .zero
-                applyScrollOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, cut: false, animNow: animNow, recordJump: true)
+                let moved = applyScrollOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, cut: false, animNow: animNow, recordJump: true, hand: req.hand)
+                if req.hand { handScrollBegan(path: path, moved: moved, at: now) }
                 if scrollOffsets[path] != cur {
                     frameMovedScrollPaths.insert(path)
                     anySnapped = true
@@ -17072,6 +17077,7 @@ public final class Runtime<State> {
                 survivedMinimize = nil
             }
             let shouldDirty = changed || tx.isForceCommitRequested
+            let wheelStale = txWheelSettingsStale(tx)
             applyTx(
                 tx,
                 at: t,
@@ -17096,6 +17102,7 @@ public final class Runtime<State> {
                 || tx.fontSmoothingRequest.map { $0 != fontSmoothing } == true
                 || tx.textDisplayPolicyRequest.map { $0 != textDisplayPolicy } == true
                 || (needsCommit && !prevNeedsCommit)
+                || wheelStale
             let stale = changed || txHasFrameWork || (tx.blurFocusRequested && hadFocusBeforeUpdate)
             return (stale, survivedMinimize)
         }

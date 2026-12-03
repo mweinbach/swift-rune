@@ -92,6 +92,8 @@ public enum MacOSApp {
         runtime.urlOpener.headless = false
         runtime.srgbBlend = appBuilder.srgbBlendEnabled
         runtime.fontSmoothing = parsed.fontSmoothing ?? appBuilder.fontSmoothingMode
+        runtime.setWheelGlide(appBuilder.wheelGlideEnabled)
+        runtime.setWheelCurve(appBuilder.wheelCurveSetting)
         runtime.textDisplayPolicy = parsed.applyingTextDisplayOverrides(to: appBuilder.textDisplayPolicyValue)
         if let explicitDisplay = appBuilder.displayRenderingInfoValue {
             _ = runtime.setDisplayRenderingInfo(explicitDisplay)
