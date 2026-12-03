@@ -811,6 +811,8 @@ extension El {
         dstBox.value.onFocusChange = lifter.wrap1(srcBox.value.onFocusChange, &hasHandler)
         dstBox.value.onFocusWithinChange = lifter.wrap1(srcBox.value.onFocusWithinChange, &hasHandler)
         dstBox.value.onKeyPreview = lifter.wrapBool1(srcBox.value.onKeyPreview, &hasHandler)
+        dstBox.value.keyLayer = lifter.wrapBool1(srcBox.value.keyLayer, &hasHandler)
+        dstBox.value.keyLayerUp = lifter.wrapBool1(srcBox.value.keyLayerUp, &hasHandler)
         dstBox.value.onAnyPress = lifter.wrap2(srcBox.value.onAnyPress, &hasHandler)
         if !srcBox.value.edgeDrags.isEmpty {
             hasHandler = true

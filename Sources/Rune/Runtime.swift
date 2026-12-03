@@ -1208,6 +1208,8 @@ public final class Runtime<State> {
     private var sceneRideTrailingIds: Set<NodeId> = []
     internal var selectionState = RuntimeSelectionState()
     internal var sync2921 = Sync2921RuntimeState<State>()
+    /// `El.keyLayer` boundary for the key-down being routed (`1e4bd1e79`; see Input/KeyLayer.swift).
+    internal var keyLayerRoute = KeyLayerRouteState()
     internal var nativeInspection: NativeFrameInspection?
     internal var lastPoseNodes: [PoseNodeSnapshot] = []
     internal var lastMotionElements: [MotionElement] = []
@@ -15518,12 +15520,16 @@ public final class Runtime<State> {
                 return true
             }
         }
+        // `El.keyLayer` (`1e4bd1e79`): focus outside the active layer hears it first; inside, routing stays in it.
+        let prevKeyLayerRoute = keyLayerRoute
+        defer { keyLayerRoute = prevKeyLayerRoute }
+        if beginKeyLayerRoute(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
         // Outermost-first `El.onKeyPreview` along focused ancestor chain (or root) runs before element handlers.
         do {
             var previewChain: [Int] = []
             if let fPath = focusedPath, let fIdx = nodeByPath[fPath] {
                 var cur: Int? = fIdx
-                while let i = cur, flatNodes.indices.contains(i) {
+                while let i = cur, flatNodes.indices.contains(i), keyLayerAllows(i) {
                     previewChain.append(i)
                     if flatNodes[i].el.isModal { break }
                     cur = flatNodes[i].parentIndex
@@ -15553,6 +15559,10 @@ public final class Runtime<State> {
         if appFirst && ev.key == .enter && ev.mods == .none, tryDefaultButtonReturn(at: now, isRepeat: isRepeat) {
             return true
         }
+        // `d0e8fceed`: an open `El.onEscape` surface takes Escape before the unfocused window `onKey`.
+        if appFirst && ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
+            return true
+        }
         if appFirst && activeModalPath == nil && playgroundLive == nil,
            let globalOnKey {
             var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
@@ -15579,7 +15589,7 @@ public final class Runtime<State> {
             if fNode.el.handlers.editLens == nil {
                 var walkIdx: Int? = fIdx
                 while let curIdx = walkIdx {
-                    if flatNodes[curIdx].effectiveInert { break }
+                    if flatNodes[curIdx].effectiveInert || !keyLayerAllows(curIdx) { break }
                     if let onKey = flatNodes[curIdx].el.handlers.onKey {
                         var tx = makeTx(at: now, physicalKey: physKey, isRepeat: isRepeat)
                         if onKey(&state, ev, &tx) {
@@ -15700,6 +15710,7 @@ public final class Runtime<State> {
                     if ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
                         return true
                     }
+                    if runKeyLayerEscape(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
                     if edit.didRequestBlur && activeModalPath == nil {
                         if !isRepeat {
                             inputMachines.focusMachine.suppressedRepeatKey = ev.key
@@ -15855,6 +15866,7 @@ public final class Runtime<State> {
         if ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
             return true
         }
+        if runKeyLayerEscape(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
 
         // 2b. Unhandled Escape inside an active modal blurs focus and dismisses the innermost modal
         // (blocking key repeat so held Escape never cascades through stacked modals).
@@ -15916,6 +15928,8 @@ public final class Runtime<State> {
             return true
         }
 
+        // A key passed on inside the active key layer reaches its boundary handler first (`1e4bd1e79`).
+        if runKeyLayerBoundary(ev, physicalKey: physKey, isRepeat: isRepeat, at: now) { return true }
         // 4. Root / global `onKey` handler (unhandled keys bubble to `globalOnKey`; ShortcutRegistry stays gated under modal)
         if activeModalPath == nil, let live = playgroundLive {
             if !live.typing(appState: state), let handled = playgroundAppKey(ev, at: now), handled {
@@ -17864,7 +17878,7 @@ public final class Runtime<State> {
         for idx in flatNodes.indices.reversed() {
             let node = flatNodes[idx]
             guard !node.effectiveInert,
-                  !subtreeExiting(idx),
+                  !subtreeExiting(idx), keyLayerAllows(idx),
                   let onEscape = node.el.handlers.onEscape else { continue }
             if isRepeat { return true }
             var tx = makeTx(at: now, isRepeat: false)
@@ -17936,6 +17950,7 @@ public final class Runtime<State> {
         }
         let restrictToInputsAndLists = !cxSettings.fullKeyboardAccess && !tabVisitsControls && !optionTab
         let candidateIndices = tabOrderIndices().filter { idx in
+            guard keyLayerAllows(idx) else { return false }
             guard restrictToInputsAndLists else { return true }
             let node = flatNodes[idx]
             return node.el.handlers.editLens != nil ||
@@ -17998,7 +18013,7 @@ public final class Runtime<State> {
         for idx in flatNodes.indices.reversed() {
             let node = flatNodes[idx]
             guard node.el.isDefaultButton, node.el.hasAuthoredHandlers, node.el.handlers.hasPress,
-                  !node.effectiveInert, !node.el.a11yDisabled, !subtreeExiting(idx),
+                  !node.effectiveInert, !node.el.a11yDisabled, !subtreeExiting(idx), keyLayerAllows(idx),
                   node.targetRect.width > 0, node.targetRect.height > 0 else { continue }
             var ancestor: Int? = idx
             while let i = ancestor, flatNodes[i].el.opacity > 0 {
