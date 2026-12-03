@@ -47,4 +47,26 @@ extension Runtime {
             wasPinnedToBottom.remove(path)
         }
     }
+
+    /// Mounted rows of virtual list `listPath` still drawn inside viewport `viewport` while a growth
+    /// stack in it moves (`motion_gate/loop_tests.rs::rows_under_a_fold_gliding_open_stay_mounted_while_they_show`):
+    /// once a keep unpins a fold opening at a pinned end (a1c125853), the window measured from
+    /// natural heights would drop rows below the fold that its glide still shows; they stay
+    /// mounted until they leave the drawn viewport.
+    internal func virtualRowsStillShowing(listPath: String, viewport: String, keys: [String], mounted: Range<Int>) -> [Int] {
+        guard !mounted.isEmpty, !growthRows.isEmpty,
+              let vp = presentedRectByPath[viewport] else { return [] }
+        let prefix = viewport + "/"
+        let moving = slice2State.growthScrollByKey.contains { gKey, vpPath in
+            vpPath == viewport && growthRows[gKey]?.track.moving == true
+                && (slice2State.growthRowPathByKey[gKey]?.hasPrefix(prefix) ?? false)
+        }
+        guard moving else { return [] }
+        var out: [Int] = []
+        for i in mounted where i < keys.count {
+            guard let r = presentedRectByPath["\(listPath)/@\(keys[i])"] else { continue }
+            if r.bottom > vp.top + 0.5 && r.top < vp.bottom - 0.5 { out.append(i) }
+        }
+        return out
+    }
 }

@@ -667,6 +667,8 @@ extension Runtime {
             }
         }
 
+        pinned.formUnion(virtualRowsStillShowing(listPath: path, viewport: vpPath, keys: keys, mounted: vState.lastMountedRange))
+
         let mounted: Range<Int>
         let wantedMore: Bool
         let missing: Int
