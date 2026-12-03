@@ -214,14 +214,8 @@ internal func stepNumberScrub(
 }
 
 /// Whether a drag ended because Escape cancelled it (`Drag::escaped`, upstream eab1bc147).
-///
-/// TODO(s1-runtime): replace with `drag.escaped()` once `Drag.isEscaped` lands in Rune; until
-/// then this reads the stored property reflectively so kit keeps building on either side.
 internal func numberDragEscaped(_ drag: Drag) -> Bool {
-    for child in Mirror(reflecting: drag).children where child.label == "isEscaped" {
-        return (child.value as? Bool) ?? false
-    }
-    return false
+    drag.escaped()
 }
 
 extension NumberFieldSpec {

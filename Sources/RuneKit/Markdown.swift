@@ -11698,13 +11698,10 @@ private enum MarkdownRendererShared {
 }
 
 fileprivate extension El {
-    /// Shim for upstream `El::growth_card(inset_bottom, min_h)` (`crates/rune/src/el/pixel_snap.rs`,
-    /// upstream 0fe180b4b): clamps a card's painted bottom to its enclosing streaming growth row's
+    /// Forwards to core `El.growthCard(_:_:)` (`crates/rune/src/el/pixel_snap.rs`, upstream
+    /// 0fe180b4b): clamps a card's painted bottom to its enclosing streaming growth row's
     /// presented bottom minus `insetBottom` (above `minH`).
-    /// TODO(sync): forward to core `El.growthCard(_:_:)` once Sources/Rune ports it; until then
-    /// this is a no-op so markdown call sites stay faithful to upstream.
     func markdownGrowthCard(_ insetBottom: Float, _ minH: Float) -> Self {
-        _ = (max(insetBottom, 0), max(minH, 0))
-        return self
+        growthCard(insetBottom, minH)
     }
 }

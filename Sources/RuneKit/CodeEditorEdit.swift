@@ -45,7 +45,7 @@ internal struct CodeEditorEditOptions: Sendable, Equatable {
     var autoClosePairs: Bool
 }
 
-// MARK: - TextEdit byte helpers (`TextEdit::{range, line_of_byte, line_range}` are not public in Swift)
+// MARK: - TextEdit byte helpers (forward to core `TextEdit.{isComposing, lineOfByte, lineRange}`)
 
 extension TextEdit {
     /// `TextEdit::range()`: the ordered `(start, end)` UTF-8 selection bounds.
@@ -54,20 +54,13 @@ extension TextEdit {
     }
 
     /// `TextEdit::is_composing()`: an IME preedit is active.
-    internal var ceIsComposing: Bool {
-        if let preedit, !preedit.text.isEmpty { return true }
-        return false
-    }
+    internal var ceIsComposing: Bool { isComposing }
 
     /// `TextEdit::line_of_byte`: zero-based logical line index containing `byte`.
-    internal func ceLineOfByte(_ byte: Int) -> Int {
-        CodeEditorBytes.lineOfByte(Array(text.utf8), byte)
-    }
+    internal func ceLineOfByte(_ byte: Int) -> Int { lineOfByte(byte) }
 
     /// `TextEdit::line_range`: UTF-8 range of logical line `line`, excluding its `\n`.
-    internal func ceLineRange(_ line: Int) -> Range<Int> {
-        CodeEditorBytes.lineRange(Array(text.utf8), line)
-    }
+    internal func ceLineRange(_ line: Int) -> Range<Int> { lineRange(line) }
 }
 
 /// Byte-slice helpers shared by the code editor files.
