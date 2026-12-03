@@ -109,7 +109,8 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
     public var requestFrame: (() -> Void)?
     /// Sends Escape to the app (`send_escape`); returns whether anything took it.
     public var sendEscape: (() -> Bool)?
-    /// True while any viewport has active scroll motion (`a11y_scroll_active`).
+    /// True while any viewport has active scroll motion (`a11y_scroll_active`). Defaults to
+    /// `Runtime.a11yScrollActive`; hosts may override it.
     public var scrollActive: () -> Bool = { false }
     /// Monotonic clock (seconds).
     public var clock: () -> Double = { ProcessInfo.processInfo.systemUptime }
@@ -125,6 +126,7 @@ public final class IOSAccessibilityHost<State>: IOSAccessibilityElementHost {
         self.adapter = IOSAccessibilityAdapter { [weak self] in
             Task { @MainActor in self?.requestFrame?() }
         }
+        self.scrollActive = { [weak runtime] in runtime?.a11yScrollActive ?? false }
     }
 
     /// True when VoiceOver or Switch Control is running (`is_assistive_running`).

@@ -217,8 +217,6 @@ public enum IOSKeys {
     /// Named (non-character) key classes produced by HID usages and `UIKeyInput*` sentinels.
     internal enum Named: Equatable {
         case key(Key)
-        /// Caps Lock / Num Lock: Swift `Key` has no lock-key members, so these carry no logical key.
-        case lock
     }
 
     /// Maps a non-character USB HID usage to a named key.
@@ -230,7 +228,8 @@ public enum IOSKeys {
         case hidEscape: return .key(.escape)
         case hidDeleteOrBackspace: return .key(.backspace)
         case hidTab: return .key(.tab)
-        case hidCapsLock, hidKeypadNumLock: return .lock
+        case hidCapsLock: return .key(.capsLock)
+        case hidKeypadNumLock: return .key(.numLock)
         case hidPrintScreen: return .key(.printScreen)
         case hidScrollLock: return .key(.scrollLock)
         case hidPause: return .key(.pause)
@@ -344,7 +343,7 @@ public enum IOSKeys {
     /// Whether a named logical key auto-repeats while held on an iOS hardware keyboard.
     internal static func keyRepeats(_ key: Key) -> Bool {
         switch key {
-        case .scrollLock, .printScreen, .pause, .contextMenu: return false
+        case .capsLock, .numLock, .scrollLock, .printScreen, .pause, .contextMenu: return false
         default: return true
         }
     }
@@ -371,12 +370,8 @@ public enum IOSKeys {
             ?? namedKey(fromUIKitString: raw.characters).map(Named.key)
             ?? namedKey(fromUIKitString: raw.charactersIgnoringModifiers).map(Named.key)
         if let named {
-            guard case .key(let key) = named else {
-                // Lock keys carry no Swift logical key; without a physical code there is nothing to send.
-                guard physical != nil else { return nil }
-                return IOSMappedKey(physical: physical, logical: nil, base: nil, mods: mods, lockState: lock,
-                                    text: nil, consumedMods: .none, repeats: false, isModifier: false)
-            }
+            let key: Key
+            switch named { case .key(let k): key = k }
             var text: String? = nil
             if pressed {
                 if key == .enter { text = "\r" } else if key == .tab { text = "\t" }
@@ -457,6 +452,9 @@ public struct IOSKeyLockState: Sendable, Hashable {
     }
 
     public var isEmpty: Bool { !capsLock }
+
+    /// The runtime's extended lock state (`map_key_modifier_state`; UIKit reports only Caps Lock).
+    public var runtimeState: KeyModifierState { KeyModifierState().withCapsLock(capsLock) }
 }
 
 /// Pure snapshot of a UIKit `UIKey` passed from `pressesBegan`/`Changed`/`Ended`/`Cancelled`.

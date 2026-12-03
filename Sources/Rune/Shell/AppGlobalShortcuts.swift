@@ -176,13 +176,17 @@ extension App {
 
     /// Returns the resolved `WebAppConfig` reflecting `webDocument`, `fitContentHeight`, and `fontUrl`.
     public var webAppConfig: WebAppConfig {
-        WebAppConfig(
+        var config = WebAppConfig(
             canvasId: webCanvasID, fullViewport: usesFullViewport,
             webDocument: isWebDocument,
             fitContentHeight: isFitContentHeight || isWebDocument,
             fontUrls: fontURLStrings,
             lateFontUrls: lateFontURLStrings
         )
+        // App.testIdAttribute (320e59160) and App.webAutomation (efdfd97e1) for the DOM mirror.
+        config.testIdAttribute = testIdAttributeName
+        config.webAutomation = isWebAutomation
+        return config
     }
 }
 

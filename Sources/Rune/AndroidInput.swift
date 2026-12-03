@@ -62,6 +62,7 @@ public enum AndroidKeyCode {
     public static let pageDown: Int32 = 93
     public static let escape: Int32 = 111
     public static let forwardDel: Int32 = 112
+    public static let capsLock: Int32 = 115
     public static let scrollLock: Int32 = 116
     public static let sysrq: Int32 = 120
     public static let `break`: Int32 = 121
@@ -73,6 +74,7 @@ public enum AndroidKeyCode {
     public static let mediaPause: Int32 = 127
     public static let f1: Int32 = 131
     public static let f12: Int32 = 142
+    public static let numLock: Int32 = 143
     public static let numpad0: Int32 = 144
     public static let numpad9: Int32 = 153
     public static let numpadDivide: Int32 = 154
@@ -203,6 +205,8 @@ public enum AndroidInput {
         case AndroidKeyCode.pageUp: return .rune(.pageUp)
         case AndroidKeyCode.pageDown: return .rune(.pageDown)
         case AndroidKeyCode.escape: return .rune(.escape)
+        case AndroidKeyCode.capsLock: return .rune(.capsLock)
+        case AndroidKeyCode.numLock: return .rune(.numLock)
         case AndroidKeyCode.scrollLock: return .rune(.scrollLock)
         case AndroidKeyCode.sysrq: return .rune(.printScreen)
         case AndroidKeyCode.break: return .rune(.pause)

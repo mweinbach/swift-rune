@@ -232,6 +232,8 @@ struct Sync2921WebAndroidAndroidTests {
             (AndroidKeyCode.forward, .browserForward),
             (AndroidKeyCode.menu, .rune(.contextMenu)),
             (AndroidKeyCode.sysrq, .rune(.printScreen)),
+            (AndroidKeyCode.capsLock, .rune(.capsLock)),
+            (AndroidKeyCode.numLock, .rune(.numLock)),
             (AndroidKeyCode.scrollLock, .rune(.scrollLock)),
             (AndroidKeyCode.`break`, .rune(.pause)),
             (AndroidKeyCode.f1, .rune(.f(1))),

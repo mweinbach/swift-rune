@@ -110,7 +110,7 @@ extension WebAppHost {
             dropState = WebDrop.stateCode(effect: WebDrop.formatDropEffect(routing.webDropOperation), claimed: false)
             return changed
         case .leave:
-            guard runtime.draggingFiles() else { return false }
+            guard runtime.webFileDragActive else { return false }
             routing.webDragLeave(now: now)
             dropState = 0
             return true
@@ -130,11 +130,14 @@ final class WebRuntimeDropRouting<State>: WebDropRouting {
     init(_ runtime: Runtime<State>) { self.runtime = runtime }
 
     func webDragOver(at point: Vec2?, mods: Mods, allowed: DragOperations, now: Double) -> Bool {
+        // `handle_file_drag_over`: an in-progress drag follows the pointer; otherwise the
+        // browser's opaque handle drag enters (`drag_file_handles_with`).
         runtime.dispatchModifiers(mods, at: now)
-        if runtime.draggingFiles(), let point {
-            return runtime.dragFilesTo(point, at: now)
+        if runtime.draggingFiles() {
+            guard let point else { return false }
+            return runtime.dragFilesTo(point, mods: mods, allowed: allowed, at: now)
         }
-        runtime.dragFiles([], at: point, at: now)
+        runtime.dragFileHandles(at: point, mods: mods, allowed: allowed, at: now)
         return true
     }
 
@@ -143,11 +146,21 @@ final class WebRuntimeDropRouting<State>: WebDropRouting {
     }
 
     func webDrop(_ handles: [RuneFileHandle], at point: Vec2?, mods: Mods, allowed: DragOperations, now: Double) -> Bool {
-        // Handle-based drop targets (`El.onDropFileHandles`) arrive with the core port; until
-        // then the drag ends here and the page pastes into a focused field.
-        if runtime.draggingFiles() { runtime.dragFilesLeave(at: now) }
-        return false
+        // `handle_file_drop`: route the claimed handles to `El.onDropFileHandles` targets and
+        // report whether one claimed them (`take_last_drop_claimed`); when none did, the page
+        // falls back to pasting the files into a focused text field.
+        runtime.dropFileHandles(handles, at: point, mods: mods, allowed: allowed, at: now)
+        return runtime.takeLastDropClaimed()
     }
 
     var webDropOperation: DragOperation? { runtime.sync2921.activeDropOperation }
+}
+
+extension Runtime {
+    /// Whether a file drag is over the window, paths or the browser's opaque handles
+    /// (upstream `dragging_files` = `file_drag.over.is_some()`): `draggingFiles()` only sees path
+    /// drags, so a handle drag's `dragleave` would otherwise be dropped.
+    var webFileDragActive: Bool {
+        draggingFiles() || fileDragSession.overId != nil
+    }
 }

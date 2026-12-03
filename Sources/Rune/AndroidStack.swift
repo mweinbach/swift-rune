@@ -119,12 +119,18 @@ public protocol AndroidPage: AnyObject {
     func sampleEditor(fieldTapped: Bool) -> (AndroidEditorSnapshot, AndroidImeWindowSync)
     func clearImeWindow()
     func takeHaptics() -> [Haptic]
+    /// Windows this page's `Tx.openSharedWindow` / `AppHandle.openSharedWindow` queued over its
+    /// state (`AndroidPage::has_pending_shared_windows` / `take_pending_shared_windows`, b7c08e2ae).
+    var hasPendingSharedWindows: Bool { get }
+    func takePendingSharedWindows() -> [AnyWindowSpec]
     func stepHeadlessFrame(dt: Double, env: AndroidStackEnv, wake: Waker) -> Bool
     func tapKey(_ elementKey: String, env: AndroidStackEnv, wake: Waker) -> Bool
     func sendKey(_ event: KeyEvent, env: AndroidStackEnv, wake: Waker)
 }
 
 public extension AndroidPage {
+    var hasPendingSharedWindows: Bool { false }
+    func takePendingSharedWindows() -> [AnyWindowSpec] { [] }
     var transparent: Bool { false }
     var runtimeTransparent: Bool? { nil }
     var runtimeClearColor: Color? { nil }
@@ -258,6 +264,9 @@ public final class AndroidTypedPage<State>: AndroidPage {
         rt.onFileDrop = spec.appSpec.onFileDropPhase
         rt.fitHeight = spec.fitContentHeight
         spec.configureRuntime?(rt)
+        // b7c08e2ae: a primary app with `App.sharedWindow` pages shares its state with them
+        // (shared secondaries link in `configureRuntime`).
+        rt.linkPrimarySharedState(owner: spec.appShared, waker: wake)
         // Re-apply Android environment overrides after configureRuntime.
         rt.setViewport(env.viewport, pixelScale: max(1.0, env.scale))
         rt.setSystemDark(spec.appSpec.dark ?? dark)
@@ -482,6 +491,12 @@ public final class AndroidTypedPage<State>: AndroidPage {
 
     public func clearImeWindow() {
         imeWindow.clear()
+    }
+
+    public var hasPendingSharedWindows: Bool { runtime?.hasPendingSharedWindows ?? false }
+
+    public func takePendingSharedWindows() -> [AnyWindowSpec] {
+        runtime?.takePendingSharedWindows() ?? []
     }
 
     public func takeHaptics() -> [Haptic] {
@@ -835,7 +850,13 @@ public final class AndroidPageStack {
     }
 
     private func drainOpened() -> Bool {
-        let specs = RuneMultiWindow.flatten(RuneMultiWindow.takeOpened())
+        // b7c08e2ae `drain_opened`: windows a page's Tx / AppHandle opened over its shared state
+        // join the process-wide opened queue.
+        var raw = RuneMultiWindow.takeOpened()
+        for page in slots.compactMap({ $0 }) where page.hasPendingSharedWindows {
+            raw.append(contentsOf: page.takePendingSharedWindows())
+        }
+        let specs = RuneMultiWindow.flatten(raw)
         guard !specs.isEmpty else { return false }
         var changed = false
         for spec in specs {

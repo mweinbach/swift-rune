@@ -410,13 +410,18 @@ private final class Flag { var value = false }
         )
         rt.setSystemTextScale(axLarge)
         _ = rt.frame(at: 0.0)
-        // Pending S1 hook: makeCx must copy cxSettings.systemTextScale into Cx and the memo
-        // environment hash must include it (requested from @s1-runtime).
-        withKnownIssue("Runtime.setSystemTextScale does not reach Cx/memo env yet (S1 hook)", isIntermittent: true) {
-            #expect(abs(probe.scale - (33.0 / 17.0)) < 1e-6)
-            #expect(probe.memoBuilds == 3)
-        }
+        #expect(abs(probe.scale - (33.0 / 17.0)) < 1e-6)
+        #expect(probe.memoBuilds == 3)
     }
 
-    // `app_on_memory_warning_builder_registers_hook`: skipped, pending App.onMemoryWarning (S3).
+    @Test("App.onMemoryWarning builder registers the hook (app_on_memory_warning_builder_registers_hook)")
+    @MainActor
+    func appOnMemoryWarningBuilderRegistersHook() {
+        let app = App(title: "Mem", size: Vec2(390, 844), state: UInt32(0)) { _, _ in el() }
+            .onMemoryWarning { count, _ in
+                count += 1
+                return false
+            }
+        #expect(app.onMemoryWarningHook != nil)
+    }
 }

@@ -112,15 +112,8 @@ public enum WebDevState {
 
 /// The save and restore callbacks `App.devState` registers (`DevState<S>`): `save` snapshots
 /// the state before a reload; `restore` receives the owned bytes once, right after startup.
-public struct WebDevStateHooks<State> {
-    public var save: (State) -> [UInt8]
-    public var restore: (inout State, [UInt8]) -> Void
-
-    public init(save: @escaping (State) -> [UInt8], restore: @escaping (inout State, [UInt8]) -> Void) {
-        self.save = save
-        self.restore = restore
-    }
-}
+/// Shared with the desktop dev-restart handoff (`Platform/DevStateHandoff.swift`).
+public typealias WebDevStateHooks<State> = DevStateHooks<State>
 
 extension WebAppHost {
     /// The `sessionStorage` key for this app on `pathname`, or `nil` when no dev state is

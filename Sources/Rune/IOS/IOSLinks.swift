@@ -88,15 +88,13 @@ public enum IOSLinks {
 
     /// Delivers an incoming URL into Rune's `App.onOpenUrl` inbox (`rune::ios::handle_open_url`).
     ///
-    /// Returns `true` if the URL was valid and handed to `inbox` (delivered to a listening app or
-    /// buffered before startup settled). `IncomingURLInbox` does not yet expose upstream's
-    /// `try_receive`, so a valid URL that arrives after `settle` with no listener is dropped but
-    /// still reports `true`.
+    /// Returns `true` if the URL was valid and kept by `inbox`: delivered to a listening app or
+    /// buffered before startup settled (`incoming::try_receive`); `false` once the inbox closed or
+    /// when it is listening with no live listener.
     @discardableResult
     public static func handleOpenURL(_ raw: String, inbox: IncomingURLInbox = .shared) -> Bool {
         dispatchIncomingURL(raw) { url in
-            inbox.receive(url)
-            return true
+            inbox.tryReceive(url)
         }
     }
 

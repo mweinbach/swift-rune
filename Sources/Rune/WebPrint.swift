@@ -147,9 +147,65 @@ public enum WebPrint {
         guard !jobs.isEmpty else { return nil }
         return try? JSONEncoder().encode(jobs.map(wire))
     }
+
+    /// The active page's print queue (`WebAppHost.installPrintSink`); `nil` reports unsupported.
+    nonisolated(unsafe) static var sink: (@MainActor (PreparedPrintSource, PrintOptions) -> PrintResult)?
+
+    /// `RunePrint.System.print` on WASI: hands the prepared job to the active page.
+    static func submit(_ source: PreparedPrintSource, options: PrintOptions) -> PrintResult {
+        guard let sink else { return .success(.unsupported) }
+        // The browser host is single-threaded: printing runs on the page's main actor.
+        return MainActor.assumeIsolated { sink(source, options) }
+    }
+
+    /// Converts a prepared cross-platform job + `PrintOptions` (paper size, orientation, clamped
+    /// margins, job name) into the page's print job (`print::web::live::print`).
+    static func job(_ source: PreparedPrintSource, options: PrintOptions) -> Job {
+        let (w, h) = options.effectivePagePoints()
+        let css = pageCSS(pageWidth: w, pageHeight: h, margins: Margins(options.pageMargins))
+        switch source {
+        case let .pdf(bytes):
+            return .pdf(Data(bytes), title: options.jobNameStr)
+        case let .html(html):
+            return .html(htmlDocument(html, css: css, jobName: options.jobNameStr))
+        case let .pages(pages):
+            return .pages(pages.map { Page(width: $0.width, height: $0.height, rgba: Data($0.rgba)) },
+                          css: css, title: options.jobNameStr)
+        }
+    }
+}
+
+extension WebPrint.Margins {
+    /// The cross-platform `PrintMargins` in points.
+    public init(_ margins: PrintMargins) {
+        self.init(top: margins.topPt, right: margins.rightPt, bottom: margins.bottomPt, left: margins.leftPt)
+    }
 }
 
 extension WebAppHost {
+    /// Prints a validated `PrintJob` through the page (`print::web::live::print`): PDFs go to the
+    /// iframe as-is, HTML is wrapped with the `@page` stylesheet, raster pages become `<img>`
+    /// pages. Returns `.submitted` once queued.
+    @discardableResult
+    public func submitPrint(_ job: PrintJob) -> PrintResult {
+        switch job.prepare() {
+        case let .failure(error): return .failure(error)
+        case let .success(source):
+            enqueuePrint(WebPrint.job(source, options: job.printOptions))
+            return .success(.submitted)
+        }
+    }
+
+    /// Installs this host as the destination for `PrintJob.print()` / `printPDF` and friends on
+    /// web (`RunePrint.System` routes there on WASI).
+    public func installPrintSink() {
+        WebPrint.sink = { [weak self] source, options in
+            guard let self else { return .success(.unsupported) }
+            self.enqueuePrint(WebPrint.job(source, options: options))
+            return .success(.submitted)
+        }
+    }
+
     /// Queues a print job for the page and asks for a frame so it is drained promptly.
     public func enqueuePrint(_ job: WebPrint.Job) {
         printJobs.append(job)

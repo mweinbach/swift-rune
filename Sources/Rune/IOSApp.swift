@@ -204,8 +204,8 @@ public final class RuneIOSView<State>: UIView, UITextInput {
                 return runtime.hostInput(pressed ? .keyPress : .keyRelease) {
                     IOSKeyDelivery.deliver(key, pressed: pressed, repeat: isRepeat, to: runtime, at: now)
                 }
-            case .modifiersChanged(let mods, _):
-                runtime.hostInput(.keyRelease) { IOSKeyDelivery.modifiersChanged(mods, to: runtime, at: now) }
+            case .modifiersChanged(let mods, let lock):
+                runtime.hostInput(.keyRelease) { IOSKeyDelivery.modifiersChanged(mods, lockState: lock, to: runtime, at: now) }
                 return true
             case .keysLost:
                 return IOSKeyDelivery.keysLost(runtime, at: now)
@@ -1449,6 +1449,8 @@ public final class RuneIOSViewController<State>: UIViewController {
         appShared = app.sharedHandle.shared
         onWindow = app.onWindowHook
         runeView.compositor = app.compositorValue
+        // App.onMemoryWarning (e130c780c): runs after the memory-warning cache trim.
+        onMemoryWarning = app.onMemoryWarningHook
         if app.onFrameEncodedHook != nil || app.onFrameDrawnHook != nil || app.onFrameInspectHook != nil {
             runeView.reports = FrameReports(onFrameEncoded: app.onFrameEncodedHook,
                                            onFrameDrawn: app.onFrameDrawnHook, onInspectDrawn: app.onFrameInspectHook)
