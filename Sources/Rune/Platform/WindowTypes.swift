@@ -1334,6 +1334,8 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
         rt.fitHeight = spec.fitContentHeight
         rt.readSystemContrastSettings()
         spec.configureRuntime?(rt)
+        // `b7c08e2ae`: a primary app with `App.sharedWindow` windows shares its state with them.
+        rt.linkPrimarySharedState(owner: spec.appShared, waker: waker)
         rt.textDisplayPolicy = spec.textDisplayPolicy
         spec.appShared?.setWaker(waker)
         if rt.fitHeight {
