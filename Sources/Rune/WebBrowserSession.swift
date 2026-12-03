@@ -279,7 +279,7 @@ final class WebBrowserSession {
             case "accessibility":
                 guard let action = event.action, let path = event.key else { return false }
                 let value = event.number.map(AccessibilityActionValue.number) ?? event.text.map(AccessibilityActionValue.text)
-                let handled = WebAccessibilityDocument(host.runtime)?.performLinkAction(path, action: action, at: now)
+                let handled = WebAccessibilityProjection.performLinkAction(path, action: action, in: host.runtime, at: now)
                     ?? host.runtime.accessibilityAction(path, action, value: value, at: now)
                 if handled { host.syncField(activate: true) }
                 return handled
