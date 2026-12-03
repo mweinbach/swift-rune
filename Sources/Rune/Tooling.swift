@@ -1674,7 +1674,12 @@ public enum HeadlessRunner {
         availableWindows: [String] = ["main"],
         shortcutRegistry: ShortcutRegistry? = nil
     ) throws -> Output {
-        try runWithHooks(
+        if RuneMultiWindow.openedScope == nil {
+            return try RuneMultiWindow.withOpenedScope {
+                try run(spec, args: args, chrome: chrome, windowKey: windowKey, availableWindows: availableWindows, shortcutRegistry: shortcutRegistry)
+            }
+        }
+        return try runWithHooks(
             spec: spec,
             args: args,
             chrome: chrome,
@@ -1745,6 +1750,9 @@ public enum HeadlessRunner {
     /// Runs `app` deterministically under `args` (including `compositor`, `setup`, `poll`, `AppHandle` updates, and frame reports).
     @discardableResult
     public static func run<State>(_ app: App<State>, args: ToolingArgs, shortcutRegistry: ShortcutRegistry? = nil) throws -> Output {
+        if RuneMultiWindow.openedScope == nil {
+            return try RuneMultiWindow.withOpenedScope { try run(app, args: args, shortcutRegistry: shortcutRegistry) }
+        }
         var effectiveArgs = args
         if app.gpuBackendPreference == .software && !args.requireGPU {
             effectiveArgs.forceCPU = true
