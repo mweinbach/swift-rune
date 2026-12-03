@@ -63,11 +63,23 @@ struct Sync3355KitTreeLeadingTests {
                     .style(style)
                     .row { node, r in
                         let id = node.path
-                        let lead = Checkbox<LeadingApp>(checked: false)
-                            .label("Include \(node.name)")
-                            .hideLabel()
-                            .onToggle { s in s.leadingClicks.append(id) }
-                            .build(k)
+                        let lead: El<LeadingApp>
+                        if node.path == "README.md" {
+                            // A plain leading element keeps its own role and name in the treeitem.
+                            lead = el()
+                                .key("lead-box")
+                                .role(.checkbox)
+                                .label("Pin README")
+                                .size(16, 16)
+                                .focusable(true)
+                                .onClick { s, _ in s.leadingClicks.append(id) }
+                        } else {
+                            lead = Checkbox<LeadingApp>(checked: false)
+                                .label("Include \(node.name)")
+                                .hideLabel()
+                                .onToggle { s in s.leadingClicks.append(id) }
+                                .build(k)
+                        }
                         return TreeRowItem.file(node, row: r).leading(lead)
                     }
                     .onSelect { s, id, _ in s.selected.append(id) }
@@ -123,6 +135,18 @@ struct Sync3355KitTreeLeadingTests {
         #expect(rt.state.leadingClicks == ["src"])
     }
 
+    @Test("a plain leading element keeps its own role and name; the leading wrapper is presentational")
+    func plainLeadingPreservesA11y() throws {
+        let rt = Self.leadingRuntime(chevronOnly: false)
+        #expect(Self.row(rt, "README.md").role == .treeItem)
+        let wrapper = try #require(Self.rowChild(rt, "README.md", "/leading"))
+        #expect(wrapper.role == .presentation, "leading wrapper must be omitted from the a11y tree")
+        let box = try #require(Self.rowChild(rt, "README.md", "/leading/lead-box"))
+        #expect(box.role == .checkbox)
+        #expect(box.label == "Pin README")
+        #expect(!box.a11yHidden)
+    }
+
     // MARK: Tree.checkboxes
 
     struct CheckApp {
@@ -153,7 +177,7 @@ struct Sync3355KitTreeLeadingTests {
         }
     }
 
-    private static func checkRuntime() -> Runtime<CheckApp> {
+    private static func checkRuntime(rtl: Bool = false) -> Runtime<CheckApp> {
         let k = Kit.neutral(dark: true)
         var files = FileTreeBuilder(compactFolders: false, key: "chk-tree")
             .build(CheckApp.leaves.map { ($0, 0) })
@@ -163,9 +187,10 @@ struct Sync3355KitTreeLeadingTests {
             viewport: Vec2(320, 260),
             systemDark: true
         ) { s, cx in
-            col().size(320, 260).child(
+            let root: El<CheckApp> = col().size(320, 260).child(
                 Tree(\CheckApp.files, label: { $0.name })
                     .name("Files")
+                    .rightToLeft(rtl)
                     .row { node, r in TreeRowItem.file(node, row: r) }
                     .checkboxes(
                         get: { s, id in s.checkState(id) },
@@ -177,6 +202,7 @@ struct Sync3355KitTreeLeadingTests {
                     .build(s, cx: cx, kit: k)
                     .h(220)
             )
+            return rtl ? root.dir(.rtl) : root
         }
         rt.frame(at: 0)
         return rt
@@ -211,6 +237,22 @@ struct Sync3355KitTreeLeadingTests {
         Self.click(rt, srcCb, at: 0.5)
         #expect(rt.state.setCalls.last == "src=false")
         #expect(rt.state.files.isExpanded("src"))
+        #expect(rt.state.toggled.isEmpty)
+    }
+
+    @Test("leading and checkboxes work in RTL")
+    func leadingAndCheckboxesRTL() throws {
+        let rt = Self.checkRuntime(rtl: true)
+        let chev = try #require(Self.rowChild(rt, "src", "/chevron")).rect
+        let lead = try #require(Self.rowChild(rt, "src", "/leading")).rect
+        let label = try #require(Self.rowChild(rt, "src", "/label")).rect
+        #expect(chev[0] >= lead[0] + lead[2] - 0.5, "RTL chevron right of leading: chev=\(chev) lead=\(lead)")
+        #expect(lead[0] >= label[0] + label[2] - 0.5, "RTL leading right of label: lead=\(lead) label=\(label)")
+
+        let cb = try #require(Self.rowChild(rt, "src", "/leading/checkbox")).rect
+        Self.click(rt, cb, at: 0.01)
+        #expect(rt.state.checkState("src") == true)
+        #expect(rt.state.selected.isEmpty)
         #expect(rt.state.toggled.isEmpty)
     }
 
