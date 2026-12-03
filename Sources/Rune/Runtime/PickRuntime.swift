@@ -542,6 +542,7 @@ extension Runtime {
     ) {
         let el = snap.el
         info.a11yInput = ElementA11yInput(el, edit: editValue, modalMember: modalMember)
+        if el.isModal, hasScopedModalLayers { applyScopedModalA11yState(&info.a11yInput!, path: snap.path) }
         var effLayerOpacity = el.elLayerOpacity
         var cur = snap.parentIndex
         while let pi = cur, flatNodes.indices.contains(pi) {

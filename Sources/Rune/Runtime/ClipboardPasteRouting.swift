@@ -137,7 +137,7 @@ extension Runtime {
     // MARK: Targets
 
     private var appPasteRootIndex: Int? {
-        activeModalPath.flatMap { nodeByPath[$0] } ?? (flatNodes.isEmpty ? nil : 0)
+        modalScopePasteRootPath.flatMap { nodeByPath[$0] } ?? (flatNodes.isEmpty ? nil : 0)
     }
 
     /// Whether the active modal or root has `onPaste`/`onPasteContent` (`app_paste_handler`).
