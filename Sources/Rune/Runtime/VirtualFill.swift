@@ -135,6 +135,10 @@ internal struct RuntimeVirtualListState: Sendable {
         var botSpacerH: Float
         var padTop: Float
         var padBottom: Float
+        /// The out-of-window sticky header mounted beside `range` and its logical top
+        /// (`Mounted::pinned_header` / `pinned_top`, 4cea3d170).
+        var pinnedHeader: Int? = nil
+        var pinnedTop: Float? = nil
     }
 
     var measuredByKey = VirtualRowMeasurements()
@@ -185,6 +189,14 @@ internal struct RuntimeVirtualListState: Sendable {
     /// The list's own top and bottom padding (`VirtualList::pad_top` / `pad_bottom`).
     var padTop: Float = 0
     var padBottom: Float = 0
+    /// The list's own left and right padding (`VirtualList::pad_left` / `pad_right`).
+    var padLeft: Float = 0
+    var padRight: Float = 0
+    /// Sorted, deduplicated sticky section header rows (`El.virtualStickyHeaders`).
+    var stickyHeaders: [Int]? = nil
+    /// The out-of-window sticky header row mounted alongside the window (always below its
+    /// start), if any (`VirtualList::pinned_header`).
+    var pinnedHeader: Int? = nil
     var gap: Float = 0
 
     /// The rows' extent, their padding included, for rows totalling `total` (`VirtualList::extent`).

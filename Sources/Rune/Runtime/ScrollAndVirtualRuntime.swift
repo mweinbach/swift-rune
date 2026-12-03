@@ -616,6 +616,9 @@ extension Runtime {
         vState.viewport = vpH
         vState.padTop = el.layout.padding.top
         vState.padBottom = el.layout.padding.bottom
+        vState.padLeft = el.layout.padding.left
+        vState.padRight = el.layout.padding.right
+        vState.setStickyHeaders(el.virtualStickyHeaderRows)
         var curOffsetY = scrollOffsets[vpPath]?.y ?? 0
         let scrolledSinceCommit = vState.lastCommittedOffsetY.map { abs($0 - curOffsetY) > 0.25 } ?? false
         // The viewport's own pin moves its offset; the list windows where that leaves it.
@@ -704,6 +707,7 @@ extension Runtime {
         }
 
         vState.lastMountedRange = mounted
+        vState.pinnedHeader = forceAll ? nil : vState.computePinnedHeader(mounted: mounted)
         vState.wantsMoreFrames = wantedMore
         vState.missingOverscanRows = missing
         vState.isIndexed = isIndexed
@@ -721,13 +725,17 @@ extension Runtime {
         }
 
         let mountedKeys = mounted.map { keys[$0] }
+        let pinnedHeader = vState.pinnedHeader
+        let pinnedTop = pinnedHeader.map { vState.padTop + prefix[$0] }
         let currentMountedSnapshot = RuntimeVirtualListState.VirtualMountedSnapshot(
             mountedKeys: mountedKeys,
             range: mounted,
             topSpacerH: topSpacerH,
             botSpacerH: botSpacerH,
             padTop: el.layout.padding.top,
-            padBottom: el.layout.padding.bottom
+            padBottom: el.layout.padding.bottom,
+            pinnedHeader: pinnedHeader,
+            pinnedTop: pinnedTop
         )
         let priorSnapshotMatches = (vState.lastMountedSnapshot == currentMountedSnapshot)
         ctx.listMeta.append(VirtualListMeta(
@@ -833,10 +841,14 @@ extension Runtime {
         var nestedRows: [(index: Int, reused: Bool)] = []
         let previousRows = canReuseRows ? remountRowCache?[path] : nil
         var nextRows = Dictionary<String, CachedVirtualRow>(minimumCapacity: isIndexed ? mounted.count : 0)
+        // The pinned sticky header (above the window) mounts first, out of flow (4cea3d170).
+        let mountedOrder: [Int] = pinnedHeader.map { [$0] + Array(mounted) } ?? Array(mounted)
+        let headerPin = pinnedTop.map { (top: $0, padLeft: vState.padLeft, padRight: vState.padRight) }
+        let priorPinnedHeader = vState.lastMountedSnapshot?.pinnedHeader
         if isIndexed {
             let rowSource = el.virtualRowsSource!
             MemoScope.withVirtualListScope(cache: self.memo, envHash: memoEnvHash, geometry: memoGeometry, pass: memoPass) { scope in
-                for i in mounted {
+                for i in mountedOrder {
                     let rowKey = keys[i]
                     var rowEl: El<State>
                     var didReuseRow = false
@@ -854,12 +866,13 @@ extension Runtime {
                     } else {
                         let row = buildRowInScope(rowSource, at: i, scope: scope)
                         if rowReuseMode == .remount && row.containsVirtual {
+                            noteRemountBlocked(list: path, row: row.el)
                             ctx.remountHitNestedVirtual = true
                             return
                         }
                         entry = row
                     }
-                    nextRows[rowKey] = entry
+                    nextRows[rowKey] = (i == pinnedHeader || i == priorPinnedHeader) ? entry.pinnedOutOfFlow() : entry
                     rowEl = entry.el
                     if !entry.keysClean {
                         let repaired = KeyDiagnostics.repair(rowEl, at: "\(path)/@\(rowKey)") { ctx.keyRenames.append($0) }
@@ -867,12 +880,17 @@ extension Runtime {
                         rowEl = repaired.tree
                     }
                     if entry.containsVirtual { nestedRows.append((built.count, didReuseRow)) }
+                    if i == pinnedHeader {
+                        rowEl.prepareStickyRow(pinnedOutOfWindow: headerPin)
+                    } else if vState.isStickyHeader(i) {
+                        rowEl.prepareStickyRow(pinnedOutOfWindow: nil)
+                    }
                     built.append(rowEl)
                 }
             }
             if ctx.remountHitNestedVirtual { return }
         } else {
-            for i in mounted {
+            for i in mountedOrder {
                 let rowKey = keys[i]
                 var rowEl = el.children[i]
                 let containsVirtual = treeContainsVirtual(rowEl)
@@ -880,6 +898,11 @@ extension Runtime {
                     rowEl.assignStoredKey(rowKey, authored: VirtualRowKeyEncoding.authoredKey(rowKey))
                 }
                 if containsVirtual { nestedRows.append((built.count, false)) }
+                if i == pinnedHeader {
+                    rowEl.prepareStickyRow(pinnedOutOfWindow: headerPin)
+                } else if vState.isStickyHeader(i) {
+                    rowEl.prepareStickyRow(pinnedOutOfWindow: nil)
+                }
                 built.append(rowEl)
             }
         }
@@ -2050,7 +2073,8 @@ extension Runtime {
         in el: El<State>, solved: LayoutEngine.ResultNode,
         mounted: RuntimeVirtualListState.VirtualMountedSnapshot, list: inout RuntimeVirtualListState
     ) {
-        let start = mounted.topSpacerH > 0 ? 1 : 0
+        let pinnedCount = mounted.pinnedHeader == nil ? 0 : 1
+        let start = (mounted.topSpacerH > 0 ? 1 : 0) + pinnedCount
         let keys = mounted.mountedKeys
         let expectedCount = start + keys.count + (mounted.botSpacerH > 0 ? 1 : 0)
         if solved.children.count == expectedCount, el.children.count == expectedCount,
@@ -2063,6 +2087,11 @@ extension Runtime {
             for offset in keys.indices {
                 let height = solved.children[start + offset].layout.localRect.height
                 if height > 0.5 { list.measuredByKey.setHeight(height, at: mounted.range.lowerBound + offset) }
+            }
+            if let header = mounted.pinnedHeader, header < list.lastKeys.count,
+               el.children[start - 1].storageKeyId == list.lastKeys[header] {
+                let height = solved.children[start - 1].layout.localRect.height
+                if height > 0.5 { list.measuredByKey.setHeight(height, at: header) }
             }
             return
         }
@@ -3485,6 +3514,12 @@ extension Runtime {
                 boxTop = pRect.top + pad.top + bdr.top + parentStickyShift.y
                 boxRight = pRect.right - pad.right - bdr.right + parentStickyShift.x
                 boxBottom = pRect.bottom - pad.bottom - bdr.bottom + parentStickyShift.y
+            }
+            // A virtual list's sticky section header sticks across its section (4cea3d170).
+            if case .top = effEdge, held == nil,
+               let section = virtualStickySectionBox(node: node, parent: pNode, origin: boxTop) {
+                boxTop = section.top
+                boxBottom = section.bottom
             }
             if needsVertical && pIdx != sIdx && (!growthRows.isEmpty || held != nil) {
                 var aCur: Int? = pIdx
