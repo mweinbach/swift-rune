@@ -451,6 +451,10 @@ public struct RichSpan: Sendable, Hashable {
     public var underline: Bool?
     public var strikethrough: Bool?
     public var overline: Bool?
+    /// Font family override over this range (`El::span_family`, upstream `2bc25b066`; `.family(_:)`).
+    public var fontFamily: SpanFamily? = nil
+    /// OpenType features layered over this range (`El::span_features`; `.feature(_:_:)`).
+    public var fontFeatures: [FontFeature] = []
 
     public init(_ byteRange: Range<Int>) {
         self.byteRange = max(0, byteRange.lowerBound)..<max(max(0, byteRange.lowerBound), byteRange.upperBound)
@@ -547,6 +551,8 @@ public enum RichSpanFlattener {
             var strikethrough = false
             var overline = false
             var pad: Float = 0
+            var fontFamily: SpanFamily? = nil
+            var fontFeatures: [FontFeature] = []
 
             for sp in snappedSpans where sp.byteRange.lowerBound <= a && b <= sp.byteRange.upperBound {
                 if let c = sp.color { color = c }
@@ -558,9 +564,11 @@ public enum RichSpanFlattener {
                 if let ul = sp.underline { underline = ul }
                 if let st = sp.strikethrough { strikethrough = st }
                 if let ol = sp.overline { overline = ol }
+                if let fam = sp.fontFamily { fontFamily = fam }
+                for f in sp.fontFeatures { SpanStyle.pushFeature(&fontFeatures, f) }
             }
 
-            let span = TextSpan(
+            var span = TextSpan(
                 chunk,
                 color: color,
                 background: bg,
@@ -573,6 +581,8 @@ public enum RichSpanFlattener {
                 size: size,
                 pad: pad
             )
+            span.fontFamily = fontFamily
+            span.fontFeatures = fontFeatures
 
             if var prev = merged.last,
                prev.color == span.color,
@@ -584,7 +594,9 @@ public enum RichSpanFlattener {
                prev.underline == span.underline,
                prev.strikethrough == span.strikethrough,
                prev.overline == span.overline,
-               prev.pad == span.pad {
+               prev.pad == span.pad,
+               prev.fontFamily == span.fontFamily,
+               prev.fontFeatures == span.fontFeatures {
                 prev.text.append(span.text)
                 merged[merged.count - 1] = prev
             } else {

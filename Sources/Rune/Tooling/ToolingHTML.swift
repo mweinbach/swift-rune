@@ -864,9 +864,10 @@ public enum HTMLCSSExporter {
 
     public static func textHTML<State>(_ el: El<State>) -> String {
         let links = (el.runtimeExtras["htmlLinks"] as? [HTMLLink]) ?? []
+        let spanStyles = el.textStyle.spanStyles
         if let spans = el.richSpans {
             let full = spans.map(\.text).joined()
-            if links.isEmpty {
+            if links.isEmpty && spanStyles.isEmpty {
                 var out = ""
                 for sp in spans {
                     let piece = ToolingHTML.escape(sp.text)
@@ -894,18 +895,19 @@ public enum HTMLCSSExporter {
                 spanRanges.append((cursor, cursor + len, sp))
                 cursor += len
             }
-            return renderContentWithLinks(full, spanRanges: spanRanges, links: links)
+            return renderContentWithLinks(full, spanRanges: spanRanges, links: links, spanStyles: spanStyles)
         }
         let plain = el.plainText ?? el.liveText?.get() ?? ""
-        return renderContentWithLinks(plain, spanRanges: [], links: links)
+        return renderContentWithLinks(plain, spanRanges: [], links: links, spanStyles: spanStyles)
     }
 
     private static func renderContentWithLinks(
         _ content: String,
         spanRanges: [(start: Int, end: Int, span: TextSpan)],
-        links: [HTMLLink]
+        links: [HTMLLink],
+        spanStyles: [SpanStyle] = []
     ) -> String {
-        if links.isEmpty && spanRanges.isEmpty {
+        if links.isEmpty && spanRanges.isEmpty && spanStyles.isEmpty {
             return ToolingHTML.escape(content)
         }
         let utf8 = Array(content.utf8)
@@ -913,6 +915,7 @@ public enum HTMLCSSExporter {
         var cuts: [Int] = [0, total]
         for s in spanRanges { cuts.append(s.start); cuts.append(s.end) }
         for l in links { cuts.append(l.startUTF8); cuts.append(l.endUTF8) }
+        for s in spanStyles { cuts.append(s.start); cuts.append(s.end) }
 
         let validBounds: Set<Int> = {
             var set: Set<Int> = [0, total]
@@ -951,6 +954,7 @@ public enum HTMLCSSExporter {
                 if s.underline { style += "text-decoration:underline;" }
                 if s.italic { style += "font-style:italic;" }
             }
+            style += SpanStyle.css(spanStyles, a, b)
             if style.isEmpty {
                 out += piece
             } else {

@@ -222,6 +222,9 @@ public struct TextStyle: Sendable, Hashable, Codable {
     /// Authored UTF-8 byte ranges kept on one line (CSS `white-space: nowrap`, upstream `27807fd84` / `#3050`).
     /// Not encoded so existing `TextStyle` JSON snapshots stay backward compatible.
     public var noWrapRanges: [Range<Int>] = []
+    /// Per-range font family and OpenType feature overrides over UTF-8 bytes (`TextCold::span_styles`,
+    /// `El.spanFamily`, upstream `2bc25b066`; see `SpanStyle.swift`). Not encoded.
+    public var spanStyles: [SpanStyle] = []
     /// Padded `SpanBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
     internal var spanBoxSpacers: [SpanBoxRun] = []
     /// Embedded `InlineBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
@@ -507,6 +510,10 @@ public struct TextSpan: Sendable, Hashable {
     public var size: Float?
     /// Room (points) its background takes past the text on each side (`Span::bg_pad`).
     public var pad: Float
+    /// Font family override for this span (`El::span_family`, upstream `2bc25b066`; `.family(_:)`).
+    public var fontFamily: SpanFamily? = nil
+    /// OpenType features layered on the element's for this span (`El::span_features`; `.feature(_:_:)`).
+    public var fontFeatures: [FontFeature] = []
 
     public init(
         _ text: String,
@@ -4319,6 +4326,8 @@ public final class TextSystem: @unchecked Sendable {
     public let colorIcons = ColorIconRasterizer()
     internal let animatedIcons = SVGAnimatedIcons()
     private var languageTagOverride: String?
+    /// Per-script fallback families (`TextSystem::script_fallbacks`, upstream `2bc25b066`; `ScriptFonts.swift`).
+    internal let scriptFallbacks = ScriptFallbackBox()
     private var usesScopedFamilies = true
     #if os(Windows) || os(Linux) || (os(WASI) && RUNE_BROWSER_TEXT)
     // Each window or browser document can choose different faces for the same family slot.
@@ -5083,6 +5092,7 @@ public final class TextSystem: @unchecked Sendable {
         let mappedPills = cut?.pills(leaf.pills) ?? leaf.pills
         if let cut {
             style.noWrapRanges = cut.noWrapRanges(style.noWrapRanges)
+            style.spanStyles = cut.spanStyles(style.spanStyles)
             style.spanBoxSpacers = cut.spanBoxes(style.spanBoxSpacers)
             style.inlineBoxSpacers = cut.inlineBoxes(style.inlineBoxSpacers, contentLength: content.utf8.count)
         }
@@ -5399,6 +5409,19 @@ public final class TextSystem: @unchecked Sendable {
         return true
     }
 
+    /// Drops shaped and measured layouts (`TextSystem::drop_shaped`), e.g. when script fallbacks change.
+    internal func dropShapedLayouts() {
+        lock.lock()
+        measureCache.removeAll(keepingCapacity: true)
+        shapeCache.removeAll(keepingCapacity: true)
+        elisionCache.removeAll(keepingCapacity: true)
+        typesetterCache.removeAll(keepingCapacity: true)
+        preparedShapeCache.removeAll(keepingCapacity: true)
+        clearLayoutSlots()
+        lock.unlock()
+        glyphCache.clear()
+    }
+
     /// Cache epoch for the active family slots, including a thread-scoped measurement override.
     public var currentFontEpoch: UInt64 { activeFamilies().epoch }
 
@@ -5696,6 +5719,7 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     private func syncGlobalFamiliesIfNeeded() {
+        followScriptFonts()
         let langEpoch = TextLanguageRegistry.currentEpoch()
         let activeFontEpoch = currentFontEpoch
         var clearGlyphs = false
@@ -6139,6 +6163,7 @@ public final class TextSystem: @unchecked Sendable {
         spanBoxes: [SpanBoxRun] = [],
         inlineBoxes: [InlineBoxRun] = [],
         noWrapRanges: [Range<Int>] = [],
+        spanStyles: [SpanStyle]? = nil,
         style: TextStyle,
         maxWidth: Float?,
         pixelScale: Float,
@@ -6150,6 +6175,7 @@ public final class TextSystem: @unchecked Sendable {
         if maxWidth == nil { cutStyle.wrap = .noWrap }
         else if cutStyle.wrap == .noWrap || cutStyle.wrap == .ellipsis { cutStyle.wrap = .wrap }
         cutStyle.noWrapRanges = noWrapRanges
+        if let spanStyles { cutStyle.spanStyles = spanStyles }
         cutStyle.spanBoxSpacers = spanBoxes
         cutStyle.inlineBoxSpacers = inlineBoxes
         return layoutKeyed(
@@ -6176,6 +6202,7 @@ public final class TextSystem: @unchecked Sendable {
         spanBoxes: [SpanBoxRun] = [],
         inlineBoxes: [InlineBoxRun] = [],
         noWrapRanges: [Range<Int>] = [],
+        spanStyles: [SpanStyle]? = nil,
         style: TextStyle,
         maxWidth: Float?,
         pixelScale: Float,
@@ -6186,6 +6213,7 @@ public final class TextSystem: @unchecked Sendable {
         if maxWidth == nil { cutStyle.wrap = .noWrap }
         else if cutStyle.wrap == .noWrap || cutStyle.wrap == .ellipsis { cutStyle.wrap = .wrap }
         cutStyle.noWrapRanges = noWrapRanges
+        if let spanStyles { cutStyle.spanStyles = spanStyles }
         cutStyle.spanBoxSpacers = spanBoxes
         cutStyle.inlineBoxSpacers = inlineBoxes
         return layoutKeyed(
@@ -6771,6 +6799,7 @@ public final class TextSystem: @unchecked Sendable {
             let mappedPills = cut.pills(pills)
             var cutStyle = uncutStyle
             cutStyle.noWrapRanges = cut.noWrapRanges(uncutStyle.noWrapRanges)
+            cutStyle.spanStyles = cut.spanStyles(uncutStyle.spanStyles)
             cutStyle.spanBoxSpacers = cut.spanBoxes(uncutStyle.spanBoxSpacers)
             cutStyle.inlineBoxSpacers = cut.inlineBoxes(uncutStyle.inlineBoxSpacers, contentLength: authText.utf8.count)
             var shaped = GlyphAtlas.withElidedSpanInks(cut, emitGlyphs: glyphs) {
@@ -7192,6 +7221,7 @@ public final class TextSystem: @unchecked Sendable {
                 authU16Cursor += u16Count
             }
         }
+        applySpanStylesAndScriptFallbacks(attrStr, authText: authText, spans: spans, style: style, scale: scale, markerMap: markerMap)
 
         // Install CTRunDelegate width reservations on pill/icon placeholder scalars.
         var pillMarkerU16 = Set<Int>()

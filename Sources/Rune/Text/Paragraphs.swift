@@ -852,6 +852,7 @@ extension TextSystem {
         wh.combine(bytes.count)
         bytes.withUnsafeBytes { wh.combine(bytes: $0) }
         wh.combine(paragraphStyleKey(style, scale: scale))
+        wh.combine(style.spanStyles)
         wh.combine(request.forced)
         var whole = UInt64(bitPattern: Int64(wh.finalize()))
         // Lines with no strong character take the element's flow, so it keys the whole too.
@@ -925,12 +926,12 @@ extension TextSystem {
     private func layOutParagraphs(text: String, style: TextStyle, scale: Float, maxWidth: Float?, whole: UInt64, cacheKey: UInt64, request: ParagraphRequest, prev: ParagraphLayout?, other: ParagraphLayout?) -> (ParagraphLayout, Int) {
         let st = paragraphState
         let content = st.bytes(of: text)
-        let styleKey = paragraphStyleKey(style, scale: scale)
+        let styleKey = SpanStyle.mixSpanStyles(paragraphStyleKey(style, scale: scale), style.spanStyles)
         let forced = request.forced
         let startFlow = request.forced ?? request.startFlow
         let maxPx = maxWidth.map { $0 * scale }
         // A plain text's edit keys only the paragraphs it touched (`reuse_keys`).
-        let reused = style.noWrapRanges.isEmpty
+        let reused = style.noWrapRanges.isEmpty && style.spanStyles.isEmpty
             ? prev.flatMap { reuseKeys($0, content: content, styleKey: styleKey, startFlow: startFlow) }
             : nil
         var found = reused?.head ?? []
@@ -943,7 +944,7 @@ extension TextSystem {
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too.
         let line = style.resolvedLineHeight * scale
         let measuring = (prev?.waiting ?? false) && (maxPx.map { $0 < line } ?? false)
-        let wantsAscii = style.noWrapRanges.isEmpty && (measuring || (edited > ParagraphConstants.lazyMin * 8 && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin))
+        let wantsAscii = style.noWrapRanges.isEmpty && style.spanStyles.isEmpty && (measuring || (edited > ParagraphConstants.lazyMin * 8 && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin))
         let ascii = wantsAscii ? asciiLine(style: style, scale: scale) : nil
         let runs = ascii.map { ParagraphRuns(ascii: $0, maxWidth: maxPx, edit: true) }
         if let t = tail.first?.start {
@@ -995,7 +996,7 @@ extension TextSystem {
             // A waiting record kept at the same width stays as it was; a run found here waits.
             // First paragraph with non-zero textIndent is shaped eagerly (`3592b1e33`).
             var wait: (Float, Float, UInt32, TextLayoutBox, Bool)? = nil
-            let skipDefer = (k == 0 && style.textIndent != 0) || !style.noWrapRanges.isEmpty
+            let skipDefer = (k == 0 && style.textIndent != 0) || !style.noWrapRanges.isEmpty || !style.spanStyles.isEmpty
             if !skipDefer, let o = kept, !o.shaped {
                 wait = (o.height, o.widths.x, o.lines, o.layout, o.run)
             } else if !skipDefer, kept == nil, let r = f.run, let m = ascii ?? asciiLine(style: style, scale: scale) {
@@ -1019,6 +1020,7 @@ extension TextSystem {
             pstyle.textIndent = (k == 0) ? style.textIndent : 0
             let textEnd = paragraphTextEnd(content, f.start, f.end)
             pstyle.noWrapRanges = TextNoWrap.inSubrange(style.noWrapRanges, start: f.start, end: textEnd)
+            pstyle.spanStyles = SpanStyle.inSubrange(style.spanStyles, start: f.start, end: textEnd)
             let layout: TextLayoutBox
             if let o = again {
                 fresh += f.end - f.start
