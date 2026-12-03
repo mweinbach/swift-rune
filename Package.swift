@@ -154,6 +154,7 @@ let package = Package(
         .executable(name: "rune-kit-rich-editor", targets: ["RuneKitRichEditor"]),
         .executable(name: "rune-www", targets: ["RuneWww"]),
         .executable(name: "rune-cpu-vs-software-gpu-bench", targets: ["RuneCpuVsSoftwareGpuBench"]),
+        .executable(name: "rune-effect-damage-cost", targets: ["RuneEffectDamageCost"]),
         .executable(name: "rune-effect-warm-bench", targets: ["RuneEffectWarmBench"]),
         .executable(name: "rune-hold-layout", targets: ["RuneHoldLayout"]),
         .executable(name: "rune-matched-zoom", targets: ["RuneMatchedZoom"]),
@@ -997,6 +998,11 @@ let package = Package(
             name: "RuneEffectWarmBench",
             dependencies: ["Rune"],
             path: "Sources/Examples/RuneEffectWarmBench"
+        ),
+        .executableTarget(
+            name: "RuneEffectDamageCost",
+            dependencies: ["Rune"],
+            path: "Sources/Examples/RuneEffectDamageCost"
         ),
         .executableTarget(
             name: "RuneHoldLayout",
