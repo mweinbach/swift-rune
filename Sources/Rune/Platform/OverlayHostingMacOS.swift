@@ -973,10 +973,16 @@ public final class RuneOverlayMacOSHost<State> {
         guard let screen = target else { return nil }
         lastDisplayId = Self.screenId(screen)
         let frame = screen.frame
-        let local = OverlayGeometry.localRect(
+        // `.atPointer` samples the AppKit pointer on the target screen (`macos/geometry.rs`, `68ec9b5e6`).
+        var pointer: (Float, Float)?
+        if case .atPointer = options.resolvedPlacement, Self.containsAppKitPoint(frame, point: mouse) {
+            pointer = (Float(mouse.x - frame.origin.x), Float(frame.origin.y + frame.size.height - mouse.y))
+        }
+        let local = OverlayGeometry.localRectWithPointer(
             at: overlayPlacement,
             placement: options.resolvedPlacement,
-            area: Vec2(Float(frame.size.width), Float(frame.size.height))
+            area: Vec2(Float(frame.size.width), Float(frame.size.height)),
+            pointer: pointer
         )
         let appKit = OverlayGeometry.appKitFrame(
             localRect: local,

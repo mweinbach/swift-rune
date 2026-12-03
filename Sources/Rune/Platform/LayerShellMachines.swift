@@ -9,14 +9,14 @@ import Foundation
 /// activation, frame-callback, output tracking, and connection machines.
 public enum LayerShellExclusiveZone {
     /// Returns `-1` for `.fullDisplay` overlays so they cover bars/panels,
-    /// and `0` for all other placements.
+    /// and `0` for all other placements (`ExclusiveZone::Auto`).
     public static func value(for placement: OverlayPlacement?) -> Int32 {
-        switch placement {
-        case .fullDisplay:
-            return -1
-        case .edge, .edgeAligned, .rect, nil:
-            return 0
-        }
+        ExclusiveZone.auto.resolve(placement)
+    }
+
+    /// Resolves an explicit `ExclusiveZone` policy for `placement` (`ExclusiveZone::resolve`, `ae992b12f`).
+    public static func value(for placement: OverlayPlacement?, zone: ExclusiveZone) -> Int32 {
+        zone.resolve(placement)
     }
 }
 
