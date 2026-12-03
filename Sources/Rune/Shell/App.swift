@@ -2262,6 +2262,7 @@ public struct App<State> {
         runtime.setModifierKeys(sendsModifierKeys)
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
         sharedHandle.shared.setWaker(waker)
+        runtime.hotSetupHook = setupHook
         withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
             setupHook?(waker)
         }

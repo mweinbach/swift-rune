@@ -2269,6 +2269,7 @@ public enum HeadlessRunner {
             shortcutGuard = ShortcutGuard.attach(shared: appShared, wake: waker, headless: true)
         }
         appShared?.setWaker(waker)
+        runtime.hotSetup = spec.setup
         withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
             spec.setup?(waker)
         }

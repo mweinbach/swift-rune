@@ -1824,6 +1824,8 @@ public final class Runtime<State> {
     private var spareMotionSpecs: [NodeSpec] = []
     internal var hotOverlayStatus: HotOverlayStatus = .idle
     internal var hotOverlayRevision: UInt64 = 0
+    /// `AppSpec.setup`, re-run on each hot swap (`RuntimeHooks::setup`, `fde24b224`).
+    internal var hotSetup: ((Waker) -> Void)? = nil
     internal var hotOverlayDismissed: Bool = false
     internal var hotOverlayRetryHandler: (() -> Void)? = nil
     internal var hotContentViewSetter: ((@escaping ViewFn) -> Void)? = nil

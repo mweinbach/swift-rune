@@ -525,6 +525,7 @@ public enum MacOSApp {
             }
             return true
         })
+        runtime.hotSetupHook = appBuilder.setupHook
         appBuilder.setupHook?(waker)
 
         if initiallyHidden {
