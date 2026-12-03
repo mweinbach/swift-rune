@@ -27,7 +27,15 @@ class RunePresentQueue {
     UINT wake = 0;
     ULONG_PTR token = 0;
     bool owed = false, full = true, committed = false, topmost = false, waiting = false, childVisible = false;
+    // Swap-chain slot backpressure across wait timeouts (`window/win32/slot.rs`, b2b3ced72;
+    // pure model: Rune `Win32FrameSlot`). `outcome` is written by the thread-pool callback.
+    // `probing` marks a granted fallback probe draw; `timeouts` counts 100 ms waits that timed
+    // out for the queued frame; `probes` counts consecutive unconfirmed probe draws.
+    bool probing = false;
+    UINT timeouts = 0, probes = 0;
+    volatile LONG outcome = 0;
     UINT width = 0, height = 0;
+    void clearSlot();
     void cancelWait();
     HRESULT openComposition(ID3D11Device *device, IDXGIDevice *dxgi, IDXGISwapChain1 *surface, bool compositionTopmost);
     HRESULT reveal();
@@ -42,7 +50,8 @@ public:
     bool needsWholeFrame() const { return full; }
     void hide();
     bool take();
-    bool awakened(ULONG_PTR messageToken);
+    // 0 stale wake, 1 signalled (draw), 2 timed out (re-check liveness, stays owed), 3 probe draw.
+    int awakened(ULONG_PTR messageToken);
     HRESULT present(ID3D11Texture2D *source, const RECT *dirty, UINT count);
 };
 #endif

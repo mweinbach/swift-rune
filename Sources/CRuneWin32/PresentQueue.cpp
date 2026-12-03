@@ -1,9 +1,24 @@
 #ifdef _WIN32
 #include "PresentQueue.hpp"
+#include <climits>
 
 namespace {
 constexpr UINT swapFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 volatile LONG nextToken = 0;
+// `window/win32/slot.rs` (b2b3ced72): one registered wait lasts `waitMs` before waking the loop
+// to re-check liveness; a timeout alone never grants a draw. After `initialProbeTimeouts`
+// consecutive timeouts (5 s), doubling after every unconfirmed probe, one fallback draw is granted.
+constexpr LONGLONG waitMs = 100;
+constexpr UINT initialProbeTimeouts = 50;
+constexpr int maxDrain = 64;
+constexpr LONG waitPending = 0, waitSignalled = 1, waitTimedOut = 2;
+constexpr int slotStale = 0, slotReady = 1, slotTimedOut = 2, slotProbe = 3;
+
+UINT timeoutBudget(UINT probes) {
+    if (probes >= 32) return UINT_MAX;
+    unsigned long long budget = static_cast<unsigned long long>(initialProbeTimeouts) << probes;
+    return budget > UINT_MAX ? UINT_MAX : static_cast<UINT>(budget);
+}
 LRESULT CALLBACK presentationWindow(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_ERASEBKGND) return 1;
@@ -150,35 +165,87 @@ HRESULT RunePresentQueue::resize(UINT w, UINT h) {
     width = w;
     height = h;
     owed = false;
+    clearSlot();
     full = true;
     return S_OK;
 }
 
-VOID CALLBACK RunePresentQueue::notify(PTP_CALLBACK_INSTANCE, PVOID arg, PTP_WAIT, TP_WAIT_RESULT) {
+void RunePresentQueue::clearSlot() {
+    probing = false;
+    timeouts = 0;
+    probes = 0;
+}
+
+VOID CALLBACK RunePresentQueue::notify(PTP_CALLBACK_INSTANCE, PVOID arg, PTP_WAIT, TP_WAIT_RESULT result) {
     auto queue = static_cast<RunePresentQueue *>(arg);
+    // Record whether the swap chain signalled or the liveness wait only timed out, so `awakened`
+    // keeps backpressure on a timeout instead of marking the slot free (b2b3ced72).
+    InterlockedExchange(&queue->outcome, result == WAIT_TIMEOUT ? waitTimedOut : waitSignalled);
     PostMessageW(queue->owner, queue->wake, queue->token, 0);
 }
 
 bool RunePresentQueue::take() {
+    // Waiting: the registered wait asks for this frame.
     if (waiting) return false;
+    // Free, or a granted probe: draw now.
     if (!owed) return true;
-    if (WaitForSingleObject(slot, 0) == WAIT_TIMEOUT && wait) {
-        LARGE_INTEGER due{};
-        due.QuadPart = -100LL * 10000LL;
-        FILETIME ft{ static_cast<DWORD>(due.LowPart), static_cast<DWORD>(due.HighPart) };
-        waiting = true;
-        SetThreadpoolWait(wait, slot, &ft);
-        return false;
+    switch (WaitForSingleObject(slot, 0)) {
+    case WAIT_OBJECT_0:
+        // A frame drawn without taking the count (after a reset, or a fallback probe) leaves a
+        // surplus count: drain it so later frames keep waiting for the compositor. Bounded in
+        // case the handle is not a semaphore.
+        for (int i = 0; i < maxDrain; ++i) {
+            if (WaitForSingleObject(slot, 0) != WAIT_OBJECT_0) break;
+        }
+        owed = false;
+        clearSlot();
+        return true;
+    case WAIT_TIMEOUT:
+        if (wait) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -waitMs * 10000LL;
+            FILETIME ft{ static_cast<DWORD>(due.LowPart), static_cast<DWORD>(due.HighPart) };
+            // A fresh token per registration lets `awakened` ignore wakes from replaced waits.
+            token = static_cast<ULONG_PTR>(InterlockedIncrement(&nextToken));
+            InterlockedExchange(&outcome, waitPending);
+            waiting = true;
+            SetThreadpoolWait(wait, slot, &ft);
+            return false;
+        }
+        // No thread-pool wait: draw, and let presentation find what it finds.
+        owed = false;
+        clearSlot();
+        return true;
+    default:
+        // WAIT_FAILED / WAIT_ABANDONED: the handle is no longer valid; don't loop on it.
+        owed = false;
+        clearSlot();
+        return true;
     }
-    owed = false;
-    return true;
 }
 
-bool RunePresentQueue::awakened(ULONG_PTR messageToken) {
-    if (!waiting || messageToken != token) return false;
+int RunePresentQueue::awakened(ULONG_PTR messageToken) {
+    if (!waiting || messageToken != token) return slotStale;
+    const LONG seen = InterlockedCompareExchange(&outcome, waitPending, waitPending);
+    if (seen == waitPending) return slotStale;
     waiting = false;
+    if (seen == waitTimedOut) {
+        // Still full: stay owed so the next frame re-checks liveness and re-arms the wait, and
+        // only grant an unconfirmed probe draw once the backed-off budget has expired.
+        const UINT next = timeouts == UINT_MAX ? timeouts : timeouts + 1;
+        if (next >= timeoutBudget(probes)) {
+            owed = false;
+            probing = true;
+            timeouts = 0;
+            if (probes != UINT_MAX) ++probes;
+            return slotProbe;
+        }
+        timeouts = next;
+        return slotTimedOut;
+    }
     owed = false;
-    return true;
+    clearSlot();
+    return slotReady;
 }
 
 HRESULT RunePresentQueue::present(ID3D11Texture2D *source, const RECT *dirty, UINT count) {
@@ -213,6 +280,11 @@ HRESULT RunePresentQueue::present(ID3D11Texture2D *source, const RECT *dirty, UI
     if (SUCCEEDED(hr)) {
         full = hr == DXGI_STATUS_OCCLUDED;
         owed = true;
+        // A presented probe keeps its consecutive count so the next budget doubles; any
+        // confirmed draw resets it (`Slot::presented`).
+        if (!probing) probes = 0;
+        probing = false;
+        timeouts = 0;
     }
     return hr;
 }

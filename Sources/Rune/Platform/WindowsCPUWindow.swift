@@ -55,6 +55,10 @@ final class WindowsCPUWindow {
     private var requiresGPU = false
     private let wake: Win32Wake
     private static var loggedOversizedDibWithoutGPU = false
+    /// Outcome of the most recent CPU paint attempt (`handover::CpuLastFrame`, 258773639).
+    private(set) var lastFrame: Win32CpuLastFrame = .none
+    /// Whether a CPU frame has reached the window (`first_frame.ready()`).
+    private var shownOnce = false
 
     var isGpuPermanentlyFailed: Bool { attempts >= 3 && job == nil }
 
@@ -119,6 +123,7 @@ final class WindowsCPUWindow {
         if resized {
             guard frame.width > 0, frame.height > 0,
                   !Win32LayeredOverlay.exceedsDibLimit((UInt32(clamping: frame.width), UInt32(clamping: frame.height))) else {
+                lastFrame = .held
                 if !isGpuPermanentlyFailed {
                     startGPU(window, required: true)
                 }
@@ -152,8 +157,15 @@ final class WindowsCPUWindow {
                 startGPU(window, required: true)
                 return false
             }
+            lastFrame = .exact
+            shownOnce = true
             return true
-        } catch is NeedsGpu {
+        } catch let reason as NeedsGpu {
+            // This host has no degraded CPU painter, and while the GPU builds (`job != nil`, the
+            // handover) every NeedsGpu frame keeps the previous CPU frame until the GPU commits.
+            let action = Win32CpuHandover.needsGpuFrameAction(firstFrameReady: shownOnce,
+                                                              handingOver: job != nil, reason: reason)
+            lastFrame = Win32CpuHandover.lastFrame(after: action, degradedPainted: false)
             startGPU(window, required: true)
             return false
         }

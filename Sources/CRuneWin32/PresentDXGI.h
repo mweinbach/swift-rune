@@ -15,6 +15,9 @@ void rune_dxgi_close(RuneDXGIPresenter *presenter, int current);
 int rune_dxgi_prepare(RuneDXGIPresenter *presenter);
 // Arms the frame-latency wait for the next motion frame; returns 1 if already ready, 0 if wait is armed.
 int rune_dxgi_arm_next(RuneDXGIPresenter *presenter);
+// Handles the frame-latency wait's wake (b2b3ced72): 0 is a stale wake (ignore), 1 signalled,
+// 2 timed out (the frame stays owed; redraw to re-check liveness and re-arm), 3 a backed-off
+// probe draw. Any nonzero result asks for a redraw.
 int rune_dxgi_ready(RuneDXGIPresenter *presenter, ULONG_PTR token);
 int rune_dxgi_present(RuneDXGIPresenter *presenter, int width, int height, const int32_t *rects, int count);
 void rune_dxgi_report(const char *path, const char *detail, HRESULT result);
