@@ -993,6 +993,8 @@ private final class HostedWindowSlot: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard !entry.secondary else { return }
         entry.fireOnWindowReleased()
+        // `close.rs` `frame_capture_cancel(WindowClosed)` (`a06ef8f49`, `ed5a47449`).
+        entry.cancelCaptures(runtimeObj: runtime, error: .windowClosed)
         RuneStartup.started { try view.finishTrace() }
         view.stopTimer()
         view.cancelPreparedText()
@@ -1324,6 +1326,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
         let isAnimating = needsNext || timerWantsFrame
         _ = AppIconRegistry.settle(isLaunching: false)
         let canRest = wakeAt != nil && !isAnimating && paced && !nativeMaterials && nativeTrace == nil && !entry.compositorDrawsOwnContent
+            && !entry.hasPendingFrameCaptures(runtimeObj: runtime)
         let restingFrame = canRest ? SettledWindowFrame(renderFrame, scale: Float(metalLayer.contentsScale)) : nil
         surfaceMeter.redraw(paced: targetTimestamp != nil || displayLinkDriver.isDeadlineTick)
         if displayLinkDriver.isDeadlineTick, let restingFrame, settledFrame == restingFrame {
@@ -1990,7 +1993,9 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
             macos: specEntry.macosWindow,
             openAs: specEntry.openAs
         )
-        let renderer = try MetalRenderer.adoptPrewarmedOrCreate(for: MetalAdapterPicker.forScreen(window.screen))
+        // `App.withGpu` / `AppWindowSpec.withGpu` (`e698c68d8`): render on the app's device.
+        let renderer = try MetalRenderer.forWindow(externalGpu: specEntry.externalGpu,
+                                                   preferredDevice: MetalAdapterPicker.forScreen(window.screen))
         let respectSysDark = parsed.darkOverride == nil && specEntry.darkOverride == nil
         let contentRect = window.contentRect(forFrameRect: window.frame)
         let viewport = Vec2(Float(contentRect.width), Float(contentRect.height))

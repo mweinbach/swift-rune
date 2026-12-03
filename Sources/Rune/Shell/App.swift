@@ -671,6 +671,10 @@ public struct AppWindowSpec<State> {
     internal var compositor: AnyCompositor<State>?
     internal var frameDrawnUpdate: ((inout State, FrameEncoded, inout Tx) -> Void)?
     #endif
+    #if canImport(Metal)
+    /// App-owned GPU set by `withGpu(_:)` (`WindowSpec::with_gpu`, `e698c68d8`).
+    public var externalGpu: ExternalGpu? = nil
+    #endif
     private let runAction: (@MainActor ([String]?) throws -> Void)?
     #if os(Windows) || os(Linux) || os(macOS)
     internal var desktopBuilder: App<State>?
@@ -739,6 +743,9 @@ public struct AppWindowSpec<State> {
         #if os(macOS)
         self.compositor = app.compositorValue
         self.frameDrawnUpdate = app.onFrameDrawnHook
+        #endif
+        #if canImport(Metal)
+        self.externalGpu = app.externalGpuValue
         #endif
         self.windowless = app.isWindowless
         self.fitContentHeight = app.isFitContentHeight

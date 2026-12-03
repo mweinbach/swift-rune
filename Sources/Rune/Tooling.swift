@@ -1750,6 +1750,12 @@ public enum HeadlessRunner {
     /// Runs `app` deterministically under `args` (including `compositor`, `setup`, `poll`, `AppHandle` updates, and frame reports).
     @discardableResult
     public static func run<State>(_ app: App<State>, args: ToolingArgs, shortcutRegistry: ShortcutRegistry? = nil) throws -> Output {
+        #if canImport(Metal)
+        // `App.withGpu` also applies to headless runs (`WindowPool::take_initial_gpu`, `e698c68d8`).
+        if let gpu = app.externalGpuValue, HeadlessExternalGpu.current !== gpu {
+            return try HeadlessExternalGpu.$current.withValue(gpu) { try run(app, args: args, shortcutRegistry: shortcutRegistry) }
+        }
+        #endif
         if RuneMultiWindow.openedScope == nil {
             return try RuneMultiWindow.withOpenedScope { try run(app, args: args, shortcutRegistry: shortcutRegistry) }
         }

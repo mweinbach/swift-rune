@@ -183,7 +183,9 @@ public enum MacOSApp {
             let appliedBackdrop = MacOSBackdropBridge.apply(appBuilder.windowBackdropValue, to: window)
             runtime.setWindowBackdrop(appliedBackdrop)
         }
-        let renderer = try MetalRenderer.adoptPrewarmedOrCreate(for: MetalAdapterPicker.forScreen(window.screen))
+        // `App.withGpu` (`e698c68d8`): render on the app's device, never the prewarmed one.
+        let renderer = try MetalRenderer.forWindow(externalGpu: appBuilder.externalGpuValue,
+                                                   preferredDevice: MetalAdapterPicker.forScreen(window.screen))
         DisplayGpuAdapter(backend: .metal, device: renderer.device.name).reportIfRequested()
         let contentSize = window.contentRect(forFrameRect: window.frame).size
         let viewport = Vec2(Float(contentSize.width), Float(contentSize.height))
@@ -458,6 +460,8 @@ public enum MacOSApp {
             },
             onClose: {
                 releaseWindowHookOnce()
+                // `close.rs` `frame_capture_cancel(WindowClosed)` (`a06ef8f49`, `ed5a47449`).
+                FrameCaptureHosting.cancel(runtime, .windowClosed)
                 hostView.cancelPreparedText()
                 hostView.stopTimer()
                 hostView.cancelActiveModals()
@@ -1433,7 +1437,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         _ = loopFrame.onlyLoops()
         _ = AppIconRegistry.settle(isLaunching: false)
         let canRest = wakeAt != nil && !continuous && paced && !runtime.nativeMaterials && nativeTrace == nil &&
-            compositor?.drawsOwnContent != true
+            compositor?.drawsOwnContent != true && !runtime.hasPendingFrameCaptures
         let restingFrame = canRest ? SettledWindowFrame(renderFrame, scale: runtime.pixelScale) : nil
         surfaceMeter?.redraw(paced: targetTimestamp != nil || displayLinkDriver.isDeadlineTick)
         if displayLinkDriver.isDeadlineTick, let restingFrame, settledFrame == restingFrame {
@@ -1463,7 +1467,8 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
                 return RuneMaterialHost.present(host: &materialHost, draws: renderFrame.materials, in: self, layer: metalLayer,
                                          scale: metalLayer.contentsScale, mode: materialMode) { synced in
                     renderer.present(frame: renderFrame, drawable: drawable, compositor: compositor,
-                                     runtime: runtime, dt: dt, updateMilliseconds: updateMs, synchronized: synced)
+                                     runtime: runtime, dt: dt, updateMilliseconds: updateMs, synchronized: synced,
+                                     hostsCaptures: true)
                 }
             }
             if let drawCount {
