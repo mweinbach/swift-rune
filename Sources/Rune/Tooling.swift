@@ -1757,8 +1757,16 @@ public enum HeadlessRunner {
         }
         #endif
         if RuneMultiWindow.openedScope == nil {
-            return try RuneMultiWindow.withOpenedScope { try run(app, args: args, shortcutRegistry: shortcutRegistry) }
+            return try RuneMultiWindow.withOpenedScope { try runInOpenedScope(app, args: args, shortcutRegistry: shortcutRegistry) }
         }
+        return try runInOpenedScope(app, args: args, shortcutRegistry: shortcutRegistry)
+    }
+
+    /// The body of `run(_:args:shortcutRegistry:)`, kept out of line so the scope-installing
+    /// re-entry above stays a thin frame: this body's debug frame is ~40 KB, and the headless
+    /// layout + text stack under it runs on 512 KB swift-testing cooperative threads.
+    @inline(never)
+    private static func runInOpenedScope<State>(_ app: App<State>, args: ToolingArgs, shortcutRegistry: ShortcutRegistry?) throws -> Output {
         var effectiveArgs = args
         if app.gpuBackendPreference == .software && !args.requireGPU {
             effectiveArgs.forceCPU = true

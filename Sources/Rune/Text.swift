@@ -221,10 +221,16 @@ public struct TextStyle: Sendable, Hashable, Codable {
     internal var hasBlockInsets: Bool { !paragraphBlocks.isEmpty || placeholderIndent > 0 }
     /// Authored UTF-8 byte ranges kept on one line (CSS `white-space: nowrap`, upstream `27807fd84` / `#3050`).
     /// Not encoded so existing `TextStyle` JSON snapshots stay backward compatible.
-    public var noWrapRanges: [Range<Int>] = []
+    public var noWrapRanges: [Range<Int>] {
+        get { _ext.value.noWrapRanges }
+        set { _ext.modify { $0.noWrapRanges = newValue } }
+    }
     /// Per-range font family and OpenType feature overrides over UTF-8 bytes (`TextCold::span_styles`,
     /// `El.spanFamily`, upstream `2bc25b066`; see `SpanStyle.swift`). Not encoded.
-    public var spanStyles: [SpanStyle] = []
+    public var spanStyles: [SpanStyle] {
+        get { _ext.value.spanStyles }
+        set { _ext.modify { $0.spanStyles = newValue } }
+    }
     /// Padded `SpanBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
     internal var spanBoxSpacers: [SpanBoxRun] = []
     /// Embedded `InlineBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
@@ -232,13 +238,25 @@ public struct TextStyle: Sendable, Hashable, Codable {
     /// Strict logical left-to-right byte order with UAX #9 bidi reordering bypassed
     /// (`TextDir::ByteOrder`, `El::text_byte_order`, upstream 17b7cc5ac). Part of the shape key
     /// through `Hashable` (`hash::byte_ordered`). Not encoded. See `TextStyle.byteOrder(_:)`.
-    public internal(set) var isByteOrder: Bool = false
+    public internal(set) var isByteOrder: Bool {
+        get { _ext.value.isByteOrder }
+        set { _ext.modify { $0.isByteOrder = newValue } }
+    }
     /// Continuation-line hanging indent (`TextCold::hanging_indent`, `El::hanging_indent`,
     /// upstream `c49e2103e`). Not encoded.
-    public var hangingIndent: HangingIndent = .none
+    public var hangingIndent: HangingIndent {
+        get { _ext.value.hangingIndent }
+        set { _ext.modify { $0.hangingIndent = newValue } }
+    }
     /// `Block.code` gutter, padding and spacing (`TextCold::code_block_style`, upstream
     /// `19d4ccfee`). Not encoded.
-    public var codeBlockStyle: CodeBlockStyle = .default
+    public var codeBlockStyle: CodeBlockStyle {
+        get { _ext.value.codeBlockStyle }
+        set { _ext.modify { $0.codeBlockStyle = newValue } }
+    }
+    /// Rarely-set fields above, boxed (nil when all default) so `TextStyle`, stored inline in
+    /// every `El`, stays small: deep debug view builders keep many `El` temporaries per frame.
+    internal var _ext = TextStyleExtRef()
 
     fileprivate func blockInsetsPx(at paragraph: Int, scale: Float, rtl: Bool) -> SIMD2<Float> {
         if placeholderIndent > 0 {
