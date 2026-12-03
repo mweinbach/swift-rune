@@ -14,8 +14,10 @@ enum MermaidScenes {
     static let cacheLen = 32
     /// Estimated bytes of scenes kept, unless one scene alone is larger.
     static let cacheBytes = 8 << 20
-    /// How many lines back a growing build looks for one it can hold to before it starts afresh.
-    private static let maxHeldLines = 64
+    /// How many uncached lines back a growing build replays synchronously to keep small diagrams and
+    /// multi-line streaming chunks deterministic without stalling a frame on a large cold burst or tab
+    /// switch (upstream `MAX_HELD_LINES`).
+    static let maxHeldLines = 12
 
     /// A built scene shared by reference, as upstream's `Rc<Scene>`: every cache hit hands out
     /// the same instance, so `MermaidDrawingModel.sameLayout` can compare identity.
@@ -387,6 +389,7 @@ enum MermaidScenes {
         }
         var chain: [String] = [trimmed]
         var prev: SteadyMemory? = nil
+        var truncated = false
         while let last = chain.last, let nl = last.lastIndex(of: "\n") {
             let shorter = trimTrailingWhitespace(String(last[..<nl]))
             if let hit = cached(Lookup(src: shorter, style: theme, hover: hover, growing: true)) {
@@ -394,13 +397,18 @@ enum MermaidScenes {
                 break
             }
             if chain.count >= maxHeldLines {
+                truncated = true
                 break
             }
             chain.append(shorter)
         }
         let last = chain.removeFirst()
-        // Of the shorter ones, only the line just before `last` is kept: the next string along
-        // `last`'s line holds to it.
+        // On a large cold burst with no cached prefix within `maxHeldLines`, nobody ever saw the
+        // earlier intermediate lines: keep only `before` (the line right before `last`, cached for
+        // subsequent tokens on `last`'s line) so a burst never replays dozens of throwaway layouts.
+        if truncated && chain.count > 1 {
+            chain.removeSubrange(1...)
+        }
         let before = chain.first
         for s in chain.reversed() {
             let b = build(s, theme: theme, hover: hover, prev: .some(prev))
