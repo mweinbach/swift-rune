@@ -1,3 +1,4 @@
+import { mountRuneDrop } from './rune-web-drop.mjs';
 // Native clipboard events grant synchronous access for that action. A Rune button's
 // Tx clipboard request uses the Async Clipboard API during the originating user gesture,
 // falling back to a temporary off-screen `<textarea>` + `document.execCommand('copy')`
@@ -279,7 +280,7 @@ async function writeClipboard(win, doc, board, content) {
     writeClipboardFallback(doc, content.text ?? '');
 }
 
-export function mountRuneClipboard(canvas, fields, send, take, signal) {
+export function mountRuneClipboard(canvas, fields, send, take, signal, drop = {}) {
     const doc = canvas.ownerDocument;
     const win = doc.defaultView;
     let writingEvent = null;
@@ -409,20 +410,14 @@ export function mountRuneClipboard(canvas, fields, send, take, signal) {
         }
     }
 
-    // Files dropped onto the canvas while a Rune field has focus forward as WebFile / image / text paste (#2157).
-    canvas.addEventListener('dragover', event => {
-        if (!event.dataTransfer?.types?.includes('Files')) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = fields.activeEditor?.() ? 'copy' : 'none';
-    }, { signal });
-    canvas.addEventListener('drop', async event => {
-        const file = event.dataTransfer?.files?.[0];
-        if (!file) return;
-        event.preventDefault();
+    // File drags route to hit-tested Rune drop targets first (bf28c3b5a); files dropped while a
+    // Rune field has focus and no target claimed them forward as WebFile / image / text paste (#2157).
+    async function pasteDroppedFiles(event, rawFiles) {
+        const file = rawFiles[0];
         const editor = fields.activeEditor?.();
-        if (!editor) return;
+        if (!file || !editor) return;
         const isPassword = editor.type === 'password';
-        const files = isPassword ? [] : offerWebFiles(event.dataTransfer.files);
+        const files = isPassword ? [] : offerWebFiles(rawFiles);
         if (!isPassword && isRasterImageType(file.type)) {
             readingEvent = { image: file, content: { text: '', ...(files.length ? { files } : {}) } };
             try {
@@ -441,7 +436,18 @@ export function mountRuneClipboard(canvas, fields, send, take, signal) {
         } finally {
             settleWebFiles(files);
         }
-    }, { signal });
+    }
+    mountRuneDrop([canvas, ...(drop.surfaces ?? [])], {
+        send,
+        dropState: drop.dropState,
+        point: drop.point,
+        offer: offerWebFiles,
+        settle: settleWebFiles,
+        isSurface: drop.isSurface,
+        fallbackEffect: () => (fields.activeEditor?.() ? 'copy' : 'none'),
+        fallback: pasteDroppedFiles,
+        signal,
+    });
 
     for (const type of ['copy', 'cut', 'paste']) doc.addEventListener(type, native, { signal });
     return { drain };
