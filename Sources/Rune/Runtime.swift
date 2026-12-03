@@ -4418,8 +4418,9 @@ public final class Runtime<State> {
                 if el.layout.stickBottom {
                     let firstMount = !wasPinnedToBottom.contains(path) && scrollOffsets[path] == nil
                     let pinsBottom = activePendingSettle == .pinBottom || commitKind.pinsBottom
-                    let wasAtBottom = pinsBottom || firstMount ||
-                        wasPinnedToBottom.contains(path) || (oldMax.y - curScroll.y <= 2.0)
+                    // a1c125853 (`virtuals.rs`): a keep on the viewport leaves its offset to the keep.
+                    let wasAtBottom = pinsBottom || firstMount || (!viewportKept(path) &&
+                        (wasPinnedToBottom.contains(path) || (oldMax.y - curScroll.y <= 2.0)))
                     if wasAtBottom {
                         let jumped = abs(curScroll.y - maxSY) > 0.5 && !firstMount
                         curScroll.y = maxSY
