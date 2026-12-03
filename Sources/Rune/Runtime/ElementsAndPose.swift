@@ -266,7 +266,7 @@ extension Runtime {
     }
 
     internal func paintPoseSpringing(for nid: NodeId, shadowCount: Int) -> Bool {
-        if scene.store.isMoving(nid, Props.ICON_TURN) {
+        if scene.store.isMoving(nid, Props.ICON_TURN) || brightnessSpringing(nid) {
             return true
         }
         guard shadowCount > 0, !shadowTrackCounts.isEmpty, shadowTrackCounts[nid] != nil else {
