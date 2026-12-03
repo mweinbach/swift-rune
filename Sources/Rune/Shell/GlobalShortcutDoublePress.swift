@@ -45,6 +45,7 @@ public enum ShortcutModifier: Sendable, Hashable, CaseIterable, CustomStringConv
         case .alt: return .alt
         case .shift: return .shift
         case .super: return .super
+        case .hyper: return nil
         }
     }
 

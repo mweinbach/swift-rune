@@ -206,6 +206,10 @@ final class Sync3355RuntimeInputShortcutsStateTests: XCTestCase {
         XCTAssertEqual(ShortcutModifier.fromChordMod(.primary, on: .windows), .ctrl)
         XCTAssertEqual(ShortcutModifier.fromModifier(.altRight), .rightAlt)
         XCTAssertNil(ShortcutModifier.fromModifier(.fn))
+        XCTAssertNil(ShortcutModifier.fromChordMod(.hyper, on: .linux))
+        for untracked in [ModifierKey.altGraph, .hyperLeft, .hyperRight, .metaLeft, .metaRight] {
+            XCTAssertNil(ShortcutModifier.fromModifier(untracked))
+        }
         XCTAssertEqual(ShortcutModifier.rightAlt.description, "right_alt")
         XCTAssertEqual(DoublePress(.rightAlt).description, "double-right_alt")
         XCTAssertEqual(DoublePress(.alt).maxInterval, defaultDoublePressInterval)
