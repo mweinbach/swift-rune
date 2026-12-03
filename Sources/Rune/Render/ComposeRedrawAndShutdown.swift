@@ -82,15 +82,10 @@ extension CompositorFrame {
 /// Returns `true` when all background GPU warm-up work finished cleanly (or none was running,
 /// including platforms without Metal), and `false` if it did not finish within the timeout.
 @discardableResult
-public func shutdownGpu(timeout: TimeInterval = 10.0) -> Bool {
+public func shutdownGpu(timeout: TimeInterval = WarmMachine.shutdownTimeoutSeconds) -> Bool {
     #if canImport(Metal)
-    let slot = WarmGpuCoordinator.shared.slot
-    var drained = true
-    if slot.state == .running {
-        drained = slot.waitUntilSettled(timeout: timeout) != .running
-    }
-    slot.cancel()
-    return drained
+    // Upstream: `matches!(device::shutdown_prewarm(), ShutdownOutcome::Drained)`.
+    WarmGpuCoordinator.shared.shutdownPrewarm(timeout: timeout) == .drained
     #else
     return true
     #endif

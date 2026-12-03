@@ -109,6 +109,10 @@ struct Sync3355GraphicsGpuDeviceTests {
     @Test("shutdownGpu drains with nothing running")
     func shutdownGpuIdle() {
         #expect(shutdownGpu(timeout: 1))
+        #if canImport(Metal)
+        // Upstream `shutdown_gpu_drains_cleanly_when_idle` reopens the global slot afterwards.
+        WarmGpuCoordinator.shared.reopenPrewarm()
+        #endif
     }
 
     // MARK: - shared_texture_tests.rs (8da223116)
