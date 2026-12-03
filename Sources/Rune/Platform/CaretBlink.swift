@@ -179,6 +179,8 @@ public enum CaretBlink {
         let ms = GetCaretBlinkTime()
         return windows(ms)
         #elseif os(Linux)
+        // `leavePreferencesToApp()` keeps the default blink without portal or kdeglobals reads.
+        if PreferencesLeftToApp.isLeft { return .default }
         if let resolved = PortalCaretBlink.shared.resolved() {
             return resolved
         }
@@ -194,6 +196,7 @@ public enum CaretBlink {
 
     #if os(Linux)
     private static func readLinuxKdeGlobalsCursorBlinkMs() -> UInt32? {
+        if PreferencesLeftToApp.isLeft { return nil }
         let env = ProcessInfo.processInfo.environment
         let configDir: String
         if let xdg = env["XDG_CONFIG_HOME"], !xdg.isEmpty {

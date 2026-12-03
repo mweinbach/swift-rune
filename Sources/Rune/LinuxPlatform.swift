@@ -365,7 +365,8 @@ private struct LinuxHostError: LocalizedError, CustomStringConvertible {
 }
 
 private final class LinuxAppearanceObserver {
-    let handle = rune_linux_appearance_open()
+    // `leavePreferencesToApp()` (upstream a8272d8aa): no portal connection, no GSettings reads.
+    let handle: OpaquePointer? = PreferencesLeftToApp.isLeft ? nil : rune_linux_appearance_open()
     let followsScheme: Bool
     let forceReducedMotion: Bool
     let forceIncreasedContrast = SystemPreferences.increasedContrastPreset()
