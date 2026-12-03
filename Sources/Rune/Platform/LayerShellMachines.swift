@@ -31,7 +31,9 @@ public enum LayerShellCloseKind: Sendable, Equatable, Hashable {
 
 public enum LayerShellLifecycleEvent: Sendable, Equatable {
     case configure(width: UInt32, height: UInt32)
-    case scale(Int32)
+    /// The buffer scale it prefers: fractional when `wp_fractional_scale_v1` + `wp_viewporter`
+    /// are active, otherwise whole integer (`ae6e40434`).
+    case scale(LayerShellSurfaceScale)
     case closed
     case closeSyncDone
     case outputRemoved
@@ -127,8 +129,8 @@ public final class LayerShellOutputRegistry: @unchecked Sendable {
 }
 
 public enum LayerShellLifecycleState: Sendable, Equatable {
-    case configuring(scale: Int32?)
-    case ready(width: UInt32?, height: UInt32?, scale: Int32?)
+    case configuring(scale: LayerShellSurfaceScale?)
+    case ready(width: UInt32?, height: UInt32?, scale: LayerShellSurfaceScale?)
     case closing
     case ended(LayerShellCloseKind)
 
@@ -174,7 +176,7 @@ public enum LayerShellLifecycleState: Sendable, Equatable {
         return nil
     }
 
-    public mutating func takeScale() -> Int32? {
+    public mutating func takeScale() -> LayerShellSurfaceScale? {
         switch self {
         case .configuring(let s?):
             self = .configuring(scale: nil)
@@ -434,19 +436,35 @@ public enum LayerShellKeyboard {
         }
     }
 
+    /// The `zwlr_layer_surface_v1` keyboard interactivity mode for `policy` on `layerVersion`
+    /// (`layer_shell_machine/keyboard.rs::interactivity`, `83558a9fc`).
+    ///
+    /// - `.none` always uses `.none`.
+    /// - `.onDemand` uses `.onDemand` on layer-shell v4+ even when `holdKeys` is false, because
+    ///   `on_demand` does not steal focus on map: it lets the compositor grant keyboard focus when
+    ///   the user clicks the surface. On v1-3, where `on_demand` does not exist, it stays `.none`.
+    /// - `.exclusive` uses `.exclusive` only while `holdKeys` is true (on every layer-shell
+    ///   version) and `.none` otherwise so showing alone never steals exclusive keyboard focus.
     public static func interactivity(
         policy: LayerKeyPolicy,
         layerVersion: UInt32,
         holdKeys: Bool
     ) -> KeyboardInteractivity {
-        guard holdKeys, canRequestKeys(policy: policy, layerVersion: layerVersion) else {
+        guard canRequestKeys(policy: policy, layerVersion: layerVersion) else {
             return .none
         }
         switch policy {
         case .none: return .none
-        case .exclusive: return .exclusive
         case .onDemand: return .onDemand
+        case .exclusive: return holdKeys ? .exclusive : .none
         }
+    }
+
+    /// Whether `release_keys` has anything to drop: the policy must be requestable on the bound
+    /// layer-shell version, so an on-demand surface on v1-3 never commits a spurious `None`
+    /// (`layer_shell/surface.rs::release_keys`, `83558a9fc`).
+    public static func canReleaseKeys(policy: LayerKeyPolicy, layerVersion: UInt32) -> Bool {
+        canRequestKeys(policy: policy, layerVersion: layerVersion)
     }
 
     public static func supportsKeys(policy: LayerKeyPolicy, layerVersion: UInt32, hasSeat: Bool) -> Bool {

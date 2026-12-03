@@ -367,6 +367,20 @@ public enum OverlayPresence: Equatable, Sendable {
         }
         return effects
     }
+
+    /// Whether a hidden overlay has already given back its GPU surface: it defers GPU release
+    /// (`release != .keep`) and no release deadline remains pending (`presence.rs::gpu_released`,
+    /// `72250ec39`).
+    public func gpuReleased(_ release: OverlayGpuRelease) -> Bool {
+        release != .keep && self == .hidden(releaseAt: nil)
+    }
+
+    /// Whether the hidden overlay's glyph masks (atlas pages, glyph cache, text quads) should be
+    /// dropped with its GPU surface; a prewarmed overlay keeps them so it shows at once
+    /// (`lifetime.rs::masks_released`, `72250ec39`).
+    public func masksReleased(_ release: OverlayGpuRelease, prewarm: Bool) -> Bool {
+        !prewarm && gpuReleased(release)
+    }
 }
 
 // MARK: - Overlay Options, Capabilities, Availability & Geometry (`overlay/options.rs`, `overlay.rs`)
@@ -1271,7 +1285,12 @@ public enum WaylandOverlayResize: Equatable, Sendable {
             if cw == curW && ch == curH { return [] }
             self = .pendingConfigure(width: cw, height: ch)
             return [.commitAndHold(width: cw, height: ch)]
-        case (_, .configured(let w, let h)):
+        case (.pendingConfigure(let tw, let th), .configured(let w, let h)):
+            // A `configure(0, 0)` axis means "client decides": resolve it to the pending target
+            // so the swapchain rescales to what was asked for (`c4b6020e0`).
+            self = .ready
+            return [.applyConfigured(width: w == 0 ? tw : w, height: h == 0 ? th : h)]
+        case (.ready, .configured(let w, let h)):
             self = .ready
             return [.applyConfigured(width: w, height: h)]
         }
