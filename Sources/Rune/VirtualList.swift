@@ -22,6 +22,15 @@ public struct StreamEdge: Sendable, Hashable {
     public var overflow: Bool
     /// Word fade-in duration in seconds (0 = words appear at once).
     public var wordFade: Float
+    /// Hold back the unfilled fraction of the final wrapped line (`stream_height_lag`).
+    /// Disable when `clip` is true and you want slow-streaming lines full-height once opened
+    /// rather than clipped through their descenders while filling left-to-right.
+    public var lineLag: Bool = true
+    /// Optional override for `pace::TRAIL` (half the steady trailing cushion in points; 0 = default).
+    public var trail: Float = 0
+    /// Optional acceleration cap while streaming (pt/s^2; 0 = `pace::ACCEL`). Bounds velocity
+    /// lurches when a tall block (table row, code card) mounts in one frame.
+    public var accel: Float = 0
 
     public init(
         name: String,
@@ -32,7 +41,10 @@ public struct StreamEdge: Sendable, Hashable {
         duration: Float,
         clip: Bool,
         overflow: Bool,
-        wordFade: Float
+        wordFade: Float,
+        lineLag: Bool = true,
+        trail: Float = 0,
+        accel: Float = 0
     ) {
         self.name = name
         self.maskMax = maskMax
@@ -43,18 +55,21 @@ public struct StreamEdge: Sendable, Hashable {
         self.clip = clip
         self.overflow = overflow
         self.wordFade = wordFade
+        self.lineLag = lineLag
+        self.trail = trail
+        self.accel = accel
     }
 
     public static let feather = StreamEdge(
         name: "feather",
-        maskMax: 28.0,
-        floor: 18.0,
-        shrink: 1.8 * 60.0,
+        maskMax: 24.0,
+        floor: 0.0,
+        shrink: 300.0,
         catchUp: 1.0,
         duration: 1.0,
         clip: true,
         overflow: false,
-        wordFade: 0.18
+        wordFade: 0.10
     )
 
     public static let fastFeather = StreamEdge(

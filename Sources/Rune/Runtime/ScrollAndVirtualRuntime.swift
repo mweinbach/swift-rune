@@ -1254,8 +1254,8 @@ extension Runtime {
                     }
                 : nil
 
-            if streaming && growthRows[gKey] != nil && !settleAll {
-                if let (tEl, tRes) = findLastRevealWrappedTextIterative(in: el, res: res) {
+            if streaming && edge.lineLag && growthRows[gKey] != nil && !settleAll {
+                if let (tEl, tRes) = findRowEndingWrappedText(in: el, res: res) {
                     let resolved = ElDisplayResolver.resolveText(
                         el: tEl,
                         rawText: tEl.liveText?.get() ?? tEl.plainText,
@@ -1325,12 +1325,12 @@ extension Runtime {
                             let shutting = effectiveH < existing.track.target - 1e-4
                             let reopening = effectiveH > existing.track.target + 1e-4
                             let wasGiving = (existing.track.give != nil)
-                            if reopening && (existing.track.currentLift() > 0 || (el.foldGlideSpec != nil && existing.track.target > 1e-4)) {
+                            if reopening && existing.track.ridesFromEnd {
                                 if let vp = enclosingScrollPath {
                                     accum.reopenedFolds.append((scrollPath: vp, growthKey: gKey, rowPath: path, giving: wasGiving))
                                 }
                             }
-                            existing.track.linearEdge = live
+                            existing.track.linearEdge = live && !streaming
                             existing.track.retarget(effectiveH)
                             if let hidden = hiddenHeader, shutting && existing.track.isShuttingFold, let vp = enclosingScrollPath {
                                 let below = max(0, prevH - existing.track.h)
@@ -1358,6 +1358,7 @@ extension Runtime {
                         }
                     }
                 }
+                existing.track.wasMoving = existing.track.wasMoving || existing.track.moving
                 if live || !existing.track.moving {
                     existing.contentSlide = nil
                 }
@@ -1632,7 +1633,11 @@ extension Runtime {
             }()
             if var entry = growthRows[reopened.growthKey] {
                 let below = max(0, entry.track.target - entry.track.h - entry.track.currentLift())
-                entry.track.rideUp(shown + below)
+                // Only an opening from rest is capped: one reopened mid-shut has contents still
+                // riding its edge in view, and landing the rest at once would jump them.
+                let vpH = nodeByPath[vp].map { flatNodes[$0].targetRect.height } ?? viewport.y
+                let sweep: Float = entry.track.currentLift() > 0 ? .infinity : max(shown, growthMaxEndSweep(viewportH: vpH))
+                entry.track.rideUpWithin(shown + below, sweep: sweep)
                 growthRows[reopened.growthKey] = entry
                 if entry.track.moving {
                     result.needsClampedRelayout = true
@@ -1846,6 +1851,7 @@ extension Runtime {
         var anyMoving = false
         var restored: [(gKey: String, r: Float)] = []
         var gave: [(gKey: String, d: Float)] = []
+        var settledRows: [String] = []
         if !substeps.isEmpty {
             var working = growthRows
             var workingStacks = growthStacks
@@ -1973,6 +1979,7 @@ extension Runtime {
                 }
                 working[k] = entry
             }
+            settledRows = markGrowthSettled(&working)
             growthStacks = workingStacks
             growthRows = working
             anyMoving = growthRows.contains { k, entry in
@@ -2039,6 +2046,7 @@ extension Runtime {
             commitWhyPending |= CommitWhy.relayout
             pendingGrowthRelayout = true
         }
+        deliverGrowthSettled(settledRows, at: now)
         return anyMoving || hasPendingHold || !slice2State.liveContentSlides.slides.isEmpty
     }
 
