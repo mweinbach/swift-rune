@@ -5,6 +5,8 @@ internal struct RecorderOptions: Sendable {
     var sampleRate: UInt32
     var channels: UInt16
     var fake: FakeMicrophone?
+    /// Input device UID for the next start, or `nil` for the system default (`Options::device_id`).
+    var deviceId: String? = nil
 }
 
 internal final class RecorderShared: @unchecked Sendable {
@@ -76,6 +78,8 @@ internal final class RecorderShared: @unchecked Sendable {
     func setSampleRate(_ hz: UInt32) { optsLock.withLock { opts.sampleRate = min(192_000, max(8_000, hz)) } }
     func setChannels(_ ch: UInt16) { optsLock.withLock { opts.channels = min(2, max(1, ch)) } }
     func setFake(_ mic: FakeMicrophone) { optsLock.withLock { opts.fake = mic } }
+    func setDeviceId(_ id: String?) { optsLock.withLock { opts.deviceId = id } }
+    func selectedDeviceId() -> String? { optsLock.withLock { opts.deviceId } }
 
     func currentPath() -> URL {
         let fmt = optsLock.withLock { opts.format }
@@ -411,6 +415,21 @@ public struct Recorder: Sendable {
     public func fake(_ mic: FakeMicrophone) -> Recorder {
         shared.setFake(mic)
         return self
+    }
+
+    /// Selects the input device by `AudioInputDevice.id` for the next start
+    /// (`Recorder::device_id`). An empty or whitespace-only string resets to the system default
+    /// input device.
+    public func deviceId(_ id: String) -> Recorder {
+        let cleaned = audioInputCleanDeviceString(id)
+        shared.setDeviceId(cleaned.isEmpty ? nil : cleaned)
+        return self
+    }
+
+    /// The configured input device ID, or `nil` when using the system default input
+    /// (`Recorder::selected_device_id`).
+    public func selectedDeviceId() -> String? {
+        shared.selectedDeviceId()
     }
 
     public func path() -> URL {

@@ -293,16 +293,20 @@ struct Sync2921ImageMediaAudioTests {
         #expect(wakeLock.withLock { wakeCounter.count } == 1)
         #expect(audio.takeEvents().isEmpty)
 
+        // Gate writes until finish() enters Draining so the worker cannot drain the 480-frame tail
+        // with latency 0 while still Playing and emit a second Underrun (upstream a7a6f3552).
         let tail = [Int16](repeating: 100, count: 480 * 2)
-        #expect(audio.pushI16(tail) == .success(480))
+        sink.setPermits(0)
         sink.setLatency(480)
+        #expect(audio.pushI16(tail) == .success(480))
         audio.finish()
         #expect(audio.pushI16(tail) == .failure(.draining))
+        sink.setPermits(nil)
         #expect(waitUntil { audio.currentPosition().queuedFrames == 0 })
         #expect(audio.state == .draining)
 
         sink.setLatency(0)
-        #expect(waitUntil { audio.state == .ended })
+        #expect(waitUntil { audio.state == .ended && wakeLock.withLock { wakeCounter.count } >= 2 })
         #expect(audio.takeEvents() == [.ended])
         #expect(wakeLock.withLock { wakeCounter.count } == 2)
     }
