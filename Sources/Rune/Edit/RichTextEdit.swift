@@ -113,19 +113,80 @@ public enum Block: Sendable, Hashable {
     case numbered(UInt8)
     case quote
     case code
+    /// Heading paragraph at level `1...maxHeadingLevel` (HTML `<h1>`–`<h6>`) (`Block::Heading`).
+    case heading(UInt8)
+    /// Non-editable horizontal rule divider line (HTML `<hr>`) (`Block::Rule`).
+    case rule
 
     public static let maxListLevel: UInt8 = 3
+    /// Maximum heading level (`1...maxHeadingLevel`) for `Block.heading` (`MAX_HEADING_LEVEL`).
+    public static let maxHeadingLevel: UInt8 = 6
 
+    /// Block kinds a field keeps (`Block::kind_bit`): heading levels are gated individually.
     public struct AllowMask: OptionSet, Sendable, Hashable {
-        public let rawValue: UInt8
-        public init(rawValue: UInt8) { self.rawValue = rawValue }
+        public let rawValue: UInt16
+        public init(rawValue: UInt16) { self.rawValue = rawValue }
 
         public static let paragraph = AllowMask(rawValue: 1 << 0)
         public static let bullet    = AllowMask(rawValue: 1 << 1)
         public static let numbered  = AllowMask(rawValue: 1 << 2)
         public static let quote     = AllowMask(rawValue: 1 << 3)
         public static let code      = AllowMask(rawValue: 1 << 4)
-        public static let all       = AllowMask(rawValue: 0x1F)
+        public static let heading1  = AllowMask(rawValue: 1 << 5)
+        public static let heading2  = AllowMask(rawValue: 1 << 6)
+        public static let heading3  = AllowMask(rawValue: 1 << 7)
+        public static let heading4  = AllowMask(rawValue: 1 << 8)
+        public static let heading5  = AllowMask(rawValue: 1 << 9)
+        public static let heading6  = AllowMask(rawValue: 1 << 10)
+        /// Every heading level `1...6`.
+        public static let headings  = AllowMask(rawValue: 0x3F << 5)
+        public static let rule      = AllowMask(rawValue: 1 << 11)
+        public static let all       = AllowMask(rawValue: 0xFFF)
+
+        /// The mask allowing exactly `blocks` (plus `.paragraph`), as `TextEdit::allow_blocks` folds them.
+        public init(blocks: [Block]) {
+            self = blocks.reduce(AllowMask.paragraph) { $0.union($1.allowBit) }
+        }
+    }
+
+    public var isHeading: Bool {
+        if case .heading = self { return true }
+        return false
+    }
+
+    /// Heading level (`1...maxHeadingLevel`) when `self` is `.heading` (`Block::heading_level`).
+    public var headingLevel: UInt8? {
+        if case let .heading(l) = self { return min(max(l, 1), Self.maxHeadingLevel) }
+        return nil
+    }
+
+    public var isRule: Bool { self == .rule }
+
+    /// Clamps list nesting levels (`0...maxListLevel`) and heading levels (`1...maxHeadingLevel`)
+    /// (`Block::normalize`).
+    public func normalized() -> Block {
+        switch self {
+        case let .bullet(l): return .bullet(min(l, Self.maxListLevel))
+        case let .numbered(l): return .numbered(min(l, Self.maxListLevel))
+        case let .heading(l): return .heading(min(max(l, 1), Self.maxHeadingLevel))
+        default: return self
+        }
+    }
+
+    /// Default heading font size in points derived from a field's body `baseSize`
+    /// (`Block::heading_size`).
+    public func headingSize(baseSize: Float) -> Float? {
+        guard let level = headingLevel else { return nil }
+        let scale: Float
+        switch level {
+        case 1: scale = 1.5
+        case 2: scale = 1.3
+        case 3: scale = 1.15
+        case 4: scale = 1.05
+        case 5: scale = 1.0
+        default: scale = 0.92
+        }
+        return max(1, (baseSize * scale).rounded())
     }
 
     public var isList: Bool {
@@ -154,8 +215,11 @@ public enum Block: Sendable, Hashable {
     public func sameKind(_ other: Block) -> Bool {
         switch (self, other) {
         case (.paragraph, .paragraph), (.bullet, .bullet),
-             (.numbered, .numbered), (.quote, .quote), (.code, .code):
+             (.numbered, .numbered), (.quote, .quote), (.code, .code), (.rule, .rule):
             return true
+        case (.heading, .heading):
+            // Distinct heading levels differ, so toggling H2 on an H1 switches levels.
+            return headingLevel == other.headingLevel
         default:
             return false
         }
@@ -168,6 +232,8 @@ public enum Block: Sendable, Hashable {
         case .numbered: return 2
         case .quote: return 3
         case .code: return 4
+        case .heading: return 5 + (headingLevel ?? 1) - 1
+        case .rule: return 11
         }
     }
 
@@ -179,7 +245,7 @@ public enum Block: Sendable, Hashable {
     public func indentPt(fontSize: Float) -> Float {
         let unit = max(18.0, (fontSize * 1.45).rounded())
         switch self {
-        case .paragraph:
+        case .paragraph, .heading, .rule:
             return 0.0
         case let .bullet(l), let .numbered(l):
             return unit * Float(min(l, Self.maxListLevel) + 1)
@@ -297,6 +363,7 @@ extension TextEdit {
         edit.syncRichInvariants()
         let end = edit.text.utf8.count
         edit.setSelectionRaw(anchor: end, cursor: end)
+        edit.snapOffRules(forward: false)
         return edit
     }
 
@@ -316,6 +383,7 @@ extension TextEdit {
         edit.syncRichInvariants()
         let end = edit.text.utf8.count
         edit.setSelectionRaw(anchor: end, cursor: end)
+        edit.snapOffRules(forward: false)
         return edit
     }
 
@@ -490,21 +558,41 @@ extension TextEdit {
             blocks.removeLast(blocks.count - lineCount)
         }
         if let allowedBlocks {
-            for i in blocks.indices where !allowedBlocks.contains(blocks[i].allowBit) {
-                blocks[i] = .paragraph
+            for i in blocks.indices {
+                blocks[i] = blocks[i].normalized()
+                if !allowedBlocks.contains(blocks[i].allowBit) {
+                    blocks[i] = .paragraph
+                }
             }
+        } else {
+            for i in blocks.indices { blocks[i] = blocks[i].normalized() }
         }
-        softBreaks = Array(Set(softBreaks.filter { $0 > 0 && $0 < lineCount })).sorted()
+        // Horizontal rules carry no text: demote any non-empty rule line to a paragraph.
+        if blocks.contains(.rule) {
+            var lineStart = 0
+            var idx = 0
+            for (i, b) in text.utf8.enumerated() where b == 0x0A {
+                if idx < blocks.count && blocks[idx] == .rule && lineStart < i { blocks[idx] = .paragraph }
+                lineStart = i + 1
+                idx += 1
+            }
+            if idx < blocks.count && blocks[idx] == .rule && lineStart < text.utf8.count { blocks[idx] = .paragraph }
+        }
+        softBreaks = Array(Set(softBreaks.filter {
+            $0 > 0 && $0 < lineCount && blocks[$0] != .rule && blocks[$0 - 1] != .rule
+        })).sorted()
         normalizeRichMarks()
         normalizeCarets()
 
         let anchorLine = lineIndexOfUTF8(anchor)
-        let anchorInCode = anchorLine < blocks.count && blocks[anchorLine] == .code
-        if typingStyle.at(anchor: anchor, cursor: cursor) == nil || anchorInCode {
+        let anchorBlk = anchorLine < blocks.count ? blocks[anchorLine] : .paragraph
+        if typingStyle.at(anchor: anchor, cursor: cursor) == nil || anchorBlk == .code || anchorBlk == .rule {
             typingStyle = .inherited
         } else if case let .armed(a, f, ms) = typingStyle {
             let allowed = effectiveAllowedRichMarks
-            typingStyle = .armed(anchor: a, focus: f, marks: ms.filter { allowed.contains($0.allowBit) })
+            typingStyle = .armed(anchor: a, focus: f, marks: ms.filter {
+                allowed.contains($0.allowBit) && !(anchorBlk.isHeading && $0 == .bold)
+            })
         }
     }
 
@@ -520,29 +608,36 @@ extension TextEdit {
         }
         richMarks.removeAll { $0.start >= $0.end || $0.end > len }
 
-        // Strip inline marks from `Block.code` paragraphs.
-        if blocks.contains(.code) {
-            var codeRanges: [Range<Int>] = []
+        // Strip all inline marks from `Block.code` and `Block.rule` lines, and redundant
+        // `RichMark.bold` from `Block.heading` lines (headings are inherently bold).
+        if blocks.contains(where: { $0 == .code || $0 == .rule || $0.isHeading }) {
+            var stripAll: [Range<Int>] = []
+            var stripBold: [Range<Int>] = []
+            func pushLine(_ blk: Block, _ range: Range<Int>) {
+                if blk == .code || blk == .rule {
+                    stripAll.append(range)
+                    stripBold.append(range)
+                } else if blk.isHeading {
+                    stripBold.append(range)
+                }
+            }
             var lineStart = 0
             var idx = 0
             for (i, b) in text.utf8.enumerated() {
                 if b == 0x0A {
-                    if idx < blocks.count && blocks[idx] == .code {
-                        codeRanges.append(lineStart..<(i + 1))
-                    }
+                    pushLine(idx < blocks.count ? blocks[idx] : .paragraph, lineStart..<(i + 1))
                     lineStart = i + 1
                     idx += 1
                 }
             }
-            if idx < blocks.count && blocks[idx] == .code {
-                codeRanges.append(lineStart..<len)
-            }
-            if !codeRanges.isEmpty {
+            pushLine(idx < blocks.count ? blocks[idx] : .paragraph, lineStart..<len)
+            if !stripBold.isEmpty {
                 var cut: [RichMarkRange] = []
                 cut.reserveCapacity(richMarks.count)
                 for m in richMarks {
+                    let excluded = m.mark == .bold ? stripBold : stripAll
                     var start = m.start
-                    for cr in codeRanges {
+                    for cr in excluded {
                         if cr.upperBound <= start { continue }
                         if cr.lowerBound >= m.end { break }
                         if start < cr.lowerBound {
@@ -641,7 +736,7 @@ extension TextEdit {
     internal func inheritedRichMarks(at pos: Int) -> [RichMark] {
         guard !richMarks.isEmpty else { return [] }
         let lineIdx = lineIndexOfUTF8(pos)
-        if lineIdx < blocks.count && blocks[lineIdx] == .code {
+        if lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule) {
             return []
         }
         let lineStart = lineRangeUTF8(of: lineIdx).lowerBound
@@ -660,7 +755,7 @@ extension TextEdit {
         let b = range.upperBound
         if a < b {
             let lineIdx = lineIndexOfUTF8(a)
-            if lineIdx < blocks.count && blocks[lineIdx] == .code {
+            if lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule) {
                 return []
             }
             return richMarks.filter { $0.start <= a && a < $0.end }.map(\.mark)
@@ -683,29 +778,52 @@ extension TextEdit {
 
     private func rangeHasRichMark(_ start: Int, _ end: Int, _ mark: RichMark) -> Bool {
         guard start < end else { return false }
+        if mark == .bold && blocks.contains(where: \.isHeading) {
+            // Headings are inherently bold, so `start..<end` counts as bold when every non-heading
+            // line slice within it is covered by `RichMark.bold`.
+            let first = lineIndexOfUTF8(start)
+            let last = lineIndexOfUTF8(max(0, end - 1))
+            for idx in first...max(first, last) {
+                if (idx < blocks.count ? blocks[idx] : .paragraph).isHeading { continue }
+                let lr = lineRangeUTF8(of: idx)
+                let subS = max(lr.lowerBound, start)
+                let subE = min(lr.upperBound, end)
+                if subS < subE && !richMarks.contains(where: { $0.mark == .bold && $0.start <= subS && subE <= $0.end }) {
+                    return false
+                }
+            }
+            return allowsRichMark(.bold)
+        }
         return richMarks.contains { m in
             Self.markMatches(m.mark, query: mark) && m.start <= start && end <= m.end
         }
     }
 
     /// Active inline marks at the caret (including pending typing style) or covering the whole selection.
+    /// `Block.heading` lines report `RichMark.bold` as active (when the field allows bold).
     public func activeRichMarks() -> [RichMark] {
         let range = selectedUTF8Range
         if range.isEmpty {
             let lineIdx = lineIndexOfUTF8(range.lowerBound)
-            if lineIdx < blocks.count && blocks[lineIdx] == .code {
+            let blk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
+            if blk == .code || blk == .rule {
                 return []
             }
-            if let armed = typingStyle.at(anchor: anchor, cursor: cursor) {
-                return armed
+            var out = typingStyle.at(anchor: anchor, cursor: cursor) ?? inheritedRichMarks(at: range.lowerBound)
+            if blk.isHeading && allowsRichMark(.bold) && !out.contains(.bold) {
+                out.insert(.bold, at: 0)
             }
-            return inheritedRichMarks(at: range.lowerBound)
+            return out
         }
         var out: [RichMark] = []
         for m in richMarks {
             if m.start <= range.lowerBound && range.upperBound <= m.end && !out.contains(m.mark) {
                 out.append(m.mark)
             }
+        }
+        if allowsRichMark(.bold) && !out.contains(.bold) && blocks.contains(where: \.isHeading)
+            && rangeHasRichMark(range.lowerBound, range.upperBound, .bold) {
+            out.insert(.bold, at: 0)
         }
         return out
     }
@@ -724,7 +842,7 @@ extension TextEdit {
                 return armed.compactMap(\.linkURL).first
             }
             let lineIdx = lineIndexOfUTF8(range.lowerBound)
-            if (lineIdx < blocks.count && blocks[lineIdx] == .code) || range.lowerBound <= lineRangeUTF8(of: lineIdx).lowerBound {
+            if (lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule)) || range.lowerBound <= lineRangeUTF8(of: lineIdx).lowerBound {
                 return nil
             }
             return richMarks.first(where: { $0.start < range.lowerBound && range.lowerBound <= $0.end && $0.mark.linkURL != nil })?.mark.linkURL
@@ -738,7 +856,7 @@ extension TextEdit {
         let range = selectedUTF8Range
         if range.isEmpty {
             let lineIdx = lineIndexOfUTF8(range.lowerBound)
-            if lineIdx < blocks.count && blocks[lineIdx] == .code {
+            if lineIdx < blocks.count && (blocks[lineIdx] == .code || blocks[lineIdx] == .rule) {
                 return nil
             }
             if let armed = typingStyle.at(anchor: anchor, cursor: cursor) {
@@ -754,9 +872,11 @@ extension TextEdit {
 
     private mutating func editTypingStyle(at pos: Int, _ body: (inout [RichMark]) -> Void) {
         let lineIdx = lineIndexOfUTF8(pos)
-        if lineIdx < blocks.count && blocks[lineIdx] == .code { return }
+        let blk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
+        if blk == .code || blk == .rule { return }
         var active = activeRichMarks()
         body(&active)
+        if blk.isHeading { active.removeAll { $0 == .bold } }
         typingStyle = .armed(anchor: anchor, focus: cursor, marks: active)
     }
 
@@ -774,6 +894,7 @@ extension TextEdit {
         }
         let emptyColor = (mark == .color(""))
         syncRichInvariants()
+        if mark == .bold && selectionAllHeadings() { return }
         let r = selectedUTF8Range
         if r.isEmpty {
             if !mark.isPill {
@@ -808,6 +929,7 @@ extension TextEdit {
             mark = rawMark
         }
         syncRichInvariants()
+        if mark == .bold && selectionAllHeadings() { return }
         let r = selectedUTF8Range
         if r.isEmpty {
             if !mark.isPill {
@@ -834,11 +956,10 @@ extension TextEdit {
     public mutating func removeMark(_ mark: RichMark) {
         guard !isSecure && isRichEnabled else { return }
         syncRichInvariants()
+        if mark == .bold && selectionAllHeadings() { return }
         let r = selectedUTF8Range
         if r.isEmpty {
-            var active = activeRichMarks()
-            active.removeAll { $0.sameKind(mark) }
-            typingStyle = .armed(anchor: anchor, focus: cursor, marks: active)
+            editTypingStyle(at: r.lowerBound) { active in active.removeAll { $0.sameKind(mark) } }
             return
         }
         let before = captureUndoBaseline()
@@ -1104,7 +1225,7 @@ extension TextEdit {
 
     // MARK: - Paragraphs & Block Operations
 
-    private func selectedLineRange() -> ClosedRange<Int> {
+    internal func selectedLineRange() -> ClosedRange<Int> {
         let r = selectedUTF8Range
         let first = lineIndexOfUTF8(r.lowerBound)
         let last: Int
@@ -1134,19 +1255,39 @@ extension TextEdit {
 
     public mutating func setBlock(_ block: Block) {
         guard !isSecure && multiline && allowsBlock(block) else { return }
-        let normalized = block.withLevel(block.listLevel ?? 0)
+        let normalized = block.normalized()
         syncRichInvariants()
+        if normalized == .rule {
+            let lines = selectedLineRange()
+            if lines.lowerBound == lines.upperBound && lineRangeUTF8(of: lines.lowerBound).isEmpty {
+                breakHistoryGroup()
+                let before = captureUndoBaseline()
+                if lines.lowerBound < blocks.count { blocks[lines.lowerBound] = .rule }
+                typingStyle = .inherited
+                syncRichInvariants()
+                snapOffRules(forward: true)
+                recordUndoChange(before: before, kind: .other)
+            } else {
+                insertRule()
+            }
+            return
+        }
+        breakHistoryGroup()
         let before = captureUndoBaseline()
         for i in selectedLineRange() where i < blocks.count {
             blocks[i] = normalized
         }
         if normalized == .code { typingStyle = .inherited }
-        normalizeRichMarks()
+        syncRichInvariants()
         recordUndoChange(before: before, kind: .other)
     }
 
-    public mutating func toggleBlock(_ block: Block) {
-        guard !isSecure && multiline && allowsBlock(block) else { return }
+    /// Toggles `block` on all selected paragraphs: when every one already has `block`'s kind they
+    /// reset to `.paragraph`; otherwise `block` is set (keeping list levels between bullet and
+    /// numbered lists, switching heading levels, or inserting a horizontal rule for `.rule`).
+    public mutating func toggleBlock(_ rawBlock: Block) {
+        guard !isSecure && multiline && allowsBlock(rawBlock) else { return }
+        let block = rawBlock.normalized()
         syncRichInvariants()
         let lines = selectedLineRange()
         let allMatch = lines.allSatisfy { idx in
@@ -1154,7 +1295,10 @@ extension TextEdit {
         }
         if allMatch {
             setBlock(.paragraph)
+        } else if block == .rule {
+            insertRule()
         } else {
+            breakHistoryGroup()
             let before = captureUndoBaseline()
             for i in lines where i < blocks.count {
                 switch (blocks[i].listLevel, block) {
@@ -1163,11 +1307,11 @@ extension TextEdit {
                 case let (lvl?, .numbered(0)):
                     blocks[i] = .numbered(lvl)
                 default:
-                    blocks[i] = block.withLevel(block.listLevel ?? 0)
+                    blocks[i] = block
                 }
             }
             if block == .code { typingStyle = .inherited }
-            normalizeRichMarks()
+            syncRichInvariants()
             recordUndoChange(before: before, kind: .other)
         }
     }
@@ -1329,6 +1473,30 @@ extension TextEdit {
             }
         }
 
+        // Emit block-level spans (`Block.heading` size/bold and `Block.code` mono) per `\n`-separated
+        // display line BEFORE inline marks so inline marks layer cleanly on top.
+        let displayBlocks = self.displayBlocks(for: disp)
+        let boldWeight = min(900, max(600, baseStyle.weight + 250))
+        func appendBlockSpan(_ lineIdx: Int, _ start: Int, _ end: Int) {
+            guard start < end else { return }
+            let blk = lineIdx < displayBlocks.count ? displayBlocks[lineIdx] : .paragraph
+            if blk == .code {
+                var sp = RichSpan(start..<end).mono()
+                if let fg = style.codeFg { sp = sp.color(fg) }
+                spans.append(sp)
+            } else if let size = blk.headingSize(baseSize: baseStyle.size) {
+                spans.append(RichSpan(start..<end).weight(boldWeight).size(size))
+            }
+        }
+        var lineStart = 0
+        var lineIdx = 0
+        for (i, b) in disp.utf8.enumerated() where b == 0x0A {
+            appendBlockSpan(lineIdx, lineStart, i)
+            lineStart = i + 1
+            lineIdx += 1
+        }
+        appendBlockSpan(lineIdx, lineStart, disp.utf8.count)
+
         // Emit non-link marks (including `.color`) before `.link` so link colour & underline win.
         for m in richMarks where m.mark.linkURL == nil {
             for mapped in mapRangeToDisplay(m.start, m.end) {
@@ -1349,26 +1517,6 @@ extension TextEdit {
             for m in active where m.linkURL != nil {
                 appendMark(preRange, m)
             }
-        }
-
-        let displayBlocks = self.displayBlocks(for: disp)
-        var lineStart = 0
-        var lineIdx = 0
-        for (i, b) in disp.utf8.enumerated() {
-            if b == 0x0A {
-                if lineIdx < displayBlocks.count && displayBlocks[lineIdx] == .code && lineStart < i {
-                    var sp = RichSpan(lineStart..<i).mono()
-                    if let fg = style.codeFg { sp = sp.color(fg) }
-                    spans.append(sp)
-                }
-                lineStart = i + 1
-                lineIdx += 1
-            }
-        }
-        if lineIdx < displayBlocks.count && displayBlocks[lineIdx] == .code && lineStart < disp.utf8.count {
-            var sp = RichSpan(lineStart..<disp.utf8.count).mono()
-            if let fg = style.codeFg { sp = sp.color(fg) }
-            spans.append(sp)
         }
 
         return RichDisplaySpecs(
@@ -1461,7 +1609,8 @@ extension TextEdit {
         )
         let rawByte = landing?.utf8Offset ?? text.utf8.count
         let byte = hasDisplayTransforms && landing != nil ? modelIndexNearest(rawByte) : rawByte
-        let finalOffset = outOfPill(snapToGraphemeBoundary(byte), forward: delta > 0)
+        let pillSafe = outOfPill(snapToGraphemeBoundary(byte), forward: delta > 0)
+        let finalOffset = extend ? extendOutOfRule(pillSafe, forward: delta > 0) : outOfRule(pillSafe, forward: delta > 0)
         setSelectionRaw(anchor: extend ? anchor : finalOffset, cursor: finalOffset)
         caretColumn = .kept(goalX)
         caretAffinity = landing?.affinity ?? .downstream
@@ -1782,7 +1931,7 @@ extension TextEdit {
         }
 
         let voidTags: Set<String> = ["area", "base", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]
-        let blockTags: Set<String> = ["p", "div", "ul", "ol", "li", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6"]
+        let blockTags: Set<String> = ["p", "div", "ul", "ol", "li", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "hr"]
         var cursorIdx = html.startIndex
 
         while cursorIdx < html.endIndex {
@@ -1877,8 +2026,17 @@ extension TextEdit {
                     case "pre":
                         inPre += 1
                         startNewParagraph(.code)
-                    case "p", "div", "h1", "h2", "h3", "h4", "h5", "h6":
+                    case "p", "div":
                         startNewParagraph(currentDefaultBlock())
+                    case "h1", "h2", "h3", "h4", "h5", "h6":
+                        let level = UInt8(tag.unicodeScalars.last!.value - 0x30)
+                        startNewParagraph(inPre > 0 ? .code : .heading(level))
+                    case "hr" where inPre == 0:
+                        deferredBr = nil
+                        startNewParagraph(.rule)
+                        lineHasBlock = true
+                        lineOpen = false
+                        lineHasContent = true
                     default:
                         break
                     }
@@ -1886,7 +2044,7 @@ extension TextEdit {
                     var toAdd: [RichMark] = []
                     var toSuppress: [RichMark] = []
                     switch tag {
-                    case "b", "strong", "h1", "h2", "h3", "h4", "h5", "h6":
+                    case "b", "strong":
                         toAdd.append(.bold)
                     case "i", "em":
                         toAdd.append(.italic)
@@ -2134,8 +2292,9 @@ extension TextEdit {
                 frag.blocks[i] = .paragraph
             }
         }
+        let hasRule = frag.blocks.contains(.rule)
         let unformatted = frag.richMarks.isEmpty && frag.blocks.allSatisfy { $0 == .paragraph }
-        if !plain.isEmpty && (frag.text.isEmpty || unformatted) {
+        if !plain.isEmpty && ((frag.text.isEmpty && !hasRule) || unformatted) {
             paste(plain)
             return
         }
@@ -2208,7 +2367,17 @@ extension TextEdit {
 
         let fragLines = frag.blocks.count
         if fragLines == 1 {
-            if lineWasEmpty && origBlock == .paragraph && frag.blocks[0] != .paragraph && lineIdx < blocks.count {
+            if frag.blocks[0] == .rule && !lineWasEmpty {
+                if insAt == lineRange.lowerBound {
+                    applyRichReplace(range: insAt..<insAt, replacement: "\n", insertedMarks: [], newLineBlock: origBlock, markNewLinesSoft: false)
+                    adjustMarks(replacedRange: insAt..<insAt, newLength: 1)
+                    if lineIdx < blocks.count { blocks[lineIdx] = .rule }
+                } else {
+                    applyRichReplace(range: insAt..<insAt, replacement: "\n\n", insertedMarks: [], newLineBlock: .paragraph, markNewLinesSoft: false)
+                    adjustMarks(replacedRange: insAt..<insAt, newLength: 2)
+                    if lineIdx + 1 < blocks.count { blocks[lineIdx + 1] = .rule }
+                }
+            } else if lineWasEmpty && origBlock == .paragraph && frag.blocks[0] != .paragraph && lineIdx < blocks.count {
                 blocks[lineIdx] = frag.blocks[0]
             }
         } else if fragLines > 1 {
@@ -2324,6 +2493,20 @@ extension TextEdit {
                     idx += 1
                 }
                 out.append("</blockquote>")
+            case .heading:
+                let level = blk.headingLevel ?? 1
+                out.append("<h\(level)\(dirAttr)>")
+                serializeInlineHTML(paras[idx].range, into: &out)
+                idx += 1
+                while idx < paras.count && paras[idx].softBreak && paras[idx].block == blk {
+                    out.append("<br>")
+                    serializeInlineHTML(paras[idx].range, into: &out)
+                    idx += 1
+                }
+                out.append("</h\(level)>")
+            case .rule:
+                out.append("<hr>")
+                idx += 1
             case .paragraph:
                 out.append("<p\(dirAttr)>")
                 serializeInlineHTML(paras[idx].range, into: &out)

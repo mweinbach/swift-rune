@@ -273,8 +273,10 @@ extension TextEdit {
             case .paragraph: return "p"
             case .quote: return "q"
             case .code: return "c"
+            case .rule: return "r"
             case .bullet(let l): return ["b", Int(l)]
             case .numbered(let l): return ["n", Int(l)]
+            case .heading(let l): return ["h", Int(l)]
             }
         }
         var out: [String: Any] = ["a": m.anchor, "f": m.cursor, "m": marksJSON, "k": blocksJSON, "s": m.softBreaks]
@@ -344,6 +346,7 @@ extension TextEdit {
                 case "p": blocks.append(.paragraph)
                 case "q": blocks.append(.quote)
                 case "c": blocks.append(.code)
+                case "r": blocks.append(.rule)
                 default: return nil
                 }
             } else if let pair = item as? [Any], pair.count >= 2,
@@ -352,6 +355,7 @@ extension TextEdit {
                 switch tag {
                 case "b": blocks.append(.bullet(clamped))
                 case "n": blocks.append(.numbered(clamped))
+                case "h": blocks.append(.heading(UInt8(min(max(lvl, 1), Int(Block.maxHeadingLevel)))))
                 default: return nil
                 }
             } else {

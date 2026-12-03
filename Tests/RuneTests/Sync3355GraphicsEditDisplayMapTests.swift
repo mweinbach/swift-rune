@@ -199,12 +199,10 @@ struct Sync3355GraphicsEditDisplayMapTests {
         let foldStart = "fn f() {\n".utf8.count
         let foldEnd = "fn f() {\n    body\n}\n".utf8.count
         var e = TextEdit(src)
-        // Upstream uses `Block::Heading(1)` for the first line; `.quote` exercises the same
-        // per-line mapping.
-        e.blocks = [.quote, .code, .code, .paragraph]
+        e.blocks = [.heading(1), .code, .code, .paragraph]
         e.setConcealed([foldStart..<foldEnd])
         #expect(e.display().text == "fn f() {\ntail")
-        #expect(e.richDisplaySpecs().blocks == [.quote, .paragraph])
+        #expect(e.richDisplaySpecs().blocks == [.heading(1), .paragraph])
 
         let tailStart = e.modelIndex("fn f() {\n".utf8.count)
         #expect(tailStart == foldEnd)

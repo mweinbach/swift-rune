@@ -915,6 +915,7 @@ public struct TextEdit: Sendable, Equatable {
 
     public mutating func setCursor(utf8Offset: Int, extendSelection: Bool = false) {
         breakHistoryGroup()
+        let prevFocus = cursor
         let snapped = snapToGraphemeBoundary(utf8Offset)
         cursor = snapped
         if !extendSelection {
@@ -924,6 +925,7 @@ public struct TextEdit: Sendable, Equatable {
         // An app may have replaced `text` under the marks this snaps out of (`46dfcd834`).
         syncRichInvariants()
         snapToPills()
+        stepOffRules(from: prevFocus, extend: extendSelection)
         typingStyle = .inherited
         caretColumn = .free
         caretAffinity = .downstream
@@ -938,12 +940,14 @@ public struct TextEdit: Sendable, Equatable {
     /// Sets selection `(anchor, focus)` directly, clamping to scalar boundaries and clearing extra carets.
     public mutating func setSelection(anchor newAnchor: Int, focus newFocus: Int) {
         breakHistoryGroup()
+        let prevFocus = cursor
         anchor = clampScalarBoundary(newAnchor)
         cursor = clampScalarBoundary(newFocus)
         secondaryCaretsStorage.removeAll()
         // An app may have replaced `text` under the marks this snaps out of (`46dfcd834`).
         syncRichInvariants()
         snapToPills()
+        snapOffRules(forward: cursor >= prevFocus)
         typingStyle = .inherited
         caretColumn = .free
         caretAffinity = .downstream
@@ -1069,6 +1073,12 @@ public struct TextEdit: Sendable, Equatable {
                         setBlock(.paragraph)
                         return
                     }
+                case .heading:
+                    setBlock(.paragraph)
+                    return
+                case .rule:
+                    backspaceOnRule()
+                    return
                 case .paragraph:
                     break
                 }
@@ -1779,9 +1789,7 @@ public struct TextEdit: Sendable, Equatable {
         return !isSecure
             && multiline
             && preedit == nil
-            && anchor == n
-            && cursor == n
-            && (blocks.last == .code || blocks.last == .quote)
+            && ((anchor == n && cursor == n && (blocks.last == .code || blocks.last == .quote)) || atTrailingRuleStop())
     }
 
     private mutating func leaveTrailingBlock() {
@@ -2165,11 +2173,12 @@ public struct TextEdit: Sendable, Equatable {
             let blk = lineIdx < blocks.count ? blocks[lineIdx] : .paragraph
             let lineRange = lineRangeUTF8(of: lineIdx)
             if shift && isRichEnabled {
-                insertNewline(blockForNewLine: blk, soft: true)
+                // Rules are standalone dividers and always break into a paragraph.
+                insertNewline(blockForNewLine: blk == .rule ? .paragraph : blk, soft: blk != .rule)
                 return .modified
             }
             if shift || alt {
-                insertNewline(blockForNewLine: blk, soft: false)
+                insertNewline(blockForNewLine: blk == .rule ? .paragraph : blk, soft: false)
                 return .modified
             }
             switch blk {
@@ -2187,6 +2196,16 @@ public struct TextEdit: Sendable, Equatable {
                 } else {
                     insertNewline(blockForNewLine: blk, soft: false)
                 }
+                return .modified
+            case .heading:
+                if r.isEmpty && lineRange.isEmpty {
+                    setBlock(.paragraph)
+                } else {
+                    insertNewline(blockForNewLine: .paragraph, soft: false)
+                }
+                return .modified
+            case .rule:
+                insertNewline(blockForNewLine: .paragraph, soft: false)
                 return .modified
             case .paragraph:
                 return .submit
