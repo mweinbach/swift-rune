@@ -12,5 +12,6 @@ struct RuneWaylandPrimary *rune_wayland_primary_open(struct wl_registry *, struc
 void rune_wayland_primary_close(struct RuneWaylandPrimary *);
 void rune_wayland_primary_write(struct RuneWaylandPrimary *, uint32_t, const uint8_t *, size_t);
 void rune_wayland_primary_read(struct RuneWaylandPrimary *, struct wl_display *, RunePrimaryReply, void *);
+void rune_wayland_primary_read_format(struct RuneWaylandPrimary *, struct wl_display *, const char *mime, RunePrimaryReply, void *);
 void rune_wayland_read_primary_fd(int fd, RunePrimaryReply, void *);
 #endif

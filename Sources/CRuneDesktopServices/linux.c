@@ -227,6 +227,25 @@ void rune_linux_primary_read(RunePrimaryReply reply, void *context) {
     g_queue_push_tail(&primary_reads, request);
     if (primary_reads.length == 1) request_primary_format();
 }
+struct XPrimaryFormatRead { RunePrimaryReply reply; void *context; };
+static void primary_format_received(GtkClipboard *clipboard, GtkSelectionData *selection, gpointer data) {
+    (void)clipboard;
+    struct XPrimaryFormatRead *request = data;
+    int length = 0;
+    const guchar *bytes = selection ? gtk_selection_data_get_data_with_length(selection, &length) : NULL;
+    int usable = bytes && length > 0 && (size_t)length <= RUNE_CLIPBOARD_LIMIT;
+    request->reply(request->context, usable ? bytes : NULL, usable ? (size_t)length : 0);
+    g_free(request);
+}
+void rune_linux_primary_read_format(const char *mime, RunePrimaryReply reply, void *context) {
+    if (!reply) return;
+    if (!mime || !*mime) { reply(context, NULL, 0); return; }
+    if (wayland) { rune_wayland_board_read_primary_format(wayland, mime, reply, context); return; }
+    if (!x11_primary()) { reply(context, NULL, 0); return; }
+    struct XPrimaryFormatRead *request = g_new(struct XPrimaryFormatRead, 1);
+    *request = (struct XPrimaryFormatRead){reply, context};
+    gtk_clipboard_request_contents(primary, gdk_atom_intern(mime, FALSE), primary_format_received, request);
+}
 void rune_desktop_linux_disconnect(void) {
     g_mutex_lock(&service_lock);
     if (hosts) --hosts;

@@ -281,6 +281,7 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
             }
         case RuneOverlayDue:
             handle.advanceDue(at: time)
+            handle.withLockedRuntime { $0.handOverPrimaryDue() }
             if handle.desktopPresence().isDrawing { rune_overlay_redraw(window) }
             schedule(nil)
         case RuneOverlayGLGone:
@@ -369,6 +370,8 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
     // popup or drag session. Deliver the result while the requestor is alive.
     private func answerShellRequests(_ handle: OverlayHandle<State>, at time: Double) -> Bool {
         handle.withLockedRuntime { rt in
+            // A claimed primary selection is handed over in this turn, shown or hidden, without a drawn frame (4aabd469b).
+            rt.handOverPrimaryDue()
             let drag = rt.takeDragOutStart() != nil
             if drag { rt.finishDragOut(.cancelled, at: time) }
             let popup = rt.hasPopup
