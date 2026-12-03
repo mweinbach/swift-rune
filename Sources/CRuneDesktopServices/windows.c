@@ -380,10 +380,12 @@ int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multi
     flags |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
     if (folders) flags |= FOS_PICKFOLDERS;
     if (multiple && !save && !folders) flags |= FOS_ALLOWMULTISELECT;
+    // `FileDialogOptions.addToRecent == false` keeps the choice out of Recent files (bf6dd2573).
+    if (picker->dont_add_to_recent) flags |= FOS_DONTADDTORECENT;
     hr = IFileDialog_SetOptions(dialog, flags);
     if (FAILED(hr)) goto done;
     if (wide_title && *wide_title) IFileDialog_SetTitle(dialog, wide_title);
-    if (wide_name && *wide_name && save) IFileDialog_SetFileName(dialog, wide_name);
+    if (wide_name && *wide_name && !folders) IFileDialog_SetFileName(dialog, wide_name);
     if (wide_dir && *wide_dir) {
         IShellItem *folder = NULL;
         if (SUCCEEDED(SHCreateItemFromParsingName(wide_dir, NULL, &IID_IShellItem, (void **)&folder))) {
@@ -400,6 +402,16 @@ int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multi
         }
         hr = IFileDialog_SetFileTypes(dialog, (UINT)count, filters);
         if (FAILED(hr)) goto done;
+        hr = IFileDialog_SetFileTypeIndex(dialog, 1);
+        if (FAILED(hr)) goto done;
+    }
+    if (save && picker->default_extension) {
+        wchar_t *extension = wide(picker->default_extension);
+        if (extension) {
+            hr = IFileDialog_SetDefaultExtension(dialog, extension);
+            free(extension);
+            if (FAILED(hr)) goto done;
+        }
     }
     hr = IFileDialog_Show(dialog, GetActiveWindow());
     if (FAILED(hr)) goto done;

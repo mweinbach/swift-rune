@@ -1113,8 +1113,10 @@ struct Sync3086PlatformA11yTests {
         #expect(MacOSLaunchPolicy.bundleURL(forExecutable: bundledExe)?.path == bundle.path)
         #expect(MacOSLaunchPolicy.bundleURL(forExecutable: bare) == nil)
 
-        #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: false, plainEnv: false) == true)
-        #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: true, plainEnv: false) == true)
+        // `657ec3e90`: plain launch is the default for bundles too; `RUNE_LAUNCH_PARALLEL` opts back in.
+        #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: false, plainEnv: false) == false)
+        #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: true, plainEnv: false) == false)
+        #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, plainEnv: false, parallelEnv: true) == true)
         #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: false, plainEnv: true) == false)
         #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: true, plainEnv: true) == false)
         #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: false, hasAppIcon: false, plainEnv: false) == false)

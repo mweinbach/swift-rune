@@ -105,4 +105,15 @@ RuneLinuxAppearance *rune_linux_appearance_open(void);
 bool rune_linux_appearance_take(RuneLinuxAppearance *state, RuneLinuxPreferences *result);
 void rune_linux_appearance_close(RuneLinuxAppearance *state);
 
+// Pre-map transient parent + modal hints (upstream 5c98fb07e). `kind`: 1 Wayland xdg_foreign handle
+// (`handle`), 2 X11 XID (`xid`), 3 another Rune window (`parent`). Returns TransientOutcome::to_raw:
+// 0 pending (a Wayland toplevel that SDL creates on show; call again after showing), 1 applied,
+// 2 parent gone, 3 unsupported. X11 applies to the still-hidden window and syncs before the map.
+int32_t rune_linux_transient_attach(RuneLinuxWindow *host, int32_t kind, const char *handle, uint32_t xid,
+                                    RuneLinuxWindow *parent, bool modal);
+int32_t rune_linux_transient_outcome(RuneLinuxWindow *host);
+// Destroys the window's xdg_dialog_v1 / zxdg_imported_v2 proxies; call before rune_linux_close.
+void rune_linux_transient_release(RuneLinuxWindow *host);
+
 #include "RuneLinuxOverlay.h"
+#include "RuneLinuxActivationToken.h"

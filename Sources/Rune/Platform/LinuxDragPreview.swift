@@ -9,7 +9,10 @@ enum LinuxDragPreview {
         func begin(_ preview: UnsafePointer<RuneLinuxDragPreview>?) -> Bool {
             rune_linux_drag_begin_with_preview(driver, payload, operations, withinApp ? 1 : 0, preview) != 0
         }
-        guard let image = DesktopDragPreview.picture(start: start, scale: scale, pixelWidth: pixelWidth, pixelHeight: pixelHeight),
+        let picture = DesktopDragPreview.picture(start: start, scale: scale, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+        // `DragItem.onImage` sees the item's own picture, else the snapshot, on Linux too (`99f808675`).
+        start.item.notifyImageShown(picture)
+        guard let image = picture,
               let width = Int32(exactly: image.width), let height = Int32(exactly: image.height) else { return begin(nil) }
         let rect = image.frame(bounds: start.bounds, press: start.press,
                                natural: Vec2(Float(width) / scale, Float(height) / scale))

@@ -52,11 +52,25 @@ void rune_picker_free(RuneDesktopPicker *picker) {
     if (!picker) return;
     for (size_t i = 0; i < picker->count; ++i) free(picker->paths[i]);
     free(picker->paths);
+    free(picker->default_extension);
     rune_mime_free(picker->filters);
     free(picker);
 }
 int rune_picker_filter(RuneDesktopPicker *picker, const char *name, const char *patterns) {
     return picker && patterns && rune_mime_add(picker->filters, name, (const uint8_t *)patterns, strlen(patterns));
+}
+void rune_picker_add_to_recent(RuneDesktopPicker *picker, int add) {
+    if (picker) picker->dont_add_to_recent = !add;
+}
+int rune_picker_default_extension(RuneDesktopPicker *picker, const char *extension) {
+    if (!picker) return 0;
+    free(picker->default_extension);
+    picker->default_extension = NULL;
+    if (!extension || !*extension) return 1;
+    size_t length = strlen(extension);
+    if (!(picker->default_extension = malloc(length + 1))) return 0;
+    memcpy(picker->default_extension, extension, length + 1);
+    return 1;
 }
 int rune_picker_add_path(RuneDesktopPicker *picker, const char *path) {
     if (!picker || !path || picker->count >= 65536) return 0;

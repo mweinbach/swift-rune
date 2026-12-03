@@ -596,6 +596,9 @@ public struct FileDialogPending: Sendable, Equatable {
         if let name = options.fileName {
             json["fileName"] = name
         }
+        if !options.addToRecent {
+            json["addToRecent"] = false
+        }
         return json
     }
 }
@@ -637,4 +640,112 @@ internal enum RuntimeFileDialogState {
 internal enum ErasedRuntimeAction {
     case popup(ErasedPopupRequest)
     case fileDialog(ErasedFileDialogRequest)
+}
+
+// MARK: - DragOperation.ask + Wayland drag-source actions (`99f808675`)
+
+public extension DragOperation {
+    /// Ask the user what action to take on drop (Wayland `dnd_action::ask`, `DragOperation::Ask`).
+    /// The target resolves the final choice before reporting `DragOutcome`; ignored on macOS,
+    /// Windows and X11. Swift keeps `1 << 3` for its `.generic` drop-target bit, so `.ask` is `1 << 4`.
+    static let ask = DragOperation(rawValue: 1 << 4)
+}
+
+// MARK: - Layer-shell / X11 overlay drag and drop policy (`31c37f43d`)
+
+/// Pure drag-and-drop policy and serial tracking for Wayland layer-shell overlays
+/// (`platform/layer_shell_machine/dnd.rs`) and the overlay drag-out capability gate
+/// (`drag_out/mod.rs::supported_overlay{,_backing}`).
+///
+/// swift-rune's Linux overlays are GTK windows (gtk-layer-shell on Wayland, plain X11 windows
+/// otherwise), where GTK owns the `wl_data_device`; these mirror upstream's decisions so the
+/// policy stays tested on every host.
+public enum LayerShellDnd {
+    /// An input event on a layer-shell seat that may supply the implicit-grab serial required by
+    /// `wl_data_device.start_drag` (`DragSerialEvent`). Only a pointer press or touch down on the
+    /// overlay's own surface counts: never a release, key, or focus serial.
+    public enum DragSerialEvent: Sendable, Equatable {
+        case pointerButton(serial: UInt32, insideOverlay: Bool, pressed: Bool)
+        case touchDown(serial: UInt32, insideOverlay: Bool)
+        /// The surface closed, lost pointer/touch capabilities, or tore down.
+        case reset
+    }
+
+    /// Latest implicit-grab serial valid for `wl_data_device.start_drag` (`DragSerial`).
+    public struct DragSerial: Sendable, Equatable {
+        public private(set) var serial: UInt32?
+
+        public init() {}
+
+        public mutating func step(_ event: DragSerialEvent) {
+            switch event {
+            case .pointerButton(let serial, true, true), .touchDown(let serial, true):
+                self.serial = serial
+            case .reset:
+                serial = nil
+            case .pointerButton, .touchDown:
+                break
+            }
+        }
+    }
+
+    /// Whether `wl_data_device` supports `release` (`version >= 2`); v1 is destroyed client-side.
+    public static func usesDataDeviceRelease(version: UInt32) -> Bool { version >= 2 }
+
+    /// How a layer-shell `wl_data_device` routes `wl_data_device.enter` (`EnterRouting`).
+    public enum EnterRouting: Sendable, Equatable {
+        /// Drag entered a different surface: tear down any hover on ours and only track the offer
+        /// to destroy it; never `accept(None)` (wlroots would overwrite the sibling's acceptance).
+        case foreignSurface
+        /// Drag entered our surface while overlay input is off or our own `!withinApp` drag is
+        /// active: reject explicitly.
+        case rejectOwnSurface
+        /// Drag entered our surface and may be accepted if it offers `text/uri-list`.
+        case acceptOwnSurface
+    }
+
+    /// Classifies how a layer-shell surface handles `wl_data_device.enter` (`classify_enter`).
+    public static func classifyEnter(isOwnSurface: Bool, wantOverlayPointer: Bool, mutedSelfDrag: Bool) -> EnterRouting {
+        if !isOwnSurface { return .foreignSurface }
+        if !wantOverlayPointer || mutedSelfDrag { return .rejectOwnSurface }
+        return .acceptOwnSurface
+    }
+
+    /// Transition for a layer surface's `wl_data_device` when input or seat availability changes.
+    public enum DataDeviceSync: Sendable, Equatable {
+        case keep, create, destroy
+    }
+
+    /// Decides whether to create, keep, or destroy a layer surface's `wl_data_device`
+    /// (`sync_data_device`).
+    public static func syncDataDevice(hasDevice: Bool, wantOverlayPointer: Bool, hasSeat: Bool,
+                                      hasManager: Bool, surfaceLive: Bool) -> DataDeviceSync {
+        let want = surfaceLive && wantOverlayPointer && hasSeat && hasManager
+        switch (hasDevice, want) {
+        case (false, true): return .create
+        case (true, false): return .destroy
+        default: return .keep
+        }
+    }
+
+    /// Whether a native overlay starts OS drag sessions on this platform: macOS panels, Windows
+    /// overlays, and Linux layer-shell / X11 overlay windows (`supported_overlay`).
+    public static var supportedOverlay: Bool {
+        #if os(macOS) || os(Windows) || os(Linux)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Whether an overlay backed by a specific native surface kind starts OS drag sessions
+    /// (`supported_overlay_backing`): XWayland overlays and Wayland toplevel fallbacks never do.
+    public static func supportedOverlayBacking(waylandLayer: Bool, xwayland: Bool, waylandToplevel: Bool) -> Bool {
+        if xwayland || waylandToplevel { return false }
+        #if os(macOS) || os(Windows) || os(Linux)
+        return true
+        #else
+        return false
+        #endif
+    }
 }

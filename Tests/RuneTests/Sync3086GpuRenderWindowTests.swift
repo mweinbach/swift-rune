@@ -1208,7 +1208,9 @@ struct Sync3086GpuRenderWindowTests {
         // Launch policy keeps bare executables on plain launch regardless of custom icon.
         #expect(!MacOSLaunchPolicy.shouldParallelLaunch(isBundled: false, hasAppIcon: false, plainEnv: false))
         #expect(!MacOSLaunchPolicy.shouldParallelLaunch(isBundled: false, hasAppIcon: true, plainEnv: false))
-        #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: true, plainEnv: false))
+        // `657ec3e90`: bundled apps default to plain launch too unless `RUNE_LAUNCH_PARALLEL`.
+        #expect(!MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: true, plainEnv: false))
+        #expect(MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, plainEnv: false, parallelEnv: true))
         #expect(!MacOSLaunchPolicy.shouldParallelLaunch(isBundled: true, hasAppIcon: true, plainEnv: true))
     }
 

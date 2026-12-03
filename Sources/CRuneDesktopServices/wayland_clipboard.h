@@ -11,6 +11,7 @@ int64_t rune_wayland_board_write(struct RuneWaylandBoard *, const RuneMimeData *
 void rune_wayland_board_read(struct RuneWaylandBoard *, RuneMimeData *);
 void rune_wayland_board_write_primary(struct RuneWaylandBoard *, const uint8_t *, size_t);
 void rune_wayland_board_read_primary(struct RuneWaylandBoard *, RunePrimaryReply, void *);
+void rune_wayland_board_read_primary_format(struct RuneWaylandBoard *, const char *mime, RunePrimaryReply, void *);
 int64_t rune_wayland_board_revision(struct RuneWaylandBoard *);
 int rune_wayland_board_clear(struct RuneWaylandBoard *, int64_t expected);
 #endif

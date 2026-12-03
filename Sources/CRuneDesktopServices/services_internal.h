@@ -14,6 +14,10 @@ struct RuneDesktopPicker {
     RuneMimeData *filters;
     char **paths;
     size_t count;
+    // Set when the dialog must not record its choice in Recent files (bf6dd2573).
+    int dont_add_to_recent;
+    // UTF-8 extension a Save dialog appends when the user types none (bf6dd2573), or NULL.
+    char *default_extension;
 };
 int rune_picker_add_path(RuneDesktopPicker *, const char *);
 const struct RuneMimeEntry *rune_mime_find(const RuneMimeData *, const char *);

@@ -5,6 +5,7 @@
 #include "RuneDesktopHotkeys.h"
 #include "RuneDesktopSpell.h"
 #include "RuneLinuxTray.h"
+#include "RuneDesktopOpenUrlActivation.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,8 @@ void rune_desktop_linux_disconnect(void);
 typedef void (*RunePrimaryReply)(void *context, const uint8_t *bytes, size_t count);
 void rune_linux_primary_write(const uint8_t *bytes, size_t count);
 void rune_linux_primary_read(RunePrimaryReply reply, void *context);
+/* Bytes of one MIME type on PRIMARY, replying exactly once as above (upstream c8d492dda). */
+void rune_linux_primary_read_format(const char *mime, RunePrimaryReply reply, void *context);
 typedef struct RuneLinuxDrag RuneLinuxDrag;
 typedef struct {
     const uint8_t *rgba; /* Straight-alpha sRGB pixels, top row first. */
@@ -81,6 +84,12 @@ typedef struct RuneDesktopPicker RuneDesktopPicker;
 RuneDesktopPicker *rune_picker_create(void);
 void rune_picker_free(RuneDesktopPicker *picker);
 int rune_picker_filter(RuneDesktopPicker *picker, const char *name, const char *patterns);
+/* add == 0 asks the OS not to record the choice in Recent files / Quick Access
+   (FOS_DONTADDTORECENT on Windows; the XDG portal has no per-dialog opt-out). Default 1. */
+void rune_picker_add_to_recent(RuneDesktopPicker *picker, int add);
+/* Extension (no dot) a Save dialog appends when the user types none; NULL or "" clears it.
+   Used by the Windows IFileDialog backend. Returns 0 on allocation failure. */
+int rune_picker_default_extension(RuneDesktopPicker *picker, const char *extension);
 int rune_picker_show(RuneDesktopPicker *picker, int save, int folders, int multiple,
                      const char *title, const char *directory, const char *filename);
 size_t rune_picker_count(const RuneDesktopPicker *picker);

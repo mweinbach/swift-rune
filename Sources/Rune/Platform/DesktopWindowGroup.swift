@@ -99,6 +99,14 @@ extension DesktopWindowSession {
         }
         return IncomingURLInbox.shared.listen(glue: DesktopURLGlue(), sink: enqueue)
     }
+
+    /// Forwarded secondary-launch payloads for `App.onOpenArgs`, through the ordered update queue.
+    fileprivate func listenForArgs(hook: ((inout State, LaunchArgs, inout Tx) -> Void)?) -> IncomingArgsInbox.Listening? {
+        let shared = self.shared
+        return IncomingArgsInbox.shared.listen(hook: hook, shared: shared, glue: DesktopArgsGlue()) { [weak shared] in
+            if InstanceLaunches.shared.launchesWaiting && shared?.isVisible == true { InstanceLaunches.shared.served() }
+        }
+    }
 }
 
 extension TypedHostedWindowEntry: DesktopWindowFactory {
@@ -160,7 +168,10 @@ extension TypedHostedWindowEntry: DesktopWindowFactory {
             #endif
             session.runtime.onAppFileDrop = source.onFileDrop
             session.runtime.onFileDrop = source.onFileDropPhase
-            return (session, app.createAttachedOverlays())
+            // `App.onOpenArgs` (upstream 239089f70): the guard lives with the slot's attachments.
+            var attachments = app.createAttachedOverlays()
+            if let args = session.listenForArgs(hook: app.onOpenArgsHook) { attachments.append(args) }
+            return (session, attachments)
         } catch {
             AppMenuBridge.markRunning(shared, running: false)
             throw error
@@ -322,6 +333,8 @@ enum DesktopWindowGroup {
         IncomingURLInbox.shared.beginWindowGroup()
         IncomingURLInbox.shared.prepare(glue: DesktopURLGlue())
         IncomingURLInbox.shared.launched(SingleInstance.launchLinks(from: parsed.extraArgs))
+        IncomingArgsInbox.shared.beginWindowGroup()
+        IncomingArgsInbox.shared.prepare(glue: DesktopArgsGlue())
         DesktopOverlayRegistry.shared.start(wake: wake)
         defer { DesktopOverlayRegistry.shared.finish() }
         let requests = WindowRequests(wake: wake)
@@ -479,6 +492,7 @@ enum DesktopWindowGroup {
         for spec in initial { try open(spec, traced: spec.key == traceKey) }
         SingleInstance.onRelaunch { [weak requests] in requests?.reopen() ?? false }
         IncomingURLInbox.shared.settle(glue: DesktopURLGlue())
+        IncomingArgsInbox.shared.settle(glue: DesktopArgsGlue())
 
         var turnWoke = false
         var turnWaited = false

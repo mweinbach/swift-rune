@@ -17,6 +17,12 @@ import AppKit
 public enum MacOSLaunchPolicy {
     /// Environment variable that forces the plain main-thread launch path even for `.app` bundles.
     public static let plainLaunchEnvVar = "RUNE_LAUNCH_PLAIN"
+    /// Environment variable opting bundled `.app` launches back into parallel warm-up (`657ec3e90`).
+    public static let parallelLaunchEnvVar = "RUNE_LAUNCH_PARALLEL"
+    /// Environment variable that always keeps first-window creation after `finishLaunching`.
+    public static let windowAfterLaunchEnvVar = "RUNE_WINDOW_AFTER_LAUNCH"
+    /// Environment variable opting back into first-window creation before `finishLaunching`.
+    public static let windowBeforeLaunchEnvVar = "RUNE_WINDOW_BEFORE_LAUNCH"
 
     /// Returns the `.app` bundle path an executable at `<bundle>.app/Contents/MacOS/<exe>` belongs
     /// to, or `nil` for bare executables and malformed paths.
@@ -78,21 +84,56 @@ public enum MacOSLaunchPolicy {
     }
 
     /// Whether pre-`NSApplication.shared` parallel launch work (raising the task role and spawning
-    /// background CoreGraphics/AppKit/CoreText warm-up threads) should run.
+    /// background CoreGraphics/AppKit/CoreText warm-up threads) should run
+    /// (`launch_policy::should_parallel_launch`, `657ec3e90`).
     ///
-    /// - `plainEnv` (`RUNE_LAUNCH_PLAIN` set) always selects the plain main-thread path.
-    /// - Bundled `.app` launches (`isBundled == true`) keep the parallel launch path whether or
-    ///   not `hasAppIcon` is set.
-    /// - Bare executables (`isBundled == false`, such as `.build/debug/<exe>`) always take the
-    ///   plain main-thread path regardless of `hasAppIcon` so racing `NSApplication.shared` never
-    ///   breaks Dock icon registration on macOS.
+    /// Plain main-thread launch is the default for **both** bundled `.app` apps and bare
+    /// executables: racing `CGMainDisplayID`, `NSImage(systemSymbolName:)`,
+    /// `CTFontCreateUIFontForLanguage`, and `task_policy_set` with `NSApplication.shared` can
+    /// permanently break Dock communication on macOS 27 (generic Dock icons on bare executables,
+    /// "Application Not Responding" with missing `applicationDockMenu:` items on bundled apps).
+    ///
+    /// - `plainEnv` (`RUNE_LAUNCH_PLAIN` set) always forces the plain main-thread path.
+    /// - `parallelEnv` (`RUNE_LAUNCH_PARALLEL` set) explicitly opts bundled `.app` launches back
+    ///   into parallel warm-up for benchmarking or bisection; bare executables always stay plain.
+    public static func shouldParallelLaunch(
+        isBundled: Bool,
+        plainEnv: Bool,
+        parallelEnv: Bool
+    ) -> Bool {
+        !plainEnv && parallelEnv && isBundled
+    }
+
+    /// Pre-`657ec3e90` signature kept for source compatibility. `hasAppIcon` never mattered;
+    /// without `RUNE_LAUNCH_PARALLEL` this now always selects the plain path.
     public static func shouldParallelLaunch(
         isBundled: Bool,
         hasAppIcon: Bool,
         plainEnv: Bool
     ) -> Bool {
         _ = hasAppIcon
-        return !plainEnv && isBundled
+        return shouldParallelLaunch(isBundled: isBundled, plainEnv: plainEnv, parallelEnv: false)
+    }
+
+    /// Whether the first window is created/shown inside `applicationWillFinishLaunching:` (or,
+    /// in this AppKit host, before `NSApplication.run()`) instead of waiting for
+    /// `applicationDidFinishLaunching:` (`launch_policy::should_init_before_finish_launching`,
+    /// `657ec3e90`).
+    ///
+    /// Waiting for `applicationDidFinishLaunching:` is the default so the first window, Metal
+    /// surface, Core Animation flush, and delegate hooks begin only after
+    /// `-[NSApplication finishLaunching]` completes Launch Services and Dock handoff.
+    ///
+    /// - Accessory apps never initialize before `finishLaunching`.
+    /// - `afterLaunchEnv` (`RUNE_WINDOW_AFTER_LAUNCH` set) always keeps post-launch init.
+    /// - `beforeLaunchEnv` (`RUNE_WINDOW_BEFORE_LAUNCH` set) opts non-accessory launches back
+    ///   into early init for benchmarking or bisection.
+    public static func shouldInitBeforeFinishLaunching(
+        accessory: Bool,
+        afterLaunchEnv: Bool,
+        beforeLaunchEnv: Bool
+    ) -> Bool {
+        !accessory && !afterLaunchEnv && beforeLaunchEnv
     }
 
     /// Returns whether the current process executable resides inside a `<name>.app/Contents/MacOS/`
@@ -111,15 +152,28 @@ public enum MacOSLaunchPolicy {
         #endif
     }
 
-    /// Evaluates `shouldParallelLaunch` for the current process environment and custom-icon state.
+    /// Evaluates `shouldParallelLaunch` for the current process environment
+    /// (`RUNE_LAUNCH_PLAIN`, `RUNE_LAUNCH_PARALLEL`). `hasAppIcon` is ignored (`657ec3e90`).
     public static func shouldParallelLaunchCurrentProcess(
         hasAppIcon: Bool = MacOSDeferredAppIconGate.shared.hasCustomIcon
     ) -> Bool {
-        let plainEnv = ProcessInfo.processInfo.environment[plainLaunchEnvVar] != nil
+        _ = hasAppIcon
+        let env = ProcessInfo.processInfo.environment
         return shouldParallelLaunch(
             isBundled: isCurrentProcessBundled(),
-            hasAppIcon: hasAppIcon,
-            plainEnv: plainEnv
+            plainEnv: env[plainLaunchEnvVar] != nil,
+            parallelEnv: env[parallelLaunchEnvVar] != nil
+        )
+    }
+
+    /// Evaluates `shouldInitBeforeFinishLaunching` for the current process environment
+    /// (`RUNE_WINDOW_AFTER_LAUNCH`, `RUNE_WINDOW_BEFORE_LAUNCH`).
+    public static func shouldInitBeforeFinishLaunchingCurrentProcess(accessory: Bool) -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        return shouldInitBeforeFinishLaunching(
+            accessory: accessory,
+            afterLaunchEnv: env[windowAfterLaunchEnvVar] != nil,
+            beforeLaunchEnv: env[windowBeforeLaunchEnvVar] != nil
         )
     }
 
@@ -272,3 +326,37 @@ public final class MacOSDeferredAppIconGate: @unchecked Sendable {
         #endif
     }
 }
+
+#if os(macOS)
+/// Holds first-window show work until `applicationDidFinishLaunching:` so the window, its Metal
+/// surface, and delegate hooks never race `-[NSApplication finishLaunching]`'s Launch Services /
+/// Dock handoff (`window/event_loop.rs`, `657ec3e90`).
+@MainActor
+public final class MacOSLaunchShowGate {
+    public static let shared = MacOSLaunchShowGate()
+
+    private var pending: [@MainActor () -> Void] = []
+
+    public init() {}
+
+    /// Runs `work` now when `beforeFinishLaunching` is set or AppKit already finished launching;
+    /// otherwise queues it for `fire()` from `applicationDidFinishLaunching:`.
+    public func schedule(beforeFinishLaunching: Bool, _ work: @escaping @MainActor () -> Void) {
+        if beforeFinishLaunching || NSRunningApplication.current.isFinishedLaunching {
+            work()
+        } else {
+            pending.append(work)
+        }
+    }
+
+    /// Number of queued launch-time show closures.
+    public var pendingCount: Int { pending.count }
+
+    /// Runs queued show work in order (called from `applicationDidFinishLaunching:`).
+    public func fire() {
+        let work = pending
+        pending.removeAll()
+        for item in work { item() }
+    }
+}
+#endif

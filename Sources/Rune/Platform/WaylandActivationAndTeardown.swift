@@ -153,13 +153,18 @@ public enum WaylandActivation {
     /// Issues one `xdg_activation_token_v1` request in protocol order without blocking in a
     /// roundtrip. Returns `true` when the request is in flight awaiting `done`, or `false` after
     /// destroying the token proxy if the flush hit a fatal connection error.
+    ///
+    /// `serial` is optional (`7515dc393`): an external-link token requested without captured input
+    /// omits `set_serial` and still sets the source surface.
     public static func beginTokenRequest<W: WaylandActivationWire>(
         wire: inout W,
-        serial: UInt32,
+        serial: UInt32?,
         appId: String?
     ) -> Bool {
         wire.getActivationToken()
-        wire.setSerial(serial)
+        if let serial {
+            wire.setSerial(serial)
+        }
         wire.setSurface()
         if let appId, !appId.isEmpty {
             wire.setAppId(appId)
@@ -402,6 +407,12 @@ public enum WaylandSerial {
         case keyboardEnter(seat: UInt32, surface: WaylandSurfaceId)
         case keyboardLeave(seat: UInt32, surface: WaylandSurfaceId)
         case keyboardKey(seat: UInt32, serial: UInt32, pressed: Bool)
+        /// A registered window lost keyboard focus (reported by the host even if a compositor did
+        /// not emit `wl_keyboard.enter` / `leave` on the secondary `wl_keyboard` proxy, `7515dc393`).
+        case windowFocusLost(surface: WaylandSurfaceId)
+        /// A registered `wl_surface` was destroyed; discard any focus or serial pointing at it
+        /// (`7515dc393`).
+        case surfaceDestroyed(surface: WaylandSurfaceId)
     }
 
     /// Proxy lifecycle actions emitted by `step`.
@@ -582,8 +593,13 @@ public enum WaylandSerial {
                 info.pointerFocus = surface
                 seats[seat] = info
             case .pointerLeave(let seat, let surface):
-                if var info = seats[seat], info.pointerFocus == surface {
-                    info.pointerFocus = nil
+                if var info = seats[seat] {
+                    if info.pointerFocus == surface {
+                        info.pointerFocus = nil
+                    }
+                    if let last = info.lastInput, last.kind == .pointer, last.surface == surface {
+                        info.lastInput = nil
+                    }
                     seats[seat] = info
                 }
             case .pointerButton(let seat, let serial, let pressed):
@@ -623,8 +639,13 @@ public enum WaylandSerial {
                 info.keyboardFocus = surface
                 seats[seat] = info
             case .keyboardLeave(let seat, let surface):
-                if var info = seats[seat], info.keyboardFocus == surface {
-                    info.keyboardFocus = nil
+                if var info = seats[seat] {
+                    if info.keyboardFocus == surface {
+                        info.keyboardFocus = nil
+                    }
+                    if let last = info.lastInput, last.kind == .keyboard, last.surface == surface {
+                        info.lastInput = nil
+                    }
                     seats[seat] = info
                 }
             case .keyboardKey(let seat, let serial, pressed: _):
@@ -637,6 +658,26 @@ public enum WaylandSerial {
                     order: order
                 )
                 seats[seat] = info
+            case .windowFocusLost(let surface):
+                for (seat, var info) in seats {
+                    if info.keyboardFocus == surface {
+                        info.keyboardFocus = nil
+                    }
+                    if let last = info.lastInput, last.kind == .keyboard,
+                       last.surface == surface || last.surface == nil {
+                        info.lastInput = nil
+                    }
+                    seats[seat] = info
+                }
+            case .surfaceDestroyed(let surface):
+                for (seat, var info) in seats {
+                    if info.pointerFocus == surface { info.pointerFocus = nil }
+                    if info.keyboardFocus == surface { info.keyboardFocus = nil }
+                    if info.pointerPress?.surface == surface { info.pointerPress = nil }
+                    if info.lastTouchPress?.surface == surface { info.lastTouchPress = nil }
+                    if info.lastInput?.surface == surface { info.lastInput = nil }
+                    seats[seat] = info
+                }
             }
             return effects
         }

@@ -18,6 +18,34 @@ public enum ImeEvent: Sendable, Equatable {
     case disabled
 }
 
+/// Keyboard input-source change gate for macOS IME (`platform_impl::macos_ime::MacosIme::
+/// on_input_source_changed`, `0ce170aca`, #3090).
+///
+/// Called when `selectedKeyboardInputSource` differs from the last recorded source at the start
+/// of `keyDown:`. An active marked-text composition stays enabled so `interpretKeyEvents:` can
+/// commit it through `insertText:replacementRange:`; once marked text is gone the IME disables
+/// and the call returns `true` so the host records the new source and emits `.disabled`.
+/// `MacOSTextInputBridge` never disables composition on input-source changes, so Japanese
+/// conversions commit cleanly by construction; this gate pins the upstream contract.
+public struct MacOSImeInputSourceGate: Sendable, Equatable {
+    public private(set) var isEnabled: Bool
+
+    public init(enabled: Bool = false) {
+        self.isEnabled = enabled
+    }
+
+    public mutating func enable() { isEnabled = true }
+
+    /// Returns `true` when the IME was disabled (marked text gone), `false` when it stays as is.
+    public mutating func onInputSourceChanged(hasMarkedText: Bool) -> Bool {
+        if isEnabled && !hasMarkedText {
+            isEnabled = false
+            return true
+        }
+        return false
+    }
+}
+
 /// Pure-Swift UTF-16 <-> UTF-8, clause extraction, and reconversion helpers (`rune::platform::ime`).
 public enum ImeUTF16Bridge {
     /// Converts a UTF-16 code unit offset in `string` to a scalar-aligned UTF-8 byte offset.

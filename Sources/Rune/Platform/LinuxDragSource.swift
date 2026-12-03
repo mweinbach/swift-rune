@@ -28,7 +28,8 @@ final class LinuxDragSource {
             runtime.finishDragOut(.cancelled, at: now)
             return
         }
-        let allowed = start.item.operations.intersection([.copy, .move, .link])
+        // `.ask` reaches the Wayland backend as `dnd_action::ask`; X11 ignores it (`99f808675`).
+        let allowed = start.item.operations.intersection([.copy, .move, .link, .ask])
         let operations = allowed.isEmpty ? DragOperation.copy : allowed
         active = LinuxDragPreview.begin(driver: driver, payload: payload, operations: UInt32(operations.rawValue),
                                         withinApp: start.item.dropsWithinApp, start: start,

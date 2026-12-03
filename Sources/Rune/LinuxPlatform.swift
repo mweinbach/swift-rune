@@ -86,6 +86,8 @@ public enum LayerShellTouchEffect: Sendable, Equatable {
     case press
     case release
     case leave
+    /// Ends the active press or drag as cancelled without a release or drop (`b67f62711`).
+    case cancel
 }
 
 public enum LayerShellTouchMachine {
@@ -99,9 +101,11 @@ public enum LayerShellTouchMachine {
         case (.down(let id), .up(let lifted)) where id == lifted:
             state = .up
             return [.release, .leave]
+        // Cancel ends the active press or drag as cancelled without delivering a click or drop
+        // (`wl_touch.cancel`, upstream `b67f62711`); the host maps it to `Runtime.cancelPointer`.
         case (.down, .cancel):
             state = .up
-            return [.leave, .release]
+            return [.cancel]
         case (_, .gone):
             state = .up
             return []
@@ -365,7 +369,8 @@ private struct LinuxHostError: LocalizedError, CustomStringConvertible {
 }
 
 private final class LinuxAppearanceObserver {
-    let handle = rune_linux_appearance_open()
+    // `leavePreferencesToApp()` (upstream a8272d8aa): no portal connection, no GSettings reads.
+    let handle: OpaquePointer? = PreferencesLeftToApp.isLeft ? nil : rune_linux_appearance_open()
     let followsScheme: Bool
     let forceReducedMotion: Bool
     let forceIncreasedContrast = SystemPreferences.increasedContrastPreset()
@@ -632,7 +637,11 @@ final class LinuxWindowSession<State> {
     func start() {
         DesktopServices.connectLinuxHost(windowID: rune_linux_id(window))
         dragSource.open(windowID: rune_linux_id(window), runtime: runtime)
-        if app.windowOptionsValue.visible && !app.isWindowless { rune_linux_show(window) }
+        LinuxTransientHost.register(handle, window: window)
+        WaylandExternalLinkLauncher.shared.register(windowID: rune_linux_id(window))
+        // `App.transientFor` (upstream 5c98fb07e): the parent is attached before the window maps.
+        LinuxTransientHost.show(window, handle: handle, spec: app.transientSpec,
+                                show: app.windowOptionsValue.visible && !app.isWindowless)
         windowHooks.announce(handle)
     }
 
@@ -644,6 +653,7 @@ final class LinuxWindowSession<State> {
         RuneStartup.started { try nativeTrace?.finish() }
         defer { runtime.cancelPreparedText() }
         dragSource.close(runtime: runtime, at: now())
+        WaylandExternalLinkLauncher.shared.unregister(windowID: rune_linux_id(window))
         runtime.dispatchQuit(at: now())
         popup.cancelAll(at: now())
         AppMenuBridge.markRunning(app.sharedHandle.shared, running: false, headless: false)
@@ -654,6 +664,7 @@ final class LinuxWindowSession<State> {
         handle.unbind()
         if rune_linux_make_current(window) { renderer.close() } else { renderer.abandon() }
         rune_linux_free_cursor(nativeCursor)
+        LinuxTransientHost.release(handle, window: window)
         rune_linux_close(window)
     }
 
@@ -668,6 +679,7 @@ final class LinuxWindowSession<State> {
         for (target, text) in primary { runtime.queuePrimaryPaste(target: target, text: text) }
         LinuxWaylandFileDrops.take(windowID: rune_linux_id(window), runtime: runtime, at: t)
         dragSource.poll(runtime: runtime, at: t)
+        WaylandExternalLinkLauncher.shared.poll()
         let appearanceChanged = appearance.update(runtime)
         let accessibilityChanged = accessibility.pump(runtime: runtime, at: t) { rune_linux_focus(window) }
         if runtime.hasPopup, menu.activeSection != nil { menu.dismiss() }
@@ -684,10 +696,7 @@ final class LinuxWindowSession<State> {
             if cover.canDraw && !rune_linux_make_current(window) { throw LinuxHostError("Activating the SDL OpenGL context") }
             try draw(renderer, at: t)
         }
-        if let text = runtime.clipboardRouting.primary.write {
-            runtime.clipboardRouting.primary.write = nil
-            DesktopServices.writePrimarySelection(text)
-        }
+        runtime.handOverPrimaryDue()
         if let target = runtime.clipboardRouting.primary.paste {
             runtime.clipboardRouting.primary.paste = nil
             DesktopServices.readPrimarySelection { [primaryReplies, waker] text in
@@ -707,7 +716,7 @@ final class LinuxWindowSession<State> {
             if renderer.pollSurfaceCompletions() { wait = min(4, wait) }
         }
         if runtime.hasPopup && !popup.isOpen && cover.canDraw { return 0 }
-        return dragSource.active ? min(8, Int32(wait)) : Int32(wait)
+        return dragSource.active || WaylandExternalLinkLauncher.shared.hasPending ? min(8, Int32(wait)) : Int32(wait)
     }
 
     func draw(_ renderer: PortableGLRenderer, at now: Double) throws {
@@ -879,7 +888,9 @@ final class LinuxWindowSession<State> {
             return
         }
         switch requests.window {
-        case .open, .show: rune_linux_show(window)
+        case .open, .show:
+            rune_linux_show(window)
+            LinuxTransientHost.refresh(window, handle: handle, spec: app.transientSpec)
         case .hide: rune_linux_hide(window)
         case .close: requestClose(at: now)
         case .none: break

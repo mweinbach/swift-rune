@@ -202,6 +202,10 @@ enum DesktopServices {
     }
 
     static func openURL(_ normalized: String) throws {
+        #if os(Linux)
+        // Live Wayland windows hand off an `xdg_activation_v1` token first (`7515dc393`).
+        if WaylandExternalLinkLauncher.shared.deferOpen(UrlOpener.percentEncodeNonAscii(normalized)) { return }
+        #endif
         guard rune_desktop_open_url(UrlOpener.percentEncodeNonAscii(normalized)) != 0 else {
             throw OpenUrlError.failed("the desktop has no available handler for this URL")
         }
@@ -214,16 +218,31 @@ enum DesktopServices {
     static func choose(kind: FileDialogKind, options: FileDialogOptions) throws -> [URL]? {
         guard let picker = rune_picker_create() else { throw FileDialogError("could not create file chooser") }
         defer { rune_picker_free(picker) }
+        rune_picker_add_to_recent(picker, options.addToRecent ? 1 : 0)
+        #if os(Windows)
+        // IFileDialog filter specs, default Save extension and backslash folder (bf6dd2573).
+        for filter in Win32FileDialog.formatFilters(options) {
+            guard rune_picker_filter(picker, filter.label, filter.spec) != 0 else {
+                throw FileDialogError("invalid file chooser filter")
+            }
+        }
+        if kind == .save, let ext = Win32FileDialog.defaultSaveExtension(options) {
+            guard rune_picker_default_extension(picker, ext) != 0 else { throw FileDialogError("out of memory") }
+        }
+        let directory = options.directory.flatMap(filePath).flatMap(Win32FileDialog.formatDirectory) ?? ""
+        #else
         for filter in options.filters where !filter.extensions.isEmpty {
             let patterns = filter.extensions.map { "*." + $0 }.joined(separator: ";")
             guard rune_picker_filter(picker, filter.name, patterns) != 0 else {
                 throw FileDialogError("invalid file chooser filter")
             }
         }
+        let directory = options.directory.flatMap(filePath) ?? ""
+        #endif
         let result = rune_picker_show(
             picker, kind == .save ? 1 : 0, kind == .folder ? 1 : 0,
             options.allowsMultipleSelection ? 1 : 0, options.title,
-            options.directory.flatMap(filePath) ?? "", options.fileName ?? ""
+            directory, options.fileName ?? ""
         )
         if result == 0 { return nil }
         guard result > 0 else { throw FileDialogError("the desktop file chooser is unavailable") }

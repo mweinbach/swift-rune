@@ -47,6 +47,8 @@ struct PrimaryOffer {
     struct wl_proxy *proxy;
     char *format;
     int preference;
+    /* Every MIME type offered, for typed reads (upstream c8d492dda). */
+    GPtrArray *formats;
 };
 struct RuneWaylandPrimary {
     const struct Binding *binding;
@@ -77,6 +79,9 @@ static int offer_event(const void *impl, void *target, uint32_t opcode, const st
     (void)impl; (void)opcode; (void)message;
     struct PrimaryOffer *offer = wl_proxy_get_user_data(target);
     const char *mime = args[0].s;
+    if (!offer->formats) offer->formats = g_ptr_array_new_with_free_func(g_free);
+    if (offer->formats->len < RUNE_CLIPBOARD_TYPES && strlen(mime) <= 255)
+        g_ptr_array_add(offer->formats, g_strdup(mime));
     int rank = text_format(mime);
     if (rank > offer->preference) {
         g_free(offer->format);
@@ -91,6 +96,7 @@ static void drop_offer(struct RuneWaylandPrimary *board, struct PrimaryOffer *of
     board->offers = g_list_remove(board->offers, offer);
     destroy(offer->proxy, OFFER_DESTROY);
     g_free(offer->format);
+    if (offer->formats) g_ptr_array_unref(offer->formats);
     g_free(offer);
 }
 
@@ -217,6 +223,22 @@ void rune_wayland_primary_read(struct RuneWaylandPrimary *board, struct wl_displ
         return;
     }
     wl_proxy_marshal_flags(offer->proxy, OFFER_RECEIVE, NULL, wl_proxy_get_version(offer->proxy), 0, offer->format, pipe_fds[1]);
+    close(pipe_fds[1]);
+    wl_display_flush(display);
+    rune_wayland_read_primary_fd(pipe_fds[0], reply, context);
+}
+
+void rune_wayland_primary_read_format(struct RuneWaylandPrimary *board, struct wl_display *display,
+                                      const char *mime, RunePrimaryReply reply, void *context) {
+    struct PrimaryOffer *offer = board ? board->selection : NULL;
+    int pipe_fds[2];
+    if (!offer || !mime || !offer->formats
+        || !g_ptr_array_find_with_equal_func(offer->formats, mime, g_str_equal, NULL)
+        || pipe2(pipe_fds, O_CLOEXEC)) {
+        reply(context, NULL, 0);
+        return;
+    }
+    wl_proxy_marshal_flags(offer->proxy, OFFER_RECEIVE, NULL, wl_proxy_get_version(offer->proxy), 0, mime, pipe_fds[1]);
     close(pipe_fds[1]);
     wl_display_flush(display);
     rune_wayland_read_primary_fd(pipe_fds[0], reply, context);

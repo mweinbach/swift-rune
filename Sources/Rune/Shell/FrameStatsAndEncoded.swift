@@ -1760,6 +1760,7 @@ public struct MacWindowOptions: Sendable, Equatable, Codable {
     public var representedFile: String?
     public var titleFromFile: Bool?
     public var documentEdited: Bool?
+    public var restorableState: [UInt8]? = nil
 
     public init(
         fullSizeContentView: Bool = false,
@@ -1872,6 +1873,8 @@ public struct ConfiguredWindowOptions: Sendable, Equatable {
     public var options: WindowOptions
     public var native: MacWindowOptions
     public var windows: WindowsWindowOptions
+    /// Linux transient parent + modal hints (`ConfiguredWindowOptions::transient`, upstream 5c98fb07e).
+    public var transient: TransientSpec = TransientSpec()
 
     public init(
         options: WindowOptions = WindowOptions(),
@@ -1884,11 +1887,11 @@ public struct ConfiguredWindowOptions: Sendable, Equatable {
     }
 
     public func macos(_ amend: (MacWindowOptions) -> MacWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions(options: options, native: amend(native), windows: windows)
+        var copy = self; copy.native = amend(native); return copy
     }
 
     public func windows(_ amend: (WindowsWindowOptions) -> WindowsWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions(options: options, native: native, windows: amend(windows))
+        var copy = self; copy.windows = amend(windows); return copy
     }
 }
 

@@ -741,3 +741,74 @@ public enum XWaylandMonitorSelection {
         return min(max(dpi / 96.0, 1.0), 4.0)
     }
 }
+
+// MARK: - XWayland Overlay Sizing (`52f087ad5`: `x11/xwayland.rs`, `overlay/xwayland.rs`, `overlay/placement.rs`)
+
+/// Sizes an XWayland overlay's viewport, GPU surface, and pointer bounds to the X11 window's
+/// actual logical dimensions (`size / scale`), which on fractional Wayland scales (GNOME at 125%)
+/// differ from the integer `wl_output` scale.
+///
+/// swift-rune's Linux overlay host is GTK-based and already lays out in GTK's logical points, so
+/// these pure helpers mirror upstream for parity and tests; no SDL/winit XWayland swapchain exists.
+public enum XWaylandOverlaySizing {
+    private static func sane(_ scale: Float) -> Float { scale.isFinite && scale > 0 ? scale : 1 }
+
+    /// Logical size in points for an XWayland window of `size` pixels at `scale`
+    /// (`x11/xwayland.rs::logical_size`). Degenerate scales fall back to `1.0`.
+    public static func logicalSize(_ size: (UInt16, UInt16), scale: Float) -> Vec2 {
+        let s = sane(scale)
+        return Vec2(Float(size.0) / s, Float(size.1) / s)
+    }
+
+    /// Logical `(width, height)` in points from a physical pixel `size` and display `scale`
+    /// (`overlay/placement.rs::logical_area_from`).
+    public static func logicalArea(_ size: (UInt32, UInt32), scale: Double) -> Vec2 {
+        let s = scale.isFinite && scale > 0 ? scale : 1
+        return Vec2(Float(Double(size.0) / s), Float(Double(size.1) / s))
+    }
+
+    /// An XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR monitor
+    /// with pixel bounds `[x0, y0, x1, y1]` at desktop `scale` (`x11/xwayland.rs::monitor_window_rect`).
+    public static func monitorWindowRect(
+        bounds: [Double],
+        at: OverlayGeometry.Placement,
+        placement: OverlayPlacement?,
+        sizing: ContentSizing,
+        scale: Float
+    ) -> (x: Int16, y: Int16, width: UInt16, height: UInt16) {
+        let s = sane(scale)
+        let monW = Float(max(bounds[2] - bounds[0], 1)), monH = Float(max(bounds[3] - bounds[1], 1))
+        let r = OverlaySizing.localRectFor(at: at, placement: placement, area: Vec2(monW / s, monH / s), sizing: sizing)
+        func px(_ v: Float) -> Float { (v * s).rounded() }
+        func coord(_ v: Float) -> Int16 { Int16(min(max(v, Float(Int16.min)), Float(Int16.max))) }
+        func size(_ v: Float) -> UInt16 { UInt16(min(max(px(v), 1), Float(UInt16.max))) }
+        return (coord(Float(bounds[0]) + px(r[0])), coord(Float(bounds[1]) + px(r[1])), size(r[2]), size(r[3]))
+    }
+
+    /// Swapchain pixel size for a logical `size` at `scale`, each axis clamped to `1...maxDim`
+    /// (`overlay/surface.rs::overlay_rescale_size`).
+    public static func rescaleSize(_ size: Vec2, scale: Float, maxDim: UInt32) -> (UInt32, UInt32) {
+        let limit = max(maxDim, 1)
+        func clamp(_ v: Float) -> UInt32 {
+            let scaled = max((v * scale).rounded(), 1)
+            guard scaled.isFinite, scaled < Float(UInt32.max) else { return limit }
+            return min(max(UInt32(scaled), 1), limit)
+        }
+        return (clamp(size.x), clamp(size.y))
+    }
+
+    /// Whether a live XWayland overlay's configured swapchain, layout viewport, or live scale
+    /// differs from the X11 window's actual logical size `actual` at `scale`
+    /// (`overlay/xwayland.rs::xwayland_needs_rescale`).
+    public static func needsRescale(
+        configuredPx: (UInt32, UInt32),
+        viewport: Vec2,
+        liveScale: Float,
+        actual: Vec2,
+        scale: Float,
+        maxDim: UInt32
+    ) -> Bool {
+        let want = rescaleSize(actual, scale: scale, maxDim: maxDim)
+        return configuredPx != want || viewport != actual || abs(liveScale - scale) >= Float.ulpOfOne
+    }
+}

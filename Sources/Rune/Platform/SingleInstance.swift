@@ -193,6 +193,32 @@ public final class IncomingURLInbox: @unchecked Sendable {
         targetSink?(url)
     }
 
+    /// Like `receive`, but reports whether the URL was kept or delivered: `false` once the inbox
+    /// is closed or when it is listening with no live listener (`incoming::try_receive`).
+    @discardableResult
+    public func tryReceive(_ url: String) -> Bool {
+        lock.lock()
+        var targetSink: ListenerSink?
+        var kept = true
+        switch funnel {
+        case .unprepared(var queued):
+            queued.append(url)
+            funnel = .unprepared(kept: queued)
+        case .launch(var queued):
+            queued.append(url)
+            funnel = .launch(kept: queued)
+        case .listening(let listeners):
+            targetSink = listeners.first?.sink
+            kept = targetSink != nil
+        case .closed:
+            kept = false
+        }
+        lock.unlock()
+
+        targetSink?(url)
+        return kept
+    }
+
     private func removeListener(id: UInt64) {
         lock.lock()
         if case .listening(var listeners) = funnel {
@@ -357,6 +383,8 @@ public final class IncomingFilesInbox: @unchecked Sendable {
 /// Cross-platform single-instance handoff (`rune::single_instance`, `rune::release_instance`).
 public enum SingleInstance {
     public static let magicPrefix = Array("rune-instance 2\0".utf8)
+    /// The v3 header every launch now sends (`MAGIC_V3`, upstream 239089f70).
+    public static let magicPrefixV3 = InstanceFrame.magicV3
     public static let acceptedByte: UInt8 = 0x41 // 'A'
     public static let quittingByte: UInt8 = 0x51 // 'Q'
     public static let maxMessageBytes: Int = 1 << 20
@@ -467,26 +495,89 @@ public enum SingleInstance {
 
     /// Handles arguments forwarded from a secondary launch.
     public static func handleForwardedArguments(_ args: [String]) {
+        handleForwarded(InstanceHandoff(args: args.map { OSString($0) }))
+    }
+
+    /// `handoff::relaunched`: a later launch's decoded message. A launch whose id was acted on
+    /// already (it asked again because its answer didn't reach it) is skipped: `false`.
+    @discardableResult
+    public static func handleForwarded(message: InstanceFrame.DecodedMessage) -> Bool {
+        if let id = message.id, !id.isEmpty {
+            let fresh = lock.withLock { () -> Bool in
+                if actedIDs.contains(id) { return false }
+                actedIDs.append(id)
+                if actedIDs.count > idsKept { actedIDs.removeFirst() }
+                return true
+            }
+            guard fresh else { return false }
+        }
+        handleForwarded(InstanceHandoff(message: message))
+        return true
+    }
+
+    /// Hands a launch to the loop, or (quitting, loop ended) starts the app again with it.
+    public static func handleForwarded(_ launch: InstanceHandoff) {
         #if os(Windows) || os(Linux)
-        InstanceLaunches.shared.receive(args, deliver: deliverForwardedArguments)
+        InstanceLaunches.shared.receive(launch, deliver: deliverForwarded)
         #else
-        _ = deliverForwardedArguments(args)
+        _ = deliverForwarded(launch)
         #endif
     }
 
-    private static func deliverForwardedArguments(_ args: [String]) -> Bool {
-        let links = args.filter { isLink($0) }
-        if links.isEmpty {
-            lock.lock()
-            let fn = relaunchHandler
-            lock.unlock()
+    /// `handoff::deliver`: raw `LaunchArgs` to `App.onOpenArgs`, links to `App.onOpenUrl`, or,
+    /// with neither handled, a reopen.
+    private static func deliverForwarded(_ launch: InstanceHandoff) -> Bool {
+        let links = launch.utf8Arguments.filter { isLink($0) }
+        let argsInbox = IncomingArgsInbox.shared
+        let handledByArgs = launch.deliverArgs && argsInbox.hasBeenPrepared
+            && argsInbox.receive(LaunchArgs(args: launch.args, cwd: launch.cwd))
+        if links.isEmpty && !handledByArgs {
+            let fn = lock.withLock { relaunchHandler }
             return fn?() ?? false
-        } else {
-            for link in links {
-                IncomingURLInbox.shared.receive(link)
-            }
-            return true
         }
+        for link in links {
+            IncomingURLInbox.shared.receive(link)
+        }
+        return true
+    }
+
+    /// The ids of the last launches acted on, oldest first (`ACTED`).
+    nonisolated(unsafe) private static var actedIDs: [String] = []
+    private static let idsKept = 64
+
+    /// This launch's id: the same on every ask, so the running process acts on it once.
+    public static let launchID: String = {
+        var generator = SystemRandomNumberGenerator()
+        let half = { String(generator.next() as UInt64, radix: 16) }
+        let pad = { (s: String) in String(repeating: "0", count: max(0, 16 - s.count)) + s }
+        return pad(half()) + pad(half())
+    }()
+
+    /// The activation token the desktop started this launch with (Linux `launch_token`).
+    public static var launchToken: String? {
+        #if os(Linux)
+        let env = ProcessInfo.processInfo.environment
+        for key in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+            if let value = env[key], !value.isEmpty { return value }
+        }
+        #endif
+        return nil
+    }
+
+    /// This launch's v3 wire message (`handoff::message`): launch id, activation token, caller
+    /// working directory, and raw arguments. Empty when the body exceeds `maxMessageBytes`.
+    public static func encodeLaunchMessage(
+        arguments: [OSString]? = nil,
+        cwd: OSString? = nil,
+        token: String? = nil
+    ) -> [UInt8] {
+        let message = InstanceFrame.encodeV3(
+            id: launchID,
+            token: token ?? launchToken,
+            cwd: cwd ?? InstanceFrame.currentDirectory(),
+            args: arguments ?? InstanceFrame.currentArguments()
+        )
+        return message.count - InstanceFrame.headLen <= maxMessageBytes ? message : []
     }
 
     /// Claims the app's single-instance slot (`id`).
@@ -514,14 +605,17 @@ public enum SingleInstance {
         }
         #endif
 
+        #if os(Linux) || os(macOS) || os(Windows)
+        // Every launch sends protocol v3: its id, activation token, caller cwd, and raw arguments.
+        let packet = encodeLaunchMessage(arguments: arguments.map { $0.map { OSString($0) } })
+        #endif
         #if os(Linux) || os(macOS)
         return UnixInstance.claim(
             id: id,
-            arguments: arguments ?? Array(CommandLine.arguments.dropFirst()),
+            packet: packet,
             baseDirectory: baseDirectory
         )
         #elseif os(Windows)
-        let packet = encodeHandoffMessage(arguments: arguments ?? Array(CommandLine.arguments.dropFirst()))
         // The native name keeps 256 Unicode scalars including its session and SID prefix.
         return Array(id.utf16.prefix(512)).withUnsafeBufferPointer { name in
             packet.withUnsafeBufferPointer { bytes in
@@ -529,10 +623,12 @@ public enum SingleInstance {
                     name.baseAddress, name.count, bytes.baseAddress, UInt32(bytes.count),
                     RelaunchController.handedFrom ?? 0,
                     { QuitLifecycle.isQuitting || InstanceLaunches.shared.loopExited ? 1 : 0 },
-                    { body, count in
-                        let data = UnsafeBufferPointer(start: body, count: Int(count))
-                        guard let text = String(bytes: data, encoding: .utf8) else { return }
-                        SingleInstance.handleForwardedArguments(text.split(separator: "\0").map(String.init))
+                    { body, count, version in
+                        let data = Array(UnsafeBufferPointer(start: body, count: Int(count)))
+                        // v3 is byte-safe TLV; v2 and v1 are NUL-separated UTF-8.
+                        let message = version == 3 ? InstanceFrame.decodeV3(data) : InstanceFrame.decodeV2(data)
+                        guard let message else { return }
+                        SingleInstance.handleForwarded(message: message)
                     }
                 ) != 0
             }

@@ -12,6 +12,7 @@
 
 namespace {
 constexpr char magic[] = "rune-instance 2";
+constexpr char magicV3[] = "rune-instance 3";
 constexpr char legacyMagic[] = "rune-instance 1";
 constexpr DWORD answerWithin = 50;
 constexpr DWORD reachFor = 5000;
@@ -111,12 +112,16 @@ struct Listener {
 SRWLOCK ownerLock = SRWLOCK_INIT;
 std::shared_ptr<Listener> owner;
 
-bool readMessage(Listener &server, std::vector<uint8_t> &message, size_t &start, size_t &length, bool &answers) {
+bool readMessage(Listener &server, std::vector<uint8_t> &message, size_t &start, size_t &length, bool &answers,
+                 int32_t &version) {
     BYTE buf[4096];
     for (;;) {
         if (message.size() >= sizeof(magic)) {
-            answers = std::memcmp(message.data(), magic, sizeof(magic)) == 0;
+            // v3 (byte-safe TLV) and v2 (NUL-separated UTF-8) share the 16-byte magic and u32 length.
+            const bool v3 = std::memcmp(message.data(), magicV3, sizeof(magicV3)) == 0;
+            answers = v3 || std::memcmp(message.data(), magic, sizeof(magic)) == 0;
             if (!answers && std::memcmp(message.data(), legacyMagic, sizeof(legacyMagic)) != 0) return false;
+            version = v3 ? 3 : (answers ? 2 : 1);
             start = sizeof(magic) + (answers ? sizeof(uint32_t) : 0);
             if (answers && message.size() >= start) {
                 uint32_t len;
@@ -137,7 +142,8 @@ bool readMessage(Listener &server, std::vector<uint8_t> &message, size_t &start,
         message.insert(message.end(), buf, buf + got);
         if (message.size() > sizeof(magic) + sizeof(uint32_t) + maxBody) return false;
     }
-    return length <= maxBody && (length == 0 || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+    // v3 bodies carry raw OS strings; Swift validates their TLV records.
+    return length <= maxBody && (version == 3 || length == 0 || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
         reinterpret_cast<const char *>(message.data() + start), static_cast<int>(length), nullptr, 0) > 0);
 }
 
@@ -152,7 +158,8 @@ DWORD WINAPI serve(void *arg) {
             std::vector<uint8_t> message;
             size_t start = 0, length = 0;
             bool answers = false;
-            if (readMessage(server, message, start, length, answers)) {
+            int32_t version = 0;
+            if (readMessage(server, message, start, length, answers, version)) {
                 bool quitting = server.quitting() != 0;
                 if (answers) {
                     BYTE reply = quitting ? 'Q' : 'A';
@@ -162,7 +169,7 @@ DWORD WINAPI serve(void *arg) {
                         FlushFileBuffers(server.pipe.value);
                     }
                 }
-                if (!answers || !quitting) server.receive(message.data() + start, static_cast<uint32_t>(length));
+                if (!answers || !quitting) server.receive(message.data() + start, static_cast<uint32_t>(length), version);
             }
         }
         DisconnectNamedPipe(server.pipe.value);

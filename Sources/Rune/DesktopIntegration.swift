@@ -167,6 +167,20 @@ public struct RichClipboardPayload: Sendable, Equatable {
     public var files: [URL]
     public var customPayloads: [String: Data]
     public var isConcealed: Bool
+    /// The multi-MIME offer this payload was made from (`ClipboardWrite::offer`, `Tx.copyFormats`):
+    /// when set, writers put every offered MIME form on the clipboard in offer order and track its
+    /// `onLost` notice; `content` is its standard-form projection.
+    public var offer: ClipboardOffer? = nil
+
+    /// A payload carrying every form of `offer` (`ClipboardWrite::offer`).
+    public init(offer: ClipboardOffer) {
+        let content = offer.toContent()
+        self.init(content: content)
+        var customs: [String: Data] = [:]
+        for (mime, bytes) in content.customTypes { customs[mime] = bytes }
+        self.customPayloads = customs
+        self.offer = offer
+    }
 
     public init(
         text: String = "",
@@ -350,6 +364,17 @@ public final class Clipboard: @unchecked Sendable {
     private var lastOwnRevision: UInt64? = nil
     private var injectedWriteFailure: String? = nil
     private var activeSecret: SecretClipboardHandle?
+    /// The offer whose `onLost` notice the clipboard holds now, with the revision its write owns
+    /// (`Core`'s owned offer, `LostNotice`).
+    private var ownedOffer: (token: ClipboardOfferToken, notice: ClipboardLostNotice?, revision: Int)?
+    /// What became of the last offer write, for `Tx.copyFormatsThen`.
+    private var lastOfferWrite: (token: ClipboardOfferToken, result: Result<Void, CopyError>)?
+    /// The Linux PRIMARY selection of a memory clipboard (`Board::primary_offer`).
+    private var memoryPrimary: ClipboardOffer?
+    #if canImport(Dispatch) && !os(WASI)
+    /// Change-count watch firing an armed `onLost` notice when another app takes the clipboard.
+    private var lostWatch: DispatchSourceTimer?
+    #endif
     #if os(macOS)
     private let namedPasteboardName: NSPasteboard.Name?
     #endif
@@ -417,6 +442,8 @@ public final class Clipboard: @unchecked Sendable {
             return Self.shared.commitImageWrite(image, stamp: stamp)
         }
         #endif
+        var lost: ClipboardLostNotice?
+        defer { lost?.fire() }
         return mutate {
             let (latestGen, lastOwn, failMsg) = lock.withLock { (writeGeneration, lastOwnRevision, injectedWriteFailure) }
             let curRev: UInt64? = {
@@ -437,6 +464,7 @@ public final class Clipboard: @unchecked Sendable {
             }
             activeSecret?.markReplaced()
             activeSecret = nil
+            lost = takeOwnership(nil, revision: rev)
             return .success(())
         }
     }
@@ -501,6 +529,7 @@ public final class Clipboard: @unchecked Sendable {
         #else
         if kind == .system && self !== Self.shared { return Self.shared.writeRich(payload) }
         #endif
+        var lost: ClipboardLostNotice?
         mutate {
             lock.withLock { writeGeneration &+= 1 }
             if let rev = replace(with: payload) {
@@ -509,8 +538,16 @@ public final class Clipboard: @unchecked Sendable {
                 }
                 activeSecret?.markReplaced()
                 activeSecret = nil
+                lost = takeOwnership(payload.offer, revision: rev)
+                if let offer = payload.offer { lock.withLock { lastOfferWrite = (offer.token, .success(())) } }
+            } else if let offer = payload.offer {
+                // A write that fails to take ownership fires the failing offer's notice (`on_lost`).
+                let message = lock.withLock { injectedWriteFailure } ?? "the clipboard refused the offer"
+                lock.withLock { lastOfferWrite = (offer.token, .failure(.failed(message))) }
+                lost = offer.lostNotice
             }
         }
+        lost?.fire()
     }
 
     private func replace(with payload: RichClipboardPayload) -> Int? {
@@ -524,6 +561,10 @@ public final class Clipboard: @unchecked Sendable {
         case .system:
             #if os(macOS)
             guard let pb = macPasteboard() else { return nil }
+            if let offer = payload.offer, !payload.isConcealed {
+                guard Self.writeOffer(offer, to: pb) else { return nil }
+                return changeCount
+            }
             pb.clearContents()
             var types: [NSPasteboard.PasteboardType] = []
             if !payload.content.text.isEmpty || !payload.isRich {
@@ -595,6 +636,7 @@ public final class Clipboard: @unchecked Sendable {
             pb.items = item.isEmpty ? [] : [item]
             #endif
             #elseif os(Windows) || os(Linux)
+            if let offer = payload.offer, !payload.isConcealed { return DesktopServices.writeOffer(offer) }
             return DesktopServices.write(payload)
             #elseif os(WASI)
             return WebSystemClipboard.shared.enqueue(payload)
@@ -620,6 +662,7 @@ public final class Clipboard: @unchecked Sendable {
         if kind == .system && self !== Self.shared { return Self.shared.writeSecret(text, ttlSeconds: ttlSeconds) }
         #endif
         let payload = RichClipboardPayload(text: text, isConcealed: true)
+        var lost: ClipboardLostNotice?
         let handle = mutate {
             lock.withLock { writeGeneration &+= 1 }
             guard let revision = replace(with: payload) else {
@@ -629,10 +672,12 @@ public final class Clipboard: @unchecked Sendable {
                 if revision >= 0 { lastOwnRevision = UInt64(revision) }
             }
             activeSecret?.markReplaced()
+            lost = takeOwnership(nil, revision: revision)
             let handle = SecretClipboardHandle(state: .holding, clipboard: self, changeCount: revision)
             activeSecret = handle
             return handle
         }
+        lost?.fire()
         if let ttl = ttlSeconds, ttl > 0 {
             #if os(WASI)
             WASIEventLoop.schedule(after: ttl) { _ = handle.clearNow() }
@@ -646,6 +691,15 @@ public final class Clipboard: @unchecked Sendable {
     }
 
     public func readRich(sanitizeUntrustedHTML: Bool = true) -> RichClipboardPayload {
+        checkOwnership()
+        var payload = readRichRaw(sanitizeUntrustedHTML: sanitizeUntrustedHTML)
+        if payload.content.offeredTypes.isEmpty && kind == .memory && !payload.pasteIsEmpty {
+            payload.content.offeredTypes = payload.offer?.formats ?? ClipboardOffer.fromContent(payload.content).formats
+        }
+        return payload
+    }
+
+    private func readRichRaw(sanitizeUntrustedHTML: Bool) -> RichClipboardPayload {
         switch kind {
         case .memory:
             lock.lock()
@@ -689,7 +743,7 @@ public final class Clipboard: @unchecked Sendable {
                     }
                 }
             }
-            return RichClipboardPayload(
+            var payload = RichClipboardPayload(
                 text: text,
                 html: html,
                 rtf: rtf,
@@ -698,6 +752,10 @@ public final class Clipboard: @unchecked Sendable {
                 customPayloads: customs,
                 isConcealed: concealed
             )
+            // As upstream's `macos::read`, the pasteboard's forms are listed, not copied into
+            // `customTypes`; `readFormat(_:)` reads one.
+            payload.content.offeredTypes = Self.macAvailableFormats(pb)
+            return payload
             #elseif canImport(UIKit) && !os(watchOS) && !os(tvOS)
             let pb = UIPasteboard.general
             let text = pb.string ?? ""
@@ -789,7 +847,14 @@ public final class Clipboard: @unchecked Sendable {
         #else
         if kind == .system && self !== Self.shared { return Self.shared.clear(expected: expected) }
         #endif
-        return mutate { clearOwned(expected: expected) }
+        var lost: ClipboardLostNotice?
+        let cleared = mutate { () -> Bool in
+            let ok = clearOwned(expected: expected)
+            if ok { lost = takeOwnership(nil, revision: changeCount) }
+            return ok
+        }
+        lost?.fire()
+        return cleared
     }
 
     private func clearOwned(expected: Int?) -> Bool {
@@ -824,6 +889,387 @@ public final class Clipboard: @unchecked Sendable {
         activeSecret?.markCleared()
         activeSecret = nil
         return true
+    }
+}
+
+// MARK: - 1b. Multi-MIME offers, typed reads, PRIMARY reads & ownership-loss notices
+// (`clipboard.rs`, `clipboard/memory.rs`, `clipboard/macos.rs`, `clipboard/native.rs`; upstream
+// cf4c3dd10 multi-MIME offers, c8d492dda PRIMARY reads.)
+
+extension Clipboard {
+    /// The instance a system clipboard forwards to (`Clipboard.shared`, unless a test-named pasteboard).
+    private var forwardTarget: Clipboard {
+        #if os(macOS)
+        if kind == .system && namedPasteboardName == nil && self !== Self.shared { return Self.shared }
+        #else
+        if kind == .system && self !== Self.shared { return Self.shared }
+        #endif
+        return self
+    }
+
+    /// Records `offer` (or nothing) as what the clipboard now holds at `revision`, returning the
+    /// notice of the offer this replaced, for the caller to fire outside the locks. Rewriting the
+    /// same offer (same token) keeps its notice armed.
+    fileprivate func takeOwnership(_ offer: ClipboardOffer?, revision: Int) -> ClipboardLostNotice? {
+        let (fire, armed) = lock.withLock { () -> (ClipboardLostNotice?, Bool) in
+            let previous = ownedOffer
+            if let offer {
+                ownedOffer = (offer.token, offer.lostNotice, revision)
+            } else {
+                ownedOffer = nil
+            }
+            var fire: ClipboardLostNotice?
+            if let previous, previous.token !== offer?.token { fire = previous.notice }
+            return (fire, ownedOffer?.notice != nil)
+        }
+        updateLostWatch(armed: armed)
+        return fire
+    }
+
+    /// Fires the held offer's notice once the clipboard's change counter moves past the revision
+    /// its write owns: another app took the clipboard (`Core::tick`'s ownership watch).
+    internal func checkOwnership() {
+        guard let owned = lock.withLock({ ownedOffer }), owned.revision >= 0 else { return }
+        let now = changeCount
+        guard now >= 0, now != owned.revision else { return }
+        let fire = lock.withLock { () -> ClipboardLostNotice?? in
+            guard let current = ownedOffer, current.token === owned.token, current.revision == owned.revision else { return nil }
+            ownedOffer = nil
+            return .some(current.notice)
+        }
+        guard let fire else { return }
+        updateLostWatch(armed: false)
+        fire?.fire()
+    }
+
+    private func updateLostWatch(armed: Bool) {
+        #if canImport(Dispatch) && !os(WASI)
+        guard kind == .system else { return }
+        lock.withLock {
+            if armed, lostWatch == nil {
+                let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+                timer.setEventHandler { [weak self] in self?.checkOwnership() }
+                lostWatch = timer
+                timer.resume()
+            } else if !armed, let timer = lostWatch {
+                timer.cancel()
+                lostWatch = nil
+            }
+        }
+        #endif
+    }
+
+    /// What became of the last write of `offer`, if it was the last offer written (`Tx.copyFormatsThen`).
+    internal func offerWriteResult(_ offer: ClipboardOffer) -> Result<Void, CopyError>? {
+        let target = forwardTarget
+        return target.lock.withLock {
+            guard let last = target.lastOfferWrite, last.token === offer.token else { return nil }
+            return last.result
+        }
+    }
+
+    /// Whether the clipboard still holds `offer`'s write.
+    internal func holdsOffer(_ offer: ClipboardOffer) -> Bool {
+        let target = forwardTarget
+        target.checkOwnership()
+        return target.lock.withLock { target.ownedOffer?.token === offer.token }
+    }
+
+    /// Writes every MIME form in `offer` in one atomic copy (`rune::clipboard_write_formats`).
+    /// Prefer `Tx.copyFormats` inside handlers. A failed write fires the offer's `onLost`.
+    @discardableResult
+    public func writeFormats(_ offer: ClipboardOffer) -> Result<Void, CopyError> {
+        writeRich(RichClipboardPayload(offer: offer))
+        return offerWriteResult(offer) ?? .failure(.failed("clipboard write failed"))
+    }
+
+    /// Changes the clipboard as another app would (`MemoryClipboard::set_text`).
+    public func setText(_ text: String) { setContent(ClipboardContent(text)) }
+
+    /// Puts several forms on the clipboard as another app would (`MemoryClipboard::set_content`).
+    public func setContent(_ content: ClipboardContent) { writeRich(RichClipboardPayload(content: content)) }
+
+    /// Puts a multi-format offer on the clipboard as another app would (`MemoryClipboard::set_offer`):
+    /// its `onLost` notice is not tracked.
+    public func setOffer(_ offer: ClipboardOffer) { writeRich(RichClipboardPayload(offer: offer.withoutLostNotice())) }
+
+    /// MIME formats the clipboard currently offers, standard AppKit/Windows names mapped to MIME
+    /// (`rune::clipboard_available_formats`, `MemoryClipboard::available_formats`).
+    public func availableFormats() -> [String] {
+        let target = forwardTarget
+        if target !== self { return target.availableFormats() }
+        checkOwnership()
+        switch kind {
+        case .memory:
+            let payload = lock.withLock { memoryPayload }
+            return Self.memoryOffer(payload)?.formats ?? []
+        case .system:
+            #if os(macOS)
+            return macPasteboard().map(Self.macAvailableFormats) ?? []
+            #elseif os(Windows) || os(Linux)
+            return DesktopServices.availableFormats()
+            #else
+            let payload = readRich(sanitizeUntrustedHTML: false)
+            return payload.pasteIsEmpty ? [] : ClipboardOffer.fromContent(payload.content).formats
+            #endif
+        }
+    }
+
+    /// Raw bytes for `mime` on the clipboard, `nil` when it isn't offered
+    /// (`rune::clipboard_read_format`, `MemoryClipboard::read_format`).
+    public func readFormat(_ mime: String) -> Data? {
+        let target = forwardTarget
+        if target !== self { return target.readFormat(mime) }
+        checkOwnership()
+        switch kind {
+        case .memory:
+            let payload = lock.withLock { memoryPayload }
+            return Self.memoryOffer(payload)?.resolve(mime)
+        case .system:
+            #if os(macOS)
+            return macPasteboard().flatMap { Self.macReadFormat($0, mime) }
+            #elseif os(Windows) || os(Linux)
+            return DesktopServices.readFormat(mime)
+            #else
+            let payload = readRich(sanitizeUntrustedHTML: false)
+            return payload.pasteIsEmpty ? nil : ClipboardOffer.fromContent(payload.content).resolve(mime)
+            #endif
+        }
+    }
+
+    /// What a memory clipboard holds, as an offer: the offer written, else every form of its content.
+    private static func memoryOffer(_ payload: RichClipboardPayload) -> ClipboardOffer? {
+        if let offer = payload.offer { return offer }
+        guard !payload.pasteIsEmpty else { return nil }
+        var content = payload.content
+        if content.customTypes.isEmpty {
+            for (mime, bytes) in payload.customPayloads.sorted(by: { $0.key < $1.key }) {
+                content = content.withType(mime, bytes)
+            }
+        }
+        return ClipboardOffer.fromContent(content)
+    }
+
+    // MARK: Linux PRIMARY selection (c8d492dda)
+
+    /// Sets the Linux PRIMARY selection text as another app would (`MemoryClipboard::set_primary_text`).
+    /// On a system clipboard, Linux takes PRIMARY with it; other platforms have no PRIMARY.
+    public func setPrimaryText(_ text: String) {
+        switch kind {
+        case .memory:
+            lock.withLock { memoryPrimary = text.isEmpty ? nil : ClipboardOffer().text(text) }
+        case .system:
+            #if os(Linux)
+            if !text.isEmpty { DesktopServices.writePrimarySelection(text) }
+            #endif
+        }
+    }
+
+    /// Sets a multi-format Linux PRIMARY offer as another app would (`MemoryClipboard::set_primary_offer`).
+    public func setPrimaryOffer(_ offer: ClipboardOffer) {
+        switch kind {
+        case .memory:
+            lock.withLock { memoryPrimary = offer.isEmpty ? nil : offer }
+        case .system:
+            #if os(Linux)
+            if let text = offer.resolveText(), !text.isEmpty { DesktopServices.writePrimarySelection(text) }
+            #endif
+        }
+    }
+
+    /// Plain text on the Linux PRIMARY selection, `nil` when empty or on platforms without one
+    /// (`rune::clipboard_read_primary`, `MemoryClipboard::primary_text`). On Linux this waits up to
+    /// five seconds for the owning client; call it off the UI thread, or use `Tx.readPrimarySelection`.
+    public func primaryText() -> String? {
+        switch kind {
+        case .memory:
+            return lock.withLock { memoryPrimary }?.resolveText().flatMap { $0.isEmpty ? nil : $0 }
+        case .system:
+            #if os(Linux)
+            return Self.waitForPrimary { done in DesktopServices.readPrimarySelection { done($0) } }
+            #else
+            return nil
+            #endif
+        }
+    }
+
+    /// Raw bytes for `mime` on the Linux PRIMARY selection (`rune::clipboard_read_primary_format`,
+    /// `MemoryClipboard::read_primary_format`). Invalid MIME names give `nil`.
+    public func readPrimaryFormat(_ mime: String) -> Data? {
+        guard ClipboardOffer.isValidMIME(mime) else { return nil }
+        switch kind {
+        case .memory:
+            return lock.withLock { memoryPrimary }?.resolve(mime)
+        case .system:
+            #if os(Linux)
+            return Self.waitForPrimary { done in DesktopServices.readPrimarySelectionFormat(mime) { done($0) } }
+            #else
+            return nil
+            #endif
+        }
+    }
+
+    /// Reads PRIMARY's text and calls `completion` once, possibly on another thread (Linux) or
+    /// before returning (memory clipboards, platforms without PRIMARY).
+    internal func readPrimary(_ completion: @escaping @Sendable (String?) -> Void) {
+        #if os(Linux)
+        if kind == .system {
+            DesktopServices.readPrimarySelection { text in completion(text.flatMap { $0.isEmpty ? nil : $0 }) }
+            return
+        }
+        #endif
+        completion(primaryText())
+    }
+
+    /// Reads PRIMARY's bytes for `mime` and calls `completion` once, as `readPrimary(_:)` does.
+    internal func readPrimaryFormat(_ mime: String, _ completion: @escaping @Sendable (Data?) -> Void) {
+        #if os(Linux)
+        if kind == .system {
+            guard ClipboardOffer.isValidMIME(mime) else { completion(nil); return }
+            DesktopServices.readPrimarySelectionFormat(mime, completion)
+            return
+        }
+        #endif
+        completion(readPrimaryFormat(mime))
+    }
+
+    #if os(Linux)
+    private final class PrimaryWait<T>: @unchecked Sendable {
+        let done = DispatchSemaphore(value: 0)
+        var value: T?
+    }
+
+    private static func waitForPrimary<T>(_ start: (@escaping @Sendable (T?) -> Void) -> Void) -> T? {
+        let wait = PrimaryWait<T>()
+        start { value in
+            wait.value = value
+            wait.done.signal()
+        }
+        return wait.done.wait(timeout: .now() + 5) == .success ? wait.value : nil
+    }
+    #endif
+
+    // MARK: macOS NSPasteboard offers (`clipboard/macos.rs` write_offer / available_formats / read_format)
+
+    #if os(macOS)
+    /// Replaces the pasteboard's contents with every MIME form in `offer` in one `clearContents`
+    /// transaction: standard MIME types map onto AppKit's UTI types, files become one item each,
+    /// custom MIME names are stored verbatim as custom pasteboard types (`macos::write_offer`).
+    static func writeOffer(_ offer: ClipboardOffer, to pb: NSPasteboard) -> Bool {
+        let files = offer.resolve(ClipboardMIME.uriList).map(ClipboardMIME.parseURIList) ?? []
+        let items = (0..<max(files.count, 1)).map { _ in NSPasteboardItem() }
+        let first = items[0]
+        var wroteText = false
+        var wroteAny = false
+        // AppKit's items take only UTIs; MIME-named forms go on the pasteboard itself once the
+        // items are written (`addTypes` + `setData`), which keeps the raw name.
+        var pasteboardForms: [(type: NSPasteboard.PasteboardType, bytes: Data, required: Bool)] = []
+        for mime in offer.formats {
+            guard let bytes = offer.resolve(mime) else { continue }
+            let lower = mime.lowercased()
+            if lower == ClipboardMIME.textUTF8 || lower == ClipboardMIME.textPlain {
+                if !wroteText, let text = String(data: bytes, encoding: .utf8) {
+                    guard first.setString(text, forType: .string) else { return false }
+                    wroteText = true
+                    wroteAny = true
+                }
+            } else if lower == ClipboardMIME.html {
+                if let html = String(data: bytes, encoding: .utf8) {
+                    guard first.setString(html, forType: .html) else { return false }
+                    wroteAny = true
+                }
+            } else if lower == ClipboardMIME.rtf || lower == "application/rtf" {
+                guard first.setData(bytes, forType: .rtf) else { return false }
+                wroteAny = true
+            } else if lower == ClipboardMIME.png {
+                guard first.setData(bytes, forType: .png) else { return false }
+                if let tiff = NSBitmapImageRep(data: bytes)?.tiffRepresentation {
+                    _ = first.setData(tiff, forType: .tiff)
+                }
+                wroteAny = true
+            } else if lower == ClipboardMIME.uriList {
+                for (item, url) in zip(items, files) where item.setString(url.absoluteString, forType: .fileURL) {
+                    wroteAny = true
+                }
+                let uriType = NSPasteboard.PasteboardType(ClipboardMIME.uriList)
+                pasteboardForms.append((uriType, bytes, false))
+            } else {
+                let type = NSPasteboard.PasteboardType(mime)
+                // A MIME name (with a `/`) is never a UTI: skip the item's refusal and its log line.
+                if mime.contains("/") || !first.setData(bytes, forType: type) { pasteboardForms.append((type, bytes, true)) }
+                wroteAny = true
+            }
+        }
+        guard wroteAny else { return false }
+        pb.clearContents()
+        guard pb.writeObjects(items) else { return false }
+        if !pasteboardForms.isEmpty {
+            pb.addTypes(pasteboardForms.map(\.type), owner: nil)
+            for form in pasteboardForms where !pb.setData(form.bytes, forType: form.type) && form.required {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Every pasteboard type offered, standard UTIs mapped to MIME names (`macos::available_formats`).
+    static func macAvailableFormats(_ pb: NSPasteboard) -> [String] {
+        let mapped = (pb.types ?? []).map { type -> String in
+            switch type.rawValue {
+            case "public.utf8-plain-text": return ClipboardMIME.textUTF8
+            case "public.html": return ClipboardMIME.html
+            case "public.rtf": return ClipboardMIME.rtf
+            case "public.png", "public.tiff": return ClipboardMIME.png
+            case "public.file-url": return ClipboardMIME.uriList
+            default: return type.rawValue
+            }
+        }
+        return ClipboardMIME.normalize(mapped)
+    }
+
+    /// Raw bytes for `mime`, from a custom type of that name or the mapped standard type (`macos::read_format`).
+    static func macReadFormat(_ pb: NSPasteboard, _ mime: String) -> Data? {
+        if let data = pb.data(forType: NSPasteboard.PasteboardType(mime)), data.count <= ClipboardOffer.maxFormatBytes {
+            return data
+        }
+        let lower = mime.lowercased()
+        if lower == ClipboardMIME.textUTF8 || lower == ClipboardMIME.textPlain {
+            return pb.string(forType: .string).map { Data($0.utf8) }
+        }
+        if lower == ClipboardMIME.html {
+            return pb.string(forType: .html).map { Data($0.utf8) }
+        }
+        if lower == ClipboardMIME.rtf || lower == "application/rtf" {
+            return pb.data(forType: .rtf).flatMap { $0.count <= ClipboardOffer.maxFormatBytes ? $0 : nil }
+        }
+        if lower == ClipboardMIME.png {
+            if let png = pb.data(forType: .png), ClipboardImage.fromPNG(png) != nil { return png }
+            guard let raw = pb.data(forType: .png) ?? pb.data(forType: .tiff),
+                  let decoded = ClipboardImage.decodeImageDataToRGBA(raw) else { return nil }
+            return ClipboardImage.encodeRGBAAsPNG(width: decoded.width, height: decoded.height, rgba: decoded.rgba)
+        }
+        if lower == ClipboardMIME.uriList {
+            let urls = (pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]) ?? []
+            let bytes = ClipboardMIME.uriList(from: urls)
+            return bytes.isEmpty ? nil : bytes
+        }
+        return nil
+    }
+    #endif
+}
+
+extension ClipboardOffer {
+    /// This offer without its `onLost` notice, as another app's copy carries none.
+    internal func withoutLostNotice() -> ClipboardOffer {
+        var copy = ClipboardOffer()
+        for entry in entries {
+            switch entry.payload {
+            case .eager(let bytes): copy = copy.mime(entry.mime, bytes)
+            case .lazy(let provider): copy = copy.mimeLazy(entry.mime, provider.provide)
+            }
+        }
+        return copy
     }
 }
 
@@ -1240,24 +1686,39 @@ public struct FileDialogOptions: Sendable, Equatable {
     public var fileName: String?
     public var filters: [FileDialogFilter]
     public var allowsMultipleSelection: Bool
+    /// Whether the OS may record chosen files in Recent files / Quick Access
+    /// (`FileDialogOptions::add_to_recent`, bf6dd2573). Defaults to `true`; `false` sets
+    /// `FOS_DONTADDTORECENT` on Windows. A no-op on macOS and on Linux's XDG desktop portal,
+    /// which expose no per-dialog opt-out.
+    public var addToRecent: Bool
 
     public init(
         title: String = "",
         directory: URL? = nil,
         fileName: String? = nil,
         filters: [FileDialogFilter] = [],
-        allowsMultipleSelection: Bool = false
+        allowsMultipleSelection: Bool = false,
+        addToRecent: Bool = true
     ) {
         self.title = title
         self.directory = directory
         self.fileName = fileName
         self.filters = filters
         self.allowsMultipleSelection = allowsMultipleSelection
+        self.addToRecent = addToRecent
     }
 
     public func filter(_ name: String, extensions: [String]) -> FileDialogOptions {
         var copy = self
         copy.filters.append(FileDialogFilter(name: name, extensions: extensions))
+        return copy
+    }
+
+    /// Controls whether chosen files may be added to the OS Recent files / Quick Access list
+    /// (`FileDialogOptions::add_to_recent`, bf6dd2573). Honored on Windows; a no-op on macOS and Linux.
+    public func addToRecent(_ add: Bool) -> FileDialogOptions {
+        var copy = self
+        copy.addToRecent = add
         return copy
     }
 }
@@ -4441,6 +4902,9 @@ extension El {
 public enum ScreenEdge: String, Sendable, Equatable {
     case top
     case bottom
+    /// Vertical docks and side panels (`ScreenEdge::Left`, `ae992b12f`).
+    case left
+    case right
 }
 
 public enum OverlayPlacement: Sendable, Equatable {
@@ -4448,6 +4912,10 @@ public enum OverlayPlacement: Sendable, Equatable {
     case edgeAligned(ScreenEdge, margin: Float, align: OverlayAlign, inset: Float)
     case rect(MotionRect)
     case fullDisplay
+    /// Anchored to the pointer's display-local logical position shifted by `offset` and clamped
+    /// inside the display (work area on Windows); centers when no pointer is known
+    /// (`OverlayPlacement::AtPointer`, `68ec9b5e6`).
+    case atPointer(offset: Vec2)
 
     public static func edge(
         _ edge: ScreenEdge,
@@ -4687,6 +5155,12 @@ public struct OverlayOptions: Sendable, Equatable {
     public var renderer: RendererKind = .gpu
     public var maxNativeMaterials: Int = 4
     public var revealFps: Float? = nil
+    /// Wayland layer-shell layer, exclusive zone, and edge span (`WaylandLayerConfig`, `ae992b12f`).
+    public var waylandLayer = WaylandLayerConfig()
+    /// Outside-press catcher namespace from `ConfiguredOverlay.outside` (`1c21eea40`).
+    public var outsideNamespace: String? = nil
+    /// Latest `OverlayHandle.setOutside` area, retained across hide/show (`1c21eea40`).
+    public var outsideArea: OutsideArea? = nil
 
     public init(
         placement: OverlayPlacement,
@@ -4835,6 +5309,10 @@ public struct ConfiguredOverlay<State> {
     public var onCreated: ((OverlayCreated) -> Void)?
     var compositorValue: AnyCompositor<State>?
     public var setup: ((inout State, Waker) -> Void)?
+    /// Layer-shell outside-press callback from `outside(_:onPress:)` (`1c21eea40`).
+    public var onOutsidePress: ((inout State, PointerButton, inout Tx) -> Void)?
+    /// Wayland surface role (`918f497da` `OverlayOptions::wayland`), default `.layer`.
+    public var waylandSurface: WaylandSurface = .layer
 
     public init(spec: OverlaySpec<State>, options: OverlayOptions? = nil) {
         self.spec = spec
@@ -5042,6 +5520,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private let onCreatedHandler: ((OverlayCreated) -> Void)?
     private var didRunSetup: Bool = false
     private let setupHandler: ((inout State, Waker) -> Void)?
+    private let outsidePressHandler: ((inout State, PointerButton, inout Tx) -> Void)?
 
     #if os(Linux) || os(Windows)
     private let desktopID = UUID()
@@ -5094,6 +5573,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         self.materialsHandler = configured.onMaterials
         self.onCreatedHandler = configured.onCreated
         self.setupHandler = configured.setup
+        self.outsidePressHandler = configured.onOutsidePress
 
         let prefs = SystemPreferences.current()
         let dark = prefs.darkMode ?? true
@@ -6206,6 +6686,38 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         lock.unlock()
         #if os(macOS)
         enqueueMacWake(draw: false)
+        #endif
+    }
+
+    /// Runs the `outside` callback for a caught outside press; hides when it requests `Shell.close`
+    /// (`OverlayCore::deliver_outside_press`, `1c21eea40`). Returns whether a callback ran.
+    @discardableResult
+    public func deliverOutsidePress(_ button: PointerButton) -> Bool {
+        lock.lock()
+        guard let outsidePressHandler else { lock.unlock(); return false }
+        var s = runtime.state
+        var tx = Tx()
+        outsidePressHandler(&s, button, &tx)
+        runtime.state = s
+        runtime.markNeedsCommit(settle: tx.settleRequested)
+        isDirty = true
+        lock.unlock()
+        if tx.shellRequest == .close { hide() }
+        #if os(macOS)
+        enqueueMacWake(draw: false)
+        #endif
+        return true
+    }
+
+    /// Mutates layer-shell `options` under the handle lock and reconfigures the native host
+    /// (`set_wayland_layer` / `set_exclusive_zone` / `set_span_edge` / `set_outside`, `ae992b12f`).
+    func updateLayerShellOptions(_ body: (inout OverlayOptions) -> Void) {
+        lock.lock()
+        body(&options)
+        isDirty = true
+        lock.unlock()
+        #if os(Linux)
+        sendDesktop(.configure)
         #endif
     }
 
