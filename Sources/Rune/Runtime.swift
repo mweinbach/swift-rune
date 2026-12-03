@@ -6707,6 +6707,9 @@ public final class Runtime<State> {
                 prevMountedIds: prevMountedIds,
                 cut: commitCut,
                 instant: commitCut || commitKind.snaps,
+                // Upstream 0fe180b4b: an unprompted commit snaps layout but still fades appended words.
+                snapped: commitCut || (commitKind.snaps && commitKind != .unprompted),
+                unprompted: commitKind == .unprompted,
                 reducedMotion: reducedMotion
             )
             if wordRevealStore.hasActiveFades(timeScaleOf: { scene.store.nodeTimeScale($0) }) {

@@ -123,9 +123,13 @@ internal enum WordRevealPhase: Equatable, Sendable {
     mutating func step(_ event: WordRevealEvent) -> [WordRevealEffect] {
         switch event {
         case let .tick(now):
-            if case let .fading(shown, words, fade) = self,
-               words.allSatisfy({ now - $0.startTime >= Double(fade) }) {
-                self = .idle(shown: shown)
+            // Drop the words that have finished: their alpha is 1 whatever their entry says,
+            // so `alpha` reads 1 for every byte before the first still-fading word. Only once
+            // every word has shown does the phase go back to `idle`: the front of the list
+            // leaving alone would move `shown` backwards.
+            if case .fading(let shown, var words, let fade) = self {
+                Self.pruneFinished(&words, now: now, fade: fade)
+                self = words.isEmpty ? .idle(shown: shown) : .fading(shown: shown, words: words, fade: fade)
             }
             return []
         case let .shift(delta):
@@ -158,15 +162,19 @@ internal enum WordRevealPhase: Equatable, Sendable {
     ) -> [WordRevealEffect] {
         var words: [(startByte: UInt32, startTime: Double)]
         let from: Int
+        let effectiveFade: Float = (reducedMotion && fade > 0) ? 0.15 : fade
+        // The fade the kept words were given (which may differ from this commit's).
+        var wasFade = effectiveFade
         switch arrival {
         case .kept:
             switch self {
             case let .idle(shown):
                 words = []
                 from = shown
-            case let .fading(shown, existing, _):
+            case let .fading(shown, existing, was):
                 words = existing
                 from = shown
+                wasFade = was
             }
         case .entering:
             words = []
@@ -175,10 +183,13 @@ internal enum WordRevealPhase: Equatable, Sendable {
             words = []
             from = content.utf8.count
         }
+        // Finished words are fully shown whatever the list says, so dropping them (under the
+        // longer of the two fades, which is opaque under both) bounds the list to the words
+        // still fading and leaves every byte's alpha where it was (upstream 0fe180b4b).
+        Self.pruneFinished(&words, now: now, fade: max(wasFade, effectiveFade))
 
         var effects: [WordRevealEffect] = []
         let contentLen = content.utf8.count
-        let effectiveFade: Float = (reducedMotion && fade > 0) ? 0.15 : fade
         if contentLen > from && effectiveFade > 0 {
             let starts = Self.wordStarts(in: content, fromUTF8Byte: from)
             let own = words.last.map { max($0.startTime, now) } ?? now
@@ -210,11 +221,28 @@ internal enum WordRevealPhase: Equatable, Sendable {
         return effects
     }
 
-    private static func wordStarts(in string: String, fromUTF8Byte from: Int) -> [UInt32] {
+    /// Drops the leading words that have finished fading at `now` (`prune_finished`). Their
+    /// alpha is already 1, so removing them changes no byte's alpha.
+    internal static func pruneFinished(_ words: inout [(startByte: UInt32, startTime: Double)], now: Double, fade: Float) {
+        var done = 0
+        if fade <= 0 {
+            while done < words.count && now >= words[done].startTime { done += 1 }
+        } else {
+            while done < words.count && now - words[done].startTime >= Double(fade) { done += 1 }
+        }
+        if done > 0 {
+            words.removeFirst(done)
+        }
+    }
+
+    internal static func wordStarts(in string: String, fromUTF8Byte from: Int) -> [UInt32] {
         guard from < string.utf8.count else { return [] }
         let startIdx = string.utf8.index(string.startIndex, offsetBy: from)
         var out: [UInt32] = []
-        var prevSpace = true
+        // The character just before `from` says whether a new word can start there: an SSE
+        // chunk that splits a word (`"hel"` then `"lo"`) continues the word already fading
+        // rather than restarting its fade mid-word (upstream 0fe180b4b).
+        var prevSpace = string.unicodeScalars[..<startIdx].last.map { $0.properties.isWhitespace } ?? true
         var byteOffset = from
         for scalar in string[startIdx...].unicodeScalars {
             let isSpace = scalar.properties.isWhitespace
@@ -347,6 +375,8 @@ internal struct WordRevealStore: Sendable {
         prevMountedIds: Dictionary<NodeId, Int>.Keys,
         cut: Bool,
         instant: Bool,
+        snapped: Bool,
+        unprompted: Bool = false,
         reducedMotion: Bool
     ) {
         if cut {
@@ -375,11 +405,16 @@ internal struct WordRevealStore: Sendable {
                 return idx.samePosition(in: entry.text) != nil
             }()
             let arrival: WordRevealArrival
-            if cut || instant || utf8Len < prevShown || !validBoundary {
+            // `snapped`: this commit snaps its own changes (`Tx.instant`, `Tx.settle`), so a live
+            // text's rewrite shows whole. An unprompted commit snaps layout but still fades
+            // appended words (upstream 0fe180b4b `commit_reveal(snapped)`).
+            if cut || snapped || utf8Len < prevShown || !validBoundary {
                 arrival = .replaced
             } else if prevPhase != nil {
                 arrival = .kept
-            } else if !wasMounted {
+            } else if !wasMounted && !unprompted {
+                // `mounted_late`: a text entering on a commit some input caused fades in from
+                // none; one an unprompted commit brought lands whole (`commit_reveal`).
                 arrival = .entering
             } else {
                 arrival = .landed
