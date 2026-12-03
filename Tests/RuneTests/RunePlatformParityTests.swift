@@ -39,7 +39,7 @@ struct RunePlatformParityTests {
                 return [.release, .leave]
             case .cancel where self.id != nil:
                 self.id = nil
-                return [.leave, .release]
+                return [.cancel]
             case .gone:
                 self.id = nil
                 return []
@@ -77,7 +77,7 @@ struct RunePlatformParityTests {
                 for eff in got {
                     switch eff {
                     case .press: presses += 1
-                    case .release: releases += 1
+                    case .release, .cancel: releases += 1
                     case .move, .leave: break
                     }
                 }
