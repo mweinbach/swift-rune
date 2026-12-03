@@ -539,6 +539,7 @@ extension El {
         dst.hoverPassesBelow = src.hoverPassesBelow
         dst.wheelDismissBelow = src.wheelDismissBelow
         dst.touchDragHorizontal = src.touchDragHorizontal
+        dst.claimsDragAxis = src.claimsDragAxis
         dst.caretBrowsing = src.caretBrowsing
         dst.modalWheelOutside = src.modalWheelOutside
         dst.modalSecondaryRepost = src.modalSecondaryRepost

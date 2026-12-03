@@ -184,7 +184,7 @@ extension Runtime {
     /// Cancels an active pointer drag without firing press, emitting `DragPhase.up` with `isCancelled = true`
     /// and `onDragEnd(..., cancelled: true)` (`pointer.rs:122`).
     @discardableResult
-    internal func cancelActiveDrag(at point: Vec2? = nil, time now: Double) -> Bool {
+    internal func cancelActiveDrag(at point: Vec2? = nil, time now: Double, escaped: Bool = false) -> Bool {
         guard let drag = activeDrag else {
             guard selectionState.isDraggingSelection || selectionState.edgeScroll.isRunning else {
                 return false
@@ -239,6 +239,7 @@ extension Runtime {
                     mods: .none,
                     phase: .up,
                     isCancelled: true,
+                    isEscaped: escaped,
                     screen: screenPixels(at: pt),
                     direction: node.flow == .rtl ? .rtl : .ltr
                 )

@@ -1113,6 +1113,8 @@ public final class Runtime<State> {
     private var lastClickPos: Vec2 = Vec2(-10000, -10000)
     internal var clickCount: Int = 0
     internal var activeDrag: DragSession? = nil
+    /// `El.claimsDragAxis` decision state for the held primary press (`Held::claim`, 3d05a2652).
+    internal var dragClaimPress = DragClaimPress()
     internal var primaryPointerHeld: Bool = false
     internal var secondaryPointerHeld: Bool = false
     internal var hasActivePointerDrag: Bool { activeDrag != nil || armedDragOut != nil }
@@ -13962,6 +13964,8 @@ public final class Runtime<State> {
         if checkArmedDragOutMove(to: pos, at: now) {
             return
         }
+        // An `El.claimsDragAxis` ancestor may take the press over (`cursor.rs`, 3d05a2652).
+        if moved { tryClaimMouseDrag(to: pos, at: now) }
 
         if handleSelectablePointerMove(to: pos, mods: mods, at: now) {
             return
@@ -14253,6 +14257,7 @@ public final class Runtime<State> {
         // last position before targeting the new press (`13c24067e`).
         if button == .primary {
             pressDownEndPriorPrimaryPress(at: now, mouse: mouse)
+            dragClaimPress.begin(at: pos)
         }
         if button != .secondary {
             primaryPointerHeld = true
@@ -15007,7 +15012,8 @@ public final class Runtime<State> {
             }
             return
         }
-        let releasedPath = pressedPath
+        // A press an `El.claimsDragAxis` ancestor took over clicks nothing (3d05a2652).
+        let releasedPath = dragClaimPress.release() ? nil : pressedPath
         let alreadyActivated = releasedPath != nil && activatedOnPointerDown
         let touchTap = releasedPath != nil && pressedByTouch
         activatedOnPointerDown = false
@@ -15350,7 +15356,8 @@ public final class Runtime<State> {
         defer {
             activeByKeys = prevByKeys
         }
-        if case .key(let code, _, true, _) = event, code == .escape, cancelActiveDrag(at: nil, time: now) {
+        // Escape cancels a held drag (marked `Drag.escaped`), or releases pointer lock (eab1bc147).
+        if case .key(let code, _, true, _) = event, code == .escape, escapeDrag(at: now) || releasePointerLock(at: now) {
             return true
         }
 
@@ -15490,10 +15497,8 @@ public final class Runtime<State> {
         defer { sync2921.activeKeyDirection = prevKeyDir }
         dismissHelp(at: now)
         // 1. Escape releases pointer lock or cancels an in-progress drag (`DragPhase.up`, `isCancelled = true`)
-        if ev.key == .escape, releasePointerLock(at: now) {
-            return true
-        }
-        if ev.key == .escape, cancelActiveDrag(at: nil, time: now) {
+        // Escape cancels a held drag first (marked `Drag.escaped`, eab1bc147), or releases pointer lock.
+        if ev.key == .escape, escapeDrag(at: now) || releasePointerLock(at: now) {
             return true
         }
         if !isRepeat {

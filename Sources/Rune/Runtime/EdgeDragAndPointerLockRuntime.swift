@@ -153,10 +153,27 @@ extension Runtime {
     }
 
     internal func cancelActiveEdgeDrag(at now: Double) {
-        guard let cap = sync2921.activeEdgeDrag else { return }
+        _ = cancelActiveEdgeDrag(at: now, escaped: false)
+    }
+
+    /// Cancels the active edge drag, marking its cancelled `.up` escaped when Escape triggered it
+    /// (`edge_drag.rs::cancel_edge_drag_with`, eab1bc147). False when no started edge drag is held.
+    @discardableResult
+    internal func cancelActiveEdgeDrag(at now: Double, escaped: Bool) -> Bool {
+        guard let cap = sync2921.activeEdgeDrag else { return false }
         sync2921.activeEdgeDrag = nil
-        guard cap.started else { return }
-        deliverEdgeDrag(cap, phase: .up, windowPos: cap.lastWindow, delta: .zero, cancelled: true, at: now)
+        guard cap.started else { return false }
+        deliverEdgeDrag(cap, phase: .up, windowPos: cap.lastWindow, delta: .zero, cancelled: true, escaped: escaped, at: now)
+        return true
+    }
+
+    /// `cancel_drag` triggered by Escape (`pointer/drag.rs::escape_drag`, eab1bc147): cancels a held
+    /// edge drag, else a held pointer/touch drag or text-selection drag, marking the queued cancelled
+    /// `.up` with `Drag.escaped()` as well as `Drag.cancelled()`. False when no drag is held.
+    @discardableResult
+    internal func escapeDrag(at now: Double) -> Bool {
+        if cancelActiveEdgeDrag(at: now, escaped: true) { return true }
+        return cancelActiveDrag(at: nil, time: now, escaped: true)
     }
 
     private func deliverEdgeDrag(
@@ -165,6 +182,7 @@ extension Runtime {
         windowPos: Vec2,
         delta: Vec2,
         cancelled: Bool,
+        escaped: Bool = false,
         at now: Double
     ) {
         let local = Vec2(
@@ -181,6 +199,7 @@ extension Runtime {
             mods: cap.mods,
             phase: phase,
             isCancelled: cancelled,
+            isEscaped: escaped,
             edge: cap.edge,
             direction: cap.direction
         )

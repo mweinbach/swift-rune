@@ -300,6 +300,14 @@ extension Runtime {
                     applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
                     finger.mode = .cancelled
                 }
+            } else if let claimer = touchDragClaim(
+                horizontal: horizontal,
+                sameAxisScroll: horizontal ? scrollNodeAt(origin, horizontal: true).map { flatNodes[$0].nodeId } : pendingScroll
+            ) {
+                // An `El.claimsDragAxis` ancestor takes the finger along its axis (`touch_machine.rs`, 3d05a2652).
+                applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: pendingScroll, velocity: 0)), at: time)
+                claimPressDrag(nodeIndex: claimer, horizontal: horizontal, at: time)
+                finger.mode = .drag
             } else {
                 let across: (NodeId, Double)? = horizontal
                     ? scrollNodeAt(origin, horizontal: true).map { idx in
