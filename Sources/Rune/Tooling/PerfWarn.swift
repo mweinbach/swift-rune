@@ -524,23 +524,16 @@ public enum PerfLaunch {
         )
     }
 
-    /// How long this process has been running according to the OS (`perf_warn::launch::process_age`).
+    /// How long this process has run, from the system's record of its start: with marks, what
+    /// places a launch's steps from the process's start, the time before `main` included. In a
+    /// browser, how long the page has existed, from the start of its navigation: the time spent
+    /// fetching and compiling the module included (`perf_warn::launch::process_age`,
+    /// `edb36c63f`; Linux to a fraction of a millisecond, `d47072718`). See `ProcessAge.swift`.
     public static func processAge() -> TimeInterval? {
-        #if os(macOS)
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.size
-        let rc = mib.withUnsafeMutableBufferPointer { buf in
-            sysctl(buf.baseAddress, u_int(buf.count), &info, &size, nil, 0)
-        }
-        guard rc == 0 else { return nil }
-        let startTv = info.kp_proc.p_starttime
-        var nowTv = timeval()
-        guard gettimeofday(&nowTv, nil) == 0 else { return nil }
-        let elapsed = Double(nowTv.tv_sec - startTv.tv_sec) + Double(nowTv.tv_usec - startTv.tv_usec) / 1_000_000.0
-        return max(0.0, elapsed)
+        #if arch(wasm32)
+        return pageAge(performanceNowMs: pagePerformanceNow?())
         #else
-        return nil
+        return systemProcessAge()
         #endif
     }
 }
