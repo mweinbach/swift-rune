@@ -106,7 +106,7 @@ public final class OffscreenGPURenderer {
         guard !gpu.isLost else {
             throw OffscreenRenderError.unavailable("The provided GPU device was lost before rendering")
         }
-        metal = try MetalRenderer(device: gpu.device)
+        metal = try MetalRenderer(gpu: gpu)
         deviceKey = metal.deviceKey
         adapter = DisplayGpuAdapter(backend: .metal, device: gpu.device.name)
         adapter.reportIfRequested()
@@ -123,6 +123,12 @@ public final class OffscreenGPURenderer {
             if report { RuneStandardIO.error("Rune CPU: reference renderer selected\n") }
             return nil
         }
+        #if canImport(Metal)
+        // `App.withGpu`: a headless run renders on the app's device; a lost one fails the run.
+        if let gpu = HeadlessExternalGpu.current {
+            return try OffscreenGPURenderer(gpu: gpu, reportAdapter: args.requireGPU)
+        }
+        #endif
         do {
             return try OffscreenGPURenderer(reportAdapter: args.requireGPU)
         } catch OffscreenRenderError.unavailable(let reason) where !needsGPU {

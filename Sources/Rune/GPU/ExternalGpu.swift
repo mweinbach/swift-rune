@@ -210,4 +210,17 @@ extension App {
         return copy
     }
 }
+
+extension AppWindowSpec {
+    /// Renders this window on an app-owned `ExternalGpu`, like `App.withGpu`
+    /// (`WindowSpec::with_gpu`, `e698c68d8`).
+    public func withGpu(_ gpu: ExternalGpu) -> AppWindowSpec<State> {
+        var copy = self
+        copy.externalGpu = gpu
+        #if os(Windows) || os(Linux) || os(macOS)
+        copy.desktopBuilder?.externalGpuValue = gpu
+        #endif
+        return copy
+    }
+}
 #endif

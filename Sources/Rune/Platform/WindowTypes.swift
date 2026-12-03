@@ -1246,6 +1246,12 @@ internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     func present(_ frame: RenderFrame, drawable: CAMetalDrawable, renderer: MetalRenderer, runtimeObj: AnyObject,
                  dt: Float, started: Double, updateMs: Double, synchronized: Bool, committed: Bool,
                  target: Double?, refreshHz: Double?) -> Double?
+    /// The app-owned GPU this window renders on (`App.withGpu` / `AppWindowSpec.withGpu`, `e698c68d8`).
+    var externalGpu: ExternalGpu? { get }
+    /// Whether a `Tx.captureFrame*` waits for this window's next presented frame (`a06ef8f49`).
+    func hasPendingFrameCaptures(runtimeObj: AnyObject) -> Bool
+    /// Answers pending captures with `error` and releases the hosted queue (`frame_capture_cancel`).
+    func cancelCaptures(runtimeObj: AnyObject, error: CaptureError)
     #endif
 }
 
@@ -1421,7 +1427,8 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
                  target: Double?, refreshHz: Double?) -> Double? {
         let runtime = rt(runtimeObj)
         guard let count = renderer.present(frame: frame, drawable: drawable, compositor: spec.compositor, runtime: runtime,
-                                           dt: dt, updateMilliseconds: updateMs, synchronized: synchronized) else {
+                                           dt: dt, updateMilliseconds: updateMs, synchronized: synchronized,
+                                           hostsCaptures: true) else {
             reports?.skipped()
             return nil
         }
@@ -1431,6 +1438,16 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
                            committed: committed, runtime: runtime, compositor: spec.compositor, target: target,
                            refreshHz: refreshHz, submitted: submitted)
         return submitted
+    }
+
+    var externalGpu: ExternalGpu? { spec.externalGpu }
+
+    func hasPendingFrameCaptures(runtimeObj: AnyObject) -> Bool {
+        rt(runtimeObj).hasPendingFrameCaptures
+    }
+
+    func cancelCaptures(runtimeObj: AnyObject, error: CaptureError) {
+        FrameCaptureHosting.cancel(rt(runtimeObj), error)
     }
     #endif
 
