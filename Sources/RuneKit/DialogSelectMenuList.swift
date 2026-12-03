@@ -810,7 +810,13 @@ internal struct MenuLook: Sendable, Equatable {
 internal struct MenuStyleConfig: Sendable {
     var standard: Bool
     var look: MenuLook
+    /// Trailing 16 pt accessory columns every row in this menu reserves (`MenuStyle::trailing_slots`, `2be4ff582`).
+    var trailingSlots: UInt8 = 0
 }
+
+/// Width and height of each trailing accessory column (check indicator or submenu chevron)
+/// (`menu/item.rs::TRAILING_SLOT`, `2be4ff582`).
+internal let menuTrailingSlot: Float = 16.0
 
 /// Hover-delay coordinator shared across rows of one menu when any row has a controlled submenu.
 internal struct MenuRowHover<State> {
@@ -968,6 +974,12 @@ public struct MenuItem<State> {
         return copy
     }
 
+    /// Number of 16 pt trailing accessory columns this item occupies (check indicator and/or
+    /// submenu chevron) (`MenuItem::trailing_slots`, `2be4ff582`).
+    internal var trailingSlots: UInt8 {
+        (checkedState != nil ? 1 : 0) + (submenuData != nil ? 1 : 0)
+    }
+
     fileprivate func build(
         kit k: Kit,
         style: MenuStyleConfig,
@@ -979,6 +991,7 @@ public struct MenuItem<State> {
     ) -> El<State> {
         let standard = style.standard
         let look = style.look
+        let trailingSlots = style.trailingSlots
         let key = explicitKey ?? fallbackKey
         let a11yName = a11yLabelText ?? labelText
         let c = k.c
@@ -1062,9 +1075,11 @@ public struct MenuItem<State> {
             e = e.focusHighlight(hoverColor)
         }
 
+        let hasChecked = checkedState != nil
+        let hasSub = submenuData != nil
         e = e.child(content)
 
-        if shortcutText != nil || badgeText != nil || checkedState != nil || submenuData != nil {
+        if shortcutText != nil || badgeText != nil || hasChecked || hasSub || trailingSlots > 0 {
             e = e.child(spacer().a11yHidden())
         }
 
@@ -1090,7 +1105,9 @@ public struct MenuItem<State> {
             let mark: El<State> = Rune.icon(k.glyph.checkSmall, size: 14.0)
                 .color(standard ? stdIcon : c.iconBase)
                 .opacity(on ? 1.0 : 0.0)
-            e = e.child(el().key("indicator").size(16.0, 16.0).center().a11yHidden().child(mark))
+            e = e.child(el().key("indicator").size(menuTrailingSlot, menuTrailingSlot).center().a11yHidden().child(mark))
+        } else if trailingSlots >= 2 {
+            e = e.child(el().key("indicator-slot").size(menuTrailingSlot, menuTrailingSlot).a11yHidden())
         }
 
         let activeSubToggle: ((inout State, Bool) -> Void)? =
@@ -1112,13 +1129,12 @@ public struct MenuItem<State> {
         }
 
         if let (entries, isSubOpen) = submenuData {
-            e = e.child(
-                Rune.icon(k.glyph.caretRight, size: 16.0)
-                    .key("chevron")
-                    .a11yHidden()
-                    .mirrorInRtl(true)
-                    .color(standard ? stdIcon : c.textFaint)
-            )
+            let chevron: El<State> = Rune.icon(k.glyph.caretRight, size: menuTrailingSlot)
+                .key("chevron")
+                .a11yHidden()
+                .mirrorInRtl(true)
+                .color(standard ? stdIcon : c.textFaint)
+            e = e.child(el().size(menuTrailingSlot, menuTrailingSlot).center().child(chevron).a11yHidden())
             if isSubOpen {
                 let minW = overlayNonNeg(submenuMinWidthValue)
                 let subLabel = a11yName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : a11yName
@@ -1164,6 +1180,10 @@ public struct MenuItem<State> {
                 )
                 layer.append(contentsOf: deeper)
             }
+        } else if trailingSlots >= 2 {
+            e = e.child(el().key("chevron-slot").size(menuTrailingSlot, menuTrailingSlot).a11yHidden())
+        } else if trailingSlots == 1 && !hasChecked {
+            e = e.child(el().key("trailing-slot").size(menuTrailingSlot, menuTrailingSlot).a11yHidden())
         }
 
         e = k.disabledDim(e, disabled && !standard)
@@ -1460,7 +1480,14 @@ public struct Menu<State> {
             }
         }
 
-        let styleConfig = MenuStyleConfig(standard: isStandard, look: look)
+        // Reserve a trailing 16 pt accessory column on every row whenever any item in this
+        // menu has a check indicator or submenu chevron, so shortcuts end on one vertical edge
+        // across plain, checkable and submenu rows (two columns if any single item has both).
+        let trailingSlots: UInt8 = entries.compactMap { entry -> UInt8? in
+            if case .item(let item) = entry { return item.trailingSlots }
+            return nil
+        }.max() ?? 0
+        let styleConfig = MenuStyleConfig(standard: isStandard, look: look, trailingSlots: trailingSlots)
         var list: El<State> = col().key("rows").itemsStretch().p(pad)
         for (i, entry) in entries.enumerated() {
             switch entry {
