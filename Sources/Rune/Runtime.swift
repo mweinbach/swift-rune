@@ -16676,6 +16676,7 @@ public final class Runtime<State> {
         if let (sans, mono) = tx.runtimeActions["fontFamilies"] as? (String, String) {
             setFontFamilies(sans, mono)
         }
+        applyTxScriptFallbacks(tx)
         var blurDroppedFocus = false
         if tx.blurFocusRequested {
             blurDroppedFocus = (focusedPath != nil || focusedKey != nil)

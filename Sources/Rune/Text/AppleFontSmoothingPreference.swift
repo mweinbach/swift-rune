@@ -62,6 +62,7 @@ public enum AppleFontSmoothingPreference {
     /// Off macOS (or when unset), returns `defaultLevel` (`2`).
     public static func currentLevel() -> Int {
         #if os(macOS)
+        queryLatch.withLock { $0 = true }
         let key = "AppleFontSmoothing" as CFString
         let value = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication)
         return parseLevel(value)
@@ -75,8 +76,15 @@ public enum AppleFontSmoothingPreference {
         level(from: value) != 0
     }
 
-    /// `AppleFontSmoothing` read once (`OnceLock`); true off macOS.
-    public static let smoothingAllowedByUser: Bool = {
+    /// `AppleFontSmoothing` read once (`OnceLock`); true off macOS. Reading it marks the
+    /// preference queried (`USER_SMOOTHING_QUERIED`, upstream e1394b86f).
+    public static var smoothingAllowedByUser: Bool {
+        queryLatch.withLock { $0 = true }
+        return allowedOnce
+    }
+
+    /// The process-wide `OnceLock<bool>` behind `smoothingAllowedByUser`.
+    private static let allowedOnce: Bool = {
         #if os(macOS)
         let key = "AppleFontSmoothing" as CFString
         guard let value = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication) else {
@@ -87,9 +95,42 @@ public enum AppleFontSmoothingPreference {
         return true
         #endif
     }()
+
+    private static let queryLatch = QueryLatch()
+
+    /// Whether the host macOS `AppleFontSmoothing` preference has been queried in this process
+    /// (`coretext_match::user_font_smoothing_queried`, upstream e1394b86f). Lets tests verify that
+    /// `TextSystem` construction and non-`.on` modes never trigger a `CFPreferences` lookup (which
+    /// makes CoreFoundation resolve the main bundle and scan the executable's directory).
+    public static var userFontSmoothingQueried: Bool {
+        queryLatch.withLock { $0 }
+    }
+
+    /// `smoothingAllowedByUser` if already queried in this process, without triggering a
+    /// `CFPreferences` lookup otherwise (`coretext_match::cached_smoothing_allowed_by_user`).
+    public static var cachedSmoothingAllowedByUser: Bool? {
+        guard userFontSmoothingQueried else { return nil }
+        return allowedOnce
+    }
+
+    private final class QueryLatch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var queried = false
+        func withLock<R>(_ body: (inout Bool) -> R) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&queried)
+        }
+    }
 }
 
 extension FontSmoothing {
+    /// Whether this mode's pipeline depends on the host `AppleFontSmoothing` preference: only
+    /// `.on` (and `.systemDefault` resolving to it) does (upstream e1394b86f).
+    public var honoursUserSmoothing: Bool {
+        ((self == .systemDefault) ? Self.classic : self) == .on
+    }
+
     /// `FontSmoothing::pipeline` with the user's preference given: `.on` draws as `.off` when the
     /// user turned smoothing off (`AppleFontSmoothing` 0); otherwise every stage for smoothed modes
     /// and all but the dilation for the rest.
@@ -99,5 +140,24 @@ extension FontSmoothing {
             return .unsmoothed
         }
         return isEnabled ? .smoothed : .unsmoothed
+    }
+}
+
+/// How a `TextSystem` holds its CoreGraphics pipeline (`macos::smoothing::PipelineState`,
+/// upstream e1394b86f): resolved, or deferred until first observation. Deferring `.on` while
+/// `respectUserFontSmoothing` is true keeps `TextSystem` construction, headless runtimes and
+/// layout-only tests from calling `CFPreferencesCopyAppValue`.
+internal enum ApplePipelineState: Equatable, Sendable {
+    /// `FontSmoothing.on` honouring macOS `AppleFontSmoothing`, not yet queried.
+    case deferred
+    /// Concrete pipeline (any other mode, `respectUserFontSmoothing == false`, or after first resolution).
+    case resolved(ApplePipeline)
+
+    /// `PipelineState::from_mode`.
+    static func fromMode(_ mode: FontSmoothing, respectUserSmoothing: Bool) -> ApplePipelineState {
+        if respectUserSmoothing && mode.honoursUserSmoothing {
+            return .deferred
+        }
+        return .resolved(mode.pipeline(smoothingAllowedByUser: true))
     }
 }

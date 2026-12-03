@@ -570,6 +570,15 @@ internal enum ElDisplayResolver {
             }
             style.noWrapRanges = TextNoWrap.sanitize(mapped, in: displayedText)
         }
+        // Per-span font family / OpenType features follow the displayed text (upstream `2bc25b066`).
+        if isHiddenSecure {
+            style.spanStyles = []
+        } else if !style.spanStyles.isEmpty, let map = caseMap {
+            style.spanStyles = SpanStyle.sanitize(style.spanStyles.compactMap { s in
+                let r = map.displayedRange(forSourceUTF8Range: s.range)
+                return r.isEmpty ? nil : s.withRange(r.lowerBound, r.upperBound)
+            }, in: displayedText)
+        }
 
         let resolvedRings: [(range: Range<Int>, color: Color, width: Float)] = isHiddenSecure ? [] : el.spanRingsSpec.compactMap { entry in
             let r = caseMap?.displayedRange(forSourceUTF8Range: entry.range) ?? entry.range
