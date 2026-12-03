@@ -107,6 +107,9 @@ internal enum PlaygroundListNavResult {
 // MARK: - Live Playground Runtime State (`crates/rune/src/playground/live.rs`)
 
 public final class PlaygroundLive<State> {
+    /// `sceneHover`/`sceneFocus` the shown story recorded, for the runtime to apply
+    /// (`LiveCore::pending_scene_setup`, `da870c76f`).
+    internal var pendingSceneSetup: SceneSetup? = nil
     internal var scenes: [PlaygroundSceneItem<State>] = []
     internal var pages: [PlaygroundPageItem<State>] = []
     internal var triggersByStory: [(storyIndex: Int, key: Character, label: String, action: (inout State, inout Play<State>) -> Void)] = []
@@ -936,19 +939,24 @@ public final class PlaygroundLive<State> {
             reveal(selected)
         }
         generation &+= 1
+        pendingSceneSetup = nil
 
         if selected < scenes.count {
-            var stageState = withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
-                var s = freshTransform?(appState) ?? makeState()
-                var initTx = Tx()
-                scenes[selected].apply(&s, &initTx)
-                let vs = variantsByStory.filter { $0.storyIndex == selected }
-                let vIdx = variantIndices.indices.contains(selected) ? variantIndices[selected] : 0
-                if vs.indices.contains(vIdx) {
-                    vs[vIdx].apply(&s, &initTx)
+            let (sceneState, sceneSetup) = withSceneSetup {
+                withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
+                    var s = freshTransform?(appState) ?? makeState()
+                    var initTx = Tx()
+                    scenes[selected].apply(&s, &initTx)
+                    let vs = variantsByStory.filter { $0.storyIndex == selected }
+                    let vIdx = variantIndices.indices.contains(selected) ? variantIndices[selected] : 0
+                    if vs.indices.contains(vIdx) {
+                        vs[vIdx].apply(&s, &initTx)
+                    }
+                    return s
                 }
-                return s
             }
+            var stageState = sceneState
+            if !sceneSetup.isEmpty { pendingSceneSetup = sceneSetup }
             let staged = PlaygroundStaged<State>()
             staged.now = now
             staged.needsImmediatePoll = (appFreshPoll != nil)
@@ -981,13 +989,17 @@ public final class PlaygroundLive<State> {
             let box: AnyObject
             let staged: AnyObject
             if needFresh {
-                box = withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> AnyObject in
-                    let b = own.makeInitialBox(fromReal: appState)
-                    var initTx = Tx()
-                    let vIdx = variantIndices.indices.contains(selected) ? variantIndices[selected] : 0
-                    _ = own.applyVariant(index: vIdx, box: b, tx: &initTx)
-                    return b
+                let (made, ownSetup) = withSceneSetup {
+                    withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> AnyObject in
+                        let b = own.makeInitialBox(fromReal: appState)
+                        var initTx = Tx()
+                        let vIdx = variantIndices.indices.contains(selected) ? variantIndices[selected] : 0
+                        _ = own.applyVariant(index: vIdx, box: b, tx: &initTx)
+                        return b
+                    }
                 }
+                box = made
+                if !ownSetup.isEmpty { pendingSceneSetup = ownSetup }
                 staged = own.makeStaged()
                 if let sched = staged as? AnyPlaygroundStaged, sched.nextDue(after: now) != nil {
                     tx.wakeAfter(0.0)
@@ -1010,16 +1022,20 @@ public final class PlaygroundLive<State> {
                 }
             }
         case .legacy(let legacy):
-            var stageState = withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
-                var s = legacy.makeState?() ?? freshTransform?(appState) ?? makeState()
-                var initTx = Tx()
-                let vs = variantsByStory.filter { $0.storyIndex == selected }
-                let vIdx = variantIndices.indices.contains(selected) ? variantIndices[selected] : 0
-                if vs.indices.contains(vIdx) {
-                    vs[vIdx].apply(&s, &initTx)
+            let (legacyState, legacySetup) = withSceneSetup {
+                withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
+                    var s = legacy.makeState?() ?? freshTransform?(appState) ?? makeState()
+                    var initTx = Tx()
+                    let vs = variantsByStory.filter { $0.storyIndex == selected }
+                    let vIdx = variantIndices.indices.contains(selected) ? variantIndices[selected] : 0
+                    if vs.indices.contains(vIdx) {
+                        vs[vIdx].apply(&s, &initTx)
+                    }
+                    return s
                 }
-                return s
             }
+            var stageState = legacyState
+            if !legacySetup.isEmpty { pendingSceneSetup = legacySetup }
             let staged = PlaygroundStaged<State>()
             staged.now = now
             staged.needsImmediatePoll = (appFreshPoll != nil)

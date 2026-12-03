@@ -201,12 +201,14 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         let waker = Waker { wake.notify() }
         var initTx = Tx()
         let appSpec = spec.appSpec
-        let initial = withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
-            var s = appSpec.makeState()
-            if let name = own.sceneName, let apply = appSpec.scenes[name] {
-                apply(&s, &initTx)
+        let (initial, sceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) { () -> State in
+                var s = appSpec.makeState()
+                if let name = own.sceneName, let apply = appSpec.scenes[name] {
+                    apply(&s, &initTx)
+                }
+                return s
             }
-            return s
         }
         let rt = Runtime<State>(
             state: initial,
@@ -235,15 +237,19 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         if let onReopen = spec.onReopen { rt.onReopen = onReopen }
         if let onOpenUrl = spec.onOpenUrl { rt.onOpenUrl = onOpenUrl }
         rt.windowResting = true
+        rt.mergeSceneSetup(sceneSetup)
         self.runtime = rt
         if let appShared = spec.appShared {
             AppMenuBridge.attach(spec.menuItems, to: appShared, headless: true)
             shortcutGuard = ShortcutGuard.attach(shared: appShared, wake: waker, headless: true)
             appShared.setWaker(waker)
         }
-        withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-            appSpec.setup?(waker)
+        let ((), setupSceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
+                appSpec.setup?(waker)
+            }
         }
+        rt.mergeSceneSetup(setupSceneSetup)
         self.limits = spec.options.sizeLimits(appMin: appSpec.minSize.map { ($0.x, $0.y) })
         if rt.fitHeight {
             let fitted = WindowFrame.clampSize((size.x, rt.contentHeight()), min: limits.0, max: limits.1)
@@ -595,6 +601,8 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
             runtime.setViewport(Vec2(max(1.0, resizeFrom.x + dw), max(1.0, resizeFrom.y + dh)), pixelScale: scale)
         case .windowFocus(let focused):
             runtime.windowFocused = focused
+        case let .focusKey(key, ring):
+            runtime.scriptFocusKey(key, ring: ring, at: now)
         case .dragFiles(let urls):
             runtime.dragFiles(urls, at: p, at: now)
         case .dropFiles(let urls):

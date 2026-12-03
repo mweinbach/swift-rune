@@ -925,6 +925,17 @@ extension DesktopWindow: DesktopHandleHost {
     fileprivate func attachHostHandle(_ handle: WindowHandle) { hostHandle = handle }
 }
 
+/// A desktop window `--script` `focus_key` can focus (`Kind::FocusKey`, `da870c76f`).
+private protocol DesktopFocusKeyTarget: AnyObject {
+    func scriptFocusKey(_ key: String, ring: Bool)
+}
+
+extension DesktopWindow: DesktopFocusKeyTarget {
+    fileprivate func scriptFocusKey(_ key: String, ring: Bool) {
+        runtime.scriptFocusKey(key, ring: ring)
+    }
+}
+
 private final class DesktopWakeFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
@@ -2023,6 +2034,11 @@ public final class VirtualDesk {
             case .keyDown(let ev), .keyRepeat(let ev):
                 if let k = desk.focus.focusedIndex {
                     desk.members[k].input(.keyDown(ev), at: (0, 0))
+                }
+            case let .focusKey(key, ring):
+                // While another app is active, as after a click on the backdrop, keys go to it (`da870c76f`).
+                if let k = desk.focus.focusedIndex, let target = desk.members[k] as? any DesktopFocusKeyTarget {
+                    target.scriptFocusKey(key, ring: ring)
                 }
             case .keyUp, .physical, .physicalKey, .shortcut, .paste, .ime,
                  .resize, .resizeDelta, .mark, .openUrl, .popupPick, .awaitKey, .selectWindow:

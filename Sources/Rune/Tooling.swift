@@ -818,6 +818,9 @@ public struct ScriptStep: Sendable, Equatable {
         /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
         /// script window to the open window keyed `KEY` (`Kind::SelectWindow`, `d4cf8549d`).
         case selectWindow(String)
+        /// `{"focus_key": "KEY", "ring": true}`: focus the element keyed `KEY` (as `Tx.focus`), showing
+        /// its focus ring when `ring` (default `true`) (`Kind::FocusKey`, `da870c76f`).
+        case focusKey(key: String, ring: Bool)
 
         var usesCurrentPointer: Bool {
             switch self {
@@ -1206,6 +1209,26 @@ public enum HeadlessRunner {
             }
             if let focused = e["focus"] as? Bool {
                 out.append(ScriptStep(t: t, position: .relative(0, 0), action: .windowFocus(focused)))
+                continue
+            }
+            // `script.rs` (`da870c76f`): keyed focus without Tab-press counts.
+            if let rawKey = e["focus_key"], !(rawKey is NSNull) {
+                guard let key = rawKey as? String, !key.isEmpty else {
+                    throw ToolingError.invalidArgument("a script event's \"focus_key\" must be a non-empty element key string")
+                }
+                let ring: Bool
+                if let rawRing = e["ring"], !(rawRing is NSNull) {
+                    guard isJSONBool(rawRing), let value = rawRing as? Bool else {
+                        throw ToolingError.invalidArgument("a script event's \"ring\" must be a boolean")
+                    }
+                    ring = value
+                } else {
+                    ring = true
+                }
+                if let waitS = try parseWaitSeconds(from: e["wait_s"]) {
+                    out.append(ScriptStep(t: t, position: .relative(0, 0), action: .awaitKey(key: key, waitS: waitS)))
+                }
+                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .focusKey(key: key, ring: ring)))
                 continue
             }
             if let shortcutStr = e["shortcut"] as? String, let chord = Chord(parsing: shortcutStr) {
@@ -2248,12 +2271,16 @@ public enum HeadlessRunner {
         HeadlessRun.publish(initialPublishedRun)
 
         var initTx = Tx()
-        let initialState = withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-            var s = spec.makeState()
-            if let sceneName = args.sceneName, let applyScene = spec.scenes[sceneName] {
-                applyScene(&s, &initTx)
+        // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` recorded by the scene or the
+        // initial state apply after the first layout.
+        let (initialState, sceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
+                var s = spec.makeState()
+                if let sceneName = args.sceneName, let applyScene = spec.scenes[sceneName] {
+                    applyScene(&s, &initTx)
+                }
+                return s
             }
-            return s
         }
 
         let wakeSignal = HeadlessWakeSignal()
@@ -2297,9 +2324,13 @@ public enum HeadlessRunner {
             shortcutGuard = ShortcutGuard.attach(shared: appShared, wake: waker, headless: true)
         }
         appShared?.setWaker(waker)
-        withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-            spec.setup?(waker)
+        runtime.mergeSceneSetup(sceneSetup)
+        let ((), setupSceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
+                spec.setup?(waker)
+            }
         }
+        runtime.mergeSceneSetup(setupSceneSetup)
         shortcutGuard?.drain()
         if let appShared {
             _ = if let shortcutGuard {
@@ -2957,6 +2988,8 @@ public enum HeadlessRunner {
                         if key != windowKey {
                             throw ToolingError.invalidArgument("script: no open window with key \"\(key)\"")
                         }
+                    case let .focusKey(key, ring):
+                        runtime.scriptFocusKey(key, ring: ring, at: animNow)
                     }
                 }
 
@@ -3527,6 +3560,7 @@ public enum HeadlessRunner {
         case .fileDialogFiles(let urls): ev = .fileDialogFiles(urls)
         case let .awaitKey(k, w): ev = .awaitKey(key: k, waitS: w)
         case .selectWindow(let k): ev = .window(k)
+        case let .focusKey(k, ring): ev = .focusKey(key: k, ring: ring)
         }
         return HeadlessTimedEvent(t: step.t, position: pos, event: ev)
     }
