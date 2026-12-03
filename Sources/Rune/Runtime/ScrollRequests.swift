@@ -134,6 +134,9 @@ internal struct ScrollKeep: Equatable, Sendable {
     var was: Float
     var virtualRow: (listPath: String, rowKey: String, yInRow: Float)?
     var hold: ScrollKeepHold?
+    /// An app's explicit `Tx.keepOnScreen`, rather than `El.scrollAnchor`'s automatic capture or
+    /// a fold's own anchor (`Request::FoldAnchor`) (`Keep::explicit`, upstream 0fe180b4b).
+    var explicit: Bool = false
 
     static func == (lhs: ScrollKeep, rhs: ScrollKeep) -> Bool {
         lhs.path == rhs.path
@@ -143,6 +146,7 @@ internal struct ScrollKeep: Equatable, Sendable {
             && lhs.virtualRow?.rowKey == rhs.virtualRow?.rowKey
             && lhs.virtualRow?.yInRow == rhs.virtualRow?.yInRow
             && lhs.hold == rhs.hold
+            && lhs.explicit == rhs.explicit
     }
 }
 
@@ -176,6 +180,12 @@ internal struct ScrollRequestsState: Sendable {
     func owns(_ viewportPath: String) -> Bool {
         keeps.contains(where: { $0.viewport == viewportPath })
             || reveals.contains(where: { $0.viewport == viewportPath })
+    }
+
+    /// Whether an app's explicit `Tx.keepOnScreen` (not `El.scrollAnchor`'s automatic capture,
+    /// nor a fold's own anchor) holds `viewport` (`Requests::has_user_keep`).
+    func hasUserKeep(_ viewport: String) -> Bool {
+        keeps.contains { $0.viewport == viewport && $0.explicit }
     }
 
     mutating func takeKeeps() -> [ScrollKeep] {

@@ -92,6 +92,10 @@ struct RevealPhaseParityTests {
                 words: [],
                 fade: fade
             )
+            // Finished words leave the list (under the longer of the two fades, which is opaque
+            // under both); their alpha was 1 either way (upstream 0fe180b4b).
+            let wasFade = st.fade
+            pruneWords(&st.words, now: now, fade: max(wasFade, fade))
             st.fade = fade
             let utf8Count = content.utf8.count
             let isBoundary: Bool = {
@@ -129,20 +133,10 @@ struct RevealPhaseParityTests {
             state = st
         }
 
+        /// `reveals_active`'s step, as it was, plus the finished prefix leaving.
         mutating func tick(now: Double) {
             guard var st = state else { return }
-            let fade = Double(st.fade)
-            var done = 0
-            for w in st.words {
-                if now - w.1 >= fade {
-                    done += 1
-                } else {
-                    break
-                }
-            }
-            if done > 0 && done == st.words.count {
-                st.words.removeAll()
-            }
+            pruneWords(&st.words, now: now, fade: st.fade)
             state = st
         }
 
@@ -182,10 +176,24 @@ struct RevealPhaseParityTests {
         }
     }
 
+    /// Drops the words fully shown at `now`.
+    private static func pruneWords(_ words: inout [(UInt32, Double)], now: Double, fade: Float) {
+        let done: Int
+        if fade <= 0.0 {
+            done = words.firstIndex { !(now >= $0.1) } ?? words.count
+        } else {
+            done = words.firstIndex { !(now - $0.1 >= Double(fade)) } ?? words.count
+        }
+        if done > 0 {
+            words.removeFirst(done)
+        }
+    }
+
+    /// `word_starts`, as it was, but for the byte before `from` carrying the word across a split.
     private static func wordStarts(in s: String, from: Int) -> [UInt32] {
         var out: [UInt32] = []
-        var prevSpace = true
         var idx = s.utf8.index(s.utf8.startIndex, offsetBy: from)
+        var prevSpace = idx > s.startIndex ? s[s.index(before: idx)].isWhitespace : true
         while idx < s.endIndex {
             let c = s[idx]
             let space = c.isWhitespace
