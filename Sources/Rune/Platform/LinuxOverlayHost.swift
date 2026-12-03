@@ -61,6 +61,8 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
     private var lastCursor: Cursor?
     private var lastPoint = Vec2.zero
     private var modifiers = Mods.none
+    /// Touchpad pinch/rotate gesture state (`layer_shell_machine/pinch.rs`, `9c5896382`).
+    private var pinch = LayerShellPinch.State.idle
     /// Layer-shell bars/docks, `.atPointer`, pointer tracking and outside catcher (`68ec9b5e6`, `ae992b12f`, `1c21eea40`).
     private let layerState = LinuxLayerShellPlacementState()
 
@@ -362,8 +364,19 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
                 lastPoint = windowPoint
                 if backend == RuneOverlayLayer { layerState.notePointer(windowPoint) }
                 return runtime.overlayObservePointer(at: point, mods: mods, at: time)
-            case RuneOverlayLeave: runtime.pointerExit(at: time)
-            case RuneOverlayLost: runtime.pointerReleaseLost(at: runtime.inputPoint(fromWindow: lastPoint), at: time)
+            case RuneOverlayLeave:
+                // Upstream resets an in-flight pinch when the pointer leaves the surface.
+                _ = LayerShellPinch.dispatch(LayerShellPinch.step(state: &pinch, event: .reset),
+                                             to: runtime, at: runtime.pointerPosition, now: time)
+                runtime.pointerExit(at: time)
+            case RuneOverlayLost:
+                // `active` marks wl_touch.cancel: end the drag cancelled, never click (`b67f62711`).
+                if event.active != 0 { runtime.cancelPointer(at: time) }
+                else { runtime.pointerReleaseLost(at: runtime.inputPoint(fromWindow: lastPoint), at: time) }
+            case RuneOverlayPinch:
+                let ev = LayerShellPinch.gdkEvent(phase: event.code, scale: event.dx, angleDeltaDegrees: event.dy)
+                return LayerShellPinch.dispatch(LayerShellPinch.step(state: &pinch, event: ev),
+                                                to: runtime, at: runtime.pointerPosition, now: time)
             case RuneOverlayWheel:
                 // GDK positive Y scrolls the viewport down. Rune takes content motion.
                 let x = -Float(event.dx), y = -Float(event.dy)

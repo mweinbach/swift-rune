@@ -10,7 +10,10 @@ typedef enum {
      * active = 1 for enter; button carries code + active (pressed); touch carries code = id and
      * active = 1 down, 2 motion, 0 up, -1 cancel. */
     RuneOverlayOutsideConfigure, RuneOverlayOutsideClosed, RuneOverlayOutsideMotion,
-    RuneOverlayOutsideLeave, RuneOverlayOutsideButton, RuneOverlayOutsideTouch
+    RuneOverlayOutsideLeave, RuneOverlayOutsideButton, RuneOverlayOutsideTouch,
+    /* Touchpad pinch (`9c5896382`, GDK binds zwp_pointer_gestures_v1): code = phase (0 begin,
+     * 1 update, 2 end, 3 cancel), dx = cumulative scale, dy = clockwise angle delta in degrees. */
+    RuneOverlayPinch
 } RuneOverlayEventKind;
 typedef struct {
     RuneOverlayEventKind kind;

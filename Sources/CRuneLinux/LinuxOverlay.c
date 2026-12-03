@@ -260,6 +260,8 @@ static gboolean input_event(GtkWidget *widget, GdkEvent *e, gpointer data) {
             s->touch = NULL;
             ev.kind = e->type == GDK_TOUCH_END ? RuneOverlayButton : RuneOverlayLost;
             ev.code = 1;
+            /* wl_touch.cancel ends the drag cancelled, never as a click (`b67f62711`). */
+            ev.active = e->type == GDK_TOUCH_CANCEL;
             send_event(s, ev);
             send_event(s, (RuneOverlayEvent){.kind = RuneOverlayLeave});
             return TRUE;
@@ -288,6 +290,10 @@ static gboolean input_event(GtkWidget *widget, GdkEvent *e, gpointer data) {
                 }
                 if (ev.active) ev.modifiers |= bit; else ev.modifiers &= ~bit;
             }
+            break;
+        case GDK_TOUCHPAD_PINCH: /* GDK binds zwp_pointer_gestures_v1 on Wayland (`9c5896382`). */
+            ev.kind = RuneOverlayPinch; ev.code = e->touchpad_pinch.phase;
+            ev.dx = e->touchpad_pinch.scale; ev.dy = e->touchpad_pinch.angle_delta * 180.0 / G_PI;
             break;
         case GDK_CONFIGURE: send_event(s, (RuneOverlayEvent){.kind = RuneOverlayGeometry}); return FALSE;
         case GDK_FOCUS_CHANGE: ev.kind = RuneOverlayFocus; ev.active = e->focus_change.in; break;
@@ -467,7 +473,8 @@ RuneLinuxOverlay *rune_overlay_new(const char *name, int allow_xwayland, void *c
     g_object_unref(css);
     gtk_widget_add_events(s->window, GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
         GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK |
-        GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK | GDK_FOCUS_CHANGE_MASK | GDK_TOUCH_MASK);
+        GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK | GDK_FOCUS_CHANGE_MASK | GDK_TOUCH_MASK |
+        GDK_TOUCHPAD_GESTURE_MASK);
     g_signal_connect(s->window, "event", G_CALLBACK(input_event), s);
     g_signal_connect(s->area, "render", G_CALLBACK(draw), s);
     g_signal_connect(s->area, "unrealize", G_CALLBACK(unrealize), s);
