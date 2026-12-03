@@ -193,6 +193,32 @@ public final class IncomingURLInbox: @unchecked Sendable {
         targetSink?(url)
     }
 
+    /// Like `receive`, but reports whether the URL was kept or delivered: `false` once the inbox
+    /// is closed or when it is listening with no live listener (`incoming::try_receive`).
+    @discardableResult
+    public func tryReceive(_ url: String) -> Bool {
+        lock.lock()
+        var targetSink: ListenerSink?
+        var kept = true
+        switch funnel {
+        case .unprepared(var queued):
+            queued.append(url)
+            funnel = .unprepared(kept: queued)
+        case .launch(var queued):
+            queued.append(url)
+            funnel = .launch(kept: queued)
+        case .listening(let listeners):
+            targetSink = listeners.first?.sink
+            kept = targetSink != nil
+        case .closed:
+            kept = false
+        }
+        lock.unlock()
+
+        targetSink?(url)
+        return kept
+    }
+
     private func removeListener(id: UInt64) {
         lock.lock()
         if case .listening(var listeners) = funnel {
