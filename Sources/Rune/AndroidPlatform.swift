@@ -898,6 +898,7 @@ private final class AndroidSession {
             let frame = renderer.frame(runtime, at: time)
             let updateMS = (ProcessInfo.processInfo.systemUptime - updateStart) * 1000
             try renderer.draw(frame, compositor: app.compositorValue, runtime: runtime, at: time, updateMilliseconds: updateMS)
+            AndroidHaptics.flushDrawn(runtime.takeHaptics())
             semantics.refresh()
             if !semantics.isAttached {
                 let wantsKeyboard = runtime.hasImeTarget || runtime.hasSecureFocus
@@ -1088,6 +1089,7 @@ private final class AndroidSurfaceSession {
                         at: time,
                         updateMilliseconds: updateMS
                     )
+                    AndroidHaptics.flushDrawn(runtime.takeHaptics())
                     semantics?.refresh()
                     if semantics?.isAttached != true {
                         let wantsKeyboard = runtime.hasImeTarget || runtime.hasSecureFocus

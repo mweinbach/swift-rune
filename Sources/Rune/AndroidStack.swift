@@ -485,9 +485,9 @@ public final class AndroidTypedPage<State>: AndroidPage {
     }
 
     public func takeHaptics() -> [Haptic] {
-        // Wave 1A Runtime drains Tx into hapticRequests on Tx; host-level haptics bridge
-        // collects pending requests via AndroidHaptics when integrated.
-        []
+        // Upstream f3e914e86: drain the page runtime's host haptic queue (Tx::haptic requests
+        // collected by `Runtime.takeHaptics`) instead of returning nothing.
+        runtime?.takeHaptics() ?? []
     }
 
     public func stepHeadlessFrame(dt: Double, env: AndroidStackEnv, wake: Waker) -> Bool {
