@@ -82,6 +82,7 @@ public enum IOSApp {
             backend: parsed.forceCPU ? .software : app.gpuBackendPreference
         )
         controller.configure(app)
+        controller.runeView.forcesReducedMotion = parsed.reducedMotion
         try controller.runeView.configureTrace(parsed)
         return controller
     }
@@ -176,6 +177,21 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     private var voiceOverFocusCommit: UInt64?
     private weak var lastVoiceOverFocus: RuneUIAccessibilityElement?
     private var cpuContent: CALayer?
+    /// Portable lifecycle/appearance/inset state machine (`platform/ios/machine.rs`).
+    public private(set) var hostState = IOSHostState()
+    /// Reentrant FIFO dispatch for `hostState` (`lifecycle.rs::EventPump`).
+    private let hostPump = IOSEventPump<IOSHostEvent>()
+    /// Monotonic teardown gate checked by queued wakes and observers (`lifecycle.rs::ViewGate`).
+    public let lifetime = IOSViewGate()
+    /// `--reduced-motion` keeps Reduce Motion on whatever UIKit reports.
+    fileprivate var forcesReducedMotion = false
+    /// Runs on `UIApplication.didReceiveMemoryWarningNotification` after Rune trims its caches and
+    /// runs `onRest` (`App::on_memory_warning`). Return whether visible state changed.
+    public var onMemoryWarning: ((inout State, inout Tx) -> Bool)?
+    private var lifecycleTokens: [any NSObjectProtocol] = []
+    #if os(iOS)
+    private var scrollTopSentinel: IOSScrollTopSentinel?
+    #endif
 
     #if canImport(Metal)
     private let metalRenderer: MetalRenderer?
@@ -266,8 +282,20 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         if #available(iOS 17.0, *) {
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: RuneIOSView<State>, _) in
                 view.syncAppearance()
+                view.stepHost(.traitDarkChanged(view.traitCollection.userInterfaceStyle == .dark))
+                view.stepHost(.tintChanged(view.readTintAccent()))
+            }
+            registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: RuneIOSView<State>, _) in
+                view.stepHost(.textScaleChanged(view.readTextScale()))
             }
         }
+
+        #if os(iOS)
+        let sentinel = IOSScrollTopSentinel { [weak self] in self?.stepHost(.scrollToTop) }
+        sentinel.attach(to: self)
+        scrollTopSentinel = sentinel
+        #endif
+        registerLifecycleObservers()
     }
 
     @available(*, unavailable)
@@ -276,7 +304,190 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     }
 
     isolated deinit {
+        lifetime.markDeallocating()
+        stepHost(.destroy)
         runtime.cancelPreparedText()
+    }
+
+    // MARK: - Host lifecycle machine (upstream ca92ffe61, 763a7ba7a, e130c780c)
+
+    /// Feeds one event through `IOSHostMachine`, deferring reentrant events FIFO.
+    fileprivate func stepHost(_ event: IOSHostEvent) {
+        if event == .destroy { lifetime.markDestroying() }
+        hostPump.dispatch(event) { ev in
+            if ev == .destroy {
+                // Detach observers and the sentinel before teardown effects can re-enter.
+                removeLifecycleObservers()
+            }
+            let effects = IOSHostMachine.step(&hostState, ev)
+            applyHost(effects)
+        }
+    }
+
+    private func applyHost(_ effects: [IOSHostEffect]) {
+        guard !effects.isEmpty else { return }
+        var redraw = false
+        let now = nowSeconds()
+        for effect in effects {
+            switch effect {
+            case .attachSurface, .resizeSurface, .detachSurface, .setSafeArea, .setKeyboardInset:
+                // `layoutSubviews` / `updateSafeArea` own the Metal layer and inset merging.
+                break
+            case .setVisible, .setActive:
+                // Scene notifications in `RuneIOSViewController` own visibility and focus.
+                break
+            case .setDark(let dark):
+                if respectSystemAppearance, runtime.systemDark != dark {
+                    runtime.systemDark = dark
+                    redraw = true
+                }
+            case .setAccent(let accent):
+                runtime.setSystemAccent(accent)
+                redraw = true
+            case .setReduceMotion(let reduced):
+                runtime.setSystemReducedMotion(reduced || forcesReducedMotion)
+                redraw = true
+            case .setTextScale(let scale):
+                runtime.setSystemTextScale(scale)
+                redraw = true
+            case .trimMemory(let all, let memoryWarning):
+                if trimMemory(all: all, memoryWarning: memoryWarning) { redraw = true }
+            case .scrollToTop:
+                let moved = runtime.hostInput(.wheel) { runtime.scrollToTop() }
+                if moved { redraw = true }
+            case .willTerminate:
+                _ = runtime.dispatchClose(at: now)
+                runtime.dispatchQuit(at: now)
+                finishTrace(enteringBackground: true)
+            case .touch(let id, let phase, _, _, _):
+                if phase == .cancelled, activeContact?.id == id { cancelActiveContact() }
+            case .keysLost:
+                runtime.dispatchModifiers(.none, at: now)
+            case .startDisplayLink, .scheduleWakeAfter:
+                redraw = true
+            case .stopDisplayLink, .drawFrame:
+                break
+            case .shutdown:
+                #if os(iOS)
+                scrollTopSentinel?.teardown()
+                scrollTopSentinel = nil
+                #endif
+            }
+        }
+        if redraw, lifetime.isWakeAlive, hostState.canDraw { invalidateFrame() }
+    }
+
+    /// `driver.rs::trim_memory`: background trims through the window-rest machine; a memory
+    /// warning trims Rune's caches and GPU scratch at once, then runs `onRest` and
+    /// `onMemoryWarning`. Returns whether visible state went stale.
+    private func trimMemory(all: Bool, memoryWarning: Bool) -> Bool {
+        guard memoryWarning else {
+            windowRest.step(.unseen)
+            return false
+        }
+        let now = nowSeconds()
+        runtime.rest(at: now)
+        #if canImport(Metal)
+        metalRenderer?.giveBackForWindowRest(all: all)
+        #endif
+        if let onMemoryWarning { _ = runtime.updateIf(at: now, onMemoryWarning) }
+        return runtime.isStale
+    }
+
+    private func registerLifecycleObservers() {
+        let center = NotificationCenter.default
+        for (name, kind) in IOSLifecycle.observedNotifications {
+            let token = center.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.lifetime.isWakeAlive else { return }
+                    self.deliverLifecycle(kind)
+                }
+            }
+            lifecycleTokens.append(token)
+        }
+    }
+
+    private func removeLifecycleObservers() {
+        let center = NotificationCenter.default
+        for token in lifecycleTokens { center.removeObserver(token) }
+        lifecycleTokens.removeAll()
+    }
+
+    /// `view/lifecycle.rs::deliver_notification`.
+    private func deliverLifecycle(_ kind: IOSLifecycleNotification) {
+        switch kind {
+        case .willResignActive: stepHost(.resignActive)
+        case .didBecomeActive:
+            syncSystemPreferences()
+            stepHost(.becomeActive)
+        case .didEnterBackground:
+            cancelActiveContact()
+            stepHost(.backgrounded)
+        case .willEnterForeground:
+            syncSystemPreferences()
+            stepHost(.foregrounded)
+        case .willTerminate: stepHost(.willTerminate)
+        case .didReceiveMemoryWarning: stepHost(.memoryWarning)
+        case .reduceMotionChanged: stepHost(.reduceMotionChanged(UIAccessibility.isReduceMotionEnabled))
+        case .contentSizeCategoryChanged: stepHost(.textScaleChanged(readTextScale()))
+        }
+    }
+
+    /// `view/lifecycle.rs::sync_system_preferences`: Reduce Motion, Dynamic Type and tint.
+    private func syncSystemPreferences() {
+        stepHost(.reduceMotionChanged(UIAccessibility.isReduceMotionEnabled))
+        stepHost(.textScaleChanged(readTextScale()))
+        stepHost(.tintChanged(readTintAccent()))
+    }
+
+    /// Dynamic Type scale from `traitCollection.preferredContentSizeCategory`, falling back to
+    /// the scaled 17 pt body size (`read_view_text_scale`).
+    fileprivate func readTextScale() -> Float {
+        let category = traitCollection.preferredContentSizeCategory
+        if category != .unspecified, let scale = IOSLifecycle.contentSizeCategoryToTextScale(category.rawValue) {
+            return scale
+        }
+        let body = UIFontMetrics(forTextStyle: .body).scaledValue(for: 17, compatibleWith: traitCollection)
+        return PlatformTextScale.fromIOSBodyPoints(Double(body)) ?? IOSLifecycle.defaultTextScale
+    }
+
+    /// Resolves `tintColor` in light and dark traits into a `SystemAccent` (`view/tint.rs`).
+    fileprivate func readTintAccent() -> SystemAccent {
+        let color: UIColor = tintColor ?? .systemBlue
+        func resolve(_ style: UIUserInterfaceStyle) -> Color? {
+            let resolved = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                return IOSTint.color(srgbRed: Double(r), green: Double(g), blue: Double(b), alpha: Double(a))
+            }
+            var white: CGFloat = 0
+            if resolved.getWhite(&white, alpha: &a) {
+                return IOSTint.color(white: Double(white), alpha: Double(a))
+            }
+            return nil
+        }
+        return IOSTint.systemAccent(light: resolve(.light), dark: resolve(.dark)) ?? .default
+    }
+
+    public override func tintColorDidChange() {
+        super.tintColorDidChange()
+        stepHost(.tintChanged(readTintAccent()))
+    }
+
+    /// Forwards a hardware-keyboard hold change from the key router so detach, background and
+    /// teardown release held keys (`cancel_hardware_keys`).
+    public func noteHardwareKeysHeld(_ held: Bool) {
+        stepHost(.hardwareKeysHeld(held))
+    }
+
+    /// Host or controller memory warning (`rune_ios_view_memory_warning`).
+    public func receiveMemoryWarning() {
+        stepHost(.memoryWarning)
+    }
+
+    /// Programmatic status-bar tap (`rune_ios_view_scroll_to_top`).
+    public func scrollToTop() {
+        stepHost(.scrollToTop)
     }
 
     public override var canBecomeFirstResponder: Bool { true }
@@ -297,6 +508,18 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             finishTrace()
             textIdleObserver = nil
             windowRest.step(.unseen)
+            stepHost(.windowDetached)
+        } else {
+            // Preferences persist before attach so the attach replays the live values.
+            syncSystemPreferences()
+            let insets = safeAreaInsets
+            stepHost(.windowAttached(
+                viewport: SIMD2(Float(bounds.width), Float(bounds.height)),
+                scale: Float(traitCollection.displayScale),
+                dark: traitCollection.userInterfaceStyle == .dark,
+                safeArea: IOSInsets.uiEdgeInsetsToSafeArea(top: Float(insets.top), left: Float(insets.left),
+                                                           bottom: Float(insets.bottom), right: Float(insets.right))
+            ))
         }
     }
 
@@ -508,6 +731,10 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         super.layoutSubviews()
         let scale = Float(max(1.0, traitCollection.displayScale))
         let size = Vec2(Float(bounds.width), Float(bounds.height))
+        #if os(iOS)
+        scrollTopSentinel?.syncWidth(size.x)
+        #endif
+        stepHost(.layoutChanged(viewport: SIMD2(size.x, size.y), scale: scale))
         if size.x > 0 && size.y > 0 {
             updateSafeArea()
             runtime.stepViewport(size, pixelScale: scale)
@@ -840,7 +1067,11 @@ public final class RuneIOSView<State>: UIView, UITextInput {
             }
             #endif
         }
-        let eventTime = (touch.timestamp - startTime) * timeScale
+        // `pacing.rs::touch_instant`: clamp stale, zero or future UITouch timestamps.
+        let media = CACurrentMediaTime()
+        let arrived = IOSPacing.touchInstant(now: IOSInstant(seconds: media), mediaNow: media,
+                                             touchMediaSecs: touch.timestamp).seconds
+        let eventTime = (arrived - startTime) * timeScale
         deliverContact(id: Self.contactID(touch), phase: phase, at: point(for: touch), button: button,
                        eventTimestamp: touch.timestamp, time: eventTime)
         invalidateFrame()
@@ -997,6 +1228,17 @@ public final class RuneIOSViewController<State>: UIViewController {
     #endif
     private var framePeriod = 1.0 / 60.0
     private var lastTarget: CFTimeInterval?
+    /// Simulator fallback watchdog for a silent `CADisplayLink` (`pacing.rs::Pacer`).
+    private let watchdog = IOSDisplayLinkWatchdog()
+    /// Monotonic `targetTimestamp` pacing with a 100 ms lead clamp (`pacing.rs::TargetPacer`).
+    private var targetPacer = IOSTargetPacer()
+
+    /// Runs on `UIApplication.didReceiveMemoryWarningNotification` after Rune trims its caches and
+    /// runs `onRest` (`App::on_memory_warning`).
+    public var onMemoryWarning: ((inout State, inout Tx) -> Bool)? {
+        get { runeView.onMemoryWarning }
+        set { runeView.onMemoryWarning = newValue }
+    }
 
     public init(
         runtime: Runtime<State>,
@@ -1013,6 +1255,7 @@ public final class RuneIOSViewController<State>: UIViewController {
         )
         super.init(nibName: nil, bundle: nil)
         self.title = runtime.windowTitle
+        watchdog.onFallbackTick = { [weak self] in self?.fallbackTick() }
     }
 
     @available(*, unavailable)
@@ -1022,6 +1265,38 @@ public final class RuneIOSViewController<State>: UIViewController {
 
     public override func loadView() {
         self.view = runeView
+    }
+
+    public override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        runeView.receiveMemoryWarning()
+    }
+
+    isolated deinit {
+        watchdog.invalidate()
+    }
+
+    /// Pauses or resumes the display link, keeping the watchdog and target pacer in step.
+    private func setLinkPaused(_ paused: Bool) {
+        guard let displayLink else { return }
+        let was = displayLink.isPaused
+        displayLink.isPaused = paused
+        guard was != paused else { return }
+        if paused {
+            watchdog.pause()
+            targetPacer.pause()
+        } else {
+            watchdog.resume()
+        }
+    }
+
+    /// A 60 Hz main-queue tick while `CADisplayLink` stays silent (headless simulators).
+    private func fallbackTick() {
+        guard let displayLink, !displayLink.isPaused, observingScene?.activationState == .foregroundActive else { return }
+        let media = CACurrentMediaTime()
+        _ = targetPacer.nextTarget(now: IOSInstant(seconds: media), mediaNow: media, targetTimestamp: nil)
+        lastTarget = nil
+        runeView.renderTick(target: nil, refreshHz: 1 / framePeriod)
     }
 
     private var scheduledWake: Timer?
@@ -1134,7 +1409,7 @@ public final class RuneIOSViewController<State>: UIViewController {
     @objc private func sceneDeactivated() {
         runeView.cancelActiveContact()
         runeView.runtime.dispatchFocus(false, at: runeView.nowSeconds())
-        displayLink?.isPaused = true
+        setLinkPaused(true)
         scheduledWake?.invalidate()
         scheduledWake = nil
     }
@@ -1155,6 +1430,7 @@ public final class RuneIOSViewController<State>: UIViewController {
         #if !os(visionOS)
         center.removeObserver(self, name: UIScreen.modeDidChangeNotification, object: nil)
         #endif
+        setLinkPaused(true)
         displayLink?.invalidate()
         displayLink = nil
         scheduledWake?.invalidate()
@@ -1183,6 +1459,7 @@ public final class RuneIOSViewController<State>: UIViewController {
         if displayLink != nil { return }
         #endif
         let paused = scene.activationState != .foregroundActive || (displayLink?.isPaused ?? false)
+        if displayLink != nil { setLinkPaused(true) }
         displayLink?.invalidate()
         let selector = #selector(onDisplayLink(_:))
         let bound: CADisplayLink?
@@ -1200,8 +1477,9 @@ public final class RuneIOSViewController<State>: UIViewController {
         preferMaximumRefreshRate(on: link, screen: screen)
         #endif
         displayLink = link
-        link.isPaused = paused
+        link.isPaused = true
         link.add(to: .main, forMode: .common)
+        setLinkPaused(paused)
     }
 
     #if !os(visionOS)
@@ -1227,7 +1505,7 @@ public final class RuneIOSViewController<State>: UIViewController {
         scheduledWake?.invalidate()
         scheduledWake = nil
         let wasPaused = displayLink.isPaused
-        displayLink.isPaused = false
+        setLinkPaused(false)
         // Input after a long idle can submit immediately without queuing behind the last drawable.
         let now = CACurrentMediaTime()
         if wasPaused, DisplayLinkPacer.rested(lastPresent: runeView.lastSubmission, lastTarget: lastTarget,
@@ -1237,10 +1515,10 @@ public final class RuneIOSViewController<State>: UIViewController {
     }
 
     private func scheduleNextFrame(active: Bool) {
-        guard let displayLink else { return }
+        guard displayLink != nil else { return }
         scheduledWake?.invalidate()
         scheduledWake = nil
-        displayLink.isPaused = !active
+        setLinkPaused(!active)
         guard !active, runeView.timeScale > 0 else { return }
         let now = runeView.elapsed(at: CACurrentMediaTime())
         let runtime = runeView.runtime
@@ -1259,10 +1537,16 @@ public final class RuneIOSViewController<State>: UIViewController {
     @objc private func onDisplayLink(_ sender: CADisplayLink) {
         startDisplayLink()
         guard sender === displayLink, !sender.isPaused, observingScene?.activationState == .foregroundActive else { return }
-        let target = sender.targetTimestamp
-        let period = target - sender.timestamp
+        watchdog.nativeTick()
+        let period = sender.targetTimestamp - sender.timestamp
         if period.isFinite && period > 0 { framePeriod = period }
-        lastTarget = target.isFinite && target > 0 ? target : nil
+        // `pacing.rs`: prefer targetTimestamp, else timestamp + duration; clamp the lead to
+        // 100 ms and keep presentation targets monotonic across pauses and fallback ticks.
+        let media = CACurrentMediaTime()
+        let resolved = IOSPacing.resolveDisplayLinkTarget(targetTimestamp: sender.targetTimestamp,
+                                                          timestamp: sender.timestamp, duration: sender.duration)
+        let paced = targetPacer.nextTarget(now: IOSInstant(seconds: media), mediaNow: media, targetTimestamp: resolved)
+        lastTarget = paced.fromDisplayLink ? paced.target.seconds : nil
         runeView.renderTick(target: lastTarget, refreshHz: 1 / framePeriod)
     }
 }
