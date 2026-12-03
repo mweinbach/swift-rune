@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import Rune
 
-/// `tooling/perf_warn/launch.rs::process_age` (`edb36c63f` web page age, `d47072718` Linux to a
-/// fraction of a millisecond instead of a 10 ms tick).
+/// `tooling/perf_warn/launch.rs::process_age` (`d47072718`: Linux to a fraction of a millisecond
+/// instead of a 10 ms tick). The browser page age (`edb36c63f`) is S2's `RunePageClock.pageAge`.
 @Suite("Sync3355RuntimeToolingProcessAgeTests")
 struct Sync3355RuntimeToolingProcessAgeTests {
     // `pid (comm with ) paren) S ppid ...`: field 22 (`starttime`) is the 20th after the `)`.
@@ -55,16 +55,6 @@ struct Sync3355RuntimeToolingProcessAgeTests {
         // A start after now clamps the age at zero.
         #expect(PerfLaunch.linuxProcessAge(stat: stat(start: 5000), schedstat: nil, status: nil,
                                            ticksPerSecond: 100, bootNow: 10) == 0)
-    }
-
-    @Test("a page's age is performance.now read raw; non-finite or negative readings are nil")
-    func pageAge() {
-        #expect(PerfLaunch.pageAge(performanceNowMs: 1500) == 1.5)
-        #expect(PerfLaunch.pageAge(performanceNowMs: 0) == 0)
-        #expect(PerfLaunch.pageAge(performanceNowMs: -1) == nil)
-        #expect(PerfLaunch.pageAge(performanceNowMs: .nan) == nil)
-        #expect(PerfLaunch.pageAge(performanceNowMs: .infinity) == nil)
-        #expect(PerfLaunch.pageAge(performanceNowMs: nil) == nil)
     }
 
     @Test("the running process has an age on desktop hosts")

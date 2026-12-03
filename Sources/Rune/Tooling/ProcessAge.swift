@@ -10,22 +10,10 @@ import Musl
 import WinSDK
 #endif
 
-// MARK: - process_age (`tooling/perf_warn/launch.rs`, `edb36c63f` + `d47072718`)
+// MARK: - process_age on Linux and Windows (`tooling/perf_warn/launch.rs`, `d47072718`)
+// (macOS stays in PerfWarn.swift; the browser page age from `edb36c63f` is S2's `RunePageClock`.)
 
 extension PerfLaunch {
-    /// The browser host's `performance.now()` in milliseconds: how long the page has existed,
-    /// counted from the start of its navigation (`performance.timeOrigin`). The web host
-    /// installs it; `nil` (the default, and on native targets) reports no page age
-    /// (`rune_core::time::page_clock::page_age`, `edb36c63f`).
-    nonisolated(unsafe) public static var pagePerformanceNow: (@Sendable () -> Double)? = nil
-
-    /// How long the page has existed, from `performance.now()` read raw; `nil` for a reading
-    /// that isn't a finite, non-negative time (`rune_core::time::page_age`).
-    public static func pageAge(performanceNowMs: Double?) -> TimeInterval? {
-        guard let ms = performanceNowMs, ms.isFinite, ms >= 0 else { return nil }
-        return ms / 1000.0
-    }
-
     /// Linux `process_age` from `/proc` text and the boot clock (`d47072718`).
     ///
     /// Field 22 of `/proc/self/stat` is the start in clock ticks since boot (10 ms on most
@@ -66,22 +54,10 @@ extension PerfLaunch {
         }
     }
 
-    /// How long this process has run from the system's record of its start (`system_process_age`).
+    /// How long this process has run from the system's record of its start on Linux and Windows
+    /// (`system_process_age`); `nil` elsewhere.
     static func systemProcessAge() -> TimeInterval? {
-        #if os(macOS)
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.size
-        let rc = mib.withUnsafeMutableBufferPointer { buf in
-            sysctl(buf.baseAddress, u_int(buf.count), &info, &size, nil, 0)
-        }
-        guard rc == 0 else { return nil }
-        let startTv = info.kp_proc.p_starttime
-        var nowTv = timeval()
-        guard gettimeofday(&nowTv, nil) == 0 else { return nil }
-        let elapsed = Double(nowTv.tv_sec - startTv.tv_sec) + Double(nowTv.tv_usec - startTv.tv_usec) / 1_000_000.0
-        return max(0.0, elapsed)
-        #elseif os(Linux) && (canImport(Glibc) || canImport(Musl))
+        #if os(Linux) && (canImport(Glibc) || canImport(Musl))
         // Both /proc reads come before the clock, so neither runs past it.
         guard let stat = try? String(contentsOfFile: "/proc/self/stat", encoding: .utf8) else { return nil }
         let schedstat = try? String(contentsOfFile: "/proc/self/schedstat", encoding: .utf8)
@@ -94,7 +70,7 @@ extension PerfLaunch {
         #elseif os(Windows) && canImport(WinSDK)
         var created = FILETIME(), exited = FILETIME(), kernel = FILETIME(), user = FILETIME()
         // The current-process pseudo-handle is borrowed, not closed.
-        guard GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) else { return nil }
+        guard GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user).boolValue else { return nil }
         // FILETIME counts 100 ns ticks from 1601.
         let raw = (UInt64(created.dwHighDateTime) << 32) | UInt64(created.dwLowDateTime)
         guard raw >= 116_444_736_000_000_000 else { return nil }
