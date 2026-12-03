@@ -508,6 +508,7 @@ internal protocol AnyUIRenderSession: AnyObject {
     var env: UIRenderEnv { get }
     func buildContainer(_ kind: BuiltinNodeKind, args: [LuauValue]) throws -> LuauValue
     func buildText(_ args: [LuauValue]) throws -> LuauValue
+    func buildRich(_ args: [LuauValue]) throws -> LuauValue
     func buildEach(vm: LuauVM, args: [LuauValue]) throws -> LuauValue
     func buildVirtualList(vm: LuauVM, args: [LuauValue]) throws -> LuauValue
     func buildHostNode(_ node: HostNode, args: [LuauValue]) throws -> LuauValue
@@ -578,6 +579,27 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
         }
         let content = try LuauUIBridge.interpolateText(template, values: Array(args.dropFirst(valueStartIdx)))
         let el: El<State> = try LuauUIBridge.buildBuiltin(.text, content: content, layers: layers, env: env, templates: templates)
+        return .userdata(LuauUserdata(payload: LuauElBox(el, renderEpoch: env.renderEpoch), typeTag: "El"))
+    }
+
+    /// `ui.rich(items, props?)` or `ui.rich(items, style, props?)` (`ui/rich.rs::ui_rich`).
+    func buildRich(_ args: [LuauValue]) throws -> LuauValue {
+        let first = args.first ?? .nil
+        guard case .table(let items) = first else {
+            throw LuauRuntimeError(value: .string("ui.rich needs a list of segments, got \(LuauUIBridge.readPropValue(first).typeName)"))
+        }
+        let a1 = args.count > 1 ? args[1] : .nil
+        let a2 = args.count > 2 ? args[2] : .nil
+        let layers: [LuauTable]
+        switch (a1, a2) {
+        case let (.table(style), .table(props)): layers = [style, props]
+        case let (.table(style), _): layers = [style]
+        case let (.nil, .table(props)): layers = [props]
+        default: layers = []
+        }
+        // Decode the segments before any template colour recording begins.
+        let rich = try LuauRich.readSegments(items, env: env)
+        let el: El<State> = try LuauUIBridge.buildBuiltin(.text, content: rich.content, layers: layers, env: env, templates: templates, rich: rich)
         return .userdata(LuauUserdata(payload: LuauElBox(el, renderEpoch: env.renderEpoch), typeTag: "El"))
     }
 
@@ -1055,7 +1077,7 @@ internal final class UIRenderSession<State>: AnyUIRenderSession {
                 let own = nodeArgs.wasRead(k)
                 let isUnknown = !own && (node.known.map { !$0(k) } ?? false)
                 switch k {
-                case "onPress", "onHover", "onMiddlePress", "onScroll":
+                case "onPress", "onHover", "onMiddlePress", "onDrag", "onLink", "onScroll":
                     if isUnknown {
                         try LuauUIBridge.unknownProp(env: env, node: node.name, name: k)
                     }
@@ -1162,6 +1184,11 @@ internal enum LuauUIBridge {
         ui.rawSet("text", value: .nativeFunction(LuauNativeFunction(name: "ui.text") { vm, _, args in
             let session = try LuauUIBridge.requireSession(vm, "ui.text")
             return .values([try session.buildText(args)])
+        }))
+
+        ui.rawSet("rich", value: .nativeFunction(LuauNativeFunction(name: "ui.rich") { vm, _, args in
+            let session = try LuauUIBridge.requireSession(vm, "ui.rich")
+            return .values([try session.buildRich(args)])
         }))
 
         ui.rawSet("each", value: .nativeFunction(LuauNativeFunction(name: "ui.each") { vm, _, args in
@@ -1491,8 +1518,12 @@ internal enum LuauUIBridge {
         var onPressVal: LuauValue? = nil
         var menuTrigger: Bool = false
         var onMiddlePressVal: LuauValue? = nil
+        var onDragVal: LuauValue? = nil
+        var onLinkVal: LuauValue? = nil
         var onHoverVal: LuauValue? = nil
         var onScrollVal: LuauValue? = nil
+        /// `gradient` with `angle`, `radial`, `cx` and `cy`, which may come in any order.
+        var gradient: LuauEffects.Gradient? = nil
         var canCache = true
         var role: String?
         var center = false
@@ -1639,22 +1670,8 @@ internal enum LuauUIBridge {
         case "mb": el = el.mb(try propNum(v, k))
         case "ml": el = el.ml(try propNum(v, k))
         case "gap": el = el.gap(try propNum(v, k))
-        case "align":
-            switch readPropValue(v) {
-            case .str("start"): el = el.itemsStart()
-            case .str("center"): el = el.itemsCenter()
-            case .str("end"): el = el.itemsEnd()
-            case .str("stretch"): el = el.itemsStretch()
-            case let other: throw LuauRuntimeError(value: .string("align must be start, center, end or stretch, got \(other.typeName)"))
-            }
-        case "justify":
-            switch readPropValue(v) {
-            case .str("start"): el = el.justifyStart()
-            case .str("center"): el = el.justifyCenter()
-            case .str("end"): el = el.justifyEnd()
-            case .str("between"): el = el.justifyBetween()
-            case let other: throw LuauRuntimeError(value: .string("justify must be start, center, end or between, got \(other.typeName)"))
-            }
+        case "align": el = try LuauUIValues.applyAlign(el, readPropValue(v))
+        case "justify": el = try LuauUIValues.applyJustify(el, readPropValue(v))
         case "center":
             state.center = try propFlag(v, k)
         case "wrap":
@@ -1742,6 +1759,52 @@ internal enum LuauUIBridge {
             if !ot.isFrozen { state.canCache = false }
             let (x, y) = try LuauUIValues.xyPair(ot, prop: "offset", defaultValue: (0.0, 0.0))
             el = el.offset(x, y)
+        case "pressOffset":
+            guard case .table(let ot) = v else {
+                throw LuauRuntimeError(value: .string("pressOffset must be a table, got \(v.typeName)"))
+            }
+            if !ot.isFrozen { state.canCache = false }
+            let (x, y) = try LuauUIValues.xyPair(ot, prop: "pressOffset", defaultValue: (0.0, 0.0))
+            el = el.pressOffset(x, y)
+        case "gradient":
+            guard case .table(let gt) = v else {
+                throw LuauRuntimeError(value: .string("gradient must be a table, got \(v.typeName)"))
+            }
+            if !gt.isFrozen { state.canCache = false }
+            var g = state.gradient ?? LuauEffects.Gradient()
+            try g.readColors(gt, env: env)
+            state.gradient = g
+        case "angle":
+            let deg = try LuauUIValues.finite(k, readPropValue(v))
+            var g = state.gradient ?? LuauEffects.Gradient()
+            g.setAngle(deg)
+            state.gradient = g
+        case "radial":
+            let r = try LuauUIValues.positive(k, readPropValue(v))
+            var g = state.gradient ?? LuauEffects.Gradient()
+            g.setRadial(r)
+            state.gradient = g
+        case "cx":
+            let x = try LuauUIValues.finite(k, readPropValue(v))
+            var g = state.gradient ?? LuauEffects.Gradient()
+            g.setCx(x)
+            state.gradient = g
+        case "cy":
+            let y = try LuauUIValues.finite(k, readPropValue(v))
+            var g = state.gradient ?? LuauEffects.Gradient()
+            g.setCy(y)
+            state.gradient = g
+        case "bounce":
+            if let spring = try LuauEffects.bounce(readPropValue(v)) {
+                el = el.scaleMotion(spring)
+            }
+        case "loop":
+            switch readPropValue(v) {
+            case .str(let s): el = el.looping(try LuauEffects.parseLoop(s))
+            case .nil: break
+            case let other:
+                throw LuauRuntimeError(value: .string("loop must be a string, got \(other.typeName)"))
+            }
         case "pressScale":
             el = el.pressScale(try LuauUIValues.positive(k, readPropValue(v)))
         case "scale":
@@ -1789,16 +1852,7 @@ internal enum LuauUIBridge {
         switch k {
         case "color": state.textColor = try propColor(v, k, env: env)
         case "size": state.textStyle.size = try propNum(v, k)
-        case "weight":
-            switch readPropValue(v) {
-            case .str("regular"): state.textStyle.weight = env.weights[0]
-            case .str("medium"): state.textStyle.weight = env.weights[1]
-            case .str("semibold"): state.textStyle.weight = env.weights[2]
-            case .str("bold"): state.textStyle.weight = env.weights[3]
-            case .num(let n): state.textStyle.weight = Float(n)
-            case let other:
-                throw LuauRuntimeError(value: .string("weight must be regular, medium, semibold or bold, got \(other.typeName)"))
-            }
+        case "weight": state.textStyle.weight = try LuauUIValues.weight(env.weights, readPropValue(v))
         case "lineHeight": state.textStyle.lineHeight = try propNum(v, k)
         case "tracking": state.textStyle.letterSpacing = try propNum(v, k)
         case "mono":
@@ -1816,14 +1870,7 @@ internal enum LuauUIBridge {
             state.truncate = try propFlag(v, k)
         case "maxLines":
             state.maxLines = try LuauUIValues.nonNegInt(k, readPropValue(v))
-        case "textAlign":
-            switch readPropValue(v) {
-            case .str("start"): state.textStyle.align = .leading
-            case .str("center"): state.textStyle.align = .center
-            case .str("end"): state.textStyle.align = .trailing
-            case let other:
-                throw LuauRuntimeError(value: .string("textAlign must be start, center or end, got \(other.typeName)"))
-            }
+        case "textAlign": state.textStyle.align = try LuauUIValues.textAlign(readPropValue(v))
         case "focusable":
             if try propFlag(v, k) { el = el.focusable(true) }
         case "disabled":
@@ -1833,17 +1880,15 @@ internal enum LuauUIBridge {
         case "fadeOut":
             state.fadeOut = try propFlag(v, k)
         case "dir":
-            switch try propStr(v, k) {
-            case "auto":
-                el = el.dir(.auto)
-                state.textStyle.direction = nil
-            case "ltr":
-                el = el.dir(.ltr)
-                state.textStyle.direction = .ltr
-            case "rtl":
-                el = el.dir(.rtl)
-                state.textStyle.direction = .rtl
-            case let other: throw LuauRuntimeError(value: .string("dir must be auto, ltr or rtl, got \(other)"))
+            let s = try propStr(v, k)
+            guard let d = LuauUIValues.dir(s) else {
+                throw LuauRuntimeError(value: .string("unknown dir \(s)"))
+            }
+            el = el.dir(d)
+            switch d {
+            case .ltr: state.textStyle.direction = .ltr
+            case .rtl: state.textStyle.direction = .rtl
+            default: state.textStyle.direction = nil
             }
         case "cursor":
             let s = try propStr(v, k)
@@ -1862,10 +1907,14 @@ internal enum LuauUIBridge {
                 throw LuauRuntimeError(value: .string("dragAxis must be \"x\" or \"y\", got \(other.typeName)"))
             }
         case "hoverTransition":
-            switch try propStr(v, k) {
-            case "default": break
-            case "instant": el = el.hoverMotion(Anim<Float>.instant, Anim<Float>.instant)
-            case let other: throw LuauRuntimeError(value: .string("hoverTransition must be default or instant, got \(other)"))
+            switch readPropValue(v) {
+            case .str("instant"): el = el.hoverMotion(Anim<Float>.instant, Anim<Float>.instant)
+            case .str("default"), .nil: break
+            case .num(let n):
+                let anim = try LuauEffects.hoverSeconds(n)
+                el = el.hoverMotion(anim, anim)
+            case let other:
+                throw LuauRuntimeError(value: .string("hoverTransition must be default, instant or seconds, got \(other.typeName)"))
             }
         case "hoverGroup":
             if try propFlag(v, k) { el = el.hoverGroup() }
@@ -1874,11 +1923,8 @@ internal enum LuauUIBridge {
         case "revealOnHover":
             if try propFlag(v, k) { el = el.groupOpacity(0, 1) }
         case "helpSide":
-            switch readPropValue(v) {
-            case .str("top"): el = el.helpSide(.top)
-            case .str("right"): el = el.helpSide(.right)
-            case .str("left"): el = el.helpSide(.left)
-            default: break
+            if let side = LuauUIValues.helpSide(readPropValue(v)) {
+                el = el.helpSide(side)
             }
         case "helpOpen":
             if try propFlag(v, k) { el = el.helpOpen(true) }
@@ -1904,6 +1950,28 @@ internal enum LuauUIBridge {
             case .nil: break
             case let other:
                 throw LuauRuntimeError(value: .string("onMiddlePress must be a function, got \(other.typeName)"))
+            }
+        case "onDrag":
+            guard allowHandlers else {
+                try unknownProp(env: env, node: nil, name: k)
+                return true
+            }
+            switch readPropValue(v) {
+            case .funcValue: state.onDragVal = v
+            case .nil: break
+            case let other:
+                throw LuauRuntimeError(value: .string("onDrag must be a function, got \(other.typeName)"))
+            }
+        case "onLink":
+            guard allowHandlers else {
+                try unknownProp(env: env, node: nil, name: k)
+                return true
+            }
+            switch readPropValue(v) {
+            case .funcValue: state.onLinkVal = v
+            case .nil: break
+            case let other:
+                throw LuauRuntimeError(value: .string("onLink must be a function, got \(other.typeName)"))
             }
         case "onHover":
             guard allowHandlers else {
@@ -1941,6 +2009,69 @@ internal enum LuauUIBridge {
         return true
     }
 
+    /// `onDrag`: a pointer drag on the node (`El.onDrag`), as a `drag` event with `phase`, local
+    /// `x`/`y`, clamped normalized `fx`/`fy`, window travel `dx`/`dy`, `cancelled`, and mods
+    /// (`ui/mod.rs::drag`, upstream 89c85b2aa).
+    private static func attachDrag<State>(_ el: El<State>, fn: LuauValue, key: String?, env: UIRenderEnv) -> El<State> {
+        let scriptRef = env.script
+        let vmID = env.vmID
+        return el.onDrag { st, d, tx in
+            guard let script = scriptRef else { return }
+            let m = script.pressEventMods(tx.mods)
+            let phase: String
+            switch d.phase {
+            case .down: phase = "down"
+            case .move: phase = "move"
+            case .up: phase = "up"
+            }
+            func norm(_ p: Float, _ size: Float) -> Float {
+                size > 0.0 && p.isFinite ? min(max(p / size, 0.0), 1.0) : 0.0
+            }
+            let ev = LuauTable()
+            ev.rawSet("kind", value: .string("drag"))
+            if let key { ev.rawSet("key", value: .string(key)) }
+            ev.rawSet("shift", value: .bool(m.shift))
+            ev.rawSet("alt", value: .bool(m.alt))
+            ev.rawSet("mod", value: .bool(m.mod))
+            ev.rawSet("phase", value: .string(phase))
+            ev.rawSet("x", value: .number(Double(d.local.x)))
+            ev.rawSet("y", value: .number(Double(d.local.y)))
+            ev.rawSet("fx", value: .number(Double(norm(d.local.x, d.size.x))))
+            ev.rawSet("fy", value: .number(Double(norm(d.local.y, d.size.y))))
+            ev.rawSet("dx", value: .number(Double(d.delta.x)))
+            ev.rawSet("dy", value: .number(Double(d.delta.y)))
+            ev.rawSet("cancelled", value: .bool(d.isCancelled))
+            script.aroundWrite(state: &st, tx: &tx) { innerTx in
+                script.enter(tx: &innerTx) {
+                    try script.callHandlerIfCurrent(vmID: vmID, fn: fn, arg: .table(ev))
+                }
+            }
+        }
+    }
+
+    /// `onLink`: an inline link activation (`El.onLink`), as a `link` event naming `href` and mods
+    /// (`ui/mod.rs::link`, upstream 89c85b2aa).
+    private static func attachLink<State>(_ el: El<State>, fn: LuauValue, key: String?, env: UIRenderEnv) -> El<State> {
+        let scriptRef = env.script
+        let vmID = env.vmID
+        return el.onLink { st, href, tx in
+            guard let script = scriptRef else { return }
+            let m = script.pressEventMods(tx.mods)
+            let ev = LuauTable()
+            ev.rawSet("kind", value: .string("link"))
+            if let key { ev.rawSet("key", value: .string(key)) }
+            ev.rawSet("shift", value: .bool(m.shift))
+            ev.rawSet("alt", value: .bool(m.alt))
+            ev.rawSet("mod", value: .bool(m.mod))
+            ev.rawSet("href", value: .string(href))
+            script.aroundWrite(state: &st, tx: &tx) { innerTx in
+                script.enter(tx: &innerTx) {
+                    try script.callHandlerIfCurrent(vmID: vmID, fn: fn, arg: .table(ev))
+                }
+            }
+        }
+    }
+
     @inline(never)
     private static func finalizeAppliedProps<State>(_ el: inout El<State>, state: ApplyPropState, isText: Bool, env: UIRenderEnv) {
         if let callback = state.onPressVal, !state.isDisabled {
@@ -1966,6 +2097,12 @@ internal enum LuauUIBridge {
                     }
                 }
             }
+        }
+        if let onDragVal = state.onDragVal, !state.isDisabled {
+            el = attachDrag(el, fn: onDragVal, key: state.keyStr, env: env)
+        }
+        if let onLinkVal = state.onLinkVal, !state.isDisabled {
+            el = attachLink(el, fn: onLinkVal, key: state.keyStr, env: env)
         }
         if let onHoverVal = state.onHoverVal {
             let capturedKey = state.keyStr
@@ -2040,6 +2177,9 @@ internal enum LuauUIBridge {
         el = LuauMotion.apply(el, enter: state.enter, exit: state.exit, reduced: env.reducedMotion)
         if state.layout && !env.reducedMotion {
             el = el.animateLayout()
+        }
+        if let g = state.gradient {
+            el = g.apply(el)
         }
         switch state.clip {
         case .none: break
@@ -2122,17 +2262,19 @@ internal enum LuauUIBridge {
     }
 
     fileprivate static func buildBuiltin<State>(
-        _ kind: BuiltinNodeKind, content: String = "", layers: [LuauTable], env: UIRenderEnv, templates: Templates
+        _ kind: BuiltinNodeKind, content: String = "", layers: [LuauTable], env: UIRenderEnv, templates: Templates,
+        rich: LuauRich? = nil
     ) throws -> El<State> {
         let isText = kind == .text
         guard let style = layers.first, style.isFrozen else {
-            return try applyProps(layers, to: kind.element(content: content), isText: isText, env: env)
+            return try applyProps(layers, to: kind.element(content: content), isText: isText, env: env, rich: rich)
         }
         let key = Templates.Key(table: ObjectIdentifier(style), kind: kind, stateType: ObjectIdentifier(State.self))
         var el: El<State>
         var state: ApplyPropState
         if let cached = templates[key] as? Template<State>, cached.isCurrent(in: env) {
-            if layers.count == 1 {
+            // A `ui.rich` node always finishes under its own spans, so it never takes the whole template.
+            if layers.count == 1 && rich == nil {
                 el = cached.finished
                 if isText { el.plainText = content }
                 return el
@@ -2148,6 +2290,8 @@ internal enum LuauUIBridge {
                 guard state.canCache,
                       state.onPressVal == nil,
                       state.onMiddlePressVal == nil,
+                      state.onDragVal == nil,
+                      state.onLinkVal == nil,
                       state.onHoverVal == nil,
                       state.onScrollVal == nil else { return nil }
                 var finished = el
@@ -2156,7 +2300,7 @@ internal enum LuauUIBridge {
             }
             if var finished {
                 templates.insert(Template(table: style, under: el, props: state, finished: finished, env: env, colors: colors), for: key)
-                if layers.count == 1 {
+                if layers.count == 1 && rich == nil {
                     if isText { finished.plainText = content }
                     return finished
                 }
@@ -2167,6 +2311,9 @@ internal enum LuauUIBridge {
             try decodeProps(own, el: &el, state: &state, isText: isText, env: env)
         }
         finalizeAppliedProps(&el, state: state, isText: isText, env: env)
+        if let rich {
+            el = rich.apply(el, defaultColor: state.textColor ?? env.defaultTextColor)
+        }
         return el
     }
 
@@ -2201,7 +2348,8 @@ internal enum LuauUIBridge {
         unknownPropNodeName: String? = nil,
         forcedScrollY: Bool = false,
         forcedOnScroll: LuauValue? = nil,
-        forcedKey: String? = nil
+        forcedKey: String? = nil,
+        rich: LuauRich? = nil
     ) throws -> El<State> {
         var el = element
         var state = ApplyPropState(textStyle: env.baseTextStyle)
@@ -2227,6 +2375,9 @@ internal enum LuauUIBridge {
             state.keyStr = forcedKey
         }
         finalizeAppliedProps(&el, state: state, isText: isText, env: env)
+        if let rich {
+            el = rich.apply(el, defaultColor: state.textColor ?? env.defaultTextColor)
+        }
         return el
     }
 
