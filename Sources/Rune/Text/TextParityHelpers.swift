@@ -835,8 +835,10 @@ extension FontSmoothing {
     /// The CoreGraphics stages glyphs rasterise with: all of them for `.on`, all but the dilation
     /// for `.off`. On macOS `.on` draws as `.off` when the user turned smoothing off
     /// (`AppleFontSmoothing` 0), as AppKit and SwiftUI then do (`#954`).
+    /// Non-`.on` modes never query `AppleFontSmoothing` (upstream e1394b86f).
     public var pipeline: ApplePipeline {
-        pipeline(smoothingAllowedByUser: AppleFontSmoothingPreference.smoothingAllowedByUser)
+        guard honoursUserSmoothing else { return pipeline(smoothingAllowedByUser: true) }
+        return pipeline(smoothingAllowedByUser: AppleFontSmoothingPreference.smoothingAllowedByUser)
     }
 
     public func support(
