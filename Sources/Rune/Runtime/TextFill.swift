@@ -42,8 +42,16 @@ extension Runtime {
 
     private func fillTextWithin(budget: Double, reach: Float?) -> Bool {
         var more = false
+        let epoch = textSystem.currentFontEpoch
         for (id, rec) in nodeTextLayouts where rec.isInput {
             guard let p = rec.box.paragraphs, p.waiting else { continue }
+            // Shaped at an older font/fallback epoch (`drop_shaped`): its waiting paragraphs can't
+            // be filled in the new fonts. The field lays out again in them instead of waiting
+            // forever (`Node::text_epoch`, upstream `36b387414`).
+            if PaintKeep.textEpochStale(nodeTextEpoch: p.shapedEpoch, current: epoch, hasText: true) {
+                needsCommit = true
+                continue
+            }
             let rows = textRows[id] ?? (0, 0)
             let r = reach.map { max(rows.1 - rows.0, 0) * $0 + 1 } ?? Float.infinity
             guard let (built, moved) = textSystem.fillParagraphs(p, budget: budget, rows: rows, reach: r, field: id.rawValue) else {
