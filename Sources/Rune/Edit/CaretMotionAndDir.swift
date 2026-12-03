@@ -857,16 +857,37 @@ extension TextEdit {
         richMarks.compactMap { $0.mark.isPill ? ($0.start, $0.end) : nil }
     }
 
+    /// Pills and replacement spans as display byte ranges: atomic word units over
+    /// `displayPlain()` (`caret_motion::display_atomic_ranges`, upstream 17b7cc5ac).
+    private func displayAtomicRanges() -> [(Int, Int)] {
+        var ranges: [(Int, Int)] = richMarks.compactMap { m in
+            guard m.mark.isPill else { return nil }
+            let a = transformModelToDisplay(m.start)
+            let b = transformModelToDisplayEnd(m.end)
+            return a < b ? (a, b) : nil
+        }
+        ranges.append(contentsOf: displayReplacementRanges())
+        return ranges
+    }
+
     /// Steps back one Chromium-parity word/punctuation run (respecting ZWNJ joins and pills).
     public func prevWord(_ i: Int, platform: KeyPlatform = .current) -> Int {
         _ = platform
         if isSecure && !isRevealed { return 0 }
+        if hasDisplayTransforms {
+            let d = prevWordIn(displayPlain(), from: transformModelToDisplay(i), pills: displayAtomicRanges())
+            return transformDisplayToModel(d)
+        }
         return prevWordIn(text, from: i, pills: pillRangePairs)
     }
 
     /// Steps forward one Chromium-parity word/punctuation run (respecting platform conventions and pills).
     public func nextWord(_ i: Int, platform: KeyPlatform = .current) -> Int {
         if isSecure && !isRevealed { return text.utf8.count }
+        if hasDisplayTransforms {
+            let d = nextWordIn(displayPlain(), from: transformModelToDisplay(i), pills: displayAtomicRanges(), platform: platform)
+            return transformDisplayToModel(d)
+        }
         return nextWordIn(text, from: i, pills: pillRangePairs, platform: platform)
     }
 }

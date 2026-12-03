@@ -58,6 +58,9 @@ extension TextEdit {
         var lens: (Int, Int)
         var before: HistoryMeta
         var after: HistoryMeta
+        /// Forward raw edits when they differ from the single diff span `(at, removed, inserted)`,
+        /// for rebasing display transforms on undo/redo (`Change::shifts`, upstream 888cd328d).
+        var shifts: [TransformShift] = []
 
         static func == (l: HistoryChange, r: HistoryChange) -> Bool {
             l.at == r.at && HistoryText.sameBytes(l.removed, r.removed) && HistoryText.sameBytes(l.inserted, r.inserted)
@@ -66,6 +69,7 @@ extension TextEdit {
 
         var byteCost: Int {
             removed.utf8.count + inserted.utf8.count + before.byteCost + after.byteCost
+                + shifts.count * 24
         }
 
         /// The step from `before` to `after` (`Change::between`).
@@ -74,7 +78,7 @@ extension TextEdit {
         }
 
         /// The step from `before` to text `b` with `after` besides (`Change::to_text`).
-        static func toText(_ before: Snapshot, _ b: String, after: HistoryMeta) -> HistoryChange {
+        static func toText(_ before: Snapshot, _ b: String, after: HistoryMeta, rawShifts: [TransformShift] = []) -> HistoryChange {
             let a = before.text
             let (at, removed, inserted) = HistoryText.diff(a, b)
             return HistoryChange(
@@ -83,7 +87,8 @@ extension TextEdit {
                 inserted: HistoryText.slice(b, at, at + inserted),
                 lens: (a.utf8.count, b.utf8.count),
                 before: HistoryMeta.of(before),
-                after: after
+                after: after,
+                shifts: DisplayTransforms.normalize(rawShifts, at: at, del: removed, ins: inserted)
             )
         }
 
@@ -97,6 +102,12 @@ extension TextEdit {
         /// `next`, from this step's document after (`mid`), folded into this step: one step from
         /// this one's before to `next`'s after (`Change::join`).
         mutating func join(mid: String, next: HistoryChange) {
+            DisplayTransforms.join(
+                &shifts,
+                first: TransformShift(at: at, del: removed.utf8.count, ins: inserted.utf8.count),
+                next: next.shifts,
+                second: TransformShift(at: next.at, del: next.removed.utf8.count, ins: next.inserted.utf8.count)
+            )
             let saturatingAdd = { (a: Int, b: Int) -> Int in
                 let (sum, of) = a.addingReportingOverflow(b)
                 return of ? Int.max : sum

@@ -574,6 +574,9 @@ public struct TextEdit: Sendable, Equatable {
         var richMarks: [RichMarkRange]
         var blocks: [Block]
         var softBreaks: [Int]
+        /// Where this snapshot's raw text shifts start in `transformShiftLog` (upstream 888cd328d).
+        var shiftGeneration: Int = -1
+        var shiftStart: Int = 0
     }
 
     public static let maxHistorySteps = 128
@@ -709,6 +712,8 @@ public struct TextEdit: Sendable, Equatable {
                 typingStyle = .inherited
                 preedit = nil
                 preeditClauses.removeAll()
+                concealedStorage.removeAll()
+                replacementStorage.removeAll()
             } else if !isSecure && oldValue {
                 if case .unrecorded = undoGroupState {
                     syncRichInvariants()
@@ -758,6 +763,19 @@ public struct TextEdit: Sendable, Equatable {
     /// True when this is a masked multi-line secure field (`isSecure && multiline && !isRevealed`).
     public var isHiddenMultiline: Bool { isSecure && multiline && !isRevealed }
 
+    /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y
+    /// (`TextEdit::concealed`, upstream 226090a5e).
+    internal var concealedStorage: [Range<Int>] = []
+    /// Sorted, disjoint replacement text drawn in place of model ranges (`TextEdit::replacements`,
+    /// upstream 17b7cc5ac).
+    internal var replacementStorage: [TextReplacement] = []
+    /// Strict left-to-right byte-order drawing (`TextEdit::byte_order`, upstream 17b7cc5ac).
+    internal var byteOrderStorage: Bool = false
+    /// Raw text shifts since the last recorded undo step, so undo/redo rebases display transforms
+    /// exactly (`Group::Open(_, Vec<TransformShift>)` / `record_change_with_shifts`, 888cd328d).
+    internal var transformShiftLog: [TransformShift] = []
+    internal var transformShiftGeneration: Int = 0
+
     private var undoStack: [HistoryChange] = []
     private var redoStack: [HistoryChange] = []
     private var historyBytes: Int = 0
@@ -782,7 +800,10 @@ public struct TextEdit: Sendable, Equatable {
         lhs.dir == rhs.dir &&
         lhs.preedit?.text == rhs.preedit?.text &&
         lhs.preedit?.cursor == rhs.preedit?.cursor &&
-        lhs.preeditClauses == rhs.preeditClauses
+        lhs.preeditClauses == rhs.preeditClauses &&
+        lhs.concealedStorage == rhs.concealedStorage &&
+        lhs.replacementStorage == rhs.replacementStorage &&
+        lhs.byteOrderStorage == rhs.byteOrderStorage
     }
 
     public init(_ initial: String = "") {
@@ -831,6 +852,8 @@ public struct TextEdit: Sendable, Equatable {
         let lineCount = isSecure ? 0 : 1 + value.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
         blocks = Array(repeating: .paragraph, count: lineCount)
         softBreaks.removeAll()
+        concealedStorage.removeAll()
+        replacementStorage.removeAll()
         typingStyle = .inherited
         caretColumn = .free
         caretAffinity = .downstream
@@ -934,6 +957,10 @@ public struct TextEdit: Sendable, Equatable {
         let right = nextWordBoundary(from: left)
         anchor = left
         cursor = right
+        if let rep = replacementRangeAround(snapped) {
+            anchor = rep.lowerBound
+            cursor = rep.upperBound
+        }
         snapToPills()
         typingStyle = .inherited
         caretColumn = .free
@@ -1049,6 +1076,8 @@ public struct TextEdit: Sendable, Equatable {
             target = (isSecure && !isRevealed) ? 0 : lineStart(for: cursor)
         } else if let pillStart = pillBefore(cursor) {
             target = pillStart
+        } else if !word && hasDisplayTransforms {
+            target = displayBackspaceFrom(cursor)
         } else {
             target = word ? prevWordBoundary(from: cursor) : prevBackspaceBoundary(from: cursor)
         }
@@ -1079,6 +1108,8 @@ public struct TextEdit: Sendable, Equatable {
         let target: Int
         if let pillEnd = pillAfter(cursor) {
             target = pillEnd
+        } else if !word && hasDisplayTransforms {
+            target = displayDeleteTo(cursor)
         } else {
             target = word ? nextWordBoundary(from: cursor) : nextGraphemeBoundary(from: cursor)
         }
@@ -1107,6 +1138,8 @@ public struct TextEdit: Sendable, Equatable {
             nextPos = prevWordBoundary(from: cursor)
         } else if let pillStart = pillBefore(cursor) {
             nextPos = pillStart
+        } else if hasDisplayTransforms {
+            nextPos = prevVisibleChar(cursor)
         } else {
             nextPos = prevGraphemeBoundary(from: cursor)
         }
@@ -1125,6 +1158,8 @@ public struct TextEdit: Sendable, Equatable {
             nextPos = nextWordBoundary(from: cursor)
         } else if let pillEnd = pillAfter(cursor) {
             nextPos = pillEnd
+        } else if hasDisplayTransforms {
+            nextPos = nextVisibleChar(cursor)
         } else {
             nextPos = nextGraphemeBoundary(from: cursor)
         }
@@ -1144,6 +1179,8 @@ public struct TextEdit: Sendable, Equatable {
     private mutating func moveToLineEdge(end: Bool, extend: Bool, layout: ShapedText?, textSystem: TextSystem?) {
         if let layout, layout.cursorLineCount > 0 {
             lineEdge(end: end, in: layout, textSystem: textSystem ?? TextSystem(), extend: extend)
+        } else if hasDisplayTransforms {
+            setCursor(utf8Offset: displayLineEdge(end: end), extendSelection: extend)
         } else {
             setCursor(utf8Offset: end ? lineEnd(for: cursor) : lineStart(for: cursor), extendSelection: extend)
         }
@@ -1282,7 +1319,7 @@ public struct TextEdit: Sendable, Equatable {
             historyBytes = 0
             return false
         }
-        restoreChange((change.at, change.inserted.utf8.count, change.removed), change.before)
+        restoreChange((change.at, change.inserted.utf8.count, change.removed), change.before, shifts: change.shifts, reverse: true)
         redoStack.append(change)
         historyBytes += change.byteCost
         return true
@@ -1304,15 +1341,23 @@ public struct TextEdit: Sendable, Equatable {
             historyBytes = 0
             return false
         }
-        restoreChange((change.at, change.removed.utf8.count, change.inserted), change.after)
+        restoreChange((change.at, change.removed.utf8.count, change.inserted), change.after, shifts: change.shifts, reverse: false)
         undoStack.append(change)
         historyBytes += change.byteCost
         return true
     }
 
     /// Text bytes `at..<at + len` become `with`, and the rest of the document `meta` (`history::restore`).
-    private mutating func restoreChange(_ edit: (at: Int, len: Int, with: String), _ meta: HistoryMeta) {
+    private mutating func restoreChange(
+        _ edit: (at: Int, len: Int, with: String),
+        _ meta: HistoryMeta,
+        shifts: [TransformShift] = [],
+        reverse: Bool = false
+    ) {
         HistoryText.replace(&text, edit.at, edit.len, with: edit.with)
+        // Rebase surviving display transforms before `syncRichInvariants` snaps carets (888cd328d).
+        resetTransformShiftLog()
+        shiftDisplayTransformsForRestore((edit.at, edit.len, edit.with.utf8.count), shifts, reverse: reverse)
         cursor = meta.cursor
         anchor = meta.anchor
         secondaryCaretsStorage = meta.secondary.map { SecondaryCaret(anchor: $0.anchor, focus: $0.focus) }
@@ -1337,7 +1382,9 @@ public struct TextEdit: Sendable, Equatable {
             marks: marks,
             richMarks: richMarks,
             blocks: blocks,
-            softBreaks: softBreaks
+            softBreaks: softBreaks,
+            shiftGeneration: transformShiftGeneration,
+            shiftStart: transformShiftLog.count
         )
     }
 
@@ -1369,6 +1416,10 @@ public struct TextEdit: Sendable, Equatable {
     }
 
     internal mutating func recordUndoChange(before: Snapshot?, kind: EditKind = .other) {
+        // The raw text shifts this step made, for rebasing display transforms on undo/redo
+        // (`record_change_with_shifts`, 888cd328d). An open undo group keeps collecting them.
+        let rawShifts = before.map { transformShifts(since: $0) } ?? []
+        if !undoGroupState.isOpen { resetTransformShiftLog() }
         guard let before, isRecordingHistory else { return }
         // What the edit left, read in place: copying a long document to compare it costs more
         // than the edit.
@@ -1387,7 +1438,7 @@ public struct TextEdit: Sendable, Equatable {
             && before.blocks == after.blocks && before.softBreaks == after.softBreaks {
             return
         }
-        let change = HistoryChange.toText(before, text, after: after)
+        let change = HistoryChange.toText(before, text, after: after, rawShifts: rawShifts)
 
         // Public model text may have been replaced by the app: a history that doesn't lead to
         // the document this edit started from is dropped.
@@ -2227,6 +2278,9 @@ public struct TextEdit: Sendable, Equatable {
             let endIdx = text.utf8.index(text.utf8.startIndex, offsetBy: floored)
             return text[..<endIdx].unicodeScalars.count * "•".utf8.count
         }
+        if hasDisplayTransforms {
+            return transformModelToDisplay(byte)
+        }
         return min(max(0, byte), text.utf8.count)
     }
 
@@ -2337,9 +2391,13 @@ public struct TextEdit: Sendable, Equatable {
             }
         }()
         let hidden = isSecure && !isRevealed
+        // The layout is of the display text: step there and map back through concealed and
+        // replacement transforms (`input.rs::visual_step`, upstream 17b7cc5ac).
+        let transformed = hasDisplayTransforms
+        let curDisp = transformed ? displayIndex(forUTF8Offset: cursor) : cursor
         guard let (landing, flow) = CaretVisualStepper.visualIn(
             shaped,
-            at: cursor,
+            at: curDisp,
             side: caretAffinity,
             arrow: arrow,
             hidden: hidden
@@ -2348,17 +2406,20 @@ public struct TextEdit: Sendable, Equatable {
         }
         switch landing {
         case .at(let j, let side):
+            if transformed {
+                return (modelIndexStepping(j, forward: j >= curDisp), side)
+            }
             return (snapToGraphemeBoundary(j), side)
         case .edge:
             let forward = right == (flow == .ltr)
             let nextPos: Int = {
                 switch (forward, word) {
                 case (true, false):
-                    return pillAfter(cursor) ?? nextGraphemeBoundary(from: cursor)
+                    return pillAfter(cursor) ?? (transformed ? nextVisibleChar(cursor) : nextGraphemeBoundary(from: cursor))
                 case (true, true):
                     return nextWordBoundary(from: cursor)
                 case (false, false):
-                    return pillBefore(cursor) ?? prevGraphemeBoundary(from: cursor)
+                    return pillBefore(cursor) ?? (transformed ? prevVisibleChar(cursor) : prevGraphemeBoundary(from: cursor))
                 case (false, true):
                     return prevWordBoundary(from: cursor)
                 }
@@ -2479,6 +2540,10 @@ public struct TextEdit: Sendable, Equatable {
         nextGraphemeBoundary(from: offset)
     }
 
+    internal func prevGraphemeUTF8(from offset: Int) -> Int {
+        prevGraphemeBoundary(from: offset)
+    }
+
     internal mutating func setTextStorageRaw(_ newText: String) {
         self.text = newText
     }
@@ -2516,6 +2581,7 @@ extension TextEdit {
         let startIdx = stringIndex(forUTF8Offset: lo)
         let endIdx = stringIndex(forUTF8Offset: hi)
         text.replaceSubrange(startIdx..<endIdx, with: replacement)
+        noteTextReplace(lo, hi, replacement.utf8.count)
         let newCursor = lo + replacement.utf8.count
         cursor = newCursor
         anchor = newCursor

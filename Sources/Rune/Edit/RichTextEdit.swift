@@ -451,6 +451,7 @@ extension TextEdit {
     }
 
     internal mutating func snapToPills() {
+        snapToDisplayTransforms()
         guard richMarks.contains(where: { $0.mark.isPill }) else { return }
         if anchor == cursor {
             if let (s, e) = pillAround(cursor) {
@@ -478,8 +479,10 @@ extension TextEdit {
             blocks.removeAll()
             softBreaks.removeAll()
             typingStyle = .inherited
+            syncDisplayTransforms()
             return
         }
+        syncDisplayTransforms()
         let lineCount = 1 + text.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
         if blocks.count < lineCount {
             blocks.append(contentsOf: repeatElement(.paragraph, count: lineCount - blocks.count))
@@ -979,6 +982,7 @@ extension TextEdit {
             let eIdx = nextText.utf8.index(nextText.utf8.startIndex, offsetBy: b)
             nextText.replaceSubrange(sIdx..<eIdx, with: s)
             setTextStorageRaw(nextText)
+            noteTextReplace(a, b, insLen)
             let nextLines = max(1, blocks.count + added - removed)
             blocks = Array(repeating: .paragraph, count: nextLines)
             setSelectionRaw(anchor: a + insLen, cursor: a + insLen)
@@ -1069,6 +1073,7 @@ extension TextEdit {
         let eIdx = nextText.utf8.index(nextText.utf8.startIndex, offsetBy: b)
         nextText.replaceSubrange(sIdx..<eIdx, with: s)
         setTextStorageRaw(nextText)
+        noteTextReplace(a, b, insLen)
         setSelectionRaw(anchor: a + insLen, cursor: a + insLen)
         syncRichInvariants()
     }
@@ -1243,6 +1248,10 @@ extension TextEdit {
         if isSecure && !isRevealed {
             return (displayString, nil)
         }
+        if hasDisplayTransforms {
+            let d = display()
+            return (d.text, d.preedit)
+        }
         guard let pre = preedit else {
             return (text, nil)
         }
@@ -1261,6 +1270,9 @@ extension TextEdit {
         let s = clampScalarBoundary(start)
         let e = clampScalarBoundary(end)
         guard s < e else { return [] }
+        if hasDisplayTransforms {
+            return displayMap().mapRange(s, e)
+        }
         guard let pre = preedit else {
             return [s..<e]
         }
@@ -1371,7 +1383,7 @@ extension TextEdit {
 
     public func displayPills() -> [(range: Range<Int>, id: String)] {
         guard !isSecure else { return [] }
-        if preedit == nil {
+        if preedit == nil && !hasDisplayTransforms {
             return pills
         }
         return richMarks.compactMap { m in
@@ -1385,6 +1397,22 @@ extension TextEdit {
     internal func displayBlocks(for dispText: String) -> [Block] {
         let lineCount = 1 + dispText.utf8.reduce(0) { $0 + ($1 == 0x0A ? 1 : 0) }
         guard !blocks.isEmpty else { return Array(repeating: .paragraph, count: lineCount) }
+        if hasDisplayTransforms {
+            // Each display line takes the block of the model line its first byte maps to
+            // (`display_blocks`, upstream 226090a5e).
+            let map = displayMap()
+            var out: [Block] = []
+            out.reserveCapacity(lineCount)
+            var lineStart = 0
+            for (i, b) in dispText.utf8.enumerated() where b == 0x0A {
+                let ml = lineIndexOfUTF8(map.displayToModel(lineStart))
+                out.append(ml < blocks.count ? blocks[ml] : .paragraph)
+                lineStart = i + 1
+            }
+            let ml = lineIndexOfUTF8(map.displayToModel(lineStart))
+            out.append(ml < blocks.count ? blocks[ml] : .paragraph)
+            return out
+        }
         if preedit == nil {
             var out = blocks
             if out.count < lineCount {
@@ -1423,14 +1451,16 @@ extension TextEdit {
             setCursor(utf8Offset: delta < 0 ? 0 : text.utf8.count, extendSelection: extend)
             return
         }
+        let curDisp = hasDisplayTransforms ? displayIndex(forUTF8Offset: cursor) : cursor
         let goalX = caretColumn.goal ?? textSystem.caretRect(
-            in: shaped, utf8Offset: cursor, affinity: caretAffinity, pixelScale: pixelScale
+            in: shaped, utf8Offset: curDisp, affinity: caretAffinity, pixelScale: pixelScale
         ).x
         let landing = textSystem.moveLine(
-            in: shaped, utf8Offset: cursor, delta: delta, goalX: goalX,
+            in: shaped, utf8Offset: curDisp, delta: delta, goalX: goalX,
             affinity: caretAffinity, pixelScale: pixelScale
         )
-        let byte = landing?.utf8Offset ?? text.utf8.count
+        let rawByte = landing?.utf8Offset ?? text.utf8.count
+        let byte = hasDisplayTransforms && landing != nil ? modelIndexNearest(rawByte) : rawByte
         let finalOffset = outOfPill(snapToGraphemeBoundary(byte), forward: delta > 0)
         setSelectionRaw(anchor: extend ? anchor : finalOffset, cursor: finalOffset)
         caretColumn = .kept(goalX)
@@ -1450,8 +1480,8 @@ extension TextEdit {
             setCursor(utf8Offset: pos, extendSelection: extend)
             return
         }
-        let landing = textSystem.lineEdge(in: shaped, utf8Offset: cursor, toEnd: toEnd, affinity: caretAffinity)
-        let target = snapToGraphemeBoundary(landing.utf8Offset)
+        let landing = textSystem.lineEdge(in: shaped, utf8Offset: hasDisplayTransforms ? displayIndex(forUTF8Offset: cursor) : cursor, toEnd: toEnd, affinity: caretAffinity)
+        let target = snapToGraphemeBoundary(hasDisplayTransforms ? modelIndex(landing.utf8Offset) : landing.utf8Offset)
         setSelectionRaw(anchor: extend ? anchor : target, cursor: target)
         snapToPills()
         caretColumn = .free
