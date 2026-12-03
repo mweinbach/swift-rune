@@ -15,12 +15,13 @@ public enum RuneLuauModule {
         "color", "size", "weight", "lineHeight", "tracking", "mono",
         "tabular", "noWrap", "truncate", "selectable", "textAlign",
         "count", "estimatedRowHeight", "version", "renderRow", "rowKey", "rowVersions", "onVisibleRows",
-        "onHover", "onMiddlePress", "onScroll", "hoverTransition", "hoverGroup", "hoverGroupColor", "revealOnHover",
+        "onHover", "onMiddlePress", "onDrag", "onLink", "onScroll", "hoverTransition", "hoverGroup", "hoverGroupColor", "revealOnHover",
         "corners", "pin", "shadow", "selected", "focusable", "disabled",
         "helpSide", "helpOpen", "fadeOut", "dir",
         "cursor", "maxLines", "matched", "matchedCrop", "pressScale", "scale", "rotate", "origin", "offset",
         "outline", "outlineWidth", "raise", "cols", "aspect",
         "enter", "exit", "layout", "dragAxis",
+        "pressOffset", "bounce", "loop", "gradient", "angle", "radial", "cx", "cy",
     ]
 }
 
