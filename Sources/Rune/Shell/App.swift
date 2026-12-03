@@ -1373,6 +1373,8 @@ public struct App<State> {
     public var onGpuFallbackHook: ((GpuFallback) -> Void)? = nil
     public var turnScopeHook: ((inout State, (inout State) -> Void) -> Void)? = nil
     public var onReopenHook: ((inout State, Bool, inout Tx) -> Bool)? = nil
+    /// `App::dev_state` save/restore hooks (`51014376e`); set via `devState(save:restore:)`.
+    public var devStateHooks: DevStateHooks<State>? = nil
     public var onOpenUrlHook: ((inout State, String, inout Tx) -> Void)? = nil
     public var sameTabRouterHook: ((String) -> Bool)? = nil
     public var onWindowHook: ((WindowHandle) -> Void)? = nil

@@ -50,6 +50,13 @@ public enum MacOSApp {
         if let sceneName = parsed.sceneName, let applyScene = appBuilder.scenes[sceneName] {
             applyScene(&initialState, &initTx)
         }
+        // Desktop dev-restart handoff (`App.devState`, `RUNE_DEV_STATE_FILE`, `51014376e`):
+        // consumed once right after `init`, before `setup` and the first `view`.
+        let devStatePath = DevStateDesktopHandoff.begin(
+            hooks: appBuilder.devStateHooks,
+            windowKey: appBuilder.title,
+            state: &initialState
+        )
 
         let vp = parsed.viewportOverride ?? appBuilder.size
         // `RUNE_OPEN_INACTIVE`: a tool's launch (an accessibility probe, a capture) leaves the
@@ -527,34 +534,58 @@ public enum MacOSApp {
         })
         appBuilder.setupHook?(waker)
 
+        // Launch-time restorable state (`MacWindowOptions.restorableState`, `067559462`): restore
+        // AppKit's archived Space onto the still-hidden window, then re-apply explicit bounds.
+        if let restorable = appBuilder.macosWindowValue.restorableState,
+           MacOSRestorableStatePlan.defersInitialShow(
+               nonactivatingPanel: appBuilder.macosWindowValue.nonactivatingPanel,
+               hasRestorableState: appBuilder.macosWindowValue.hasRestorableState
+           ) {
+            MacOSRestorableState.restore(window: window, bytes: restorable)
+        }
+
         if initiallyHidden {
             ReadySignal.ready()
             windowlessDriver.start()
         } else {
-            if openInactive {
-                // Unfocused (`App::open_inactive`, `RUNE_OPEN_INACTIVE`): ordered front without
-                // becoming key or activating the app (`platform/macos.rs` `show_without_focus`).
-                window.orderFrontRegardless()
-            } else {
-                window.makeKeyAndOrderFront(nil)
-                window.makeFirstResponder(hostView)
-                if OpenInactiveLaunch.activatesAtLaunch(accessory: appBuilder.isAccessory) {
-                    app.activate(ignoringOtherApps: true)
+            // First window shows in `applicationDidFinishLaunching:` by default (`657ec3e90`);
+            // `RUNE_WINDOW_BEFORE_LAUNCH` opts back into showing before `NSApplication.run()`.
+            let beforeFinishLaunching = MacOSLaunchPolicy.shouldInitBeforeFinishLaunchingCurrentProcess(
+                accessory: appBuilder.isAccessory
+            )
+            MacOSLaunchShowGate.shared.schedule(beforeFinishLaunching: beforeFinishLaunching) { [weak window, weak hostView] in
+                guard let window, let hostView else { return }
+                if openInactive {
+                    // Unfocused (`App::open_inactive`, `RUNE_OPEN_INACTIVE`): ordered front without
+                    // becoming key or activating the app (`platform/macos.rs` `show_without_focus`).
+                    window.orderFrontRegardless()
+                } else {
+                    window.makeKeyAndOrderFront(nil)
+                    window.makeFirstResponder(hostView)
+                    if OpenInactiveLaunch.activatesAtLaunch(accessory: appBuilder.isAccessory) {
+                        app.activate(ignoringOtherApps: true)
+                    }
                 }
-            }
-            if appBuilder.openAs.isMaximized {
-                window.zoom(nil)
-                hostView.noteZoomCompleted()
-            }
-            if appBuilder.openAs.isFullScreen {
-                window.toggleFullScreen(nil)
+                if appBuilder.openAs.isMaximized {
+                    window.zoom(nil)
+                    hostView.noteZoomCompleted()
+                }
+                if appBuilder.openAs.isFullScreen {
+                    window.toggleFullScreen(nil)
+                }
             }
         }
 
+        let devStateBridge = devStatePath.flatMap { path in
+            appBuilder.devStateHooks.map { hooks in
+                MacOSDevStateHost.start(path: path, key: appBuilder.title, hooks: hooks, runtime: runtime)
+            }
+        }
         let overlays = appBuilder.createAttachedOverlays()
-        withExtendedLifetime((delegate, overlays)) {
+        withExtendedLifetime((delegate, overlays, devStateBridge)) {
             app.run()
         }
+        devStateBridge?.finish()
         try nativeTrace?.finish()
         windowlessDriver.stop()
         QuitLifecycle.finishOrderlyExit()
@@ -597,6 +628,7 @@ private final class RuneAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = AppIconRegistry.finishLaunch()
+        MacOSLaunchShowGate.shared.fire()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
