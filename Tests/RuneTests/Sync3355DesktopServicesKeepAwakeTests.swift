@@ -284,6 +284,66 @@ struct Sync3355DesktopServicesKeepAwakeTests {
         #expect(seeded.windowRequest == nil)
     }
 
+    // MARK: App / WindowSpec (`keep_awake_app_and_window_spec_builders_default_off_and_set`)
+
+    @Test func keepAwakeAppAndWindowSpecBuildersDefaultOffAndSet() {
+        let app = App(title: "Wall", size: Vec2(640, 480), dark: false, state: 0) { _, _ in el() }
+        #expect(!app.keepAwakeValue)
+        let on = app.keepAwake(true)
+        #expect(on.keepAwakeValue)
+        #expect(AppWindowSpec(app: on).keepAwakeValue)
+        #expect(!AppWindowSpec(app: app).keepAwakeValue)
+
+        let spec = AppWindowSpec(app: app, key: "wall").keepAwake(true)
+        #expect(spec.keepAwakeValue)
+        #expect(!spec.keepAwake(false).keepAwakeValue)
+    }
+
+    // MARK: Runtime + Cx (`keep_awake_tx_latches_merges_last_wins_and_updates_cx`)
+
+    @Test func keepAwakeTxLatchesIntoRuntimeAndCxObserves() {
+        let observed = LockedBox<[Bool]>([])
+        let rt = Runtime(state: 0, viewport: Vec2(320, 240), systemDark: true) { _, cx in
+            let awake = cx.keepAwake()
+            observed.mutate { if $0.last != awake { $0.append(awake) } }
+            return el()
+        }
+        #expect(!rt.keepAwake)
+        #expect(rt.takeWindowKeepAwake() == nil)
+
+        rt.frame(at: 0)
+        rt.update { _, tx in
+            tx.setKeepAwake(true)
+            tx.setKeepAwake(false)
+            tx.setKeepAwake(true)
+        }
+        #expect(rt.keepAwake)
+        #expect(rt.takeWindowKeepAwake() == true)
+        #expect(rt.takeWindowKeepAwake() == nil)
+        rt.frame(at: 0.016)
+        rt.update { _, tx in tx.setKeepAwake(false) }
+        rt.frame(at: 0.032)
+        #expect(observed.value == [false, true, false])
+        #expect(rt.takeWindowKeepAwake() == false)
+
+        // Host seeding / WindowHandle path changes Cx without a window request.
+        let seeded = rt.setKeepAwake(true)
+        let repeated = rt.setKeepAwake(true)
+        #expect(seeded)
+        #expect(!repeated)
+        #expect(rt.takeWindowKeepAwake() == nil)
+        rt.frame(at: 0.048)
+        #expect(observed.value == [false, true, false, true])
+
+        // Push route delivers instead of queueing.
+        let pushed = LockedBox<[Bool]>([])
+        rt.onKeepAwakeRequest = { on in pushed.mutate { $0.append(on) } }
+        rt.update { _, tx in tx.setKeepAwake(false) }
+        #expect(pushed.value == [false])
+        #expect(rt.takeWindowKeepAwake() == nil)
+        #expect(!rt.keepAwake)
+    }
+
     // MARK: WindowHandle (`keep_awake_window_handle_queues_events_and_tracks_state`)
 
     @Test func keepAwakeWindowHandleQueuesEventsAndTracksState() {
