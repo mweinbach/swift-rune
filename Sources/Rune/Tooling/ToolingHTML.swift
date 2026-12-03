@@ -840,6 +840,12 @@ public enum HTMLCSSExporter {
         }
         let resolvedColor = el.textColor ?? Tok.theme(dark: systemDark).text
         d.append(Decl("color", color(resolvedColor)))
+        // `css.rs` text-indent, else the continuation-line hanging indent (`c49e2103e`).
+        if s.textIndent != 0 {
+            d.append(Decl("text-indent", px(s.textIndent)))
+        } else if let hang = s.hangingIndent.cssTextIndent(px: { px($0) }) {
+            d.append(Decl("text-indent", hang))
+        }
 
         switch s.align {
         case .leading: break

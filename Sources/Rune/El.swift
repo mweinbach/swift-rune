@@ -3352,7 +3352,12 @@ public struct El<State> {
 
     public consuming func font(_ style: TextStyle) -> Self {
         var copy = self
+        // Per-element hanging indent and code-block style survive a style swap, as upstream's
+        // `TextCold` fields do (`c49e2103e`, `19d4ccfee`).
+        let keepHang = copy.textStyle.hangingIndent, keepCode = copy.textStyle.codeBlockStyle
         copy.textStyle = style
+        if style.hangingIndent.isNone { copy.textStyle.hangingIndent = keepHang }
+        if style.codeBlockStyle == .default { copy.textStyle.codeBlockStyle = keepCode }
         return copy
     }
 
