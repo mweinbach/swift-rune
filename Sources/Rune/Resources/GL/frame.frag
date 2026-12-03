@@ -474,6 +474,13 @@ void main() {
             float t;
             if (vUV.z > 0.0) {
                 t = length((screen - vRect.xy - vUV.xy) / vUV.zw);
+            } else if (vUV.z < 0.0) {
+                // Conic: uv = [cx, cy, -1, from_angle], CSS angle (0 at 12 o'clock, clockwise).
+                vec2 q = screen - vRect.xy - vUV.xy;
+                float horiz = (q.x < 0.0 ? -1.57079633 : 1.57079633);
+                float raw_a = (q.y == 0.0 ? (q.x == 0.0 ? 0.0 : horiz) : atan(q.x, -q.y));
+                float turn = (raw_a - vUV.w) * 0.159154943;
+                t = turn - floor(turn);
             } else {
                 t = 0.5 + dot(screen - center, vUV.xy);
             }

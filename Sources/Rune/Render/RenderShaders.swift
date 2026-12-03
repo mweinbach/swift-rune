@@ -853,6 +853,14 @@ fn clip_alpha(p: vec2<f32>, c: vec4<f32>, packed: vec4<u32>) -> f32 {
                 float t;
                 if (i.uv.z > 0.0) {
                     t = length((screen - i.rect.xy - i.uv.xy) / i.uv.zw);
+                } else if (i.uv.z < 0.0) {
+                    // Conic: uv = [cx, cy, -1, from_angle]; q.y == 0 handled explicitly so fast-math
+                    // atan2(q.x, -0.0) never flips sign.
+                    float2 q = screen - i.rect.xy - i.uv.xy;
+                    float horiz = select(1.57079633, -1.57079633, q.x < 0.0);
+                    float raw_a = select(atan2(q.x, -q.y), select(horiz, 0.0, q.x == 0.0), q.y == 0.0);
+                    float turn = (raw_a - i.uv.w) * 0.159154943;
+                    t = turn - floor(turn);
                 } else {
                     t = 0.5 + dot(screen - center, i.uv.xy);
                 }

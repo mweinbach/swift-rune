@@ -639,6 +639,13 @@ public enum CpuBootShade {
             let dx = (p.x - i.rect.x - i.uv.x) / i.uv.z
             let dy = (p.y - i.rect.y - i.uv.y) / i.uv.w
             t = hypotf(dx, dy)
+        } else if i.uv.z < 0.0 {
+            // Conic (`uv` = `[cx, cy, -1, from_angle]`): CSS angle, 0 at 12 o'clock, clockwise.
+            let dx = p.x - i.rect.x - i.uv.x
+            let dy = p.y - i.rect.y - i.uv.y
+            let a = (dx != 0.0 || dy != 0.0 ? atan2f(dx, -dy) : 0.0) - i.uv.w
+            let turn = a * (1.0 / (2.0 * Float.pi))
+            t = turn - turn.rounded(.down)
         } else {
             t = 0.5 + (q.x * i.uv.x + q.y * i.uv.y)
         }
@@ -651,7 +658,7 @@ public enum CpuBootShade {
     }
 
     public static func linearRowOutside(_ i: RenderInstance, py: Float, x0: Float, x1: Float) -> Bool {
-        if i.uv.z > 0.0 { return false }
+        if i.uv.z != 0.0 { return false }
         let cx = i.rect.x + i.rect.z * 0.5
         let cy = i.rect.y + i.rect.w * 0.5
         let ta = 0.5 + ((x0 - cx) * i.uv.x + (py - cy) * i.uv.y)

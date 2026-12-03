@@ -484,9 +484,10 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     } else if (kind > 6.5) {
         let d = sd_rounded(screen - center, half, i.radii);
         if (kind > 10.5) {
-            // Radial (`uv.z > 0`) or angled linear (`uv.z == 0`) gradient stop segment from
-            // `fill` at t0 (`params.x`) to `border` at t1 (`params.w`); `+ 2.0` marks an open
-            // interior stop boundary so adjacent segments partition the quad without overlap.
+            // Radial (`uv.z > 0`), conic (`uv.z < 0`) or angled linear (`uv.z == 0`) gradient
+            // stop segment from `fill` at t0 (`params.x`) to `border` at t1 (`params.w`);
+            // `+ 2.0` marks an open interior stop boundary so adjacent segments partition the quad
+            // without overlap.
             let soft = max(i.params.z, 0.5);
             let cov = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
             let t0_raw = i.params.x;
@@ -498,6 +499,14 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             var t: f32;
             if (i.uv.z > 0.0) {
                 t = length((screen - i.rect.xy - i.uv.xy) / i.uv.zw);
+            } else if (i.uv.z < 0.0) {
+                let q = screen - i.rect.xy - i.uv.xy;
+                // Handle q.y == 0 explicitly so fast-math Metal atan2(q.x, -0.0) never flips sign.
+                let horiz = select(1.57079633, -1.57079633, q.x < 0.0);
+                let raw_a = select(atan2(q.x, -q.y), select(horiz, 0.0, q.x == 0.0), q.y == 0.0);
+                let a = raw_a - i.uv.w;
+                let turn = a * 0.159154943;
+                t = turn - floor(turn);
             } else {
                 t = 0.5 + dot(screen - center, i.uv.xy);
             }
