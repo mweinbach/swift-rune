@@ -114,7 +114,7 @@ struct Sync3355KitNumberFieldScrubTests {
             )
         }
         rt.frame(at: 0)
-        let r = try #require(Self.rect(rt, suffix: "/prefix"))
+        let r = try #require(Self.rect(rt, suffix: "/@prefix"))
         let p = Vec2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
         rt.pointerMove(to: p, at: 0)
         rt.pointerDown(at: p, at: 0)
@@ -158,7 +158,7 @@ struct Sync3355KitNumberFieldScrubTests {
             )
         }
         rt.frame(at: 0)
-        let r = try #require(Self.rect(rt, suffix: "/prefix"))
+        let r = try #require(Self.rect(rt, suffix: "/@prefix"))
         let p = Vec2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
         rt.pointerDown(at: p, at: 0)
         rt.pointerMove(to: Vec2(p.x + 8, p.y), at: 0.01)
@@ -185,7 +185,7 @@ struct Sync3355KitNumberFieldScrubTests {
             )
         }
         rt.frame(at: 0)
-        let cover = try #require(Self.rect(rt, suffix: "/scrub"))
+        let cover = try #require(Self.rect(rt, suffix: "/@scrub"))
         let p = Vec2(cover[0] + cover[2] * 0.5, cover[1] + cover[3] * 0.5)
         rt.pointerDown(at: p, at: 0)
         rt.pointerMove(to: Vec2(p.x + 1, p.y), at: 0.01)
@@ -196,7 +196,7 @@ struct Sync3355KitNumberFieldScrubTests {
         #expect(rt.elements().first { $0.focused }?.key == "w-field-input")
         // Once focused the scrub cover is gone so the digits take text selection.
         rt.frame(at: 0.1)
-        #expect(Self.rect(rt, suffix: "/scrub") == nil)
+        #expect(Self.rect(rt, suffix: "/@scrub") == nil)
     }
 
     @Test("disabled and read-only fields never mount scrub targets")
@@ -208,6 +208,6 @@ struct Sync3355KitNumberFieldScrubTests {
                 .child(NumberField<S>(key: "r", s.nf, \.nf).scrub().readOnly().build(k, cx: cx))
         }
         rt.frame(at: 0)
-        #expect(Self.rect(rt, suffix: "/scrub") == nil)
+        #expect(Self.rect(rt, suffix: "/@scrub") == nil)
     }
 }
