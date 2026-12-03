@@ -235,7 +235,7 @@ public final class MacOSGlobalHotKeyBackend {
     private static let exclusiveOption: OptionBits = 1
 
     private final class RegistrationContext: @unchecked Sendable {
-        var handlersByNumericId: [UInt32: (String, @Sendable () -> Void)] = [:]
+        var handlersByNumericId: [UInt32: (String, @Sendable (ShortcutPhase) -> Void)] = [:]
         var refById: [String: EventHotKeyRef] = [:]
         var numericIdByStringId: [String: UInt32] = [:]
         var nextNumericId: UInt32 = 1
@@ -245,10 +245,11 @@ public final class MacOSGlobalHotKeyBackend {
     nonisolated(unsafe) private var eventHandlerRef: EventHandlerRef?
 
     public init() throws {
-        var spec = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
+        // b95c7652a: listen for releases too so hold-to-talk chords report `.released`.
+        var specs = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+        ]
         let userData = Unmanaged.passUnretained(context).toOpaque()
         let callback: EventHandlerUPP = { _, event, userData in
             guard let event, let userData else { return MacOSGlobalHotKeyBackend.eventNotHandledErr }
@@ -269,15 +270,18 @@ public final class MacOSGlobalHotKeyBackend {
             guard let (_, handler) = ctx.handlersByNumericId[hkId.id] else {
                 return MacOSGlobalHotKeyBackend.eventNotHandledErr
             }
-            handler()
+            guard let phase = GlobalShortcutKeyDecoding.carbonEventPhase(GetEventKind(event)) else {
+                return MacOSGlobalHotKeyBackend.eventNotHandledErr
+            }
+            handler(phase)
             return noErr
         }
 
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
             callback,
-            1,
-            &spec,
+            specs.count,
+            &specs,
             userData,
             &eventHandlerRef
         )
@@ -299,6 +303,13 @@ public final class MacOSGlobalHotKeyBackend {
     }
 
     public func register(id: String, chord: Chord, handler: @escaping @Sendable () -> Void) -> Result<Void, ShortcutError> {
+        register(id: id, chord: chord, onPhase: { phase in
+            if phase == .pressed { handler() }
+        })
+    }
+
+    /// Registers `chord`, reporting both `kEventHotKeyPressed` and `kEventHotKeyReleased` (b95c7652a).
+    public func register(id: String, chord: Chord, onPhase handler: @escaping @Sendable (ShortcutPhase) -> Void) -> Result<Void, ShortcutError> {
         guard let keyName = MacOSCarbonKeyMap.carbonKeyName(for: chord.chordKey),
               let code = MacOSCarbonKeyMap.keycode(forKeyName: keyName) else {
             return .failure(.invalidAccelerator(chord.canonicalString))
