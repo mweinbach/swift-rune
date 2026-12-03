@@ -199,6 +199,7 @@ struct CxEnvironmentState {
     var isMaximized: Bool = false
     var isFullScreen: Bool = false
     var windowBackdrop: WindowBackdrop = .none
+    var keepAwake: Bool = false
     var supportedBackdrops: Set<WindowBackdrop> = []
     var rendererKind: RendererKind = .gpu
     var wmState: WindowManagerState = .default
