@@ -442,3 +442,11 @@ extension DiffLayout {
     /// The 3 pt change bar at the left of each split pane (`BAR`).
     static var barWidthForTests: Float { 3 }
 }
+
+extension DiffMeasure {
+    /// One line-number column for `digits`-digit numbers in `font` (`Look::number_w` with
+    /// `Look::adv = mono_advance(font)`).
+    static func numberColumnWidthForTests(_ digits: Int, font: TextStyle) -> Float {
+        (Float(max(3, digits)) * monoAdvance(font) + 16).rounded(.up)
+    }
+}

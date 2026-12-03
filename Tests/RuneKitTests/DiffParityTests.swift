@@ -2135,7 +2135,10 @@ struct DiffParityTests {
         rt.update(at: t) { state, _ in state.wrap = true }
         settle()
         #expect(rt.elements().filter { !$0.exiting && $0.key == "wrap-code-1" }.count == 1)
-        #expect(try abs(rect("code-1-text")[2] - 156) < 0.1)
+        // A 275-point row less the 3-point bar, two measured number columns, and 12/24 code insets
+        // (upstream a916e15cb measures the gutter digit advance instead of assuming 0.6em).
+        let numberW = DiffMeasure.numberColumnWidthForTests(3, font: Kit.neutral(dark: false).ty.diffCodeFont)
+        #expect(try abs(rect("code-1-text")[2] - (275 - 3 - 2 * numberW - 36)) < 0.1)
         let narrow = try rect("df0.c2")
         #expect(narrow[3] > unwrapped)
         #expect(try abs(rect("df0.o3")[1] - (narrow[1] + narrow[3])) < 0.1)
@@ -2145,19 +2148,24 @@ struct DiffParityTests {
         #expect(try rect("df0.c2")[3] < narrow[3])
         rt.setViewport(Vec2(275, 400), pixelScale: 2)
         rt.update(at: t) { state, _ in
-            state.wrap = false
+            // Split honours `wrap` since upstream 3be7f0191; keep lines wrapped to fit split panes.
+            state.wrap = true
             state.setMode(.split)
         }
         settle()
         let old = try rect("scode-o-2")
         let new = try rect("scode-n-2")
         #expect(try rect("df0.c2")[3] > narrow[3])
-        #expect(try abs(rect("scode-o-2-text")[2] - 58.5) < 0.1)
+        // Each half grows to (row - 1-point divider) / 2, less the bar, one number column and code insets.
+        #expect(try abs(rect("scode-o-2-text")[2] - ((275 - 1) / 2 - 3 - numberW - 36)) < 0.1)
         #expect(old[0] + old[2] <= rt.viewport.x / 2 + 1)
         #expect(new[0] >= rt.viewport.x / 2)
         #expect(new[0] + new[2] <= rt.viewport.x + 1)
 
-        rt.update(at: t) { state, _ in state.setMode(.unified) }
+        rt.update(at: t) { state, _ in
+            state.wrap = false
+            state.setMode(.unified)
+        }
         settle()
         #expect(try rect("df0.c2")[3] == unwrapped)
     }

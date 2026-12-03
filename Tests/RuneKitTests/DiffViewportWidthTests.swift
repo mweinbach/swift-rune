@@ -1,5 +1,5 @@
 import Rune
-import RuneKit
+@testable import RuneKit
 import Testing
 
 @Suite("Unwrapped diff viewport")
@@ -16,8 +16,10 @@ struct DiffViewportWidthTests {
     @MainActor
     func rowWidthAndFarEdgeHover() throws {
         let (old, new) = sourceLines(count: 300)
-        let longestLine = new.map(\.utf8.count).max() ?? 0
         let file = FileDiff.fromTexts(path: "big.rs", old: old.joined(separator: "\n"), new: new.joined(separator: "\n"))
+        let codeFont = Kit.neutral(dark: true).ty.diffCodeFont
+        let gutterW = 3 + 2 * DiffMeasure.numberColumnWidthForTests(3, font: codeFont)
+        let lineW = DiffState(diff: file).fileCodeWidth(file: 0, font: codeFont)
         let rt = Runtime(state: DiffState(diff: file), viewport: Vec2(1200, 480), pixelScale: 2) { state, cx in
             let diff = DiffView<DiffState>(key: "dv", kit: .neutral(dark: true), get: { $0 }, set: { $0 = $1 })
                 .onComment { _, _, _ in }
@@ -50,13 +52,14 @@ struct DiffViewportWidthTests {
             let gutter = try #require(children.first { $0.key?.hasPrefix("dv-gutter-") == true })
             let code = try #require(children.first { $0.key?.hasPrefix("dv-code-") == true })
             let plusKey = try #require(children.compactMap(\.key).first { $0.hasSuffix("-plus") })
-            // Upstream reserves two 40-point number columns, a 3-point bar and 12/24 code insets.
-            let expected = max(bodyWidth, 83 + 36 + Float(longestLine) * 7.8)
+            // Upstream reserves two measured number columns, a 3-point bar and 12/24 code insets,
+            // and sizes the content to the widest measured line (upstream a916e15cb).
+            let expected = max(bodyWidth, gutterW + 36 + lineW)
             #expect(body.rect[2] == bodyWidth)
             #expect(abs(list.rect[2] - expected) <= 0.5)
             #expect(abs(row.rect[2] - expected) <= 0.5)
             #expect(line.rect == row.rect)
-            #expect(gutter.rect[2] == 83)
+            #expect(abs(gutter.rect[2] - gutterW) < 0.01)
             #expect(code.rect[1] == row.rect[1] && code.rect[3] == row.rect[3])
             #expect(abs(code.rect[0] + code.rect[2] - (row.rect[0] + expected)) <= 0.5)
             let point = Vec2(body.rect[0] + bodyWidth - 48, row.rect[1] + 19)
