@@ -445,6 +445,10 @@ public struct Tx {
     public internal(set) var dragModsValue: Mods = .none
     public internal(set) var dragOperationsValue: DragOperations = []
     public internal(set) var dropOperationValue: DragOperation? = nil
+    /// `Tx.dragId()` (`Tx::drag_id`, upstream 08dee131e).
+    public internal(set) var dragIdValue: FileDragId? = nil
+    /// A desktop drop callback ran (`last_drop_claimed`, upstream bf28c3b5a).
+    internal var fileDropClaimedMark: Bool = false
     public internal(set) var keyDirectionValue: Direction = .ltr
 
     // Mutation request fields (merged in Tx.merge)
@@ -1245,6 +1249,8 @@ public struct ElementHandlers<State> {
     public var onDrag: ((inout State, Drag, inout Tx) -> Void)?
     public var onDragEnd: ((inout State, Bool, inout Tx) -> Void)?
     public var drop: DropSpec<State>?
+    /// `El.onDropFileHandles` / `El.onDropRejectedFileHandles` (upstream bf28c3b5a).
+    public var dropFileHandles: DropFileHandlesSpec<State>? = nil
     public var dragOut: ((State) -> DragItem?)?
     public var dragThreshold: Float?
     /// `El.touchDragsAtOnce` (`Handlers::touch_at_once`).
@@ -4523,7 +4529,7 @@ public struct El<State> {
     public func onDropFiles(_ handler: @escaping (inout State, [URL], inout Tx) -> Void) -> Self {
         var copy = self
         copy.ensureDropSpec()
-        copy.handlers.drop?.onDropFiles = handler
+        copy.setDesktopDropFiles(handler)
         return copy
     }
 
@@ -4562,7 +4568,7 @@ public struct El<State> {
     public func onDropRejected(_ handler: @escaping (inout State, [URL], inout Tx) -> Void) -> Self {
         var copy = self
         copy.ensureDropSpec()
-        copy.handlers.drop?.onDropRejected = handler
+        copy.setDesktopDropRejected(handler)
         return copy
     }
 

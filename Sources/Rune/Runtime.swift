@@ -1001,7 +1001,11 @@ public final class Runtime<State> {
     internal var dropHoverKey: String? = nil
     internal var dropHoverAccepted: Bool = false
     internal var activeDropHoverEnd: ((inout State, inout Tx) -> Void)? = nil
-    internal var draggedFiles: [URL]? = nil
+    internal var draggedFiles: [URL]? = nil {
+        didSet { fileDragPayloadDidChange(from: oldValue) }
+    }
+    /// `FileDragId` allocation, `onFileDrag`, and handle drags (`Runtime/FileDragSession.swift`).
+    internal var fileDragSession = FileDragSessionState<State>()
     internal var draggedFilesPoint: Vec2? = nil
     internal var filesHeld: Bool = false
     internal var pendingDropMovePoint: Vec2? = nil
@@ -2536,6 +2540,7 @@ public final class Runtime<State> {
         frameTookDispatchedInput()
         dispatchPendingPaintHover(at: now, allowSettleBeforeInput: false)
         flushPlatformFrameWork(at: now)
+        flushFileDragSession(at: now)
         pollPlaygroundIfNeeded(at: now)
         applyPlaygroundIfNeeded(at: now)
         flushPendingPasteRequests(at: now)
@@ -16366,6 +16371,7 @@ public final class Runtime<State> {
             for path in entering {
                 if let idx = nodeByPath[path], let onWithin = flatNodes[idx].el.handlers.drop?.onDropHoverWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onWithin(&state, true, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16377,6 +16383,9 @@ public final class Runtime<State> {
             sync2921.activeDragPaths = urls
             sync2921.activeDragMods = slice2State.currentMods
             sync2921.activeDragOperations = .copy
+            // `notify_file_drag_enter` runs ahead of the step's hover callbacks (08dee131e).
+            setFileDragMeta(FileDragMeta(mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations), paths: urls)
+            notifyFileDragEnter(id: fileDragSession.currentOrAllocId(), payload: .paths(urls), meta: fileDragSession.meta, at: now)
             updateDropHoverWithin(at: pt)
             if let hit = hitTestDetailed(at: pt, predicate: { $0.el.handlers.drop != nil }),
                let spec = hit.node.el.handlers.drop {
@@ -16400,6 +16409,7 @@ public final class Runtime<State> {
                 }
                 if let onMoveWithin = spec.onDropMoveWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onMoveWithin(&state, pEv, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16430,6 +16440,7 @@ public final class Runtime<State> {
                 }
                 if let onMoveWithin = spec.onDropMoveWithin {
                     var tx = makeTx(at: now)
+                    tx.dragIdValue = fileDragTxId
                     onMoveWithin(&state, pEv, &tx)
                     applyTx(tx, at: now, markDirtyIfNotLiveOnly: !tx.liveOnlyRequested)
                 }
@@ -16528,6 +16539,7 @@ public final class Runtime<State> {
         countAsInput: Bool = true
     ) {
         claimPreparedText(from: tx)
+        if tx.fileDropClaimedMark { fileDragSession.lastDropClaimed = true }
         if countAsInput { inputHandlerRuns &+= 1 }
         var resolvedTx = tx
         if runPicks {
