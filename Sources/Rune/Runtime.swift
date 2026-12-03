@@ -24,7 +24,12 @@ internal struct FlatElement<State> {
     @inline(__always) var value: El<State> {
         _read {
             // The native buffer's span borrows the slot without copying its large element.
-            yield siblings.span[index]
+            // `Array.span` needs the Swift 6.2 runtime on Apple platforms (macOS/iOS 26+).
+            if #available(macOS 26.0, iOS 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *) {
+                yield siblings.span[index]
+            } else {
+                yield siblings[index]
+            }
         }
         _modify {
             detachFromSiblings()

@@ -2108,7 +2108,7 @@ extension Runtime {
             }
             var finalPaintedEdges = paintedEdges
             var hairlineAlpha: Float = 1.0
-            if el._cold?.isHairline == true {
+            if elPtr.pointee._cold?.isHairline == true {
                 let hl = snapHairlineRect(finalPaintedEdges, exact: exactEdgesPx)
                 finalPaintedEdges = hl.edges
                 hairlineAlpha = hl.alpha
@@ -2802,7 +2802,7 @@ extension Runtime {
                     let width: Float
                     let height: Float
                     var customImeArea: [Float]? = nil
-                    if let geoLines = el.textGeometryLines,
+                    if let geoLines = elPtr.pointee.textGeometryLines,
                        let g = TextGeometryLine.caret(lines: geoLines, content: edit.displayString, at: offset) {
                         x = rectPx.x / scale + g.x * sc.x
                         y = rectPx.y / scale + (g.y + g.z * 0.1) * sc.y
@@ -3270,7 +3270,7 @@ extension Runtime {
                         let lead = RetainedLabelDraws.bandPenLead(shaped: shaped, lineRange: 0..<shaped.lineGlyphRanges.count, scale: scale)
                         let ltrUnindented = resolvedText.style.textIndent >= 0
                             && !shaped.primaryIsRTL
-                            && el.textStyle.align == .leading
+                            && elPtr.pointee.textStyle.align == .leading
                         let maxEmPx: Float = lcdLayout.isSubpixel ? 128.0 : 384.0
                         let complete = textSystem.glyphAtlas.pageCount < 8
                             && maxEm * scale <= maxEmPx
