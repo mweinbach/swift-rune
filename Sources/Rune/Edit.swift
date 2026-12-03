@@ -723,6 +723,9 @@ public struct TextEdit: Sendable, Equatable {
         }
     }
     public var isRevealed: Bool = false
+    /// Whether this field holds keyboard focus, as the shell or app records it
+    /// (`TextEdit::focused`); kept across `replaceText`.
+    public var focused: Bool = false
     public var spellcheckEnabled: Bool = false
     public var marks: [TextMark] = []
     public internal(set) var richMarks: [RichMarkRange] = []
@@ -793,6 +796,7 @@ public struct TextEdit: Sendable, Equatable {
         lhs.fieldMultiline == rhs.fieldMultiline &&
         lhs.isSecure == rhs.isSecure &&
         lhs.isRevealed == rhs.isRevealed &&
+        lhs.focused == rhs.focused &&
         lhs.marks == rhs.marks &&
         lhs.richMarks == rhs.richMarks &&
         lhs.blocks == rhs.blocks &&

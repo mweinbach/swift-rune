@@ -72,6 +72,30 @@ struct Sync3355GraphicsEditLineWidgetTests {
         #expect(LineWidgetLayout.lineForOffset(61, tops: tops, bottoms: bottoms) == nil)
     }
 
+    @Test("a shaped field opens the gap: later carets, line tops and height move down")
+    func shapedTextOpensGap() {
+        let ts = TextSystem()
+        let text = "first\nsecond\nthird"
+        let shaped = ts.shape(text: text, style: TextStyle(), maxWidth: nil, pixelScale: 2.0)
+        #expect(shaped.lineCount == 3)
+        let (gapped, placed) = shaped.withLineWidgetGaps([LineWidgetRun(at: 7, height: 30, child: 4)], scale: 2.0)
+        #expect(placed.count == 1)
+        #expect(placed.first?.child == 4)
+        #expect(placed.first?.height == 60)
+        #expect(abs(gapped.size.y - (shaped.size.y + 30)) < 0.01)
+        #expect(abs(gapped.lineTopPt(0) - shaped.lineTopPt(0)) < 0.01)
+        #expect(abs(gapped.lineTopPt(1) - shaped.lineTopPt(1)) < 0.01)
+        #expect(abs(gapped.lineTopPt(2) - (shaped.lineTopPt(2) + 30)) < 0.01)
+        let before = ts.caretRect(in: shaped, utf8Offset: 14, pixelScale: 2.0)
+        let after = ts.caretRect(in: gapped, utf8Offset: 14, pixelScale: 2.0)
+        #expect(abs(after.y - (before.y + 30)) < 0.01)
+        let first = ts.caretRect(in: gapped, utf8Offset: 2, pixelScale: 2.0)
+        #expect(abs(first.y - ts.caretRect(in: shaped, utf8Offset: 2, pixelScale: 2.0).y) < 0.01)
+        #expect(gapped.lineIndex(atLocalY: gapped.lineTopPt(2) + 1, lineCount: 3) == 2)
+        // No widgets: unchanged.
+        #expect(shaped.withLineWidgetGaps([], scale: 2.0).placed.isEmpty)
+    }
+
     @Test("shape key is unchanged without widgets and differs with them")
     func shapeKeyMix() {
         let k: UInt64 = 0xDEAD_BEEF

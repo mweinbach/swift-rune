@@ -550,6 +550,16 @@ struct Sync3355GraphicsEditDisplayMapTests {
         #expect(reps(mc) == [rep(3..<5, "XX")])
     }
 
+    @Test("lineOfByte, lineRange and isComposing")
+    func lineAccessorsAndComposing() {
+        var e = TextEdit("ab\ncd")
+        #expect(e.lineOfByte(4) == 1)
+        #expect(e.lineRange(1) == 3..<5)
+        #expect(!e.isComposing)
+        _ = e.applyIme(.preedit("x", cursorUTF8: nil, clauses: []))
+        #expect(e.isComposing)
+    }
+
     @Test("undo and redo rebase across undo groups, newlines and multi-caret typing")
     func undoAndRedoRebaseAcrossUndoGroupNewlineAndMultiCaret() {
         var g1 = TextEdit("abcdef").withReplacements([(2..<4, "XX")])
