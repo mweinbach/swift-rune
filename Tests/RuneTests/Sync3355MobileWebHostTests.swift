@@ -206,8 +206,10 @@ struct Sync3355MobileWebHostTests {
     }
 
     @Test("without handle drop targets the default routing leaves drops unclaimed for the field-paste fallback")
-    func defaultDropRouting() {
+    func defaultDropRouting() throws {
         let host = WebAppHost(spec: AppSpec(title: "Drop", size: Vec2(100, 60), state: 0) { _, _ in el() })
+        // A drag reaches the runtime's live file-drag state once the page has drawn.
+        _ = try host.renderFrame(at: 0)
         _ = host.handleFileDrop(WebDropEvent(kind: .over, point: Vec2(10, 10)), at: 0)
         #expect(host.runtime.draggingFiles())
         _ = host.handleFileDrop(WebDropEvent(kind: .drop, point: Vec2(10, 10)), at: 0.01)
@@ -220,13 +222,17 @@ struct Sync3355MobileWebHostTests {
     @Test("keep-awake queues acquire/release commands only on change and drains runtime requests")
     func keepAwakeCommands() {
         var lock = WebKeepAwake()
-        #expect(lock.take() == -1)
-        #expect(lock.set(true))
-        #expect(lock.set(true) == false)
-        #expect(lock.take() == 1)
-        #expect(lock.take() == -1)
+        let idle = lock.take()
+        #expect(idle == -1)
+        let first = lock.set(true)
+        let again = lock.set(true)
+        #expect(first && !again)
+        let acquire = lock.take()
+        let drained = lock.take()
+        #expect(acquire == 1 && drained == -1)
         lock.set(false)
-        #expect(lock.take() == 0)
+        let release = lock.take()
+        #expect(release == 0)
         #expect(WebKeepAwake(wanted: true).pending == 1)
 
         let host = WebAppHost(spec: AppSpec(title: "Awake", size: Vec2(100, 60), state: 0) { _, _ in el() })
