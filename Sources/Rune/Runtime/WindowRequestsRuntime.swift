@@ -208,8 +208,9 @@ extension Runtime {
             }
         }
         if tx.requestPollRequested {
-            sync2921.pendingPollRequested = true
-            dirtyCommit(at: now, why: CommitWhy.poll)
+            // A follow-up poll, not a commit: only a poll that reports a change commits, so a
+            // pending `Tx.liveOnly` check stays armed until it answers (4e7faa49d).
+            noteRequestedPoll()
         }
         if tx.requestUrgentFrameRequested {
             sync2921.pendingUrgentFrame = true
