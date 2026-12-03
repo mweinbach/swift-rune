@@ -1944,6 +1944,10 @@ public enum RuneMultiWindow {
         headless: Bool = false
     ) -> WindowHandle {
         let anySpec = AnyWindowSpec(spec, handle: WindowHandle(key: spec.key), secondary: false)
+        if !headless, let scope = openedScope {
+            scope.append(anySpec)
+            return anySpec.handle
+        }
         if !headless {
             openedLock.lock()
             if let existing = desktopHandles[spec.key] {
@@ -1971,6 +1975,7 @@ public enum RuneMultiWindow {
 
     /// Drains windows queued via `openWindow`.
     public static func takeOpened() -> [AnyWindowSpec] {
+        if let scope = openedScope { return scope.drain() }
         openedLock.lock()
         let out = pendingOpened
         pendingOpened.removeAll()
@@ -1985,6 +1990,7 @@ public enum RuneMultiWindow {
         args: ToolingArgs,
         options: RunOptions = RunOptions()
     ) throws -> HeadlessRunner.Output {
+        if openedScope == nil { return try withOpenedScope { try runHeadless(windows, args: args, options: options) } }
         try args.checkCaptureArguments()
         let flat = flatten(windows)
         try validate(flat)
