@@ -1341,6 +1341,10 @@ public struct App<State> {
     public var onPopupMenuHook: ((inout State, PopupMenuRequest, inout Tx) -> Void)? = nil
     public var onFieldMenuHook: ((inout State, FieldMenuRequest, inout Tx) -> Void)? = nil
     public var onOpenFilesHook: ((inout State, [URL], inout Tx) -> Void)? = nil
+    /// `App::on_open_args`: raw args + caller cwd of every secondary launch (upstream 239089f70).
+    public var onOpenArgsHook: ((inout State, LaunchArgs, inout Tx) -> Void)? = nil
+    /// `App::single_instance_dbus`: whether Linux serves `org.freedesktop.Application` (default on).
+    public var singleInstanceDbusEnabled: Bool = true
     public var onDisplayCloseHook: (() -> Void)? = nil
     public var onDisplaysHook: ((inout State, [DisplayEvent], inout Tx) -> Void)? = nil
     public var onWindowGeometryHook: ((WindowGeometry) -> Void)? = nil
@@ -1813,6 +1817,29 @@ public struct App<State> {
     public func onOpenFiles(_ hook: @escaping (inout State, [URL], inout Tx) -> Void) -> App<State> {
         var copy = self
         copy.onOpenFilesHook = hook
+        return copy
+    }
+
+    /// Runs on the UI thread with the full raw command-line arguments and caller working directory
+    /// (`LaunchArgs`) of every secondary process handed off by `SingleInstance.claim` (Linux,
+    /// Windows, and unbundled macOS executables) (`App::on_open_args`).
+    ///
+    /// Preserves non-UTF-8 Unix filenames, arbitrary CLI flags, and relative paths alongside the
+    /// invoking process's working directory. `onOpenUrl` keeps receiving matching links. When this
+    /// hook handles a secondary launch, Rune does not fire `onReopen`; bringing a window forward is
+    /// up to the hook. Never called on web or mobile.
+    public func onOpenArgs(_ hook: @escaping (inout State, LaunchArgs, inout Tx) -> Void) -> App<State> {
+        var copy = self
+        copy.onOpenArgsHook = hook
+        return copy
+    }
+
+    /// Controls whether `SingleInstance.claim` serves `org.freedesktop.Application` on the Linux
+    /// session bus for the app's id (default `true`; `App::single_instance_dbus`). Socket handoff
+    /// (`onOpenArgs`, `onOpenUrl`, `onReopen`) stays active either way.
+    public func singleInstanceDbus(_ enabled: Bool) -> App<State> {
+        var copy = self
+        copy.singleInstanceDbusEnabled = enabled
         return copy
     }
 
