@@ -79,6 +79,22 @@ private func findTreeNodeValue(_ node: Any, forKey targetKey: String) -> String?
     return nil
 }
 
+private func findTreeField(_ node: Any, key targetKey: String, field: String) -> String? {
+    if let dict = node as? [String: Any] {
+        if (dict["key"] as? String) == targetKey, let value = dict[field] as? String {
+            return value
+        }
+        for (_, v) in dict {
+            if let found = findTreeField(v, key: targetKey, field: field) { return found }
+        }
+    } else if let arr = node as? [Any] {
+        for item in arr {
+            if let found = findTreeField(item, key: targetKey, field: field) { return found }
+        }
+    }
+    return nil
+}
+
 private func parseTree(_ data: Data) throws -> (keys: Set<String>, texts: [String]) {
     let json = try JSONSerialization.jsonObject(with: data)
     var keys = Set<String>()
@@ -118,11 +134,13 @@ struct Phase3KitUnblockedTests {
             args: ToolingArgs.parse(["--script", script, "--at", "1.50"])
         )
         let parsed1 = try parseTree(after.treeJSON)
-        // RollingText splits digits/chars into individual text leaves (`1`, `0`, `s`, `$`, `1`, `0`, `.`, `4`, `5`, `1`, `1`, `1`, `.`, `7`, `K`).
-        let joined = parsed1.texts.joined(separator: " ")
-        #expect(joined.contains("1 0 s"))
-        #expect(joined.contains("$ 1 0 . 4 5"))
-        #expect(joined.contains("1 1 1 . 7 K"))
+        _ = parsed1
+        // RollingText (rolling-number wheels, upstream 0fe180b4b) draws digit wheels; each label row
+        // carries its whole text as its label.
+        let json1 = try JSONSerialization.jsonObject(with: after.treeJSON)
+        #expect(findTreeField(json1, key: "secs", field: "label") == "10s")
+        #expect(findTreeField(json1, key: "head-cost", field: "label") == "$10.45")
+        #expect(findTreeField(json1, key: "head-ctx", field: "label") == "111.7K")
     }
 
     @Test("kit-table: 100k artifacts initial render and column sorting")

@@ -454,22 +454,19 @@ struct FeedbackAndInputsTests {
             )
         }
         rt.frame(at: 0.0)
-        let initialGlyphs = rt.elements()
-            .filter { !$0.exiting && ($0.key?.hasPrefix("counter#") == true) }
-            .sorted { $0.rect[0] < $1.rect[0] }
-        #expect(initialGlyphs.count == 2)
-        let onesNineKey = initialGlyphs.last?.key
+        let initialCols = RollingTextProbe.columns(rt, "counter").filter { !$0.exiting }
+        #expect(initialCols.count == 2)
+        let onesNineKey = initialCols.last?.key
 
         rt.state.text = "109"
         rt.markNeedsCommit()
         rt.frame(at: 0.06)
         for i in 1...40 { rt.frame(at: 0.06 + Double(i) / 60.0) }
-        let updatedGlyphs = rt.elements()
-            .filter { !$0.exiting && ($0.key?.hasPrefix("counter#") == true) }
-            .sorted { $0.rect[0] < $1.rect[0] }
-        #expect(updatedGlyphs.count == 3)
-        let afterNineKey = updatedGlyphs.last?.key
-        #expect(onesNineKey != nil && onesNineKey == afterNineKey)
+        let updatedCols = RollingTextProbe.columns(rt, "counter").filter { !$0.exiting }
+        #expect(updatedCols.count == 3)
+        // The ones wheel is keyed by place, so "99" -> "109" keeps it.
+        #expect(onesNineKey != nil && onesNineKey == updatedCols.last?.key)
+        #expect(RollingTextProbe.shown(rt, "counter") == "109")
     }
 
     // MARK: - ShortcutRecorder (`shortcut_recorder.rs`, `tests/shortcut_recorder.rs`)
@@ -951,7 +948,7 @@ struct FeedbackAndInputsTests {
         #expect(rt.state.changes == 0)
     }
 
-    @Test("RollingText countdown preserves prefix identity and rolls entering/exiting glyphs by value direction")
+    @Test("RollingText countdown keeps every column and rolls its wheels down, then back up")
     func rollingTextCountdownAndValueDirectionRuntime() throws {
         struct S { var text = "0:30"; var val = 30.0 }
         let kit = Kit.neutral(dark: true)
@@ -964,51 +961,43 @@ struct FeedbackAndInputsTests {
             )
         }
         _ = rt.frame(at: 0.0)
-        let before = rt.elements()
-            .filter { !$0.exiting && ($0.key?.hasPrefix("cd#") ?? false) }
-            .sorted { $0.rect[0] < $1.rect[0] }
-        #expect(before.compactMap(\.text) == ["0", ":", "3", "0"])
+        let before = RollingTextProbe.columns(rt, "cd")
+        #expect(before.map { RollingTextProbe.face(rt, $0) } == ["0", ":", "3", "0"])
+        let rest = before.map { RollingTextProbe.roll(rt, $0) }
 
-        // Count down 30 -> 29: "0" and ":" keep keys & stay put, "3","0" exit down while "2","9" enter from top
+        // Count down 30 -> 29: every column keeps its key; "0" and ":" stay put; the tens and ones wheels roll down.
         rt.update { s, _ in s.text = "0:29"; s.val = 29.0 }
         var now = 0.0
         for _ in 0..<10 {
             now += 1.0 / 120.0
             _ = rt.frame(at: now)
         }
-        let activeMid = rt.elements().filter { !$0.exiting && ($0.key?.hasPrefix("cd#") ?? false) }
-        #expect(activeMid.contains { $0.key == before[0].key && $0.rect[1] == before[0].rect[1] })
-        #expect(activeMid.contains { $0.key == before[1].key && $0.rect[1] == before[1].rect[1] })
-        let exitingDown = rt.elements().filter { $0.exiting && ($0.key == before[2].key || $0.key == before[3].key) }
-        #expect(!exitingDown.isEmpty)
-        for ex in exitingDown {
-            #expect(ex.rect[1] > before[2].rect[1] + 0.5)
+        let mid = RollingTextProbe.columns(rt, "cd")
+        #expect(mid.map(\.key) == before.map(\.key))
+        #expect(zip(mid, before).prefix(2).allSatisfy { abs($0.rect[0] - $1.rect[0]) < 0.01 && abs($0.rect[1] - $1.rect[1]) < 0.01 }, "\"0\" and \":\" stay put")
+        try #require(mid.count == 4)
+        #expect(abs(RollingTextProbe.roll(rt, mid[0]) - rest[0]) < 1e-4, "the leading 0 holds")
+        for i in [2, 3] {
+            let moved = RollingTextProbe.roll(rt, mid[i]) - rest[i]
+            #expect(moved < -0.05 && moved > -0.95, "wheel \(i) rolls down one face: \(moved)")
         }
-        let entering = activeMid.filter { $0.key != before[0].key && $0.key != before[1].key }
-        #expect(entering.count == 2)
-        for ent in entering {
-            #expect(ent.rect[1] < ent.target[1] - 0.5)
-        }
-
-        // Settle and reverse back up 29 -> 30: entering "3" rolls up from below
         for _ in 0..<120 {
             now += 1.0 / 120.0
             _ = rt.frame(at: now)
         }
+        #expect(RollingTextProbe.shown(rt, "cd") == "0:29")
+
+        // Back up 29 -> 30: the tens wheel rolls up.
+        let settled = RollingTextProbe.roll(rt, RollingTextProbe.columns(rt, "cd")[2])
         rt.update { s, _ in s.text = "0:30"; s.val = 30.0 }
-        now += 1.0 / 120.0
+        now += 1.0 / 60.0
         _ = rt.frame(at: now)
-        let risingThree = try #require(rt.elements().first { !$0.exiting && ($0.key?.hasPrefix("cd#") ?? false) && $0.text == "3" })
-        #expect(risingThree.rect[1] > risingThree.target[1] + 1.0)
+        let up = RollingTextProbe.roll(rt, RollingTextProbe.columns(rt, "cd")[2]) - settled
+        #expect(up > 0.02 && up < 0.95, "the tens wheel rolls up: \(up)")
     }
 
     private func rollingSpanWidth<S>(_ rt: Runtime<S>, prefix: String) throws -> Float {
-        let cells = rt.elements()
-            .filter { !$0.exiting && ($0.key?.hasPrefix("\(prefix)#") ?? false) }
-            .sorted { $0.rect[0] < $1.rect[0] }
-        let first = try #require(cells.first)
-        let last = try #require(cells.last)
-        return last.rect[0] + last.rect[2] - first.rect[0]
+        try #require(rt.presented(prefix)).rect[2]
     }
 
     @Test("RollingText width matches plain text, ZWJ emoji is one cell, and kept glyphs advance (tests/rolling_text.rs:182,200,211)")
@@ -1041,10 +1030,7 @@ struct FeedbackAndInputsTests {
                 .child(row().child(text(s.text).key("plain").font(s.font).noWrap()))
         }
         _ = emojiRt.frame(at: 0.0)
-        let cells = emojiRt.elements()
-            .filter { !$0.exiting && ($0.key?.hasPrefix("emoji#") ?? false) }
-            .sorted { $0.rect[0] < $1.rect[0] }
-            .compactMap(\.text)
+        let cells = RollingTextProbe.columns(emojiRt, "emoji").map { RollingTextProbe.face(emojiRt, $0) }
         #expect(cells == [family, " ", "2", " ", "👍🏽", " ", "e\u{301}"])
         let emojiRolledW = try rollingSpanWidth(emojiRt, prefix: "emoji")
         let emojiPlainW = try #require(emojiRt.element(byKey: "plain")).rect[2]
@@ -1177,48 +1163,8 @@ struct FeedbackAndInputsTests {
         }
     }
 
-    @Test("RollingText preserves entering glyphs and roll direction across layout-read retries (tests/rolling_text_retry.rs)")
-    func rollingTextLayoutReadRetriesKeepChangedGlyphsEnterAndDirection() throws {
-        final class Counter: @unchecked Sendable { var count = 0 }
-        struct RetryState {
-            var value: Int = 9
-            var reads: Bool
-            var views = Counter()
-        }
-        let kit = Kit.neutral(dark: true)
-        for reads in [true, false] {
-            let store = RollingTextStore()
-            let rt = Runtime(state: RetryState(reads: reads), viewport: Vec2(400, 120), pixelScale: 2.0, systemDark: true) { s, cx in
-                s.views.count += 1
-                if s.reads {
-                    _ = cx.layoutSize("probe")
-                } else {
-                    _ = cx.layoutWith("probe") { $0[2] }
-                }
-                return col()
-                    .p(20)
-                    .child(el().key("probe").size(Float(s.value) * 10.0, 10.0))
-                    .child(RollingText<RetryState>(key: "retry-count", value: "\(s.value)", kit: kit, store: store).value(Double(s.value)).build())
-            }
-            _ = rt.frame(at: 0.0)
-            var now = 0.0
-            for value in [8, 9] {
-                let before = rt.state.views.count
-                rt.update { s, _ in s.value = value }
-                now += 1.0 / 120.0
-                _ = rt.frame(at: now)
-                #expect(rt.state.views.count >= before + 2)
-                let digit = try #require(rt.elements().first { !$0.exiting && ($0.key?.hasPrefix("retry-count#") ?? false) })
-                #expect(digit.opacity < 0.5)
-                let dy = digit.rect[1] - digit.target[1]
-                #expect(value == 8 ? dy < -1.0 : dy > 1.0)
-                for _ in 0..<120 {
-                    now += 1.0 / 120.0
-                    _ = rt.frame(at: now)
-                }
-            }
-        }
-    }
+    // The layout-read retry roll check (tests/rolling_text_retry.rs, rewritten by upstream 0fe180b4b)
+    // lives in Sync3355KitRollingTextRetryTests.
 
     @Test("RollingText layout-read retry motion gate passes with zero findings (tests/rolling_text_retry.rs)")
     func rollingTextRetryMotionGate() {
