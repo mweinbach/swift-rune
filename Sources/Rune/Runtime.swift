@@ -3379,6 +3379,11 @@ public final class Runtime<State> {
         cx.envState.systemIncreasedContrast = cxSettings.systemIncreasedContrast
         cx.envState.systemScrollBars = cxSettings.scrollBarsState
         cx.envState.systemReducedMotion = cxSettings.hostReducedMotion
+        // `Cx::system_text_scale` / `system_languages` / `system_reduced_transparency` read the host
+        // settings (runtime/system_settings.rs); upstream e130c780c relies on this for Dynamic Type.
+        cx.envState.systemTextScale = cxSettings.systemTextScale
+        cx.envState.systemLanguages = cxSettings.systemLanguages
+        cx.envState.systemReducedTransparency = cxSettings.systemReducedTransparency
         cx.envState.safeAreaInsets = cxSettings.safeAreaInsets
         cx.envState.primaryPointer = cxSettings.primaryPointer
         cx.envState.pointerLocked = cxSettings.pointerLocked
@@ -3400,6 +3405,8 @@ public final class Runtime<State> {
             hoverNone: cx.hoverNone(),
             touchControls: cx.touchControls(),
             safeAreaInsets: cxSettings.safeAreaInsets,
+            reducedTransparency: cxSettings.systemReducedTransparency,
+            languagesGen: cxSettings.languagesGen,
             pointerMode: cx.envState.pointerMode.encodedUInt8,
             themeRevision: cxSettings.themeRevision
         )
@@ -5911,6 +5918,13 @@ public final class Runtime<State> {
         }
         lastCommittedSpecs = specs
         spareMotionSpecs.removeAll(keepingCapacity: spareMotionSpecs.capacity / 2 <= specs.count)
+        // `transitionMotion` must be known before the scene inserts a fresh node: `Scene.insertDelayed`
+        // reads it at insert, so a first entrance otherwise ignores it (upstream carries it on the spec).
+        for node in pass.nodes {
+            if let tm = node.el._cold?.transitionMotionAnims {
+                scene.setTransitionMotion(node.nodeId, enter: tm.enter, exit: tm.exit)
+            }
+        }
         measureRuntimePhase(.apply) {
             scene.commit(
                 specs,
@@ -12969,7 +12983,8 @@ public final class Runtime<State> {
             radius: p.corners.maxMagnitude,
             fill: fillColor,
             textColor: liveTextColor ?? sceneTextColor ?? el.textColor ?? (elementTextValue != nil ? cxSettings.viewDefaults.foreground : nil),
-            text: elementTextValue,
+            // A text built from several (a rolling label's glyphs) reads as its label (elements.rs).
+            text: elementTextValue ?? ((nodeIsSecure || el.role != .text) ? nil : el.a11yLabel),
             label: el.a11yLabel,
             help: resolvedRawHelp.map(runeHelpWords),
             selected: nodeIsSecure ? nil : (selectableSelectedSlice(snap, range: activeSelectionRanges[snap.path]) ?? el.a11ySelected),
@@ -17975,6 +17990,8 @@ public final class Runtime<State> {
         if focusedPath != flatNodes[nextIdx].path {
             finishPreeditIfNeeded(forPath: focusedPath, at: currentTime)
         }
+        // Tab focus moves fire onFocusChange / onFocusWithinChange like upstream focus_changed.
+        let prevTabNode: FlatNode? = focusedPath.flatMap { p in nodeByPath[p].map { flatNodes[$0] } }
         assignFocusPath(flatNodes[nextIdx].path, keyboard: true)
         focusedKey = flatNodes[nextIdx].key
         inputMachines.focusMachine.highlightedPath = nil
@@ -17991,6 +18008,7 @@ public final class Runtime<State> {
         } else {
             focusedLinkIndex = nil
         }
+        handleKitFocusTransition(prevNode: prevTabNode, newPath: focusedPath, at: currentTime)
         return true
     }
 

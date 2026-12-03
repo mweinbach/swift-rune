@@ -868,6 +868,9 @@ extension Runtime {
         let clamped = (scale.isFinite && scale > 0) ? scale : 1.0
         if clamped != cxSettings.systemTextScale {
             cxSettings.systemTextScale = clamped
+            // Upstream system_settings.rs bumps `languages_gen` so memos keyed on the
+            // environment rebuild on a text-scale change.
+            cxSettings.languagesGen &+= 1
             markNeedsCommit()
         }
     }
