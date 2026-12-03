@@ -3388,6 +3388,7 @@ public final class Runtime<State> {
         cx.envState.zoom = 1.0
         cx.envState.caret = focusedCaret
         cx.envState.selectionRects = computeSelectionBoxes(in: memoNodes)
+        cx.envState.keepAwake = sync2921.keepAwake.requested
         let envHash = MemoScope.environmentHash(
             systemDark: systemDark,
             pixelScale: pixelScale,

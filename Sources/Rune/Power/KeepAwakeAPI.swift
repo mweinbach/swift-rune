@@ -258,3 +258,74 @@ public final class KeepAwakeWindow {
         handle.unbindKeepAwake()
     }
 }
+
+// MARK: - Runtime (`RuntimeCore::set_keep_awake`, `HostState::window_keep_awake`)
+
+extension Runtime {
+    /// Active keep-awake request for this window, reported by `Cx.keepAwake()`.
+    public var keepAwake: Bool { sync2921.keepAwake.requested }
+
+    /// Updates `Cx.keepAwake()` from the host (`App.keepAwake` seed, `WindowHandle.setKeepAwake`)
+    /// and marks the view dirty when it changes; returns `true` when it changed
+    /// (`RuntimeCore::set_keep_awake`).
+    @discardableResult
+    public func setKeepAwake(_ keepAwake: Bool) -> Bool {
+        let changed = sync2921.keepAwake.setRequested(keepAwake)
+        if changed { markNeedsCommit() }
+        return changed
+    }
+
+    /// Takes the pending `Tx.setKeepAwake` update for the window host
+    /// (`host.window_keep_awake.take()`); `nil` when none, or when ``onKeepAwakeRequest``
+    /// already delivered it.
+    public func takeWindowKeepAwake() -> Bool? {
+        sync2921.keepAwake.takeWindowRequest()
+    }
+
+    /// Optional push route for `Tx.setKeepAwake`: called synchronously while the `Tx` applies,
+    /// instead of the host polling ``takeWindowKeepAwake()`` (`Host::apply_tx_keep_awake`).
+    public var onKeepAwakeRequest: ((Bool) -> Void)? {
+        get { sync2921.keepAwakeSink }
+        set { sync2921.keepAwakeSink = newValue }
+    }
+
+    /// Latches `Tx.setKeepAwake` during `applyTx` (`frame/latch.rs`).
+    internal func latchKeepAwake(_ tx: Tx) {
+        let before = sync2921.keepAwake.requested
+        guard sync2921.keepAwake.latch(tx) else { return }
+        if sync2921.keepAwake.requested != before { markNeedsCommit() }
+        if let sink = sync2921.keepAwakeSink, let request = sync2921.keepAwake.takeWindowRequest() {
+            sink(request)
+        }
+    }
+}
+
+extension Cx {
+    /// Whether this window currently requests keeping the display awake (`App.keepAwake`,
+    /// `Tx.setKeepAwake`, `WindowHandle.setKeepAwake`) (`Cx::keep_awake`).
+    public func keepAwake() -> Bool { envState.keepAwake }
+}
+
+// MARK: - App / window spec options (`App::keep_awake`, `WindowSpec::keep_awake`)
+
+extension App {
+    /// Requests that the platform keep the display awake while this window is shown (default
+    /// `false`). Toggle at runtime with `Tx.setKeepAwake` or `WindowHandle.setKeepAwake`
+    /// (`App::keep_awake`). Held while shown and released on disable, hide, close, or drop; see
+    /// ``KeepAwake`` for the per-platform backends. Fails soft if the platform is unavailable.
+    public func keepAwake(_ keepAwake: Bool) -> App<State> {
+        var copy = self
+        copy.keepAwakeValue = keepAwake
+        return copy
+    }
+}
+
+extension AppWindowSpec {
+    /// Keep the display awake while this window is shown, like `App.keepAwake`
+    /// (`WindowSpec::keep_awake`).
+    public func keepAwake(_ keepAwake: Bool) -> AppWindowSpec<State> {
+        var copy = self
+        copy.keepAwakeValue = keepAwake
+        return copy
+    }
+}

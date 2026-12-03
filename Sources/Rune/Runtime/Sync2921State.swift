@@ -370,6 +370,9 @@ internal struct Sync2921RuntimeState<State> {
     var pendingRepresentedFile: URL?? = nil
     var pendingHoldFrameMaxSeconds: Double? = nil
     var pendingUrgentFrame: Bool = false
+    /// `HostState::keep_awake` / `window_keep_awake` (`38695c064`, Power/KeepAwakeAPI.swift).
+    var keepAwake = KeepAwakeRuntimeState()
+    var keepAwakeSink: ((Bool) -> Void)? = nil
     var queuedOpenUrlThen: [(id: UInt64, url: String, sameTab: Bool)] = []
     var inFlightOpenUrlThen: [UInt64: TxOpenUrlThenRequest] = [:]
     var nextOpenUrlThenId: UInt64 = 1
