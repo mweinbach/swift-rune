@@ -280,13 +280,9 @@ struct Sync3355KitDateTimeTimeFieldTests {
         #expect(d.focusedKey() == "tf-period")
         d.send(.tab)
         #expect(d.focusedKey() == "after")
-        // TODO(s5-kit api): Swift `Runtime.advanceTabFocus` moves focus without calling
-        // `handleKitFocusTransition`, so Tab never fires `onFocusChange` / `onFocusWithinChange`
-        // (upstream does). Drop `withKnownIssue` once core Tab traversal dispatches focus changes.
-        withKnownIssue("Tab traversal does not dispatch focus-change handlers in the Swift Runtime") {
-            #expect(!d.rt.state.time.isFocused)
-            #expect(d.rt.state.focusEvents == [true, false])
-        }
+        // Tab traversal dispatches focus-change handlers (S1 core, sync 3355).
+        #expect(!d.rt.state.time.isFocused)
+        #expect(d.rt.state.focusEvents == [true, false])
 
         // Backspace clears segment when allowEmpty is true.
         d.click("tf-minute")

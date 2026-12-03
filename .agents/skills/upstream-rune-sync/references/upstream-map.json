@@ -25644,7 +25644,7 @@
       "upstreamName": "ios-hello",
       "upstreamPath": "examples/ios-hello",
       "cargoPackage": "ios-hello",
-      "swiftProduct": null,
+      "swiftProduct": "Rune",
       "swiftTarget": "Rune",
       "swiftPath": "Sources/Rune/IOS",
       "status": "n/a",
@@ -25880,6 +25880,12 @@
       "status": "partial",
       "swiftTarget": "RuneDockMenuProbe",
       "note": "The macOS example suite passed “rune-dock-menu-probe configures accessory dock items, icon, and actions”. See ContentExamplesParityTests.swift, dockMenuProbeSmoke."
+    },
+    {
+      "upstreamPath": "crates/rune/examples/effect_damage_cost.rs",
+      "status": "partial",
+      "swiftTarget": "RuneEffectDamageCost",
+      "note": "Sync 3355 (73a372dd6): Sources/Examples/RuneEffectDamageCost/main.swift (S2 s2-capture); partial-frame damage cost probe; GPU timing paths per S2 map."
     },
     {
       "upstreamPath": "crates/rune/examples/effect_warm_bench.rs",

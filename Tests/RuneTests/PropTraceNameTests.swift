@@ -49,9 +49,14 @@ struct PropTraceNameTests {
         }
     }
 
+    @Test("brightness (custom id 100) reads brightness, as upstream props.rs")
+    func brightnessIdReadsBrightness() {
+        #expect(PropTraceName.name(PropId(100)) == "brightness")
+    }
+
     @Test("an unknown id reads custom, as upstream")
     func unknownIdsReadCustom() {
-        for raw: UInt16 in [18, 19, 20, 63, 97, 100, 119, 128, 4000] {
+        for raw: UInt16 in [18, 19, 20, 63, 97, 101, 119, 128, 4000] {
             #expect(PropTraceName.name(PropId(raw)) == "custom", "id \(raw)")
         }
     }
