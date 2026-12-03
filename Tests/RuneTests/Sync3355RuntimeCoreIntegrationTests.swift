@@ -16,7 +16,7 @@ struct Sync3355RuntimeCoreIntegrationTests {
 
     private static func layer(_ key: String) -> El<S> {
         col().key(key).size(80, 30).keyLayer { s, ev, _ in
-            if ev.key == .down { s.log.append(key); return true }
+            if ev.key == .arrowDown { s.log.append(key); return true }
             return false
         }
     }
@@ -33,7 +33,7 @@ struct Sync3355RuntimeCoreIntegrationTests {
                     .modalScope("host")
                     .child(el().key("modal-btn").size(120, 28).role(.button).label("modal-btn").focusable(true)
                         .onKey { s, ev, _ in
-                            if ev.key == .down { s.log.append("modal-btn"); return true }
+                            if ev.key == .arrowDown { s.log.append("modal-btn"); return true }
                             return false
                         })
                 if s.modalLayer { drawer = drawer.child(Self.layer("modal-layer")) }
@@ -50,19 +50,19 @@ struct Sync3355RuntimeCoreIntegrationTests {
         frame()
 
         // host-layer is inside host but outside the drawer: inert, so Down reaches modal-btn.
-        press(.down)
+        press(.arrowDown)
         #expect(rt.state.log == ["modal-btn"], "key layer inside an isolated host must be inactive")
 
         // outside-layer is outside host: stays active and handles Down.
         rt.update(at: t) { s, _ in s.outsideLayer = true }
         frame()
-        press(.down)
+        press(.arrowDown)
         #expect(rt.state.log.last == "outside-layer", "key layer outside the host stays active")
 
         // modal-layer inside the drawer (later in tree order) takes priority over outside-layer.
         rt.update(at: t) { s, _ in s.modalLayer = true }
         frame()
-        press(.down)
+        press(.arrowDown)
         #expect(rt.state.log.last == "modal-layer", "key layer inside the scoped modal is active")
     }
 }
