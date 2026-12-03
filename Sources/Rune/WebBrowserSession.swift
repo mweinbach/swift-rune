@@ -19,6 +19,7 @@ final class WebBrowserSession {
         var deltaMode: UInt32?
         var dark, reducedMotion, reducedTransparency, contrast, hover, coarse: Bool?
         var shift, ctrl, alt, cmd, field, altGraph, isMac, lostCapture: Bool?
+        var capsLock, numLock, scrollLock, hyper: Bool?
         var action: AccessibilityAction?
         var number, textScale, systemTextScale, timestampMs, timeStamp, perfNowMs: Double?
         var colors: [[Double]]?
@@ -74,6 +75,10 @@ final class WebBrowserSession {
     let takeFileDialogRequests: () -> Data?
     let takePointerLockCommand: () -> Int32
     let fileDialogBridge = WebFileDialogBridge()
+    /// `App.devState` reload bridge (`2f975a394`): key for a page path, restore, save.
+    let devStateKey: (String) -> String?
+    let restoreDevState: (String) -> Bool
+    let saveDevState: () -> String?
 
     init<State>(_ host: WebAppHost<State>) {
         waker = host.runtime.waker
@@ -126,6 +131,9 @@ final class WebBrowserSession {
         var webImagesSync = WebImagesSync()
         takeWebImages = { webImagesSync.takeJSONData(for: host.runtime.webImages()) }
         takeFileDialogRequests = { fileBridge.takeRequestsJSON() }
+        devStateKey = { host.devStateKey(pathname: $0) }
+        restoreDevState = { host.restoreDevState(encoded: $0) }
+        saveDevState = { host.saveDevState() }
         takePointerLockCommand = {
             defer { host.pendingPointerLockCommand = 0 }
             return host.pendingPointerLockCommand
@@ -284,6 +292,11 @@ final class WebBrowserSession {
                 host.runtime.dispatchModifiers(mods, at: now)
                 return false
             case "key", "keyup":
+                host.syncKeyModifierState(WebKeyModifierState(
+                    shift: event.shift == true, ctrl: event.ctrl == true, alt: event.alt == true, meta: event.cmd == true,
+                    capsLock: event.capsLock == true, numLock: event.numLock == true, scrollLock: event.scrollLock == true,
+                    altGraph: event.altGraph == true, hyper: event.hyper == true
+                ))
                 var mods = Mods(shift: event.shift == true, ctrl: event.ctrl == true,
                                 alt: event.alt == true, cmd: event.cmd == true, logo: event.cmd == true)
                 // On Windows European layouts AltGr sets both Ctrl and Alt; let those characters type (`#1226`).
@@ -306,6 +319,7 @@ final class WebBrowserSession {
                 let focused = event.focused ?? false
                 host.runtime.windowFocus(focused, at: now)
                 if !focused {
+                    host.resetKeyModifierState()
                     _ = host.runtime.keysLost(at: now)
                     host.runtime.cancelPointer(at: now)
                     _ = host.runtime.finishComposition(at: now)
