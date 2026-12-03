@@ -230,6 +230,12 @@ public struct TextStyle: Sendable, Hashable, Codable {
     /// (`TextDir::ByteOrder`, `El::text_byte_order`, upstream 17b7cc5ac). Part of the shape key
     /// through `Hashable` (`hash::byte_ordered`). Not encoded. See `TextStyle.byteOrder(_:)`.
     public internal(set) var isByteOrder: Bool = false
+    /// Continuation-line hanging indent (`TextCold::hanging_indent`, `El::hanging_indent`,
+    /// upstream `c49e2103e`). Not encoded.
+    public var hangingIndent: HangingIndent = .none
+    /// `Block.code` gutter, padding and spacing (`TextCold::code_block_style`, upstream
+    /// `19d4ccfee`). Not encoded.
+    public var codeBlockStyle: CodeBlockStyle = .default
 
     fileprivate func blockInsetsPx(at paragraph: Int, scale: Float, rtl: Bool) -> SIMD2<Float> {
         if placeholderIndent > 0 {
@@ -238,6 +244,7 @@ public struct TextStyle: Sendable, Hashable, Codable {
         }
         guard paragraph < paragraphBlocks.count else { return .zero }
         let block = paragraphBlocks[paragraph]
+        if block == .code { return codeBlockInsetsPx(at: paragraph, scale: scale) }
         let left = (block.indentPt(fontSize: size) * scale).rounded()
         return SIMD2(left, block == .code ? left : 0)
     }
@@ -4437,6 +4444,8 @@ public final class TextSystem: @unchecked Sendable {
             normalized.wrapAnywhere = false
             normalized.paragraphBlocks = []
             normalized.placeholderIndent = 0
+            normalized.hangingIndent = .none
+            normalized.codeBlockStyle = .default
             normalized.elide = .end
             normalized.maxLines = 0
             normalized.exactLines = false
@@ -7123,18 +7132,26 @@ public final class TextSystem: @unchecked Sendable {
             let emptyH = Self.specLineHeight(lineCount: 1, lineHeightPt: lhPt, scale: scale, exact: style.exactLines)
             let insets = style.blockInsetsPx(at: 0, scale: scale, rtl: style.direction == .rtl) / scale
             let emptyOriginX = style.direction == .rtl ? max(insets.x, (maxWidth ?? 0) - insets.y) : insets.x
-            return ShapedText(
-                size: Vec2(insets.x, emptyH),
+            // An empty code block keeps its spacing above and below (`19d4ccfee`).
+            let codeGapPt = style.codeVerticalGapPx(scale: scale) / scale
+            var empty = ShapedText(
+                size: Vec2(insets.x, emptyH + 2 * codeGapPt),
                 lineCount: 1,
                 lineHeight: lhPt,
                 glyphs: [],
                 underlines: [],
                 backgrounds: [],
-                lineStrings: [(0, "", 0, emptyOriginX, nil)],
+                lineStrings: [(0, "", codeGapPt, emptyOriginX, nil)],
                 forcedDirection: style.direction,
                 drawnText: "",
                 lineGlyphRanges: [0..<0]
             )
+            if codeGapPt > 0 {
+                empty.grownLineTopsPt = [codeGapPt]
+                empty.grownLineHeightsPt = [lhPt]
+                empty.grownLineMetricHeightsPt = [lhPt]
+            }
+            return empty
         }
         recordShapeCall()
 
@@ -7590,6 +7607,15 @@ public final class TextSystem: @unchecked Sendable {
             let insets = style.blockInsetsPx(at: paragraph, scale: scale, rtl: paraIsRTL)
             let availableWidthPx = maxWidth.map { max(1, $0 * scale - insets.x - insets.y) }
             let effectiveWrapWidthPx = style.wrap == .wrap ? availableWidthPx.map { CGFloat($0) } : nil
+            // Continuation-line hanging indent (`indent::resolve_hanging`, `c49e2103e`): measured once
+            // the paragraph wraps, then every line after its first is indented by it.
+            var paraHangPx: Float? = nil
+            func continuationHangPx(_ ts: CTTypesetter) -> Float {
+                if let cached = paraHangPx { return cached }
+                let px = HangingIndentLayout.paragraphPx(style.hangingIndent, typesetter: ts, text: shapedNS, start: u16Start, end: hardEnd, scale: scale)
+                paraHangPx = px
+                return px
+            }
 
             let segStart = u16Start
             if segStart == hardEnd {
@@ -7631,8 +7657,9 @@ public final class TextSystem: @unchecked Sendable {
                         var count: CFIndex
                         var emergency = false
                         var hangingStart: Int?
+                        let hangPx: Float = (lineIdxInPara > 0 && effectiveWrapWidthPx != nil && !style.hangingIndent.isNone) ? continuationHangPx(typesetter) : 0
                         if let wrapW = effectiveWrapWidthPx {
-                            let targetW = lineCaps?[lineIdxInPara] ?? wrapW
+                            let targetW = lineCaps?[lineIdxInPara] ?? (hangPx > 0 ? max(1, wrapW - CGFloat(hangPx)) : wrapW)
                             let suggested: CFIndex
                             if style.wrapAnywhere {
                                 suggested = CTTypesetterSuggestLineBreak(typesetter, cursor, Double(targetW))
@@ -7814,7 +7841,7 @@ public final class TextSystem: @unchecked Sendable {
                                 }
                             }
                             let baseLine = trimmed < count ? CTTypesetterCreateLine(typesetter, CFRangeMake(cursor, trimmed)) : ctLine
-                            let targetWPx = Double(availableWidthPx)
+                            let targetWPx = Double(max(1, availableWidthPx - hangPx))
                             if let jLine = CTLineCreateJustifiedLine(baseLine, 1.0, targetWPx) {
                                 ctLine = jLine
                             }
@@ -7827,7 +7854,7 @@ public final class TextSystem: @unchecked Sendable {
                             // spaces within it. The full CTLine still supplies every caret and glyph.
                             let word = CTTypesetterCreateLine(typesetter, CFRangeMake(cursor, hangingStart))
                             let wordWidthPx = Float(CTLineGetTypographicBounds(word, nil, nil, nil))
-                            let available = isParaLast ? max(0, (maxWidth ?? 0) * scale - insets.x - insets.y) : 0
+                            let available = isParaLast ? max(0, (maxWidth ?? 0) * scale - insets.x - insets.y - hangPx) : 0
                             fittingWidthPx = max(wordWidthPx, min(wPx, available))
                         }
                         out.append((ctLine, cursor, count, isParaLast, wPx, twPx, fittingWidthPx, emergency))
@@ -7841,7 +7868,7 @@ public final class TextSystem: @unchecked Sendable {
                 // `#933`: pills and `wrapAnywhere` text wrap prettily too (`line_break::break_new`
                 // breaks once with the pills' adjustments, scores, then breaks again with the caps
                 // first and the pills' adjustments after them).
-                if pretty, style.paragraphBlocks.isEmpty,
+                if pretty, style.paragraphBlocks.isEmpty, style.hangingIndent.isNone,
                    let wrapW = effectiveWrapWidthPx,
                    style.wrap == .wrap,
                    style.align != .justified,
@@ -7880,10 +7907,13 @@ public final class TextSystem: @unchecked Sendable {
                     }
                 }
 
-                for entry in paraLines {
+                for (lineInPara, entry) in paraLines.enumerated() {
                     let a0 = markerMap.authU16(forShapedU16: entry.segStart)
                     let a1 = markerMap.authU16(forShapedU16: entry.segStart + entry.count)
                     let sub = authoredSlice(fromAuthU16: a0, toAuthU16: a1)
+                    // A hanging continuation line starts inside its inline-start edge (`c49e2103e`).
+                    let hang = lineInPara > 0 ? (paraHangPx ?? 0) : 0
+                    let lineInsets = hang > 0 ? (paraIsRTL ? SIMD2(insets.x, insets.y + hang) : SIMD2(insets.x + hang, insets.y)) : insets
                     visualLines.append(VisualLine(
                         ctLine: entry.ctLine,
                         authUTF8Start: authUTF8Cursor,
@@ -7896,7 +7926,7 @@ public final class TextSystem: @unchecked Sendable {
                         trailingWsPx: entry.twPx,
                         isRTL: paraIsRTL,
                         isParaLast: entry.isParaLast,
-                        insetsPx: insets,
+                        insetsPx: lineInsets,
                         fittingWidthPx: entry.fittingWidthPx
                     ))
                     authUTF8Cursor += sub.utf8.count
@@ -7970,6 +8000,17 @@ public final class TextSystem: @unchecked Sendable {
             } else {
                 lineGrowthPx = []
             }
+        }
+        // `Block.code` outer spacing and inner vertical padding (`paragraphs/layout.rs` `code_vgap`,
+        // `19d4ccfee`): the lines of each code run move down past the gap before it.
+        let codeGapPx = style.codeVerticalGapPx(scale: scale)
+        if codeGapPx > 0, !visualLines.isEmpty {
+            if grownBoxes.isEmpty {
+                grownBoxes = CodeBlockLayout.uniformBoxes(count: visualLines.count, lineHeightPx: lhPx)
+                grownLineHeightsPx = Array(repeating: lhPx, count: visualLines.count)
+            }
+            let paras = CodeBlockLayout.paragraphIndices(lineU16Starts: visualLines.map(\.u16Start), in: shapedNS)
+            grownExtraPx += CodeBlockLayout.applyVerticalGaps(&grownBoxes, paragraphs: paras, blocks: style.paragraphBlocks, gapPx: codeGapPx)
         }
 
         // CoreText clusters use UTF-16 indices in the string containing pill markers.
@@ -9453,17 +9494,35 @@ public final class TextSystem: @unchecked Sendable {
                 lines.append((cursorUTF8, "", 0, isRTL, true, insets, cursorUTF8))
             } else if style.wrap == .wrap, let maxW = availableWidth {
                 let usePretty = pretty && !isRTL && style.align != .justified && style.maxLines == 0
-                    && !style.family.isMonospace && !containsStrongRTL(para)
-                let wrapped = PrettyLineBreaker.wrap(para, width: maxW, fontSize: style.size,
-                                                     wrapAnywhere: style.wrapAnywhere, pretty: usePretty,
-                                                     utf8Start: cursorUTF8, pillRanges: pillRanges,
-                                                     noWrapRanges: style.noWrapRanges) { ch, local in
-                    let byte = cursorUTF8 + local
-                    return (charAdvance(ch, atUTF8: byte), leadExtra(atUTF8: byte),
-                            trailExtra(endingAtUTF8: byte + ch.utf8.count))
+                    && !style.family.isMonospace && !containsStrongRTL(para) && style.hangingIndent.isNone
+                func wrapAt(_ text: String, base: Int, width: Float, pretty: Bool) -> [(start: Int, text: String, width: Float)] {
+                    PrettyLineBreaker.wrap(text, width: width, fontSize: style.size,
+                                           wrapAnywhere: style.wrapAnywhere, pretty: pretty,
+                                           utf8Start: cursorUTF8 + base, pillRanges: pillRanges,
+                                           noWrapRanges: style.noWrapRanges) { ch, local in
+                        let byte = cursorUTF8 + base + local
+                        return (charAdvance(ch, atUTF8: byte), leadExtra(atUTF8: byte),
+                                trailExtra(endingAtUTF8: byte + ch.utf8.count))
+                    }
+                }
+                var wrapped = wrapAt(para, base: 0, width: maxW, pretty: usePretty)
+                // Continuation lines wrap inside the hanging indent (`c49e2103e`).
+                var hangPt: Float = 0
+                if !style.hangingIndent.isNone, wrapped.count > 1 {
+                    hangPt = HangingIndentLayout.portablePt(style.hangingIndent, paragraph: para, scale: scale) { ch, local in
+                        let byte = cursorUTF8 + local
+                        return leadExtra(atUTF8: byte) + charAdvance(ch, atUTF8: byte) + trailExtra(endingAtUTF8: byte + ch.utf8.count)
+                    }
+                    if hangPt > 0 {
+                        let restStart = wrapped[1].start
+                        let rest = String(decoding: Array(para.utf8)[restStart...], as: UTF8.self)
+                        let tail = wrapAt(rest, base: restStart, width: max(invS, maxW - hangPt), pretty: false)
+                        wrapped = [wrapped[0]] + tail.map { (start: $0.start + restStart, text: $0.text, width: $0.width) }
+                    }
                 }
                 for (i, line) in wrapped.enumerated() {
-                    lines.append((cursorUTF8 + line.start, line.text, line.width, isRTL, i == wrapped.count - 1, insets, cursorUTF8))
+                    let lineInsets = (i > 0 && hangPt > 0) ? (isRTL ? SIMD2(insets.x, insets.y + hangPt) : SIMD2(insets.x + hangPt, insets.y)) : insets
+                    lines.append((cursorUTF8 + line.start, line.text, line.width, isRTL, i == wrapped.count - 1, lineInsets, cursorUTF8))
                 }
             } else if style.wrap == .ellipsis, let maxW = availableWidth, maxW > 0 {
                 let chars = Array(para)

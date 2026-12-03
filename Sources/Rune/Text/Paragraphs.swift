@@ -943,7 +943,7 @@ extension TextSystem {
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too.
         let line = style.resolvedLineHeight * scale
         let measuring = (prev?.waiting ?? false) && (maxPx.map { $0 < line } ?? false)
-        let wantsAscii = style.noWrapRanges.isEmpty && (measuring || (edited > ParagraphConstants.lazyMin * 8 && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin))
+        let wantsAscii = style.noWrapRanges.isEmpty && style.hangingIndent.isNone && (measuring || (edited > ParagraphConstants.lazyMin * 8 && countNewlines(content, at, at + edited) > ParagraphConstants.lazyMin))
         let ascii = wantsAscii ? asciiLine(style: style, scale: scale) : nil
         let runs = ascii.map { ParagraphRuns(ascii: $0, maxWidth: maxPx, edit: true) }
         if let t = tail.first?.start {
@@ -995,7 +995,7 @@ extension TextSystem {
             // A waiting record kept at the same width stays as it was; a run found here waits.
             // First paragraph with non-zero textIndent is shaped eagerly (`3592b1e33`).
             var wait: (Float, Float, UInt32, TextLayoutBox, Bool)? = nil
-            let skipDefer = (k == 0 && style.textIndent != 0) || !style.noWrapRanges.isEmpty
+            let skipDefer = (k == 0 && style.textIndent != 0) || !style.noWrapRanges.isEmpty || !style.hangingIndent.isNone
             if !skipDefer, let o = kept, !o.shaped {
                 wait = (o.height, o.widths.x, o.lines, o.layout, o.run)
             } else if !skipDefer, kept == nil, let r = f.run, let m = ascii ?? asciiLine(style: style, scale: scale) {
