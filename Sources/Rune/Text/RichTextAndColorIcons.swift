@@ -451,6 +451,9 @@ public struct RichSpan: Sendable, Hashable {
     public var underline: Bool?
     public var strikethrough: Bool?
     public var overline: Bool?
+    /// Underline colour (`Span::underline: Option<Color>`, upstream 89c85b2aa); `nil` draws the
+    /// underline in the run's colour. Only drawn while `underline` is on.
+    public var underlineColor: Color? = nil
 
     public init(_ byteRange: Range<Int>) {
         self.byteRange = max(0, byteRange.lowerBound)..<max(max(0, byteRange.lowerBound), byteRange.upperBound)
@@ -477,6 +480,8 @@ public struct RichSpan: Sendable, Hashable {
     public func italic(_ on: Bool = true) -> Self { var s = self; s.italic = on; return s }
     public func mono(_ on: Bool = true) -> Self { var s = self; s.monospace = on; return s }
     public func underline(_ on: Bool = true) -> Self { var s = self; s.underline = on; return s }
+    /// Underlines the range in `color` (`Span::underline(Some(color))`).
+    public func underline(color: Color) -> Self { var s = self; s.underline = true; s.underlineColor = color; return s }
     public func strikethrough(_ on: Bool = true) -> Self { var s = self; s.strikethrough = on; return s }
     public func overline(_ on: Bool = true) -> Self { var s = self; s.overline = on; return s }
 }
@@ -546,6 +551,7 @@ public enum RichSpanFlattener {
             var underline = false
             var strikethrough = false
             var overline = false
+            var underlineColor: Color? = nil
             var pad: Float = 0
 
             for sp in snappedSpans where sp.byteRange.lowerBound <= a && b <= sp.byteRange.upperBound {
@@ -558,9 +564,10 @@ public enum RichSpanFlattener {
                 if let ul = sp.underline { underline = ul }
                 if let st = sp.strikethrough { strikethrough = st }
                 if let ol = sp.overline { overline = ol }
+                if let uc = sp.underlineColor { underlineColor = uc }
             }
 
-            let span = TextSpan(
+            var span = TextSpan(
                 chunk,
                 color: color,
                 background: bg,
@@ -573,6 +580,7 @@ public enum RichSpanFlattener {
                 size: size,
                 pad: pad
             )
+            span.underlineColor = underline ? underlineColor : nil
 
             if var prev = merged.last,
                prev.color == span.color,
@@ -584,6 +592,7 @@ public enum RichSpanFlattener {
                prev.underline == span.underline,
                prev.strikethrough == span.strikethrough,
                prev.overline == span.overline,
+               prev.underlineColor == span.underlineColor,
                prev.pad == span.pad {
                 prev.text.append(span.text)
                 merged[merged.count - 1] = prev

@@ -226,6 +226,10 @@ public struct TextStyle: Sendable, Hashable, Codable {
     internal var spanBoxSpacers: [SpanBoxRun] = []
     /// Embedded `InlineBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
     internal var inlineBoxSpacers: [InlineBoxRun] = []
+    /// Strict logical left-to-right byte order with UAX #9 bidi reordering bypassed
+    /// (`TextDir::ByteOrder`, `El::text_byte_order`, upstream 17b7cc5ac). Part of the shape key
+    /// through `Hashable` (`hash::byte_ordered`). Not encoded. See `TextStyle.byteOrder(_:)`.
+    public internal(set) var isByteOrder: Bool = false
 
     fileprivate func blockInsetsPx(at paragraph: Int, scale: Float, rtl: Bool) -> SIMD2<Float> {
         if placeholderIndent > 0 {
@@ -507,6 +511,9 @@ public struct TextSpan: Sendable, Hashable {
     public var size: Float?
     /// Room (points) its background takes past the text on each side (`Span::bg_pad`).
     public var pad: Float
+    /// Underline colour (`Span::underline: Option<Color>`, 89c85b2aa); `nil` draws the underline
+    /// in the text colour. Only drawn while `underline` is on.
+    public var underlineColor: Color? = nil
 
     public init(
         _ text: String,
@@ -801,6 +808,9 @@ public struct ShapedText: @unchecked Sendable {
     public var lineHeight: Float
     public var glyphs: [PositionedGlyph]
     public var underlines: [SIMD4<Float>]
+    /// Per underline in `underlines`, its `Span::underline` colour (`nil` = the text colour);
+    /// empty when every underline takes the text colour.
+    public var underlineColors: [Color?] = []
     public var strikethroughs: [SIMD4<Float>] = []
     public var backgrounds: [(SIMD4<Float>, Color)]
     public var pillChips: [PillChipQuad] = []
@@ -1318,10 +1328,12 @@ public final class GlyphAtlas: @unchecked Sendable {
         return mode.pipeline
     }
 
-    internal func effectiveSmoothingLevel() -> Int {
+    /// Non-`.on` modes never read the host `AppleFontSmoothing` level (upstream e1394b86f).
+    internal func effectiveSmoothingLevel(for mode: FontSmoothing = .on) -> Int {
         let (respect, level) = lock.withLock { (_respectUserFontSmoothing, _displayContext.profile.appleFontSmoothingLevel) }
         guard respect else { return AppleFontSmoothingPreference.defaultLevel }
-        return level ?? AppleFontSmoothingPreference.currentLevel()
+        if let level { return level }
+        return mode.honoursUserSmoothing ? AppleFontSmoothingPreference.currentLevel() : AppleFontSmoothingPreference.defaultLevel
     }
 
     private var pageZero: R8Atlas
@@ -2414,7 +2426,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         let ctx = displayContext
         let profile = ctx.profile
         let pipeline = effectivePipeline(for: mode)
-        let smoothingLevel = effectiveSmoothingLevel()
+        let smoothingLevel = effectiveSmoothingLevel(for: mode)
         let dilate = classic && pipeline.dilate
         let effectiveSubpixel = ctx.effectiveSubpixel(for: mode, dualSourceSupported: true)
         let lcdFilter = ctx.effectiveLcdFilter
@@ -2949,6 +2961,56 @@ public final class GlyphAtlas: @unchecked Sendable {
         generation &+= 1
         baseGeneration = generation
         lock.unlock()
+    }
+
+    /// Frees every glyph and icon mask page, placement map, fill queue and outline record,
+    /// leaving one empty page with a fresh generation so no earlier placement or reusable slot
+    /// matches again (`Atlas::release_masks`, upstream 72250ec39). Keeps the renderer's outline
+    /// support and row limit, and the font smoothing / display settings. A hidden overlay calls
+    /// this (through `TextSystem.releaseMasks()`) when it releases its GPU surface.
+    public func releaseMasks() {
+        lock.lock()
+        pageZero = R8Atlas(width: 1, height: 1)
+        backingAllocated = false
+        page0Dirty = nil
+        overflowPages = []
+        evictionCandidates = []
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        glyphCache = [:]
+        #endif
+        portableGlyphCache = [:]
+        iconCache = [:]
+        colorGlyphCache = [:]
+        colorGlyphByIndex = [:]
+        colorGlyphBytes = 0
+        lcdOutlineMasks = [:]
+        lcdGroupMasks = [:]
+        outlineMaskFills = []
+        savedMaskPlan = nil
+        savedPagePlans = nil
+        combinedSnapshot = nil
+        publishedPages = nil
+        #if os(Windows)
+        lastWindowsMask = nil
+        #endif
+        #if os(WASI) && canImport(CRuneDesktopText)
+        lastBrowserMask = nil
+        lastBrowserGeometry = nil
+        browserWhiteRows = [:]
+        for i in browserCoverage.indices { browserCoverage[i].reset() }
+        #endif
+        clock &+= 1
+        resetsCount &+= 1
+        maskPageEpochs = [0: resetsCount]
+        outlineResetEpoch = resetsCount
+        page0Shelf.reset(age: clock)
+        page0Gen = allocPageGenLocked()
+        generation &+= 1
+        baseGeneration = generation
+        // The released page starts a new revision so no earlier patch applies to it.
+        pageChanges = [0: PageChange(revision: generation, rawRevision: generation)]
+        lock.unlock()
+        outlineLock.withLock { outlineStorage?.store.release() }
     }
 
     private func growCPURowsLocked(needRows: Int) -> Int {
@@ -3845,6 +3907,8 @@ public final class TextSystem: @unchecked Sendable {
         var underline: Bool
         var strikethrough: Bool
         var background: Color?
+        /// `Span::underline` colour, `nil` for the text colour.
+        var underlineColor: Color? = nil
         /// Inline code (`Span::mono`): its background is its font's content area (`#983`).
         var monospace: Bool = false
         /// `Span::bg_pad` in points.
@@ -4385,6 +4449,10 @@ public final class TextSystem: @unchecked Sendable {
 
     public var smoothing: FontSmoothing = .platformDefault {
         didSet {
+            // `set_font_smoothing`: `PipelineState::from_mode` never queries `AppleFontSmoothing`
+            // (upstream e1394b86f); `.on` honouring the host preference stays deferred.
+            let state = ApplePipelineState.fromMode(smoothing, respectUserSmoothing: respectUserFontSmoothing)
+            lock.withLock { _applePipelineState = state }
             if smoothing != oldValue {
                 lock.lock()
                 measureCache.removeAll(keepingCapacity: true)
@@ -4458,17 +4526,32 @@ public final class TextSystem: @unchecked Sendable {
 
     /// Controls whether `FontSmoothing.on` honours the host macOS `AppleFontSmoothing` user setting.
     /// Returns `true` when the active `applePipeline` actually changed (`193336757`).
+    ///
+    /// Never queries the host `AppleFontSmoothing` preference itself (upstream e1394b86f): a
+    /// deferred side of the transition compares against the process-wide cached value only.
     @discardableResult
     public func setRespectUserFontSmoothing(_ respect: Bool) -> Bool {
-        let prevPipeline = applePipeline
+        let mode = smoothing
         let changedSetting: Bool = lock.withLock {
             guard _respectUserFontSmoothing != respect else { return false }
             _respectUserFontSmoothing = respect
             return true
         }
         guard changedSetting else { return false }
+        let prevPipeline = peekApplePipeline(mode: mode, respect: !respect)
+        let nextState = ApplePipelineState.fromMode(mode, respectUserSmoothing: respect)
+        lock.withLock { _applePipelineState = nextState }
+        let nextPipeline = peekApplePipeline(mode: mode, respect: respect)
         glyphAtlas.respectUserFontSmoothing = respect
-        let nextPipeline = applePipeline
+        let pipelineChanged: Bool
+        switch (prevPipeline, nextPipeline) {
+        case let (a?, b?): pipelineChanged = a != b
+        // `(Deferred, Resolved(b))`: `cached_smoothing_allowed_by_user().is_some_and(..)`.
+        case (nil, _?): pipelineChanged = false
+        // `(Resolved(a), Deferred)`: `cached_smoothing_allowed_by_user().is_none_or(..)`.
+        case (_?, nil): pipelineChanged = true
+        case (nil, nil): pipelineChanged = false
+        }
         lock.lock()
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
@@ -4478,7 +4561,45 @@ public final class TextSystem: @unchecked Sendable {
         layoutCache.removeAll(keepingCapacity: true)
         clearLayoutSlots()
         lock.unlock()
-        return prevPipeline != nextPipeline
+        return pipelineChanged
+    }
+
+    /// `macos::smoothing::PipelineState`: the active mode's CoreGraphics pipeline, resolved or
+    /// deferred until first observation (`FontSmoothing.on` honouring `AppleFontSmoothing`).
+    private var _applePipelineState: ApplePipelineState = ApplePipelineState.fromMode(.platformDefault, respectUserSmoothing: true)
+
+    /// Whether the Apple pipeline is still waiting to resolve `AppleFontSmoothing` on first use
+    /// (`TextSystem::apple_pipeline_deferred`, upstream e1394b86f).
+    internal var applePipelineDeferred: Bool {
+        lock.withLock { _applePipelineState == .deferred }
+    }
+
+    /// The active pipeline without querying the host preference: `nil` when it would need the
+    /// uncached `AppleFontSmoothing` value.
+    private func peekApplePipeline(mode: FontSmoothing, respect: Bool) -> ApplePipeline? {
+        guard respect else { return mode.pipeline(smoothingAllowedByUser: true) }
+        if let level = displayProfile.appleFontSmoothingLevel {
+            return mode.pipeline(smoothingAllowedByUser: level > 0)
+        }
+        guard mode.honoursUserSmoothing else { return mode.pipeline(smoothingAllowedByUser: true) }
+        if case let .resolved(p) = lock.withLock({ _applePipelineState }) { return p }
+        return AppleFontSmoothingPreference.cachedSmoothingAllowedByUser.map { mode.pipeline(smoothingAllowedByUser: $0) }
+    }
+
+    /// Resolves and caches a deferred pipeline (`Smoothing::resolve`): the first glyph
+    /// rasterization / pipeline read of a live `.on` text system queries `AppleFontSmoothing` once.
+    @discardableResult
+    private func resolveApplePipeline() -> ApplePipeline {
+        let mode = smoothing
+        let state = lock.withLock { _applePipelineState }
+        switch state {
+        case let .resolved(p):
+            return p
+        case .deferred:
+            let p = mode.pipeline
+            lock.withLock { _applePipelineState = .resolved(p) }
+            return p
+        }
     }
 
     public func effectivePipeline(for mode: FontSmoothing) -> ApplePipeline {
@@ -4491,7 +4612,27 @@ public final class TextSystem: @unchecked Sendable {
         return mode.pipeline
     }
 
-    public var applePipeline: ApplePipeline { effectivePipeline(for: smoothing) }
+    public var applePipeline: ApplePipeline {
+        let mode = smoothing
+        guard respectUserFontSmoothing else { return mode.pipeline(smoothingAllowedByUser: true) }
+        if let level = displayProfile.appleFontSmoothingLevel {
+            return mode.pipeline(smoothingAllowedByUser: level > 0)
+        }
+        return resolveApplePipeline()
+    }
+
+    /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
+    /// (keeping the renderer's support and row limit), shaped glyph runs and colour glyphs,
+    /// advancing the atlas page generation so no earlier placement or slot matches again
+    /// (`TextSystem::release_masks`, upstream 72250ec39). Layout metrics, compiled icon
+    /// animations and icon classifications stay; the next draw re-rasterizes what it needs.
+    public func releaseMasks() {
+        glyphAtlas.releaseMasks()
+        lock.lock()
+        shapeCache.removeAll(keepingCapacity: false)
+        elisionCache.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
 
     private struct CachedShape {
         var shaped: ShapedText
@@ -5388,6 +5529,7 @@ public final class TextSystem: @unchecked Sendable {
             return false
         }
         languageTagOverride = normalized
+        languageShapedEpoch &+= 1
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
         elisionCache.removeAll(keepingCapacity: true)
@@ -5401,6 +5543,18 @@ public final class TextSystem: @unchecked Sendable {
 
     /// Cache epoch for the active family slots, including a thread-scoped measurement override.
     public var currentFontEpoch: UInt64 { activeFamilies().epoch }
+
+    /// Bumped by `setLanguage`, the one shaped-cache drop the family epoch does not cover.
+    private var languageShapedEpoch: UInt64 = 0
+
+    /// Generation that changes whenever shaped caches are dropped (font families, runtime faces,
+    /// async / script fallbacks and emoji family through `currentFontEpoch`, plus language
+    /// changes) (`TextSystem::text_epoch`, upstream 36b387414). Text layouts, measurements and
+    /// painted quads retained from an older epoch must be re-shaped.
+    public var textEpoch: UInt64 {
+        let language = lock.withLock { languageShapedEpoch }
+        return currentFontEpoch ^ (language &* 0x9E37_79B9_7F4A_7C15)
+    }
 
     private final class PrettyWrapStorage: @unchecked Sendable {
         let lock = NSLock()
@@ -6553,7 +6707,8 @@ public final class TextSystem: @unchecked Sendable {
         bypassCache: Bool = false,
         pretty: Bool = false
     ) -> ShapedText {
-        measureRuntimePhase(.text) {
+        if emitGlyphs { _ = applePipeline }
+        return measureRuntimePhase(.text) {
             var result = GlyphAtlas.withInitialSpanInks(spans, emitGlyphs: emitGlyphs) {
                 shapeImpl(
                     text: text,
@@ -6594,6 +6749,7 @@ public final class TextSystem: @unchecked Sendable {
         let bypassCache = requestedBypass || isPreparingLayouts
         var style = style
         if style.fontSmoothing == .systemDefault { style.fontSmoothing = smoothing }
+        style = style.byteOrderNormalized
         let authText = paintSpans.map { $0.map(\.text).joined() } ?? text
         let spans = TextSpan.layoutSpans(paintSpans)
         func painted(_ shape: ShapedText) -> ShapedText {
@@ -7071,6 +7227,7 @@ public final class TextSystem: @unchecked Sendable {
         languageTag: String?,
         fixedBreakPolicy: Bool = false
     ) -> TextPreparedShape {
+        let style = style.byteOrderNormalized
         let lhPt = style.resolvedLineHeight
         let lhPx = lhPt * scale
         let (shapedText, markerMap, preparedPills, preparedSpacers) = Self.preparePills(
@@ -7128,6 +7285,9 @@ public final class TextSystem: @unchecked Sendable {
                 start = next
             }
         }
+        if style.isByteOrder {
+            TextByteOrder.apply(to: attrStr, paragraphStyle: Self.paragraphStyle(rtl: false))
+        }
 
         // Foreground is resolved at the logical glyph cluster after shaping.
         let pillMarkerKey = "RunePillMarker" as CFString
@@ -7184,6 +7344,7 @@ public final class TextSystem: @unchecked Sendable {
                             underline: span.underline,
                             strikethrough: span.strikethrough,
                             background: span.background,
+                            underlineColor: span.underline ? span.underlineColor : nil,
                             monospace: span.monospace,
                             pad: span.pad
                         ))
@@ -7360,7 +7521,7 @@ public final class TextSystem: @unchecked Sendable {
     ) -> ShapedText {
         let authText = prepared.authText
         let shapedText = prepared.shapedText
-        let style = styleOverride ?? prepared.style
+        let style = (styleOverride ?? prepared.style).byteOrderNormalized
         let scale = prepared.scale
         let lhPt = style.resolvedLineHeight
         let lhPx = lhPt * scale
@@ -7816,6 +7977,7 @@ public final class TextSystem: @unchecked Sendable {
         let byteAtUTF16 = emitGlyphs ? authoredByteOffsets(prepared) : []
         var glyphsOut: [PositionedGlyph] = []
         var underlinesOut: [SIMD4<Float>] = []
+        var underlineColorsOut: [Color?] = []
         var underlineLineEnds: [Float] = []
         let placementEpoch = emitGlyphs ? glyphAtlas.resets : 0
         var glyphPensOut: [GlyphPen] = []
@@ -7956,6 +8118,7 @@ public final class TextSystem: @unchecked Sendable {
                     if dec.underline {
                         let uy = baselineYPx * invS + max(1.0, style.size * 0.12)
                         underlinesOut.append(SIMD4<Float>(xPt, uy, wPt, strokeThicknessPt))
+                        underlineColorsOut.append(dec.underlineColor)
                         // Where its line's glyph runs end (points, alignment in), for `underline_edges`:
                         // inline boxes (pills, inline icons) don't count (`underline.rs:12-15`).
                         if lineGlyphEndPx == nil { lineGlyphEndPx = Self.glyphRunsEndPx(item.ctLine) }
@@ -8180,6 +8343,9 @@ public final class TextSystem: @unchecked Sendable {
             lineGlyphRanges: lineGlyphRanges
         )
         shapedOut.grownLineTopsPt = grownBoxes.map { $0.topPx * invS }
+        if underlineColorsOut.contains(where: { $0 != nil }) {
+            shapedOut.underlineColors = underlineColorsOut
+        }
         shapedOut.grownLineHeightsPt = grownBoxes.map { ($0.bottomPx - $0.topPx) * invS }
         shapedOut.grownLineMetricHeightsPt = grownLineHeightsPx.map { $0 * invS }
         shapedOut.lineIsRTL = visualLines.map(\.isRTL)
@@ -8354,6 +8520,7 @@ public final class TextSystem: @unchecked Sendable {
         if !prepared.decoratedRanges.isEmpty && !measured.hasGlyphs {
             if let prior = previous?.box.shaped, matchingWidth {
                 box.shaped.underlines = prior.underlines
+                box.shaped.underlineColors = prior.underlineColors
                 box.shaped.underlineLineEndsPt = prior.underlineLineEndsPt
                 box.shaped.strikethroughs = prior.strikethroughs
                 box.shaped.backgrounds = prior.backgrounds
