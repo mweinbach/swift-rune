@@ -106,6 +106,16 @@ final class MemoGeometry {
     private var anchorAnswers: [String: (Side, Align)?] = [:]
     private var fieldSelectionAnswers: [String: [[Float]]?] = [:]
     private lazy var selectionAnswer = selection()
+    /// The `Cx.windowSize` a memo's `.windowSize` read is checked against (`Seen::window_size`);
+    /// `nil` outside a runtime.
+    var windowSize: Vec2?
+
+    /// Sets the window size reads are checked against and returns `self` (`61151c174`).
+    @discardableResult
+    func withWindowSize(_ size: Vec2) -> MemoGeometry {
+        windowSize = size
+        return self
+    }
 
     init(
         resolve: @escaping (Query) -> MotionRect?,
@@ -173,6 +183,8 @@ public enum MemoRead: Sendable, Equatable {
     case selectionRects(boxes: [[Float]])
     case fieldSelectionRects(key: String, boxes: [[Float]])
     case tracked(cellId: UInt32, version: UInt64)
+    /// A `Cx.windowSize` read, and the content size in view points it returned (`61151c174`).
+    case windowSize(width: Float, height: Float)
 
     public static func == (lhs: MemoRead, rhs: MemoRead) -> Bool {
         switch (lhs, rhs) {
@@ -186,6 +198,7 @@ public enum MemoRead: Sendable, Equatable {
         case let (.selectionRects(b1), .selectionRects(b2)): return b1 == b2
         case let (.fieldSelectionRects(k1, b1), .fieldSelectionRects(k2, b2)): return k1 == k2 && b1 == b2
         case let (.tracked(c1, v1), .tracked(c2, v2)): return c1 == c2 && v1 == v2
+        case let (.windowSize(w1, h1), .windowSize(w2, h2)): return w1 == w2 && h1 == h2
         default: return false
         }
     }
@@ -219,6 +232,10 @@ public enum MemoRead: Sendable, Equatable {
             return !SelectionRectsMath.boxesMoved(boxes, next)
         case .tracked(let cellId, let recordedVer):
             return TrackedIDGenerator.version(for: cellId) == recordedVer
+        case .windowSize(let width, let height):
+            // `Seen::window_size == size`; geometry built outside a runtime knows no window.
+            guard let seen = geometry.windowSize else { return true }
+            return seen.x == width && seen.y == height
         }
     }
 
@@ -248,6 +265,7 @@ public enum MemoRead: Sendable, Equatable {
         case (.selectionRects, .selectionRects): return true
         case let (.fieldSelectionRects(k1, _), .fieldSelectionRects(k2, _)): return k1 == k2
         case let (.tracked(c1, _), .tracked(c2, _)): return c1 == c2
+        case (.windowSize, .windowSize): return true
         default: return false
         }
     }
@@ -330,6 +348,8 @@ final class MemoBuildScope: @unchecked Sendable {
     var allTouchedScopedIds: Set<String> = []
     var regionWarnings: [String] = []
     var isVerificationDryRun: Bool = false
+    /// A `Cx.windowSize` read was made or replayed in this scope (`Replayed::window_size`).
+    var windowSizeRead: Bool = false
 
     init(cache: MemoCache, envHash: UInt64, geometry: MemoGeometry, pass: UInt64) {
         self.cache = cache
@@ -356,6 +376,7 @@ final class MemoBuildScope: @unchecked Sendable {
     }
 
     func record(_ read: MemoRead) {
+        if case .windowSize = read { windowSizeRead = true }
         if readFrames.isEmpty {
             topLevelReads.append(read)
         } else {
@@ -429,6 +450,7 @@ public enum MemoScope {
         var ids: Set<String> = []
         var reads: [MemoRead] = []
         var trackedReads = TrackedReads()
+        var windowSizeRead = false
     }
 
     /// Runs `body` inside an active `MemoScope` backed by `cache`.
@@ -464,6 +486,7 @@ public enum MemoScope {
             lastWarnings = scope.regionWarnings
             lastWarningsLock.unlock()
             touchedIdsOut.ids = scope.allTouchedScopedIds
+            touchedIdsOut.windowSizeRead = scope.windowSizeRead
         }
         return try $current.withValue(scope, operation: body)
     }
@@ -500,6 +523,7 @@ public enum MemoScope {
             touchedIdsOut.ids = scope.allTouchedScopedIds
             touchedIdsOut.reads = scope.topLevelReads
             touchedIdsOut.trackedReads = tracked
+            touchedIdsOut.windowSizeRead = scope.windowSizeRead
         }
         return out
     }

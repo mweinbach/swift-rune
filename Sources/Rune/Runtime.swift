@@ -1819,6 +1819,8 @@ public final class Runtime<State> {
     internal var virtualSelectionSources: [String: VirtualSelectionSource] = [:]
     internal var lastViewMemoEnvHash: UInt64 = MemoScope.currentEnvironmentHash()
     internal var lastViewOnlyMemoIds: Set<String> = []
+    /// Whether the last view (or a memo it reused) read `Cx.windowSize` (`61151c174`).
+    internal var lastViewWindowSizeRead: Bool = false
     private var spareMotionSpecs: [NodeSpec] = []
     internal var hotOverlayStatus: HotOverlayStatus = .idle
     internal var hotOverlayRevision: UInt64 = 0
@@ -2982,7 +2984,7 @@ public final class Runtime<State> {
             }
             guard let rect = rectForRead(key: selector, nodes: source, index: index) else { return nil }
             return MotionRect.fromXYWH(rect[0], rect[1], rect[2], rect[3])
-        }, selection: { [self] in computeSelectionBoxes(in: nodes) })
+        }, selection: { [self] in computeSelectionBoxes(in: nodes) }).withWindowSize(cxWindowSize())
     }
 
     internal func flushPendingCommitIfNeeded(at now: Double, routed: Bool = true) {
@@ -3386,6 +3388,7 @@ public final class Runtime<State> {
         cx.envState.anchorPlacements = cxSettings.lastCommittedAnchorPlacements
         cx.envState.theme = cxSettings.theme
         cx.envState.zoom = 1.0
+        cx.envState.windowSize = cxWindowSize()
         cx.envState.caret = focusedCaret
         cx.envState.selectionRects = computeSelectionBoxes(in: memoNodes)
         let envHash = MemoScope.environmentHash(
@@ -3434,6 +3437,7 @@ public final class Runtime<State> {
             }
         }
         lastViewOnlyMemoIds = viewTouchedBox.ids
+        lastViewWindowSizeRead = collector.windowSizeRead || viewTouchedBox.windowSizeRead
         cxSettings.viewDefaults = cx.envState.defaults
         viewTabIntoView = cx.tabIntoViewEnabled
         viewFocusIntoPopovers = cx.focusIntoPopoversEnabled
@@ -5418,6 +5422,7 @@ public final class Runtime<State> {
         )
         cachedResizeBuild?.memoEnvHash = lastViewMemoEnvHash
         cachedResizeBuild?.viewOnlyMemoIds = lastViewOnlyMemoIds
+        cachedResizeBuild?.noteWindowSize(cxWindowSize(), read: lastViewWindowSizeRead)
         cachedResizeBuild?.virtualRowCache = pass.virtualExpansion.builtVirtualRows
         stateUnchangedSinceBuild = true
         pendingResizeRelayout = false

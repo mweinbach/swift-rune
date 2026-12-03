@@ -176,6 +176,8 @@ final class LayoutReadCollector {
     let rects: [String: [Float]?]
     var reads: [LayoutReadEntry] = []
     var viewportRead: Bool = false
+    /// `Cx.windowSize` was read by this view pass (`61151c174`).
+    var windowSizeRead: Bool = false
 
     init(rects: [String: [Float]?] = [:]) {
         self.rects = rects

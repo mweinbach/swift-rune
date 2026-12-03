@@ -45,9 +45,13 @@ extension Runtime {
         let band = band.isFinite ? max(0, band) : 0
         let view = view.isFinite ? max(0, view) : 0
         guard page.band != band || page.view != view else { return false }
+        let oldView = page.view
         page.band = band
         page.view = view
-        return applyPagePosition(page, at: currentTime)
+        let moved = applyPagePosition(page, at: currentTime)
+        // A layout-viewport height change rebuilds a view that read `Cx.windowSize` (`61151c174`).
+        noteDocumentPageView(from: oldView, to: view)
+        return moved
     }
 
     /// Receives the host's scroll position. Returns true only when a new band needs painting.

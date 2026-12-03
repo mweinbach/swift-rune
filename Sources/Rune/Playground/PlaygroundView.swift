@@ -775,11 +775,16 @@ extension PlaygroundLive {
         let frame = frameOfSelected()
         let layout = layoutOfSelected()
         let targetSize: Vec2 = (layout == .fill) ? area : (frame ?? preset ?? area)
+        // `LiveCore::stage_size` (`61151c174`): what a story's `Cx.windowSize` reads.
+        let stageSize: Vec2 = layout == .scroll
+            ? Vec2(max(0.0, targetSize.x - 2.0 * PlaygroundConst.scrollMargin), targetSize.y)
+            : targetSize
         let capturedGen = generation
 
         func runNested(_ body: (inout Cx<State>) -> El<State>) -> El<State> {
             var nestedCx: Cx<State> = cx.retype()
             nestedCx.systemDark = stageDark
+            nestedCx.setWindowSize(stageSize)
             nestedCx.clearChrome()
             if reduceMotion {
                 nestedCx.reducedMotion = true
@@ -825,6 +830,7 @@ extension PlaygroundLive {
                 if let (own, box, _) = currentOwn {
                     var nestedCx: Cx<State> = cx.retype()
                     nestedCx.systemDark = stageDark
+                    nestedCx.setWindowSize(stageSize)
                     nestedCx.clearChrome()
                     if reduceMotion {
                         nestedCx.reducedMotion = true

@@ -40,6 +40,10 @@ internal final class ResizeCachedViewBuild<State> {
     var caretRead: Bool
     var viewport: Vec2
     var viewportRead: Bool
+    /// The `Cx.windowSize` the cached build was built at, and whether the view (or a memo it
+    /// reused) read it (`Reuse::window_size`/`window_size_read`, `61151c174`).
+    var windowSize: Vec2 = .zero
+    var windowSizeRead: Bool = false
     var memoEnvHash: UInt64
     var viewOnlyMemoIds: Set<String>
     var virtualRowCache: [String: [String: Runtime<State>.CachedVirtualRow]]
@@ -154,6 +158,7 @@ extension Runtime {
             && cached.env == currentResizeBuildEnv()
             && cached.fitHeight == fitHeight
             && playgroundHost == nil
+            && !windowSizeMovedSinceBuild(cached)
         guard unchanged else { return .rebuild }
         if pendingResizeRelayout || pendingGrowthRelayout {
             if cached.viewportRead && cached.viewport != viewport {
@@ -530,7 +535,8 @@ extension Runtime {
               !activeVirtualPaths.isEmpty,
               !lastViewReadScroll,
               playgroundHost == nil,
-              !cached.viewportRead || cached.viewport == viewport else {
+              !cached.viewportRead || cached.viewport == viewport,
+              !windowSizeMovedSinceBuild(cached) else {
             return nil
         }
 
