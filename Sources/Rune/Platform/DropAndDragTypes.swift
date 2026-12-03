@@ -596,6 +596,9 @@ public struct FileDialogPending: Sendable, Equatable {
         if let name = options.fileName {
             json["fileName"] = name
         }
+        if !options.addToRecent {
+            json["addToRecent"] = false
+        }
         return json
     }
 }

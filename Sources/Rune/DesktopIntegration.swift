@@ -1232,24 +1232,39 @@ public struct FileDialogOptions: Sendable, Equatable {
     public var fileName: String?
     public var filters: [FileDialogFilter]
     public var allowsMultipleSelection: Bool
+    /// Whether the OS may record chosen files in Recent files / Quick Access
+    /// (`FileDialogOptions::add_to_recent`, bf6dd2573). Defaults to `true`; `false` sets
+    /// `FOS_DONTADDTORECENT` on Windows. A no-op on macOS and on Linux's XDG desktop portal,
+    /// which expose no per-dialog opt-out.
+    public var addToRecent: Bool
 
     public init(
         title: String = "",
         directory: URL? = nil,
         fileName: String? = nil,
         filters: [FileDialogFilter] = [],
-        allowsMultipleSelection: Bool = false
+        allowsMultipleSelection: Bool = false,
+        addToRecent: Bool = true
     ) {
         self.title = title
         self.directory = directory
         self.fileName = fileName
         self.filters = filters
         self.allowsMultipleSelection = allowsMultipleSelection
+        self.addToRecent = addToRecent
     }
 
     public func filter(_ name: String, extensions: [String]) -> FileDialogOptions {
         var copy = self
         copy.filters.append(FileDialogFilter(name: name, extensions: extensions))
+        return copy
+    }
+
+    /// Controls whether chosen files may be added to the OS Recent files / Quick Access list
+    /// (`FileDialogOptions::add_to_recent`, bf6dd2573). Honored on Windows; a no-op on macOS and Linux.
+    public func addToRecent(_ add: Bool) -> FileDialogOptions {
+        var copy = self
+        copy.addToRecent = add
         return copy
     }
 }
