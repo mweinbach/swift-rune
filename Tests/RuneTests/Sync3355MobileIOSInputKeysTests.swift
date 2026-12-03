@@ -43,8 +43,8 @@ struct Sync3355MobileIOSInputKeysTests {
             (IOSKeys.hidPageUp, .pageUp, .pageUp, true),
             (IOSKeys.hidPageDown, .pageDown, .pageDown, true),
             (IOSKeys.hidInsert, .insert, .insert, true),
-            // Swift `Key` has no CapsLock member: physical key only, never repeats.
-            (IOSKeys.hidCapsLock, .capsLock, nil, false),
+            // Lock keys (39ebfbf6f `Key.capsLock` / `Key.numLock`) never repeat.
+            (IOSKeys.hidCapsLock, .capsLock, .capsLock, false),
             // Swift `PhysicalKeyCode` lacks ScrollLock/PrintScreen/Pause/ContextMenu: logical only.
             (IOSKeys.hidScrollLock, nil, .scrollLock, false),
             (IOSKeys.hidPrintScreen, nil, .printScreen, false),
@@ -58,8 +58,11 @@ struct Sync3355MobileIOSInputKeysTests {
             #expect(m.repeats == repeats, "hid=\(hid)")
             #expect(!m.isModifier)
         }
-        // NumLock has neither a Swift physical code nor a logical key.
-        #expect(IOSKeys.map(raw(IOSKeys.hidKeypadNumLock), pressed: true) == nil)
+        // NumLock has no Swift physical code but maps its logical key and never repeats.
+        let numLock = try #require(IOSKeys.map(raw(IOSKeys.hidKeypadNumLock), pressed: true))
+        #expect(numLock.physical == nil)
+        #expect(numLock.logical == ev(.numLock))
+        #expect(!numLock.repeats)
 
         // Enter and Tab carry control text on press, none on release, and zero consumed mods.
         let enterDown = try #require(IOSKeys.map(raw(IOSKeys.hidReturnOrEnter, 0, "\r", "\r"), pressed: true))

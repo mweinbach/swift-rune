@@ -66,6 +66,8 @@ final class WebBrowserSession {
     let takeCursor: () -> Data?
     let takePopup: () -> Data?
     let cancelPopups: () -> Void
+    /// Answers pending frame/subtree captures on teardown (a06ef8f49, ed5a47449).
+    let cancelCaptures: () -> Void
     let secondaryClaim: () -> Data?
     let takeClipboard: () -> Data?
     let deferredAccessibility: () -> Int
@@ -127,6 +129,10 @@ final class WebBrowserSession {
         takePopup = popup.take
         secondaryClaim = popup.secondaryClaim
         cancelPopups = { host.runtime.cancelPopups() }
+        cancelCaptures = {
+            host.runtime.cancelFrameCaptures(.windowClosed)
+            host.runtime.cancelPendingSubtreeCaptures("window closed")
+        }
         let clipboard = WebClipboardSession(host)
         takeClipboard = clipboard.takeRequests
         var cursor = WebCursorProjection()
@@ -908,6 +914,7 @@ func runeWebCachedLayers(_ count: Int) {
 func runeWebDispose() {
     RuneWebReactor.session?.waker.setCallback {}
     RuneWebReactor.session?.cancelPopups()
+    RuneWebReactor.session?.cancelCaptures()
     RuneWebReactor.session?.cancelPreparedText()
     RuneWebReactor.session?.discardGPUCache()
     BrowserImageCodec.reset()

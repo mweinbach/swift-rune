@@ -65,6 +65,17 @@ public struct WebKeyModifierState: Sendable, Equatable, Hashable {
 
     /// Whether any lock key is latched.
     public var anyLock: Bool { capsLock || numLock || scrollLock }
+
+    /// The runtime's extended lock/modifier state (`Runtime.setKeyModifierState`, upstream
+    /// `platform/web/input.rs` `key_modifier_state`). DOM has no XKB Meta, so it stays `false`.
+    public var runtimeState: KeyModifierState {
+        KeyModifierState()
+            .withCapsLock(capsLock)
+            .withNumLock(numLock)
+            .withScrollLock(scrollLock)
+            .withAltGraph(altGraph)
+            .withHyper(hyper)
+    }
 }
 
 extension WebAppHost {

@@ -543,6 +543,16 @@ public final class WebAppHost<State> {
             onFrameEncoded: app.onFrameEncodedHook
         )
         appShared = app.sharedHandle.shared
+        // App.devState (2f975a394): the same hooks the desktop dev-restart handoff uses.
+        devState = app.devStateHooks
+        // App.keepAwake / Tx.setKeepAwake (38695c064): seed the page wake lock, then drain
+        // runtime requests each frame.
+        setKeepAwake(app.keepAwakeValue)
+        keepAwakeSource = { [runtime] in runtime.takeWindowKeepAwake() }
+        // Tx.keyModifierState (39ebfbf6f, bcd0aec10): forward the DOM lock/AltGraph/Hyper snapshot.
+        onKeyModifierState = { [runtime] s in runtime.setKeyModifierState(s.runtimeState) }
+        // PrintJob.print() on web (26e7915b1) queues onto this page.
+        installPrintSink()
     }
 
     private init(

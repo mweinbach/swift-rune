@@ -151,7 +151,9 @@ public enum AndroidKeyTranslator {
         case 112: return .delete     // AKEYCODE_FORWARD_DEL
         case 113: return .modifier(.controlLeft, pressed: pressed)
         case 114: return .modifier(.controlRight, pressed: pressed)
+        case 115: return .capsLock    // AKEYCODE_CAPS_LOCK (39ebfbf6f)
         case 116: return .scrollLock
+        case 143: return .numLock     // AKEYCODE_NUM_LOCK (39ebfbf6f)
         case 117: return .modifier(.superLeft, pressed: pressed)
         case 118: return .modifier(.superRight, pressed: pressed)
         case 119: return .modifier(.fn, pressed: pressed)

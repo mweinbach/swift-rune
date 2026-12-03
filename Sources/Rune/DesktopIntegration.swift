@@ -606,7 +606,7 @@ public final class Clipboard: @unchecked Sendable {
             #if os(iOS)
             // Upstream 7cc1a5736 `clipboard/ios.rs`: one atomic item; secrets are plain text only with
             // localOnly (+ the concealed marker Swift reads back); files-only writes are refused.
-            guard case .success(var plan) = IOSPasteboard.prepareWrite(payload) else { return nil }
+            guard case .success(var plan) = Self.iosWritePlan(payload) else { return nil }
             if payload.isConcealed { plan.entries.append((Self.concealedPasteboardType, .data(Data()))) }
             IOSPasteboardBackend.write(plan)
             #else

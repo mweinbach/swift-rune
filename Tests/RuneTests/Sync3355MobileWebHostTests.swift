@@ -210,11 +210,17 @@ struct Sync3355MobileWebHostTests {
         let host = WebAppHost(spec: AppSpec(title: "Drop", size: Vec2(100, 60), state: 0) { _, _ in el() })
         // A drag reaches the runtime's live file-drag state once the page has drawn.
         _ = try host.renderFrame(at: 0)
+        // The browser's opaque handle drag (`drag_file_handles_with`) is over the window.
         _ = host.handleFileDrop(WebDropEvent(kind: .over, point: Vec2(10, 10)), at: 0)
-        #expect(host.runtime.draggingFiles())
+        #expect(host.runtime.webFileDragActive)
         _ = host.handleFileDrop(WebDropEvent(kind: .drop, point: Vec2(10, 10)), at: 0.01)
         #expect(host.dropState & 8 == 0)
-        #expect(host.runtime.draggingFiles() == false)
+        #expect(host.runtime.webFileDragActive == false)
+        // A handle drag that leaves ends the drag too (`file_drag_leave`).
+        _ = host.handleFileDrop(WebDropEvent(kind: .over, point: Vec2(10, 10)), at: 0.02)
+        #expect(host.runtime.webFileDragActive)
+        #expect(host.handleFileDrop(WebDropEvent(kind: .leave, point: nil), at: 0.03))
+        #expect(host.runtime.webFileDragActive == false)
     }
 
     // MARK: - keep_awake (38695c064)

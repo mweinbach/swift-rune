@@ -108,6 +108,7 @@ public enum IOSKeyDelivery {
     @discardableResult
     public static func deliver<S>(_ key: IOSMappedKey, pressed: Bool, repeat isRepeat: Bool,
                                   to runtime: Runtime<S>, at now: Double) -> Bool {
+        runtime.setKeyModifierState(key.lockState.runtimeState)
         if key.isModifier {
             runtime.dispatchModifiers(key.mods, at: now)
             var took = false
@@ -130,7 +131,9 @@ public enum IOSKeyDelivery {
 
     /// `pressesChanged` modifier-only update.
     @MainActor
-    public static func modifiersChanged<S>(_ mods: Mods, to runtime: Runtime<S>, at now: Double) {
+    public static func modifiersChanged<S>(_ mods: Mods, lockState: IOSKeyLockState = IOSKeyLockState(),
+                                           to runtime: Runtime<S>, at now: Double) {
+        runtime.setKeyModifierState(lockState.runtimeState)
         runtime.dispatchModifiers(mods, at: now)
         _ = runtime.physicalInput(.modifiers(mods), at: now)
     }
@@ -139,7 +142,8 @@ public enum IOSKeyDelivery {
     @MainActor
     @discardableResult
     public static func keysLost<S>(_ runtime: Runtime<S>, at now: Double) -> Bool {
-        runtime.physicalInput(.focusLost, at: now)
+        runtime.setKeyModifierState(KeyModifierState())
+        return runtime.physicalInput(.focusLost, at: now)
     }
 }
 

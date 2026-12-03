@@ -633,6 +633,8 @@ extension RunePrint {
             return RunePrint.Windows.Live.isSupported()
             #elseif os(Linux)
             return RunePrint.Linux.Live.isSupported()
+            #elseif os(WASI)
+            return WebPrint.sink != nil
             #else
             return false
             #endif
@@ -645,6 +647,8 @@ extension RunePrint {
             return RunePrint.Windows.Live.print(source, options: options)
             #elseif os(Linux)
             return RunePrint.Linux.Live.print(source, options: options)
+            #elseif os(WASI)
+            return WebPrint.submit(source, options: options)
             #else
             _ = source
             _ = options
