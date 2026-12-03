@@ -372,6 +372,8 @@ public enum IOSKeys {
             ?? namedKey(fromUIKitString: raw.charactersIgnoringModifiers).map(Named.key)
         if let named {
             guard case .key(let key) = named else {
+                // Lock keys carry no Swift logical key; without a physical code there is nothing to send.
+                guard physical != nil else { return nil }
                 return IOSMappedKey(physical: physical, logical: nil, base: nil, mods: mods, lockState: lock,
                                     text: nil, consumedMods: .none, repeats: false, isModifier: false)
             }
