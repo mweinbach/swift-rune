@@ -131,7 +131,7 @@ extension Runtime {
         }
         guard let dir = DirectionalFocusDirection(key: event.key) else { return false }
         guard let fp = focusedPath, let focusedIdx = nodeByPath[fp] else { return false }
-        guard let containerIdx = enclosingDirectionalFocusContainer(for: focusedIdx) else { return false }
+        guard let containerIdx = enclosingDirectionalFocusContainer(for: focusedIdx), keyLayerAllows(containerIdx) else { return false }
         guard let originBox = directionalBox(for: focusedIdx) else { return false }
 
         var bestIdx: Int? = nil

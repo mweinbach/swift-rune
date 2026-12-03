@@ -1301,6 +1301,9 @@ public struct ElementHandlers<State> {
     public var modalDismiss: ((inout State, inout Tx) -> Void)?
     /// `El.onEscape` (`#2984`): closes this open surface (e.g. a popover) on unmodified Escape.
     public var onEscape: ((inout State, inout Tx) -> Void)?
+    /// `El.keyLayer` / `El.keyLayerUp` (`1e4bd1e79`): popup key routing while focus stays elsewhere.
+    public var keyLayer: ((inout State, KeyEvent, inout Tx) -> Bool)?
+    public var keyLayerUp: ((inout State, KeyEvent, inout Tx) -> Bool)?
     public var onStep: ((inout State, Int, inout Tx) -> Void)?
     public var onStepLimit: ((inout State, Bool, inout Tx) -> Void)?
 

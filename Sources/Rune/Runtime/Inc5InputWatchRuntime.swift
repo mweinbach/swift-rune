@@ -74,12 +74,18 @@ extension Runtime {
         }
         let pressedIdx = pressedFocus.flatMap { nodeByPath[$0] }.flatMap { allowedNode($0) ? $0 : nil }
         let focusedIdx = focusedPath.flatMap { nodeByPath[$0] }.flatMap { allowedNode($0) ? $0 : nil }
+        // `El.keyLayerUp` (`1e4bd1e79`): heard first with focus outside the active layer; at the
+        // layer boundary, after handlers inside it, with focus inside.
+        let activeLayer = activeKeyLayer()
+        let layerScope = activeLayer.flatMap { focusInsideLayer($0) ? $0 : nil }
+        if let l = activeLayer, layerScope == nil, takeKeyLayerUp(l, ev, secure: hasSecureFocus, at: now, why: why) { return true }
+        let inLayer: (Int) -> Bool = { i in layerScope.map { self.nodeInsideLayer(i, $0) } ?? true }
 
         var chain: [Int] = []
         for start in [pressedIdx, focusedIdx].compactMap({ $0 }) {
             var walkIdx: Int? = start
             while let cur = walkIdx, cur < flatNodes.count {
-                if !allowedNode(cur) { break }
+                if !allowedNode(cur) || !inLayer(cur) { break }
                 if !chain.contains(cur) { chain.append(cur) }
                 if flatNodes[cur].el.isModal { break }
                 walkIdx = flatNodes[cur].parentIndex
@@ -87,7 +93,7 @@ extension Runtime {
         }
         let atRest = chain.isEmpty || (activeModalIdx != nil && focusedIdx == activeModalIdx && (pressedIdx == nil || pressedIdx == focusedIdx))
         if atRest {
-            for i in flatNodes.indices.reversed() where !chain.contains(i) && allowedNode(i) && flatNodes[i].el.handlers.onKeyUp != nil {
+            for i in flatNodes.indices.reversed() where !chain.contains(i) && allowedNode(i) && inLayer(i) && flatNodes[i].el.handlers.onKeyUp != nil {
                 chain.append(i)
             }
         } else if let pIdx = pressedIdx, let fIdx = focusedIdx, pIdx != fIdx {
@@ -121,6 +127,7 @@ extension Runtime {
         let sec = hasSecureFocus || chain.contains(where: {
             flatNodes[$0].el.isSecure || (flatNodes[$0].el.handlers.editLens?.get(state).isSecure == true)
         })
+        if let l = layerScope, takeKeyLayerUp(l, ev, secure: sec, at: now, why: why) { return true }
         recordEvent(sec ? "key-up [redacted]" : "key-up \(ev.key)")
         return false
     }
