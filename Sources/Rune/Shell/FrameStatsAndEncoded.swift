@@ -1760,6 +1760,7 @@ public struct MacWindowOptions: Sendable, Equatable, Codable {
     public var representedFile: String?
     public var titleFromFile: Bool?
     public var documentEdited: Bool?
+    public var restorableState: [UInt8]? = nil
 
     public init(
         fullSizeContentView: Bool = false,

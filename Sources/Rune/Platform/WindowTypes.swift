@@ -1060,6 +1060,7 @@ extension WindowHandle {
     }
 
     public func unbindExtended() {
+        MacOSRestorableStateRegistry.shared.unregister(self)
         WindowHandleExtensionStore.shared.unbind(handle: self)
     }
 }

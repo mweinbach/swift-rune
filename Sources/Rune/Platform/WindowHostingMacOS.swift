@@ -743,6 +743,7 @@ public enum RuneMacWindowConfig {
                 DispatchQueue.main.async { work() }
             }
         }
+        MacOSRestorableState.register(handle: handle, window: window)
         handle.bindExtended(
             displayProvider: displayProvider,
             scaleProvider: scaleProvider,
@@ -1871,6 +1872,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient {
 @MainActor
 public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDockJumpReceiver {
     private var slots: [HostedWindowSlot] = []
+    private var restoredStateKeys: Set<String> = []
     private let runOptions: RunOptions
     private let parsed: ToolingArgs
 
@@ -1911,24 +1913,50 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
         }
 
         let traceKey = parsed.windowName ?? windows.first?.key
-        for spec in windows {
-            try host.openEntry(spec.requireNativeHostEntry(), traced: spec.key == traceKey)
+        let entries = windows.map { ($0.key, $0.requireNativeHostEntry()) }
+        var launchError: Error?
+        // First windows open in `applicationDidFinishLaunching:` by default so AppKit finishes
+        // Launch Services / Dock handoff first (`657ec3e90`); `RUNE_WINDOW_BEFORE_LAUNCH` opts
+        // back into opening them before `NSApplication.run()`.
+        let beforeFinishLaunching = MacOSLaunchPolicy.shouldInitBeforeFinishLaunchingCurrentProcess(
+            accessory: options.accessory
+        )
+        let openFirstWindows: @MainActor () -> Void = { [weak host] in
+            guard let host else { return }
+            do {
+                for (key, entry) in entries {
+                    try host.openEntry(entry, traced: key == traceKey)
+                }
+            } catch {
+                launchError = error
+                app.stop(nil)
+                return
+            }
+            // `RUNE_OPEN_INACTIVE` (a tool's launch): the app doesn't take activation at launch
+            // either; the activation policy stays the app's own (#962).
+            if OpenInactiveLaunch.activatesAtLaunch(accessory: options.accessory) {
+                app.activate(ignoringOtherApps: true)
+            }
         }
-
-        // `RUNE_OPEN_INACTIVE` (a tool's launch): the app doesn't take activation at launch
-        // either; the activation policy stays the app's own (#962).
-        if OpenInactiveLaunch.activatesAtLaunch(accessory: options.accessory) {
-            app.activate(ignoringOtherApps: true)
+        if beforeFinishLaunching {
+            openFirstWindows()
+            if let launchError { throw launchError }
+        } else {
+            MacOSLaunchShowGate.shared.schedule(beforeFinishLaunching: false, openFirstWindows)
         }
         withExtendedLifetime(host) {
-            app.run()
+            if launchError == nil {
+                app.run()
+            }
         }
+        if let launchError { throw launchError }
         for slot in host.slots { try slot.view.finishTrace() }
         QuitLifecycle.finishOrderlyExit()
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         _ = AppIconRegistry.finishLaunch()
+        MacOSLaunchShowGate.shared.fire()
     }
 
     private func openEntry(_ specEntry: NativeHostedWindowEntry, traced: Bool = false) throws {
@@ -2069,10 +2097,23 @@ public final class RuneMultiWindowHost: NSObject, NSApplicationDelegate, RuneDoc
         specEntry.handle.updateVisibility(specEntry.options.visible)
         specEntry.fireOnCreated()
 
+        if specEntry.options.visible, specEntry.options.position == nil {
+            window.center()
+        }
+        // Launch-time restorable state (`MacWindowOptions.restorableState`, `067559462`): applied
+        // once per window key on initial creation so recreations after hide/release never snap
+        // back to a stale Space; explicit bounds are re-applied after the restore.
+        if let restorable = specEntry.macosWindow.restorableState,
+           !restoredStateKeys.contains(specEntry.key),
+           MacOSRestorableStatePlan.defersInitialShow(
+               nonactivatingPanel: specEntry.macosWindow.nonactivatingPanel,
+               hasRestorableState: specEntry.macosWindow.hasRestorableState
+           ) {
+            restoredStateKeys.insert(specEntry.key)
+            MacOSRestorableState.restore(window: window, bytes: restorable)
+        }
+
         if specEntry.options.visible {
-            if specEntry.options.position == nil {
-                window.center()
-            }
             // `Host::new` reads `RUNE_OPEN_INACTIVE` for every window, those opened later too:
             // a tool's launch never takes the user's keyboard (#962).
             let inactive = OpenInactiveLaunch.openInactive(app: specEntry.inactive)
