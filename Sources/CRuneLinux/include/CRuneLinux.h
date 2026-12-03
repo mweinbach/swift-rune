@@ -106,3 +106,4 @@ bool rune_linux_appearance_take(RuneLinuxAppearance *state, RuneLinuxPreferences
 void rune_linux_appearance_close(RuneLinuxAppearance *state);
 
 #include "RuneLinuxOverlay.h"
+#include "RuneLinuxActivationToken.h"

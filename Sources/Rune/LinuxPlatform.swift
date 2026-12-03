@@ -632,6 +632,7 @@ final class LinuxWindowSession<State> {
     func start() {
         DesktopServices.connectLinuxHost(windowID: rune_linux_id(window))
         dragSource.open(windowID: rune_linux_id(window), runtime: runtime)
+        WaylandExternalLinkLauncher.shared.register(windowID: rune_linux_id(window))
         if app.windowOptionsValue.visible && !app.isWindowless { rune_linux_show(window) }
         windowHooks.announce(handle)
     }
@@ -644,6 +645,7 @@ final class LinuxWindowSession<State> {
         RuneStartup.started { try nativeTrace?.finish() }
         defer { runtime.cancelPreparedText() }
         dragSource.close(runtime: runtime, at: now())
+        WaylandExternalLinkLauncher.shared.unregister(windowID: rune_linux_id(window))
         runtime.dispatchQuit(at: now())
         popup.cancelAll(at: now())
         AppMenuBridge.markRunning(app.sharedHandle.shared, running: false, headless: false)
@@ -668,6 +670,7 @@ final class LinuxWindowSession<State> {
         for (target, text) in primary { runtime.queuePrimaryPaste(target: target, text: text) }
         LinuxWaylandFileDrops.take(windowID: rune_linux_id(window), runtime: runtime, at: t)
         dragSource.poll(runtime: runtime, at: t)
+        WaylandExternalLinkLauncher.shared.poll()
         let appearanceChanged = appearance.update(runtime)
         let accessibilityChanged = accessibility.pump(runtime: runtime, at: t) { rune_linux_focus(window) }
         if runtime.hasPopup, menu.activeSection != nil { menu.dismiss() }
@@ -707,7 +710,7 @@ final class LinuxWindowSession<State> {
             if renderer.pollSurfaceCompletions() { wait = min(4, wait) }
         }
         if runtime.hasPopup && !popup.isOpen && cover.canDraw { return 0 }
-        return dragSource.active ? min(8, Int32(wait)) : Int32(wait)
+        return dragSource.active || WaylandExternalLinkLauncher.shared.hasPending ? min(8, Int32(wait)) : Int32(wait)
     }
 
     func draw(_ renderer: PortableGLRenderer, at now: Double) throws {

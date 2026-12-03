@@ -202,6 +202,10 @@ enum DesktopServices {
     }
 
     static func openURL(_ normalized: String) throws {
+        #if os(Linux)
+        // Live Wayland windows hand off an `xdg_activation_v1` token first (`7515dc393`).
+        if WaylandExternalLinkLauncher.shared.deferOpen(UrlOpener.percentEncodeNonAscii(normalized)) { return }
+        #endif
         guard rune_desktop_open_url(UrlOpener.percentEncodeNonAscii(normalized)) != 0 else {
             throw OpenUrlError.failed("the desktop has no available handler for this URL")
         }
