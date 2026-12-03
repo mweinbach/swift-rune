@@ -20,6 +20,7 @@ final class WebBrowserSession {
         var dark, reducedMotion, reducedTransparency, contrast, hover, coarse: Bool?
         var shift, ctrl, alt, cmd, field, altGraph, isMac, lostCapture: Bool?
         var capsLock, numLock, scrollLock, hyper: Bool?
+        var allowed: String?
         var action: AccessibilityAction?
         var number, textScale, systemTextScale, timestampMs, timeStamp, perfNowMs: Double?
         var colors: [[Double]]?
@@ -79,6 +80,12 @@ final class WebBrowserSession {
     let devStateKey: (String) -> String?
     let restoreDevState: (String) -> Bool
     let saveDevState: () -> String?
+    /// The drop effect/claim word after a canvas drop event (`bf28c3b5a`).
+    let dropState: () -> Int32
+    /// The page's next Screen Wake Lock command (`38695c064`).
+    let takeKeepAwake: () -> Int32
+    /// Queued browser print jobs as JSON (`26e7915b1`).
+    let takePrintJobs: () -> Data?
 
     init<State>(_ host: WebAppHost<State>) {
         waker = host.runtime.waker
@@ -134,6 +141,9 @@ final class WebBrowserSession {
         devStateKey = { host.devStateKey(pathname: $0) }
         restoreDevState = { host.restoreDevState(encoded: $0) }
         saveDevState = { host.saveDevState() }
+        dropState = { host.dropState }
+        takeKeepAwake = { host.takeKeepAwakeCommand() }
+        takePrintJobs = { host.takePrintJobsJSON() }
         takePointerLockCommand = {
             defer { host.pendingPointerLockCommand = 0 }
             return host.pendingPointerLockCommand
@@ -334,6 +344,15 @@ final class WebBrowserSession {
                 return true
             case "fieldBlur", "field_blur":
                 return host.handleFieldBlur(key: key, at: now)
+            case "file_drag_over", "file_drag_leave", "file_drop":
+                guard let kind = WebDropEvent.Kind(rawValue: event.kind) else { return false }
+                let mods = Mods(shift: event.shift == true, ctrl: event.ctrl == true,
+                                alt: event.alt == true, cmd: event.cmd == true, logo: event.cmd == true)
+                let point = event.x.flatMap { x in event.y.map { Vec2(x, $0) } }
+                return host.handleFileDrop(WebDropEvent(
+                    kind: kind, point: point, mods: mods,
+                    allowed: WebDrop.parseEffectAllowed(event.allowed), files: event.files ?? []
+                ), at: now)
             case "pointerdown", "pointerup", "pointermove", "pointercancel":
                 let mods = Mods(shift: event.shift == true, ctrl: event.ctrl == true,
                                 alt: event.alt == true, cmd: event.cmd == true, logo: event.cmd == true)

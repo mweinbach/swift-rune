@@ -52,4 +52,22 @@ func runeWebDevStateSave() -> Int {
     let written = RuneWebReactor.publish(data)
     return written == data.count ? written : -1
 }
+
+/// The drop effect/claim word for the page right after a `file_drag_over` / `file_drop` event:
+/// bits 0-1 effect (0 none, 1 copy, 2 move, 3 link), bit 3 claimed (`sync_drop`,
+/// `sync_drop_claimed`).
+@MainActor @_cdecl("rune_web_drop_state")
+func runeWebDropState() -> Int32 { RuneWebReactor.session?.dropState() ?? 0 }
+
+/// The page's Screen Wake Lock command for `App.keepAwake` / `Tx.setKeepAwake`: 1 acquire,
+/// 0 release, -1 unchanged (`input::sync_keep_awake`).
+@MainActor @_cdecl("rune_web_keep_awake")
+func runeWebKeepAwake() -> Int32 { RuneWebReactor.session?.takeKeepAwake() ?? -1 }
+
+/// Drains queued print jobs as a JSON array for the page's hidden-iframe print bridge.
+@MainActor @_cdecl("rune_web_print")
+func runeWebPrint() -> Int {
+    guard let data = RuneWebReactor.session?.takePrintJobs() else { return 0 }
+    return RuneWebReactor.publish(data)
+}
 #endif

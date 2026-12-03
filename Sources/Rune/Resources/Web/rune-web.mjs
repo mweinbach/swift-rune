@@ -14,6 +14,8 @@ import { createRuneImageDecoder } from './rune-web-images.mjs';
 import { formatFsaTypes, formatPickerAccept, pickerAriaLabel, pickerRequests } from './rune-web-file-picker.mjs';
 import { FIELD_CONTROL_KEYS, webModifierState } from './rune-web-keys.mjs';
 import { mountRuneDevState } from './rune-web-dev-state.mjs';
+import { createRuneWakeLock } from './rune-web-wake-lock.mjs';
+import { printRuneJob } from './rune-web-print.mjs';
 export { createRuneTextImports, instantiateRuneBrowser } from './rune-web-text.mjs';
 export { claimWebFile, webFile, releaseWebFile, readWebFile } from './rune-clipboard.mjs';
 
@@ -765,6 +767,10 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
     const page = layout.page;
     // `App.devState`: restore a reload's snapshot before the first frame and save on reload (2f975a394).
     const devState = mountRuneDevState(wasm, { encoder, decoder });
+    // Declared before any event can reach `syncKeepAwake`.
+    const wakeLock = typeof wasm.rune_web_keep_awake === 'function'
+        ? createRuneWakeLock({ doc: canvas.ownerDocument, nav: canvas.ownerDocument?.defaultView?.navigator ?? globalThis.navigator })
+        : null;
     const transparent = Boolean(config.transparent);
     if (!page && (layout.full || config.canvasId || config.fitContentHeight) && resizeTo === undefined) resizeTo = canvas;
     let cpu = backend === 'cpu' ? canvas.getContext('2d', { alpha: transparent }) : null;
@@ -784,7 +790,10 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
     let force = true;
     let scale = 1;
     let lastSize, lastInsets;
-    const accessibility = wasm.rune_web_accessibility ? mountRuneAccessibility(canvas, send, Boolean(page)) : null;
+    // `App.testIdAttribute` (320e59160) and `App.webAutomation` (efdfd97e1) reach the mirror through the config.
+    const accessibility = wasm.rune_web_accessibility
+        ? mountRuneAccessibility(canvas, send, Boolean(page), { testIdAttribute: config.testIdAttribute, automation: config.webAutomation })
+        : null;
     const cursor = wasm.rune_web_cursor && mountRuneCursor(canvas);
     const listeners = new AbortController();
     const options = { signal: listeners.signal };
@@ -799,7 +808,17 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         if (!size) return null;
         const bytes = new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size);
         return JSON.parse(decoder.decode(bytes));
-    }, listeners.signal);
+    }, listeners.signal, {
+        // Canvas drop routing (bf28c3b5a): the host answers each drag event with an effect/claim word.
+        dropState: () => wasm.rune_web_drop_state?.() ?? 0,
+        point: event => {
+            if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
+            const rect = canvas.getBoundingClientRect();
+            if (!rect.width || !rect.height) return null;
+            return { x: (event.clientX - rect.left) * canvas.width / (rect.width * scale),
+                     y: (event.clientY - rect.top) * canvas.height / (rect.height * scale) };
+        },
+    });
     const initialTab = canvas.getAttribute('tabindex');
     if (initialTab === null) canvas.tabIndex = accessibility ? -1 : 0;
     const started = runePageNow();
@@ -1095,10 +1114,29 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         }
     }
     function syncPointerLock() {
+        syncKeepAwake();
+        syncPrint();
         if (typeof wasm.rune_web_pointer_lock !== 'function') return;
         const desired = wasm.rune_web_pointer_lock();
         if (desired > 0 && !pointerLocked && !pointerLockPending) requestPointerLock();
         else if (desired < 0 && (pointerLocked || pointerLockPending)) exitPointerLock();
+    }
+
+    // `App.keepAwake` / `Tx.setKeepAwake` hold a Screen Wake Lock while wanted (38695c064):
+    // the host answers 1 (acquire), 0 (release) or -1 (unchanged) after each event and frame.
+    function syncKeepAwake() {
+        if (!wakeLock) return;
+        const desired = wasm.rune_web_keep_awake();
+        if (desired >= 0) wakeLock.sync(desired > 0);
+    }
+    // `print` jobs queued by the app run in a hidden iframe (26e7915b1).
+    function syncPrint() {
+        if (typeof wasm.rune_web_print !== 'function') return;
+        const size = wasm.rune_web_print();
+        if (!size) return;
+        let jobs = [];
+        try { jobs = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.rune_web_buffer(0), size))); } catch { jobs = []; }
+        for (const job of Array.isArray(jobs) ? jobs : [jobs]) printRuneJob(job);
     }
 
     // Touch long-press confirmation after 2 animation frames + trailing background task (#1822, #1827, #1873).
@@ -1478,6 +1516,7 @@ export function mountRuneBrowser(canvas, instance, { backend, shaderDirectory, r
         if (disposed) return;
         disposed = true;
         devState?.();
+        wakeLock?.dispose();
         cancelFilePicker?.();
         exitPointerLock();
         cancelTouchHoldConfirm();

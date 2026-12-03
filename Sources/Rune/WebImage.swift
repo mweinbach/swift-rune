@@ -550,6 +550,17 @@ public struct WebFileDescriptor: Codable, Sendable, Equatable, Hashable {
         self.type = type
         self.size = size
     }
+
+    private enum CodingKeys: String, CodingKey { case id, name, type, size }
+
+    /// Picker answers carry only `id`/`name`; drops and pastes add `type`/`size` (`bf28c3b5a`).
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt32.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
+        size = (try? c.decodeIfPresent(UInt64.self, forKey: .size)) ?? 0
+    }
 }
 
 /// Thread-safe handle store backing `WebFile` and web-picked `RuneFileHandle` instances on both
@@ -627,16 +638,16 @@ public final class WebFileRegistry: @unchecked Sendable {
 public final class WebFileHandleProvider: FileHandleProvider, @unchecked Sendable {
     public let id: UInt32
     public let maxReadBytes: Int
-    /// The browser `File.type`, when non-empty (`bf28c3b5a`).
-    public let mimeType: String?
+    /// The browser `File.type`, when non-empty (`bf28c3b5a`, `FileHandleProvider.mime`).
+    public let mime: String?
     /// The browser `File.size`, when reported (`bf28c3b5a`).
     public let size: UInt64?
     private let registry: WebFileRegistry
 
-    public init(id: UInt32, maxReadBytes: Int = 256 * 1024 * 1024, mimeType: String? = nil, size: UInt64? = nil, registry: WebFileRegistry = .shared) {
+    public init(id: UInt32, maxReadBytes: Int = 256 * 1024 * 1024, mime: String? = nil, size: UInt64? = nil, registry: WebFileRegistry = .shared) {
         self.id = id
         self.maxReadBytes = maxReadBytes
-        self.mimeType = mimeType
+        self.mime = mime
         self.size = size
         self.registry = registry
     }
@@ -703,11 +714,11 @@ public extension RuneFileHandle {
     /// Empty MIME strings and unknown sizes are dropped, as upstream filters them.
     static func fromWeb(id: UInt32, name: String, mimeType: String?, size: UInt64?, registry: WebFileRegistry = .shared) -> RuneFileHandle {
         let mime = mimeType.flatMap { $0.isEmpty ? nil : $0 }
-        return RuneFileHandle(name: name, path: nil, provider: WebFileHandleProvider(id: id, mimeType: mime, size: size, registry: registry))
+        return RuneFileHandle(name: name, path: nil, provider: WebFileHandleProvider(id: id, mime: mime, size: size, registry: registry))
     }
 
     /// The browser-reported MIME type of a web-backed handle (`FileHandle::mime`), if any.
-    var webMimeType: String? { (provider as? WebFileHandleProvider)?.mimeType }
+    var webMimeType: String? { (provider as? WebFileHandleProvider)?.mime }
 
     /// The browser-reported byte size of a web-backed handle (`FileHandle::size`), if known.
     var webSize: UInt64? { (provider as? WebFileHandleProvider)?.size }

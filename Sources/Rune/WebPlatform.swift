@@ -188,6 +188,11 @@ public struct WebAppConfig: Sendable, Equatable, Encodable {
     public var transparent: Bool
     public var fontUrls: [String]
     public var lateFontUrls: [String]
+    /// The DOM attribute the accessibility mirror writes `El.testId` values to (`320e59160`,
+    /// `App.testIdAttribute`; already normalized, default `data-testid`).
+    public var testIdAttribute: String = "data-testid"
+    /// `App.webAutomation` (`efdfd97e1`): keeps mirrored controls actionable for Playwright.
+    public var webAutomation: Bool = false
 
     public init(
         canvasId: String? = nil,
@@ -456,6 +461,16 @@ public final class WebAppHost<State> {
     public var devState: WebDevStateHooks<State>?
     /// The app title the dev-state key is scoped to, captured at startup.
     public internal(set) var devStateTitle: String = ""
+    /// Canvas drop routing (`bf28c3b5a`); `nil` uses the runtime's file-drag API.
+    public var dropRouting: (any WebDropRouting)?
+    /// The effect/claim word the page reads after a drop event (`WebDrop.stateCode`).
+    public internal(set) var dropState: Int32 = 0
+    /// Screen Wake Lock state (`38695c064`).
+    public internal(set) var keepAwake = WebKeepAwake()
+    /// Drains a pending keep-awake request from the runtime each frame (`Tx.setKeepAwake`).
+    public var keepAwakeSource: (() -> Bool?)?
+    /// Print jobs the page has not drained yet (`26e7915b1`).
+    public internal(set) var printJobs: [WebPrint.Job] = []
     public var popupMenuStyle: PopupMenuStyle?
     /// Explicit web GPU lifecycle state machines (`web_math`).
     public var drawMode: WebDrawMode
