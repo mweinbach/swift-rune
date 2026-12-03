@@ -1891,7 +1891,16 @@ public final class MarkdownDocCache: @unchecked Sendable {
         let mayDefineReferences: Bool
     }
 
-    private var last: [Mode: Previous] = [:]
+    /// How many recently parsed streams a next string may extend (upstream `cache::RECENT`). Two
+    /// views streaming side by side (a lab's columns, GrowThenShow) alternate strings, so one
+    /// remembered source would thrash both back to a whole parse on every chunk; four hold each
+    /// view's last two prefixes.
+    static let recentLimit = 4
+
+    /// The sources parsed recently per mode, newest first, which a stream's next string may
+    /// extend. Upstream keeps separate `DOCS`/`STREAMS` caches, so whole-document parses never
+    /// push a stream's prefixes out of its ring; keying by mode keeps that here.
+    private var recent: [Mode: [Previous]] = [:]
     private var fullParses = 0
     private var extensions = 0
     private var reparsedBlocksCount = 0
@@ -1913,14 +1922,17 @@ public final class MarkdownDocCache: @unchecked Sendable {
     public func rest() {
         lock.withLock {
             docs.rest()
-            last = last.filter { docs.peek($0.value.key) != nil }
+            for mode in recent.keys {
+                recent[mode]?.removeAll { docs.peek($0.key) == nil }
+            }
+            recent = recent.filter { !$0.value.isEmpty }
         }
     }
 
     public func reset() {
         lock.withLock {
             docs.clear()
-            last.removeAll()
+            recent.removeAll()
             fullParses = 0
             extensions = 0
             reparsedBlocksCount = 0
@@ -1962,36 +1974,74 @@ public final class MarkdownDocCache: @unchecked Sendable {
         let parse: (String, Bool, Bool) -> MarkdownParsedDoc = streaming
             ? { MarkdownTailStream.parseStreaming($0, autolink: $1, hardBreaks: $2) }
             : { MarkdownParser.parseDocument($0, autolink: $1, hardBreaks: $2) }
-        let grown = last[mode].flatMap { candidate in
-            let old = candidate.key.text
-            return source.utf8.count > old.source.utf8.count && key.text.starts(with: old) ? candidate : nil
-        }
-        // A reference definition can affect already-parsed links. Check the new bytes
-        // and the one overlapping byte so an append split between "]" and ":" counts.
-        let oldLength = grown?.key.text.source.utf8.count ?? 0
-        let checkFrom = max(0, oldLength - 1)
+        let grown: [Previous] = (recent[mode] ?? [])
+            .filter { candidate in
+                let old = candidate.key.text
+                return source.utf8.count > old.source.utf8.count && key.text.starts(with: old)
+            }
+            .sorted { $0.key.text.source.utf8.count > $1.key.text.source.utf8.count }
+        // The longest recent prefix `source` grows, trying shorter ones in turn if the longest was
+        // evicted from the budget: two views streaming at once each keep their own prefix.
         let bytes = source.utf8
-        let checkAt = bytes.index(bytes.startIndex, offsetBy: checkFrom)
-        let mayDefineReferences = grown?.mayDefineReferences == true || markdownMayDefineReferences(in: bytes[checkAt...])
+        var extended: (entry: ParsedEntry, mayDefineReferences: Bool)?
+        for candidate in grown {
+            // A reference definition can affect already-parsed links. Check the new bytes
+            // and the one overlapping byte so an append split between "]" and ":" counts.
+            let oldLength = candidate.key.text.source.utf8.count
+            let checkAt = bytes.index(bytes.startIndex, offsetBy: max(0, oldLength - 1))
+            let mayDefineReferences = candidate.mayDefineReferences || markdownMayDefineReferences(in: bytes[checkAt...])
+            if mayDefineReferences { continue }
+            // An unused prefix is dropped below either way, so its arrays may be reused in place.
+            guard var base = docs.usedNow(candidate.key) ? docs.peek(candidate.key) : docs.take(candidate.key) else { continue }
+            if let reparsed = Self.tryExtend(base: &base, baseLen: oldLength, source: source, autolink: autolink, streaming: streaming, hardBreaks: hardBreaks, parse: parse) {
+                extended = (base, mayDefineReferences)
+                extensions += 1
+                reparsedBlocksCount += reparsed
+                break
+            }
+        }
         let entry: ParsedEntry
-        if let grown, var base = docs.usedNow(grown.key) ? docs.peek(grown.key) : docs.take(grown.key),
-           !mayDefineReferences,
-           let reparsed = Self.tryExtend(base: &base, baseLen: oldLength, source: source, autolink: autolink, streaming: streaming, hardBreaks: hardBreaks, parse: parse) {
-            entry = base
-            extensions += 1
-            reparsedBlocksCount += reparsed
+        let mayDefineReferences: Bool
+        if let extended {
+            entry = extended.entry
+            mayDefineReferences = extended.mayDefineReferences
         } else {
             let parsed = parse(source, autolink, hardBreaks)
             let meta = MarkdownMemoMeta.precomputeBlocks(parsed.blocks, maps: parsed.maps)
             let eofDeepTail = Self.detectEofDeepTail(source: source, blocks: parsed.blocks, maps: parsed.maps)
             entry = ParsedEntry(doc: parsed, meta: meta, eofDeepTail: eofDeepTail)
+            mayDefineReferences = grown.contains { $0.mayDefineReferences } || markdownMayDefineReferences(in: bytes[...])
             fullParses += 1
             reparsedBlocksCount += parsed.blocks.count
         }
+        // A stream's earlier strings are dead once it grows, unless something drew one this
+        // commit; left in, a long stream would fill the budget with its prefixes.
+        for candidate in grown where !docs.usedNow(candidate.key) {
+            docs.remove(candidate.key)
+            recent[mode]?.removeAll { $0.key == candidate.key }
+        }
         let metaBytes = entry.meta.reduce(0) { $0 + $1.heapBytes() }
         docs.insert(key, value: entry, bytes: 2 * source.utf8.count + 64 * entry.doc.cuts.count + metaBytes + 128)
-        last[mode] = Previous(key: key, mayDefineReferences: mayDefineReferences)
+        remember(Previous(key: key, mayDefineReferences: mayDefineReferences))
         return (entry.doc, entry.meta)
+    }
+
+    /// Moves `previous` to the front of the recent ring, keeping at most `recentLimit`.
+    private func remember(_ previous: Previous) {
+        var ring = recent[previous.key.mode] ?? []
+        ring.removeAll { $0.key == previous.key }
+        ring.insert(previous, at: 0)
+        if ring.count > Self.recentLimit {
+            ring.removeSubrange(Self.recentLimit...)
+        }
+        recent[previous.key.mode] = ring
+    }
+
+    /// The sources in the recent ring for `streaming` mode, newest first (test hook for upstream
+    /// `Cache::recent`).
+    internal func recentSources(streaming: Bool = true, autolink: Bool = true, hardBreaks: Bool = false) -> [String] {
+        let mode = Mode(autolink: autolink, streaming: streaming, hardBreaks: hardBreaks)
+        return lock.withLock { (recent[mode] ?? []).map { $0.key.text.source } }
     }
 
     private static func detectEofDeepTail(
@@ -7485,6 +7535,10 @@ public struct Markdown: Sendable {
         var codeLinkMatchFn: (@Sendable (String) -> (url: String, color: Color)?)?
         var codeLinkColorValue: Color?
         var imageAltVisible: Bool = false
+        var missingImage: MissingImage = .glyph
+        var codeFrameKeyValue: UInt64?
+        var codeWrapKeyValue: UInt64?
+        var diagramFrameKeyValue: UInt64?
 
         init(_ source: String) {
             self.source = source
@@ -7518,6 +7572,10 @@ public struct Markdown: Sendable {
             c.codeLinkMatchFn = codeLinkMatchFn
             c.codeLinkColorValue = codeLinkColorValue
             c.imageAltVisible = imageAltVisible
+            c.missingImage = missingImage
+            c.codeFrameKeyValue = codeFrameKeyValue
+            c.codeWrapKeyValue = codeWrapKeyValue
+            c.diagramFrameKeyValue = diagramFrameKeyValue
             return c
         }
     }
@@ -7557,6 +7615,21 @@ public struct Markdown: Sendable {
     public var codeLinkMatchFn: (@Sendable (String) -> (url: String, color: Color)?)? { get { _s.codeLinkMatchFn } set { ensureUnique(); _s.codeLinkMatchFn = newValue } }
     internal var codeLinkColorValue: Color? { get { _s.codeLinkColorValue } set { ensureUnique(); _s.codeLinkColorValue = newValue } }
     public var imageAltVisible: Bool { get { _s.imageAltVisible } set { ensureUnique(); _s.imageAltVisible = newValue } }
+    /// How an image without a ready picture is drawn (`Markdown::missing_image`, upstream 21eaf61c6).
+    public var missingImageMode: MissingImage { get { _s.missingImage } set { ensureUnique(); _s.missingImage = newValue } }
+    /// `Markdown::code_frame_key` (upstream d869c611b).
+    public var codeFrameKeyValue: UInt64? { get { _s.codeFrameKeyValue } set { ensureUnique(); _s.codeFrameKeyValue = newValue } }
+    /// `Markdown::code_wrap_key` (upstream d869c611b).
+    public var codeWrapKeyValue: UInt64? { get { _s.codeWrapKeyValue } set { ensureUnique(); _s.codeWrapKeyValue = newValue } }
+    /// `Markdown::diagram_frame_key` (upstream d869c611b).
+    public var diagramFrameKeyValue: UInt64? { get { _s.diagramFrameKeyValue } set { ensureUnique(); _s.diagramFrameKeyValue = newValue } }
+
+    /// A stable-in-process 64-bit digest of a frame key (upstream `syntax::hash_of`).
+    static func frameKeyDigest<K: Hashable>(_ key: K) -> UInt64 {
+        var h = Hasher()
+        h.combine(key)
+        return UInt64(bitPattern: Int64(h.finalize()))
+    }
 
     public init(_ source: String) {
         self._s = Storage(source)
@@ -7611,6 +7684,33 @@ public struct Markdown: Sendable {
     }
     public func images(_ showAlt: Bool = true) -> Markdown {
         var c = self; c.imageAltVisible = showAlt; return c
+    }
+    /// How an image without a ready picture is drawn ([`MissingImage.glyph`] by default).
+    ///
+    /// Pass `.altText` when the app deliberately skips loading images and wants only the alt
+    /// text without a broken-image glyph or zoom-in cursor, or `.hidden` to omit missing images
+    /// altogether (`Markdown::missing_image`, upstream 21eaf61c6).
+    public func missingImage(_ mode: MissingImage) -> Markdown {
+        var c = self; c.missingImageMode = mode; return c
+    }
+    /// Cache key for `diagramFrame`: pass everything the frame closure captures beyond
+    /// `MarkdownDiagramFrameContext` itself (palette, lightbox hidden id, etc.) so settled
+    /// diagrams stay memoised across streaming tokens and rebuild only when the key changes
+    /// (`Markdown::diagram_frame_key`, upstream d869c611b).
+    public func diagramFrameKey<K: Hashable>(_ key: K) -> Markdown {
+        var c = self; c.diagramFrameKeyValue = Self.frameKeyDigest(key); return c
+    }
+    /// Cache key for `codeFrame`: pass everything the frame closure captures beyond
+    /// `MarkdownCodeFrameContext` itself (palette, active copy ticks, wrap default, device scale)
+    /// so settled code blocks stay memoised across streaming tokens and rebuild only when the key
+    /// changes (`Markdown::code_frame_key`, upstream d869c611b).
+    public func codeFrameKey<K: Hashable>(_ key: K) -> Markdown {
+        var c = self; c.codeFrameKeyValue = Self.frameKeyDigest(key); return c
+    }
+    /// Cache key for `codeWrap`: pass a digest of any per-block wrap overrides so settled code
+    /// blocks stay memoised while no override changes (`Markdown::code_wrap_key`, upstream d869c611b).
+    public func codeWrapKey<K: Hashable>(_ key: K) -> Markdown {
+        var c = self; c.codeWrapKeyValue = Self.frameKeyDigest(key); return c
     }
 
     // State-bound view elevation helpers
@@ -8293,6 +8393,14 @@ public struct MarkdownView<State>: Sendable {
     public func imageFrame(_ fn: @escaping @Sendable (El<State>, MarkdownImageFrameContext) -> El<State>) -> Self {
         var c = self; c.imageFrameHandler = fn; return c
     }
+    /// See `Markdown.missingImage(_:)` (upstream 21eaf61c6).
+    public func missingImage(_ mode: MissingImage) -> Self { var c = self; c.config.missingImageMode = mode; return c }
+    /// See `Markdown.diagramFrameKey(_:)` (upstream d869c611b).
+    public func diagramFrameKey<K: Hashable>(_ key: K) -> Self { var c = self; c.config = c.config.diagramFrameKey(key); return c }
+    /// See `Markdown.codeFrameKey(_:)` (upstream d869c611b).
+    public func codeFrameKey<K: Hashable>(_ key: K) -> Self { var c = self; c.config = c.config.codeFrameKey(key); return c }
+    /// See `Markdown.codeWrapKey(_:)` (upstream d869c611b).
+    public func codeWrapKey<K: Hashable>(_ key: K) -> Self { var c = self; c.config = c.config.codeWrapKey(key); return c }
 
     /// Places `child` (such as a chat timestamp or read receipt) at the trailing edge of the
     /// document's last paragraph line when it fits with at least `gap` points between them, or on
@@ -8367,6 +8475,7 @@ public struct MarkdownView<State>: Sendable {
         h.combine(config.hardBreaks)
         h.combine(config.tentativeDirection)
         h.combine(config.imageAltVisible)
+        h.combine(config.missingImageMode)
         return UInt64(bitPattern: Int64(h.finalize()))
     }
 
@@ -8651,6 +8760,7 @@ private final class MarkdownRenderer<State> {
         h.writeBool(view.config.hardBreaks)
         h.writeBool(view.config.linkMenu)
         h.writeBool(view.config.imageAltVisible)
+        h.writeByte(view.config.missingImageMode.digestTag)
         h.writeBool(view.onLinkHandler != nil)
         h.writeBool(view.onLinkSecondaryHandler != nil)
         h.writeBool(view.onLinkHoverHandler != nil)
@@ -8823,10 +8933,12 @@ private final class MarkdownRenderer<State> {
         if (flags & MarkdownPreFlags.hasMath) != 0 {
             return false
         }
-        if (flags & MarkdownPreFlags.hasCode) != 0 && (!view.config.syntaxHighlighter.isBuiltin || view.codeFrameHandler != nil || view.config.codeWrapFn != nil) {
+        if (flags & MarkdownPreFlags.hasCode) != 0 && (!view.config.syntaxHighlighter.isBuiltin
+            || (view.codeFrameHandler != nil && view.config.codeFrameKeyValue == nil)
+            || (view.config.codeWrapFn != nil && view.config.codeWrapKeyValue == nil)) {
             return false
         }
-        if (flags & MarkdownPreFlags.hasMermaid) != 0 && (view.diagramFrameHandler != nil || !view.config.syntaxHighlighter.isBuiltin) {
+        if (flags & MarkdownPreFlags.hasMermaid) != 0 && ((view.diagramFrameHandler != nil && view.config.diagramFrameKeyValue == nil) || !view.config.syntaxHighlighter.isBuiltin) {
             return false
         }
         if (flags & MarkdownPreFlags.hasImage) != 0 && view.imageFrameHandler != nil {
@@ -8842,6 +8954,27 @@ private final class MarkdownRenderer<State> {
             return false
         }
         return true
+    }
+
+    private func hashOptionalKey(_ key: UInt64?, into h: inout MarkdownPairHasher) {
+        if let key {
+            h.writeByte(1)
+            h.writeUInt64(key)
+        } else {
+            h.writeByte(0)
+        }
+    }
+
+    /// Upstream `code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key))`: present only when a
+    /// code wire exists (a code frame, a code wrap callback, or the wrap default).
+    private func hashCodeFrameKeys(into h: inout MarkdownPairHasher) {
+        guard view.codeFrameHandler != nil || view.config.codeWrapFn != nil || view.config.wrapCode else {
+            h.writeByte(0)
+            return
+        }
+        h.writeByte(1)
+        hashOptionalKey(view.config.codeFrameKeyValue, into: &h)
+        hashOptionalKey(view.config.codeWrapKeyValue, into: &h)
     }
 
     private func hashLinkURL(_ url: String, into h: inout MarkdownPairHasher) {
@@ -8919,6 +9052,7 @@ private final class MarkdownRenderer<State> {
                     guard canMemoFlags(MarkdownPreFlags.hasCode) else { return false }
                     h.writeByte(3)
                     h.writeBool(view.config.wrapCode)
+                    hashCodeFrameKeys(into: &h)
                     h.writeString(code)
                 case let (.diff(src), mapVal):
                     guard canMemoFlags(MarkdownPreFlags.hasDiff) else { return false }
@@ -8928,6 +9062,7 @@ private final class MarkdownRenderer<State> {
                     h.writeString(src)
                 case let (.mermaid(src), _):
                     guard canMemoFlags(MarkdownPreFlags.hasMermaid) else { return false }
+                    hashOptionalKey(view.config.diagramFrameKeyValue, into: &h)
                     h.writeByte(5)
                     h.writeString(src)
                 case (.rule, _):
@@ -9033,6 +9168,10 @@ private final class MarkdownRenderer<State> {
             h.writeDigest(p.digest)
             if (p.flags & MarkdownPreFlags.hasCode) != 0 {
                 h.writeBool(view.config.wrapCode)
+                hashCodeFrameKeys(into: &h)
+            }
+            if (p.flags & MarkdownPreFlags.hasMermaid) != 0 {
+                hashOptionalKey(view.config.diagramFrameKeyValue, into: &h)
             }
             for url in p.links { hashLinkURL(url, into: &h) }
         } else {
@@ -9071,6 +9210,10 @@ private final class MarkdownRenderer<State> {
             h.writeDigest(p.digest)
             if (p.flags & MarkdownPreFlags.hasCode) != 0 {
                 h.writeBool(view.config.wrapCode)
+                hashCodeFrameKeys(into: &h)
+            }
+            if (p.flags & MarkdownPreFlags.hasMermaid) != 0 {
+                hashOptionalKey(view.config.diagramFrameKeyValue, into: &h)
             }
             for url in p.links { hashLinkURL(url, into: &h) }
         } else {
@@ -9151,7 +9294,8 @@ private final class MarkdownRenderer<State> {
         extraTag: UInt8,
         extraBool: Bool = false,
         extraA: Float = 0,
-        extraB: Float = 0
+        extraB: Float = 0,
+        liveCols: Bool = false
     ) -> MarkdownDigest128? {
         var h = MarkdownPairHasher()
         h.writeByte(4)
@@ -9162,6 +9306,7 @@ private final class MarkdownRenderer<State> {
         h.writeBool(extraBool)
         h.writeFloat(extraA)
         h.writeFloat(extraB)
+        h.writeBool(liveCols)
         h.writeTextStyle(font)
         h.writeColor(color)
         h.writeInt(pad.count)
@@ -9842,7 +9987,7 @@ private final class MarkdownRenderer<State> {
                 return copy
             }
             let isLast = end >= fullBytes.count
-            var chunkNode = tabbedRich(slice, spans: [TextSpan(slice, color: ink)], highlights: chunkHl, style: s.codeBlock, color: ink)
+            var chunkNode = tabbedRich(slice, spans: [TextSpan(slice, color: ink)], highlights: chunkHl, style: s.codeBlock, color: ink).wrapGreedy()
             if view.config.wrapAnywhere { chunkNode = chunkNode.wrapAnywhere() }
             let rawNode = withReveal(chunkNode)
                 .wFull()
@@ -9975,21 +10120,43 @@ private final class MarkdownRenderer<State> {
         }
     }
 
+    /// An image without its picture (`markdown/image.rs::broken`, upstream 21eaf61c6): Chromium's
+    /// broken-image glyph and alt text by default (`MissingImage.glyph`), the alt text alone
+    /// without glyph or zoom cursor (`.altText`), or nothing (`.hidden`, or empty alt text).
+    /// swift-rune has no picture loader, so every Markdown image takes this path; the glyph
+    /// form stands in for a shown picture and still goes through `imageFrame`.
     private func renderImage(src: String, alt: String, title: String) -> El<State> {
-        let imgBox: El<State> = col()
-            .role(.image)
-            .label(alt.isEmpty ? src : alt)
-            .cursor(.zoomIn)
-            .wFull()
-            .p(8)
-            .rounded(6)
-            .bg(s.codeBlockFill)
-            .border(0.5, s.codeBlockBorder)
-            .child(text(alt.isEmpty ? src : alt).font(s.body).color(s.muted))
-        if let imgFrame = view.imageFrameHandler {
-            return col().wFull().child(imgFrame(imgBox, MarkdownImageFrameContext(src: src, alt: alt, title: title)))
+        let mode = view.config.missingImageMode
+        if mode == .hidden || alt.isEmpty {
+            return el().wFull().h(0)
         }
-        return imgBox
+        let ink = flow.ink ?? s.text
+        var altText: El<State> = text(alt).font(s.body).color(ink)
+        if view.config.wrapAnywhere {
+            altText = altText.wrapAnywhere()
+        }
+        let altEl = withReveal(altText)
+        switch mode {
+        case .glyph:
+            let imgBox: El<State> = row()
+                .role(.image)
+                .label(alt)
+                .wFull()
+                .cursor(.zoomIn)
+                .child(markdownBrokenImageGlyph(ink: ink))
+                .child(altEl.shrink(1))
+            if let imgFrame = view.imageFrameHandler {
+                return col().wFull().child(imgFrame(imgBox, MarkdownImageFrameContext(src: src, alt: alt, title: title)))
+            }
+            return imgBox
+        case .altText:
+            let shown = view.config.isSelectable
+                ? altEl.selectable(true).selectionStyle(SelectionStyle(highlight: s.selection)).cursor(.text)
+                : altEl
+            return row().role(.image).label(alt).wFull().child(shown.shrink(1))
+        case .hidden:
+            return el().wFull().h(0)
+        }
     }
 
     private static func isLinksSorted(_ links: [MarkdownLinkSpan]) -> Bool {
@@ -10547,6 +10714,9 @@ private final class MarkdownRenderer<State> {
         let inl = withCodeLinks(rawInl)
         let spans = buildResolvedTextSpans(inl, font: font, baseColor: color)
         var rawRich: El<State> = rich(spans).font(font).color(color).wrap(.wrap)
+            // Greedy wrapping matches browser prose layout and guarantees a streamed reply never
+            // re-breaks lines or changes height on the frame streaming ends (upstream 0fe180b4b).
+            .wrapGreedy()
         if view.config.wrapAnywhere {
             rawRich = rawRich.wrapAnywhere()
         }
@@ -10684,7 +10854,7 @@ private final class MarkdownRenderer<State> {
             bodyNode = bodyNode.wrapAnywhere()
         }
         let richCode = withReveal(bodyNode).copyBreaks(2, 2)
-        let frame: El<State> = col()
+        let codeFrame: El<State> = col()
             .role(.code)
             .dir(.ltr)
             .wFull()
@@ -10692,6 +10862,9 @@ private final class MarkdownRenderer<State> {
             .bg(fill)
             .border(0.5, border)
             .borderLayout()
+        let frame: El<State> = view.config.isStreaming
+            ? codeFrame.clipRounded(s.codeBlockRadius).markdownGrowthCard(0, 36)
+            : codeFrame
 
         if view.config.isScrollWide {
             // Keep `frame -> scroll -> pad -> body` in both states so toggling wrap keeps `body`'s NodeId.
@@ -10715,6 +10888,7 @@ private final class MarkdownRenderer<State> {
     private func renderDiff(_ src: String, map: MarkdownSpanMap?) -> El<State> {
         let hls = makeTextHighlights(for: src, map: map)
         var c: El<State> = col().role(.code).dir(.ltr).wFull().py(s.codeBlockPad[1]).rounded(s.codeBlockRadius).bg(s.codeBlockFill).border(0.5, s.codeBlockBorder).borderLayout()
+            .markdownGrowthCard(s.codeBlockPad[1], s.codeBlockPad[1] * 2)
         var offset = 0
         let rawLines = src.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let last = max(0, rawLines.count - 1)
@@ -10748,7 +10922,7 @@ private final class MarkdownRenderer<State> {
             }
             let shown = line.isEmpty ? " " : line
             let spans = [TextSpan(shown, color: color)]
-            var lineText = tabbedRich(shown, spans: spans, highlights: lineHLs, style: s.codeBlock, color: color)
+            var lineText = tabbedRich(shown, spans: spans, highlights: lineHLs, style: s.codeBlock, color: color).wrapGreedy()
             if view.config.wrapAnywhere {
                 lineText = lineText.wrapAnywhere()
             }
@@ -10937,6 +11111,16 @@ private final class MarkdownRenderer<State> {
                 frame = frame.rounded(6).border(0.5, ring)
             }
         }
+        if view.config.isStreaming {
+            if fixed != nil {
+                decor = decor.markdownGrowthCard(0, 38)
+                frame = frame.markdownGrowthCard(0, 38)
+            } else {
+                frame = frame.markdownGrowthCard(0, 38)
+            }
+        }
+        // Column motion only while an open table streams in (upstream d869c611b).
+        let liveCols = view.config.isStreaming && t.open
 
         let headPad = s.tableHeadPad ?? s.tablePad
         let baseTableFont = s.tableFont ?? s.body
@@ -10972,7 +11156,7 @@ private final class MarkdownRenderer<State> {
                 cells: t.head, pre: pre?.head, maps: headMaps, align: t.align, tableDir: tableDir,
                 natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
                 font: headFont, color: s.tableHeadText, pad: headPad, cellRoleTag: 1, key: "th",
-                extraTag: 1, extraBool: round, extraA: r
+                extraTag: 1, extraBool: round, extraA: r, liveCols: liveCols
             ) {
                 headRow = cachedSubtree(digest) {
                     Markdown.noteBlockBuild()
@@ -10999,7 +11183,7 @@ private final class MarkdownRenderer<State> {
                         cells: cells, pre: rpre, maps: rmap, align: t.align, tableDir: tableDir,
                         natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
                         font: bodyFont, color: s.text, pad: s.tablePad, cellRoleTag: 2, key: rkey,
-                        extraTag: 2, extraBool: bordered
+                        extraTag: 2, extraBool: bordered, liveCols: liveCols
                     ) {
                         rowEl = cachedSubtree(digest) {
                             Markdown.noteBlockBuild()
@@ -11010,8 +11194,10 @@ private final class MarkdownRenderer<State> {
                     }
                     rowsCol = rowsCol.child(rowEl)
                 }
-                let card = col().key("tb").wFull().rounded(bodyLook.radius).bg(bodyLook.fill).shadows(bodyLook.shadows).child(rowsCol)
-                frame = frame.child(card)
+                let rowsBody = view.config.isStreaming ? rowsCol.markdownGrowthCard(inset, 0) : rowsCol
+                var card: El<State> = col().key("tb").wFull().rounded(bodyLook.radius).bg(bodyLook.fill)
+                if view.config.isStreaming { card = card.markdownGrowthCard(inset, 0) }
+                frame = frame.child(card.shadows(bodyLook.shadows).child(rowsBody))
             }
         } else {
             if fixed == nil {
@@ -11028,7 +11214,7 @@ private final class MarkdownRenderer<State> {
                 cells: t.head, pre: pre?.head, maps: headMaps, align: t.align, tableDir: tableDir,
                 natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
                 font: headFont, color: s.tableHeadText, pad: headPad, cellRoleTag: 1, key: "th",
-                extraTag: 3, extraBool: ring != nil, extraA: r, extraB: b
+                extraTag: 3, extraBool: ring != nil, extraA: r, extraB: b, liveCols: liveCols
             ) {
                 headRow = cachedSubtree(digest) {
                     Markdown.noteBlockBuild()
@@ -11054,7 +11240,7 @@ private final class MarkdownRenderer<State> {
                     cells: cells, pre: rpre, maps: rmap, align: t.align, tableDir: tableDir,
                     natural: colWidths.natural, minWidths: colWidths.min, widths: fixedWidths,
                     font: bodyFont, color: s.text, pad: s.tablePad, cellRoleTag: 2, key: rkey,
-                    extraTag: 4, extraBool: roundBottom, extraA: roundBottom ? r : 0
+                    extraTag: 4, extraBool: roundBottom, extraA: roundBottom ? r : 0, liveCols: liveCols
                 ) {
                     rowEl = cachedSubtree(digest) {
                         Markdown.noteBlockBuild()
@@ -11100,6 +11286,9 @@ private final class MarkdownRenderer<State> {
     private func renderWideTableFrame(decor: El<State>, rows: El<State>, over: Bool, cap: Float?) -> El<State> {
         let sizedDecor = cap.map { decor.maxW($0).selfCenter() } ?? decor
         var viewport: El<State> = col().key("scroll").wFull().scrollX().clipRounded(6.0)
+        if view.config.isStreaming {
+            viewport = viewport.markdownGrowthCard(0, 38)
+        }
         if s.tableFade > 0 {
             viewport = viewport.scrollEdgeFade(s.tableFade)
         }
@@ -11128,6 +11317,8 @@ private final class MarkdownRenderer<State> {
         let tableDir = MarkdownBidi.tableDirection(table)
         let widestFirst = widths == nil && !view.config.isScrollWide && s.tableShrink == .widestFirst
         let full = s.tableFullWidth && total > 0
+        let liveCols = view.config.isStreaming && table.open
+        let colSpring = Spring(duration: 0.20, bounce: 0.0)
         func withColRule(_ e: El<State>, _ c: Color?) -> El<State> {
             guard let c else { return e }
             let rule: El<State> = el()
@@ -11151,7 +11342,7 @@ private final class MarkdownRenderer<State> {
                 else if align == .end { align = .start }
             }
             let spans = buildResolvedTextSpans(inl, font: font, baseColor: color)
-            var cellText: El<State> = rich(spans).font(font).color(color).textAlign(align.textAlign).wrap(view.config.isScrollWide ? .noWrap : .wrap)
+            var cellText: El<State> = rich(spans).font(font).color(color).textAlign(align.textAlign).wrap(view.config.isScrollWide ? .noWrap : .wrap).wrapGreedy()
             if view.config.wrapAnywhere {
                 cellText = cellText.wrapAnywhere()
             }
@@ -11174,12 +11365,19 @@ private final class MarkdownRenderer<State> {
                 cell = cell.w(natural[j]).shrink(1).minW(minWidths[j])
             }
             let leftPad = (j == 0 && s.tableFlushLeft) ? 0 : pad[0]
-            cell = cell.pl(leftPad).pr(pad[0]).py(pad[1]).clipSoft(0.0).child(content)
+            // Clipped: a word wider than a shrunk column (or a row still streaming in) must
+            // not run into the next column. Columns glide only while an open table streams.
+            cell = cell.pl(leftPad).pr(pad[0]).py(pad[1]).clipSoft(0.0)
+            if liveCols {
+                cell = cell.animateLayout().animatedChanges().frameMotion(colSpring)
+            }
+            cell = cell.child(content)
             let colRule: Color? = j > 0 ? s.tableColRule : nil
             if widestFirst && full {
                 let share = natural[j] / total
                 func gapEl(_ key: String, _ g: Float) -> El<State> {
-                    el().key(key).grow(g).a11yHidden()
+                    let gap: El<State> = el().key(key).grow(g).a11yHidden()
+                    return liveCols ? gap.animateLayout().animatedChanges().frameMotion(colSpring) : gap
                 }
                 switch colAlign {
                 case .start:
@@ -11497,4 +11695,16 @@ private extension String {
 private enum MarkdownRendererShared {
     static let shells: Set<String> = ["bash", "sh", "shell", "zsh", "fish", "console", "terminal"]
     static let plainLangs: Set<String> = ["text", "txt", "plain", "plaintext"]
+}
+
+fileprivate extension El {
+    /// Shim for upstream `El::growth_card(inset_bottom, min_h)` (`crates/rune/src/el/pixel_snap.rs`,
+    /// upstream 0fe180b4b): clamps a card's painted bottom to its enclosing streaming growth row's
+    /// presented bottom minus `insetBottom` (above `minH`).
+    /// TODO(sync): forward to core `El.growthCard(_:_:)` once Sources/Rune ports it; until then
+    /// this is a no-op so markdown call sites stay faithful to upstream.
+    func markdownGrowthCard(_ insetBottom: Float, _ minH: Float) -> Self {
+        _ = (max(insetBottom, 0), max(minH, 0))
+        return self
+    }
 }
