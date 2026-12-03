@@ -36,7 +36,7 @@ public struct MenuKeyEquivalent: Sendable, Equatable {
         case .pageDown: scalar = 0xf72d
         case .f(let n) where (1...24).contains(n):
             scalar = 0xf704 + UInt32(n - 1)
-        case .command, .text, .f, .contextMenu, .printScreen, .scrollLock, .pause, .modifier:
+        case .command, .text, .f, .contextMenu, .printScreen, .capsLock, .numLock, .scrollLock, .modeChange, .groupNext, .pause, .modifier:
             scalar = 0
         }
 
@@ -59,6 +59,7 @@ public struct MenuKeyEquivalent: Sendable, Equatable {
             case .alt: mask |= Self.optionMask
             case .shift: mask |= Self.shiftMask
             case .primary, .super: mask |= Self.commandMask
+            case .hyper: break
             }
         }
     }
@@ -454,6 +455,7 @@ extension Chord {
             case (.shift, _): return "Shift"
             case (.super, .windows): return "Win"
             case (.super, .linux): return "Super"
+            case (.hyper, _): return "Hyper"
             }
         }
         let mac = platform.isMac
@@ -478,7 +480,11 @@ extension Chord {
         case .function(let n): keyString = "F\(n)"
         case .contextMenu: keyString = "Menu"
         case .printScreen: keyString = "Print Screen"
+        case .capsLock: keyString = mac ? "⇪" : "Caps Lock"
+        case .numLock: keyString = "Num Lock"
         case .scrollLock: keyString = "Scroll Lock"
+        case .modeChange: keyString = "Mode Change"
+        case .groupNext: keyString = "Group Next"
         case .pause: keyString = "Pause"
         }
         caps.append(keyString)
