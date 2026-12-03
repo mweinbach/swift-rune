@@ -2527,6 +2527,8 @@ public final class Runtime<State> {
         fireTouchHold(at: now)
         if !skipFramePoll {
             commitInputApartFromFramePoll(at: now, polls: poll != nil)
+            // The frame's poll answers a `Tx.requestPoll` made since the last one.
+            sync2921.pendingPollRequested = false
             if runPoll(at: now) { framePollChanged() }
         }
         frameTookDispatchedInput()
@@ -2552,6 +2554,8 @@ public final class Runtime<State> {
         stepKitHoverDelaysOnFrame(at: now)
         fireHoverDelays(at: now)
         flushPendingSentKeys(at: now)
+        // `run_poll_follow_ups` for `Tx.requestPoll` asked during this frame (4e7faa49d).
+        runRequestedPollFollowUps(at: now)
         insideFramePollOrInput = false
         promotePendingWakes(at: now)
 
@@ -15945,7 +15949,8 @@ public final class Runtime<State> {
             return true
         }
 
-        if pageScroll(ev, at: now) {
+        // `KeyOutcome::Scrolled` (f80b6982d): consumed, without a view commit.
+        if pageScroll(ev, at: now).consumed {
             return true
         }
 
@@ -15966,15 +15971,15 @@ public final class Runtime<State> {
 
     /// Unclaimed arrows and Space scroll a focused scroller. Page keys can also target a
     /// focused descendant, the scroll view under the pointer, or another overflowing view.
-    private func pageScroll(_ ev: KeyEvent, at now: Double) -> Bool {
-        guard !ev.mods.cmd, !ev.mods.alt, !ev.mods.ctrl else { return false }
+    private func pageScroll(_ ev: KeyEvent, at now: Double) -> KeyOutcome {
+        guard !ev.mods.cmd, !ev.mods.alt, !ev.mods.ctrl else { return .ignored }
         let targetIdx: Int
         let focusedScrollerKey: Bool
         switch ev.key {
         case .arrowUp, .arrowDown, .space, .text(" "):
             guard !ev.mods.shift || ev.key == .space || ev.key == .text(" "),
                   let path = focusedPath, let idx = nodeByPath[path],
-                  isPageableScroller(idx) else { return false }
+                  isPageableScroller(idx) else { return .ignored }
             targetIdx = idx
             focusedScrollerKey = true
         case .pageUp, .pageDown, .home, .end:
@@ -16000,11 +16005,11 @@ public final class Runtime<State> {
             }
             let hoveredIdx = scrollAt(pointerPosition.x, pointerPosition.y).flatMap { nodeByPath[$0] }
             guard let idx = focusedIdx.flatMap(around) ?? hoveredIdx.flatMap(around)
-                ?? flatNodes.indices.first(where: pageable) else { return false }
+                ?? flatNodes.indices.first(where: pageable) else { return .ignored }
             targetIdx = idx
             focusedScrollerKey = false
         default:
-            return false
+            return .ignored
         }
 
         let node = flatNodes[targetIdx]
@@ -16039,11 +16044,9 @@ public final class Runtime<State> {
         }
         slice2State.touchOverscrollY.removeValue(forKey: path)
         markScrollMovedByHand(path: path)
-        directScrolledPaths.insert(path)
-        pendingCommitKind = pendingCommitKind.instant()
         logInputEvent("\(focusedScrollerKey ? "scroll" : "page") \(ev.key)")
-        dirtyCommit(at: now, why: CommitWhy.input)
-        return true
+        finishBuiltInKeyScroll(path: path, at: now)
+        return .scrolled
     }
 
     public func paste(_ content: ClipboardContent, at now: Double) {
