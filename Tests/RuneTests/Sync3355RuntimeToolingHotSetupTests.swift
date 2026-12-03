@@ -71,4 +71,17 @@ struct Sync3355RuntimeToolingHotSetupTests {
         rt.hotSwap(at: 2.0 / 60.0)
         #expect(box.setups == 20, "it stays the setup for later swaps")
     }
+
+    @Test("scene hover and focus recorded by a re-run setup apply after the commit")
+    func hotSetupSceneSetupMerges() {
+        let rt = Runtime<S>(state: S(), viewport: Vec2(200, 100), pixelScale: 1.0) { _, _ in
+            row().child(el().key("a").size(40, 40).focusable()).child(el().key("b").size(40, 40).focusable())
+        }
+        _ = rt.frame(at: 0.0)
+        rt.hotSetupHook = { _ in sceneFocus("b", ring: true) }
+        rt.hotSwap(at: 1.0 / 60.0)
+        _ = rt.frame(at: 1.0 / 60.0)
+        _ = rt.frame(at: 2.0 / 60.0)
+        #expect(rt.focusedKey == "b", "setup's sceneFocus lands like a scene's")
+    }
 }

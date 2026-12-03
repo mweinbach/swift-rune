@@ -37,6 +37,7 @@ extension Runtime {
     /// Runs a setup body, collecting the scene hover/focus it records (`with_scene_setup` +
     /// `merge_scene_setup`).
     private func runHotSetupBody(_ body: () -> Void) {
-        body()
+        let ((), setup) = withSceneSetup(body)
+        mergeSceneSetup(setup)
     }
 }
