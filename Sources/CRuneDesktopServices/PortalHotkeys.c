@@ -16,12 +16,34 @@ typedef struct {
     GThread *thread;
     GDBusConnection *bus;
     char *owner, *sender_path;
-    guint activated, closed;
+    guint activated, deactivated, closed;
     guint64 serial;
     GHashTable *sessions;  /* Rune id -> owned portal object path */
+    GHashTable *phases;    /* Rune id -> PHASE_* flags, present only for wants_release */
     RuneHotkeySink sink;
+    RuneHotkeyPhaseSink phase_sink;
     void *context;
 } PortalHotkeys;
+
+/* Hold-to-talk (upstream b95c7652a wayland.rs / wayland_session.rs): Activated is PRESSED,
+   Deactivated is RELEASED, and a session closing while its shortcut is held synthesizes
+   the release. RELEASED is reported only for bindings registered with wants_release. */
+enum { PHASE_WANTS_RELEASE = 1, PHASE_ACTIVE = 2 };
+
+/* Legacy managers only ever see presses. */
+static void emit(PortalHotkeys *s, guint32 id, uint8_t phase, const char *token) {
+    if (s->phase_sink) s->phase_sink(s->context, id, phase, token);
+    else if (phase == RUNE_HOTKEY_PRESSED) s->sink(s->context, id, token);
+}
+
+static guint phase_flags(PortalHotkeys *s, guint32 id) {
+    return GPOINTER_TO_UINT(g_hash_table_lookup(s->phases, GUINT_TO_POINTER(id)));
+}
+
+static void set_phase_flags(PortalHotkeys *s, guint32 id, guint flags) {
+    if (flags) g_hash_table_insert(s->phases, GUINT_TO_POINTER(id), GUINT_TO_POINTER(flags));
+    else g_hash_table_remove(s->phases, GUINT_TO_POINTER(id));
+}
 
 static int error_status(GError *error) {
     if (!error) return RUNE_HOTKEY_FAILED;
@@ -208,7 +230,26 @@ static void on_activated(GDBusConnection *bus, const char *sender, const char *p
     if (!g_ascii_string_to_unsigned(key, 10, 0, G_MAXUINT32, &id, NULL) ||
         g_strcmp0(session, g_hash_table_lookup(s->sessions, GUINT_TO_POINTER((guint)id))) != 0) return;
     g_variant_lookup(options, "activation_token", "&s", &token);
-    s->sink(s->context, (uint32_t)id, token);
+    guint flags = phase_flags(s, (guint32)id);
+    if (flags & PHASE_WANTS_RELEASE) set_phase_flags(s, (guint32)id, flags | PHASE_ACTIVE);
+    emit(s, (uint32_t)id, RUNE_HOTKEY_PRESSED, token);
+}
+
+static void on_deactivated(GDBusConnection *bus, const char *sender, const char *path,
+                           const char *interface, const char *signal, GVariant *args, gpointer data) {
+    (void)bus; (void)sender; (void)path; (void)interface; (void)signal;
+    if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(osta{sv})"))) return;
+    PortalHotkeys *s = data;
+    const char *session, *key;
+    guint64 id, timestamp;
+    g_autoptr(GVariant) options = NULL;
+    g_variant_get(args, "(&o&st@a{sv})", &session, &key, &timestamp, &options);
+    if (!g_ascii_string_to_unsigned(key, 10, 0, G_MAXUINT32, &id, NULL) ||
+        g_strcmp0(session, g_hash_table_lookup(s->sessions, GUINT_TO_POINTER((guint)id))) != 0) return;
+    guint flags = phase_flags(s, (guint32)id);
+    if (!(flags & PHASE_WANTS_RELEASE)) return;
+    set_phase_flags(s, (guint32)id, flags & ~(guint)PHASE_ACTIVE);
+    emit(s, (uint32_t)id, RUNE_HOTKEY_RELEASED, NULL);
 }
 
 static void on_session_closed(GDBusConnection *bus, const char *sender, const char *path,
@@ -216,15 +257,25 @@ static void on_session_closed(GDBusConnection *bus, const char *sender, const ch
     (void)bus; (void)sender; (void)interface; (void)signal; (void)args;
     PortalHotkeys *s = data;
     GHashTableIter iter;
-    gpointer session;
+    gpointer key, session;
+    gboolean release = FALSE;
+    guint32 id = 0;
     g_hash_table_iter_init(&iter, s->sessions);
-    while (g_hash_table_iter_next(&iter, NULL, &session)) {
+    while (g_hash_table_iter_next(&iter, &key, &session)) {
         if (g_strcmp0(path, session) == 0) {
             // Retain the public ID so its eventual unregister still succeeds.
             g_hash_table_iter_replace(&iter, NULL);
+            id = GPOINTER_TO_UINT(key);
+            guint flags = phase_flags(s, id);
+            if (flags & PHASE_ACTIVE) {
+                set_phase_flags(s, id, flags & ~(guint)PHASE_ACTIVE);
+                release = TRUE;
+            }
             break;
         }
     }
+    // A held shortcut whose session vanished will never see its Deactivated.
+    if (release) emit(s, id, RUNE_HOTKEY_RELEASED, NULL);
 }
 
 static int connect_portal(PortalHotkeys *s) {
@@ -252,6 +303,8 @@ static int connect_portal(PortalHotkeys *s) {
     g_strdelimit(s->sender_path, ".", '_');
     s->activated = g_dbus_connection_signal_subscribe(s->bus, s->owner, SHORTCUTS, "Activated", PORTAL_PATH,
         NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_activated, s, NULL);
+    s->deactivated = g_dbus_connection_signal_subscribe(s->bus, s->owner, SHORTCUTS, "Deactivated", PORTAL_PATH,
+        NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_deactivated, s, NULL);
     s->closed = g_dbus_connection_signal_subscribe(s->bus, s->owner, SESSION, "Closed", NULL,
         NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_session_closed, s, NULL);
     return RUNE_HOTKEY_OK;
@@ -263,6 +316,7 @@ typedef struct {
     Operation op;
     guint32 id;
     const char *trigger;
+    gboolean wants_release;
     GAsyncQueue *reply;
 } Command;
 
@@ -272,18 +326,25 @@ static gboolean execute(gpointer data) {
     int status = RUNE_HOTKEY_OK;
     switch (cmd->op) {
     case OPEN: status = connect_portal(s); break;
-    case BIND: status = bind_shortcut(s, cmd->id, cmd->trigger); break;
+    case BIND:
+        status = bind_shortcut(s, cmd->id, cmd->trigger);
+        if (status == RUNE_HOTKEY_OK) set_phase_flags(s, cmd->id, cmd->wants_release ? PHASE_WANTS_RELEASE : 0);
+        break;
     case UNBIND: {
         gpointer path;
         if (!g_hash_table_lookup_extended(s->sessions, GUINT_TO_POINTER(cmd->id), NULL, &path))
             status = RUNE_HOTKEY_UNKNOWN_ID;
         else if (path)
             status = close_object(s, path, SESSION);
-        if (status == RUNE_HOTKEY_OK) g_hash_table_remove(s->sessions, GUINT_TO_POINTER(cmd->id));
+        if (status == RUNE_HOTKEY_OK) {
+            g_hash_table_remove(s->sessions, GUINT_TO_POINTER(cmd->id));
+            set_phase_flags(s, cmd->id, 0);
+        }
         break;
     }
     case STOP:
         if (s->activated) g_dbus_connection_signal_unsubscribe(s->bus, s->activated);
+        if (s->deactivated) g_dbus_connection_signal_unsubscribe(s->bus, s->deactivated);
         if (s->closed) g_dbus_connection_signal_unsubscribe(s->bus, s->closed);
         GHashTableIter iter;
         gpointer path;
@@ -298,9 +359,9 @@ static gboolean execute(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-static int run_command(PortalHotkeys *s, Operation op, guint32 id, const char *trigger) {
+static int run_command(PortalHotkeys *s, Operation op, guint32 id, const char *trigger, gboolean wants_release) {
     g_autoptr(GAsyncQueue) queue = g_async_queue_new();
-    Command command = {s, op, id, trigger, queue};
+    Command command = {s, op, id, trigger, wants_release, queue};
     g_main_context_invoke(g_main_loop_get_context(s->loop), execute, &command);
     return GPOINTER_TO_INT(g_async_queue_pop(queue)) - 1;
 }
@@ -316,41 +377,71 @@ static gpointer run_portal(gpointer data) {
     return NULL;
 }
 
-void *rune_portal_hotkeys_open(RuneHotkeySink sink, void *context, int *status) {
+static void *open_portal(RuneHotkeySink sink, RuneHotkeyPhaseSink phase_sink, void *context, int *status) {
     if (status) *status = RUNE_HOTKEY_FAILED;
-    if (!sink) return NULL;
+    if (!sink && !phase_sink) return NULL;
     PortalHotkeys *s = g_new0(PortalHotkeys, 1);
     s->sink = sink;
+    s->phase_sink = phase_sink;
     s->context = context;
     s->sessions = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    s->phases = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_autoptr(GMainContext) dispatch = g_main_context_new();
     s->loop = g_main_loop_new(dispatch, FALSE);
     s->thread = g_thread_try_new("rune-shortcuts", run_portal, s, NULL);
-    int opened = s->thread ? run_command(s, OPEN, 0, NULL) : RUNE_HOTKEY_FAILED;
+    int opened = s->thread ? run_command(s, OPEN, 0, NULL, FALSE) : RUNE_HOTKEY_FAILED;
     if (status) *status = opened;
     if (opened != RUNE_HOTKEY_OK) { rune_portal_hotkeys_close(s); return NULL; }
     return s;
 }
 
-int rune_portal_hotkeys_register(void *manager, uint32_t id, uint8_t mods, const char *name) {
+void *rune_portal_hotkeys_open(RuneHotkeySink sink, void *context, int *status) {
+    if (!sink) {
+        if (status) *status = RUNE_HOTKEY_FAILED;
+        return NULL;
+    }
+    return open_portal(sink, NULL, context, status);
+}
+
+void *rune_portal_hotkeys_open_phased(RuneHotkeyPhaseSink sink, void *context, int *status) {
+    if (!sink) {
+        if (status) *status = RUNE_HOTKEY_FAILED;
+        return NULL;
+    }
+    return open_portal(NULL, sink, context, status);
+}
+
+int rune_portal_hotkeys_register_ex(void *manager, uint32_t id, uint8_t mods, const char *name, uint8_t wants_release) {
     if (!manager) return RUNE_HOTKEY_UNSUPPORTED;
     g_autofree char *trigger = preferred_trigger(mods, name);
-    return trigger ? run_command(manager, BIND, id, trigger) : RUNE_HOTKEY_INVALID;
+    return trigger ? run_command(manager, BIND, id, trigger, wants_release != 0) : RUNE_HOTKEY_INVALID;
+}
+
+int rune_portal_hotkeys_register(void *manager, uint32_t id, uint8_t mods, const char *name) {
+    return rune_portal_hotkeys_register_ex(manager, id, mods, name, 0);
+}
+
+/* The portal only reports bound shortcuts; raw modifier keys are not observable. */
+int rune_portal_hotkeys_set_modifier_sink(void *manager, RuneHotkeyModifierSink sink, void *context) {
+    (void)context;
+    if (!manager) return RUNE_HOTKEY_FAILED;
+    return sink ? RUNE_HOTKEY_UNSUPPORTED : RUNE_HOTKEY_OK;
 }
 
 int rune_portal_hotkeys_unregister(void *manager, uint32_t id) {
-    return manager ? run_command(manager, UNBIND, id, NULL) : RUNE_HOTKEY_UNKNOWN_ID;
+    return manager ? run_command(manager, UNBIND, id, NULL, FALSE) : RUNE_HOTKEY_UNKNOWN_ID;
 }
 
 void rune_portal_hotkeys_close(void *manager) {
     PortalHotkeys *s = manager;
     if (!s) return;
     if (s->thread) {
-        run_command(s, STOP, 0, NULL);
+        run_command(s, STOP, 0, NULL, FALSE);
         g_thread_join(s->thread);
     }
     g_main_loop_unref(s->loop);
     g_hash_table_unref(s->sessions);
+    g_hash_table_unref(s->phases);
     g_free(s->sender_path);
     g_free(s->owner);
     g_free(s);
