@@ -815,6 +815,9 @@ public struct ScriptStep: Sendable, Equatable {
         case popupPick(String?)
         case fileDialogAnswer(URL?)
         case fileDialogFiles([URL])
+        /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
+        /// script window to the open window keyed `KEY` (`Kind::SelectWindow`, `d4cf8549d`).
+        case selectWindow(String)
 
         var usesCurrentPointer: Bool {
             switch self {
@@ -1183,6 +1186,24 @@ public enum HeadlessRunner {
                 )
             }
 
+            // `script.rs`: a per-event `"window"` switches the active window first (`d4cf8549d`).
+            if let rawWindow = e["window"], !(rawWindow is NSNull) {
+                guard let key = rawWindow as? String, !key.isEmpty else {
+                    throw ToolingError.invalidArgument("a script event's \"window\" must be a non-empty window key string")
+                }
+                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .selectWindow(key)))
+                let switchOnly = e.keys.allSatisfy { k in
+                    k == "t" || k == "window" || (k == "type" && (e[k] as? String) == "window")
+                }
+                if switchOnly { continue }
+            }
+            if (e["type"] as? String) == "window" {
+                guard let key = (e["window"] as? String) ?? (e["key"] as? String), !key.isEmpty else {
+                    throw ToolingError.invalidArgument("a \"window\" event needs a non-empty \"window\" or \"key\"")
+                }
+                out.append(ScriptStep(t: t, position: .relative(0, 0), action: .selectWindow(key)))
+                continue
+            }
             if let focused = e["focus"] as? Bool {
                 out.append(ScriptStep(t: t, position: .relative(0, 0), action: .windowFocus(focused)))
                 continue
@@ -1704,6 +1725,13 @@ public enum HeadlessRunner {
         var effectiveArgs = args
         if app.gpuBackendPreference == .software && !args.requireGPU {
             effectiveArgs.forceCPU = true
+        }
+        // `d4cf8549d`: windows opened with `openWindow` never leak across runs, and `--window KEY`
+        // naming one (or a script switching windows) runs the multi-window headless pool.
+        let openedGuard = HeadlessOpenedGuard()
+        defer { withExtendedLifetime(openedGuard) {} }
+        if let routed = try HeadlessWindows.routeApp(app, args: effectiveArgs) {
+            return routed
         }
         if !app.childWindows.isEmpty {
             var rootApp = app
@@ -2742,7 +2770,7 @@ public enum HeadlessRunner {
 
                     if let motion {
                         switch s.action {
-                        case .mark: break
+                        case .mark, .selectWindow: break
                         default: motion.input("script")
                         }
                     }
@@ -2924,6 +2952,11 @@ public enum HeadlessRunner {
                         try? runtime.resolveFileDialogFiles(urls, at: animNow)
                     case .awaitKey:
                         break
+                    case .selectWindow(let key):
+                        // A single hosted window: only its own key names an open window (`select_window`).
+                        if key != windowKey {
+                            throw ToolingError.invalidArgument("script: no open window with key \"\(key)\"")
+                        }
                     }
                 }
 
@@ -3493,6 +3526,7 @@ public enum HeadlessRunner {
         case .fileDialogAnswer(let u): ev = .fileDialog(u?.path)
         case .fileDialogFiles(let urls): ev = .fileDialogFiles(urls)
         case let .awaitKey(k, w): ev = .awaitKey(key: k, waitS: w)
+        case .selectWindow(let k): ev = .window(k)
         }
         return HeadlessTimedEvent(t: step.t, position: pos, event: ev)
     }

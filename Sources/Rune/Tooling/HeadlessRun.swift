@@ -205,6 +205,9 @@ public enum HeadlessScriptEvent: Sendable, Equatable {
     case fileDrop(FileDropPhase)
     case awaitKey(key: String, waitS: Double)
     case mark(String)
+    /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
+    /// script window to the open window keyed `KEY` (`ScriptEvent::Window`, `d4cf8549d`).
+    case window(String)
 }
 
 /// Process-level CLI introspection (`rune::extra_args`, `rune::is_headless`).

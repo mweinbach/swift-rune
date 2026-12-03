@@ -892,9 +892,15 @@ public protocol DesktopMember: AnyObject {
     func backdropDark() -> Bool?
     func treeJSON(at t: Double) -> [String: Any]
     func renderFrame(scale: Float) -> Frame?
+    /// True after a non-`keepRunning` window closed permanently (`Member::finished`, `d4cf8549d`).
+    var isFinished: Bool { get }
+    /// Runs `on_ready` once under `--realtime` (`Member::run_on_ready`, `d4cf8549d`).
+    func runOnReady()
 }
 
 public extension DesktopMember {
+    var isFinished: Bool { false }
+    func runOnReady() {}
     func resizeBy(dw: Float, dh: Float) {}
     func runPowerHook(_ event: PowerEvent) {}
     func closeRequested() {}
@@ -908,6 +914,15 @@ public extension DesktopMember {
 private protocol DesktopCaptureWindow: AnyObject {
     var captureRenderer: OffscreenGPURenderer? { get set }
     func capture(scale: Float, gpu: OffscreenGPURenderer?) throws -> Frame
+}
+
+/// A desktop window whose `WindowHandle` requests drain headless (`d4cf8549d`).
+private protocol DesktopHandleHost: AnyObject {
+    func attachHostHandle(_ handle: WindowHandle)
+}
+
+extension DesktopWindow: DesktopHandleHost {
+    fileprivate func attachHostHandle(_ handle: WindowHandle) { hostHandle = handle }
 }
 
 private final class DesktopWakeFlag: @unchecked Sendable {
@@ -935,7 +950,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     public private(set) var frame: [Float]
     public private(set) var life: DesktopWindowLife
     public let clickThrough: Bool
-    public let onTop: Bool
+    public private(set) var onTop: Bool
     public let cornerRadius: Float
     public let hasShadow: Bool
     public let keepRunning: Bool
@@ -958,6 +973,9 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     private let onQuitRequestHook: ((inout State, QuitReason, inout Tx) -> QuitResponse)?
     private let onPowerHook: ((inout State, PowerEvent, inout Tx) -> Void)?
     private let onReopenHook: ((inout State, Bool, inout Tx) -> Bool)?
+    private var onReadyHook: ((WindowHandle) -> Void)?
+    /// The handle `RuneMultiWindow.openWindow` returned, whose requests queue headless (`d4cf8549d`).
+    internal var hostHandle: WindowHandle?
     private let waker: Waker
     private let sharedWakeFlag: DesktopWakeFlag
     public var resizeAnchor: ResizeAnchor
@@ -1045,6 +1063,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         self.onQuitRequestHook = spec.effectiveOnQuitRequest
         self.onPowerHook = spec.onPower
         self.onReopenHook = rt.onReopen
+        self.onReadyHook = spec.onReady
         self.resizeAnchor = spec.options.resizeAnchor
         self.sizeLimits = spec.options.sizeLimits(appMin: spec.appSpec.minSize.map { ($0.x, $0.y) })
         self.keepRunning = spec.keepRunning
@@ -1082,11 +1101,20 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
 
     public var visible: Bool { life.isShown }
 
+    public var isFinished: Bool { life.isFinished }
+
+    public func runOnReady() {
+        guard let ready = onReadyHook else { return }
+        onReadyHook = nil
+        ready(hostHandle ?? WindowHandle(key: key))
+    }
+
     public var hasPending: Bool {
         runtime.closeWindowRequested
             || runtime.hasPendingCommit
             || runtime.hasPendingActions
             || sharedWakeFlag.get()
+            || (hostHandle?.headlessPending ?? false)
     }
 
     public var isStale: Bool {
@@ -1164,6 +1192,32 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             pendingClose = true
             close()
             pendingClose = false
+        }
+        // `WakeEvent::Window` / `Focus` / `Position` / `Level` queued on the handle (`d4cf8549d`).
+        for queued in hostHandle?.takeHeadless() ?? [] {
+            switch queued.request {
+            case .open:
+                if show() {
+                    changes.front = true
+                    changes.keys = true
+                }
+            case .show:
+                if show() { changes.front = true }
+            case .hide:
+                hide()
+            case .close:
+                close()
+            case .focus where visible:
+                changes.front = true
+                changes.keys = true
+            case let .setPosition(x, y):
+                frame = [Float(x), Float(y), frame[2], frame[3]]
+                _ = runtime.setWindowOrigin(Vec2(Float(x), Float(y)))
+            case .setAlwaysOnTop(let on):
+                onTop = on
+            default:
+                break
+            }
         }
         return changes
     }
@@ -1484,6 +1538,14 @@ public final class VirtualDesk {
     public var files: DesktopFilesState
     public var origin: (Float, Float)
     public var scale: Float
+    /// Hosts `RuneMultiWindow.openWindow` windows when set (`Desk::drain_opened`, `d4cf8549d`).
+    internal var openedArgs: ToolingArgs? = nil
+    internal var opened = HeadlessOpenedQueue()
+    /// The window `--window KEY` describes; `nil` while it waits to be opened.
+    internal var selectedIndex: Int? = nil
+    internal weak var openedRenderer: OffscreenGPURenderer?
+    internal var dark: Bool = true
+    internal var standardError: FileHandle = .standardError
 
     public init(
         members: [any DesktopMember],
@@ -1549,12 +1611,63 @@ public final class VirtualDesk {
 
     public func drain(desktop: VirtualDesktop, t: Double) {
         for _ in 0..<Self.maxDrainPasses {
-            for i in members.indices {
+            drainOpened(desktop: desktop, startup: false)
+            var i = 0
+            while i < members.count {
                 let changes = members[i].drain(desktop: desktop, t: t)
                 apply(index: i, changes: changes)
+                i += 1
             }
             settleKey()
-            if !members.contains(where: \.hasPending) { return }
+            let more = openedArgs != nil && opened.hasOpened()
+            if !more && !members.contains(where: \.hasPending) { return }
+        }
+    }
+
+    /// Hosts windows queued through `RuneMultiWindow.openWindow`, rejecting empty or already-open
+    /// keys as windowed mode does; updates `selectedIndex` when one matches `--window KEY`
+    /// (`Desk::drain_opened`, `d4cf8549d`).
+    internal func drainOpened(desktop: VirtualDesktop, startup: Bool) {
+        guard let args = openedArgs else { return }
+        while opened.hasOpened() {
+            let specs = opened.take()
+            if specs.isEmpty { break }
+            for spec in specs {
+                if spec.key.isEmpty {
+                    standardError.write(Data("rune: empty window key\n".utf8))
+                    continue
+                }
+                if members.contains(where: { !$0.isFinished && $0.key == spec.key }) {
+                    standardError.write(Data("rune: a window keyed \"\(spec.key)\" is already open\n".utf8))
+                    continue
+                }
+                guard spec.nativeHostEntry != nil else {
+                    standardError.write(Data("rune: window \"\(spec.key)\" has no AppWindowSpec to host\n".utf8))
+                    continue
+                }
+                let isTarget = args.windowName == spec.key
+                let member = spec.makeHostEntry().makeDesktopMember(scale: scale, dark: dark, isMain: false)
+                if let window = member as? any DesktopCaptureWindow {
+                    window.captureRenderer = openedRenderer
+                }
+                if let handled = member as? any DesktopHandleHost {
+                    handled.attachHostHandle(spec.handle)
+                }
+                member.start(desktop: desktop)
+                let idx = members.count
+                let visible = member.visible
+                members.append(member)
+                zOrder.append(idx)
+                zOrder.sort { !members[$0].onTop && members[$1].onTop }
+                if isTarget { selectedIndex = idx }
+                if visible {
+                    bringToFront(idx)
+                    if canKey(idx) { setFocus(idx, active: true) }
+                }
+                if !startup {
+                    members[idx].advance(dt: 0.0)
+                }
+            }
         }
     }
 
@@ -1748,28 +1861,38 @@ public final class VirtualDesk {
         width: Int,
         height: Int
     ) throws -> HeadlessRunner.Output {
-        let selected: any DesktopMember
+        let openedGuard = HeadlessOpenedGuard()
+        defer { withExtendedLifetime(openedGuard) {} }
+        // `selected` is `nil` while `--window KEY` waits for `RuneMultiWindow.openWindow` (`d4cf8549d`).
+        let initialSelected: Int?
         if let key = args.windowName {
-            guard let member = members.first(where: { $0.key == key }) else {
-                throw MultiWindowError.unknownWindow(key: key, available: members.map(\.key))
-            }
-            selected = member
-        } else if let first = members.first {
-            selected = first
+            initialSelected = members.firstIndex(where: { $0.key == key })
+        } else if !members.isEmpty {
+            initialSelected = 0
         } else {
             throw ToolingError.invalidArgument("the app created no windows")
         }
+        let missingWindow = MultiWindowError.unknownWindow(key: args.windowName ?? "", available: members.map(\.key))
         let validScale = max(0.5, args.pixelScale)
         let fps = max(1.0, args.fps)
         for m in members {
             m.start(desktop: desktop)
         }
         let captureWindows = members.compactMap { $0 as? any DesktopCaptureWindow }
-        let gpu = captureWindows.isEmpty ? nil : try OffscreenGPURenderer.selected(for: args)
+        let gpu = try OffscreenGPURenderer.selected(for: args)
         for member in captureWindows { member.captureRenderer = gpu }
-        defer { for member in captureWindows { member.captureRenderer = nil } }
         let originPt = (Float(desktop.primaryDisplay.frame[0]), Float(desktop.primaryDisplay.frame[1]))
         let desk = VirtualDesk(members: members, origin: originPt, scale: validScale)
+        defer {
+            for member in desk.members {
+                (member as? any DesktopCaptureWindow)?.captureRenderer = nil
+            }
+        }
+        desk.selectedIndex = initialSelected
+        desk.openedArgs = args
+        desk.openedRenderer = gpu
+        desk.dark = args.darkOverride ?? true
+        desk.drainOpened(desktop: desktop, startup: true)
 
         let steps: [ScriptStep]
         if let scriptArg = args.scriptArg {
@@ -1821,7 +1944,7 @@ public final class VirtualDesk {
         // Initial t = 0.0 drain & render before any t > 0 script events.
         desk.drain(desktop: desktop, t: 0.0)
         desk.catchUp(desktop: desktop, t: 0.0)
-        for m in members where m.visible {
+        for m in desk.members where m.visible {
             m.advance(dt: 0.0)
         }
         desk.drain(desktop: desktop, t: 0.0)
@@ -1858,10 +1981,18 @@ public final class VirtualDesk {
             }
         }
 
-        let selectedIndex = members.firstIndex(where: { $0 === selected }) ?? 0
-
         func applyStep(_ step: ScriptStep, at t: Double) throws {
             desk.drain(desktop: desktop, t: t)
+            let selectedIndex = desk.selectedIndex ?? 0
+            if case .selectWindow(let key) = step.action {
+                guard let idx = desk.members.lastIndex(where: { !$0.isFinished && $0.key == key }) else {
+                    throw ToolingError.invalidArgument("script: no open window with key \"\(key)\"")
+                }
+                if desk.members[idx].visible { desk.bringToFront(idx) }
+                if desk.canKey(idx) { desk.setFocus(idx, active: true) }
+                desk.drain(desktop: desktop, t: t)
+                return
+            }
             if case .down = step.action { dragTarget = nil }
             let pt = try resolvePoint(step)
             switch step.action {
@@ -1894,7 +2025,7 @@ public final class VirtualDesk {
                     desk.members[k].input(.keyDown(ev), at: (0, 0))
                 }
             case .keyUp, .physical, .physicalKey, .shortcut, .paste, .ime,
-                 .resize, .resizeDelta, .mark, .openUrl, .popupPick, .awaitKey:
+                 .resize, .resizeDelta, .mark, .openUrl, .popupPick, .awaitKey, .selectWindow:
                 break
             case .windowFocus(let focused):
                 desk.setActive(focused)
@@ -1951,7 +2082,8 @@ public final class VirtualDesk {
         }
 
         func makeDesktopTreeData(at t: Double) throws -> Data {
-            let windowsTree: [[String: Any]] = members.indices.map { i in
+            guard let sel = desk.selectedIndex else { throw missingWindow }
+            let windowsTree: [[String: Any]] = desk.members.indices.map { i in
                 let st = desk.stateSnapshot(for: i)
                 return [
                     "key": desk.members[i].key,
@@ -1960,7 +2092,7 @@ public final class VirtualDesk {
                     "focused": st.focused,
                 ]
             }
-            var treeObj = selected.treeJSON(at: t)
+            var treeObj = desk.members[sel].treeJSON(at: t)
             treeObj["windows"] = windowsTree
             applyTreeHook(&treeObj)
             return try JSONSerialization.data(withJSONObject: treeObj, options: [.sortedKeys, .prettyPrinted])
@@ -1984,7 +2116,7 @@ public final class VirtualDesk {
             if k == 0 {
                 // Record initial t = 0 state before firing any t = 0 script steps.
                 if sortedSteps.contains(where: { $0.t <= 1e-9 }) {
-                    for i in members.indices {
+                    for i in desk.members.indices {
                         windowFrames.append(desk.snapshot(for: i, t: 0.0))
                     }
                 }
@@ -1993,13 +2125,18 @@ public final class VirtualDesk {
             while stepIdx < sortedSteps.count && sortedSteps[stepIdx].t <= t + 1e-9 {
                 try applyStep(sortedSteps[stepIdx], at: t)
                 stepIdx += 1
+                desk.drainOpened(desktop: desktop, startup: false)
             }
-            for m in members where m.visible {
+            if k == 1 && args.realtime {
+                for m in desk.members { m.runOnReady() }
+                desk.drainOpened(desktop: desktop, startup: false)
+            }
+            for m in desk.members where m.visible {
                 m.advance(dt: 0.0)
             }
             desk.drain(desktop: desktop, t: t)
             desk.catchUp(desktop: desktop, t: t)
-            for i in members.indices {
+            for i in desk.members.indices {
                 windowFrames.append(desk.snapshot(for: i, t: t))
             }
             let atSnap = (k == snapFrame)
@@ -2022,6 +2159,9 @@ public final class VirtualDesk {
             }
         }
 
+        if args.windowName != nil && desk.selectedIndex == nil {
+            throw missingWindow
+        }
         let finalComposite = try desk.renderCompositeFrame(
             backdropRGBA: backdropRGBA,
             width: width,
@@ -2067,7 +2207,7 @@ public final class VirtualDesk {
             treeJSON: treeData,
             frameCount: stepCount + 1,
             marks: markTimes,
-            windowKeys: members.map(\.key),
+            windowKeys: desk.members.map(\.key),
             treeAtPaths: writtenTreeAtPaths
         )
     }
