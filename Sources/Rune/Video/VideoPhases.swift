@@ -484,11 +484,20 @@ public enum VideoPhases {
         }
 
         public var frames: Int64 {
-            max(1, Int64((duration / frame).rounded()))
+            max(1, Self.saturating((duration / frame).rounded()))
+        }
+
+        /// Rust `f64 as i64`: saturates at the bounds and maps NaN to 0, so live streams
+        /// (`+Infinity` duration from a browser `<video>`) never trap.
+        static func saturating(_ x: Double) -> Int64 {
+            if x.isNaN { return 0 }
+            if x >= 9_223_372_036_854_775_807.0 { return .max }
+            if x <= -9_223_372_036_854_775_808.0 { return .min }
+            return Int64(x)
         }
 
         public func frameIndex(_ t: Double) -> Int64 {
-            let raw = Int64((t / frame + 1e-6).rounded(.down))
+            let raw = Self.saturating((t / frame + 1e-6).rounded(.down))
             return min(max(0, raw), frames - 1)
         }
 
@@ -600,6 +609,9 @@ public enum VideoPhases {
         case stepped
         case framed(shown: Double)
         case follow(current: Double, stopped: Bool, frameTime: Double?, now: Double)
+        /// A browser media element reports its position after any in-flight DOM seek
+        /// (`Event::WebFollow`, upstream `dad596564`; driven by `WebVideo.runWebTurn`).
+        case webFollow(current: Double, ended: Bool, now: Double)
         case finish(now: Double)
         case release
         case parked
@@ -1012,6 +1024,19 @@ public enum VideoPhases {
         case .follow(let current, let stopped, let frameTime, let now):
             return phaseFollow(&c, current: current, stopped: stopped, frameTime: frameTime, now: now)
 
+        case .webFollow(let current, let ended, let now):
+            if case .ready(let created, let muted, let volume, let rate, var settle, let shown) = c.stage {
+                // The DOM's `seeked` already landed audio and same-frame holds: nothing to wait for.
+                if c.kind == .audio || settle.isHolding {
+                    settle.clear()
+                }
+                c.stage = .ready(created: created, muted: muted, volume: volume, rate: rate, settle: settle, shown: shown)
+                if !settle.isPending {
+                    let restart = c.observe(time: current, atEnd: ended)
+                    return phaseAfterObserve(&c, restart: restart, now: now)
+                }
+            }
+
         case .finish(let now):
             if case .ready(let created, let muted, let volume, let rate, var settle, let shown) = c.stage {
                 settle.expire(now: now)
@@ -1317,6 +1342,11 @@ public enum VideoPhases {
         c.stage = .ready(created: created, muted: muted, volume: volume, rate: rate, settle: settle, shown: shown)
 
         let restart = c.observe(time: time, atEnd: atEnd)
+        return phaseAfterObserve(&c, restart: restart, now: now)
+    }
+
+    /// Shared tail of `follow` and `webFollow` (`after_observe`, upstream `dad596564`).
+    private static func phaseAfterObserve(_ c: inout PhaseControl, restart: Bool, now: Double) -> Effects<PhaseEffect> {
         let nowPlaying = c.isPlaying
         guard case .ready(let cr2, let m2, let v2, var r2, var s2, let sh2) = c.stage else {
             return .none

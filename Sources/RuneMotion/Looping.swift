@@ -35,8 +35,15 @@ public enum LoopKind: Sendable, Equatable {
     case opacity(low: Float, high: Float)
     /// Piecewise-linear, wall-clock opacity sampled at display rate or a fixed cadence.
     case opacityCycle(Cycle)
-    /// Finite opacity/scale/translate/rotate choreography; holds its last pose at rest.
+    /// Smooth pulsing scale between `low` and `high` (eased triangle wave) (`LoopKind::Scale`).
+    case scale(low: Float, high: Float)
+    /// A `scale` loop sampled on its own timer at `fps` Hz (`LoopSpec.fps(_:)`).
+    case scalePaced(low: Float, high: Float, fps: Float)
+    /// Finite or repeating opacity/scale/translate/rotate choreography.
     case sequence(MotionSequence)
+    /// Finite or repeating box-shadow keyframe sequence (offset, blur, spread, alpha)
+    /// (`LoopKind::Shadow`).
+    case shadow(ShadowSequence)
     case rotation
     /// A `rotation` sampled on its own timer at `fps` Hz (`LoopSpec.fps(_:)`).
     case rotationPaced(fps: Float)
@@ -62,6 +69,18 @@ public struct LoopSpec: Sendable, Equatable {
 
     public static func sequence(_ frames: MotionSequence) -> LoopSpec {
         LoopSpec(period: max(frames.duration, 1e-6), delay: frames.delay, kind: .sequence(frames))
+    }
+
+    /// A box-shadow keyframe sequence (`ShadowSequence`) driving offset, blur, spread and alpha
+    /// (`LoopSpec::shadow`).
+    public static func shadow(_ frames: ShadowSequence) -> LoopSpec {
+        LoopSpec(period: max(frames.duration, 1e-6), delay: frames.delay, kind: .shadow(frames))
+    }
+
+    /// Smoothly pulse scale between `low` and `high` over `period` seconds (eased triangle wave)
+    /// (`LoopSpec::scale`). Under Reduce Motion it holds `low`; removing it cools smoothly toward `1.0`.
+    public static func scale(period: Double, delay: Double = 0.0, low: Float, high: Float) -> LoopSpec {
+        LoopSpec(period: period, delay: delay, kind: .scale(low: low, high: high))
     }
 
     public static func cycle(_ cycle: Cycle) -> LoopSpec {
@@ -100,10 +119,10 @@ public struct LoopSpec: Sendable, Equatable {
         return copy
     }
 
-    /// Sample rate in Hz for a rotation or opacity cycle, defaulting to `Cycle.DISPLAY_RATE`
-    /// (`0.0`, every display frame). Positive finite values clamp to `>= 1.0` Hz and wake on their
-    /// own timer (`LoopTrack.frameInterval()`); `Cycle.DISPLAY_RATE`, non-positive, or non-finite
-    /// values return to display-rate sampling. Other loop kinds keep theirs.
+    /// Sample rate in Hz for a rotation, scale, opacity cycle, `MotionSequence` or `ShadowSequence`,
+    /// defaulting to `Cycle.DISPLAY_RATE` (`0.0`, every display frame). Positive finite values clamp
+    /// to `>= 1.0` Hz and wake on their own timer (`LoopTrack.frameInterval()`); `Cycle.DISPLAY_RATE`,
+    /// non-positive, or non-finite values return to display-rate sampling. Other loop kinds keep theirs.
     public func fps(_ fps: Float) -> LoopSpec {
         var copy = self
         let hz = normalizeFps(fps)
@@ -113,6 +132,14 @@ public struct LoopSpec: Sendable, Equatable {
         case .opacityCycle(var cycle):
             cycle.fps = hz
             copy.kind = .opacityCycle(cycle)
+        case let .scale(low, high), let .scalePaced(low, high, _):
+            copy.kind = (hz == Cycle.DISPLAY_RATE) ? .scale(low: low, high: high) : .scalePaced(low: low, high: high, fps: hz)
+        case .sequence(var seq):
+            seq.fps = hz
+            copy.kind = .sequence(seq)
+        case .shadow(var seq):
+            seq.fps = hz
+            copy.kind = .shadow(seq)
         default:
             break
         }
@@ -125,6 +152,15 @@ private func normalizeFps(_ fps: Float) -> Float {
         return fps < 1.0 ? 1.0 : fps
     } else {
         return Cycle.DISPLAY_RATE
+    }
+}
+
+/// A non-repeating `MotionSequence` or `ShadowSequence`: plays out once and rests.
+private func isOneShotKind(_ kind: LoopKind) -> Bool {
+    switch kind {
+    case .sequence(let frames): return !frames.isRepeating
+    case .shadow(let frames): return !frames.isRepeating
+    default: return false
     }
 }
 
@@ -187,7 +223,7 @@ public struct LoopTrack: Sendable {
     /// Whether this track has an end: a one-shot `MotionSequence` or a slide with a finite `times`
     /// count plays out and then rests.
     public var isFinite: Bool {
-        if case let .sequence(frames) = spec.kind, !frames.isRepeating {
+        if isOneShotKind(spec.kind) {
             return true
         }
         return isSlideKind(spec.kind) && times != nil
@@ -242,12 +278,7 @@ public struct LoopTrack: Sendable {
         precondition(newSpec.period.isFinite && newSpec.period > 0.0, "LoopTrack period must be finite and positive")
         let effectiveTimes: UInt32? = isSlideKind(newSpec.kind) ? newTimes : nil
         if spec == newSpec && times == effectiveTimes { return }
-        let newFinite: Bool
-        if case let .sequence(frames) = newSpec.kind, !frames.isRepeating {
-            newFinite = true
-        } else {
-            newFinite = effectiveTimes != nil
-        }
+        let newFinite = isOneShotKind(newSpec.kind) || effectiveTimes != nil
         if isFinite || newFinite {
             if let n = effectiveTimes {
                 self = LoopTrack(spec: newSpec, times: n, now: now)
@@ -321,8 +352,14 @@ public struct LoopTrack: Sendable {
         switch spec.kind {
         case .opacityCycle(let c):
             return c.frameInterval()
-        case .rotationPaced(let fps):
+        case .rotationPaced(let fps), .scalePaced(_, _, let fps):
             let hz = normalizeFps(fps)
+            return hz != Cycle.DISPLAY_RATE ? (1.0 / Double(hz)) : nil
+        case .sequence(let s):
+            let hz = normalizeSequenceFps(s.fps)
+            return hz != Cycle.DISPLAY_RATE ? (1.0 / Double(hz)) : nil
+        case .shadow(let s):
+            let hz = normalizeSequenceFps(s.fps)
             return hz != Cycle.DISPLAY_RATE ? (1.0 / Double(hz)) : nil
         default:
             return nil
@@ -343,11 +380,47 @@ public struct LoopTrack: Sendable {
             return reduced ? c.still : c.sample(at: wall)
         case .rotation, .rotationPaced:
             return ph * (.pi * 2.0)
-        case .slide, .slideEased:
+        case .slide, .slideEased, .scale, .scalePaced, .shadow:
             return 1.0
         case let .opacity(low, high):
             let triangle = ph < 0.5 ? ph * 2.0 : (1.0 - ph) * 2.0
             return low + (high - low) * Easing.easeInOut.sample(triangle) * amplitude.sample(at: now)
+        }
+    }
+
+    /// Scale multiplier for a `scale`, `scalePaced` or `sequence` loop; `nil` for other kinds
+    /// (`LoopTrack::scale`). Reduced motion holds the calm first pose; removing a periodic loop
+    /// cools toward `1.0`.
+    public func scale(at now: Double, reduced: Bool) -> Float? {
+        switch spec.kind {
+        case let .scale(low, high), let .scalePaced(low, high, _):
+            let ph = reduced ? Float(0.0) : Float(phase(at: now))
+            let triangle = ph < 0.5 ? ph * 2.0 : (1.0 - ph) * 2.0
+            let raw = max(0.0, low + (high - low) * Easing.easeInOut.sample(triangle))
+            let a = amplitude.sample(at: now)
+            return max(0.0, 1.0 + (raw - 1.0) * a)
+        case .sequence:
+            return pose(at: now, reduced: reduced)?.scale
+        default:
+            return nil
+        }
+    }
+
+    /// Sampled box-shadow keyframe and cooling weight (`0.0...1.0`) for a `shadow` track; `nil`
+    /// for other kinds or a `ShadowSequence.release()` track that isn't playing
+    /// (`LoopTrack::shadow_pose`).
+    public func shadowPose(at now: Double, reduced: Bool) -> (beat: ShadowBeat, weight: Float)? {
+        guard case let .shadow(frames) = spec.kind else { return nil }
+        switch frames.mode {
+        case .repeating:
+            let atTime = reduced ? 0.0 : phase(at: now) * frames.duration
+            let a = min(max(amplitude.sample(at: now), 0.0), 1.0)
+            return (frames.sample(elapsed: atTime), a)
+        case .release where reduced || !isActive(at: now):
+            return nil
+        case .hold, .release:
+            let atTime = (reduced || phaseState == .done) ? frames.duration : phase(at: now) * frames.duration
+            return (frames.sample(elapsed: atTime), 1.0)
         }
     }
 

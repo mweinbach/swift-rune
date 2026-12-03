@@ -95,6 +95,11 @@ struct LoopRuntime {
         case .sequence:
             res.opacity = val
             res.scale = track.pose(at: now, reduced: reducedMotion)?.scale ?? 1.0
+        case .scale, .scalePaced:
+            res.scale = track.scale(at: now, reduced: reducedMotion) ?? 1.0
+        case .shadow:
+            // Shadow keyframes drive the first box shadow (`shadowPose`), not the node pose.
+            break
         case .slide, .slideEased:
             if let frac = track.offset(at: now, reduced: reducedMotion) {
                 res.offset = Vec2(frac.x * nodeSize.x, frac.y * nodeSize.y)
@@ -124,7 +129,7 @@ struct LoopRuntime {
         switch spec.kind {
         case .slide, .slideEased:
             return track.isActive(at: nodeTime)
-        case .opacity, .opacityCycle, .rotation, .rotationPaced, .sequence:
+        case .opacity, .opacityCycle, .rotation, .rotationPaced, .sequence, .scale, .scalePaced, .shadow:
             return false
         }
     }
