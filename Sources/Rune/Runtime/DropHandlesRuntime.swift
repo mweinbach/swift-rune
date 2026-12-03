@@ -254,7 +254,8 @@ extension Runtime {
                 paths: [],
                 point: point.map { fileDropPointerEvent(windowPos: $0, rect: target.rect) },
                 mods: meta.mods,
-                allowed: meta.allowed
+                allowed: meta.allowed,
+                dragId: id
             )
             var result = feedback(state, info)
             if let op = result.operation, !meta.allowed.contains(op) { result.operation = nil }

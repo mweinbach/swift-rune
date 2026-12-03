@@ -16417,7 +16417,7 @@ public final class Runtime<State> {
                     h: hit.rect.height,
                     pressing: false
                 )
-                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations)
+                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations, dragId: fileDragTxId)
                 if let fbFn = spec.dropFeedback {
                     let fb = fbFn(state, info)
                     dropFeedbackAccepted = fb.operation != nil
@@ -16448,7 +16448,7 @@ public final class Runtime<State> {
                     h: hit.rect.height,
                     pressing: false
                 )
-                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations)
+                let info = DropInfo(paths: urls, point: pEv, mods: sync2921.activeDragMods, allowed: sync2921.activeDragOperations, dragId: fileDragTxId)
                 if let fbFn = spec.dropFeedback {
                     let fb = fbFn(state, info)
                     dropFeedbackAccepted = fb.operation != nil
