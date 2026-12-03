@@ -1018,16 +1018,21 @@ public struct WebA11yRun: Sendable, Equatable, Hashable {
     public var path: String?
     public var link: Int?
     public var description: String?
+    /// Optional `[x, y, w, h]` box in CSS pixels relative to the parent item's content origin
+    /// (set for `positionedText` lines and inline links, upstream 4713dca96).
+    public var rect: [Float]?
 
-    public init(text: String, href: String? = nil, path: String? = nil, link: Int? = nil, description: String? = nil) {
+    public init(text: String, href: String? = nil, path: String? = nil, link: Int? = nil, description: String? = nil,
+                rect: [Float]? = nil) {
         self.text = text
         self.href = href
         self.path = path
         self.link = link
         self.description = description
+        self.rect = rect
     }
 
-    public var isPlain: Bool { href == nil && path == nil && link == nil }
+    public var isPlain: Bool { href == nil && path == nil && link == nil && rect == nil }
 }
 
 /// Flat semantic mirror item keyed by `"{tag}:{path}"` (with `\u{001F}{customAction}` suffix when present).
@@ -1051,7 +1056,9 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
     public var pressed: String? = nil
     public var selected: Bool? = nil
     public var checked: String? = nil
-    public var setPosition: (Int, Int)? = nil
+    /// 1-based `(position, size)`; a `nil` size (unknown virtual total, upstream 42b15002b)
+    /// serializes as `-1` (`aria-setsize="-1"`).
+    public var setPosition: (Int, Int?)? = nil
     public var live: String? = nil
     public var range: [Double]? = nil
     public var valueText: String = ""
@@ -1061,6 +1068,10 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
     public var aria = WebA11yMirrorAria()
     public var dir: String? = nil
     public var customAction: String? = nil
+    /// Test selector identifier (`El.testId`, upstream 320e59160).
+    public var testId: String? = nil
+    /// Secure password textbox marker (`sec: true` in web automation mode; value stays empty).
+    public var secure: Bool = false
 
     public init(kind: String, path: String, rect: [Float]) {
         self.kind = kind
@@ -1070,11 +1081,11 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
 
     public var htmlTag: String {
         switch kind {
-        case "group": return tag ?? "div"
+        case "group", "textbox": return tag ?? "div"
         case "heading": return "h\(level ?? 2)"
         case "button": return "button"
         case "link": return "a"
-        case "image", "progressbar", "scroll_x", "textbox": return "div"
+        case "image", "progressbar", "scroll_x": return "div"
         default: return "p"
         }
     }
@@ -1097,6 +1108,7 @@ public struct WebA11yMirrorItem: Sendable, Equatable {
             && lhs.live == rhs.live && lhs.range == rhs.range && lhs.valueText == rhs.valueText
             && lhs.disabled == rhs.disabled && lhs.busy == rhs.busy && lhs.scroll == rhs.scroll
             && lhs.aria == rhs.aria && lhs.dir == rhs.dir && lhs.customAction == rhs.customAction
+            && lhs.testId == rhs.testId && lhs.secure == rhs.secure
     }
 }
 
@@ -1206,7 +1218,7 @@ public struct WebA11yPatchState: Sendable {
         if let pr = item.pressed { obj["pr"] = pr }
         if let se = item.selected { obj["se"] = se }
         if let c = item.checked { obj["c"] = c }
-        if let n = item.setPosition { obj["n"] = [n.0, n.1] }
+        if let n = item.setPosition { obj["n"] = [n.0, n.1 ?? -1] }
         if let lv = item.live { obj["lv"] = lv }
         if let rg = item.range { obj["rg"] = rg }
         if !item.valueText.isEmpty { obj["vt"] = item.valueText }
@@ -1238,6 +1250,8 @@ public struct WebA11yPatchState: Sendable {
         if let st = item.aria.listStart { obj["st"] = st }
         if let dir = item.dir { obj["dir"] = dir }
         if let ca = item.customAction { obj["ca"] = ca }
+        if let ti = item.testId { obj["ti"] = ti }
+        if item.secure { obj["sec"] = true }
         if !item.runs.isEmpty {
             obj["u"] = item.runs.map { r -> [String: Any] in
                 var ro: [String: Any] = ["t": r.text]
@@ -1245,6 +1259,7 @@ public struct WebA11yPatchState: Sendable {
                 if let p = r.path { ro["p"] = p }
                 if let i = r.link { ro["i"] = i }
                 if let d = r.description { ro["d"] = d }
+                if let rect = r.rect { ro["r"] = rect }
                 return ro
             }
         }
