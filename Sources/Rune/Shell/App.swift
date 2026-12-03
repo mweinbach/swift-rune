@@ -1331,6 +1331,8 @@ public struct App<State> {
     public var onModifiersHook: ((inout State, Mods, inout Tx) -> Void)? = nil
     public var onVisibilityHook: ((inout State, Bool, inout Tx) -> Void)? = nil
     public var onRestHook: ((inout State, inout Tx) -> Bool)? = nil
+    /// `App::recover_panics` / `recover_panics_with` / `on_panic` (builders in `PanicRecovery.swift`).
+    public var panicRecoveryConfig = PanicRecoveryConfig<State>()
     public var onImeHook: ((inout State, Ime, inout Tx) -> Bool)? = nil
     public var onCloseHook: ((inout State, inout Tx) -> Bool)? = nil
     public var onCloseRequestHook: ((inout State, inout Tx) -> CloseResponse)? = nil
@@ -2246,6 +2248,7 @@ public struct App<State> {
         runtime.onModifiers = onModifiersHook
         runtime.onVisibility = onVisibilityHook
         runtime.onRest = onRestHook
+        runtime.configurePanicRecovery(panicRecoveryConfig)
         runtime.onIme = onImeHook
         runtime.onClose = onCloseHook
         runtime.onQuit = onQuitHook

@@ -647,3 +647,69 @@ extension Runtime {
             .child(cardEl)
     }
 }
+
+// MARK: - App / WindowSpec builders (`app/hooks.rs`, `window/spec.rs`)
+
+extension App {
+    /// Opts this window into catching recoverable panics in its view, virtual row builders,
+    /// `poll`, event handlers, and update callbacks (off by default; `App::recover_panics`).
+    /// See `Runtime.recoverPanics(_:)` and the Swift failure mapping in `PanicRecovery.swift`.
+    public func recoverPanics(_ enabled: Bool) -> App<State> {
+        var copy = self
+        copy.panicRecoveryConfig = copy.panicRecoveryConfig.recoverPanics(enabled)
+        return copy
+    }
+
+    /// Opts this window into panic recovery with a custom fallback view
+    /// (`App::recover_panics_with`).
+    public func recoverPanicsWith(_ fallback: @escaping PanicRecoveryConfig<State>.Fallback) -> App<State> {
+        var copy = self
+        copy.panicRecoveryConfig = copy.panicRecoveryConfig.recoverPanicsWith(fallback)
+        return copy
+    }
+
+    /// Registers a callback for panics this window catches, enabling recovery (`App::on_panic`).
+    public func onPanic(_ hook: @escaping PanicRecoveryConfig<State>.Hook) -> App<State> {
+        var copy = self
+        copy.panicRecoveryConfig = copy.panicRecoveryConfig.onPanic(hook)
+        return copy
+    }
+}
+
+extension AppWindowSpec {
+    /// Opts this window into panic recovery, like `App.recoverPanics(_:)` (`WindowSpec::recover_panics`).
+    public func recoverPanics(_ enabled: Bool) -> AppWindowSpec<State> {
+        mapPanicRecovery({ $0.recoverPanics(enabled) }, runtime: { $0.recoverPanics(enabled) })
+    }
+
+    /// Opts this window into panic recovery with a custom fallback view, like
+    /// `App.recoverPanicsWith(_:)` (`WindowSpec::recover_panics_with`).
+    public func recoverPanicsWith(_ fallback: @escaping PanicRecoveryConfig<State>.Fallback) -> AppWindowSpec<State> {
+        mapPanicRecovery({ $0.recoverPanicsWith(fallback) }, runtime: { $0.recoverPanicsWith(fallback) })
+    }
+
+    /// Registers a callback when this window catches a panic, like `App.onPanic(_:)`
+    /// (`WindowSpec::on_panic`).
+    public func onPanic(_ hook: @escaping PanicRecoveryConfig<State>.Hook) -> AppWindowSpec<State> {
+        mapPanicRecovery({ $0.onPanic(hook) }, runtime: { $0.onPanic(hook) })
+    }
+
+    private func mapPanicRecovery(
+        _ config: (PanicRecoveryConfig<State>) -> PanicRecoveryConfig<State>,
+        runtime apply: @escaping (Runtime<State>) -> Void
+    ) -> AppWindowSpec<State> {
+        var copy = self
+        #if os(Windows) || os(Linux) || os(macOS)
+        if var builder = copy.desktopBuilder {
+            builder.panicRecoveryConfig = config(builder.panicRecoveryConfig)
+            copy.desktopBuilder = builder
+        }
+        #endif
+        let prior = copy.configureRuntime
+        copy.configureRuntime = { rtObj in
+            prior?(rtObj)
+            if let rt = rtObj as? Runtime<State> { apply(rt) }
+        }
+        return copy
+    }
+}

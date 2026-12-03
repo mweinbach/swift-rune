@@ -107,6 +107,7 @@ public enum MacOSApp {
         runtime.onQuit = appBuilder.onQuitHook
         runtime.turnScope = appBuilder.turnScopeHook
         runtime.onReopen = appBuilder.onReopenHook
+        runtime.configurePanicRecovery(appBuilder.panicRecoveryConfig)
         runtime.onOpenUrl = appBuilder.onOpenUrlHook
         runtime.onAppFileDrop = onFileDrop
         runtime.onFileDrop = onFileDropPhase
