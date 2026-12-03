@@ -539,6 +539,9 @@ public enum PerfLaunch {
         guard gettimeofday(&nowTv, nil) == 0 else { return nil }
         let elapsed = Double(nowTv.tv_sec - startTv.tv_sec) + Double(nowTv.tv_usec - startTv.tv_usec) / 1_000_000.0
         return max(0.0, elapsed)
+        #elseif os(WASI)
+        // In a browser, the page's age since its navigation started (upstream edb36c63f).
+        return RunePageClock.pageAge()
         #else
         return nil
         #endif

@@ -339,7 +339,8 @@ public enum Dx12CompilerPicker {
 
     public static func pick() -> Dx12CompilerChoice {
         #if os(Windows)
-        return fromExe(CommandLine.arguments.first)
+        // Once per process; an app path named first with `setDxcPath` wins (upstream 31882495b).
+        return shared.pick(exe: CommandLine.arguments.first)
         #else
         return .fxc
         #endif
