@@ -631,6 +631,8 @@ public final class Runtime<State> {
     public var state: State
     public var view: ViewFn
     public var globalOnKey: KeyHandlerFn?
+    /// Opt-in per-window panic recovery (`runtime/panic_recovery.rs`; see `PanicRecovery.swift`).
+    internal let panicRecovery = PanicRecoveryStore<State>()
 
     public var viewport: Vec2 {
         didSet {
@@ -3153,7 +3155,7 @@ public final class Runtime<State> {
             checkingLiveOnly = (liveCheck != nil)
             defer { checkingLiveOnly = false }
             var didRunView = false
-            MemoSnapshot.enter {
+            MemoSnapshot.enter { guardViewPanics(at: now) {
                 // A zoom or memo geometry change can request one fresh measurement. Finish the
                 // previous pass before retrying so its layout and apply frames leave the stack.
                 for settlePass in 0...1 {
@@ -3170,7 +3172,7 @@ public final class Runtime<State> {
                     )
                     if result == .applied { break }
                 }
-            }
+            } }
             if didRunView {
                 memo.keepSince(sincePass)
             }
@@ -16510,6 +16512,7 @@ public final class Runtime<State> {
         runPicks: Bool = true,
         countAsInput: Bool = true
     ) {
+        if interceptPanicTx(tx, at: now) { return }
         claimPreparedText(from: tx)
         if countAsInput { inputHandlerRuns &+= 1 }
         var resolvedTx = tx
@@ -16985,9 +16988,10 @@ public final class Runtime<State> {
     public func runPoll(at now: Double) -> Bool {
         RuntimeIdScope.$current.withValue(runtimeId) {
             guard let pollFn = poll else { return false }
+            if panicRecovery.isPanicked { return false }
             var tx = makeTx(at: now)
             tx.isInputWaiting = queuedInputWaiting
-            let changed: Bool = PerfWarn.Stall.timed("poll") {
+            let changed: Bool = withPanicScope { PerfWarn.Stall.timed("poll") {
                 if let scope = turnScope {
                     var res = false
                     scope(&state) { s in
@@ -16997,7 +17001,8 @@ public final class Runtime<State> {
                 } else {
                     return pollFn(&state, now, &tx)
                 }
-            }
+            } }
+            if absorbPanic(&tx, phase: .poll, at: now) { return false }
             _ = perfWatch.idle.polled(changed)
             let shouldDirty = changed || tx.isForceCommitRequested
             // frame.rs:530-533: `POLL` (and the meter's poll) only when the poll said it changed
@@ -17016,11 +17021,14 @@ public final class Runtime<State> {
             suppressSelectionEffectsFromHoverCommit = false
             let t = now ?? currentTime
             var tx = makeTx(at: t)
+            withPanicScope {
             if let scope = turnScope {
                 scope(&state) { s in body(&s, &tx) }
             } else {
                 body(&state, &tx)
             }
+            }
+            if absorbPanic(&tx, phase: .update, at: t) { return }
             applyTx(tx, at: t, markDirtyIfNotLiveOnly: true, why: CommitWhy.dirty)
         }
     }
@@ -17053,14 +17061,16 @@ public final class Runtime<State> {
             suppressSelectionEffectsFromHoverCommit = false
             let t = now ?? currentTime
             var tx = makeTx(at: t)
-            let changed: Bool
+            let changed: Bool = withPanicScope {
             if let scope = turnScope {
                 var res = false
                 scope(&state) { s in res = body(&s, &tx) }
-                changed = res
+                return res
             } else {
-                changed = body(&state, &tx)
+                return body(&state, &tx)
             }
+            }
+            if absorbPanic(&tx, phase: .update, at: t) { return (true, nil) }
             let hadFocusBeforeUpdate = (focusedPath != nil || focusedKey != nil)
             let prevNeedsCommit = needsCommit
             let survivedMinimize: UInt64?

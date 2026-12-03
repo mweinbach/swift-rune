@@ -502,6 +502,7 @@ extension Runtime {
     }
 
     internal func buildPlaygroundViewIfAttached(cx: inout Cx<State>) -> El<State> {
+        if panicRecovery.enabled, let fallback = panicFallbackRoot(cx: &cx) { return fallback }
         guard let live = playgroundLive else {
             return view(state, &cx)
         }
