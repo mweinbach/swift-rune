@@ -51,6 +51,7 @@ extension Runtime {
     public func primarySelectionLost() {
         clipboardRouting.primary.claimed = nil
         clipboardRouting.primary.source = nil
+        clipboardRouting.primary.claim = false; clipboardRouting.primary.wanted = false; clipboardRouting.primary.served = nil
     }
 
     /// Whether the focus is in, or under, a secure element.

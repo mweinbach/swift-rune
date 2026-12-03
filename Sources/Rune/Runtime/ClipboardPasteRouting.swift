@@ -48,7 +48,7 @@ extension ClipboardImage {
 
 extension ClipboardContent {
     /// HTML, RTF, an image or files beside the text (`ClipboardContent::is_rich`).
-    public var isRich: Bool { html != nil || rtf != nil || image != nil || !files.isEmpty }
+    public var isRich: Bool { html != nil || rtf != nil || image != nil || !files.isEmpty || !customTypes.isEmpty }
     /// No text and no other form (`ClipboardContent::is_empty`).
     public var isEmpty: Bool { text.isEmpty && !isRich }
     /// Plain consumers (a field without `onInputPaste`, a text `onPaste`) take it (`has_plain`).
@@ -65,7 +65,7 @@ extension RichClipboardPayload {
     fileprivate var anyImage: ClipboardImage? { content.image ?? image }
     fileprivate var anyFiles: [URL] { files.isEmpty ? content.files : files }
     fileprivate var pasteIsRich: Bool {
-        content.html != nil || content.rtf != nil || anyImage != nil || !anyFiles.isEmpty
+        content.html != nil || content.rtf != nil || anyImage != nil || !anyFiles.isEmpty || !content.customTypes.isEmpty
     }
     var pasteIsEmpty: Bool { content.text.isEmpty && !pasteIsRich }
 
@@ -82,7 +82,7 @@ extension RichClipboardPayload {
             let textForms = ClipboardContent(content.text, html: content.html, rtf: content.rtf)
             return (!had || !textForms.isEmpty) ? textForms : nil
         case .all:
-            return ClipboardContent(content.text, html: content.html, rtf: content.rtf, image: anyImage, files: anyFiles)
+            var all = content; all.image = anyImage; all.files = anyFiles; return all
         }
     }
 }
@@ -222,6 +222,10 @@ extension Runtime {
             let id = clipboardRouting.nextClipboardRead
             clipboardRouting.clipboardReads.append((id, fn))
             clipboardRouting.readRequests.append(id)
+        }
+        // S3 clipboard extensions (Tx.copyFormatsThen/clipboardFormats/readClipboardFormat/readPrimarySelection*, Platform/ClipboardTx.swift) latch here in call order.
+        for key in tx.runtimeActions.keys.sorted() where key.hasPrefix("clipboardEffect#") {
+            (tx.runtimeActions[key] as? (AnyObject) -> Void)?(self)
         }
         answerClipboardRequests()
     }

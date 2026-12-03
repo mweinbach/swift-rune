@@ -711,6 +711,10 @@ void rune_wayland_board_read_primary(struct RuneWaylandBoard *b, RunePrimaryRepl
     rune_wayland_board_pump(b);
     rune_wayland_primary_read(b->primary, b->display, reply, context);
 }
+void rune_wayland_board_read_primary_format(struct RuneWaylandBoard *b, const char *mime, RunePrimaryReply reply, void *context) {
+    rune_wayland_board_pump(b);
+    rune_wayland_primary_read_format(b->primary, b->display, mime, reply, context);
+}
 void rune_wayland_board_read(struct RuneWaylandBoard *b, RuneMimeData *out) {
     if (wl_display_roundtrip_queue(b->display, b->queue) < 0) return;
     gint64 deadline = g_get_monotonic_time() + 2000000;

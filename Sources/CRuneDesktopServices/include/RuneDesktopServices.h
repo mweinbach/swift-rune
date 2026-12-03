@@ -51,6 +51,8 @@ void rune_desktop_linux_disconnect(void);
 typedef void (*RunePrimaryReply)(void *context, const uint8_t *bytes, size_t count);
 void rune_linux_primary_write(const uint8_t *bytes, size_t count);
 void rune_linux_primary_read(RunePrimaryReply reply, void *context);
+/* Bytes of one MIME type on PRIMARY, replying exactly once as above (upstream c8d492dda). */
+void rune_linux_primary_read_format(const char *mime, RunePrimaryReply reply, void *context);
 typedef struct RuneLinuxDrag RuneLinuxDrag;
 typedef struct {
     const uint8_t *rgba; /* Straight-alpha sRGB pixels, top row first. */

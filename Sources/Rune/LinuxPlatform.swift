@@ -689,10 +689,7 @@ final class LinuxWindowSession<State> {
             if cover.canDraw && !rune_linux_make_current(window) { throw LinuxHostError("Activating the SDL OpenGL context") }
             try draw(renderer, at: t)
         }
-        if let text = runtime.clipboardRouting.primary.write {
-            runtime.clipboardRouting.primary.write = nil
-            DesktopServices.writePrimarySelection(text)
-        }
+        runtime.handOverPrimaryDue()
         if let target = runtime.clipboardRouting.primary.paste {
             runtime.clipboardRouting.primary.paste = nil
             DesktopServices.readPrimarySelection { [primaryReplies, waker] text in
