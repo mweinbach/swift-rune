@@ -459,12 +459,15 @@ struct Sync3355DesktopWindowTests {
     @Test func inputSourceChangeKeepsActiveMarkedTextEnabled() {
         var ime = MacOSImeInputSourceGate(enabled: true)
         // Active marked text: stay enabled so `interpretKeyEvents:` commits the conversion.
-        #expect(!ime.onInputSourceChanged(hasMarkedText: true))
+        let keptWhileMarked = ime.onInputSourceChanged(hasMarkedText: true)
+        #expect(!keptWhileMarked)
         #expect(ime.isEnabled)
         // Marked text gone: disable and report so the host records the new input source.
-        #expect(ime.onInputSourceChanged(hasMarkedText: false))
+        let disabled = ime.onInputSourceChanged(hasMarkedText: false)
+        #expect(disabled)
         #expect(!ime.isEnabled)
         // Already disabled: nothing to do.
-        #expect(!ime.onInputSourceChanged(hasMarkedText: false))
+        let again = ime.onInputSourceChanged(hasMarkedText: false)
+        #expect(!again)
     }
 }
