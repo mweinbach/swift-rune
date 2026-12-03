@@ -766,7 +766,8 @@ public enum AccessibilityTreeBuilder {
         var isSecure = element.isSecure
         var multiline = element.isMultilineField
         if let state, let editLens = element.handlers.editLens {
-            let edit = editLens.get(state)
+            // The field's view-only concealed/replaced ranges (`El.conceal` / `El.replaceRanges`).
+            let edit = element.withEditDisplayOverrides(editLens.get(state))
             multiline = edit.multiline
             isSecure = isSecure || edit.isSecure
             if isSecure {
@@ -776,10 +777,13 @@ public enum AccessibilityTreeBuilder {
                 let hasReplaced = A11ySpokenText.hasReplacedLabels(pills: element.pillChips)
                 if hasReplaced && edit.preedit == nil, let spoken = A11ySpokenText.spokenText(for: element) {
                     value = spoken
+                } else if edit.hasDisplayTransforms {
+                    // Only the visible text, with selection offsets mapped onto it (`a11y/text.rs`, 226090a5e).
+                    value = edit.displayPlain()
                 } else {
                     value = edit.text
                 }
-                fieldSelection = [0, edit.anchor, 0, edit.cursor]
+                fieldSelection = [0, edit.displayIndex(forUTF8Offset: edit.anchor), 0, edit.displayIndex(forUTF8Offset: edit.cursor)]
             }
         }
 

@@ -55,6 +55,7 @@ extension El {
         c.isSingleLineInput = on
         if c.hasEditLens {
             c.textStyle.wrap = on ? .noWrap : .wrap
+            if on { c.dropLineWidgetChildren() }
         }
         return c
     }

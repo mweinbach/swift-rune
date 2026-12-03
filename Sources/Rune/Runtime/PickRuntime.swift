@@ -248,10 +248,17 @@ extension Runtime {
         let maxW = max(0, rect.width - padL - node.el.layout.padding.right - node.el.borderWidth)
 
         let text: String
+        // A field showing concealed/replaced ranges or line-widget gaps reads its drawn layout
+        // (`Runtime::text_line` over the node's text layout, 226090a5e/8f48c9eb7).
+        var drawn: (edit: TextEdit, resolved: ElResolvedInput)? = nil
         if let editLens = node.el.handlers.editLens {
             let edit = editLens.get(state)
             if edit.isSecure { return nil }
             text = edit.text
+            let shown = node.el.withEditDisplayOverrides(edit)
+            if shown.hasDisplayTransforms || node.el.hasLineWidgets {
+                drawn = (shown, ElDisplayResolver.resolveInput(el: node.el, edit: shown, innerWidth: maxW, pxScale: pixelScale))
+            }
         } else if let p = node.el.plainText {
             text = p
         } else if let spans = node.el.richSpans {
@@ -263,13 +270,25 @@ extension Runtime {
         }
 
         let offset = min(clampedOffset, text.utf8.count)
-        let shaped = textSystem.shape(
+        var shaped = textSystem.shape(
             text: text,
             style: node.el.textStyle,
             maxWidth: node.el.textStyle.wrap == .noWrap ? nil : maxW,
             pixelScale: pixelScale,
             emitGlyphs: false
         )
+        var lineOffset = offset
+        var modelStart: (Int) -> Int = { $0 }
+        if let (edit, resolved) = drawn {
+            shaped = textSystem.shape(text: resolved.renderedString, spans: resolved.spans, pills: resolved.pills,
+                                      style: resolved.style, maxWidth: resolved.maxWidthForShape,
+                                      pixelScale: pixelScale, emitGlyphs: false)
+            if !resolved.lineWidgets.isEmpty {
+                shaped = shaped.withLineWidgetGaps(resolved.lineWidgets, scale: pixelScale).shaped
+            }
+            lineOffset = min(edit.displayIndex(forUTF8Offset: offset), resolved.renderedString.utf8.count)
+            if edit.hasDisplayTransforms { modelStart = { edit.modelIndex($0) } }
+        }
         let lineHeight = max(1.0, shaped.lineHeight > 0 ? shaped.lineHeight : (node.el.textStyle.lineHeight ?? (node.el.textStyle.size * 1.25)))
         var lines: [(start: Int, end: Int, x: Float, y: Float, width: Float)] = []
         #if canImport(CoreText) && canImport(CoreGraphics)
@@ -293,23 +312,30 @@ extension Runtime {
             )
         }
         var chosenIdx = 0
+        // A byte where a wrapped line ends and the next begins sits on the next line.
+        if drawn != nil, let wrapped = lines.indices.dropFirst().first(where: {
+            lines[$0].start == lineOffset && lines[$0 - 1].end == lineOffset
+        }) {
+            chosenIdx = wrapped
+        } else {
         for (i, line) in lines.enumerated() {
-            if offset >= line.start && offset <= line.end {
+            if lineOffset >= line.start && lineOffset <= line.end {
                 chosenIdx = i
                 break
             }
-            if offset > line.end {
+            if lineOffset > line.end {
                 chosenIdx = i
             }
+        }
         }
         let chosen = lines[chosenIdx]
         let lx = rect.x + padL + chosen.x
         let ly = rect.y + padT + chosen.y
         return TextLine(
             rect: [lx, ly, max(0, chosen.width), lineHeight],
-            start: chosen.start,
-            prev: chosenIdx > 0 ? lines[chosenIdx - 1].start : nil,
-            next: (chosenIdx + 1 < lines.count) ? lines[chosenIdx + 1].start : nil
+            start: modelStart(chosen.start),
+            prev: chosenIdx > 0 ? modelStart(lines[chosenIdx - 1].start) : nil,
+            next: (chosenIdx + 1 < lines.count) ? modelStart(lines[chosenIdx + 1].start) : nil
         )
     }
 

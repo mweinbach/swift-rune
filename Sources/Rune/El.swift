@@ -3994,6 +3994,7 @@ public struct El<State> {
             copy.handlers.onLink = nil
             copy.handlers.onLinkSecondary = nil
             copy.runtimeExtras[Self.selectableExtraKey] = false
+            copy.dropLineWidgetChildren()
         }
         return copy
     }

@@ -122,8 +122,11 @@ extension Runtime {
         let parent = hitGeometryByPath[node.path]?.parentScreenClip ?? clip
         let visible = intersectRects(intersectRects(clip, rect), parent)
         let placeholder = edit.text.isEmpty && node.el.placeholder?.isEmpty == false && box.authText.utf8.elementsEqual((node.el.placeholder ?? "").utf8)
-        guard placeholder || box.authText.utf8.elementsEqual(edit.text.utf8) else { return nil }
-        return AccessibilityFieldTextLayout(text: edit.text, box: box, origin: origin, scale: scale, clip: visible,
+        // Concealed/replaced ranges: the geometry is of the visible text the field exposes
+        // (`a11y/text/long_field.rs` `display_plain()`, 226090a5e/17b7cc5ac).
+        let exposed = node.el.withEditDisplayOverrides(edit).a11yExposedText
+        guard placeholder || box.authText.utf8.elementsEqual(exposed.utf8) else { return nil }
+        return AccessibilityFieldTextLayout(text: exposed, box: box, origin: origin, scale: scale, clip: visible,
                                             usesPlaceholder: placeholder)
     }
 }
