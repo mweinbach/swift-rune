@@ -99,6 +99,23 @@ public final class OffscreenGPURenderer {
         #endif
     }
 
+    #if canImport(Metal)
+    /// Renders headless frames directly on an app-owned device (`App::with_gpu` for `--snap`,
+    /// `--tree`, `--script`; `e698c68d8`). Fails when the device was already lost.
+    public init(gpu: ExternalGpu, reportAdapter: Bool = false) throws {
+        guard !gpu.isLost else {
+            throw OffscreenRenderError.unavailable("The provided GPU device was lost before rendering")
+        }
+        metal = try MetalRenderer(device: gpu.device)
+        deviceKey = metal.deviceKey
+        adapter = DisplayGpuAdapter(backend: .metal, device: gpu.device.name)
+        adapter.reportIfRequested()
+        if reportAdapter && ProcessInfo.processInfo.environment["RUNE_GPU_INFO"] != "1" {
+            RuneStandardIO.error("Rune GPU: \(adapter)\n")
+        }
+    }
+    #endif
+
     static func selected(for args: ToolingArgs) throws -> OffscreenGPURenderer? {
         let report = ProcessInfo.processInfo.environment["RUNE_GPU_INFO"] == "1"
         let needsGPU = args.requireGPU || args.cpuBootDirectory != nil

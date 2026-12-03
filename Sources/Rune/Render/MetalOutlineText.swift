@@ -114,11 +114,8 @@ internal final class MetalOutlineText {
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Uint, width: width,
                                                                 height: capacity, mipmapped: false)
             desc.usage = .shaderRead
-            #if os(macOS)
-            desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
-            #else
-            desc.storageMode = .shared
-            #endif
+            // Paravirtual Apple GPUs drop texels from shared sampled textures (`8da223116`).
+            desc.storageMode = MetalSharedTexturePolicy.cpuWritableSampledStorage(on: device)
             guard let next = device.makeTexture(descriptor: desc) else {
                 throw MetalRenderer.RendererError.textureAllocationFailed(resource: "Glyph outlines", width: width, height: capacity)
             }
@@ -148,11 +145,7 @@ internal final class MetalOutlineText {
         if let existing = dummyTexture { return existing }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Uint, width: 1, height: 1, mipmapped: false)
         desc.usage = .shaderRead
-        #if os(macOS)
-        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
-        #else
-        desc.storageMode = .shared
-        #endif
+        desc.storageMode = MetalSharedTexturePolicy.cpuWritableSampledStorage(on: device)
         guard let tex = device.makeTexture(descriptor: desc) else {
             throw MetalRenderer.RendererError.textureAllocationFailed(resource: "Glyph outlines stand-in", width: 1, height: 1)
         }

@@ -840,12 +840,17 @@ extension Runtime {
     /// Evaluates view + layout + motion and builds an upstream-parity 128-byte `RenderFrame` (`render::Instance` + `Clip` + `Effect` + `SystemMaterial`).
     @discardableResult
     public func renderFrame(at now: Double) -> RenderFrame {
-        withRenderFrame(at: now) { settled, frameOut, time in
+        // Capture answers from the last frame run first; this frame then answers new requests
+        // (`Tx.captureFrame` / `Tx.captureSubtree`, `a06ef8f49`, `ed5a47449`).
+        deliverCaptureAnswers(at: now)
+        let built = withRenderFrame(at: now) { settled, frameOut, time in
             if RasterCheck.enabled && !isAnimating {
                 return freshRasterCheck(settled, frameOut: frameOut, at: time).frame
             }
             return settled
         }
+        fulfillCaptures(after: built)
+        return built
     }
 
     /// Compare a settled paint with a fresh one at the same scene time and view state.
