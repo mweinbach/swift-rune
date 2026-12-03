@@ -586,9 +586,9 @@ extension Runtime {
 
     internal func resolveVirtualRowBounds(forKey key: String, scope: String?) -> (vIdx: Int, itemTop: Double, itemH: Double, itemLeft: Double, itemW: Double, cur: Vec2)? {
         for node in flatNodes {
-            guard let vState = virtualLists[node.path],
+            guard let vState = virtualLists[node.path], !vState.axis.horizontal,
                   Self.inScrollRevealScope(scope, path: node.path),
-                  let rowIdx = Self.virtualRevealRow(key, in: vState.rowPlaces, path: node.path),
+                  let rowIdx = vState.axis.gridRow(revealing: key, path: node.path) ?? Self.virtualRevealRow(key, in: vState.rowPlaces, path: node.path),
                   let foundVIdx = nodeByPath[vState.scrollPath],
                   !flatNodes[foundVIdx].el.layout.scrollAxes.isEmpty else { continue }
             let est = node.el.effectiveVirtualEstimate
@@ -618,7 +618,7 @@ extension Runtime {
         } else {
             target = nil
         }
-        guard let (tIdx, targetX, targetW) = target else { return nil }
+        guard let (tIdx, targetX, targetW) = target else { return virtualRevealRowX(scope: scope, key: key) }
         var curP = flatNodes[tIdx].parentIndex
         var foundVIdx: Int? = nil
         while let pi = curP {

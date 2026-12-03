@@ -3900,6 +3900,7 @@ public struct El<State> {
     ) -> Self {
         var copy = self
         copy.virtualRowsSource = VirtualRowSource(count: count, byteExactKeys: byteExactKeys, key: key, build: build)
+        copy.virtualAxis = .vertical
         return copy.virtualize(estimatedRowHeight)
     }
 
@@ -3918,6 +3919,7 @@ public struct El<State> {
     ) -> Self {
         var copy = self
         copy.virtualRowsSource = VirtualRowSource(count: count, byteExactKeys: false, key: key, buildContent: buildContent)
+        copy.virtualAxis = .vertical
         return copy.virtualize(estimatedRowHeight)
     }
 

@@ -71,13 +71,16 @@ extension Runtime {
     ) {
         let list = nodes[listIdx].unscrolledRect
         let scroll = nodes[scrollIdx].unscrolledRect
-        v.top = max(0, list.top - scroll.top)
+        // A horizontal list stands along X (`measure_virtuals`: `c_pos - s_pos`).
+        let h = v.axis.horizontal
+        v.top = max(0, h ? list.left - scroll.left : list.top - scroll.top)
         if v.nested {
             var bottom: Float = 0
             for n in nodes where n.parentIndex == scrollIdx {
-                bottom = max(bottom, n.unscrolledRect.top + n.unscrolledRect.height)
+                let r = n.unscrolledRect
+                bottom = max(bottom, h ? r.left + r.width : r.top + r.height)
             }
-            v.tail = max(0, bottom - list.top - list.height)
+            v.tail = max(0, bottom - (h ? list.left + list.width : list.top + list.height))
         }
     }
 
@@ -115,8 +118,8 @@ extension Runtime {
     /// once it has (`ScrollKeyLandings`).
     internal func virtualRowAnchorOffset(key: String, at: Float) -> (viewport: Int, offset: Float)? {
         for node in flatNodes {
-            guard let list = virtualLists[node.path],
-                  let index = Self.virtualRevealRow(key, in: list.rowPlaces, path: node.path),
+            guard let list = virtualLists[node.path], !list.axis.horizontal,
+                  let index = list.axis.gridRow(revealing: key, path: node.path) ?? Self.virtualRevealRow(key, in: list.rowPlaces, path: node.path),
                   let v = nodeByPath[list.scrollPath] else { continue }
             let est = node.el.effectiveVirtualEstimate
             return (v, max(0, list.top + list.padTop + list.prefix(index, estimated: est) - at))

@@ -202,6 +202,8 @@ internal struct RuntimeVirtualListState: Sendable {
     /// eager_set_items}`, upstream 42b15002b; see Accessibility/VirtualRowSetPos.swift).
     var setPos: VirtualRowSetPos? = nil
     var eagerSetItems: VirtualEagerSetItems? = nil
+    /// Horizontal / 2D-grid windowing (`VirtualList::{horizontal, grid_cols}`, Runtime/VirtualAxis.swift).
+    var axis = VirtualListAxisState()
 
     /// The rows' extent, their padding included, for rows totalling `total` (`VirtualList::extent`).
     func extent(total: Float) -> Float {

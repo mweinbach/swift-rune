@@ -272,17 +272,18 @@ extension Runtime {
             let lo = max(0, min(count, mounted.lowerBound))
             let hi = max(lo, min(count, mounted.upperBound))
             let (newTopH, newBotH) = vState.spacerHeights(mounted: lo..<hi, prefix: prefix, total: total)
+            let horizontal = vState.axis.horizontal
             for idx in el.children.indices {
                 if el.children[idx].keyId == "__v_top_spacer" {
-                    let cur = el.children[idx].layout.height.resolve(against: 0) ?? 0
+                    let cur = (horizontal ? el.children[idx].layout.width : el.children[idx].layout.height).resolve(against: 0) ?? 0
                     if abs(cur - newTopH) > 0.05 {
-                        el.children[idx].layout.height = .points(newTopH)
+                        if horizontal { el.children[idx].layout.width = .points(newTopH) } else { el.children[idx].layout.height = .points(newTopH) }
                         changed = true
                     }
                 } else if el.children[idx].keyId == "__v_bot_spacer" {
-                    let cur = el.children[idx].layout.height.resolve(against: 0) ?? 0
+                    let cur = (horizontal ? el.children[idx].layout.width : el.children[idx].layout.height).resolve(against: 0) ?? 0
                     if abs(cur - newBotH) > 0.05 {
-                        el.children[idx].layout.height = .points(newBotH)
+                        if horizontal { el.children[idx].layout.width = .points(newBotH) } else { el.children[idx].layout.height = .points(newBotH) }
                         changed = true
                     }
                 }
@@ -310,14 +311,14 @@ extension Runtime {
             guard let vState = virtualLists[listPath] else { return true }
             let est = nodeByPath[listPath].map { flatNodes[$0].el.effectiveVirtualEstimate } ?? 40
             let scrollIdx = nodeByPath[listPath].flatMap {
-                !flatNodes[$0].el.layout.scrollAxes.isEmpty ? $0 : flatNodes[$0].enclosingVScrollIndex
+                Self.virtualListScrollIndex(listIdx: $0, list: vState, byPath: nodeByPath, nodes: flatNodes)
             }
             let scrollPath = scrollIdx.map { flatNodes[$0].path } ?? listPath
-            let vpH = max(1, scrollViewportSizes[scrollPath]?.y ?? viewport.y)
-            let stickyPin = nodeByPath[scrollPath].map { flatNodes[$0].el.layout.stickBottom } == true
+            let vpH = max(1, vState.axisMain(scrollViewportSizes[scrollPath]) ?? vState.axisMain(viewport))
+            let stickyPin = !vState.axis.horizontal && nodeByPath[scrollPath].map { flatNodes[$0].el.layout.stickBottom } == true
                 && wasPinnedToBottom.contains(scrollPath)
             let (prefix, total) = vState.computeOffsets(estimated: est)
-            let scrollY = stickyPin && !vState.nested ? max(0, vState.top + vState.extent(total: total) - vpH) : (scrollOffsets[scrollPath]?.y ?? 0)
+            let scrollY = stickyPin && !vState.nested ? max(0, vState.top + vState.extent(total: total) - vpH) : (vState.axisMain(scrollOffsets[scrollPath]) ?? 0)
             let (offsetY, pinned) = vState.at(scrollY, pinned: stickyPin, total: total)
             if vState.needsWindow(offset: offsetY, viewport: vpH, prefix: prefix, count: vState.lastKeys.count, pinned: pinned) {
                 return true
@@ -340,21 +341,22 @@ extension Runtime {
             guard let vBefore = virtualLists[listPath] else { return (false, virtualLists, [:]) }
             let est = pass.byPath[listPath].map { pass.nodes[$0].el.effectiveVirtualEstimate } ?? 40
             let scrollIdx = pass.byPath[listPath].flatMap {
-                !pass.nodes[$0].el.layout.scrollAxes.isEmpty ? $0 : pass.nodes[$0].enclosingVScrollIndex
+                Self.virtualListScrollIndex(listIdx: $0, list: vBefore, byPath: pass.byPath, nodes: pass.nodes)
             }
             let scrollPath = scrollIdx.map { pass.nodes[$0].path } ?? listPath
-            let vpH = scrollIdx.map { max(1, pass.nodes[$0].targetRect.height) } ?? max(1, viewport.y)
-            let stickyPin = scrollIdx.map { pass.nodes[$0].el.layout.stickBottom } == true
+            let vpH = scrollIdx.map { max(1, vBefore.axisExtent(pass.nodes[$0].targetRect)) } ?? max(1, vBefore.axisMain(viewport))
+            let stickyPin = !vBefore.axis.horizontal && scrollIdx.map { pass.nodes[$0].el.layout.stickBottom } == true
                 && wasPinnedToBottom.contains(scrollPath)
             let (prefixBefore, totalBefore) = vBefore.computeOffsets(estimated: est)
-            let oldOffsetY = scrollOffsets[scrollPath]?.y ?? 0
+            let oldOffsetY = vBefore.axisMain(scrollOffsets[scrollPath]) ?? 0
             // `anchor_virtuals`: the list's own offset; one pinned, or nested and wholly above the
             // viewport's top, anchors nothing (`VirtualList::locate`).
             var located = vBefore
             let (oldListY, oldPinned) = located.locate(oldOffsetY, pinned: stickyPin, total: totalBefore)
             let vis = vBefore.visibleRange(offset: oldListY, viewport: vpH, prefix: prefixBefore, count: vBefore.lastKeys.count)
-            // A pending keep or reveal owns this viewport through an animated resize.
-            let anchorIdx = (vis.isEmpty || oldPinned || located.passed || scrollRequestsState.owns(scrollPath)) ? nil : vis.lowerBound
+            // A pending keep or reveal owns this viewport through an animated resize. A horizontal
+            // list keeps its offset through a resize (anchoring writes vertical offsets here).
+            let anchorIdx = (vis.isEmpty || oldPinned || located.passed || vBefore.axis.horizontal || scrollRequestsState.owns(scrollPath)) ? nil : vis.lowerBound
             anchorInfoByList[listPath] = (scrollPath, scrollIdx, vpH, stickyPin, oldOffsetY, oldListY, prefixBefore, anchorIdx)
         }
 
@@ -363,7 +365,7 @@ extension Runtime {
             guard var list = tempLists[meta.listPath] else { continue }
             for key in meta.mounted.mountedKeys {
                 guard let index = pass.byPath["\(meta.listPath)/@\(key)"] else { continue }
-                let height = pass.nodes[index].targetRect.height
+                let height = list.axisExtent(pass.nodes[index].targetRect)
                 if height > 0.5 { list.measuredByKey[key] = height }
             }
             tempLists[meta.listPath] = list
@@ -372,6 +374,7 @@ extension Runtime {
         for listPath in activeVirtualPaths {
             guard var vState = tempLists[listPath],
                   let info = anchorInfoByList[listPath] else { return (false, tempLists, [:]) }
+            if Self.virtualGridReflows(vState, listIdx: pass.byPath[listPath], nodes: pass.nodes) { return (false, tempLists, [:]) }
             let est = pass.byPath[listPath].map { pass.nodes[$0].el.effectiveVirtualEstimate } ?? 40
             if let lIdx = pass.byPath[listPath], let sIdx = info.scrollIdx {
                 Self.measureVirtualPlacement(&vState, listIdx: lIdx, scrollIdx: sIdx, nodes: pass.nodes)
