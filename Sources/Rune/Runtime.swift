@@ -1311,6 +1311,8 @@ public final class Runtime<State> {
     internal var pendingTxFocusKey: String? = nil
     /// `Tx.focusWhenShown` asked since the last commit: the key and whether its ring shows.
     internal var pendingFocusWhenShown: (key: String, ring: Bool)? = nil
+    /// `sceneHover`/`sceneFocus` waiting for the first built tree (`FrameState::scene_setup`, `da870c76f`).
+    internal var pendingSceneSetup: SceneSetup? = nil
     /// `Tx::focus_when_shown` still waiting for its element (`Runtime::focus_owed`): the key and
     /// whether its ring shows. Dropped by the user's own key or press, or by another focus ask.
     internal var focusOwed: (key: String, ring: Bool)? = nil
@@ -2955,6 +2957,12 @@ public final class Runtime<State> {
         }
         lastFrameOutput = frameOut
 
+        // `finish_scene_setup` (`da870c76f`): `sceneHover`/`sceneFocus` land once the tree is built.
+        if pendingSceneSetup != nil, let applied = finishSceneSetup(at: now, frameOut: frameOut, animNow: animNow, paint: { out, t in
+            _ = self.buildRefScene(frameOut: out, now: t)
+        }) {
+            return applied
+        }
         return (frameOut, animNow)
     }
 

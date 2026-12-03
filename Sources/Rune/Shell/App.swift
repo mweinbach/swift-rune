@@ -2214,12 +2214,15 @@ public struct App<State> {
         sceneName: String? = nil
     ) -> Runtime<State> {
         var initTx = Tx()
-        let initial = withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-            var s = makeState()
-            if let sceneName, let applyScene = scenes[sceneName] {
-                applyScene(&s, &initTx)
+        // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` apply after the first layout.
+        let (initial, sceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
+                var s = makeState()
+                if let sceneName, let applyScene = scenes[sceneName] {
+                    applyScene(&s, &initTx)
+                }
+                return s
             }
-            return s
         }
         let runtime = Runtime<State>(
             state: initial,
@@ -2264,11 +2267,15 @@ public struct App<State> {
         )
         runtime.setModifierKeys(sendsModifierKeys)
         runtime.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
+        runtime.mergeSceneSetup(sceneSetup)
         sharedHandle.shared.setWaker(waker)
         runtime.hotSetupHook = setupHook
-        withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
-            setupHook?(waker)
+        let ((), setupSceneSetup) = withSceneSetup {
+            withSceneClock(SceneClock(now: 0.0, dt: 0.0)) {
+                setupHook?(waker)
+            }
         }
+        runtime.mergeSceneSetup(setupSceneSetup)
         return runtime
     }
 
