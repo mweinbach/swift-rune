@@ -905,6 +905,15 @@ public struct RichLayoutOptions: Equatable, Sendable {
     public func directed(_ direction: TextBaseDirection) -> RichLayoutOptions {
         var c = self; c.direction = direction; return c
     }
+
+    /// Strict logical left-to-right byte order, bypassing UAX #9 reordering and explicit bidi
+    /// controls such as U+202E (`RichLayoutOptions::byte_order`, upstream 17b7cc5ac). Off by default.
+    public var byteOrder: Bool = false
+
+    /// `RichLayoutOptions::byte_order`.
+    public func byteOrder(_ enabled: Bool) -> RichLayoutOptions {
+        var c = self; c.byteOrder = enabled; return c
+    }
 }
 
 /// Each thread measures with its own shaper and bounded ink cache (`text/measure.rs`).
@@ -992,6 +1001,7 @@ public enum TextMeasure {
         case .rtl: effectiveStyle.direction = .rtl
         case .auto: break
         }
+        if options.byteOrder { effectiveStyle = effectiveStyle.byteOrder(true) }
         return ThreadTextMeasurer.current.withSystem { system in
             let shaped = system.shape(
                 text: text,
