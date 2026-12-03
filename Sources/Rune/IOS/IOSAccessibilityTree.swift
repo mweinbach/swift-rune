@@ -45,7 +45,6 @@ public struct IOSAccessibilityTreeState: Sendable {
         var clip: IOSAccessibilityFrame?
         var scroll: Scroll?
         var inModal: Bool
-        var isRoot: Bool
     }
 
     private struct WalkAccumulator {
@@ -58,7 +57,6 @@ public struct IOSAccessibilityTreeState: Sendable {
         var facts: [String: IOSAccessibilityNodeFacts] = [:]
     }
 
-    private var rootTarget: String?
     private var focus: String?
     private var facts: [String: IOSAccessibilityNodeFacts] = [:]
     public private(set) var elements: [IOSAccessibilityElement] = []
@@ -95,8 +93,9 @@ public struct IOSAccessibilityTreeState: Sendable {
     /// (`IosTreeState::apply_update`).
     public mutating func apply(root: AccessibilityNode, announcement: AccessibilityAnnouncement? = nil) -> IOSAccessibilityUpdateOutcome {
         var acc = WalkAccumulator()
-        walk(root, WalkContext(clip: nil, scroll: nil, inModal: false, isRoot: true), &acc)
-        rootTarget = root.iosTarget
+        // Upstream's root is AccessKit's Window node, never an element; Swift's projected root is
+        // the app's top element itself, so it is walked like any other node.
+        walk(root, WalkContext(clip: nil, scroll: nil, inModal: false), &acc)
         focus = acc.focus
         facts = acc.facts
 
@@ -108,7 +107,7 @@ public struct IOSAccessibilityTreeState: Sendable {
         defaultScroll = acc.firstScroll
 
         let newFocus = focus.flatMap { id in
-            id != rootTarget && elements.contains(where: { $0.nodeID == id }) ? id : nil
+            elements.contains(where: { $0.nodeID == id }) ? id : nil
         }
         let focusMoved = initialized && newFocus != lastFocus
         let modalToggled = initialized && acc.hasModal != hadModal
@@ -159,7 +158,7 @@ public struct IOSAccessibilityTreeState: Sendable {
         if focused && acc.focus == nil { acc.focus = id }
         let role = node.iosRole
 
-        if !ctx.isRoot, node.liveRegion != nil, !node.liveRegionOff, let spoken = resolveSpokenText(node) {
+        if node.liveRegion != nil, !node.liveRegionOff, let spoken = resolveSpokenText(node) {
             if acc.liveNow.updateValue(spoken, forKey: id) == nil { acc.liveOrder.append(id) }
         }
 
@@ -169,12 +168,12 @@ public struct IOSAccessibilityTreeState: Sendable {
 
         let rawFrame = IOSAccessibilityFrame(node.frame)
         var childClip = ctx.clip
-        if !ctx.isRoot && node.clipsChildren && !rawFrame.isEmpty {
+        if node.clipsChildren && !rawFrame.isEmpty {
             childClip = ctx.clip.map { $0.intersect(rawFrame) } ?? rawFrame
         }
 
         var scroll = ctx.scroll
-        if !ctx.isRoot && node.iosIsScrollContainer {
+        if node.iosIsScrollContainer {
             let axes = node.iosScrollAxes
             if axes.vertical || axes.horizontal {
                 if acc.firstScroll == nil { acc.firstScroll = (id, axes) }
@@ -182,9 +181,9 @@ public struct IOSAccessibilityTreeState: Sendable {
             }
         }
 
-        let childCtx = WalkContext(clip: childClip, scroll: scroll, inModal: inModal, isRoot: false)
+        let childCtx = WalkContext(clip: childClip, scroll: scroll, inModal: inModal)
 
-        if ctx.isRoot || role == .window {
+        if role == .window {
             for child in node.children { walk(child, childCtx, &acc) }
             return
         }
