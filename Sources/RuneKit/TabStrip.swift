@@ -325,17 +325,20 @@ public struct TabDragState: Sendable, Equatable {
     public private(set) var incomingPoint: Vec2? = nil
     private var incomingSlotBox: IncomingSlotBox? = nil
     fileprivate var incomingGap: (slot: Int, pitch: Float)? = nil
-    public private(set) var handedOff: Bool = false
-    /// Layout rect of the torn-out tab in window points once reported (`TabDragState::lifted_rect`).
-    public private(set) var liftedRect: MotionRect? = nil
+    public internal(set) var handedOff: Bool = false
+    /// Layout rect of the torn-out tab or group header in window points once reported
+    /// (`TabDragState::lifted_rect`).
+    public internal(set) var liftedRect: MotionRect? = nil
     /// Unclamped pointer travel `[dx, dy]` while torn out (`TabDragMode::TearOut::offset`).
     public private(set) var tearOffset: Vec2 = .zero
     /// Local press origin inside the grabbed tab (`TabDragState::grab`).
-    public private(set) var grabPoint: Vec2 = .zero
+    public internal(set) var grabPoint: Vec2 = .zero
     private var handedOffTearOut: HandedOffTearOut? = nil
-    fileprivate var swallowNextClick = false
+    var swallowNextClick = false
     /// Crossed the runtime's click slop on either axis, so no `onClick` follows the release.
-    fileprivate var pastSlop = false
+    var pastSlop = false
+    /// The tab-group half of the gesture machine (`Gesture` with a `PressTarget::Group`, e56a8096b).
+    var group: TabGroupGesture = .idle
     private var pressAnchor: Vec2? = nil
     private var pressScrollOffset: Float = 0
     fileprivate var draggedPitch: Float? = nil
@@ -363,6 +366,7 @@ public struct TabDragState: Sendable, Equatable {
             && lhs.pressScrollOffset == rhs.pressScrollOffset
             && lhs.draggedPitch == rhs.draggedPitch
             && lhs.tabRects == rhs.tabRects
+            && lhs.group == rhs.group
     }
 
     public var isDragging: Bool {
@@ -370,9 +374,10 @@ public struct TabDragState: Sendable, Equatable {
         return false
     }
 
+    /// Whether a tab or group is torn out of the strip (`TabDragState::torn_out`).
     public var isTornOut: Bool {
         if case .tornOut = phase { return true }
-        return false
+        return tornOutGroup != nil
     }
 
     /// True after `handOff()` while the torn-out tab's cross-window gesture is still live.
@@ -466,7 +471,7 @@ public struct TabDragState: Sendable, Equatable {
     }
 
     internal var activeIncomingPoint: Vec2? {
-        guard case .idle = phase, handedOffTearOut == nil else { return nil }
+        guard case .idle = phase, case .idle = group, handedOffTearOut == nil else { return nil }
         return incomingPoint
     }
 
@@ -486,6 +491,7 @@ public struct TabDragState: Sendable, Equatable {
     /// Records the torn-out tab's layout rect in window points (`TabDragState::report_rect`).
     public mutating func reportLiftedRect(_ rect: MotionRect) {
         if isTornOut || isHandedOffTearOut {
+            // `isTornOut` covers a torn-out group too (`report_rect`).
             liftedRect = rect
         }
     }
@@ -512,6 +518,7 @@ public struct TabDragState: Sendable, Equatable {
         pressAnchor = windowPoint
         pressScrollOffset = scrollOffset
         draggedPitch = nil
+        group = .idle
         if let tabWidth, tabWidth > 0 {
             widthLock = tabWidth
         }
@@ -526,8 +533,13 @@ public struct TabDragState: Sendable, Equatable {
         case .pressing, .dragging, .tornOut:
             pastSlop = true
         case .idle:
-            if handedOffTearOut != nil {
+            switch group {
+            case .pressed, .dragging:
                 pastSlop = true
+            case .idle, .dropping:
+                if handedOffTearOut != nil {
+                    pastSlop = true
+                }
             }
         }
     }
@@ -806,6 +818,9 @@ public struct TabDragState: Sendable, Equatable {
     /// tab, which close the gap it left. A reorder moves no break, as it stays between two of them
     /// (`TabDragState::break_shift`).
     public func breakShift(before: Int, vertical: Bool, itemExtent: Float? = nil) -> Vec2 {
+        if let groupShift = groupBreakShift(before: before, vertical: vertical) {
+            return groupShift
+        }
         let pitch: Float?
         switch phase {
         case .tornOut(_, let from, _) where before > from:
@@ -847,6 +862,11 @@ public struct TabDragState: Sendable, Equatable {
     }
 
     public mutating func handOff() {
+        // A torn-out group keeps its gesture and only stops drawing (`lifted.handed_off = true`).
+        if tornOutGroup != nil {
+            handedOff = true
+            return
+        }
         if case let .tornOut(id, originIndex, _) = phase {
             handedOffTearOut = HandedOffTearOut(
                 id: id,
@@ -890,6 +910,7 @@ public struct TabDragState: Sendable, Equatable {
 
     public mutating func cancel() {
         phase = .idle
+        group = .idle
         handedOff = false
         handedOffTearOut = nil
         liftedRect = nil
@@ -1108,6 +1129,11 @@ public struct TabStrip<State> {
     private var onReorderFn: ((inout State, TabReorder, inout Tx) -> Void)? = nil
     private var onTearOutFn: ((inout State, TabTearOut, inout Tx) -> Void)? = nil
     private var onTearMoveFn: ((inout State, TabTearMove, inout Tx) -> Void)? = nil
+    private var groupsList: [TabGroup<State>] = []
+    private var onGroupPressFn: ((inout State, String, inout Tx) -> Void)? = nil
+    private var onGroupReorderFn: ((inout State, TabGroupReorder, inout Tx) -> Void)? = nil
+    private var onGroupTearOutFn: ((inout State, TabGroupTearOut, inout Tx) -> Void)? = nil
+    private var onGroupTearMoveFn: ((inout State, TabGroupTearMove, inout Tx) -> Void)? = nil
 
     public init(key: String = "tab-strip", tabs: [StripTabItem<State>], selected: String? = nil) {
         self.keyId = key
@@ -1193,6 +1219,23 @@ public struct TabStrip<State> {
     public func onReorder(_ f: @escaping (inout State, TabReorder, inout Tx) -> Void) -> Self { var c = self; c.onReorderFn = f; return c }
     public func onTearOut(_ f: @escaping (inout State, TabTearOut, inout Tx) -> Void) -> Self { var c = self; c.onTearOutFn = f; return c }
     public func onTearMove(_ f: @escaping (inout State, TabTearMove, inout Tx) -> Void) -> Self { var c = self; c.onTearMoveFn = f; return c }
+    /// Named groups of contiguous tabs (`TabGroup`): each group places a draggable header chip
+    /// before its tabs. Dragging a group header reorders the entire group (header + member tabs,
+    /// whether expanded or collapsed) across ungrouped tabs and other groups without splitting
+    /// any group (`onGroupReorder`), and with `tearOut` dragging past the detach threshold tears
+    /// out the whole group (`onGroupTearOut`, `onGroupTearMove`). Single-tab reorders stay
+    /// confined within their group (or outside groups) (`TabStrip::groups`).
+    public func groups(_ groups: [TabGroup<State>]) -> Self { var c = self; c.groupsList.append(contentsOf: groups); return c }
+    /// A click (without dragging) on a `TabGroup`'s header chip — for example, to toggle
+    /// `TabGroup.collapsed` (`TabStrip::on_group_press`).
+    public func onGroupPress(_ f: @escaping (inout State, String, inout Tx) -> Void) -> Self { var c = self; c.onGroupPressFn = f; return c }
+    /// A drop that moved a `TabGroup` to a new position in the strip (`TabStrip::on_group_reorder`).
+    public func onGroupReorder(_ f: @escaping (inout State, TabGroupReorder, inout Tx) -> Void) -> Self { var c = self; c.onGroupReorderFn = f; return c }
+    /// A `TabGroup` dragged past the tear-out threshold and released (`TabStrip::on_group_tear_out`).
+    public func onGroupTearOut(_ f: @escaping (inout State, TabGroupTearOut, inout Tx) -> Void) -> Self { var c = self; c.onGroupTearOutFn = f; return c }
+    /// Each move of a torn-out `TabGroup`, and its return to the strip, while the button is down
+    /// (`TabStrip::on_group_tear_move`).
+    public func onGroupTearMove(_ f: @escaping (inout State, TabGroupTearMove, inout Tx) -> Void) -> Self { var c = self; c.onGroupTearMoveFn = f; return c }
 
     public var effectiveDensity: TabDensity {
         density ?? TabDensity.default(for: orientation)
@@ -1284,6 +1327,10 @@ public struct TabStrip<State> {
             if i < room.count {
                 start += room[i]
             }
+            // A collapsed group's hidden tab takes no place to land in.
+            if p == 0 {
+                continue
+            }
             if i >= pinned && along < start + p * 0.5 {
                 return i
             }
@@ -1332,7 +1379,14 @@ public struct TabStrip<State> {
             broken[b.before] = true
             room[b.before] += b.length + effectiveGap
         }
+        // Group headers take room before their first tab too, and collapsed members none
+        // (`PreparedGroups::prepare`, e56a8096b).
+        let prepared = PreparedTabGroups<State>.prepare(groupsList, slots: slots, pinned: pinnedCount, gap: effectiveGap)
+        for i in 0...count {
+            room[i] += prepared.headerRoom[i]
+        }
         let totalBreakRoom = room.reduce(0, +)
+        let visibleUnpinned = (pinnedCount..<count).filter { !prepared.hidden[$0] }.count
 
         let incomingReserve = (workingDrag.activeIncomingPoint != nil || workingDrag.incomingIndex != nil) ? 1 : 0
         let minTabWidth: Float? = {
@@ -1349,7 +1403,7 @@ public struct TabStrip<State> {
                 let taken = trailingReserve + totalBreakRoom
                 base = overflowMode.tabWidth(
                     available: avail - taken,
-                    unpinnedCount: count - pinnedCount + incomingReserve,
+                    unpinnedCount: visibleUnpinned + incomingReserve,
                     pinnedCount: pinnedCount,
                     gap: effectiveGap
                 )
@@ -1363,12 +1417,13 @@ public struct TabStrip<State> {
         }()
 
         // A separator stands after tab `i` unless it or the next is active, hovered or dragged,
-        // or a break stands before tab `i + 1`.
+        // a break or a group header stands before tab `i + 1`, or either is collapsed away.
         let quiet: (String) -> Bool = { id in
             id == selectedId || id == workingDrag.hoveredId || id == workingDrag.draggingId || id == workingDrag.handedOffId
         }
         let separatorAfter: (Int) -> Bool = { i in
-            !vertical && i + 1 < count && !quiet(slots[i].id) && !quiet(slots[i + 1].id) && !broken[i + 1]
+            !vertical && i + 1 < count && !prepared.hidden[i] && !prepared.hidden[i + 1]
+                && !quiet(slots[i].id) && !quiet(slots[i + 1].id) && !broken[i + 1] && !prepared.starts[i + 1]
         }
         // Each tab's length along the strip with the gap after it: its width across (and the
         // separator after it), its row down.
@@ -1383,8 +1438,11 @@ public struct TabStrip<State> {
                 : (pin ? pinnedW : tabW) + effectiveGap
         }
         let pitches: [Float] = slots.indices.map { i in
-            pitch(slots[i].pinned, slots[i].twoLine) + (separatorAfter(i) ? Self.separatorWidth + effectiveGap : 0)
+            prepared.hidden[i]
+                ? 0
+                : pitch(slots[i].pinned, slots[i].twoLine) + (separatorAfter(i) ? Self.separatorWidth + effectiveGap : 0)
         }
+        let groupLayout = prepared.layout(pitches: pitches, pinned: pinnedCount, broken: broken, gap: effectiveGap, tear: tearOutSpec)
         let listKey = "\(keyId)-list"
         let scrollKey = "\(keyId)-scroll"
         let viewport = (dragUpdate != nil || workingDrag.activeIncomingPoint != nil) ? TabAutoScroll.viewport(for: keyId) : nil
@@ -1418,7 +1476,8 @@ public struct TabStrip<State> {
                 band: band,
                 active: selectedId,
                 dragging: workingDrag.draggingIndex,
-                landing: landing
+                landing: landing,
+                draggingGroup: workingDrag.draggingGroupRange
             )
         }() : nil
 
@@ -1460,10 +1519,40 @@ public struct TabStrip<State> {
                 stripChildren.append(wrap)
             }
         }
+        // The group headers, each before its first tab (`place_groups`).
+        var groupCursor = 0
+        var groupGhostHeader: El<State>? = nil
+        var groupGhostMembers: [El<State>] = []
+        func placeGroups(upto: Int) {
+            while groupCursor < prepared.groups.count && prepared.groups[groupCursor].range.lowerBound <= upto {
+                let gi = groupCursor
+                groupCursor += 1
+                let built = buildGroupHeader(
+                    prepared.groups[gi],
+                    lane: groupLayout.lanes[gi],
+                    vertical: vertical,
+                    tabH: tabH,
+                    listKey: listKey,
+                    viewport: viewport,
+                    drag: workingDrag,
+                    itemExtent: tabWidth ?? (vertical ? tabH + effectiveGap : 120.0),
+                    layered: collectLayer,
+                    kit: k
+                )
+                if let ghost = built.ghostHeader {
+                    groupGhostHeader = ghost
+                }
+                stripChildren.append(built.header)
+            }
+        }
         for i in 0..<count {
-            if broken[i] {
+            if broken[i] || prepared.starts[i] {
                 space()
                 placeBreaks(upto: i)
+                placeGroups(upto: i)
+            }
+            if prepared.hidden[i] {
+                continue
             }
             if let shown, !shown[i] {
                 run = (run?.from ?? i, (run?.len ?? 0) + pitches[i])
@@ -1473,9 +1562,12 @@ public struct TabStrip<State> {
             let item = buildTab(i)
             let baseLo = item.isPinned ? 0 : pinnedCount
             let baseHi = item.isPinned ? pinnedCount : count
-            // A drag stops at a break: the tab's lane is the tabs between the breaks around it.
-            let laneLo = (baseLo <= i ? (baseLo...i).reversed().first(where: { broken[$0] }) : nil) ?? baseLo
-            let laneHi = (i + 1 < baseHi ? ((i + 1)..<baseHi).first(where: { broken[$0] }) : nil) ?? baseHi
+            // A single-tab drag stops at breaks and group boundaries: tabs inside a group stay
+            // inside their group, and ungrouped tabs stay outside groups.
+            let barrier: (Int) -> Bool = { broken[$0] || prepared.boundaries[$0] }
+            let laneLo = (baseLo <= i ? (baseLo...i).reversed().first(where: barrier) : nil) ?? baseLo
+            let laneHi = (i + 1 < baseHi ? ((i + 1)..<baseHi).first(where: barrier) : nil) ?? baseHi
+            let owningGroup = prepared.tabGroup[i]
             atChild[i] = stripChildren.count
             let built = buildSingleTab(
                 item: item,
@@ -1491,24 +1583,40 @@ public struct TabStrip<State> {
                 dragStateValue: workingDrag,
                 elevateDragged: elevateDragged,
                 layered: collectLayer,
+                unit: groupLayout.tabUnit[i],
+                inGroup: owningGroup != nil,
+                groupAccent: owningGroup.flatMap { prepared.groups[$0].accent },
                 kit: k
             )
             if let ghost = built.ghost {
-                layerOut.append(ghost)
+                if workingDrag.tornGroupOffset != nil {
+                    groupGhostMembers.append(ghost)
+                } else {
+                    layerOut.append(ghost)
+                }
             }
             stripChildren.append(built.tab)
             if separatorAfter(i) {
-                stripChildren.append(
-                    el()
-                        .key("\(keyId)-sep-\(i)")
-                        .w(Self.separatorWidth)
-                        .h(tabH * 0.55)
-                        .bg(k.c.borderMuted)
-                )
+                // A separator inside a dragged or passed unit moves with it.
+                let sepShift = groupLayout.tabUnit[i].map { workingDrag.unitShift($0, vertical: vertical) } ?? .zero
+                var sep: El<State> = el()
+                    .key("\(keyId)-sep-\(i)")
+                    .w(Self.separatorWidth)
+                    .h(tabH * 0.55)
+                    .bg(k.c.borderMuted)
+                if sepShift != .zero {
+                    sep = sep.offset(sepShift.x, sepShift.y).animateLayout(reorderSpringValue)
+                }
+                stripChildren.append(sep)
             }
         }
         space()
         placeBreaks(upto: count)
+        placeGroups(upto: count)
+        // One floating ghost for a torn-out group: its header and visible members (`build_ghost`).
+        if collectLayer, let header = groupGhostHeader, let offset = workingDrag.tornGroupOffset {
+            layerOut.append(buildGroupGhost(header: header, members: groupGhostMembers, offset: offset, vertical: vertical, gap: effectiveGap, tabH: tabH, listKey: listKey, drag: workingDrag, kit: k))
+        }
         // The incoming tab's place: an empty slot its own length, which the tab takes when it's
         // let go.
         if let slot = landing {
@@ -1616,6 +1724,9 @@ public struct TabStrip<State> {
         dragStateValue: TabDragState,
         elevateDragged: Bool,
         layered: Bool,
+        unit: Int? = nil,
+        inGroup: Bool = false,
+        groupAccent: Color? = nil,
         kit k: Kit
     ) -> (tab: El<State>, ghost: El<State>?) {
         let isSelected = (item.id == selectedId)
@@ -1623,6 +1734,9 @@ public struct TabStrip<State> {
         let isDragged = (dragStateValue.draggingId == item.id)
         let isTorn = isDragged && dragStateValue.isTornOut
         let isHandedOff = (dragStateValue.handedOffId == item.id && dragStateValue.isHandedOffTearOut)
+        // A member of the group a group drag lifts goes with its header (`tab.rs:group_lifted`).
+        let groupLifted = inGroup && unit != nil && dragStateValue.draggingGroupUnit == unit
+        let groupTorn = groupLifted && dragStateValue.tornOutGroup != nil
         let isEditing = item.editorEl != nil
 
         var tab = buildTabShell(
@@ -1631,7 +1745,7 @@ public struct TabStrip<State> {
             tabBarCount: tabBarCount,
             tabH: tabH,
             computedUnpinnedWidth: computedUnpinnedWidth,
-            isSelected: isSelected || isDragged,
+            isSelected: isSelected || isDragged || groupLifted,
             isHovered: isHovered,
             isEditing: isEditing,
             kit: k
@@ -1646,7 +1760,14 @@ public struct TabStrip<State> {
             isEditing: isEditing,
             kit: k
         )
-        let pillSnapshot: El<State>? = (isTorn && layered && !isHandedOff) ? tab : nil
+        if let groupAccent {
+            // The owning group's tint along the tab: bottom edge across, leading edge down.
+            let bar: El<State> = orientation == .vertical
+                ? el().key("group-accent").pin(top: 4, right: nil, bottom: 4, left: 0).w(2).rounded(1).bg(groupAccent).a11yHidden()
+                : el().key("group-accent").pin(top: nil, right: 4, bottom: 0, left: 4).h(2).rounded(1).bg(groupAccent).a11yHidden()
+            tab = tab.child(bar)
+        }
+        let pillSnapshot: El<State>? = ((isTorn || groupTorn) && layered && !isHandedOff && !(groupTorn && dragStateValue.handedOff)) ? tab : nil
         if !item.isDisabled && !isEditing {
             tab = attachTabHandlers(
                 to: tab,
@@ -1676,6 +1797,9 @@ public struct TabStrip<State> {
             isHandedOff: isHandedOff,
             elevateDragged: elevateDragged,
             layered: layered,
+            unit: unit,
+            groupLifted: groupLifted,
+            groupTorn: groupTorn,
             kit: k
         )
     }
@@ -2224,6 +2348,9 @@ public struct TabStrip<State> {
         isHandedOff: Bool,
         elevateDragged: Bool,
         layered: Bool,
+        unit: Int? = nil,
+        groupLifted: Bool = false,
+        groupTorn: Bool = false,
         kit k: Kit
     ) -> (tab: El<State>, ghost: El<State>?) {
         var tab = initialTab
@@ -2241,7 +2368,28 @@ public struct TabStrip<State> {
             )
         }
 
-        if isTorn || isHandedOff {
+        if groupLifted, let unit {
+            // Lifted with its group: the header's travel, or the group's tear-out offset.
+            let shift = dragStateValue.unitShift(unit, vertical: vertical)
+            if groupTorn {
+                let tabHeight: Float = (vertical && item.subtitle != nil) ? TabStripBand.twoLineHeight : tabH
+                if dragStateValue.handedOff {
+                    tab = tab.opacity(0.0).opacityMotion(Anim<Float>.instant).motionIntent(.cut)
+                } else if layered, let pill = pillSnapshot {
+                    // Its copy rides in the group's one ghost (`gm-{id}`, `build_ghost`).
+                    let w = computedUnpinnedWidth ?? dragStateValue.liftedRect?.width ?? 224.0
+                    ghost = el().key("gm-\(item.id)").size(w, tabHeight).child(pill).a11yHidden()
+                    tab = tab.opacity(0.0).opacityMotion(Anim<Float>.instant).offset(0, 0).motionIntent(.cut)
+                } else {
+                    tab = lift(tab.offset(shift.x, shift.y).raise().offsetMotion(.instant))
+                }
+            } else {
+                tab = tab.offset(shift.x, shift.y).raise().offsetMotion(.instant)
+                if elevateDragged {
+                    tab = tab.z(20).shadows(k.shadowLayers(k.elevation.raised))
+                }
+            }
+        } else if isTorn || isHandedOff {
             let tabHeight: Float = (vertical && item.subtitle != nil) ? TabStripBand.twoLineHeight : tabH
             if isTorn && layered && !isHandedOff, let pill = pillSnapshot {
                 let w = computedUnpinnedWidth ?? dragStateValue.liftedRect?.width ?? 224.0
@@ -2292,6 +2440,14 @@ public struct TabStrip<State> {
             if elevateDragged {
                 tab = tab.z(20).shadows(k.shadowLayers(k.elevation.raised))
             }
+        } else if dragStateValue.isGroupDragging {
+            // Passed units step aside as one; pinned tabs (no unit) stay.
+            if let unit {
+                let shift = dragStateValue.unitShift(unit, vertical: vertical)
+                if shift != .zero {
+                    tab = tab.offset(shift.x, shift.y).animateLayout(reorderSpringValue)
+                }
+            }
         } else if dragStateValue.isDragging || dragStateValue.isTornOut || dragStateValue.isHandedOffTearOut {
             let shift = dragStateValue.shift(forIndex: index, itemExtent: dragStateValue.draggedPitch ?? computedUnpinnedWidth ?? 120.0)
             if shift != 0 {
@@ -2308,5 +2464,213 @@ public struct TabStrip<State> {
             tab = wrap(tab, dens)
         }
         return (tab.role(.tab), ghost)
+    }
+}
+
+// MARK: - Tab-group headers and ghosts (`rune_kit::shell::tab_strip::group`, upstream e56a8096b)
+
+extension TabStrip {
+    /// Builds a group header wrapper (keyed `g-{id}`) and, while its group is torn out of a
+    /// layered strip, a copy of the header for the floating ghost (`group::build_header`).
+    fileprivate func buildGroupHeader(
+        _ g: TabGroup<State>,
+        lane: TabGroupLane,
+        vertical: Bool,
+        tabH: Float,
+        listKey: String,
+        viewport: TabAutoScroll.Viewport?,
+        drag: TabDragState,
+        itemExtent: Float,
+        layered: Bool,
+        kit k: Kit
+    ) -> (header: El<State>, ghostHeader: El<State>?) {
+        let unit = lane.unitIndex
+        let lifted = drag.draggingGroupUnit == unit
+        let torn = lifted && drag.tornOutGroup != nil
+        let shift = drag.headerShift(groupUnit: unit, groupStart: g.range.lowerBound, vertical: vertical, itemExtent: drag.draggedPitch ?? itemExtent)
+        let pressing: Bool = {
+            if case .pressing = drag.phase { return true }
+            return false
+        }()
+        let reordering = drag.isGapOpen || drag.groupReorderingOrPressed || drag.isDragging || pressing
+        let ghostHeader: El<State>? = (torn && layered && !drag.handedOff) ? g.header : nil
+
+        var wrap: El<State> = vertical
+            ? el().key("g-\(g.id)").wFull()
+            : row().key("g-\(g.id)").h(tabH).itemsCenter()
+        wrap = wrap
+            .motion(reordering ? reorderSpringValue : MotionTokens.REFLOW)
+            .offset(shift.x, shift.y)
+            .child(g.header)
+
+        if torn, let dragUpdate {
+            // The header's place: the floating ghost's anchor, and where it reports its rect.
+            let place: El<State> = el()
+                .key("\(listKey)-anchor")
+                .pin(top: 0, right: 0, bottom: nil, left: 0)
+                .h(vertical ? g.headerLength : tabH)
+                .a11yHidden()
+                .onLayoutTx { s, r, tx in
+                    if r.count >= 4 {
+                        dragUpdate(&s) { $0.reportLiftedRect(MotionRect.fromXYWH(r[0], r[1], r[2], r[3])) }
+                    }
+                    tx.liveOnly()
+                }
+            wrap = wrap.child(place)
+        }
+        if lifted {
+            wrap = wrap.raise().offsetMotion(.instant)
+        }
+        if torn && drag.handedOff {
+            wrap = wrap.opacity(0.0).opacityMotion(Anim<Float>.instant).motionIntent(.cut)
+        } else if ghostHeader != nil {
+            wrap = wrap.opacity(0.0).opacityMotion(Anim<Float>.instant).offset(0, 0).motionIntent(.cut)
+        } else if torn {
+            wrap = k.elevate(
+                wrap.scale(1.03).scaleMotion(MotionTokens.MORPH).motionIntent(.overshoot),
+                k.elevation.floating
+            )
+        }
+        wrap = attachGroupHandlers(to: wrap, lane: lane, vertical: vertical, viewport: viewport)
+        if let f = g.wrap {
+            wrap = f(wrap)
+        }
+        return (wrap, ghostHeader)
+    }
+
+    /// The single floating ghost for a torn-out group in a layered strip: its header chip plus
+    /// any visible member tab pills, anchored over the header's place and following the pointer
+    /// (`group::build_ghost`).
+    fileprivate func buildGroupGhost(
+        header: El<State>,
+        members: [El<State>],
+        offset: Vec2,
+        vertical: Bool,
+        gap: Float,
+        tabH: Float,
+        listKey: String,
+        drag: TabDragState,
+        kit k: Kit
+    ) -> El<State> {
+        let body: El<State> = vertical
+            ? col().gap(gap).child(header).children(members)
+            : row().gap(gap).itemsCenter().child(header).children(members)
+        let anchorH: Float = vertical ? (drag.liftedRect.map { $0.bottom - $0.top } ?? tabH) : tabH
+        let float: El<State> = el()
+            .key("\(listKey)-ghost")
+            .child(body)
+            .a11yHidden()
+            .anchored("\(listKey)-anchor", side: .bottom, align: .start, gap: -anchorH)
+            .offset(offset.x, offset.y)
+            .offsetMotion(.instant)
+        return k.elevate(
+            float.scale(1.03).scaleMotion(MotionTokens.MORPH).motionIntent(.overshoot),
+            k.elevation.floating
+        )
+    }
+
+    /// A header's click (`onGroupPress`, suppressed after a drag) and its drag gesture: reorder
+    /// across units, tear out, reattach, release (`TabHandlers::bind_group_header` with
+    /// `group::{drag_down, drag_move, drag_up}`).
+    fileprivate func attachGroupHandlers(
+        to initial: El<State>,
+        lane: TabGroupLane,
+        vertical: Bool,
+        viewport: TabAutoScroll.Viewport?
+    ) -> El<State> {
+        var header = initial
+        let dragUpdate = self.dragUpdate
+        if let press = onGroupPressFn {
+            let id = lane.id
+            header = header.onClick { s, tx in
+                var swallowed = false
+                if let dragUpdate {
+                    dragUpdate(&s) { d in
+                        if d.swallowNextClick {
+                            d.swallowNextClick = false
+                            swallowed = true
+                        }
+                    }
+                }
+                if swallowed {
+                    tx.liveOnly()
+                    return
+                }
+                press(&s, id, &tx)
+            }
+        }
+        guard let dragUpdate else { return header }
+        let reorder = onGroupReorderFn
+        let tear = onGroupTearOutFn
+        let tearMove = onGroupTearMoveFn
+        let scrollKey = "\(keyId)-scroll"
+        return header.onDrag { s, d, tx in
+            switch d.phase {
+            case .down:
+                dragUpdate(&s) { $0.pressGroup(lane, grab: d.local, scrolled: viewport?.offset(vertical: vertical) ?? 0) }
+                tx.liveOnly()
+            case .move:
+                var reordering = false
+                dragUpdate(&s) { drag in
+                    drag.noteTravel(d.delta)
+                    reordering = drag.isGroupReordering
+                }
+                guard reorder != nil || lane.tear != nil else {
+                    tx.liveOnly()
+                    return
+                }
+                if reordering {
+                    viewport?.step(at: d.window, vertical: vertical, key: scrollKey, tx: &tx)
+                }
+                var moved = false
+                var move: TabGroupTearMove? = nil
+                dragUpdate(&s) { drag in
+                    let scrolled = drag.groupScrolledSince(viewport?.offset(vertical: vertical) ?? 0)
+                    let along = (vertical ? d.delta.y : d.delta.x) + scrolled
+                    let across = vertical ? d.delta.x : d.delta.y
+                    let wasTorn = drag.tornOutGroup != nil
+                    moved = drag.followGroup(lane, along: along, across: across, offset: d.delta)
+                    let torn = drag.tornOutGroup != nil
+                    if tearMove != nil && (torn || wasTorn) {
+                        move = TabGroupTearMove(
+                            id: lane.id,
+                            range: lane.range,
+                            tabIds: lane.tabIds,
+                            torn: torn,
+                            grab: drag.grabPoint,
+                            windowPoint: d.window,
+                            screenPoint: d.screen
+                        )
+                    }
+                }
+                if moved {
+                    tx.animated()
+                }
+                if let move, let tearMove {
+                    tearMove(&s, move, &tx)
+                }
+            case .up:
+                var release: TabGroupRelease = .none
+                dragUpdate(&s) { drag in
+                    drag.noteTravel(d.delta)
+                    let onHeader = d.local.x >= 0 && d.local.x <= d.size.x && d.local.y >= 0 && d.local.y <= d.size.y
+                    release = drag.releaseGroup(cancelled: d.isCancelled, onTarget: onHeader)
+                }
+                if release == .click {
+                    tx.liveOnly()
+                } else {
+                    tx.animated()
+                }
+                switch release {
+                case .groupReorder(let r):
+                    reorder?(&s, r, &tx)
+                    dragUpdate(&s) { $0.groupDropped() }
+                case .groupTearOut(let id, let range, let tabIds, let offset):
+                    tear?(&s, TabGroupTearOut(id: id, range: range, tabIds: tabIds, offset: offset, windowPoint: d.window, screenPoint: d.screen), &tx)
+                case .click, .none:
+                    break
+                }
+            }
+        }
     }
 }

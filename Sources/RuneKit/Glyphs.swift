@@ -104,6 +104,61 @@ extension KitIcons {
         body: #"<path d="M9.5 4.5L11.5 6.5M8.5 5.5L10.5 7.5L4.5 13.5H2.5V11.5L8.5 5.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M9.5 4.5L11 3C11.8 2.2 13 2.2 13.6 2.9C14.3 3.5 14.3 4.7 13.5 5.5L12 7" stroke="currentColor" stroke-linejoin="round"/>"#
     )
 
+    /// A clock face (`rune_kit::glyphs::CLOCK`). Not a `Glyphs` slot.
+    public static let clock = SVGIcon(
+        viewBox: 16,
+        paths: [
+            "M2 8A6 6 0 1 0 14 8A6 6 0 1 0 2 8Z",
+            "M8 4.5V8L10.5 9.5",
+        ],
+        strokeWidth: 1.0,
+        body: #"<circle cx="8" cy="8" r="6" stroke="currentColor"/><path d="M8 4.5V8L10.5 9.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#
+    )
+
+    /// A calendar page (`rune_kit::glyphs::CALENDAR`). Not a `Glyphs` slot.
+    public static let calendar = SVGIcon(
+        viewBox: 16,
+        paths: [
+            "M3.5 3.5H12.5A1.5 1.5 0 0 1 14 5V12.5A1.5 1.5 0 0 1 12.5 14H3.5A1.5 1.5 0 0 1 2 12.5V5A1.5 1.5 0 0 1 3.5 3.5Z",
+            "M2 6.5H14M5.5 2V4.5M10.5 2V4.5",
+        ],
+        strokeWidth: 1.0,
+        body: #"<rect x="2" y="3.5" width="12" height="10.5" rx="1.5" stroke="currentColor"/><path d="M2 6.5H14M5.5 2V4.5M10.5 2V4.5" stroke="currentColor" stroke-linecap="round"/>"#
+    )
+
+    /// A left-pointing chevron (`rune_kit::glyphs::CHEVRON_LEFT`). Not a `Glyphs` slot.
+    public static let chevronLeft = SVGIcon(
+        viewBox: 16,
+        paths: ["M9.5 5L6.5 8L9.5 11"],
+        strokeWidth: 1.0,
+        body: #"<path d="M9.5 5L6.5 8L9.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#
+    )
+
+    /// A right-pointing chevron (`rune_kit::glyphs::CHEVRON_RIGHT`). Not a `Glyphs` slot.
+    /// Named `chevronRightThin` because `KitIcons.chevronRight` is an older Swift-only 1.8-stroke glyph.
+    public static let chevronRightThin = SVGIcon(
+        viewBox: 16,
+        paths: ["M6.5 5L9.5 8L6.5 11"],
+        strokeWidth: 1.0,
+        body: #"<path d="M6.5 5L9.5 8L6.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#
+    )
+
+    /// Double left-pointing chevrons, previous year (`rune_kit::glyphs::CHEVRONS_LEFT`). Not a `Glyphs` slot.
+    public static let chevronsLeft = SVGIcon(
+        viewBox: 16,
+        paths: ["M8.5 5L5.5 8L8.5 11M11.5 5L8.5 8L11.5 11"],
+        strokeWidth: 1.0,
+        body: #"<path d="M8.5 5L5.5 8L8.5 11M11.5 5L8.5 8L11.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#
+    )
+
+    /// Double right-pointing chevrons, next year (`rune_kit::glyphs::CHEVRONS_RIGHT`). Not a `Glyphs` slot.
+    public static let chevronsRight = SVGIcon(
+        viewBox: 16,
+        paths: ["M4.5 5L7.5 8L4.5 11M7.5 5L10.5 8L7.5 11"],
+        strokeWidth: 1.0,
+        body: #"<path d="M4.5 5L7.5 8L4.5 11M7.5 5L10.5 8L7.5 11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#
+    )
+
     /// Four corners, for fitting a view to its pane (`rune_kit::glyphs::FIT`).
     public static let fit = SVGIcon(
         viewBox: 16,

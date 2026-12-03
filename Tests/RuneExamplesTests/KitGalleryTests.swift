@@ -14,11 +14,11 @@ struct KitGalleryTests {
             .map(\.path)
     }
 
-    @Test("every_story_builds: all 188 stories render across OpenCode, Neutral, and Palette in light & dark")
+    @Test("every_story_builds: all 190 stories render across OpenCode, Neutral, and Palette in light & dark")
     func everyStoryBuilds() {
-        #expect(galleryStories.count == 188)
+        #expect(galleryStories.count == 190)
         let ids = galleryStories.map(\.id)
-        #expect(Set(ids).count == 188)
+        #expect(Set(ids).count == 190)
 
         let kits: [(neutral: Bool, palette: Bool)] = [
             (false, false),
@@ -225,7 +225,7 @@ struct KitGalleryTests {
         #expect(pos1 > 0)
     }
 
-    @Test("Index virtualizes 188 stories and mounts open overlays without duplicate sibling keys")
+    @Test("Index virtualizes 190 stories and mounts open overlays without duplicate sibling keys")
     func indexVirtualizesAndAvoidsDuplicateKeys() {
         let rt = Runtime(
             state: GalleryState(),

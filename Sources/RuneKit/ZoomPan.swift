@@ -537,13 +537,12 @@ public struct Canvas<State> {
                 return handled
             }
 
-        #if os(macOS)
+        // Magnify on every platform (upstream 9c5896382 dropped the macOS-only gate).
         pane = pane.onMagnify { s, ev, tx in
             var handled = false
             upd(&s) { handled = $0.handleMagnify(ev, tx: &tx) }
             return handled
         }
-        #endif
 
         if let a11yLabel {
             pane = pane.label(a11yLabel)

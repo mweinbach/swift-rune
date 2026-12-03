@@ -694,7 +694,7 @@ struct RuneLuauParityTests {
 
     @Test("propNames, view:Memo key/version validation & rekey, syntax path prefix, and math/bit32/utf8 additions")
     func propNamesViewMemoAndStdlibAdditions() throws {
-        #expect(propNames().count == 97)
+        #expect(propNames().count == 107)
         #expect(propNames().contains("menuTrigger"))
         #expect(propNames().contains("fadeOut"))
         #expect(propNames().contains("onVisibleRows"))

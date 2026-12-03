@@ -40,6 +40,8 @@ public struct TableCol: Sendable {
     public let id: String
     internal let sourceKey: KitSourceKey
     public let title: String
+    /// Accessible-name override set by `label(_:)`; `nil` falls back to `title` (`TableColumn::label`).
+    public private(set) var label: String?
     public var width: TableColumnWidth
     public var min: Float
     public var max: Float
@@ -51,6 +53,7 @@ public struct TableCol: Sendable {
         self.id = id
         self.sourceKey = KitSourceKey(id)
         self.title = title
+        self.label = nil
         self.width = .flex(1.0)
         self.min = 48.0
         self.max = .infinity
@@ -58,6 +61,22 @@ public struct TableCol: Sendable {
         self.sortable = false
         self.resizable = true
     }
+
+    /// Accessible name for this column's header and resize handle, defaulting to `title`
+    /// (`TableColumn::label`, upstream `21eaf61c6`).
+    ///
+    /// Use when the visible header is a symbol or blank (such as `"#"` for a row-number column)
+    /// so assistive technology reads a descriptive name. Blank strings clear the override and
+    /// fall back to `title`.
+    public func label(_ label: String) -> TableCol {
+        var copy = self
+        copy.label = kitNonblank(label)
+        return copy
+    }
+
+    /// The column's accessible name: the override from `label(_:)`, else `title`
+    /// (`TableColumn::accessible_label`).
+    public var accessibleLabel: String { label ?? title }
 
     public func width(_ w: Float) -> TableCol {
         var copy = self
@@ -447,8 +466,14 @@ public struct TableState: Sendable {
         }
     }
 
-    internal mutating func updateViewport(x: Float, height: Float, rowHeight: Float, tx: inout Tx) {
-        columns.setViewportX(x)
+    /// Plain Left/Right sideways scroll for an overflowing `scrollWide` table
+    /// (`TableState::handle_horizontal_key`, upstream `21eaf61c6`).
+    internal func handleHorizontalKey(_ ev: KeyEvent, viewportPath: String, totalWidth: Float, tx: inout Tx) -> Bool {
+        columns.stepHorizontalKey(ev, viewportPath: viewportPath, totalWidth: totalWidth, tx: &tx)
+    }
+
+    internal mutating func updateViewport(x: Float, width: Float, height: Float, rowHeight: Float, tx: inout Tx) {
+        columns.setViewportBounds(x: x, width: width)
         if viewport == height && self.rowHeight == rowHeight {
             tx.liveOnly()
         }
@@ -783,6 +808,17 @@ private enum TableScrollBarMode {
     case styled(KitScrollBarStyle)
 }
 
+private extension TableScrollBarMode {
+    /// The resolved bar style (`TableScrollBar` -> `Option<ScrollBarStyle>` in `TableCore::build`).
+    func barStyle(_ k: Kit) -> KitScrollBarStyle? {
+        switch self {
+        case .none: return nil
+        case .kit: return .fromKit(k)
+        case .styled(let s): return s
+        }
+    }
+}
+
 /// Virtualised data table with sticky header, sortable/resizable/reorderable columns,
 /// frozen/virtual columns, row selection, and keyboard navigation (`rune_kit::table::Table`).
 public struct TableView<State> {
@@ -807,6 +843,7 @@ public struct TableView<State> {
     private var frozenColumnCount: Int = 0
     private var virtualOverscanSpec: (overscan: Float, edge: Float)?
     private var scrollBarMode: TableScrollBarMode = .none
+    private var isSelectableCells: Bool = false
     private var styleOverride: TableStyle?
     private var a11yName: String?
 
@@ -948,17 +985,31 @@ public struct TableView<State> {
         return copy
     }
 
-    /// Opt-in RuneKit scroll bars (`scrollBar` or `scrollBarsXY` when `scrollWide(true)`).
+    /// Draws kit scroll bars on the table's internal viewport using `KitScrollBarStyle.fromKit`
+    /// when `enabled` is true, following the system scroll-bar preference. With `scrollWide(true)`,
+    /// attaches both vertical (offset below the sticky header) and horizontal bars; otherwise
+    /// attaches a vertical bar only. Off by default (`Table::scroll_bar`, upstream `21eaf61c6`).
     public func scrollBar(_ enabled: Bool = true) -> TableView<State> {
         var copy = self
         copy.scrollBarMode = enabled ? .kit : .none
         return copy
     }
 
-    /// Opt-in styled RuneKit scroll bars (`scrollBarStyled` or `scrollBarsXYStyled` when `scrollWide(true)`).
+    /// Draws scroll bars on the table's internal viewport in `style`. With `scrollWide(true)`, the
+    /// vertical bar uses `style` (offset below the sticky header when `topOffset` is 0) and the
+    /// horizontal bar uses `style.horizontal()` (`Table::scroll_bar_styled`).
     public func scrollBarStyled(_ style: KitScrollBarStyle) -> TableView<State> {
         var copy = self
         copy.scrollBarMode = .styled(style)
+        return copy
+    }
+
+    /// Makes `TableCell.text` cells selectable inside one `selectionGroup` (off by default):
+    /// dragging selects part of a cell or across cells and Cmd/Ctrl+C copies it, while plain
+    /// clicks still select rows (`Table::selectable_cells`, upstream `21eaf61c6`).
+    public func selectableCells(_ on: Bool) -> TableView<State> {
+        var copy = self
+        copy.isSelectableCells = on
         return copy
     }
 
@@ -1018,14 +1069,11 @@ public struct TableView<State> {
         let layout = TableRenderLayout(declared: columns, state: st)
         let resolvedWidths = availableWidth.map { st.resolvedColumnWidths(columns: layout.columns, totalWidth: $0) }
 
+        let barStyle = scrollBarMode.barStyle(k)
+        let viewportPath = barStyle != nil ? st.scrollBarViewportSelector : st.viewportSelector
         let viewW: Float
         if isScrollWide {
-            let hasScrollBar: Bool
-            switch scrollBarMode {
-            case .none: hasScrollBar = false
-            case .kit, .styled: hasScrollBar = true
-            }
-            let selector = hasScrollBar ? st.scrollBarViewportSelector : st.viewportSelector
+            let selector = viewportPath
             let measuredW: Float? = if let cx {
                 cx.layoutWith(selector, token: "RuneKit.Table.viewportWidth") { $0[2] }
             } else {
@@ -1069,6 +1117,8 @@ public struct TableView<State> {
             bg: k.c.bgBase,
             zebra: isZebra,
             cursorOutline: isCursorOutline,
+            selectableCells: isSelectableCells,
+            selection: k.selection(),
             focus: k.c.borderFocus,
             hoverMotion: k.motion.hover
         )
@@ -1133,6 +1183,7 @@ public struct TableView<State> {
             .wFull()
             .shrink(0)
             .growth(.default)
+            .selectionGroup(isSelectableCells)
             .virtualRows(
                 count: count,
                 estimatedRowHeight: style.rowHeight,
@@ -1161,7 +1212,12 @@ public struct TableView<State> {
             rootEl = rootEl.activeDescendant(cur)
         }
 
+        let wideScroll: (viewportPath: String, totalWidth: Float)? = isScrollWide ? (viewportPath, plan.totalWidth) : nil
         rootEl = rootEl.onKey { state, ev, tx in
+            if let (vp, totalW) = wideScroll,
+               getFn(state).handleHorizontalKey(ev, viewportPath: vp, totalWidth: totalW, tx: &tx) {
+                return true
+            }
             let n = countFn(state)
             var movedID: String?
             var openRow: Int?
@@ -1195,6 +1251,7 @@ public struct TableView<State> {
 
         let scrollSync = st.scrollSync
         if isScrollWide {
+            let liveX = st.columns.liveX
             let stickyHeader = header.bg(k.c.bgBase).stickyTop(0.0)
             let contentW = max(plan.totalWidth, viewW)
             let content: El<State> = (contentW > 0.0 ? col().key("content").w(contentW) : col().key("content").wFull())
@@ -1212,6 +1269,7 @@ public struct TableView<State> {
                     upd(&state) { st in
                         st.updateViewport(
                             x: rect[0],
+                            width: rect[2],
                             height: max(0.0, rect[3] - style.headerHeight),
                             rowHeight: style.rowHeight,
                             tx: &tx
@@ -1221,6 +1279,7 @@ public struct TableView<State> {
                 .chainScrollOffset { pos in
                     scrollSync.cxScrollY = pos.offset.y
                     scrollSync.pendingTarget = false
+                    liveX.set(offset: pos.offset.x, max: pos.max.x)
                 }
                 .child(content)
 
@@ -1232,15 +1291,12 @@ public struct TableView<State> {
                 }
             }
 
-            switch scrollBarMode {
-            case .none:
-                break
-            case .kit:
-                viewport = viewport.scrollBarsXY(k, viewportKey: viewportKey)
-            case .styled(let sbStyle):
+            if let bar = barStyle {
+                // The vertical track starts below the sticky header unless the app chose an offset.
+                let v = bar.topOffset == 0.0 ? bar.trackOffset(top: style.headerHeight, end: bar.endOffset) : bar
                 viewport = viewport.scrollBarsXYStyled(
-                    vertical: sbStyle,
-                    horizontal: sbStyle.horizontal(),
+                    vertical: v,
+                    horizontal: bar.horizontal(),
                     viewportKey: viewportKey
                 )
             }
@@ -1257,6 +1313,7 @@ public struct TableView<State> {
                     upd(&state) { st in
                         st.updateViewport(
                             x: rect[0],
+                            width: rect[2],
                             height: rect[3],
                             rowHeight: style.rowHeight,
                             tx: &tx
@@ -1269,13 +1326,8 @@ public struct TableView<State> {
                 }
                 .child(rowsCol)
 
-            switch scrollBarMode {
-            case .none:
-                break
-            case .kit:
-                viewport = viewport.scrollBar(k, viewportKey: viewportKey)
-            case .styled(let sbStyle):
-                viewport = viewport.scrollBarStyled(sbStyle, viewportKey: viewportKey)
+            if let bar = barStyle {
+                viewport = viewport.scrollBarStyled(bar, viewportKey: viewportKey)
             }
 
             return rootEl.child(header).child(viewport)

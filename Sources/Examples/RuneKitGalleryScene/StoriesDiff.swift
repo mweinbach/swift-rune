@@ -329,6 +329,9 @@ public func galleryScrollBarsDiff() -> DiffState {
     ])
 }
 
+/// `DiffView.scrollBar(true)` and `DiffView.scrollBarStyled` with both axes overflowing in
+/// unwrapped unified or split mode, switching to vertical-only when wrapped (upstream 3be7f0191;
+/// the split-mode horizontal bar itself comes from kit-5's DiffView port).
 public func diffScrollBars(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryState>]) -> El<GalleryState> {
     let c = k.c
     let enabled = !s.is("diff-sb-off")
@@ -389,8 +392,10 @@ public func diffScrollBars(_ s: GalleryState, _ k: Kit, _: inout [El<GalleryStat
     let hint: String
     if !enabled {
         hint = "Scroll bars disabled (default DiffView)"
-    } else if wrap || split {
-        hint = "Wrapped / split mode: vertical scroll bar only, below the 44 pt sticky file header"
+    } else if wrap {
+        hint = "Wrapped mode: vertical scroll bar only, below the 44 pt sticky file header"
+    } else if split {
+        hint = "Unwrapped split mode: vertical and synchronized horizontal scroll bars with a clear bottom-right corner"
     } else {
         hint = "Unwrapped unified mode: vertical and horizontal scroll bars with a clear bottom-right corner"
     }

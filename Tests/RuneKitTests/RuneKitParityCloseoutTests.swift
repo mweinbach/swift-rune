@@ -426,7 +426,8 @@ struct RuneKitParityCloseoutTests {
         """
         let file = try #require(FileDiff.parse(patch).first)
         let kit = Kit.neutral(dark: true)
-        let rt = Runtime(state: Host(diff: DiffState(diff: file, mode: .split)), viewport: Vec2(420, 320), pixelScale: 1) { state, cx in
+        // Split honours `wrap` since upstream 3be7f0191; this case checks wrapped split rows.
+        let rt = Runtime(state: Host(diff: DiffState(diff: file, mode: .split, wrap: true)), viewport: Vec2(420, 320), pixelScale: 1) { state, cx in
             DiffView(key: "d", kit: kit, state: \Host.diff)
                 .onComment { s, range, _ in s.commented.append(range) }
                 .build(state: state, cx: cx)

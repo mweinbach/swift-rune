@@ -127,6 +127,76 @@ internal enum LuauUIValues {
         return (x, y)
     }
 
+    /// Parses a `weight` prop (`"regular"`, `"medium"`, `"semibold"`, `"bold"`, or a positive
+    /// number) against the script's four theme weights (`values.rs::weight`, upstream 89c85b2aa).
+    static func weight(_ weights: [Float], _ v: LuauUIBridge.PropValue) throws -> Float {
+        switch v {
+        case .str("regular"): return weights[0]
+        case .str("medium"): return weights[1]
+        case .str("semibold"): return weights[2]
+        case .str("bold"): return weights[3]
+        case .num(let n) where n.isFinite && n > 0.0: return Float(n)
+        case let other:
+            throw LuauRuntimeError(value: .string("weight must be regular, medium, semibold, bold or a positive number, got \(other.typeName)"))
+        }
+    }
+
+    /// Parses `textAlign` (`"start"`, `"center"`, `"end"`) (`values.rs::text_align`).
+    static func textAlign(_ v: LuauUIBridge.PropValue) throws -> TextAlign {
+        switch v {
+        case .str("start"): return .leading
+        case .str("center"): return .center
+        case .str("end"): return .trailing
+        case let other:
+            throw LuauRuntimeError(value: .string("textAlign must be start, center or end, got \(other.typeName)"))
+        }
+    }
+
+    /// Parses `helpSide` (`"top"`, `"left"`, `"right"`); anything else keeps the default side
+    /// (`values.rs::help_side`).
+    static func helpSide(_ v: LuauUIBridge.PropValue) -> Side? {
+        switch v {
+        case .str("top"): return .top
+        case .str("left"): return .left
+        case .str("right"): return .right
+        default: return nil
+        }
+    }
+
+    /// Maps an HTML `dir` value to `Rune.Direction` (`values.rs::dir`).
+    static func dir(_ s: String) -> Direction? {
+        switch s {
+        case "ltr": return .ltr
+        case "rtl": return .rtl
+        case "auto": return .auto
+        default: return nil
+        }
+    }
+
+    /// Applies `align` (`"start"`, `"center"`, `"end"`, `"stretch"`) (`values.rs::apply_align`).
+    static func applyAlign<State>(_ el: El<State>, _ v: LuauUIBridge.PropValue) throws -> El<State> {
+        switch v {
+        case .str("start"): return el.itemsStart()
+        case .str("center"): return el.itemsCenter()
+        case .str("end"): return el.itemsEnd()
+        case .str("stretch"): return el.itemsStretch()
+        case let other:
+            throw LuauRuntimeError(value: .string("align must be start, center, end or stretch, got \(other.typeName)"))
+        }
+    }
+
+    /// Applies `justify` (`"start"`, `"center"`, `"end"`, `"between"`) (`values.rs::apply_justify`).
+    static func applyJustify<State>(_ el: El<State>, _ v: LuauUIBridge.PropValue) throws -> El<State> {
+        switch v {
+        case .str("start"): return el.justifyStart()
+        case .str("center"): return el.justifyCenter()
+        case .str("end"): return el.justifyEnd()
+        case .str("between"): return el.justifyBetween()
+        case let other:
+            throw LuauRuntimeError(value: .string("justify must be start, center, end or between, got \(other.typeName)"))
+        }
+    }
+
     /// Maps a WAI-ARIA role name to the canonical static role string `El.role(_:)` expects.
     static func role(_ s: String) -> String? {
         switch s {
