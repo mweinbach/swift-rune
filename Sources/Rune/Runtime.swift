@@ -9895,6 +9895,8 @@ public final class Runtime<State> {
                                             fill: c4,
                                             clip: devClip
                                         ))
+                                    case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                                        _ = ShapeGradientPaint.pushReference(op, at: { p in SIMD2<Float>((baseX + p.x * scaleVec.x) * pxScale, (rowY + p.y * scaleVec.y) * pxScale) }, opacity: localAlpha, srgb: srgbBlend, clip: devClip, primitives: &primitives)
                                     case let .tris(points, colors):
                                         let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
                                         for t in 0..<masks.count {
@@ -12243,6 +12245,8 @@ public final class Runtime<State> {
                         fill: c4,
                         clip: devClip
                     ))
+                case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                    _ = ShapeGradientPaint.pushReference(op, at: transformPoint, opacity: localAlpha, srgb: srgbBlend, clip: devClip, primitives: &primitives)
                 case let .tris(points, colors):
                     let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
                     for t in 0..<masks.count {
