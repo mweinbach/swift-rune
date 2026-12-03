@@ -69,6 +69,9 @@ struct RuneLinuxOverlay {
     struct wl_proxy *idle_inhibitor;
     uint32_t idle_manager_name;
     int idle_inhibit_requested;
+    /* Layer-shell layer (`WaylandLayer`, `ae992b12f`) and outside-press catcher (`1c21eea40`). */
+    int layer_value;
+    GtkWidget *outside;
 };
 
 /* Minimal zwp_idle_inhibit_manager_v1 / zwp_idle_inhibitor_v1 protocol metadata
@@ -257,6 +260,8 @@ static gboolean input_event(GtkWidget *widget, GdkEvent *e, gpointer data) {
             s->touch = NULL;
             ev.kind = e->type == GDK_TOUCH_END ? RuneOverlayButton : RuneOverlayLost;
             ev.code = 1;
+            /* wl_touch.cancel ends the drag cancelled, never as a click (`b67f62711`). */
+            ev.active = e->type == GDK_TOUCH_CANCEL;
             send_event(s, ev);
             send_event(s, (RuneOverlayEvent){.kind = RuneOverlayLeave});
             return TRUE;
@@ -285,6 +290,10 @@ static gboolean input_event(GtkWidget *widget, GdkEvent *e, gpointer data) {
                 }
                 if (ev.active) ev.modifiers |= bit; else ev.modifiers &= ~bit;
             }
+            break;
+        case GDK_TOUCHPAD_PINCH: /* GDK binds zwp_pointer_gestures_v1 on Wayland (`9c5896382`). */
+            ev.kind = RuneOverlayPinch; ev.code = e->touchpad_pinch.phase;
+            ev.dx = e->touchpad_pinch.scale; ev.dy = e->touchpad_pinch.angle_delta * 180.0 / G_PI;
             break;
         case GDK_CONFIGURE: send_event(s, (RuneOverlayEvent){.kind = RuneOverlayGeometry}); return FALSE;
         case GDK_FOCUS_CHANGE: ev.kind = RuneOverlayFocus; ev.active = e->focus_change.in; break;
@@ -433,6 +442,7 @@ RuneLinuxOverlay *rune_overlay_new(const char *name, int allow_xwayland, void *c
     RuneLinuxOverlay *s = g_new0(RuneLinuxOverlay, 1);
     s->context = context; s->dispatch = dispatch; s->display = display; s->backend = backend;
     s->level = 25;
+    s->layer_value = 3;
     if (backend == RuneOverlayXWayland && s->display == owned_xdisplay) ++fallback_users;
     s->window = gtk_window_new(backend == RuneOverlayLayer ? GTK_WINDOW_TOPLEVEL : GTK_WINDOW_POPUP);
     GtkWindow *window = GTK_WINDOW(s->window);
@@ -463,7 +473,8 @@ RuneLinuxOverlay *rune_overlay_new(const char *name, int allow_xwayland, void *c
     g_object_unref(css);
     gtk_widget_add_events(s->window, GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
         GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK |
-        GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK | GDK_FOCUS_CHANGE_MASK | GDK_TOUCH_MASK);
+        GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK | GDK_FOCUS_CHANGE_MASK | GDK_TOUCH_MASK |
+        GDK_TOUCHPAD_GESTURE_MASK);
     g_signal_connect(s->window, "event", G_CALLBACK(input_event), s);
     g_signal_connect(s->area, "render", G_CALLBACK(draw), s);
     g_signal_connect(s->area, "unrealize", G_CALLBACK(unrealize), s);
@@ -579,6 +590,158 @@ void rune_overlay_place(RuneLinuxOverlay *s, RuneOverlayRect r, int full, int fo
     gtk_widget_set_size_request(s->area, s->backend == RuneOverlayLayer && full ? 1 : r.width,
        s->backend == RuneOverlayLayer && full ? 1 : r.height);
     gtk_window_resize(GTK_WINDOW(s->window), r.width, r.height);
+}
+/* Applies resolved zwlr_layer_surface_v1 geometry: layer (v2+ updates in place through
+ * gtk-layer-shell), exclusive zone, anchors, margins, and size with 0 on compositor-stretched
+ * axes (`compute_with`, `68ec9b5e6`, `ae992b12f`). */
+void rune_overlay_place_layer(RuneLinuxOverlay *s, const RuneOverlayLayerGeometry *g) {
+    if (!g || s->backend != RuneOverlayLayer) return;
+    GtkWindow *w = GTK_WINDOW(s->window);
+    if (g->layer != s->layer_value) {
+        s->layer_value = g->layer;
+        layer.set_layer(w, g->layer);
+        if (s->outside) layer.set_layer(GTK_WINDOW(s->outside), g->layer);
+    }
+    layer.set_zone(w, g->zone);
+    /* GTK_LAYER_SHELL_EDGE_{LEFT,RIGHT,TOP,BOTTOM} are 0,1,2,3. */
+    const int margins[4] = { g->left, g->right, g->top, g->bottom };
+    for (int i = 0; i < 4; ++i) {
+        layer.set_anchor(w, i, (g->anchor >> i) & 1);
+        layer.set_margin(w, i, margins[i]);
+    }
+    int width = g->width > 0 ? g->width : 1, height = g->height > 0 ? g->height : 1;
+    gtk_widget_set_size_request(s->area, width, height);
+    gtk_window_resize(w, width, height);
+}
+int rune_overlay_monitor_count(RuneLinuxOverlay *s) { return gdk_display_get_n_monitors(s->display); }
+int rune_overlay_monitor_index(RuneLinuxOverlay *s) {
+    int count = gdk_display_get_n_monitors(s->display);
+    for (int i = 0; s->monitor && i < count; i++)
+        if (gdk_display_get_monitor(s->display, i) == s->monitor) return i;
+    return -1;
+}
+int rune_overlay_pointer_local(RuneLinuxOverlay *s, double *x, double *y) {
+    if (s->backend == RuneOverlayLayer || !s->monitor) return 0;
+    GdkSeat *seat = gdk_display_get_default_seat(s->display);
+    GdkDevice *mouse = seat ? gdk_seat_get_pointer(seat) : NULL;
+    if (!mouse) return 0;
+    int px, py;
+    gdk_device_get_position(mouse, NULL, &px, &py);
+    GdkRectangle m = {0};
+    gdk_monitor_get_geometry(s->monitor, &m);
+    if (px < m.x || py < m.y || px >= m.x + m.width || py >= m.y + m.height) return 0;
+    *x = px - m.x; *y = py - m.y;
+    return 1;
+}
+/* Outside-press catcher: a transparent, bufferless-content gtk-layer-shell window on the
+ * overlay's layer anchored to all edges with exclusive zone -1 and no keyboard, whose input
+ * region is the output minus the caller's holes (`platform/layer_shell/outside.rs`). */
+int rune_overlay_supports_outside(RuneLinuxOverlay *s) { return s && s->backend == RuneOverlayLayer; }
+static gboolean outside_draw(GtkWidget *widget, cairo_t *cr, gpointer data) {
+    (void)widget; (void)data;
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    return TRUE;
+}
+static gboolean outside_event(GtkWidget *widget, GdkEvent *e, gpointer data) {
+    (void)widget;
+    RuneLinuxOverlay *s = data;
+    RuneOverlayEvent ev = {0};
+    gdk_event_get_coords(e, &ev.x, &ev.y);
+    switch (e->type) {
+        case GDK_ENTER_NOTIFY: ev.kind = RuneOverlayOutsideMotion; ev.active = 1; break;
+        case GDK_MOTION_NOTIFY: ev.kind = RuneOverlayOutsideMotion; break;
+        case GDK_LEAVE_NOTIFY: ev.kind = RuneOverlayOutsideLeave; break;
+        case GDK_BUTTON_PRESS: case GDK_BUTTON_RELEASE:
+            if (e->button.button >= 4 && e->button.button <= 7) return FALSE;
+            ev.kind = RuneOverlayOutsideButton; ev.code = e->button.button;
+            ev.active = e->type == GDK_BUTTON_PRESS;
+            break;
+        case GDK_TOUCH_BEGIN: case GDK_TOUCH_UPDATE: case GDK_TOUCH_END: case GDK_TOUCH_CANCEL:
+            ev.kind = RuneOverlayOutsideTouch;
+            ev.code = (int)(gintptr)e->touch.sequence;
+            ev.active = e->type == GDK_TOUCH_BEGIN ? 1 : e->type == GDK_TOUCH_UPDATE ? 2 :
+                        e->type == GDK_TOUCH_END ? 0 : -1;
+            break;
+        case GDK_CONFIGURE:
+            ev.kind = RuneOverlayOutsideConfigure;
+            ev.width = e->configure.width; ev.height = e->configure.height;
+            break;
+        case GDK_DELETE: ev.kind = RuneOverlayOutsideClosed; break;
+        default: return FALSE;
+    }
+    send_event(s, ev);
+    return e->type != GDK_CONFIGURE;
+}
+int rune_overlay_outside_create(RuneLinuxOverlay *s, const char *name_space, int monitor_index) {
+    if (!rune_overlay_supports_outside(s) || s->closing) return 0;
+    if (s->outside) return 1;
+    GtkWidget *widget = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWindow *w = GTK_WINDOW(widget);
+    GdkScreen *screen = gdk_display_get_default_screen(s->display);
+    gtk_window_set_screen(w, screen);
+    GdkVisual *rgba = gdk_screen_get_rgba_visual(screen);
+    if (rgba) gtk_widget_set_visual(widget, rgba);
+    gtk_window_set_decorated(w, FALSE);
+    gtk_window_set_accept_focus(w, FALSE);
+    gtk_window_set_focus_on_map(w, FALSE);
+    gtk_widget_set_app_paintable(widget, TRUE);
+    layer.init(w);
+    layer.set_namespace(w, name_space ? name_space : "rune-outside");
+    layer.set_layer(w, s->layer_value);
+    for (int i = 0; i < 4; ++i) { layer.set_anchor(w, i, TRUE); layer.set_margin(w, i, 0); }
+    layer.set_zone(w, -1);
+    layer.set_keyboard(w, 0);
+    GdkMonitor *m = monitor_index >= 0 && monitor_index < gdk_display_get_n_monitors(s->display)
+        ? gdk_display_get_monitor(s->display, monitor_index) : s->monitor;
+    if (m) layer.set_monitor(w, m);
+    gtk_widget_add_events(widget, GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
+        GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_TOUCH_MASK | GDK_STRUCTURE_MASK);
+    g_signal_connect(widget, "draw", G_CALLBACK(outside_draw), s);
+    g_signal_connect(widget, "event", G_CALLBACK(outside_event), s);
+    gtk_widget_realize(widget);
+    /* Empty input region until the first configure maps the catcher. */
+    cairo_region_t *empty = cairo_region_create();
+    gtk_widget_input_shape_combine_region(widget, empty);
+    cairo_region_destroy(empty);
+    s->outside = widget;
+    gtk_widget_show(widget);
+    return 1;
+}
+int rune_overlay_outside_map(RuneLinuxOverlay *s, const RuneOverlayRect *rects, int count) {
+    if (!s->outside) return 0;
+    cairo_region_t *region = cairo_region_create();
+    for (int i = 0; i < count; i++) {
+        cairo_rectangle_int_t r = {rects[i].x, rects[i].y, rects[i].width, rects[i].height};
+        cairo_region_union_rectangle(region, &r);
+    }
+    gtk_widget_input_shape_combine_region(s->outside, region);
+    cairo_region_destroy(region);
+    /* Commit the catcher's input region alone without waiting for a repaint. */
+    GdkWindow *w = gtk_widget_get_window(s->outside);
+    struct wl_surface *surface = w ? gdk_wayland_window_get_wl_surface(w) : NULL;
+    if (surface) {
+        struct wl_compositor *compositor = gdk_wayland_display_get_wl_compositor(s->display);
+        struct wl_region *input = compositor ? wl_compositor_create_region(compositor) : NULL;
+        if (input) {
+            for (int i = 0; i < count; ++i) wl_region_add(input, rects[i].x, rects[i].y, rects[i].width, rects[i].height);
+            wl_surface_set_input_region(surface, input);
+            wl_region_destroy(input);
+            wl_surface_commit(surface);
+        }
+    }
+    gtk_widget_queue_draw(s->outside);
+    gdk_display_flush(s->display);
+    return 1;
+}
+void rune_overlay_outside_destroy(RuneLinuxOverlay *s) {
+    if (!s || !s->outside) return;
+    GtkWidget *widget = s->outside;
+    s->outside = NULL;
+    g_signal_handlers_disconnect_by_data(widget, s);
+    gtk_widget_destroy(widget);
+    gdk_display_flush(s->display);
 }
 void rune_overlay_input(RuneLinuxOverlay *s, int all, const RuneOverlayRect *rects, int count) {
     cairo_region_t *region = all ? NULL : cairo_region_create();
@@ -719,6 +882,7 @@ void rune_overlay_free(RuneLinuxOverlay *s) {
     g_signal_handler_disconnect(s->display, s->monitors_signal);
     g_signal_handler_disconnect(s->display, s->removed_signal);
     idle_teardown(s);
+    rune_overlay_outside_destroy(s);
     gtk_widget_destroy(s->window);
     gdk_display_flush(s->display);
     if (s->backend == RuneOverlayXWayland && s->display == owned_xdisplay && --fallback_users == 0) {

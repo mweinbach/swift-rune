@@ -61,6 +61,10 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
     private var lastCursor: Cursor?
     private var lastPoint = Vec2.zero
     private var modifiers = Mods.none
+    /// Touchpad pinch/rotate gesture state (`layer_shell_machine/pinch.rs`, `9c5896382`).
+    private var pinch = LayerShellPinch.State.idle
+    /// Layer-shell bars/docks, `.atPointer`, pointer tracking and outside catcher (`68ec9b5e6`, `ae992b12f`, `1c21eea40`).
+    private let layerState = LinuxLayerShellPlacementState()
 
     init(handle: OverlayHandle<State>) throws { self.handle = handle }
 
@@ -77,6 +81,7 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
         lost = false
         LinuxOverlayPump.retain()
         backend = rune_overlay_backend(window)
+        layerState.catcher = LayerShellOutsideCatcher()
         if warmGPU {
             do { try makeRenderer() } catch { close(); throw error }
         }
@@ -87,11 +92,18 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
         configure()
         let xid = rune_overlay_xid(window)
         let name = backend == RuneOverlayLayer ? "Wayland layer-shell" : backend == RuneOverlayXWayland ? "XWayland" : "X11"
-        handle.desktopCreated(windowNumber: xid == 0 ? nil : xid, capabilities: OverlayCapabilities(
+        handle.desktopCreated(windowNumber: xid == 0 ? nil : xid, capabilities: capabilities(options, window: window),
+                              description: "\(name) OpenGL overlay" + (renderer.map { " (\($0.adapter.device))" } ?? ""))
+    }
+
+    private func capabilities(_ options: OverlayOptions, window: OpaquePointer) -> OverlayCapabilities {
+        var caps = OverlayCapabilities(
             captureExclusion: .unsupported,
             nonactivatingKeys: OverlayKeys.keysSupport(options.keyPolicy, focuser: rune_overlay_has_keys(window) != 0),
             globalPointer: backend == RuneOverlayX11 ? .supported : .unsupported
-        ), description: "\(name) OpenGL overlay" + (renderer.map { " (\($0.adapter.device))" } ?? ""))
+        )
+        caps.outside = options.outsideNamespace != nil && rune_overlay_supports_outside(window) != 0 ? .supported : .unsupported
+        return caps
     }
 
     private func allowsXWayland(_ options: OverlayOptions) -> Bool {
@@ -147,6 +159,7 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
             accessibility?.setVisible(false)
             applyInput(handle.desktopConfiguration().options)
             rune_overlay_show(window, 0, duration)
+            layerState.reconcile(window: window, options: handle.desktopConfiguration().options, shown: false, closing: false)
             schedule(nil)
         case .configure, .refollow:
             configure()
@@ -191,20 +204,44 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
             }
         }
         var monitor = RuneOverlayRect()
+        let layerBackend = backend == RuneOverlayLayer
+        if underPointer, layerBackend, let tracked = LinuxLayerShellPlacementState.underPointerIndex(window: window) {
+            index = tracked
+        }
         rune_overlay_monitor(window, index, underPointer ? 1 : 0, name, &monitor)
+        layerState.monitorIndex = rune_overlay_monitor_index(window)
         let target = options.legacyPlacement
-        let r = OverlayGeometry.localRect(at: placement, placement: target, area: Vec2(Float(monitor.width), Float(monitor.height)))
+        let area = Vec2(Float(monitor.width), Float(monitor.height))
+        let pointer: (Float, Float)?
+        if case .atPointer = target { pointer = layerState.pointer(window: window, layerBackend: layerBackend) } else { pointer = nil }
+        let r = OverlayGeometry.localRectWithPointer(at: placement, placement: target, area: area, pointer: pointer)
         let rect = RuneOverlayRect(x: coordinate(r[0].rounded()), y: coordinate(r[1].rounded()),
                                   width: max(1, coordinate(r[2].rounded(.up))), height: max(1, coordinate(r[3].rounded(.up))))
         logicalSize = Vec2(Float(rect.width), Float(rect.height))
         rune_overlay_level(window, Int32(options.level.rawValue))
         rune_overlay_place(window, rect, target == .fullDisplay ? 1 : 0, underPointer && options.followPointer ? 1 : 0)
+        if layerBackend {
+            // zwlr_layer_surface_v1 layer, exclusive zone, anchors, margins and 0-sized stretched
+            // axes (`layer_shell_machine::placement::compute_with`).
+            let g = LayerShellPlacement.computeWith(at: placement, placement: target, layer: options.waylandLayer,
+                                                    outputArea: (area.x, area.y), pointerAnchor: pointer)
+            var geometry = RuneOverlayLayerGeometry(
+                layer: options.waylandLayer.layer.rawValue, zone: g.exclusiveZone, anchor: g.anchor.gtkMask,
+                top: g.margins.top, right: g.margins.right, bottom: g.margins.bottom, left: g.margins.left,
+                width: Int32(clamping: g.width), height: Int32(clamping: g.height))
+            rune_overlay_place_layer(window, &geometry)
+            layerState.layerOrigin = g.origin
+            let stretched = options.compositorSizedAxes(edge: placement.edge)
+            if stretched.any, target != .fullDisplay {
+                let base = WaylandLayerSizing.stretchedBaseSize(
+                    stretched: stretched, canvasSize: (logicalSize.x, logicalSize.y), liveSize: nil,
+                    area: (area.x, area.y), inset: WaylandLayerSizing.insetForPlacement(at: placement, placement: target))
+                logicalSize = Vec2(base.0, base.1)
+            }
+        }
         applyInput(options)
-        handle.desktopCapabilities(OverlayCapabilities(
-            captureExclusion: .unsupported,
-            nonactivatingKeys: OverlayKeys.keysSupport(options.keyPolicy, focuser: rune_overlay_has_keys(window) != 0),
-            globalPointer: backend == RuneOverlayX11 ? .supported : .unsupported
-        ))
+        handle.desktopCapabilities(capabilities(options, window: window))
+        layerState.reconcile(window: window, options: options, shown: handle.desktopPresence().isShown, closing: false)
     }
 
     private func syncOrigin() {
@@ -295,10 +332,23 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
         case RuneOverlayMonitor: configure()
         case RuneOverlayGeometry: syncOrigin()
         case RuneOverlayFocus:
+            WaylandPointerTrackers.recordFocus(
+                display: LinuxLayerShellPlacementState.displayKey,
+                owner: WaylandFocusOwner(UInt64(UInt(bitPattern: ObjectIdentifier(self).hashValue))),
+                focused: event.active != 0,
+                outputId: layerState.monitorIndex >= 0 ? UInt32(layerState.monitorIndex) : nil)
             handle.withLockedRuntime { $0.dispatchFocus(event.active != 0, at: time) }
             handle.deliverFocus(event.active != 0)
             if event.active == 0 { modifiers = .none }
             rune_overlay_redraw(window)
+        case RuneOverlayOutsideConfigure, RuneOverlayOutsideClosed, RuneOverlayOutsideMotion,
+             RuneOverlayOutsideLeave, RuneOverlayOutsideButton, RuneOverlayOutsideTouch:
+            // Outside-press catcher (`OverlayCore::deliver_outside_press`).
+            var delivered = false
+            for button in layerState.receive(event, window: window) {
+                delivered = handle.deliverOutsidePress(button) || delivered
+            }
+            if delivered { _ = answerShellRequests(handle, at: time); rune_overlay_redraw(window) }
         default: return input(event, handle: handle, window: window, at: time)
         }
         return true
@@ -313,9 +363,21 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
             switch event.kind {
             case RuneOverlayMotion:
                 lastPoint = windowPoint
+                if backend == RuneOverlayLayer { layerState.notePointer(windowPoint) }
                 return runtime.overlayObservePointer(at: point, mods: mods, at: time)
-            case RuneOverlayLeave: runtime.pointerExit(at: time)
-            case RuneOverlayLost: runtime.pointerReleaseLost(at: runtime.inputPoint(fromWindow: lastPoint), at: time)
+            case RuneOverlayLeave:
+                // Upstream resets an in-flight pinch when the pointer leaves the surface.
+                _ = LayerShellPinch.dispatch(LayerShellPinch.step(state: &pinch, event: .reset),
+                                             to: runtime, at: runtime.pointerPosition, now: time)
+                runtime.pointerExit(at: time)
+            case RuneOverlayLost:
+                // `active` marks wl_touch.cancel: end the drag cancelled, never click (`b67f62711`).
+                if event.active != 0 { runtime.cancelPointer(at: time) }
+                else { runtime.pointerReleaseLost(at: runtime.inputPoint(fromWindow: lastPoint), at: time) }
+            case RuneOverlayPinch:
+                let ev = LayerShellPinch.gdkEvent(phase: event.code, scale: event.dx, angleDeltaDegrees: event.dy)
+                return LayerShellPinch.dispatch(LayerShellPinch.step(state: &pinch, event: ev),
+                                                to: runtime, at: runtime.pointerPosition, now: time)
             case RuneOverlayWheel:
                 // GDK positive Y scrolls the viewport down. Rune takes content motion.
                 let x = -Float(event.dx), y = -Float(event.dy)
@@ -453,6 +515,8 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
         guard let window else { return }
         if let handle { _ = answerShellRequests(handle, at: now) }
         releaseRenderer(window)
+        layerState.reconcile(window: window, options: handle?.desktopConfiguration().options ?? OverlayOptions(),
+                             shown: false, closing: true)
         accessibility = nil
         self.window = nil
         rune_overlay_free(window)

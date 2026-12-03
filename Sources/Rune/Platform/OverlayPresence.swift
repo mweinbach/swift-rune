@@ -367,6 +367,20 @@ public enum OverlayPresence: Equatable, Sendable {
         }
         return effects
     }
+
+    /// Whether a hidden overlay has already given back its GPU surface: it defers GPU release
+    /// (`release != .keep`) and no release deadline remains pending (`presence.rs::gpu_released`,
+    /// `72250ec39`).
+    public func gpuReleased(_ release: OverlayGpuRelease) -> Bool {
+        release != .keep && self == .hidden(releaseAt: nil)
+    }
+
+    /// Whether the hidden overlay's glyph masks (atlas pages, glyph cache, text quads) should be
+    /// dropped with its GPU surface; a prewarmed overlay keeps them so it shows at once
+    /// (`lifetime.rs::masks_released`, `72250ec39`).
+    public func masksReleased(_ release: OverlayGpuRelease, prewarm: Bool) -> Bool {
+        !prewarm && gpuReleased(release)
+    }
 }
 
 // MARK: - Overlay Options, Capabilities, Availability & Geometry (`overlay/options.rs`, `overlay.rs`)
@@ -413,6 +427,8 @@ public struct OverlayCapabilities: Sendable, Equatable {
     public var captureExclusion: OverlaySupport
     public var nonactivatingKeys: OverlaySupport
     public var globalPointer: OverlaySupport
+    /// Wayland layer-shell outside-press catcher support (`OverlayCapabilities::outside`, `1c21eea40`).
+    public var outside: OverlaySupport = .unsupported
 
     public init(
         captureExclusion: OverlaySupport = .unknown,
@@ -512,6 +528,11 @@ public enum OverlayGeometry {
             return [0, 0, area.x, area.y]
         case let .rect(rect):
             return [rect.x, rect.y, max(rect.width, 1), max(rect.height, 1)]
+        case let .atPointer(offset):
+            // No pointer known here: centers (`local_rect` -> `local_rect_with_pointer(.., None)`, `68ec9b5e6`).
+            let (w, h) = (max(at.size.x, 1), max(at.size.y, 1))
+            let (x, y) = clampAtPointer(size: (w, h), offset: offset, pointer: nil, area: (area.x, area.y))
+            return [x, y, w, h]
         case let .edge(e, m):
             edge = e
             margin = m
@@ -531,23 +552,20 @@ public enum OverlayGeometry {
 
         let w = max(at.size.x, 1)
         let h = max(at.size.y, 1)
-        let x: Float
-        switch align {
-        case .start:
-            x = inset
-        case .center:
-            x = (area.x - w) / 2
-        case .end:
-            x = area.x - w - inset
+        // Top/bottom align along x; left/right align along y (`ae992b12f`).
+        func along(_ span: Float, _ size: Float) -> Float {
+            switch align {
+            case .start: return inset
+            case .center: return (span - size) / 2
+            case .end: return span - size - inset
+            }
         }
-        let y: Float
         switch edge {
-        case .top:
-            y = margin
-        case .bottom:
-            y = area.y - h - margin
+        case .top: return [along(area.x, w), margin, w, h]
+        case .bottom: return [along(area.x, w), area.y - h - margin, w, h]
+        case .left: return [margin, along(area.y, h), w, h]
+        case .right: return [area.x - w - margin, along(area.y, h), w, h]
         }
-        return [x, y, w, h]
     }
 
     /// Point-in-bounds check against `[left, top, right, bottom]` (`options::contains`).
@@ -1229,7 +1247,7 @@ public enum OverlaySizing {
         switch placement {
         case .fullDisplay, .rect:
             return displaySize
-        case .edge, .edgeAligned, nil:
+        case .edge, .edgeAligned, .atPointer, nil:
             return workAreaSize ?? displaySize
         }
     }
@@ -1271,7 +1289,12 @@ public enum WaylandOverlayResize: Equatable, Sendable {
             if cw == curW && ch == curH { return [] }
             self = .pendingConfigure(width: cw, height: ch)
             return [.commitAndHold(width: cw, height: ch)]
-        case (_, .configured(let w, let h)):
+        case (.pendingConfigure(let tw, let th), .configured(let w, let h)):
+            // A `configure(0, 0)` axis means "client decides": resolve it to the pending target
+            // so the swapchain rescales to what was asked for (`c4b6020e0`).
+            self = .ready
+            return [.applyConfigured(width: w == 0 ? tw : w, height: h == 0 ? th : h)]
+        case (.ready, .configured(let w, let h)):
             self = .ready
             return [.applyConfigured(width: w, height: h)]
         }

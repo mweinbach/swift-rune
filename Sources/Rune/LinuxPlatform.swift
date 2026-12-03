@@ -86,6 +86,8 @@ public enum LayerShellTouchEffect: Sendable, Equatable {
     case press
     case release
     case leave
+    /// Ends the active press or drag as cancelled without a release or drop (`b67f62711`).
+    case cancel
 }
 
 public enum LayerShellTouchMachine {
@@ -99,9 +101,11 @@ public enum LayerShellTouchMachine {
         case (.down(let id), .up(let lifted)) where id == lifted:
             state = .up
             return [.release, .leave]
+        // Cancel ends the active press or drag as cancelled without delivering a click or drop
+        // (`wl_touch.cancel`, upstream `b67f62711`); the host maps it to `Runtime.cancelPointer`.
         case (.down, .cancel):
             state = .up
-            return [.leave, .release]
+            return [.cancel]
         case (_, .gone):
             state = .up
             return []
