@@ -183,7 +183,9 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         }
         if (control.localName === 'button') control.disabled = states.has('disabled');
         if (role === 'text') {
-            if (!record.inlineFlow && (!page || node.documentText == null) && record.text.data !== (node.name ?? '')) record.text.data = node.name ?? '';
+            const name = Array.isArray(node.runs) ? '' : node.name ?? '';
+            if (!record.inlineFlow && (!page || node.documentText == null) && record.text.data !== name) record.text.data = name;
+            applyRuns(record, node);
         } else {
             attribute(control, 'aria-label', node.name);
         }
@@ -289,6 +291,40 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
         }
         record.node = node;
         record.bounds = node.bounds;
+    }
+
+    // `positionedText` lines and inline links sit at their own scaled boxes over the canvas
+    // (upstream 4713dca96); their concatenated text is the exact reading-order source text.
+    function applyRuns(record, node) {
+        const runs = Array.isArray(node.runs) ? node.runs : null;
+        const signature = runs ? JSON.stringify(runs) : '';
+        if (record.runsSignature === signature) return;
+        record.runsSignature = signature;
+        for (const element of record.runElements ?? []) element.remove();
+        record.runElements = [];
+        if (!runs) return;
+        for (const run of runs) {
+            const linked = run.link != null && run.path != null;
+            const element = doc.createElement(linked ? 'a' : 'span');
+            let css = 'white-space:pre;margin:0;padding:0;border:0;';
+            if (Array.isArray(run.rect)) {
+                const [x, y, w, h] = run.rect;
+                css += `position:absolute;left:${x}px;top:${y}px;width:${Math.max(0, w)}px;height:${Math.max(0, h)}px;` +
+                    `line-height:${Math.max(0, h)}px;overflow:hidden;`;
+            }
+            css += `pointer-events:${(page || automation) && linked ? 'auto' : 'none'};`;
+            element.style.cssText = css;
+            element.textContent = run.text ?? '';
+            if (linked) {
+                const href = safeHref(run.href);
+                if (href) element.setAttribute('href', href);
+                else { element.setAttribute('role', 'link'); element.tabIndex = 0; }
+                element.dataset.runeLink = String(run.link);
+                attribute(element, 'aria-description', run.description ?? null);
+            }
+            record.box.append(element);
+            record.runElements.push(element);
+        }
     }
 
     function attachEditor(next, key) {
@@ -614,6 +650,13 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
             return;
         }
         let action;
+        // An inline link run of a positioned text activates its own `TextLink` (`a11y_link`).
+        const linkRun = event.target.closest?.('[data-rune-link]');
+        if (linkRun && (event.type === 'click' || event.type === 'keydown' && (event.key === 'Enter' || event.key === ' '))) {
+            const key = record.node.path + '#link-' + linkRun.dataset.runeLink;
+            if (send({ kind: 'accessibility', key, action: 'press' })) event.preventDefault();
+            return;
+        }
         if (event.type === 'focusin') action = actions.includes('focus') ? 'focus' : record.field ? 'press' : undefined;
         else if (event.type === 'click') action = 'press';
         else if (event.type === 'keydown') {
@@ -646,7 +689,7 @@ export function mountRuneAccessibility(canvas, send, documentMode = false, optio
     // Automation mode (upstream efdfd97e1): a pointer on a mirrored control reaches Rune through the
     // canvas pipeline exactly once, so hover, press, drag and secondary menus behave as on the canvas.
     const pointers = new Map();
-    let forwardedClick = 0;
+    let forwardedClick = -Infinity;
     function forwarded(event) {
         if (pointers.size) return true;
         return event.type === 'click' && performance.now() - forwardedClick < 500;
