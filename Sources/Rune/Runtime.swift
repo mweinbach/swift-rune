@@ -115,10 +115,13 @@ public enum AnimSource {
     public static let textFill: UInt32 = 1 << 10
     /// A monochrome SMIL animated SVG icon is advancing (`ICON_ANIM`, #1291).
     public static let iconAnim: UInt32 = 1 << 11
+    /// A visible `El.shader` opted into the runtime clock (`SHADER_CLOCK`, 06df7e80e).
+    public static let shaderClock: UInt32 = 1 << 12
 
     private static let allNames: [String] = [
         "tracks", "growth", "scroll", "reveal", "loop",
         "scale-settle", "video", "text-flight", "live", "virtual-fill", "text-fill", "icon-anim",
+        "shader-clock",
     ]
 
     public static func names(_ bits: UInt32) -> [String] {
@@ -1203,6 +1206,9 @@ public final class Runtime<State> {
     internal var loopRuntime = LoopRuntime()
     internal var loopClock = LoopClock()
     internal var elSliceRenderState = ElSliceRenderState()
+    /// `El.shader` passes emitted by the last paint, and whether a visible one runs the clock (06df7e80e).
+    internal var paintElementShaders: [ElementShaderDraw] = []
+    internal var paintShaderClocksActive = false
     internal var wordRevealStore = WordRevealStore()
     private var timeScaledNodeIds: Set<NodeId> = []
     private var sceneRideTrailingIds: Set<NodeId> = []

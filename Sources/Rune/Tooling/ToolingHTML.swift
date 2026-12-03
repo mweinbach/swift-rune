@@ -68,6 +68,8 @@ public struct HTMLGradientSpec: Sendable, Equatable {
     public enum Geometry: Sendable, Equatable {
         case radial(center: Vec2, radius: Vec2)
         case linear(angleRadians: Float)
+        /// Conic sweep (`GradientGeometry::Conic`): normalized centre, CSS start angle in radians.
+        case conic(center: Vec2, fromAngle: Float)
     }
 
     public var geometry: Geometry
@@ -694,6 +696,15 @@ public enum HTMLCSSExporter {
         var layers: [String] = []
         if let spec = el.runtimeExtras["htmlRadialSpec"] as? HTMLGradientSpec {
             layers.append(gradientCSS(spec, size: size))
+        } else if let conic = el.runtimeExtras[RenderExtrasKey.radialGradient] as? RenderRadialGradientSpec,
+                  let fromAngle = conic.conicFromAngle {
+            layers.append(gradientCSS(
+                HTMLGradientSpec(
+                    geometry: .conic(center: conic.center, fromAngle: fromAngle),
+                    stops: conic.stops.map { ($0.offset, $0.color) }
+                ),
+                size: size
+            ))
         } else if let grad = el.gradient {
             switch grad {
             case let .radial(inner, outer):
@@ -786,6 +797,8 @@ public enum HTMLCSSExporter {
         case let .linear(angle):
             let deg = angle * 180.0 / .pi
             return "linear-gradient(\(num(deg))deg,\(stops))"
+        case let .conic(center, fromAngle):
+            return "conic-gradient(from \(num(fromAngle))rad at \(num(center.x * 100.0))% \(num(center.y * 100.0))%,\(stops))"
         }
     }
 

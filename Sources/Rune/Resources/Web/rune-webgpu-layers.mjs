@@ -317,7 +317,7 @@ export class RuneWebGPUFrame {
                     const rect = rects.get(i);
                     let target = null;
                     if (parent.target && rect[2] > 0 && rect[3] > 0) {
-                        const hit = marker[19] >= 0.5 && this.cache.lookup(marker);
+                        const hit = marker[19] >= 0.5 && marker[19] < 1.5 && this.cache.lookup(marker);
                         if (hit) this.composite(encoder, parent.target, hit, marker, parent.additive);
                         else {
                             target = this.target(...rect);
@@ -332,7 +332,7 @@ export class RuneWebGPUFrame {
                     const destination = stack.at(-1);
                     const filtered = blurGroup(this, encoder, group.target, group.marker[18], group.additive);
                     this.composite(encoder, destination.target, filtered, group.marker, destination.additive);
-                    if (group.marker[19] >= 0.5) this.cache.store(group.marker, filtered);
+                    if (group.marker[19] >= 0.5 && group.marker[19] < 1.5) this.cache.store(group.marker, filtered);
                     filtered.inUse = group.target.inUse = false;
                 } else if (parent.target && kind === 12) {
                     if (this.effect(encoder, marker, stack, effectIndex)) ++effectIndex;

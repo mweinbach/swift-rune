@@ -39,6 +39,9 @@ internal struct RenderRadialGradientSpec: Sendable, Equatable {
     var center: Vec2
     var radius: RadialRadius
     var stops: [GradientStop]
+    /// Non-nil for a conic (sweep) gradient (`GradientGeometry::Conic { from_angle }`): CSS radians,
+    /// `0` at 12 o'clock sweeping clockwise. Conic stops share the radial `P_RADIAL` colour springs.
+    var conicFromAngle: Float? = nil
 }
 
 internal struct RenderBorderGradientSpec: Sendable, Equatable {
@@ -132,6 +135,41 @@ extension El {
             stops: stops.sorted { $0.offset < $1.offset }
         )
         return copy
+    }
+
+    /// A conic (sweep) gradient painted over the fill and clipped to the element's rounded corners,
+    /// matching CSS `conic-gradient(from <fromAngle>rad at <cx>% <cy>%, ...)` (`El::conic_gradient`).
+    ///
+    /// `center` is in normalized element coordinates (`(0.5, 0.5)` is the centre). `fromAngle` is in
+    /// radians following CSS convention: `0` starts at 12 o'clock and sweeps clockwise (`.pi / 2` at
+    /// 3 o'clock). It is applied directly every frame without springing, so wrapping past `2π` never
+    /// springs backwards. `stops` are up to 16 positions along `0...1` around one full turn; the stop
+    /// colours spring in Oklab like `radialGradient`. A non-finite `center`/`fromAngle` or no finite
+    /// stops clears any gradient set earlier.
+    public func conicGradient(
+        center: Vec2 = Vec2(0.5, 0.5),
+        fromAngle: Float = 0,
+        stops: [GradientStop]
+    ) -> Self {
+        var copy = self
+        let valid = center.x.isFinite && center.y.isFinite && fromAngle.isFinite
+        guard valid, let normalized = normalizeGradientStops(stops) else {
+            copy.runtimeExtras[RenderExtrasKey.radialGradient] = nil
+            return copy
+        }
+        copy.runtimeExtras[RenderExtrasKey.radialGradient] = RenderRadialGradientSpec(
+            center: center,
+            radius: .farthestCorner,
+            stops: normalized,
+            conicFromAngle: fromAngle
+        )
+        return copy
+    }
+
+    /// `conicGradient` taking upstream-style `(position, color)` pairs (`El::conic_gradient`).
+    public func conicGradient(center: Vec2 = Vec2(0.5, 0.5), fromAngle: Float = 0, stops: [(Float, Color)]) -> Self {
+        let finite = stops.filter { $0.0.isFinite }
+        return conicGradient(center: center, fromAngle: fromAngle, stops: finite.map { GradientStop($0.1, at: $0.0) })
     }
 
     /// Gradient border (`El::border_gradient`).
@@ -265,6 +303,24 @@ extension El {
 
 // MARK: - Premultiplied Color & Gradient Helpers
 
+/// Upper bound on gradient stops (`el::visuals::MAX_GRADIENT_STOPS`).
+internal let maxElGradientStops = 16
+
+/// Finite stops clamped to `0...1`, sorted, capped at 16; a lone stop is widened to `0` and `1`
+/// (`el::visuals::normalize_gradient_stops`). Returns nil when no finite stop remains.
+internal func normalizeGradientStops(_ raw: [GradientStop]) -> [GradientStop]? {
+    var stops = raw.filter { $0.offset.isFinite }
+    guard !stops.isEmpty else { return nil }
+    stops = Array(stops.enumerated().sorted { a, b in
+        a.element.offset != b.element.offset ? a.element.offset < b.element.offset : a.offset < b.offset
+    }.map(\.element).prefix(maxElGradientStops))
+    if stops.count == 1 {
+        let c = stops[0].color
+        stops = [GradientStop(c, at: 0), GradientStop(c, at: 1)]
+    }
+    return stops
+}
+
 @inline(__always)
 private func premulSIMD4(_ c: Color, opacity: Float = 1.0, srgb: Bool) -> SIMD4<Float> {
     let v = c.simd4(srgb: srgb)
@@ -351,6 +407,7 @@ private func emitStopSpans(
     }
     let count = stops.count
     let isRadial = uv.z > 0.0
+    let skipsClear = uv.z != 0.0
     let w = rect.z
     let h = rect.w
     let cx = uv.x
@@ -365,7 +422,7 @@ private func emitStopSpans(
         let s1 = stops[j + 1]
         let c0 = premulSIMD4(s0.color, opacity: opacity, srgb: srgb)
         let c1 = premulSIMD4(s1.color, opacity: opacity, srgb: srgb)
-        if isRadial && c0.w <= 0.0005 && c1.w <= 0.0005 {
+        if skipsClear && c0.w <= 0.0005 && c1.w <= 0.0005 {
             continue
         }
         let lowerOpen = j > 0
@@ -922,6 +979,8 @@ extension Runtime {
         syncTextDisplayContext()
         let displayCtx = textSystem.displayContext
         cyclePaint.begin(generation: viewCommitCount)
+        paintElementShaders.removeAll(keepingCapacity: true)
+        paintShaderClocksActive = false
         if publishHitGeometry { kitHooks.unseenPresence.beginFrame() }
         activePaintedLoopWake = nil
         activePaintedLoopsAnimating = false
@@ -1311,6 +1370,7 @@ extension Runtime {
                 || n.el.runtimeExtra(RenderExtrasKey.effectSpec) != nil
                 || n.el.runtimeExtra("systemMaterial") != nil
                 || n.el.backdropBlur > 0
+                || (n.el.elementShader.map { $0.usesClock || $0.hasLive } ?? false)
                 || withUnsafePointer(to: n) { nPtr in
                     nPtr.pointee.element.withValuePointer { hasLiveAnimatedIconOnNode(nPtr, el: $0) }
                 }
@@ -2352,7 +2412,8 @@ extension Runtime {
                 frameFadeStops: &frameFadeStops,
                 savedNodeStates: &savedNodeStates,
                 instances: &instances,
-                marks: &marks
+                marks: &marks,
+                now: now
             )
             let blurHole = layerSetup.blurHole
             let layerStartIdx = layerSetup.layerStartIdx
@@ -4088,6 +4149,13 @@ extension Runtime {
             animSources |= AnimSource.loop
         }
         finishAnimatedIconFrame(at: now)
+        if paintShaderClocksActive && cxSettings.viewTimeScale > 0 {
+            // A visible clocked `El::shader` keeps drawing frames (`AnimSource::SHADER_CLOCK`).
+            isAnimating = true
+            animSources |= AnimSource.shaderClock
+        } else {
+            animSources &= ~AnimSource.shaderClock
+        }
 
         let clear = clearColor.simd4(srgb: srgbBlend)
         var output = RenderFrame(
@@ -4123,6 +4191,8 @@ extension Runtime {
         output.glyphPagePatches = glyphAtlas.patches
         output.rawGlyphPagePatches = glyphAtlas.rawPatches
         output.elidedLayers = elidedLayers
+        paintElementShaders = ElementShaderDraw.remap(paintElementShaders, to: output.instances)
+        output.elementShaders = paintElementShaders
         imagePacker.publish(into: &output)
         if publishHitGeometry {
             lastPaintInstanceCount = instances.count
@@ -4543,6 +4613,7 @@ extension Runtime {
             && el.backdropBlur <= 0
             && el.runtimeExtra(RenderExtrasKey.effectSpec) == nil
             && el.runtimeExtra("systemMaterial") == nil
+            && el.runtimeExtra(RenderExtrasKey.elementShader) == nil
             && !hasDynamicInSubtree()
         let effScale = sc.x * scale
         var nodePaintHash: UInt64 = 0xCBF2_9CE4_8422_2325
@@ -4881,7 +4952,29 @@ extension Runtime {
             marks.append(0)
         }
 
-        if let rGrad = radialGradSpec, !rGrad.stops.isEmpty {
+        if let rGrad = radialGradSpec, let fromAngle = rGrad.conicFromAngle, !rGrad.stops.isEmpty {
+            // Conic: `uv` = `[cx, cy, -1, from_angle]` in rect-local device pixels and radians.
+            let animatedStops: [GradientStop] = rGrad.stops.prefix(16).enumerated().map { idx, stop in
+                let c = paintStore.get(nid, radialStopProps[idx]).map(Color.init) ?? stop.color
+                return GradientStop(c, at: stop.offset)
+            }
+            let tau = 2 * Float.pi
+            let from = fromAngle - (fromAngle / tau).rounded(.down) * tau
+            let uv = SIMD4<Float>(rGrad.center.x * rectPx.z, rGrad.center.y * rectPx.w, -1.0, from < tau ? from : 0)
+            emitStopSpans(
+                stops: animatedStops,
+                rect: rectPx,
+                radii: shapeRadiiPx,
+                uv: uv,
+                clip: activeClip,
+                fade: activeFade,
+                soft: softEdge,
+                opacity: localOpacity,
+                srgb: srgbBlend,
+                into: &instances,
+                marks: &marks
+            )
+        } else if let rGrad = radialGradSpec, !rGrad.stops.isEmpty {
             let centerLocal = Vec2(rGrad.center.x * effRect.width, rGrad.center.y * effRect.height)
             if let (rxPt, ryPt) = resolveRadialRadii(rGrad.radius, centerLocal: centerLocal, size: Vec2(effRect.width, effRect.height)) {
                 let animatedStops: [GradientStop] = rGrad.stops.prefix(16).enumerated().map { idx, stop in
@@ -6090,7 +6183,8 @@ extension Runtime {
         frameFadeStops: inout SIMD2<Float>,
         savedNodeStates: inout [NodeId: SavedRaisedNodeState],
         instances: inout [RenderInstance],
-        marks: inout [UInt32]
+        marks: inout [UInt32],
+        now: Double
     ) -> PaintHeaderLayerSetup {
         var rectClip = initialRectClip
         var mergedFadeWidth = initialMergedFadeWidth
@@ -6235,7 +6329,10 @@ extension Runtime {
         let layerOp = el.elLayerOpacity
         let paintEffOpacity = (effOpacity * layerOp).clamped(to: 0...1)
         let layerOpacityNeedsLayer = paintEffOpacity > 0.001 && paintEffOpacity < 0.999 && layerOp < 0.999 && (hasChildren || ownPaintsCount >= 2)
-        let otherNeedsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer
+        // `El::shader` isolates its subtree so the fragment shader can sample it (paint/build/layers.rs).
+        let ownShader = el.elementShader
+        let shaderIsolate = ownShader != nil && paintEffOpacity > 0.001 && rectPx.z > 0 && rectPx.w > 0
+        let otherNeedsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer || shaderIsolate
         // A pure vector-shape leaf turns its geometry directly instead of opening a turned layer (`8fd139591`).
         let directShapeTurn = abs(el.rotate) > 1e-4 && ShapeGradientPaint.canDirectRotateShape(
             el: el, isLeaf: isLeaf, ownRounded: ownRound != nil, effBlur: effBlur, cacheEligible: cacheEligible,
@@ -6357,7 +6454,7 @@ extension Runtime {
 
         // 1b. Self-fading backdrop effect slot (`b171244f2`, `layers.rs:419-442` + `slots.rs::push_backdrop_effect`):
         let ownLayerIsNonOpacity = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4
-            || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer
+            || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer || shaderIsolate
         var effectEmitted = false
         if !ownLayerIsNonOpacity,
            let eff = effectSpec,
@@ -6448,6 +6545,24 @@ extension Runtime {
                     angle: el.rotate,
                     pivot: turnPivot
                 )
+            }
+            if shaderIsolate, let shader = ownShader {
+                let effScale = max(sc.x * scale, 1e-4)
+                let resolved = shader.uniformData.resolve()
+                let draw = ElementShaderDraw(
+                    layerInstance: UInt32(instances.count),
+                    spec: shader.spec,
+                    logicalSize: SIMD2<Float>(rectPx.z / effScale, rectPx.w / effScale),
+                    elementRect: rectPx,
+                    scale: effScale,
+                    time: shader.usesClock ? Float(now) : 0,
+                    params: resolved.params,
+                    paramCount: resolved.count
+                )
+                if shader.usesClock { paintShaderClocksActive = true }
+                scopeInst.params.w = layerShaderParam
+                scopeInst.uv = packU64ToFloat4(draw.stateHash)
+                paintElementShaders.append(draw)
             }
             innerLayerStartIdx = instances.count
             instances.append(scopeInst)
