@@ -1784,8 +1784,10 @@ public struct Scene: Sendable {
         let parentOrigin = (parent == Self.noneIdx) ? Vec2.zero : nodes[Int(parent)].origin
         let hasTracks = !nodes[i].tracks.entries.isEmpty
 
+        // Resting fast path: a still, track-less node with identity presence. It must produce exactly
+        // what the full path below would (ride offsets, `exactShown`, rest bookkeeping).
         if !hasTracks && nodes[i].path == nil && nodes[i].presence.isResting
-            && !nodes[i].rideTrailing && nodes[i].reveal == nil {
+            && !nodes[i].rideTrailing && nodes[i].rideVertical == 0.0 && nodes[i].reveal == nil {
             let at1 = nodes[i].presence.pair.1
             if at1.0 == 1.0 && at1.1 == 1.0 && at1.2 == 0.0 && at1.3 == 0.0
                 && at1.4 == 0.0 && at1.5 == 0.0 && at1.6 == 0.0 && at1.7 == 0.0 && at1.8 == 1.0 {
@@ -1829,6 +1831,7 @@ public struct Scene: Sendable {
                 let restRect = parentStill ? shown : restOf(i, reduced: reduced, targetOrigin: targetOrigin)
                 nodes[i].world = world
                 nodes[i].origin = Vec2(shown.left, shown.top)
+                nodes[i].exactShown = shown
                 rests[i] = SceneRest(rect: restRect, origin: Vec2(restRect.left, restRect.top), moving: restRect != shown)
                 return outPresented
             }
