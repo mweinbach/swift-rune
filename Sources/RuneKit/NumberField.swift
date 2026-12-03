@@ -179,6 +179,12 @@ private func numberStepPrecision(step: Double, base: Double) -> UInt8 {
     min(max(numberDecimalPlaces(step), numberDecimalPlaces(base)), numberMaxDecimals)
 }
 
+internal func numberDecimalPlacesInternal(_ x: Double) -> UInt8 { numberDecimalPlaces(x) }
+
+internal func numberStepPrecisionInternal(step: Double, base: Double) -> UInt8 {
+    numberStepPrecision(step: step, base: base)
+}
+
 internal struct NumberFieldSpec: Sendable {
     let min: Double?
     let max: Double?
@@ -377,6 +383,8 @@ public struct NumberFieldState: Sendable, Equatable {
     /// Whether the inner editor currently has keyboard focus.
     public internal(set) var isFocused: Bool
     internal var draft: NumberDraftState
+    /// Pointer scrub gesture state (`NumberFieldState::scrub`, fdb9e7c4f).
+    internal var scrub: NumberScrubState = .idle
 
     /// Creates state initialized to `value`. Non-finite values become `nil`; `-0.0` normalizes to `0.0`.
     public init(_ value: Double? = nil) {
@@ -449,6 +457,9 @@ public struct NumberField<State> {
     public var prefixText: String?
     public var suffixText: String?
     public var showsStepper: Bool = false
+    public var scrubEnabled: Bool = false
+    public var scrubsWholeField: Bool = false
+    public var scrubRateValue: Float = numberDefaultScrubRate
     public var isLarge: Bool = false
     public var styleOverride: TextStyle?
     public var heightOverride: Float?
@@ -463,6 +474,7 @@ public struct NumberField<State> {
     public var visualState: ControlVisualState = .rest
     public var onChangeHandler: ((inout State, Double?, inout Tx) -> Void)?
     public var onCommitHandler: ((inout State, Double?, inout Tx) -> Void)?
+    public var onScrubHandler: ((inout State, Double, ScrubPhase, inout Tx) -> Void)?
     public var onFocusChangeHandler: ((inout State, Bool, inout Tx) -> Void)?
     public var onKeyHandler: ((inout State, KeyEvent, inout Tx) -> Bool)?
 
@@ -541,6 +553,32 @@ public struct NumberField<State> {
 
     public func stepper(_ show: Bool = true) -> NumberField<State> {
         var copy = self; copy.showsStepper = show; return copy
+    }
+
+    /// Enables sideways pointer scrubbing (`NumberField::scrub`, fdb9e7c4f). With a `prefix`, the
+    /// prefix is the drag handle; without one (or with `scrubWholeField(true)`) the whole
+    /// unfocused field scrubs, and a click without movement focuses it for typing. Shift drags
+    /// 10x faster and Alt 0.1x; Escape cancels and restores the starting value.
+    public func scrub(_ enabled: Bool = true) -> NumberField<State> {
+        var copy = self; copy.scrubEnabled = enabled; return copy
+    }
+
+    /// Scrubs from anywhere on the unfocused field even when a prefix is set
+    /// (`NumberField::scrub_whole_field`).
+    public func scrubWholeField(_ whole: Bool = true) -> NumberField<State> {
+        var copy = self; copy.scrubsWholeField = whole; return copy
+    }
+
+    /// Horizontal pointer travel in points for one `step` while scrubbing (default 4;
+    /// non-finite or non-positive values fall back to the default) (`NumberField::scrub_rate`).
+    public func scrubRate(_ pointsPerStep: Float) -> NumberField<State> {
+        var copy = self; copy.scrubRateValue = pointsPerStep; return copy
+    }
+
+    /// Reports each scrub phase with the scrubbed value (`NumberField::on_scrub`). When unset,
+    /// scrubbing falls back to `onChange` during the drag and `onCommit` once on release.
+    public func onScrub(_ f: @escaping (inout State, Double, ScrubPhase, inout Tx) -> Void) -> NumberField<State> {
+        var copy = self; copy.onScrubHandler = f; return copy
     }
 
     public func label(_ label: String) -> NumberField<State> {
@@ -714,6 +752,7 @@ public struct NumberField<State> {
 
         let onChangeCb = onChangeHandler
         let onCommitCb = onCommitHandler
+        let onScrubCb = onScrubHandler
         let onFocusChangeCb = onFocusChangeHandler
         let onKeyCb = onKeyHandler
         let readOnlyFlag = isReadOnly
@@ -789,6 +828,31 @@ public struct NumberField<State> {
             }
         }
 
+        let hasPrefix = !(prefixText ?? "").isEmpty
+        let scrubActive = scrubEnabled && !disabled && !isReadOnly && stateKeyPath != nil
+        let wholeFieldScrub = scrubActive && (scrubsWholeField || !hasPrefix)
+        let prefixScrub = scrubActive && hasPrefix
+        let scrubRate = normalizeNumberScrubRate(scrubRateValue)
+        let fieldFocused = snapshot.isFocused || (cx?.isFocused(inputKey) ?? false)
+        func bindScrub(_ e: El<State>) -> El<State> {
+            guard let kp = stateKeyPath else { return e }
+            return e.onDrag { s, d, tx in
+                let point = d.window
+                let event: NumberScrubEvent = switch d.phase {
+                case .down: .down(point: point)
+                case .move: .move(point: point, shift: d.mods.shift, alt: d.mods.alt)
+                case .up: .up(point: point, cancelled: d.cancelled(), escaped: numberDragEscaped(d))
+                }
+                let nf = s[keyPath: kp]
+                let ctx = NumberScrubContext(spec: spec, rate: scrubRate, currentValue: nf.value, currentText: nf.edit.text)
+                let effects = stepNumberScrub(&s[keyPath: kp].scrub, event, ctx)
+                applyNumberScrubEffects(
+                    &s, &tx, kp: kp, spec: spec, inputKey: inputKey,
+                    onChange: onChangeCb, onCommit: onCommitCb, onScrub: onScrubCb, effects
+                )
+            }
+        }
+
         var valueRow: El<State> = row()
             .key("value")
             .grow(1.0)
@@ -798,18 +862,39 @@ public struct NumberField<State> {
             .centerY()
             .clipRounded(0.0)
         if let prefixText, !prefixText.isEmpty {
-            valueRow = valueRow.child(
-                el()
-                    .key("prefix")
-                    .pl(m.paddingX)
-                    .center()
-                    .child(text(prefixText).font(style).color(c.textMuted))
-                    .a11yHidden()
-            )
+            var prefixEl: El<State> = el()
+                .key("prefix")
+                .pl(m.paddingX)
+                .center()
+                .child(text(prefixText).font(style).color(c.textMuted))
+                .a11yHidden()
+            if prefixScrub {
+                prefixEl = bindScrub(
+                    prefixEl
+                        .hFull()
+                        .focusable(false)
+                        .preserveFocusOnPress(true)
+                        .cursor(.resizeEw)
+                        .touchDragAxis(true)
+                )
+            }
+            valueRow = valueRow.child(prefixEl)
         } else {
             valueRow = valueRow.child(el().w(Swift.max(0.0, m.paddingX - 6.0)))
         }
         valueRow = valueRow.child(field)
+        if wholeFieldScrub && !fieldFocused {
+            valueRow = valueRow.child(bindScrub(
+                el()
+                    .key("scrub")
+                    .pin(top: 0, right: 0, bottom: 0, left: 0)
+                    .focusable(false)
+                    .preserveFocusOnPress(true)
+                    .cursor(.resizeEw)
+                    .touchDragAxis(true)
+                    .a11yHidden()
+            ))
+        }
 
         let pr: Float = showsStepper ? 4.0 : m.paddingX
         var boxEl: El<State> = row()
@@ -829,14 +914,29 @@ public struct NumberField<State> {
         }
 
         if let suffixText, !suffixText.isEmpty {
-            boxEl = boxEl.child(
-                text(suffixText)
-                    .key("suffix")
-                    .font(style)
-                    .color(c.textMuted)
-                    .alignSelf(.center)
-                    .a11yHidden()
-            )
+            if wholeFieldScrub && !fieldFocused {
+                boxEl = boxEl.child(bindScrub(
+                    el()
+                        .key("suffix")
+                        .hFull()
+                        .center()
+                        .focusable(false)
+                        .preserveFocusOnPress(true)
+                        .cursor(.resizeEw)
+                        .touchDragAxis(true)
+                        .child(text(suffixText).font(style).color(c.textMuted))
+                        .a11yHidden()
+                ))
+            } else {
+                boxEl = boxEl.child(
+                    text(suffixText)
+                        .key("suffix")
+                        .font(style)
+                        .color(c.textMuted)
+                        .alignSelf(.center)
+                        .a11yHidden()
+                )
+            }
         }
 
         if showsStepper {
@@ -896,13 +996,25 @@ public struct NumberField<State> {
             boxEl = boxEl.child(row().key("stepper").gap(2.0).alignSelf(.center).centerY().child(dec).child(inc))
         }
 
-        if !disabled, stateKeyPath != nil {
+        if !disabled, stateKeyPath != nil, !scrubActive {
             boxEl = boxEl.onPointerDown { _, _, tx in
                 tx.focus(inputKey)
             }
         }
+        if scrubActive, let kp = stateKeyPath {
+            boxEl = boxEl.onPointerMoveLocal { (s: inout State, p: PointerEvent, tx: inout Tx) in
+                let nf = s[keyPath: kp]
+                guard !nf.scrub.isIdle else { tx.liveOnly(); return }
+                let ctx = NumberScrubContext(spec: spec, rate: scrubRate, currentValue: nf.value, currentText: nf.edit.text)
+                let effects = stepNumberScrub(&s[keyPath: kp].scrub, .pointerMoved(point: Vec2(p.windowX, p.windowY)), ctx)
+                applyNumberScrubEffects(
+                    &s, &tx, kp: kp, spec: spec, inputKey: inputKey,
+                    onChange: onChangeCb, onCommit: onCommitCb, onScrub: onScrubCb, effects
+                )
+            }
+        }
 
-        let focused = (snapshot.isFocused || (cx?.isFocused(inputKey) ?? false)) && !disabled
+        let focused = fieldFocused && !disabled
         return applyFieldShell(k, boxEl, plain: isPlain, state: visualState, invalid: showInvalid, focused: focused)
     }
 }
