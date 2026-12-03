@@ -286,6 +286,7 @@ extension Runtime {
         if let dropDesc = tx.dropDescriptionOverride {
             sync2921.lastDropDescriptionOverride = dropDesc
         }
+        latchKeepAwake(tx)
     }
 
     // MARK: Safe Area, Font Registration, Emoji Family & Wheel Config

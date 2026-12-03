@@ -292,6 +292,9 @@ public enum MacOSApp {
             }
         )
 
+        // `App.keepAwake` / `Tx.setKeepAwake` / `WindowHandle.setKeepAwake` (`38695c064`).
+        MacKeepAwakeWindowHost.attach(window: window, handle: windowHandle, runtime: runtime, requested: appBuilder.keepAwakeValue, reason: appBuilder.title)
+
         // Power / session-lock notifications (`App.onPower`, `#2919`).
         let powerWatch = PowerWatch()
         if appBuilder.onPowerHook != nil {

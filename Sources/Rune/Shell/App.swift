@@ -630,6 +630,7 @@ public struct AppWindowSpec<State> {
         return resolved.creationPlacement
     }
     public var excludeFromCaptureValue: Bool? = nil
+    public var keepAwakeValue: Bool = false
     public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresented: ((FramePresented) -> Void)? = nil
     public var onFrameStage: ((FrameStageEvent) -> Void)? = nil
@@ -721,6 +722,7 @@ public struct AppWindowSpec<State> {
         }
         self.placementConfig = resolvedPlacement
         self.excludeFromCaptureValue = app.excludeFromCaptureValue
+        self.keepAwakeValue = app.keepAwakeValue
         self.resizeAnchorValue = app.resizeAnchorValue
         self.onFramePresented = app.onFramePresentedHook
         self.onFrameStage = app.onFrameStageHook
@@ -1365,6 +1367,7 @@ public struct App<State> {
         return resolved.creationPlacement
     }
     public var excludeFromCaptureValue: Bool? = nil
+    public var keepAwakeValue: Bool = false
     public var resizeAnchorValue: ResizeAnchor = .default
     public var onFramePresentedHook: ((FramePresented) -> Void)? = nil
     public var onFrameStageHook: ((FrameStageEvent) -> Void)? = nil
