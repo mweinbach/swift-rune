@@ -28,6 +28,7 @@ import RuneMotion
 /// | `Props.PRESS_OX` | 98 | `P_PRESS_OX` 96 "press-offset-x" |
 /// | `Props.PRESS_OY` | 99 | `P_PRESS_OY` 97 "press-offset-y" |
 /// | `shadowColorProps[k]` | 120 + k | `P_SHADOWS` 69…72 "shadow-color" |
+/// | `brightnessProp` | 100 | `P_BRIGHTNESS` 100 "brightness" |
 ///
 /// Live bindings (`BoundLiveProperty`) spring in `liveStore` under a per-binding node; they take
 /// the name of the property upstream's latch writes (`liveTargetName`), so a live trim reads
@@ -62,6 +63,7 @@ internal enum PropTraceName {
         case Int(Props.PRESS_OX.id.rawValue): return "press-offset-x"
         case Int(Props.PRESS_OY.id.rawValue): return "press-offset-y"
         case 120..<128: return "shadow-color"
+        case Int(brightnessProp.id.rawValue): return "brightness"
         default: return "custom"
         }
     }

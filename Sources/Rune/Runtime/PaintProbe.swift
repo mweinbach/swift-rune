@@ -10,7 +10,7 @@ extension Runtime {
 
         var paints: [Key: MotionGatePaint] = [:]
         // A lifted child may paint after siblings. Its inherited values still come from its layout parent.
-        var ancestry: [(layerOpacity: Float, intent: UInt16, instant: Bool, group: Float)] = []
+        var ancestry: [(layerOpacity: Float, intent: UInt16, instant: Bool, group: Float, brightness: Float)] = []
         let groupHovered = makeGroupHoverPredicate()
         for node in flatNodes {
             let parent = node.parentIndex.flatMap { ancestry.indices.contains($0) ? ancestry[$0] : nil }
@@ -23,7 +23,12 @@ extension Runtime {
                 (parent?.layerOpacity ?? 1) * el.elLayerOpacity,
                 (parent?.intent ?? 0) | (el.runtimeExtras[MotionGateExtraKey.motionIntent] as? UInt16 ?? 0),
                 (parent?.instant ?? false) || el.hasInstantChanges || el.runtimeExtras[MotionGateExtraKey.instantChanges] as? Bool == true,
-                group
+                group,
+                paintBrightness(
+                    nid: node.nodeId, el: el, parent: parent?.brightness ?? 1,
+                    flatFocusWithin: el.focusWithinFlat && isFocusWithin(node.path),
+                    hoverFrac: { liveStore.get(Self.hoverTrackId(node.nodeId), Self.hoverProp) ?? 0 }
+                )
             ))
         }
         for (rank, e) in elements().enumerated() {
@@ -65,9 +70,9 @@ extension Runtime {
             paint.sizes[MotionGatePaint.sBorder] = width
             paint.sizes[MotionGatePaint.sBlur] = e.blur
             paint.sizes[MotionGatePaint.sBackdrop] = el.backdropBlur
-            if let (index, sh) = resolvedShadows(for: id, authored: el.shadows).enumerated().first(where: { !$0.element.inset }) {
+            if let (index, sh) = loopPosedShadows(id, resolvedShadows(for: id, authored: el.shadows)).enumerated().first(where: { !$0.element.inset }) {
                 let tracked = index < shadowColorProps.count ? color(shadowColorProps[index], sh.color) : sh.color
-                paint.colors[MotionGatePaint.cShadow] = ((index == 0 ? live(.shadowColor) : nil) ?? tracked).scaleAlpha(alpha)
+                paint.colors[MotionGatePaint.cShadow] = ((index == 0 ? live(.shadowColor) : nil) ?? tracked).scaleAlpha(alpha * shadowLoopAlpha(id, index))
                 paint.sizes[MotionGatePaint.sShadow] = sh.blur + abs(sh.spread) + max(abs(sh.x), abs(sh.y))
             }
             let stops: (Color, Color)?
@@ -92,6 +97,12 @@ extension Runtime {
                 paint.colors[MotionGatePaint.cOutline] = outline.color
             } else if el.focusRingWidth > 0 {
                 paint.colors[MotionGatePaint.cOutline] = el.focusRingColor ?? .transparent
+            }
+            // `paint_probe.rs`: the composed subtree brightness scales every probed colour.
+            let effB = key.exiting ? 1 : nodeIndexById[id].flatMap { ancestry.indices.contains($0) ? ancestry[$0].brightness : nil } ?? 1
+            if abs(effB - 1) > 1e-6 {
+                for k in paint.colors.indices { paint.colors[k] = paint.colors[k].brightness(effB) }
+                paint.gradientEnd = paint.gradientEnd.brightness(effB)
             }
             paint.effect = (el.runtimeExtras[RenderExtrasKey.effectSpec] as? RenderEffectSpec)?.data
             paint.image = el.pixelsPayload.map { ($0.id, $0.generation) }

@@ -848,6 +848,8 @@ private struct PaintContext {
     let rotated: Bool
     // Single-child chains can omit paint-branch records and still add logical hit scopes.
     var hitDepth: Int
+    /// Composed `El.brightness` multiplier of the ancestors (`InhCold::brightness`).
+    var brightness: Float = 1
 }
 
 private struct PaintBranch {
@@ -895,6 +897,8 @@ private struct SavedRaisedNodeState {
     var rotate: Float
     var turnPivot: SIMD2<Float>
     var outerTurnClip: SIMD4<Float>
+    /// The subtree brightness a raised child inherits (`InhCold::brightness`).
+    var brightness: Float = 1
 }
 
 // MARK: - `Runtime.renderFrame(at:)` (Upstream `paint/build.rs` Parity)
@@ -1274,6 +1278,22 @@ extension Runtime {
             }
         }
 
+        let hasBrightnessTracks = paintStore.hasTracks(for: brightnessProp)
+        /// Composed brightness for this node's own paint and its subtree (`build.rs`'s
+        /// `eff_brightness`, inherited through `InhCold::brightness`).
+        func paintNodeBrightness(_ n: UnsafePointer<FlatNode>, parent: Float, inert: Bool) -> Float {
+            let nid = n.pointee.nodeId
+            guard n.pointee.el.runtimeExtraCount > 0 || (hasBrightnessTracks && paintStore.has(nid, brightnessProp)) else {
+                return parent
+            }
+            return n.pointee.element.withValuePointer { elPtr in
+                let flatFocus = elPtr.pointee.focusWithinFlat && isFocusWithin(n.pointee.path)
+                return paintBrightness(nid: nid, el: elPtr.pointee, parent: parent, flatFocusWithin: flatFocus) {
+                    needsInteractionPrepass ? (nodeHoverFracById[nid] ?? 0)
+                        : resolveNodeHoverFrac(n, el: elPtr, inert: inert || elPtr.pointee.isInert)
+                }
+            }
+        }
         // Only direct children participate in a dissolve. Scratch indices retain filtered scene order.
         hasDissolve = !topology.dissolveIndices.isEmpty
         var dissolveParentIds: Set<NodeId> = []
@@ -1900,7 +1920,8 @@ extension Runtime {
             parentElementIndex: Int?,
             hitDepth: Int,
             parentInCache: Bool = false,
-            parentIsRotated: Bool = false
+            parentIsRotated: Bool = false,
+            brightness: Float = 1
         ) -> PaintHeader {
             let nid = nodePtr.pointee.nodeId
             let hasExtras = elPtr.pointee.runtimeExtraCount > 0
@@ -2033,6 +2054,7 @@ extension Runtime {
             if liveVisible, !reducedMotion, !isExiting, let track = loopRuntime.tracks[nid] {
                 let home = effRect.offsetBy(Vec2(-loopOffset.x * pinh.scale.x, -loopOffset.y * pinh.scale.y))
                 let margin = 2 / scale + 3 * effBlur
+                    + (elPtr.pointee.shadows.isEmpty ? 0 : paintShadowMargin(nid, elPtr.pointee.shadows) * pinh.scale.x)
                 let localClip = parentScope?.localClip ?? parentClip.rectPt
                 let world = turn?.bbox(home) ?? home
                 let screen = intersectRects(parentScope?.outerClip ?? initialClipPt, initialClipPt)
@@ -2044,7 +2066,7 @@ extension Runtime {
                     world.bottom > screen.top - margin && world.top < screen.bottom + margin
                 if loopVisible { schedulePaintedLoop(track, id: nid) }
             }
-            let shadows = resolvedShadows(for: nid, authored: elPtr.pointee.shadows)
+            let shadows = loopPosedShadows(nid, resolvedShadows(for: nid, authored: elPtr.pointee.shadows))
             let editLens = elPtr.pointee.hasEditLens ? elPtr.pointee.handlers.editLens : nil
             let edit = isExiting ? nil : editLens?.get(state)
             let moving = presented?.isMoving == true
@@ -2322,7 +2344,8 @@ extension Runtime {
                 displayGeometryHash: displayCtx.geometryHash,
                 now: now,
                 hasDynamicInSubtree: { hasDynamicInSubtree(nodePtr.pointee) },
-                hasLiveTextInSubtree: { hasLiveTextInSubtree(nodePtr.pointee) }
+                hasLiveTextInSubtree: { hasLiveTextInSubtree(nodePtr.pointee) },
+                brightness: brightness
             )
             let clipSpec = cacheAndFade.clipSpec
             let linearGradSpec = cacheAndFade.linearGradSpec
@@ -3768,14 +3791,16 @@ extension Runtime {
             parentHitScope: RenderHitScope? = nil,
             allowRaised: Bool = false,
             parentInCache: Bool = false,
-            parentIsRotated: Bool = false
+            parentIsRotated: Bool = false,
+            parentBrightness: Float = 1
         ) -> Bool {
             if let parentHitScope { hitScopesByDepth[0] = parentHitScope }
             var nextSlot: Int? = rootSlot
             var context = PaintContext(
                 clip: parentClip, inert: inheritedInert, groupHover: 0, snap: inheritedSnap, stickyShift: inheritedStickyShift, opacity: parentOpacity, enclosingOpacity: enclosingLayerOpacity,
                 transform: inheritedTransform, dissolve: parentIsDissolve, scaleMotion: parentScaleMotion,
-                element: parentElementIndex, allowRaised: allowRaised, inCache: parentInCache, rotated: parentIsRotated, hitDepth: 0
+                element: parentElementIndex, allowRaised: allowRaised, inCache: parentInCache, rotated: parentIsRotated, hitDepth: 0,
+                brightness: parentBrightness
             )
             var dynamic = false
             // Slots address both mounted and exiting nodes throughout this paint. Retain only
@@ -3829,6 +3854,8 @@ extension Runtime {
                             }
                         }()
                         let turn = (presented?.rotate ?? authoredTurn) + (isMonoRotIconLeaf ? 0 : (loop?.rotation ?? 0))
+                        let nodeBrightness = paintNodeBrightness(nodePtr, parent: context.brightness, inert: context.inert)
+                        let firstOwnInstance = instances.count
                         let h: PaintHeader
                         // `paintNodeHeader`'s extracted helpers read `el.rotate`, so the element they see must
                         // carry the effective turn: borrow the authored element only when the turn matches.
@@ -3839,7 +3866,8 @@ extension Runtime {
                                     parentClip: context.clip, snap: &snap, stickyShift: &stickyShift, inheritedInert: context.inert, groupHover: &groupHover, parentOpacity: context.opacity,
                                     enclosingLayerOpacity: context.enclosingOpacity, inheritedTransform: context.transform,
                                     parentIsDissolve: context.dissolve, parentScaleMotion: context.scaleMotion,
-                                    parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated
+                                    parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated,
+                                    brightness: nodeBrightness
                                 )
                                 #if DEBUG
                                 if let paint = pendingTextPaint {
@@ -3858,7 +3886,8 @@ extension Runtime {
                                     parentClip: context.clip, snap: &snap, stickyShift: &stickyShift, inheritedInert: context.inert, groupHover: &groupHover, parentOpacity: context.opacity,
                                     enclosingLayerOpacity: context.enclosingOpacity, inheritedTransform: context.transform,
                                     parentIsDissolve: context.dissolve, parentScaleMotion: context.scaleMotion,
-                                    parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated
+                                    parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated,
+                                    brightness: nodeBrightness
                                 )
                                 #if DEBUG
                                 if let paint = pendingTextPaint {
@@ -3869,6 +3898,11 @@ extension Runtime {
                                 return header
                             }
                         }
+                        // `build.rs`: brightness scales this node's own instances; children compose it.
+                        if abs(nodeBrightness - 1) > 1e-6 {
+                            applyInstancesBrightness(&instances, from: firstOwnInstance, brightness: nodeBrightness, srgb: srgbBlend)
+                        }
+                        if hasRaised, nodeBrightness != 1 { savedNodeStates[nodePtr.pointee.nodeId]?.brightness = nodeBrightness }
                         let needsFooter = h.continueSubtree && (h.needsFocusRing || h.needsLayer || !h.outerLayerStarts.isEmpty)
                         if (h.continueSubtree || publishHitGeometry), let first = children.first {
                             context = PaintContext(
@@ -3878,7 +3912,8 @@ extension Runtime {
                                 transform: h.nextChildTransform, dissolve: h.isDissolveScope, scaleMotion: h.scaleMotion,
                                 element: h.elementIndex, allowRaised: context.allowRaised || !h.continueSubtree,
                                 inCache: context.inCache || h.cacheEligible, rotated: context.rotated || abs(turn) > 1e-4,
-                                hitDepth: context.hitDepth + 1
+                                hitDepth: context.hitDepth + 1,
+                                brightness: nodeBrightness
                             )
                             if needsFooter { footers.append((slot, h)) }
                             // A single child can finish directly in its grandparent when this scope
@@ -4000,7 +4035,8 @@ extension Runtime {
                             allowRaised: true,
                             // The raised branch paints outside ancestor caches, inside the reopened turns.
                             parentInCache: false,
-                            parentIsRotated: pst.childIsRotated
+                            parentIsRotated: pst.childIsRotated,
+                            parentBrightness: pst.brightness
                         )
                     } else {
                         paintSubtree(slot, mountedBase: mountedBase, exitBase: exitBase, parentClip: rootClip, inheritedSnap: rootSnap, inheritedInert: false, parentOpacity: 1.0, allowRaised: true)
@@ -4541,7 +4577,8 @@ extension Runtime {
         displayGeometryHash: UInt32,
         now: Double,
         hasDynamicInSubtree: () -> Bool,
-        hasLiveTextInSubtree: () -> Bool
+        hasLiveTextInSubtree: () -> Bool,
+        brightness: Float = 1
     ) -> PaintHeaderCacheAndFade {
         let clipSpec = el.runtimeExtra(RenderExtrasKey.clipSpec) as? RenderClipSpec
         let linearGradSpec = el.runtimeExtra(RenderExtrasKey.linearGradient) as? RenderLinearGradientSpec
@@ -4637,6 +4674,8 @@ extension Runtime {
             if displayGeometryHash != 0 {
                 fnvMix(&nodePaintHash, UInt64(displayGeometryHash))
             }
+            // `layers.rs` hashes the subtree's composed brightness (`pcold.brightness`).
+            if brightness != 1 { fnvMixFloat(&nodePaintHash, brightness) }
         }
         var elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)? = nil
         if cacheEligible, var entry = elSliceRenderState.nodeCaches[nid], entry.commitGen != commitGen {
@@ -4873,7 +4912,8 @@ extension Runtime {
                     circularRadiiPx.z > 0 ? max(0, circularRadiiPx.z + sp) : 0,
                     circularRadiiPx.w > 0 ? max(0, circularRadiiPx.w + sp) : 0
                 )
-                let shColor = (sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color
+                let shColor = ((sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color)
+                    .scaleAlpha(shadowLoopAlpha(nid, sIdx))
                 let fill = premulSIMD4(shColor, opacity: localOpacity, srgb: srgbBlend)
                 let ring = (sh.x == 0 && sh.y == 0)
                 if sh.blur <= 0.0 && (ring || shadowHole == nil) {
@@ -5215,7 +5255,8 @@ extension Runtime {
         if !flatFocusWithinShadows {
             for (sIdx, sh) in shadows.enumerated() where sh.inset {
                 let sp = sh.spread * scale
-                let shColor = (sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color
+                let shColor = ((sIdx == 0 ? liveShadowColor : nil) ?? (sIdx < shadowColorProps.count ? paintStore.get(nid, shadowColorProps[sIdx]).map(Color.init) : nil) ?? sh.color)
+                    .scaleAlpha(shadowLoopAlpha(nid, sIdx))
                 instances.append(RenderInstance(
                     rect: rectPx,
                     radii: radiiPx,
@@ -6000,11 +6041,16 @@ extension Runtime {
             b.target == .scale
                 && (paintLiveStore.isMoving(NodeId.hash("live:\(node.path):\(b.target)"), Props.SCALE) || isLinearTweenActive(b.source))
         }
+        // A `scale` / `sequence` loop that is playing moves the node's scale (`build.rs` `loop_scale`).
+        let ownLoopScaleMoving = loop != nil && !reducedMotion && (loopRuntime.tracks[nid].map { track in
+            let lnow = paintStore.nodeTime(nid)
+            return track.scale(at: lnow, reduced: false) != nil && track.isActive(at: lnow)
+        } ?? false)
         let effectiveParentScaleMotion = max(parentScaleMotion, anchorScaleMotion)
         let nodeScaleMotion = textScaleMotion(
             node: nid, local: ownSc.x, world: sc.x, inherited: effectiveParentScaleMotion,
             live: el.liveBindings.contains(where: { $0.target == .scale }), anchored: el.anchor != nil,
-            animating: ownScaleSpringMoving || ownLiveScaleMoving, at: now)
+            animating: ownScaleSpringMoving || ownLiveScaleMoving || ownLoopScaleMoving, at: now)
         let restScale = el.anchor != nil && effectiveParentScaleMotion == .still ? pinh.scale.x : pinh.stillScale
         nextChildTransform.stillScale = nodeScaleMotion == .still ? sc.x : restScale
         let rasterScale = nodeScaleMotion.raster(sc: sc.x, rest: restScale)

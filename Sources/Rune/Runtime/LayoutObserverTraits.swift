@@ -46,9 +46,9 @@ struct LayoutObserverTraits {
         if el.isModal || el.focusReturnKey != nil { add(.focusReturn) }
         if el.focusGroup && el.isFocusFollowsSelection { add(.focusFollowsSelection) }
         if el.autofocus { add(.autofocus) }
-        if (el.hoverBg?.a ?? 0) > 0 || el._cold?.hoverFill != nil || el._cold?.hoverBorder != nil || el.isHoverGroup || el.hoverGroupShare != nil { add(.hoverTrack) }
+        if (el.hoverBg?.a ?? 0) > 0 || el._cold?.hoverFill != nil || el._cold?.hoverBorder != nil || el.isHoverGroup || el.hoverGroupShare != nil || el.tracksHoverBrightness { add(.hoverTrack) }
         if el.isHoverAlone || el.hoverGroupShare != nil { add(.hoverGroup) }
-        if el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 || el._cold?.pressFill != nil || el._cold?.pressBorder != nil { add(.pressColor) }
+        if el.pressColor != nil || (el.pressBg?.a ?? 0) > 0 || el._cold?.pressFill != nil || el._cold?.pressBorder != nil || el.tracksPressBrightness { add(.pressColor) }
         if el.pressScaleFactor != nil { add(.pressScale) }
         if el._cold?.groupMotionAnims != nil { add(.groupMotion) }
         if el._cold?.pressOffset != nil { add(.pressOffset) }

@@ -5786,6 +5786,7 @@ public final class Runtime<State> {
         var radialStops: [(id: NodeId, index: Int, target: MotionColor, spring: Spring?)] = []
         var textColors: [(id: NodeId, seed: MotionColor?, target: MotionColor, spring: Spring?)] = []
         var shadowColors: [(id: NodeId, index: Int, seed: MotionColor?, target: MotionColor, spring: Spring?)] = []
+        var brightness: [BrightnessCommit] = []
     }
 
     @inline(never)
@@ -6406,6 +6407,10 @@ public final class Runtime<State> {
                     result.shadowColors.append((id: nid, index: si, seed: seed, target: targetShCol, spring: csp))
                 }
             }
+            if let b = collectBrightnessCommit(id: nid, el: node.el, was: prevIndex.map { prevFlatNodesSnapshot[$0].el.elBrightness },
+                                               spring: csp, instant: commitCut) {
+                result.brightness.append(b)
+            }
             if let rGrad = node.el.runtimeExtra(RenderExtrasKey.radialGradient) as? RenderRadialGradientSpec {
                 for (si, stop) in rGrad.stops.prefix(16).enumerated() {
                     result.radialStops.append((id: nid, index: si, target: stop.color.motionColor, spring: csp))
@@ -6763,6 +6768,7 @@ public final class Runtime<State> {
                 scene.set(item.id, prop, item.target)
             }
         }
+        applyBrightnessCommits(pending.brightness)
     }
 
     @inline(never)
