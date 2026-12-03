@@ -1,75 +1,157 @@
 import Foundation
 import RuneMotion
 
-/// Notched mouse wheel easing curve matching Chromium's `ScrollOffsetAnimationCurve`
-/// (`cc/animation/scroll_offset_animation_curve.cc`, `kInverseDelta`) and upstream
-/// `crates/rune/src/runtime/scroll/wheel.rs` (`#1150`).
+/// How whole mouse-wheel notches ease to their target when wheel glide is enabled
+/// (`App.wheelGlide`, `Tx.setWheelGlide`) — upstream `runtime/scroll/wheel.rs::WheelCurve`
+/// (a32871137). Default `.chromium`; configured at launch by `App.wheelCurve` /
+/// `ConfiguredOverlay.wheelCurve` and while running by `Tx.setWheelCurve`.
+public enum WheelCurve: Sendable, Equatable, Hashable {
+    /// Chromium's `kInverseDelta` ease-in-out (`cubic-bezier(0.42, 0, 0.58, 1)` over 100–200 ms,
+    /// shortening as distance grows). Matches Chrome on macOS, Windows, and Linux.
+    case chromium
+    /// Fast-starting critically damped spring (`Spring(duration: 0.24, bounce: 0)`): reaches 10%
+    /// of a notch in ~21 ms and halfway in ~65 ms while keeping peak per-frame steps near Chromium's.
+    case fastStart
+    /// Custom cubic Bézier timing function `cubic-bezier(x1, y1, x2, y2)` over Chromium's
+    /// distance-scaled duration (100–200 ms). `x1` and `x2` are clamped to `[0, 1]`; non-finite
+    /// parameters fall back to `.chromium`.
+    case cubicBezier(Float, Float, Float, Float)
+    /// Custom analytic spring. Retargeted notches keep velocity without overshooting when sent
+    /// nearer; invalid parameters fall back to `.fastStart`.
+    case spring(Spring)
+
+    /// The default curve (`WheelCurve::default()`).
+    public static let `default`: WheelCurve = .chromium
+
+    /// The critically damped spring backing `.fastStart` (`WheelCurve::FAST_START_SPRING`).
+    public static let fastStartSpring = Spring(duration: 0.24, bounce: 0.0)
+}
+
+/// One notched wheel's ease from `from` to `to` (offsets in points), `t` seconds into its current
+/// segment — upstream `runtime/scroll/wheel.rs::WheelEase` (renamed from the earlier `WheelCurve`
+/// struct in a32871137), matching Chromium's `ScrollOffsetAnimationCurve`
+/// (`cc/animation/scroll_offset_animation_curve.cc`, `kInverseDelta`) for `.chromium` (`#1150`).
 ///
-/// Each notch updates the target and eases over 200 ms (up to 120 device px) down to
-/// 100 ms (480+ device px) on `cubic-bezier(0.42, 0, 0.58, 1)`, preserving velocity
-/// across stacked notches and snapping rendered offsets to whole device pixels.
-public struct WheelCurve: Sendable, Equatable {
+/// Each notch updates the target; a notch that arrives mid-motion retargets from the current
+/// position while keeping velocity, so stacked notches flow as one motion. Bézier eases last
+/// 200 ms (up to 120 device px) down to 100 ms (480+ device px); spring eases settle within
+/// `springLand`. Rendered offsets snap to whole device pixels.
+public struct WheelEase: Sendable, Equatable {
     public static let longestFrames: Double = 12.0
     public static let shortestFrames: Double = 6.0
     public static let rampStartDevicePx: Double = 120.0
     public static let rampEndDevicePx: Double = 480.0
     public static let epsilonDevicePx: Double = 0.01
+    /// Displacement (points) within which a spring wheel ease lands (velocity under 40× that),
+    /// matching `ScrollGlide.land` (`SPRING_LAND`).
+    public static let springLand: Float = 0.1
+    /// Hard time cap (seconds) so a degenerate spring ease can never spin forever (`SPRING_MAX_T`).
+    public static let springMaxT: Double = 120.0
+    /// Chromium's default ease-in-out control points (`CHROMIUM_BEZIER`).
+    public static let chromiumBezier = CubicBezier(0.42, 0.0, 0.58, 1.0)
+
+    /// Active curve mechanics for one ease (`CurveKind`).
+    public enum Kind: Sendable, Equatable {
+        /// `base` is the curve for fresh segments from rest; `ease` the active segment curve
+        /// (its initial tangent adjusted on retarget); `duration` the segment's seconds.
+        case bezier(base: CubicBezier, ease: CubicBezier, duration: Double)
+        /// `v0` is the initial velocity at `t = 0` of this segment (points per second);
+        /// `landed` is set once settled within `springLand` or landed immediately.
+        case spring(spring: Spring, v0: Double, landed: Bool)
+
+        /// The public curve this kind follows (`CurveKind::curve`).
+        public var curve: WheelCurve {
+            switch self {
+            case .bezier(let base, _, _):
+                return base == WheelEase.chromiumBezier ? .chromium : .cubicBezier(base.x1, base.y1, base.x2, base.y2)
+            case .spring(let spring, _, _):
+                return .spring(spring)
+            }
+        }
+    }
 
     public var from: Double
     public var to: Double
     public var t: Double
-    public var duration: Double
-    public var ease: CubicBezier
-    /// True from creation until the first non-catch-up frame steps it.
+    public var kind: Kind
+    /// Set since a notch began from rest until its first non-catch-up frame: time a frame
+    /// catches up for motion that was already running is none of its.
     public var fresh: Bool
-    /// The last offset this curve wrote to the viewport (for `follow(_:)` adjustments).
+    /// The last offset this curve wrote to the viewport (for `follow(offset:)` adjustments).
     public var appliedOffset: Double
     /// True when a notch aimed at the viewport's end (`stickBottom` follows growth).
     public var toEnd: Bool
 
-    public init(from: Double, to: Double, scale: Double) {
+    /// An ease from `from` to `to`, `scale` device pixels to a point, following `curve`.
+    public init(from: Double, to: Double, scale: Double, curve: WheelCurve = .chromium) {
         self.from = from
         self.to = to
         self.t = 0.0
-        self.duration = Self.duration(delta: to - from, scale: scale)
-        self.ease = CubicBezier(0.42, 0.0, 0.58, 1.0)
+        switch curve {
+        case .chromium:
+            kind = .bezier(base: Self.chromiumBezier, ease: Self.chromiumBezier, duration: Self.duration(delta: to - from, scale: scale))
+        case .cubicBezier(let x1, let y1, let x2, let y2):
+            let base = Self.sanitizeBezier(x1, y1, x2, y2)
+            kind = .bezier(base: base, ease: base, duration: Self.duration(delta: to - from, scale: scale))
+        case .fastStart:
+            kind = .spring(spring: WheelCurve.fastStartSpring, v0: 0.0, landed: false)
+        case .spring(let s):
+            kind = .spring(spring: Self.sanitizeSpring(s), v0: 0.0, landed: false)
+        }
         self.fresh = true
         self.appliedOffset = from
         self.toEnd = false
     }
 
-    private init(
-        from: Double,
-        to: Double,
-        t: Double,
-        duration: Double,
-        ease: CubicBezier,
-        fresh: Bool,
-        appliedOffset: Double,
-        toEnd: Bool
-    ) {
+    private init(from: Double, to: Double, kind: Kind, fresh: Bool, appliedOffset: Double) {
         self.from = from
         self.to = to
-        self.t = t
-        self.duration = duration
-        self.ease = ease
+        self.t = 0.0
+        self.kind = kind
         self.fresh = fresh
         self.appliedOffset = appliedOffset
-        self.toEnd = toEnd
+        self.toEnd = false
     }
 
-    /// Finished resting curve at `at` (`WheelCurve::still`).
-    public static func still(at offset: Double) -> WheelCurve {
-        WheelCurve(
-            from: offset,
-            to: offset,
-            t: 0.0,
-            duration: 0.0,
-            ease: CubicBezier(0.42, 0.0, 0.58, 1.0),
-            fresh: false,
-            appliedOffset: offset,
-            toEnd: false
-        )
+    /// No ease, at rest at `offset`: where a notch's ease starts from when none is running. It is
+    /// finished, so a notch that sends it nowhere new moves nothing (`WheelEase::still`).
+    public static func still(at offset: Double, curve: WheelCurve = .chromium) -> WheelEase {
+        let kind: Kind
+        switch curve {
+        case .chromium:
+            kind = .bezier(base: chromiumBezier, ease: chromiumBezier, duration: 0.0)
+        case .cubicBezier(let x1, let y1, let x2, let y2):
+            let base = sanitizeBezier(x1, y1, x2, y2)
+            kind = .bezier(base: base, ease: base, duration: 0.0)
+        case .fastStart:
+            kind = .spring(spring: WheelCurve.fastStartSpring, v0: 0.0, landed: true)
+        case .spring(let s):
+            kind = .spring(spring: sanitizeSpring(s), v0: 0.0, landed: true)
+        }
+        return WheelEase(from: offset, to: offset, kind: kind, fresh: false, appliedOffset: offset)
+    }
+
+    /// Non-finite control points fall back to Chromium's (`sanitize_bezier`).
+    static func sanitizeBezier(_ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float) -> CubicBezier {
+        if x1.isFinite && y1.isFinite && x2.isFinite && y2.isFinite {
+            return CubicBezier(x1, y1, x2, y2)
+        }
+        return chromiumBezier
+    }
+
+    /// Degenerate springs fall back to `WheelCurve.fastStartSpring` (`sanitize_spring`).
+    static func sanitizeSpring(_ s: Spring) -> Spring {
+        if s.duration.isFinite && s.duration > 0 && s.duration < 1e4
+            && s.bounce.isFinite && s.bounce > -1 && s.bounce < 1 {
+            return s
+        }
+        return WheelCurve.fastStartSpring
+    }
+
+    /// Bézier segment duration in seconds, or `nil` for a spring ease.
+    public var duration: Double? {
+        if case .bezier(_, _, let duration) = kind { return duration }
+        return nil
     }
 
     /// Shifts start and target by any external offset change since `appliedOffset` (`ApplyAdjustment`).
@@ -97,49 +179,107 @@ public struct WheelCurve: Sendable, Equatable {
 
     /// Current eased offset in logical points.
     public var value: Double {
-        if duration <= 0.0 || t >= duration { return to }
-        let (y, _) = ease.evalWithSlope(Float(t / duration))
-        return from + (to - from) * Double(y)
+        switch kind {
+        case .bezier(_, let ease, let duration):
+            if duration <= 0.0 || t >= duration { return to }
+            let (y, _) = ease.evalWithSlope(Float(t / duration))
+            return from + (to - from) * Double(y)
+        case .spring(let spring, let v0, let landed):
+            if landed { return to }
+            if t <= 0.0 { return from }
+            let (d, _) = spring.sample(from: Float(from - to), velocity: Float(v0), target: 0, at: Float(t))
+            return to + Double(d)
+        }
     }
 
     /// Current velocity in points per second.
     public var velocity: Double {
-        if duration <= 0.0 || t >= duration { return 0.0 }
-        let (_, slope) = ease.evalWithSlope(Float(t / duration))
-        return Double(slope) * (to - from) / duration
+        switch kind {
+        case .bezier(_, let ease, let duration):
+            if duration <= 0.0 || t >= duration { return 0.0 }
+            let (_, slope) = ease.evalWithSlope(Float(t / duration))
+            return Double(slope) * (to - from) / duration
+        case .spring(let spring, let v0, let landed):
+            if landed { return 0.0 }
+            if t <= 0.0 { return v0 }
+            let (_, v) = spring.sample(from: Float(from - to), velocity: Float(v0), target: 0, at: Float(t))
+            return Double(v)
+        }
     }
 
     /// True once the curve has reached its target.
     public var isDone: Bool {
-        t >= duration
+        switch kind {
+        case .bezier(_, _, let duration): return t >= duration
+        case .spring(_, _, let landed): return landed
+        }
     }
 
-    /// Advances the curve by `dt` seconds. Infinite `dt` lands immediately.
+    /// Advances the curve by `dt` seconds: a frame's own step, or (`catchUp`) the time a frame
+    /// charges to motion already running, which a notch that came since then doesn't take.
+    /// Infinite `dt` lands immediately.
     public mutating func advance(dt: Double, catchUp: Bool = false) {
+        // Landing at once (reduced motion, or an app that turned the glide off) lands whatever.
         if dt.isInfinite {
             fresh = false
-            t = max(duration, 0.0)
+            switch kind {
+            case .bezier(_, _, let duration): t = max(duration, 0.0)
+            case .spring(let spring, let v0, _): kind = .spring(spring: spring, v0: v0, landed: true)
+            }
             return
         }
+        // A step of nothing (a commit's `step_scroll(0.0)`) isn't the first frame.
         if dt == 0.0 { return }
+        // A Bézier ease from rest starts at its first frame, as Chromium's does (the first frame
+        // after a notch draws where it was and the next frame moves). A spring ease skips
+        // pre-notch catch-up time and steps immediately on its first real frame.
         if fresh {
-            if !catchUp { fresh = false }
-            return
+            if catchUp { return }
+            fresh = false
+            if case .bezier = kind { return }
         }
-        t = min(t + max(0.0, dt), max(duration, 0.0))
+        switch kind {
+        case .bezier(_, _, let duration):
+            t = min(t + dt, max(duration, 0.0))
+        case .spring(let spring, let v0, let landed):
+            if landed { return }
+            t += dt
+            let (d, v) = spring.sample(from: Float(from - to), velocity: Float(v0), target: 0, at: Float(t))
+            if (abs(d) < Self.springLand && abs(v) < 40.0 * Self.springLand) || t >= Self.springMaxT {
+                kind = .spring(spring: spring, v0: v0, landed: true)
+            }
+        }
     }
 
-    /// Retargets to `newTarget` preserving current position and velocity (`UpdateTarget`).
-    /// Returns `false` if already at `newTarget` with nothing left to animate.
+    /// Sends it on to `newTarget` from where it is now, keeping its current curve kind and speed.
+    /// Returns `false` when it's already there and nothing is left to move.
     @discardableResult
     public mutating func retarget(to newTarget: Double, scale: Double) -> Bool {
+        retarget(to: newTarget, scale: scale, curve: kind.curve)
+    }
+
+    /// Sends it on to `newTarget` from where it is now on `curve`, keeping its speed
+    /// (`retarget_with`, Chromium's `UpdateTarget`). Returns `false` when it's already there.
+    @discardableResult
+    public mutating func retarget(to newTarget: Double, scale: Double, curve: WheelCurve) -> Bool {
+        // What it last put the viewport at stays: a new segment starts from there.
         let savedApplied = appliedOffset
-        let moving = sendTo(newTarget, scale: scale)
+        let moving = sendTo(newTarget, scale: scale, curve: curve)
         appliedOffset = savedApplied
         return moving
     }
 
-    private mutating func sendTo(_ newTarget: Double, scale: Double) -> Bool {
+    private mutating func land(at target: Double) {
+        from = target
+        to = target
+        t = 0.0
+        switch kind {
+        case .bezier(let base, let ease, _): kind = .bezier(base: base, ease: ease, duration: 0.0)
+        case .spring(let spring, _, _): kind = .spring(spring: spring, v0: 0.0, landed: true)
+        }
+    }
+
+    private mutating func sendTo(_ newTarget: Double, scale: Double, curve: WheelCurve) -> Bool {
         if abs((to - newTarget) * scale) < Self.epsilonDevicePx {
             to = newTarget
             return !isDone
@@ -147,34 +287,60 @@ public struct WheelCurve: Sendable, Equatable {
         let at = value
         let delta = newTarget - at
         if abs(delta * scale) < Self.epsilonDevicePx {
-            from = newTarget
-            to = newTarget
-            t = 0.0
-            duration = 0.0
+            land(at: newTarget)
             return false
         }
-        if isDone || duration <= 0.0 {
-            self = WheelCurve(from: at, to: newTarget, scale: scale)
+        if isDone {
+            self = WheelEase(from: at, to: newTarget, scale: scale, curve: curve)
             return true
         }
-        let v = velocity
-        let rawBound = (v != 0.0) ? (delta / v * 2.5) : Double.infinity
-        let bound = (abs(v * scale) < Self.epsilonDevicePx || rawBound < 0.0) ? Double.infinity : rawBound
-        let nextDuration = min(Self.duration(delta: delta, scale: scale), bound)
-        if nextDuration < Self.epsilonDevicePx {
-            from = newTarget
+        switch curve {
+        case .chromium, .cubicBezier:
+            let base: CubicBezier
+            if case .cubicBezier(let x1, let y1, let x2, let y2) = curve {
+                base = Self.sanitizeBezier(x1, y1, x2, y2)
+            } else {
+                base = Self.chromiumBezier
+            }
+            if fresh && t == 0.0 {
+                from = at
+                to = newTarget
+                t = 0.0
+                kind = .bezier(base: base, ease: base, duration: Self.duration(delta: delta, scale: scale))
+                return true
+            }
+            let v = velocity
+            // At this speed it would get there in this long, with room to ease out: a long
+            // segment after a fast one would make it rubber-band (`VelocityBasedDurationBound`).
+            // Heading the other way, there's no bound.
+            let rawBound = (v != 0.0) ? (delta / v * 2.5) : Double.infinity
+            let bound = (abs(v * scale) < Self.epsilonDevicePx || rawBound < 0.0) ? Double.infinity : rawBound
+            let nextDuration = min(Self.duration(delta: delta, scale: scale), bound)
+            if nextDuration < Self.epsilonDevicePx {
+                land(at: newTarget)
+                return false
+            }
+            // The new segment starts at the old one's speed (`EaseInOutWithInitialSlope`). It
+            // keeps whether its first frame has come.
+            let slope = Float(min(1000.0, max(-1000.0, v * nextDuration / delta)))
+            let rx1: Float = base.x1 > 1e-3 ? base.x1 : 0.1
+            let ease = CubicBezier(rx1, min(1000, max(-1000, rx1 * slope)), base.x2, base.y2)
+            from = at
             to = newTarget
             t = 0.0
-            duration = 0.0
-            return false
+            kind = .bezier(base: base, ease: ease, duration: nextDuration)
+            return true
+        case .fastStart, .spring:
+            let spring: Spring
+            if case .spring(let s) = curve { spring = Self.sanitizeSpring(s) } else { spring = WheelCurve.fastStartSpring }
+            let v = (fresh && t == 0.0) ? 0.0 : velocity
+            let v0 = Double(ScrollAxisHelper.retargetV(spring: spring, offset: at, v: Float(v), to: newTarget))
+            from = at
+            to = newTarget
+            t = 0.0
+            kind = .spring(spring: spring, v0: v0, landed: false)
+            return true
         }
-        let slope = Float(min(1000.0, max(-1000.0, v * nextDuration / delta)))
-        from = at
-        to = newTarget
-        t = 0.0
-        duration = nextDuration
-        ease = CubicBezier(0.42, 0.42 * slope, 0.58, 1.0)
-        return true
     }
 
     /// Rounds `offset` points onto the nearest whole device pixel (`scale` device px per pt).
@@ -189,7 +355,7 @@ public struct WheelCurve: Sendable, Equatable {
         return min(max(0.0, snapped), limit)
     }
 
-    /// Easing duration in seconds for `delta` logical points at `scale` device pixels per point.
+    /// Bézier easing duration in seconds for `delta` logical points at `scale` device pixels per point.
     public static func duration(delta: Double, scale: Double) -> Double {
         let slope = (shortestFrames - longestFrames) / (rampEndDevicePx - rampStartDevicePx)
         let raw = longestFrames - rampStartDevicePx * slope + abs(delta * scale) * slope
@@ -213,8 +379,32 @@ extension Runtime {
         wheelGlideEnabled && !reducedMotion
     }
 
+    /// Whether mouse-wheel notch easing is on for this runtime (`Runtime::wheel_glide`).
+    public var wheelGlide: Bool { wheelGlideEnabled }
+
+    /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled (default
+    /// `.chromium`, configured by `App.wheelCurve` or `ConfiguredOverlay.wheelCurve`;
+    /// `Runtime::wheel_curve`, a32871137).
+    public var wheelCurve: WheelCurve { wheelCurveSetting }
+
+    /// Sets the easing curve used for whole mouse-wheel notches on this runtime
+    /// (`Runtime::set_wheel_curve`). Subsequent notches, including one retargeting an in-flight
+    /// ease, use `curve`.
+    public func setWheelCurve(_ curve: WheelCurve) {
+        wheelCurveSetting = curve
+    }
+
     internal var hasActiveWheelGlides: Bool {
         !wheelCurvesY.isEmpty || !wheelCurvesX.isEmpty
+    }
+
+    /// `scroll_input_begins` after a notch entered (or retargeted) its ease on viewport `path`.
+    internal func wheelEaseBegan(path: String, at now: Double) {
+        releaseHoverHold()
+        dismissHelp(at: now)
+        if let scrollIdx = nodeByPath[path] {
+            cancelPressedOnScrollIfNeeded(scrollNodeIndex: scrollIdx, at: now)
+        }
     }
 
     internal func wheelTargetY(for path: String) -> Float {
@@ -263,13 +453,14 @@ extension Runtime {
         let limitD = Double(limit)
         let curOffset = Double(scrollOffsets[path]?.y ?? 0)
         let scale = Double(inputScale())
-        var curve = wheelCurvesY[path] ?? WheelCurve.still(at: curOffset)
+        let curveCfg = wheelCurveSetting
+        var curve = wheelCurvesY[path] ?? WheelEase.still(at: curOffset, curve: curveCfg)
         curve.follow(offset: curOffset)
         let rawTarget = curve.target - Double(dy)
         let clamped = min(max(0.0, rawTarget), limitD)
-        let target = WheelCurve.onGridOrEnd(clamped, max: limitD, scale: scale)
+        let target = WheelEase.onGridOrEnd(clamped, max: limitD, scale: scale)
         let sticks = nodeByPath[path].map { flatNodes[$0].el.layout.stickBottom } ?? false
-        let moving = curve.retarget(to: target, scale: scale)
+        let moving = curve.retarget(to: target, scale: scale, curve: curveCfg)
         curve.aimedAtEnd(sticks && limitD > 0.5 && (limitD - target) * scale < 1.0)
         if !moving {
             if wheelCurvesY[path] != nil {
@@ -290,6 +481,10 @@ extension Runtime {
         wheelCurvesY[path] = curve
         scrollGlidingPaths.remove(path)
         if !curve.toEnd { wasPinnedToBottom.remove(path) }
+        // a32871137: run after entering the wheel ease so `releaseHoverHold` sees layout moving
+        // and hover follows rows carried under a still pointer; a moving notch cancels a held
+        // press inside the viewport (`scroll_input_begins` + `scroll_cancels_press`).
+        wheelEaseBegan(path: path, at: now)
         wakeAt(now)
         return true
     }
@@ -302,12 +497,13 @@ extension Runtime {
         let isRtl = nodeByPath[path].map { flatNodes[$0].flow == .rtl } ?? false
         let signDx = isRtl ? -Double(dx) : Double(dx)
         let scale = Double(inputScale())
-        var curve = wheelCurvesX[path] ?? WheelCurve.still(at: curOffset)
+        let curveCfg = wheelCurveSetting
+        var curve = wheelCurvesX[path] ?? WheelEase.still(at: curOffset, curve: curveCfg)
         curve.follow(offset: curOffset)
         let rawTarget = curve.target - signDx
         let clamped = min(max(0.0, rawTarget), limitD)
-        let target = WheelCurve.onGridOrEnd(clamped, max: limitD, scale: scale)
-        let moving = curve.retarget(to: target, scale: scale)
+        let target = WheelEase.onGridOrEnd(clamped, max: limitD, scale: scale)
+        let moving = curve.retarget(to: target, scale: scale, curve: curveCfg)
         if !moving {
             wheelCurvesX.removeValue(forKey: path)
             return false
@@ -324,6 +520,7 @@ extension Runtime {
         wheelCurvesX[path] = curve
         slice2State.scrollHorizontalVelocities.removeValue(forKey: path)
         scrollGlidingPaths.remove(path)
+        wheelEaseBegan(path: path, at: now)
         wakeAt(now)
         return true
     }
@@ -354,7 +551,7 @@ extension Runtime {
                 }
                 curve.advance(dt: stepDt, catchUp: catchUp)
                 let raw = curve.isDone ? curve.target : curve.value
-                let nextY = Float(WheelCurve.onGridOrEnd(raw, max: limitD, scale: scale))
+                let nextY = Float(WheelEase.onGridOrEnd(raw, max: limitD, scale: scale))
                 curve.applied(Double(nextY))
                 if abs(nextY - cur.y) > 1e-6 {
                     let next = Vec2(cur.x, nextY)
@@ -388,7 +585,7 @@ extension Runtime {
                 curve.follow(offset: Double(cur.x))
                 curve.advance(dt: stepDt, catchUp: catchUp)
                 let raw = curve.isDone ? curve.target : curve.value
-                let nextX = Float(WheelCurve.onGridOrEnd(raw, max: limitD, scale: scale))
+                let nextX = Float(WheelEase.onGridOrEnd(raw, max: limitD, scale: scale))
                 curve.applied(Double(nextX))
                 if abs(nextX - cur.x) > 1e-6 {
                     let next = Vec2(nextX, cur.y)
@@ -415,5 +612,28 @@ extension Runtime {
             }
         }
         return movedAny
+    }
+}
+
+// MARK: - App / overlay wheel curve builders (`app/config.rs`, `overlay/options.rs`, a32871137)
+
+extension App {
+    /// Sets the easing curve whole mouse-wheel notches use when `wheelGlide` is enabled for this
+    /// app's window (default `.chromium`). `Tx.setWheelCurve` switches it while running
+    /// (`App::wheel_curve`).
+    ///
+    /// ```swift
+    /// App(spec).wheelCurve(.fastStart).run()
+    /// ```
+    public func wheelCurve(_ curve: WheelCurve) -> App<State> {
+        var copy = self; copy.wheelCurveSetting = curve; return copy
+    }
+}
+
+extension ConfiguredOverlay {
+    /// Easing curve used for whole mouse-wheel notches in this overlay when wheel glide is
+    /// enabled (`ConfiguredOverlay::wheel_curve`).
+    public func wheelCurve(_ curve: WheelCurve) -> Self {
+        var copy = self; copy.options.wheelCurve = curve; return copy
     }
 }

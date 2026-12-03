@@ -554,6 +554,8 @@ final class LinuxWindowSession<State> {
         runtime = hostedApp.makeRuntime(viewport: initial.logical, pixelScale: initial.scale,
                                         systemDark: parsed.darkOverride, reducedMotion: parsed.reducedMotion,
                                         waker: waker, sceneName: parsed.sceneName)
+        // Linux/BSD hosts get no OS trackpad momentum: Rune synthesizes it (window/host.rs, 93b148549).
+        runtime.setTrackpadMomentum(TrackpadMomentum.nativeDefault)
         runtime.hotContentViewSetter = { newView in
             rootBox.content = newView
         }

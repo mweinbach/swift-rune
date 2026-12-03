@@ -322,13 +322,13 @@ struct UpstreamParity100Tests {
     @Test("#1150: WheelCurve eases on Chromium's kInverseDelta curve, snaps to device grid, and lands when wheel glide is off")
     func wheelNotchGlideParity() {
         // Duration ramp: 200ms up to 120 dev px, 100ms at >= 480 dev px.
-        #expect(abs(WheelCurve.duration(delta: 60, scale: 2.0) - 0.2) < 1e-6)
-        #expect(abs(WheelCurve.duration(delta: 240, scale: 2.0) - 0.1) < 1e-6)
+        #expect(abs(WheelEase.duration(delta: 60, scale: 2.0) - 0.2) < 1e-6)
+        #expect(abs(WheelEase.duration(delta: 240, scale: 2.0) - 0.1) < 1e-6)
         // Device grid snapping & end priority within 1 device pixel.
-        #expect(WheelCurve.devicePixel(10.3, scale: 2.0) == 10.5)
-        #expect(WheelCurve.onGridOrEnd(99.8, max: 100.0, scale: 2.0) == 100.0)
+        #expect(WheelEase.devicePixel(10.3, scale: 2.0) == 10.5)
+        #expect(WheelEase.onGridOrEnd(99.8, max: 100.0, scale: 2.0) == 100.0)
 
-        var curve = WheelCurve(from: 0, to: 100, scale: 2.0)
+        var curve = WheelEase(from: 0, to: 100, scale: 2.0)
         curve.advance(dt: 1.0 / 60.0) // first frame consumes `fresh`
         #expect(curve.value == 0)
         curve.advance(dt: 0.05)

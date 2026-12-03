@@ -1154,8 +1154,10 @@ public final class Runtime<State> {
     internal var scrollGlidingPaths: Set<String> = []
     /// Chromium-style notched mouse wheel glide toggle (`Runtime::set_wheel_glide`, `#1150`).
     internal var wheelGlideEnabled: Bool = true
-    internal var wheelCurvesY: [String: WheelCurve] = [:]
-    internal var wheelCurvesX: [String: WheelCurve] = [:]
+    /// Easing curve for whole wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`, a32871137).
+    internal var wheelCurveSetting: WheelCurve = .chromium
+    internal var wheelCurvesY: [String: WheelEase] = [:]
+    internal var wheelCurvesX: [String: WheelEase] = [:]
     private var lastWheelGlideTime: Double? = nil
     internal var directScrolledPaths: Set<String> = []
     internal var virtualLists: [String: RuntimeVirtualListState] = [:]
@@ -2529,6 +2531,8 @@ public final class Runtime<State> {
         fireTouchHold(at: now)
         if !skipFramePoll {
             commitInputApartFromFramePoll(at: now, polls: poll != nil)
+            // The frame's poll answers a `Tx.requestPoll` made since the last one.
+            sync2921.pendingPollRequested = false
             if runPoll(at: now) { framePollChanged() }
         }
         frameTookDispatchedInput()
@@ -2554,6 +2558,8 @@ public final class Runtime<State> {
         stepKitHoverDelaysOnFrame(at: now)
         fireHoverDelays(at: now)
         flushPendingSentKeys(at: now)
+        // `run_poll_follow_ups` for `Tx.requestPoll` asked during this frame (4e7faa49d).
+        runRequestedPollFollowUps(at: now)
         insideFramePollOrInput = false
         promotePendingWakes(at: now)
 
@@ -2714,6 +2720,7 @@ public final class Runtime<State> {
                 let nid = NodeId.hash("scroll:" + path)
                 if var cur = scrollStore.get(nid, Props.SCROLL) {
                     var wasGliding = false
+                    let handGlide = scrollOffsetAims[path]?.hand == true
                     if scrollGlidingPaths.contains(path), let landed = landScrollGlideLanes(path: path) {
                         // Upstream `offset.rs::glide_axis` (`LAND = 0.1`, `|v| < 40 * LAND`) lands
                         // each axis of a glide at its exact end on its own.
@@ -2731,7 +2738,7 @@ public final class Runtime<State> {
                     if scrollOffsets[path] != clamped {
                         scrollOffsets[path] = clamped
                         frameMovedScrollPaths.insert(path)
-                        if !wasGliding && !scrollGlidingPaths.contains(path) {
+                        if handGlide || (!wasGliding && !scrollGlidingPaths.contains(path)) {
                             markScrollMovedByHand(path: path)
                         }
                         anyScrollMoved = true
@@ -4427,8 +4434,9 @@ public final class Runtime<State> {
                 if el.layout.stickBottom {
                     let firstMount = !wasPinnedToBottom.contains(path) && scrollOffsets[path] == nil
                     let pinsBottom = activePendingSettle == .pinBottom || commitKind.pinsBottom
-                    let wasAtBottom = pinsBottom || firstMount ||
-                        wasPinnedToBottom.contains(path) || (oldMax.y - curScroll.y <= 2.0)
+                    // a1c125853 (`virtuals.rs`): a keep on the viewport leaves its offset to the keep.
+                    let wasAtBottom = pinsBottom || firstMount || (!viewportKept(path) &&
+                        (wasPinnedToBottom.contains(path) || (oldMax.y - curScroll.y <= 2.0)))
                     if wasAtBottom {
                         let jumped = abs(curScroll.y - maxSY) > 0.5 && !firstMount
                         curScroll.y = maxSY
@@ -14243,6 +14251,7 @@ public final class Runtime<State> {
         if mouse && recordRawPointerButton(button, pressed: true) {
             return
         }
+        if mouse { interruptScrollCoast(nil) }
         let inputMark = noteInput(at: now)
         let focusBeforePress = focusedPath
         defer {
@@ -15975,7 +15984,8 @@ public final class Runtime<State> {
             return true
         }
 
-        if pageScroll(ev, at: now) {
+        // `KeyOutcome::Scrolled` (f80b6982d): consumed, without a view commit.
+        if pageScroll(ev, at: now).consumed {
             return true
         }
 
@@ -15996,15 +16006,15 @@ public final class Runtime<State> {
 
     /// Unclaimed arrows and Space scroll a focused scroller. Page keys can also target a
     /// focused descendant, the scroll view under the pointer, or another overflowing view.
-    private func pageScroll(_ ev: KeyEvent, at now: Double) -> Bool {
-        guard !ev.mods.cmd, !ev.mods.alt, !ev.mods.ctrl else { return false }
+    private func pageScroll(_ ev: KeyEvent, at now: Double) -> KeyOutcome {
+        guard !ev.mods.cmd, !ev.mods.alt, !ev.mods.ctrl else { return .ignored }
         let targetIdx: Int
         let focusedScrollerKey: Bool
         switch ev.key {
         case .arrowUp, .arrowDown, .space, .text(" "):
             guard !ev.mods.shift || ev.key == .space || ev.key == .text(" "),
                   let path = focusedPath, let idx = nodeByPath[path],
-                  isPageableScroller(idx) else { return false }
+                  isPageableScroller(idx) else { return .ignored }
             targetIdx = idx
             focusedScrollerKey = true
         case .pageUp, .pageDown, .home, .end:
@@ -16030,11 +16040,11 @@ public final class Runtime<State> {
             }
             let hoveredIdx = scrollAt(pointerPosition.x, pointerPosition.y).flatMap { nodeByPath[$0] }
             guard let idx = focusedIdx.flatMap(around) ?? hoveredIdx.flatMap(around)
-                ?? flatNodes.indices.first(where: pageable) else { return false }
+                ?? flatNodes.indices.first(where: pageable) else { return .ignored }
             targetIdx = idx
             focusedScrollerKey = false
         default:
-            return false
+            return .ignored
         }
 
         let node = flatNodes[targetIdx]
@@ -16069,11 +16079,9 @@ public final class Runtime<State> {
         }
         slice2State.touchOverscrollY.removeValue(forKey: path)
         markScrollMovedByHand(path: path)
-        directScrolledPaths.insert(path)
-        pendingCommitKind = pendingCommitKind.instant()
         logInputEvent("\(focusedScrollerKey ? "scroll" : "page") \(ev.key)")
-        dirtyCommit(at: now, why: CommitWhy.input)
-        return true
+        finishBuiltInKeyScroll(path: path, at: now)
+        return .scrolled
     }
 
     public func paste(_ content: ClipboardContent, at now: Double) {
@@ -16668,6 +16676,7 @@ public final class Runtime<State> {
         if let (sans, mono) = tx.runtimeActions["fontFamilies"] as? (String, String) {
             setFontFamilies(sans, mono)
         }
+        applyTxWheelSettings(tx)
         var blurDroppedFocus = false
         if tx.blurFocusRequested {
             blurDroppedFocus = (focusedPath != nil || focusedKey != nil)
@@ -16787,7 +16796,8 @@ public final class Runtime<State> {
                 guard let index = scrollViewportForOffset(key: req.key, x: req.x, y: req.y) else { continue }
                 let path = flatNodes[index].path
                 let cur = scrollOffsets[path] ?? .zero
-                applyScrollOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, cut: false, animNow: animNow, recordJump: true)
+                let moved = applyScrollOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, cut: false, animNow: animNow, recordJump: true, hand: req.hand)
+                if req.hand { handScrollBegan(path: path, moved: moved, at: now) }
                 if scrollOffsets[path] != cur {
                     frameMovedScrollPaths.insert(path)
                     anySnapped = true
@@ -17101,6 +17111,7 @@ public final class Runtime<State> {
                 survivedMinimize = nil
             }
             let shouldDirty = changed || tx.isForceCommitRequested
+            let wheelStale = txWheelSettingsStale(tx)
             applyTx(
                 tx,
                 at: t,
@@ -17125,6 +17136,7 @@ public final class Runtime<State> {
                 || tx.fontSmoothingRequest.map { $0 != fontSmoothing } == true
                 || tx.textDisplayPolicyRequest.map { $0 != textDisplayPolicy } == true
                 || (needsCommit && !prevNeedsCommit)
+                || wheelStale
             let stale = changed || txHasFrameWork || (tx.blurFocusRequested && hadFocusBeforeUpdate)
             return (stale, survivedMinimize)
         }

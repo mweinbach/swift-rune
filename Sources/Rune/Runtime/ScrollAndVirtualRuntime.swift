@@ -669,6 +669,8 @@ extension Runtime {
             }
         }
 
+        pinned.formUnion(virtualRowsStillShowing(listPath: path, viewport: vpPath, keys: keys, mounted: vState.lastMountedRange))
+
         let mounted: Range<Int>
         let wantedMore: Bool
         let missing: Int
@@ -1130,7 +1132,12 @@ extension Runtime {
         var seenStackPaths: Set<String> = []
         var hiddenCutsByScroll: [String: Float] = [:]
         var heldByScroll: [String: [(growthKey: String, below: Float)]] = [:]
-        var reopenedFolds: [(scrollPath: String, growthKey: String, rowPath: String, giving: Bool)] = []
+        var reopenedFolds: [(scrollPath: String, growthKey: String, rowPath: String, giving: Bool, lifted: Bool)] = []
+        /// Pre-order position of each walked path while keeps are pending (`nodes` index for
+        /// `ride_from_end`'s held-above check, a1c125853).
+        var walkOrder: [String: Int] = [:]
+        /// Growth stack path of each reopened fold row (`c` in `ride_from_end`).
+        var foldStackPaths: [String: String] = [:]
     }
 
     @inline(never)
@@ -1327,9 +1334,11 @@ extension Runtime {
                             let shutting = effectiveH < existing.track.target - 1e-4
                             let reopening = effectiveH > existing.track.target + 1e-4
                             let wasGiving = (existing.track.give != nil)
-                            if reopening && (existing.track.currentLift() > 0 || (el.foldGlideSpec != nil && existing.track.target > 1e-4)) {
+                            let lifted = existing.track.currentLift() > 0
+                            if reopening && (lifted || (el.foldGlideSpec != nil && existing.track.target > 1e-4)) {
                                 if let vp = enclosingScrollPath {
-                                    accum.reopenedFolds.append((scrollPath: vp, growthKey: gKey, rowPath: path, giving: wasGiving))
+                                    accum.reopenedFolds.append((scrollPath: vp, growthKey: gKey, rowPath: path, giving: wasGiving, lifted: lifted))
+                                    if let sp = parentStackPath { accum.foldStackPaths[path] = sp }
                                 }
                             }
                             existing.track.linearEdge = live
@@ -1463,7 +1472,9 @@ extension Runtime {
             parentWorldY: 0,
             inheritedScale: 1
         )]
+        let trackWalkOrder = scrollRequestsState.hasKeeps
         while let item = dfsStack.popLast() {
+            if trackWalkOrder { accum.walkOrder[item.path] = accum.walkOrder.count }
             let (ownStackPath, nextGrowth, nextScrollPath, childParentWorldY, myScale) = processGrowthWalkNode(
                 el: item.el,
                 res: item.res,
@@ -1622,6 +1633,15 @@ extension Runtime {
             let vp = reopened.scrollPath
             let pinned = wasPinnedToBottom.contains(vp)
             guard pinned || reopened.giving else { continue }
+            // a1c125853 `ride_from_end`: opening from rest (`!giving && !lifted`), an explicit
+            // `Tx.keepOnScreen` holding the fold's header or any row at or above it unpins the
+            // viewport instead of letting go, so the kept row stays still.
+            if !reopened.giving && !reopened.lifted
+                && keepHoldsAboveFold(viewport: vp, rowPath: reopened.rowPath,
+                                      stackPath: accum.foldStackPaths[reopened.rowPath], walkOrder: accum.walkOrder) {
+                wasPinnedToBottom.remove(vp)
+                continue
+            }
             result.foldOpens.append(PendingFoldOpen(
                 viewport: vp, foldPrefix: reopened.rowPath, giving: reopened.giving, pinned: pinned
             ))
@@ -1645,6 +1665,27 @@ extension Runtime {
             lastGrowthStepTime = now
         }
         return result
+    }
+
+    /// Whether a pending keep on viewport `viewport` holds fold row `rowPath` (its header or
+    /// anything inside it) or a row above it (`ride_from_end`'s `held_above`, a1c125853). Mounted
+    /// keeps compare the commit's pre-order position; a keep on an unmounted virtual row of the
+    /// fold's own stack compares list indices.
+    private func keepHoldsAboveFold(viewport: String, rowPath: String, stackPath: String?, walkOrder: [String: Int]) -> Bool {
+        let rowPrefix = rowPath + "/"
+        let rowOrder = walkOrder[rowPath]
+        return scrollRequestsState.keeps.contains { k in
+            guard k.viewport == viewport else { return false }
+            if k.path == rowPath || k.path.hasPrefix(rowPrefix) { return true }
+            if let rowOrder, let ki = walkOrder[k.path] { return ki < rowOrder }
+            guard let vr = k.virtualRow, let stackPath, vr.listPath == stackPath,
+                  let list = virtualLists[stackPath],
+                  let ki = list.rowPlaces.index(of: vr.rowKey),
+                  let rowKey = rowPath.split(separator: "/").last.map(String.init),
+                  let ji = list.rowPlaces.index(of: rowKey) ?? nodeByPath[rowPath].flatMap({ flatNodes[$0].key }).flatMap({ list.rowPlaces.index(of: $0) })
+            else { return false }
+            return ki <= ji
+        }
     }
 
     private func linkGrowthRuns(
@@ -2150,7 +2191,8 @@ extension Runtime {
             guard count > 0 else { continue }
             let (prefix, total) = vState.computeOffsets(estimated: meta.estimate)
             let topOffset = max(0, (listWorldY[meta.listPath] ?? sInfo.y) - sInfo.y)
-            let pinned = (pinBottom && meta.stickBottom) || wasPinnedToBottom.contains(meta.scrollPath)
+            // a1c125853 (`virtuals.rs`): a keep on the viewport leaves its offset to the keep.
+            let pinned = (pinBottom && meta.stickBottom) || (!viewportKept(meta.scrollPath) && wasPinnedToBottom.contains(meta.scrollPath))
             let destination = pendingVirtualReveal(places: vState.rowPlaces, list: meta.listPath)
             var rawOff = scrollOffsets[meta.scrollPath]?.y ?? 0
             if destination == nil, !pinned,
@@ -2649,15 +2691,8 @@ extension Runtime {
             let maxExt = scrollMaxExtents[vPath] ?? .zero
 
             if flatNodes.contains(where: { $0.path == k.path }) {
-                let vpPrefix = vPath + "/"
-                let isGrowing = slice2State.growthScrollByKey.contains { (gKey, vp) in
-                    vp == vPath
-                        && (growthRows[gKey]?.track).map { $0.target > $0.h + (1.0 / 128.0) } == true
-                        && (slice2State.growthRowPathByKey[gKey]?.hasPrefix(vpPrefix) ?? false)
-                }
-                if isGrowing {
-                    wasPinnedToBottom.remove(vPath)
-                }
+                // a1c125853: a growing viewport, or a pinned one whose end grew past it, unpins.
+                unpinGrowingKeptViewport(vPath, offset: cur.y, max: maxExt.y)
                 // Mounted anchors follow drawn geometry in `followKeeps(frameOut:at:)`.
                 continue
             }
@@ -2677,8 +2712,13 @@ extension Runtime {
 
             let delta = laidRelTop - k.was
             if abs(delta) < (1.0 / 64.0) { continue }
-            let toY = max(0, min(maxExt.y, cur.y + delta))
-            if abs(toY - cur.y) < 1e-5 { continue }
+            let want = cur.y + delta
+            let toY = max(0, min(maxExt.y, want))
+            if abs(toY - cur.y) < 1e-5 {
+                // 7f30e7619: a keep the bottom end clamps re-pins `stickBottom`.
+                if vNode.el.layout.stickBottom && want > maxExt.y + 0.5 { wasPinnedToBottom.insert(vPath) }
+                continue
+            }
 
             let next = Vec2(cur.x, toY)
             let nid = NodeId.hash("scroll:\(vPath)")
@@ -2687,11 +2727,7 @@ extension Runtime {
             scrollGlidingPaths.remove(vPath)
             keepDeltas[vPath] = Vec2(0, toY - cur.y)
             noteSnapPhaseAnchorShift(viewport: vPath, delta: Double(toY - cur.y))
-            if vNode.el.layout.stickBottom && delta >= 0 && maxExt.y > 0.5 && abs(toY - maxExt.y) <= 1.0 {
-                wasPinnedToBottom.insert(vPath)
-            } else if toY < maxExt.y - 1.0 {
-                wasPinnedToBottom.remove(vPath)
-            }
+            keepLanded(path: vPath, stick: vNode.el.layout.stickBottom, delta: delta, want: want, toY: toY, max: maxExt.y)
         }
 
         if !keepDeltas.isEmpty {
@@ -2731,8 +2767,13 @@ extension Runtime {
             if abs(delta) < (1.0 / 64.0) { continue }
             let cur = scrollOffsets[k.viewport] ?? .zero
             let maxExt = scrollMaxExtents[k.viewport] ?? .zero
-            let toY = max(0, min(maxExt.y, cur.y + delta))
-            if abs(toY - cur.y) < 1e-5 { continue }
+            let want = cur.y + delta
+            let toY = max(0, min(maxExt.y, want))
+            if abs(toY - cur.y) < 1e-5 {
+                // 7f30e7619: a keep the bottom end clamps re-pins `stickBottom`.
+                if sNode.el.layout.stickBottom && want > maxExt.y + 0.5 { wasPinnedToBottom.insert(k.viewport) }
+                continue
+            }
 
             let next = Vec2(cur.x, toY)
             let nid = NodeId.hash("scroll:\(k.viewport)")
@@ -2742,11 +2783,7 @@ extension Runtime {
             updateScrollMode(forPath: k.viewport, event: .moved)
             deltas[k.viewport] = Vec2(0, (deltas[k.viewport]?.y ?? 0) + (toY - cur.y))
             noteSnapPhaseAnchorShift(viewport: k.viewport, delta: Double(toY - cur.y))
-            if sNode.el.layout.stickBottom && delta >= 0 && maxExt.y > 0.5 && abs(toY - maxExt.y) <= 1.0 {
-                wasPinnedToBottom.insert(k.viewport)
-            } else if toY < maxExt.y - 1.0 {
-                wasPinnedToBottom.remove(k.viewport)
-            }
+            keepLanded(path: k.viewport, stick: sNode.el.layout.stickBottom, delta: delta, want: want, toY: toY, max: maxExt.y)
         }
 
         // A centred row or text mark can move again when neighbouring virtual rows measure.
@@ -3171,8 +3208,9 @@ extension Runtime {
         }
 
         /// `offset.rs::scroll_to_offsets` + `apply_jumps` (`ScrollOffsetRequests.swift`).
-        func applyOffsetRequest(path: String, x: Float?, y: Float?, glide: Spring?) {
-            applyScrollOffsetRequest(path: path, x: x, y: y, glide: glide, cut: cut, animNow: now, recordJump: true)
+        func applyOffsetRequest(path: String, x: Float?, y: Float?, glide: Spring?, hand: Bool = false) {
+            let moved = applyScrollOffsetRequest(path: path, x: x, y: y, glide: glide, cut: cut, animNow: now, recordJump: true, hand: hand)
+            if hand { handScrollBegan(path: path, moved: moved, at: now) }
         }
 
         for landing in offsets {
@@ -3208,7 +3246,7 @@ extension Runtime {
             } else if let vIdx = scrollViewportForOffset(key: req.key, x: req.x, y: req.y) {
                 let path = flatNodes[vIdx].path
                 // Only the axes the request names move (`offset.rs`: `r.x` / `r.y`).
-                applyOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide)
+                applyOffsetRequest(path: path, x: req.x, y: req.y, glide: req.glide, hand: req.hand)
             }
         }
 

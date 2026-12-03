@@ -208,8 +208,9 @@ extension Runtime {
             }
         }
         if tx.requestPollRequested {
-            sync2921.pendingPollRequested = true
-            dirtyCommit(at: now, why: CommitWhy.poll)
+            // A follow-up poll, not a commit: only a poll that reports a change commits, so a
+            // pending `Tx.liveOnly` check stays armed until it answers (4e7faa49d).
+            noteRequestedPoll()
         }
         if tx.requestUrgentFrameRequested {
             sync2921.pendingUrgentFrame = true
@@ -399,6 +400,7 @@ extension Runtime {
         let path = flatNodes[idx].path
         let cur = scrollOffsets[path] ?? .zero
         let nid = NodeId.hash("scroll:" + path)
+        interruptScrollCoastForOffsetRequest(path: path, x: true, y: true)
         cancelWheelGlides(for: path, vertical: true, horizontal: true)
         scrollStore.snap(nid, Props.SCROLL, to: cur)
         scrollGlidingPaths.remove(path)

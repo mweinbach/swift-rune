@@ -254,14 +254,18 @@ internal struct WheelLock {
 
     /// A delta arrived at `now`, on (dx, dy) points: a gesture idle too long, ended, or wholly
     /// on the other axis (Shift let go, a tilt, a second wheel), is over, and this delta starts
-    /// the next.
-    mutating func delta(at now: Double, dx: Float, dy: Float, pending: AttemptToken?) {
+    /// the next. Returns whether it cut short a phased gesture the platform never ended (the
+    /// trackpad pan it drove is lost, 93b148549).
+    @discardableResult
+    mutating func delta(at now: Double, dx: Float, dy: Float, pending: AttemptToken?) -> Bool {
         let phased = phase.isPhased
         let idle = phased ? Self.phasedIdle : Self.wheelIdle
         let flipped = !phased && run.arriving.isHorizontalAxis.map { $0 ? dx == 0 : dy == 0 } == true
-        let stale = phase.endedAt != nil || phase.at.map { now - $0 > idle } ?? true || flipped
+        let ended = phase.endedAt != nil
+        let stale = ended || phase.at.map { now - $0 > idle } ?? true || flipped
         if stale { restart(pending: pending) }
         phase = phase.moving(to: now)
+        return stale && phased && !ended
     }
 
     /// Keep the original viewport within 10 points of the start and 0.5 seconds of the last delta.
@@ -286,9 +290,11 @@ internal struct WheelLock {
 
     /// The platform began a gesture at `now`: its first delta picks the axis afresh, unless it
     /// is the momentum of one that just ended. `active`: the arriving gesture has an owner;
-    /// `queued`: a delta of it still waits for `onWheel` handlers.
-    mutating func began(at now: Double, active: Bool, queued: Bool, pending: AttemptToken?) {
-        let isMomentum = !phase.isMomentum && (active || queued)
+    /// `queued`: a delta of it still waits for `onWheel` handlers. `osMomentum`: macOS sends its
+    /// own momentum phase; hosts with synthesized momentum start a fresh gesture on every
+    /// `began` (93b148549).
+    mutating func began(at now: Double, active: Bool, queued: Bool, pending: AttemptToken?, osMomentum: Bool = true) {
+        let isMomentum = osMomentum && !phase.isMomentum && (active || queued)
             && phase.endedAt.map { now - $0 <= Self.momentumGap } == true
         if !isMomentum {
             restart(pending: pending)

@@ -150,6 +150,9 @@ public struct ScrollOffsetRequest: Sendable, Equatable {
     public var glide: Spring?
     public var anchor: Bool
     public var centerAnchor: Bool
+    /// True for hand-driven glides (`Tx.scrollToWithHand`, a32871137): releases the hover hold,
+    /// cancels any held press in the scrolled viewport, and reports the move as by hand.
+    public var hand: Bool
 
     public init(
         key: String,
@@ -157,7 +160,8 @@ public struct ScrollOffsetRequest: Sendable, Equatable {
         y: Float? = nil,
         glide: Spring? = nil,
         anchor: Bool = false,
-        centerAnchor: Bool = false
+        centerAnchor: Bool = false,
+        hand: Bool = false
     ) {
         self.key = key
         self.x = x
@@ -165,5 +169,6 @@ public struct ScrollOffsetRequest: Sendable, Equatable {
         self.glide = glide
         self.anchor = anchor
         self.centerAnchor = centerAnchor
+        self.hand = hand
     }
 }

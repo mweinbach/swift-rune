@@ -17,7 +17,7 @@ extension Runtime {
     /// by its momentum, is over, and this delta starts the next. Without phases, a delta wholly
     /// on the other axis (Shift let go, a tilt, a second wheel) also starts a new gesture.
     internal func wheelDeltaArrived(dx: Float, dy: Float, now: Double) {
-        inputMachines.wheelLock.delta(at: now, dx: dx, dy: dy, pending: wheelPending)
+        if inputMachines.wheelLock.delta(at: now, dx: dx, dy: dy, pending: wheelPending) { trackpadLost() }
     }
 
     /// The platform began a trackpad gesture (`GesturePhase.began` on a wheel event): its first
@@ -29,18 +29,22 @@ extension Runtime {
         // the gesture yet (`wheel_queued(Some(gesture))`).
         let queued = pending == inputMachines.wheelLock.gesture
         let active = inputMachines.wheelLock.owner != .unpicked
-        inputMachines.wheelLock.began(at: now, active: active, queued: queued, pending: pending)
+        inputMachines.wheelLock.began(at: now, active: active, queued: queued, pending: pending, osMomentum: !trackpadMomentum)
+        if trackpadMomentum { trackpadBegan(now: now) }
     }
 
     /// The platform ended a trackpad gesture (`GesturePhase.ended` or `.cancelled`)
     /// (`Runtime::wheel_ended`).
     public func wheelEnded(now: Double) {
         inputMachines.wheelLock.ended(at: now)
+        // No delta waits for `onWheel` handlers here (`!wheel_queued(None)`, see `wheelPending`).
+        if trackpadMomentum { trackpadEnded(now: now) }
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here
     /// (`Runtime::wheel_lost`).
     public func wheelLost() {
         inputMachines.wheelLock.lost(pending: wheelPending)
+        trackpadLost()
     }
 }

@@ -1284,6 +1284,7 @@ public struct App<State> {
     public var vsyncEnabled: Bool = true
     public var mediaKeysEnabled: Bool = false
     public var wheelGlideEnabled: Bool = true
+    public var wheelCurveSetting: WheelCurve = .chromium
     public var wheelLinePoints: Float? = nil
     public var revealFpsValue: Float? = nil
     public var ambientFpsValue: Float? = nil
@@ -2235,6 +2236,8 @@ public struct App<State> {
         runtime.hotStateCodec = hotStateCodecValue
         runtime.srgbBlend = srgbBlendEnabled
         runtime.fontSmoothing = fontSmoothingMode
+        runtime.setWheelGlide(wheelGlideEnabled)
+        runtime.setWheelCurve(wheelCurveSetting)
         runtime.textDisplayPolicy = textDisplayPolicyValue
         if let info = displayRenderingInfoValue {
             _ = runtime.setDisplayRenderingInfo(info)
