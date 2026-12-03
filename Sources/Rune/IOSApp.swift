@@ -608,6 +608,28 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         invalidateFrame()
     }
 
+    // MARK: - VoiceOver view gestures (upstream f64ce275d `platform/ios/accessibility.rs`)
+
+    /// Two-finger Z scrub: Escape goes to Rune; an open modal always consumes the gesture.
+    public override func accessibilityPerformEscape() -> Bool {
+        let handled = runtime.iosAccessibilityPerformEscape { [self] in
+            runtime.keyDown(KeyEvent(key: .escape), at: nowSeconds())
+        }
+        if handled { invalidateFrame() }
+        return handled
+    }
+
+    /// Three-finger swipe: pages the scroll container of the VoiceOver-focused element.
+    public override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        let focused = (UIAccessibility.focusedElement(using: .notificationVoiceOver) as? RuneUIAccessibilityElement)?.nodeId
+        guard runtime.iosAccessibilityScroll(target: focused, rawDirection: direction.rawValue, at: nowSeconds()) else {
+            return false
+        }
+        invalidateFrame()
+        UIAccessibility.post(notification: .pageScrolled, argument: nil)
+        return true
+    }
+
     // MARK: - UITextInput (full IME / marked-text / selection / geometry support)
 
     public var beginningOfDocument: UITextPosition { RuneTextPosition(offset: 0) }
