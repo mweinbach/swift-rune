@@ -2072,8 +2072,20 @@ internal enum LuauUIBridge {
         }
     }
 
+    /// Applies the collected props in four out-of-line groups (same order as before). Each
+    /// `el = el.modifier()` reserves its own `El`-sized slot in debug builds, so one function
+    /// holding every group had an ~83 KB frame on the deep Luau row-build stack (it overflowed
+    /// 512 KB swift-testing threads under a virtual list); now only one group's frame is live.
     @inline(never)
     private static func finalizeAppliedProps<State>(_ el: inout El<State>, state: ApplyPropState, isText: Bool, env: UIRenderEnv) {
+        finalizeAppliedHandlers(&el, state: state, isText: isText, env: env)
+        finalizeAppliedBox(&el, state: state, isText: isText, env: env)
+        finalizeAppliedText(&el, state: state, isText: isText, env: env)
+        finalizeAppliedVisuals(&el, state: state, isText: isText, env: env)
+    }
+
+    @inline(never)
+    private static func finalizeAppliedHandlers<State>(_ el: inout El<State>, state: ApplyPropState, isText: Bool, env: UIRenderEnv) {
         if let callback = state.onPressVal, !state.isDisabled {
             let handler = Handler(fn: callback, vmID: env.vmID, script: env.script)
             el = Press(handler: handler, key: state.keyStr).attach(el, menuTrigger: state.menuTrigger)
@@ -2121,6 +2133,10 @@ internal enum LuauUIBridge {
                 }
             }
         }
+    }
+
+    @inline(never)
+    private static func finalizeAppliedBox<State>(_ el: inout El<State>, state: ApplyPropState, isText: Bool, env: UIRenderEnv) {
         if let p = state.padAll {
             if state.padSides == 0 {
                 el = el.p(p)
@@ -2139,6 +2155,10 @@ internal enum LuauUIBridge {
             el = el.focusSelected(true)
         }
         if state.isDisabled { el = el.disabled(true) }
+    }
+
+    @inline(never)
+    private static func finalizeAppliedText<State>(_ el: inout El<State>, state: ApplyPropState, isText: Bool, env: UIRenderEnv) {
         if isText {
             el = el.font(state.textStyle).color(state.textColor ?? env.defaultTextColor)
             if state.truncate {
@@ -2160,6 +2180,10 @@ internal enum LuauUIBridge {
                 el = el.color(c)
             }
         }
+    }
+
+    @inline(never)
+    private static func finalizeAppliedVisuals<State>(_ el: inout El<State>, state: ApplyPropState, isText: Bool, env: UIRenderEnv) {
         if state.matchedCrop {
             el = el.matchedCrop()
         }
