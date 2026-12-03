@@ -47,7 +47,7 @@ public enum MacOSApp {
 
         var initTx = Tx()
         // `App::into_parts` (`da870c76f`): `sceneHover`/`sceneFocus` apply after the first layout.
-        let (initialState, initialSceneSetup) = withSceneSetup { () -> State in
+        var (initialState, initialSceneSetup) = withSceneSetup { () -> State in
             var s = appBuilder.makeState()
             if let sceneName = parsed.sceneName, let applyScene = appBuilder.scenes[sceneName] {
                 applyScene(&s, &initTx)
