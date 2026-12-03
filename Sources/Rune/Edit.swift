@@ -489,6 +489,10 @@ public struct ClipboardContent: Sendable, Equatable, CustomStringConvertible, Cu
     public var files: [URL]
     /// The clipboard still holds the pill copy this runtime wrote last (`own_pills`). Not part of equality.
     internal var ownPills: Bool = false
+    /// Custom MIME forms written beside the others in one copy, in insertion order (`ClipboardContent::custom`); add with `withType(_:_:)`.
+    public internal(set) var customTypes: [(mime: String, bytes: Data)] = []
+    /// MIME types the OS clipboard advertised when this content was read; empty when unknown (`offered_types`). Not part of equality.
+    public internal(set) var offeredTypes: [String] = []
 
     /// Whether this clipboard content still holds the pill copy written by Rune (`ClipboardContent::has_own_pills`).
     public var hasOwnPills: Bool {
@@ -506,6 +510,7 @@ public struct ClipboardContent: Sendable, Equatable, CustomStringConvertible, Cu
 
     public static func == (a: ClipboardContent, b: ClipboardContent) -> Bool {
         a.text == b.text && a.html == b.html && a.rtf == b.rtf && a.image == b.image && a.files == b.files
+            && a.customTypes.elementsEqual(b.customTypes, by: { $0.mime == $1.mime && $0.bytes == $1.bytes })
     }
 
     public var description: String {
