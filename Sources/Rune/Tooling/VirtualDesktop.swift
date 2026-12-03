@@ -896,11 +896,16 @@ public protocol DesktopMember: AnyObject {
     var isFinished: Bool { get }
     /// Runs `on_ready` once under `--realtime` (`Member::run_on_ready`, `d4cf8549d`).
     func runOnReady()
+    /// Windows this member's `Tx` / `AppHandle` opened over its shared state (`b7c08e2ae`).
+    var hasPendingSharedWindows: Bool { get }
+    func takePendingSharedWindows() -> [AnyWindowSpec]
 }
 
 public extension DesktopMember {
     var isFinished: Bool { false }
     func runOnReady() {}
+    var hasPendingSharedWindows: Bool { false }
+    func takePendingSharedWindows() -> [AnyWindowSpec] { [] }
     func resizeBy(dw: Float, dh: Float) {}
     func runPowerHook(_ event: PowerEvent) {}
     func closeRequested() {}
@@ -1044,6 +1049,8 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`) as `tooling::runtime_for` applies them (#981).
         rt.applyCapturePresets()
         spec.configureRuntime?(rt)
+        // `b7c08e2ae`: a primary app with `App.sharedWindow` windows shares its state with them.
+        rt.linkPrimarySharedState(owner: spec.appShared, waker: w)
         spec.appShared?.setWaker(w)
         if spec.appSpec.dark != nil {
             rt.setSystemDark(spec.appSpec.dark!)
@@ -1113,6 +1120,10 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     public var visible: Bool { life.isShown }
 
     public var isFinished: Bool { life.isFinished }
+
+    public var hasPendingSharedWindows: Bool { !life.isFinished && runtime.hasPendingSharedWindows }
+
+    public func takePendingSharedWindows() -> [AnyWindowSpec] { runtime.takePendingSharedWindows() }
 
     public func runOnReady() {
         guard let ready = onReadyHook else { return }
@@ -1249,6 +1260,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
             life.finish()
             shortcutGuard?.close()
             shortcutGuard = nil
+            runtime.unlinkSharedState()
         }
         runtime.clearShellRequests()
     }
@@ -1630,9 +1642,14 @@ public final class VirtualDesk {
                 i += 1
             }
             settleKey()
-            let more = openedArgs != nil && opened.hasOpened()
+            let more = openedArgs != nil && hasPendingOpens()
             if !more && !members.contains(where: \.hasPending) { return }
         }
+    }
+
+    /// `Desk::has_pending_opens` (`b7c08e2ae`).
+    internal func hasPendingOpens() -> Bool {
+        opened.hasOpened() || members.contains { !$0.isFinished && $0.hasPendingSharedWindows }
     }
 
     /// Hosts windows queued through `RuneMultiWindow.openWindow`, rejecting empty or already-open
@@ -1640,8 +1657,11 @@ public final class VirtualDesk {
     /// (`Desk::drain_opened`, `d4cf8549d`).
     internal func drainOpened(desktop: VirtualDesktop, startup: Bool) {
         guard let args = openedArgs else { return }
-        while opened.hasOpened() {
-            let specs = opened.take()
+        while hasPendingOpens() {
+            var specs = opened.take()
+            for m in members where !m.isFinished && m.hasPendingSharedWindows {
+                specs.append(contentsOf: RuneMultiWindow.flatten(m.takePendingSharedWindows()))
+            }
             if specs.isEmpty { break }
             for spec in specs {
                 if spec.key.isEmpty {

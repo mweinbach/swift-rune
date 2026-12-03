@@ -628,7 +628,12 @@ public final class Runtime<State> {
         return (imagePacker.insert(entry), entry.pixelSize)
     }
 
-    public var state: State
+    public var state: State {
+        // `b7c08e2ae`: a write publishes to every window sharing this state (`SharedState.publish`).
+        didSet { if sharedStateLink != nil { sharedStateDidChange() } }
+    }
+    /// This window's `SharedStatePeer<State>` when it shares its state with other windows.
+    internal var sharedStateLink: AnyObject? = nil
     public var view: ViewFn
     public var globalOnKey: KeyHandlerFn?
     /// Opt-in per-window panic recovery (`runtime/panic_recovery.rs`; see `PanicRecovery.swift`).
@@ -2810,6 +2815,7 @@ public final class Runtime<State> {
         splitStep: (catchUpAnimNow: Double, dt: Double)? = nil,
         skipFramePoll: Bool = false
     ) -> (frameOut: FrameOutput, animNow: Double) {
+        if sharedStateLink != nil { syncSharedStateRevision() }
         // Clear the wake before poll, input, or layout can sample a published value.
         // Any subsequent publication remains pending for the next frame.
         let liveWoke = liveLane.take()
@@ -16591,6 +16597,9 @@ public final class Runtime<State> {
                     requestFileDialog(req, at: now)
                 }
             }
+        }
+        if let requests = tx.runtimeActions[Tx.sharedWindowRequestsKey] {
+            applySharedWindowRequests(requests)
         }
         if let rewind = tx.runtimeActions["rewindRecorder"] as? RewindRecorder {
             rewindRecorder = rewind
