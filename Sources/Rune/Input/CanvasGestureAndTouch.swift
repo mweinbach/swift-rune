@@ -181,6 +181,8 @@ extension Runtime {
                 }
             }
         }
+        // Host-scoped modals (`El.modalScope`) isolate wheels inside their host (`e8ce021c5`).
+        if hasScopedModalLayers, scopedModalWheelBlocks(at: targetPos, mods: event.mods, now: now) { return }
 
         if event.phase == .began {
             wheelBegan(now: now)

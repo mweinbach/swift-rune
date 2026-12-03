@@ -1331,6 +1331,8 @@ public final class Runtime<State> {
     internal var modalMemberPaths: Set<String> = []
     internal var modalAncestorPaths: Set<String> = []
     internal var activeModalPath: String? = nil
+    /// Host-scoped modal layers (`El.modalScope`, `Runtime/ModalScope.swift`).
+    internal var modalScopeState = ModalScopeState()
     private var viewHelpLook: HelpLook? = nil
     private var helpState = HelpRuntimeState()
     internal var isTooltipWaiting: Bool {
@@ -5539,7 +5541,8 @@ public final class Runtime<State> {
         var newModalMembers: Set<String> = []
         modalAncestorPaths.removeAll(keepingCapacity: true)
         var newActiveModalPath: String? = nil
-        if let modalRootIdx = roles.indices.last(where: { roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal }) {
+        let modalScopePlan = planModalScopes(pass.nodes, isModal: { roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal })
+        if let modalRootIdx = modalScopePlan.windowIndex {
             let modalPrefix = pass.nodes[modalRootIdx].path
             newActiveModalPath = modalPrefix
             var memberIndices = Set<Int>()
@@ -5601,7 +5604,7 @@ public final class Runtime<State> {
             }
             var newOuterNonMenuMembers: Set<String> = []
             if passIsMenuModal(modalRootIdx),
-               let outerIdx = roles.indices.last(where: { $0 != modalRootIdx && roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal && !passIsMenuModal($0) }) {
+               let outerIdx = roles.indices.last(where: { $0 != modalRootIdx && roles[$0].contains(.focusReturn) && pass.nodes[$0].el.isModal && !modalScopePlan.scopedIndices.contains($0) && !passIsMenuModal($0) }) {
                 let outerPrefix = pass.nodes[outerIdx].path
                 for i in outerIdx..<pass.nodes.count {
                     let p = pass.nodes[i].path
@@ -5616,6 +5619,7 @@ public final class Runtime<State> {
         }
         modalMemberPaths = newModalMembers
         activeModalPath = newActiveModalPath
+        applyScopedModalLayers(pass, plan: modalScopePlan)
 
         var specs = pass.specs
 
@@ -7756,6 +7760,9 @@ public final class Runtime<State> {
         if activeModalPath == nil && !poppedReturns.isEmpty {
             inputMachines.focusMachine.resetForModalClose()
         }
+        // A closed modal whose focus return resolved to nothing leaves focus nowhere (c2cf59210).
+        let modalReturnedNowhere = !txBlur && nextIdx == nil && poppedReturns.contains(where: { $0.isModal })
+        if modalReturnedNowhere { dropFocusHandoffAfterModalReturnedNowhere() }
 
         if txFocusKey == nil && nextIdx == nil {
             for i in layoutObservers.autofocus where canFocusIndex(i) {
@@ -7803,11 +7810,13 @@ public final class Runtime<State> {
             }
         }
 
+        nextIdx = reconcileScopedModalFocus(current: nextIdx, prevFocusedPath: prevFocusedPath, apply: !txBlur, tabOrder: { self.tabOrderIndices() })
+
         if !txBlur && nextIdx == nil && activeModalPath != nil && (prevFocusedPath != nil || !poppedReturns.isEmpty || cxSettings.viewDefaults.webFocus || (openedModalThisCommit && !openedModalHasMenuOrListbox)) {
             nextIdx = tabOrderIndices().first
         }
 
-        if !txBlur && nextIdx == nil {
+        if !txBlur && nextIdx == nil && !modalReturnedNowhere {
             if let fallbackIdx = focusFallback(prevNodes: prevNodes, prevByPath: prevByPath, prevFocusedPath: prevFocusedPath) {
                 nextIdx = fallbackIdx
                 focusVisible = focusKeyboard
@@ -7986,8 +7995,7 @@ public final class Runtime<State> {
         if prevFocusedPath == nil && !(atNode.el.handlers.editLens != nil || atNode.el.role == .textInput) {
             return nil
         }
-        if let modalPrefix = activeModalPath,
-           (atNode.path == modalPrefix || atNode.path.hasPrefix(modalPrefix + "/")) {
+        if modalContainingPath(atNode.path) != nil {
             return nil
         }
 
@@ -12982,7 +12990,7 @@ public final class Runtime<State> {
             focused: isFocused,
             focusVisible: (isFocused && focusVisible) || (forceFocusRings && nodeTakesFocus(el)),
             inert: snap.effectiveInert || nodeExiting,
-            modalAncestor: activeModalPath != nil && modalAncestorPaths.contains(snap.path),
+            modalAncestor: a11yModalAncestor(snap.path),
             moving: infoMoving,
             exiting: nodeExiting,
             hover: nodeExiting ? 0.0 : hoverFrac,
@@ -13042,7 +13050,7 @@ public final class Runtime<State> {
             nodeIsSecure: nodeIsSecure,
             elementTextSize: elementTextSize,
             elementTextCut: elementTextCut,
-            modalMember: activeModalPath == nil ? nil : modalMemberPaths.contains(snap.path)
+            modalMember: a11yModalMember(snap.path)
         )
         if shouldEmit && !nodeExiting && !snap.effectiveInert {
             if el.isImeCursor && !hasFocusedTextInput && nextImeCursorArea == nil {
@@ -13383,6 +13391,7 @@ public final class Runtime<State> {
         canRepaintDuringQuery: Bool = false,
         predicate: ((FlatNode) -> Bool)? = nil
     ) -> (node: FlatNode, rect: MotionRect, localPoint: Vec2)? {
+        if scopedModalBlocksHit(at: point) { return nil }
         let orderedPaths: [String]
         if hasPaintOrder {
             orderedPaths = canRepaintDuringQuery ? paintOrderPaths :
@@ -13466,6 +13475,7 @@ public final class Runtime<State> {
         at point: Vec2,
         predicate: (FlatNode) -> Bool
     ) -> [(node: FlatNode, rect: MotionRect, localPoint: Vec2)] {
+        if scopedModalBlocksHit(at: point) { return [] }
         let orderedPaths: [String]
         if hasPaintOrder {
             orderedPaths = pickCandidates.inputPaths(at: point, geometry: hitGeometryByPath,
@@ -14404,10 +14414,19 @@ public final class Runtime<State> {
         }
     }
 
+    /// A press inside a host-scoped modal's isolated host (`El.modalScope`, `ModalScope.swift`).
+    private func pressDownScopedModalOutcome(at pos: Vec2, button: PointerButton, at now: Double) -> PressDownModalOutcome {
+        switch pressDownCheckScopedModal(at: pos, button: button, at: now) {
+        case .proceed: return .proceed
+        case .swallowed: return .swallowed
+        case .repostSecondary: return .repostSecondary
+        }
+    }
+
     @inline(never)
     private func pressDownCheckModalOutsideClick(at pos: Vec2, button: PointerButton, at now: Double) -> PressDownModalOutcome {
         guard let mPath = activeModalPath, let mIdx = nodeByPath[mPath] else {
-            return .proceed
+            return pressDownScopedModalOutcome(at: pos, button: button, at: now)
         }
         let hitInsideModalMember: Bool = modalMemberPaths.contains { memberPath in
             if let geom = hitGeometryByPath[memberPath] {
@@ -14425,7 +14444,7 @@ public final class Runtime<State> {
             }
             return false
         }
-        guard !hitInsideModalMember else { return .proceed }
+        guard !hitInsideModalMember else { return pressDownScopedModalOutcome(at: pos, button: button, at: now) }
         let modalEl = flatNodes[mIdx].el
         let repostSecondary = (button == .secondary && modalEl._cold?.modalSecondaryRepost == true)
         if modalEl.modalClickOutside || repostSecondary, let dismiss = modalEl.handlers.modalDismiss {
@@ -15705,7 +15724,7 @@ public final class Runtime<State> {
                     if ev.key == .escape && ev.mods == .none && tryEscapeSurface(isRepeat: isRepeat, at: now) {
                         return true
                     }
-                    if edit.didRequestBlur && activeModalPath == nil {
+                    if edit.didRequestBlur && escapeModalPath() == nil {
                         if !isRepeat {
                             inputMachines.focusMachine.suppressedRepeatKey = ev.key
                             let prevFp = focusedPath
@@ -15863,7 +15882,7 @@ public final class Runtime<State> {
 
         // 2b. Unhandled Escape inside an active modal blurs focus and dismisses the innermost modal
         // (blocking key repeat so held Escape never cascades through stacked modals).
-        if ev.key == .escape, let mPath = activeModalPath, let mIdx = nodeByPath[mPath] {
+        if ev.key == .escape, let mPath = escapeModalPath(), let mIdx = nodeByPath[mPath] {
             if isRepeat {
                 return true
             }
@@ -15897,7 +15916,7 @@ public final class Runtime<State> {
                 dirtyCommit(at: now, why: CommitWhy.input)
                 return true
             }
-            if activeModalPath != nil {
+            if activeModalPath != nil || modalScopeTabTrap != nil {
                 return true
             }
         }
@@ -17940,7 +17959,7 @@ public final class Runtime<State> {
             return true
         }
         let restrictToInputsAndLists = !cxSettings.fullKeyboardAccess && !tabVisitsControls && !optionTab
-        let candidateIndices = tabOrderIndices().filter { idx in
+        let candidateIndices = modalScopeTabOrder(tabOrderIndices()).filter { idx in
             guard restrictToInputsAndLists else { return true }
             let node = flatNodes[idx]
             return node.el.handlers.editLens != nil ||
