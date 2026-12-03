@@ -125,11 +125,18 @@ final class RuneWindowsOverlayHost<State>: Win32Callback, DesktopOverlayHost {
         let d = monitors[index], factor = Float(d.scale)
         var top = d.position.1
         var bottom = bounds[index].y1
-        if options.legacyPlacement == nil {
+        var atPointer = false
+        if case .atPointer = options.legacyPlacement { atPointer = true }
+        if options.legacyPlacement == nil || atPointer {
             _ = rune_win_overlay_work_area(d.position.0, d.position.1, &top, &bottom)
         }
-        let rect = OverlayGeometry.localRect(at: layout, placement: options.legacyPlacement,
-            area: Vec2(Float(d.size.0) / factor, Float(Int64(bottom) - Int64(top)) / factor))
+        // `.atPointer` clamps at the sampled cursor inside the work area (`placement::position_in_with_pointer`, `68ec9b5e6`).
+        let pointer: (Float, Float)? = atPointer ? OverlayGeometry.pointerInWorkArea(
+            display: (origin: d.position, size: d.size),
+            workArea: (origin: (d.position.0, top), size: (d.size.0, UInt32(clamping: max(0, Int64(bottom) - Int64(top))))),
+            scale: d.scale, pointer: cursor()) : nil
+        let rect = OverlayGeometry.localRectWithPointer(at: layout, placement: options.legacyPlacement,
+            area: Vec2(Float(d.size.0) / factor, Float(Int64(bottom) - Int64(top)) / factor), pointer: pointer)
         func pixels(_ value: Float, from origin: Int32 = 0) -> Int32 {
             let position = Double(origin) + (Double(value) * Double(factor)).rounded()
             guard !position.isNaN else { return origin }

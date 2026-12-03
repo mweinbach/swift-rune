@@ -224,23 +224,31 @@ extension AppHandle {
         case .edge(let edge, let margin):
             place(display, .edgeAligned(edge, margin: margin, align: .center, inset: 0), windowSize: windowSize)
         case let .edgeAligned(edge, margin, align, inset):
-            let x: Float
-            switch align {
-            case .start:
-                x = dispX + inset
-            case .center:
-                x = dispX + max(0, (dispW - windowSize.x) * 0.5)
-            case .end:
-                x = dispX + max(0, dispW - windowSize.x - inset)
+            func along(_ origin: Float, _ span: Float, _ size: Float) -> Float {
+                switch align {
+                case .start: return origin + inset
+                case .center: return origin + max(0, (span - size) * 0.5)
+                case .end: return origin + max(0, span - size - inset)
+                }
             }
+            let x: Float
             let y: Float
             switch edge {
             case .top:
-                y = dispY + margin
+                (x, y) = (along(dispX, dispW, windowSize.x), dispY + margin)
             case .bottom:
-                y = dispY + max(0, dispH - windowSize.y - margin)
+                (x, y) = (along(dispX, dispW, windowSize.x), dispY + max(0, dispH - windowSize.y - margin))
+            case .left:
+                (x, y) = (dispX + margin, along(dispY, dispH, windowSize.y))
+            case .right:
+                (x, y) = (dispX + max(0, dispW - windowSize.x - margin), along(dispY, dispH, windowSize.y))
             }
             place(PlaceRequest(position: Vec2(x, y), display: display))
+        case .atPointer:
+            // No pointer sample here: centers like `clamp_at_pointer(.., None, ..)` (`68ec9b5e6`).
+            let r = OverlayGeometry.localRect(at: OverlayGeometry.Placement(size: windowSize), placement: placement,
+                                              area: Vec2(dispW, dispH))
+            place(PlaceRequest(position: Vec2(dispX + r[0], dispY + r[1]), display: display))
         }
     }
 }

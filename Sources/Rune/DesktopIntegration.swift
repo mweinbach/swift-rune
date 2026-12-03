@@ -4426,6 +4426,9 @@ extension El {
 public enum ScreenEdge: String, Sendable, Equatable {
     case top
     case bottom
+    /// Vertical docks and side panels (`ScreenEdge::Left`, `ae992b12f`).
+    case left
+    case right
 }
 
 public enum OverlayPlacement: Sendable, Equatable {
@@ -4433,6 +4436,10 @@ public enum OverlayPlacement: Sendable, Equatable {
     case edgeAligned(ScreenEdge, margin: Float, align: OverlayAlign, inset: Float)
     case rect(MotionRect)
     case fullDisplay
+    /// Anchored to the pointer's display-local logical position shifted by `offset` and clamped
+    /// inside the display (work area on Windows); centers when no pointer is known
+    /// (`OverlayPlacement::AtPointer`, `68ec9b5e6`).
+    case atPointer(offset: Vec2)
 
     public static func edge(
         _ edge: ScreenEdge,
@@ -4672,6 +4679,12 @@ public struct OverlayOptions: Sendable, Equatable {
     public var renderer: RendererKind = .gpu
     public var maxNativeMaterials: Int = 4
     public var revealFps: Float? = nil
+    /// Wayland layer-shell layer, exclusive zone, and edge span (`WaylandLayerConfig`, `ae992b12f`).
+    public var waylandLayer = WaylandLayerConfig()
+    /// Outside-press catcher namespace from `ConfiguredOverlay.outside` (`1c21eea40`).
+    public var outsideNamespace: String? = nil
+    /// Latest `OverlayHandle.setOutside` area, retained across hide/show (`1c21eea40`).
+    public var outsideArea: OutsideArea? = nil
 
     public init(
         placement: OverlayPlacement,
@@ -4820,6 +4833,8 @@ public struct ConfiguredOverlay<State> {
     public var onCreated: ((OverlayCreated) -> Void)?
     var compositorValue: AnyCompositor<State>?
     public var setup: ((inout State, Waker) -> Void)?
+    /// Layer-shell outside-press callback from `outside(_:onPress:)` (`1c21eea40`).
+    public var onOutsidePress: ((inout State, PointerButton, inout Tx) -> Void)?
 
     public init(spec: OverlaySpec<State>, options: OverlayOptions? = nil) {
         self.spec = spec
@@ -5027,6 +5042,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     private let onCreatedHandler: ((OverlayCreated) -> Void)?
     private var didRunSetup: Bool = false
     private let setupHandler: ((inout State, Waker) -> Void)?
+    private let outsidePressHandler: ((inout State, PointerButton, inout Tx) -> Void)?
 
     #if os(Linux) || os(Windows)
     private let desktopID = UUID()
@@ -5079,6 +5095,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         self.materialsHandler = configured.onMaterials
         self.onCreatedHandler = configured.onCreated
         self.setupHandler = configured.setup
+        self.outsidePressHandler = configured.onOutsidePress
 
         let prefs = SystemPreferences.current()
         let dark = prefs.darkMode ?? true
@@ -6191,6 +6208,38 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         lock.unlock()
         #if os(macOS)
         enqueueMacWake(draw: false)
+        #endif
+    }
+
+    /// Runs the `outside` callback for a caught outside press; hides when it requests `Shell.close`
+    /// (`OverlayCore::deliver_outside_press`, `1c21eea40`). Returns whether a callback ran.
+    @discardableResult
+    public func deliverOutsidePress(_ button: PointerButton) -> Bool {
+        lock.lock()
+        guard let outsidePressHandler else { lock.unlock(); return false }
+        var s = runtime.state
+        var tx = Tx()
+        outsidePressHandler(&s, button, &tx)
+        runtime.state = s
+        runtime.markNeedsCommit(settle: tx.settleRequested)
+        isDirty = true
+        lock.unlock()
+        if tx.shellRequest == .close { hide() }
+        #if os(macOS)
+        enqueueMacWake(draw: false)
+        #endif
+        return true
+    }
+
+    /// Mutates layer-shell `options` under the handle lock and reconfigures the native host
+    /// (`set_wayland_layer` / `set_exclusive_zone` / `set_span_edge` / `set_outside`, `ae992b12f`).
+    func updateLayerShellOptions(_ body: (inout OverlayOptions) -> Void) {
+        lock.lock()
+        body(&options)
+        isDirty = true
+        lock.unlock()
+        #if os(Linux)
+        sendDesktop(.configure)
         #endif
     }
 
