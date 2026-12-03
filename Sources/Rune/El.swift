@@ -3352,7 +3352,9 @@ public struct El<State> {
 
     public consuming func font(_ style: TextStyle) -> Self {
         var copy = self
+        let keepSpanStyles = copy.textStyle.spanStyles
         copy.textStyle = style
+        if style.spanStyles.isEmpty { copy.textStyle.spanStyles = keepSpanStyles }
         return copy
     }
 
