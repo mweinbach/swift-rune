@@ -1252,6 +1252,9 @@ extension Runtime {
         func hasLiveAnimatedIconOnNode(_ n: UnsafePointer<FlatNode>, el: UnsafePointer<El<State>>) -> Bool {
             guard !reducedMotion, textSystem.hasAnimatedIcons else { return false }
             let nid = n.pointee.nodeId
+            if let controlled = controlledIconAnimLive(nodeId: nid, el: el.pointee, icons: el.pointee.iconPayload.map { [$0.0] } ?? [], at: scaledAnimNow) {
+                return controlled
+            }
             if let (svg, _) = el.pointee.iconPayload {
                 let mountT = iconMountTime(node: nid, icon: svg, fallback: scaledAnimNow)
                 if textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: mountT) {
@@ -5242,7 +5245,7 @@ extension Runtime {
                 default: return false
                 }
             }()
-            if iconKind == .animatedMono, !reducedMotion {
+            if iconKind == .animatedMono, !reducedMotion || iconPlaybackHonoredUnderReducedMotion(nid) {
                 let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
                 let rotated = parentIsRotated || abs(el.rotate) > 1e-4
                 let exactSide = min(effRect.width, effRect.height) * scale
