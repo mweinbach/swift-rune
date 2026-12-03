@@ -18,6 +18,9 @@ extension Runtime {
             }
             return 0
         }
+        if edit.hasDisplayTransforms {
+            return edit.transformedCaretDisplayIndex(contentLength: edit.display().text.utf8.count)
+        }
         return edit.cursor.clamped(to: 0...edit.displayString.utf8.count)
     }
 

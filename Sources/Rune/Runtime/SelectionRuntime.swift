@@ -1658,7 +1658,7 @@ internal extension Runtime {
             return
         }
         let node = flatNodes[i]
-        let edit = editLens.get(state)
+        let edit = node.el.withEditDisplayOverrides(editLens.get(state))
         let rect = laidOutRect(forIndex: i, in: flatNodes)
         let pad = node.el.layout.padding
         let innerW = max(0, rect.width - pad.left - pad.right)
@@ -1666,7 +1666,7 @@ internal extension Runtime {
         if edit.multiline { style.wrap = .wrap }
         if let fDir = edit.forcedDir { style.direction = fDir }
         let shaped = textSystem.shape(
-            text: edit.displayString,
+            text: edit.hasDisplayTransforms ? edit.display().text : edit.displayString,
             style: style,
             maxWidth: edit.multiline ? innerW : nil,
             pixelScale: pixelScale,

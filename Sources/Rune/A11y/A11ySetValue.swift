@@ -384,13 +384,20 @@ public extension Runtime {
         guard !isNodeDisabled(i), el.hasEditAccess, !el.isSecure,
               let lens = el.handlers.editLens, !lens.get(state).isSecure else { return false }
         return a11yEdit(index: i, at: now) { edit in
-            let anchor = edit.clampScalarBoundary(range.lowerBound)
-            let focus = edit.clampScalarBoundary(range.upperBound)
+            // A field showing concealed/replaced ranges exposes its visible text: the reader's
+            // bytes are display bytes, mapped back to the model (`a11y/actions.rs`, 226090a5e).
+            let saved = el.applyEditDisplayOverrides(to: &edit)
+            var anchor = edit.clampScalarBoundary(range.lowerBound)
+            var focus = edit.clampScalarBoundary(range.upperBound)
+            if edit.hasDisplayTransforms {
+                (anchor, focus) = edit.modelSelection(forDisplay: range)
+            }
             edit.setSelectionRaw(anchor: anchor, cursor: focus)
             edit.snapToPills()
             edit.typingStyle = .inherited
             edit.caretColumn = .free
             edit.caretAffinity = .downstream
+            edit.restoreDisplayTransforms(saved)
         }
     }
 

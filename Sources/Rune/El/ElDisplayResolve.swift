@@ -15,10 +15,17 @@ internal struct ElResolvedInput {
     var richStyle: RichStyle
     var maxWidthForShape: Float?
     var blocks: [Block] = []
+    /// `El.lineWidget` slots as display bytes of `renderedString` (`TextCold::line_widgets`, 8f48c9eb7).
+    var lineWidgets: [LineWidgetRun] = []
 
     func selectionRange(for edit: TextEdit) -> Range<Int> {
         let selected = edit.selectedUTF8Range
-        guard isSecure, !edit.isRevealed else { return selected }
+        guard isSecure, !edit.isRevealed else {
+            // Concealed/replaced bytes: the drawn range (`display_selection_range`, 226090a5e/17b7cc5ac).
+            guard edit.hasDisplayTransforms else { return selected }
+            let (a, b) = edit.displaySelectionRange(selected.lowerBound, selected.upperBound)
+            return min(a, b)..<max(a, b)
+        }
         if edit.multiline { return 0..<renderedString.utf8.count }
         func bulletOffset(_ byte: Int) -> Int {
             let index = edit.text.utf8.index(edit.text.utf8.startIndex, offsetBy: min(byte, edit.text.utf8.count))
@@ -248,6 +255,7 @@ internal enum ElDisplayResolver {
             edit.isSecure = true
             if el.isRevealed { edit.isRevealed = true }
         }
+        el.applyEditDisplayOverrides(to: &edit)
         let isSecureHidden = edit.isSecure && !edit.isRevealed
         guard !isSecureHidden, edit.isRichEnabled else { return }
         let richStyle = el.richStyleSpec ?? RichStyle()
@@ -288,10 +296,14 @@ internal enum ElDisplayResolver {
             edit.isSecure = true
             if let rev = el.revealedOverride { edit.isRevealed = rev }
         }
+        // `El.conceal` / `El.replaceRanges` / byte order on the field (`el/input.rs` overrides).
+        el.applyEditDisplayOverrides(to: &edit)
         let richStyle = el.richStyleSpec ?? RichStyle()
         let isSingle = !edit.multiline
         var inputStyle = el.textStyle
         inputStyle.maxLines = 0
+        // A byte-order edit lays out in byte order (`text_input`: `t.dir = TextDir::ByteOrder`, 17b7cc5ac).
+        if edit.isByteOrder && !inputStyle.isByteOrder { inputStyle = inputStyle.byteOrder(true) }
         if inputStyle.wrap == .ellipsis {
             inputStyle.wrap = edit.multiline ? .wrap : .noWrap
         }
@@ -324,8 +336,9 @@ internal enum ElDisplayResolver {
             inputStyle.wrap = .noWrap
             inputStyle.wrapAnywhere = false
         }
-        let rawDisplay = edit.displayString
-        let showingPlaceholder = rawDisplay.isEmpty && (edit.preedit?.text.isEmpty ?? true)
+        let showingPlaceholder = edit.displayString.isEmpty && (edit.preedit?.text.isEmpty ?? true)
+        // Concealed bytes omitted, replacements drawn, any preedit spliced in (`TextEdit::display`).
+        let rawDisplay = edit.hasDisplayTransforms ? edit.display().text : edit.displayString
         if showingPlaceholder {
             var placeholderStyle = el.placeholderFont ?? inputStyle
             placeholderStyle.maxLines = 0
@@ -372,7 +385,8 @@ internal enum ElDisplayResolver {
                 isRich: false,
                 isSecure: edit.isSecure,
                 richStyle: richStyle,
-                maxWidthForShape: shapeMaxW
+                maxWidthForShape: shapeMaxW,
+                lineWidgets: el.displayLineWidgetRuns(edit: edit, displayText: rawDisplay)
             )
         }
 
@@ -432,7 +446,8 @@ internal enum ElDisplayResolver {
             isSecure: edit.isSecure,
             richStyle: richStyle,
             maxWidthForShape: shapeMaxW,
-            blocks: specs.blocks
+            blocks: specs.blocks,
+            lineWidgets: el.displayLineWidgetRuns(edit: edit, displayText: specs.displayText)
         )
     }
 

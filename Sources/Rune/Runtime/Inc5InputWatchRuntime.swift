@@ -676,7 +676,8 @@ extension Runtime {
                 candidateHit = nil
             }
         } else {
-            candidateHit = hitTest(at: pointerPosition, predicate: Self.hoverHitPredicate)
+            // Hover in an `El.lineWidget` gap belongs to the widget, not the field (`is_line_widget_child`).
+            candidateHit = hitTest(at: pointerPosition) { Self.hoverHitPredicate($0) || self.isLineWidgetChild($0) }
         }
         let candidatePath = candidateHit?.node.path
         let candidateIndex = candidateHit?.node.index

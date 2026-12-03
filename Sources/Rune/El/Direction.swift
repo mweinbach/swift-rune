@@ -50,6 +50,8 @@ internal enum DirPin: Int, Sendable, Hashable {
 
 /// Resolve an inherited flow, explicit direction, or input's forced direction for this node.
 internal func stepDirection<State>(parent: Flow, el: El<State>, state: State?) -> (flow: Flow, mirror: Bool) {
+    // Byte-order text/fields stay strictly LTR regardless of ancestors or Ctrl+Shift (17b7cc5ac).
+    if el.locksByteOrderLTR(state: state) { return (.ltr, false) }
     let direction: Direction?
     if el.hasEditLens, let state, let forced = el.handlers.editLens?.get(state).forcedDir {
         direction = forced == .rtl ? .rtl : .ltr

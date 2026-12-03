@@ -10106,11 +10106,14 @@ public final class Runtime<State> {
                             pxScale: pxScale,
                             glidePx: glidePx,
                             isSecure: resolvedInput.isSecure,
-                            paragraphs: Self.paragraphRequest(field: snap.nodeId, el: el, edit: edit, resolved: resolvedInput),
-                            rasterWindow: window
+                            paragraphs: resolvedInput.lineWidgets.isEmpty ? Self.paragraphRequest(field: snap.nodeId, el: el, edit: edit, resolved: resolvedInput) : nil,
+                            rasterWindow: resolvedInput.lineWidgets.isEmpty ? window : nil
                         )
                         let inputBox = prepareVisibleParagraphs(in: layout, field: snap.nodeId, window: window)
-                        let shaped = inputBox.shaped
+                        // `El.lineWidget` gaps open below their lines (`ParagraphLayout::line_widgets`, 8f48c9eb7).
+                        let shaped = resolvedInput.lineWidgets.isEmpty
+                            ? inputBox.shaped
+                            : inputBox.shaped.withLineWidgetGaps(resolvedInput.lineWidgets, scale: pxScale).shaped
                         if !nodeIsSecure {
                             elementDrawnText = shaped.drawnText
                             elementElision = shaped.elided
@@ -10321,7 +10324,7 @@ public final class Runtime<State> {
                                 : (-Float.infinity, Float.infinity)
                             if pl.waiting { textRows[snap.nodeId] = rows }
                             visibleInputGlyphs = pl.glyphs(top: rows.0, bottom: rows.1, using: textSystem, inks: inputBox.spanInks)[...]
-                        } else if inputBox.rasterWindow != nil {
+                        } else if inputBox.rasterWindow != nil || !resolvedInput.lineWidgets.isEmpty {
                             visibleInputGlyphs = shaped.glyphs[...]
                         } else {
                             visibleInputGlyphs = textSystem.glyphCache.glyphsInBandCached(
@@ -10422,7 +10425,7 @@ public final class Runtime<State> {
                             }
                         }
                     }
-                    emitEditInputSection(edit)
+                    emitEditInputSection(el.withEditDisplayOverrides(edit))
                 } else if el.richSpans != nil || paintedLabelValue != nil || el.advanceInRun != nil {
                     emitRefNodePlainOrRichText(
                         el: el,
@@ -13982,7 +13985,8 @@ public final class Runtime<State> {
             h.onPointerDown != nil || h.onDrag != nil || h.dragOut != nil || h.pointerLockHandler != nil ||
             node.el.attachedDragOutItem != nil || node.el.appDragSource != nil || h.editLens != nil ||
             nodeTakesFocus(node.el) || node.el.pressBg != nil || node.el.pressColor != nil || node.el.pressScaleFactor != nil ||
-            node.el.isModal || node.el.pressFocusesBelow || (node.el.role == .button && node.el.explicitHit)
+            node.el.isModal || node.el.pressFocusesBelow || (node.el.role == .button && node.el.explicitHit) ||
+            isLineWidgetChild(node)
     }
 
     internal func tintDown(at pos: Vec2, button: PointerButton, at now: Double) {
@@ -14128,17 +14132,22 @@ public final class Runtime<State> {
                         edit.isSecure = true
                         if let revealed = node.el.revealedOverride { edit.isRevealed = revealed }
                     }
+                    let savedTransforms = node.el.applyEditDisplayOverrides(to: &edit)
                     if !edit.isHiddenMultiline {
                         let isSecure = edit.isSecure || node.el.isSecure
-                        let hit = textCaretHit(node: node, windowPos: pos, edit: edit)
+                        let (hit, displayHit) = textCaretHitWithDisplay(node: node, windowPos: pos, edit: edit)
                         let offset = hit.utf8Offset
                         if !isSecure, drag.clicks == 2, let origin = drag.textSelectionOrigin {
-                            let unit = edit.wordUnitRange(atUTF8Offset: offset)
+                            let unit = edit.hasDisplayTransforms
+                                ? edit.displayTransformUnit(atDisplay: displayHit, paragraph: false)
+                                : edit.wordUnitRange(atUTF8Offset: offset)
                             let ext = SelectionMath.extendSelection(origin: origin, at: unit)
                             edit.setCursor(utf8Offset: ext.anchor, extendSelection: false)
                             edit.setCursor(utf8Offset: ext.focus, extendSelection: true)
                         } else if !isSecure, drag.clicks >= 3, edit.multiline, let origin = drag.textSelectionOrigin {
-                            let unit = edit.hardLineParagraphRange(atUTF8Offset: offset)
+                            let unit = edit.hasDisplayTransforms
+                                ? edit.displayTransformUnit(atDisplay: displayHit, paragraph: true)
+                                : edit.hardLineParagraphRange(atUTF8Offset: offset)
                             let ext = SelectionMath.extendSelection(origin: origin, at: unit)
                             edit.setCursor(utf8Offset: ext.anchor, extendSelection: false)
                             edit.setCursor(utf8Offset: ext.focus, extendSelection: true)
@@ -14150,6 +14159,7 @@ public final class Runtime<State> {
                         edit.setCursor(utf8Offset: end, extendSelection: false)
                     }
                     edit.isRevealed = stateRevealed
+                    edit.restoreDisplayTransforms(savedTransforms)
                     editLens.set(&state, edit)
                     pendingCommitKind = pendingCommitKind.instant()
                     dirtyCommit(at: now, why: CommitWhy.input)
@@ -14221,7 +14231,7 @@ public final class Runtime<State> {
             }
         } else {
             hit = hitTest(at: pos) { node in
-                Self.hoverHitPredicate(node) || self.hasActiveTextLinks(node.el)
+                Self.hoverHitPredicate(node) || self.hasActiveTextLinks(node.el) || self.isLineWidgetChild(node)
             }
         }
 
@@ -14891,6 +14901,7 @@ public final class Runtime<State> {
             edit.isSecure = true
             if let revealed = node.el.revealedOverride { edit.isRevealed = revealed }
         }
+        let savedTransforms = node.el.applyEditDisplayOverrides(to: &edit)
         let textSelOrigin: (Int, Int)?
         if edit.isHiddenMultiline {
             textSelOrigin = nil
@@ -14901,12 +14912,18 @@ public final class Runtime<State> {
             }
         } else {
             let isSecure = edit.isSecure || node.el.isSecure
-            let hit = textCaretHit(node: node, windowPos: pos, edit: edit)
+            let (hit, displayHit) = textCaretHitWithDisplay(node: node, windowPos: pos, edit: edit)
             let offset = hit.utf8Offset
             if clickCount >= 3 {
                 if isSecure {
                     edit.selectAll()
                     textSelOrigin = nil
+                } else if edit.multiline, edit.hasDisplayTransforms {
+                    // The visible paragraph, never starting inside hidden bytes (`unit_at`, 226090a5e).
+                    let origin = edit.displayTransformUnit(atDisplay: displayHit, paragraph: true)
+                    edit.setCursor(utf8Offset: origin.0, extendSelection: false)
+                    edit.setCursor(utf8Offset: origin.1, extendSelection: true)
+                    textSelOrigin = origin
                 } else if edit.multiline {
                     let origin = edit.hardLineParagraphRange(atUTF8Offset: offset)
                     edit.selectHardLine(atUTF8Offset: offset)
@@ -14919,6 +14936,13 @@ public final class Runtime<State> {
                 if isSecure {
                     edit.selectAll()
                     textSelOrigin = nil
+                } else if edit.hasDisplayTransforms {
+                    // A replacement is one atomic word; other words come from the visible text
+                    // (`unit_at` display-transform branch, 226090a5e/17b7cc5ac).
+                    let origin = edit.displayTransformUnit(atDisplay: displayHit, paragraph: false)
+                    edit.setCursor(utf8Offset: origin.0, extendSelection: false)
+                    edit.setCursor(utf8Offset: origin.1, extendSelection: true)
+                    textSelOrigin = origin
                 } else {
                     let origin = edit.wordUnitRange(atUTF8Offset: offset)
                     edit.selectWord(atUTF8Offset: offset)
@@ -14930,6 +14954,7 @@ public final class Runtime<State> {
             }
         }
         edit.isRevealed = stateRevealed
+        edit.restoreDisplayTransforms(savedTransforms)
         editLens.set(&state, edit)
         activeDrag = DragSession(
             path: node.path,
@@ -15802,6 +15827,7 @@ public final class Runtime<State> {
                     edit.isSecure = true
                     if let rev = fNode.el.revealedOverride { edit.isRevealed = rev }
                 }
+                let savedTransforms = fNode.el.applyEditDisplayOverrides(to: &edit)
                 // Upstream `secure_text.rs:536,558`: copy/cut on secure text input stay blocked even when revealed.
                 if edit.isSecure && ev.mods.primaryCommand &&
                     (ev.key == .command("c") || ev.key == .text("c") || ev.key == .text("C") ||
@@ -15835,7 +15861,7 @@ public final class Runtime<State> {
                     let pad = fNode.el.layout.padding
                     let innerW = max(0, fNode.targetRect.width - pad.left - pad.right)
                     let resolvedInput = ElDisplayResolver.resolveInput(el: fNode.el, edit: edit, innerWidth: innerW, pxScale: pixelScale)
-                    if let request = Self.paragraphRequest(field: fNode.nodeId, el: fNode.el, edit: edit, resolved: resolvedInput) {
+                    if resolvedInput.lineWidgets.isEmpty, let request = Self.paragraphRequest(field: fNode.nodeId, el: fNode.el, edit: edit, resolved: resolvedInput) {
                         editLayout = textSystem.layoutInput(
                             text: resolvedInput.renderedString,
                             spans: resolvedInput.spans,
@@ -15858,10 +15884,15 @@ public final class Runtime<State> {
                             bypassCache: edit.isSecure
                         )
                     }
+                    if !resolvedInput.lineWidgets.isEmpty, let laid = editLayout {
+                        // Up/Down cross line-widget gaps on the gapped layout (8f48c9eb7).
+                        editLayout = laid.withLineWidgetGaps(resolvedInput.lineWidgets, scale: pixelScale).shaped
+                    }
                 }
                 let prevEdit = edit
                 let outcome: TextEdit.EditOutcome = hyperOrMetaTextChord(ev) ? .ignored : edit.handleKey(ev, layout: editLayout, textSystem: textSystem, pixelScale: pixelScale)
                 edit.isRevealed = stateRevealed
+                edit.restoreDisplayTransforms(savedTransforms)
                 let selectionMoved = edit.cursor != prevEdit.cursor || edit.anchor != prevEdit.anchor
                 func fireInputSelectionIfNeeded() {
                     guard selectionMoved, let onSel = fNode.el.handlers.onInputSelection else { return }
@@ -17394,6 +17425,7 @@ public final class Runtime<State> {
             edit.isSecure = true
             if let rev = el.revealedOverride { edit.isRevealed = rev }
         }
+        let savedTransforms = el.applyEditDisplayOverrides(to: &edit)
         let isCopyOrCut = ev.mods.primaryCommand &&
             (ev.key == .command("c") || ev.key == .text("c") || ev.key == .text("C") ||
              ev.key == .command("x") || ev.key == .text("x") || ev.key == .text("X"))
@@ -17405,6 +17437,7 @@ public final class Runtime<State> {
             : nil
         let outcome = edit.handleKey(ev, layout: layout, textSystem: textSystem, pixelScale: pixelScale)
         edit.isRevealed = stateRevealed
+        edit.restoreDisplayTransforms(savedTransforms)
         switch outcome {
         case .ignored:
             return false
@@ -17716,8 +17749,10 @@ public final class Runtime<State> {
                 edit.isSecure = true
                 if let rev = el.revealedOverride { edit.isRevealed = rev }
             }
+            let savedTransforms = el.applyEditDisplayOverrides(to: &edit)
             let outcome = edit.applyIme(event)
             edit.isRevealed = stateRevealed
+            edit.restoreDisplayTransforms(savedTransforms)
             switch outcome {
             case .ignored:
                 break
@@ -18381,13 +18416,20 @@ public final class Runtime<State> {
     }
 
     internal func textCaretHit(node: FlatNode, windowPos: Vec2, edit: TextEdit) -> TextCursorMove {
+        textCaretHitWithDisplay(node: node, windowPos: windowPos, edit: edit).hit
+    }
+
+    /// The caret hit plus the display byte it landed on in the drawn text, before mapping back
+    /// to model bytes (`selection/click.rs::Hit::display_cluster`, 17b7cc5ac).
+    internal func textCaretHitWithDisplay(node: FlatNode, windowPos: Vec2, edit: TextEdit) -> (hit: TextCursorMove, display: Int) {
         var resolvedEdit = edit
         if node.el.isSecure {
             resolvedEdit.isSecure = true
             if let rev = node.el.revealedOverride { resolvedEdit.isRevealed = rev }
         }
-        guard !resolvedEdit.text.isEmpty else { return TextCursorMove(utf8Offset: 0) }
-        if resolvedEdit.isHiddenMultiline { return TextCursorMove(utf8Offset: resolvedEdit.text.utf8.count) }
+        node.el.applyEditDisplayOverrides(to: &resolvedEdit)
+        guard !resolvedEdit.text.isEmpty else { return (TextCursorMove(utf8Offset: 0), 0) }
+        if resolvedEdit.isHiddenMultiline { return (TextCursorMove(utf8Offset: resolvedEdit.text.utf8.count), 0) }
         let rect = presentedRectByPath[node.path] ?? node.targetRect
         let sc = presentedScales[node.path] ?? Vec2(1, 1)
         let innerW = max(0, rect.width - (node.el.layout.padding.left + node.el.layout.padding.right) * sc.x)
@@ -18398,7 +18440,7 @@ public final class Runtime<State> {
             pxScale: pixelScale
         )
         let shaped: ShapedText
-        if let request = Self.paragraphRequest(field: node.nodeId, el: node.el, edit: resolvedEdit, resolved: resolvedInput) {
+        if resolvedInput.lineWidgets.isEmpty, let request = Self.paragraphRequest(field: node.nodeId, el: node.el, edit: resolvedEdit, resolved: resolvedInput) {
             shaped = textSystem.layoutInput(
                 text: resolvedInput.renderedString,
                 spans: resolvedInput.spans,
@@ -18425,8 +18467,12 @@ public final class Runtime<State> {
         let point = hitGeometryByPath[node.path]?.turn?.unturn(windowPos) ?? windowPos
         let localX = (point.x - (rect.x + node.el.layout.padding.left * sc.x)) / max(0.01, sc.x) + hScroll
         let localY = (point.y - (rect.y + node.el.layout.padding.top * sc.y)) / max(0.01, sc.y)
-        let line = shaped.lineIndex(atLocalY: localY, lineCount: shaped.cursorLineCount)
-        var hit = textSystem.caretHit(in: shaped, on: line, atX: localX, pixelScale: pixelScale)
+        let gapped = resolvedInput.lineWidgets.isEmpty ? shaped : shaped.withLineWidgetGaps(resolvedInput.lineWidgets, scale: pixelScale).shaped
+        let line = resolvedInput.lineWidgets.isEmpty
+            ? shaped.lineIndex(atLocalY: localY, lineCount: shaped.cursorLineCount)
+            : Self.lineWidgetHitLine(gapped, localY: localY)
+        var hit = textSystem.caretHit(in: gapped, on: line, atX: localX, pixelScale: pixelScale)
+        let displayHit = hit.utf8Offset
         if resolvedEdit.isSecure && !resolvedEdit.isRevealed {
             // The mask draws one bullet per scalar. Editing still lands at a grapheme edge.
             var remaining = hit.utf8Offset / "•".utf8.count
@@ -18441,10 +18487,14 @@ public final class Runtime<State> {
                 byte += character.utf8.count
             }
             hit.utf8Offset = byte
+        } else if resolvedEdit.hasDisplayTransforms {
+            // Back from the drawn text across concealed/replaced bytes, snapping out of a
+            // replacement to its nearer edge (`click.rs::hit`: `model_index_nearest`).
+            hit.utf8Offset = resolvedEdit.modelIndexNearest(hit.utf8Offset)
         } else {
             hit.utf8Offset = resolvedEdit.snapToGraphemeBoundary(hit.utf8Offset)
         }
-        return hit
+        return (hit, displayHit)
     }
 
     /// The id of the `Mark.pill` in text field `index` under window point `(x, y)`, if any

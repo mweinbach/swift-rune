@@ -24,6 +24,8 @@ fileprivate struct SyncPrepared {
     var aspectFit: Int?
     var trailingChildOrd: Int? = nil
     var trailingEntryIndex: Int? = nil
+    /// `El.lineWidget` children laid out in their text gaps, outside the flex flow (8f48c9eb7).
+    var lineWidgetEntryIndex: Int? = nil
 }
 
 private final class TrailingChildSizesBox: @unchecked Sendable {
@@ -38,6 +40,16 @@ private struct TrailingEntry {
     var resolved: ElResolvedText
     var nodeFlow: Flow
     var textAlignY: Align?
+}
+
+/// A text field's `El.lineWidget` children: placed in the gaps its layout opens below visual
+/// lines (`commit/inline.rs::place_line_widgets`, 8f48c9eb7).
+private struct LineWidgetEntry {
+    var parentIndex: Int
+    var nodeId: RuneMotion.NodeId
+    var resolved: ElResolvedInput
+    /// Direct child ordinal -> flat index, filled as the children are visited.
+    var childFlat: [Int: Int] = [:]
 }
 
 /// Reconciles Rune elements with the per-runtime Taffy store, retaining node styles,
@@ -393,6 +405,7 @@ final class RetainedLayoutCoordinator {
         var hasMirroredFlow = false
         let trailingSizes = TrailingChildSizesBox()
         var trailingEntries: [TrailingEntry] = []
+        var lineWidgetEntries: [LineWidgetEntry] = []
         var trailingOverrideRects: [Int: MotionRect] = [:]
 
         /// Reconstructs the runtime path string on demand (only for containers with `virtualEstimate` when `virtualRows` is non-empty).
@@ -439,7 +452,7 @@ final class RetainedLayoutCoordinator {
 
         func makeMeasure(el: borrowing El<State>, nodeId: RuneMotion.NodeId, flatIndex: Int, forcedTextFlow: TextFlow?, nodeFlow: Flow) -> (box: MeasureBox?, hash: UInt64?, redacted: Bool, trailingResolved: ElResolvedText?) {
             let trailingSpec = el.trailingLastLineSpec
-            guard el.children.isEmpty || trailingSpec != nil else { return (nil, nil, false, nil) }
+            guard el.children.isEmpty || trailingSpec != nil || (el.hasEditLens && el.hasLineWidgets) else { return (nil, nil, false, nil) }
             if el.hasEditLens, let editLens = el.handlers.editLens {
                 let rawEdit = editLens.get(state)
                 let resolved = ElDisplayResolver.resolveInput(
@@ -448,8 +461,11 @@ final class RetainedLayoutCoordinator {
                     fallbackDirection: forcedTextFlow
                 )
                 let measureStr = resolved.renderedString.isEmpty ? " " : resolved.renderedString
-                // A wrapped field of more than one paragraph lays out by paragraph (`layout_text`).
-                let paragraphs = Runtime<State>.paragraphRequest(field: nodeId, el: el, edit: rawEdit, resolved: resolved)
+                // A wrapped field of more than one paragraph lays out by paragraph (`layout_text`);
+                // one with line widgets lays out whole so its gaps open in one layout.
+                let paragraphs = resolved.lineWidgets.isEmpty
+                    ? Runtime<State>.paragraphRequest(field: nodeId, el: el, edit: rawEdit, resolved: resolved)
+                    : nil
                 let fieldKey: TextShapeKey?
                 if !resolved.isSecure, textLayouts != nil {
                     let sKey = TextShapeKey(
@@ -482,6 +498,7 @@ final class RetainedLayoutCoordinator {
                 }
                 hasher.combine(resolved.isSingleLine)
                 hasher.combine(rawEdit.multiline)
+                hasher.combine(LineWidgetLayout.mixShapeKey(0, resolved.lineWidgets))
                 let h = UInt64(bitPattern: Int64(hasher.finalize()))
                 let keep: TextKeep = resolved.isSecure ? .secret : .cached
                 let fn: Measure = { maxW, isRealLayout, textLayouts, nodeId in
@@ -508,7 +525,11 @@ final class RetainedLayoutCoordinator {
                         scale: scale,
                         exact: resolved.style.exactLines
                     )
-                    return Vec2(box.shaped.size.x, max(box.shaped.size.y, lineH))
+                    // `El.lineWidget` gaps add their height (`ParagraphLayout::line_widgets`).
+                    let textH = resolved.lineWidgets.isEmpty
+                        ? box.shaped.size.y
+                        : box.shaped.withLineWidgetGaps(resolved.lineWidgets, scale: scale).shaped.size.y
+                    return Vec2(box.shaped.size.x, max(textH, lineH))
                 }
                 return (.content(fn), resolved.isSecure ? 0 : h, resolved.isSecure, nil)
             } else if el.richSpans != nil || el.liveText != nil || el.plainText != nil || el.advanceInRun != nil {
@@ -841,6 +862,15 @@ final class RetainedLayoutCoordinator {
                     textAlignY: el._cold?.textAlignY
                 ))
             }
+            var lineWidgetEntryIndex: Int? = nil
+            if el.hasEditLens, el.hasLineWidgets, let editLens = el.handlers.editLens {
+                lineWidgetEntryIndex = lineWidgetEntries.count
+                lineWidgetEntries.append(LineWidgetEntry(
+                    parentIndex: myIndex,
+                    nodeId: runtimeNodeId,
+                    resolved: ElDisplayResolver.resolveInput(el: el, edit: editLens.get(state), fallbackDirection: forcedTextFlow)
+                ))
+            }
 
             return SyncPrepared(
                 myIndex: myIndex,
@@ -856,7 +886,8 @@ final class RetainedLayoutCoordinator {
                 isRedacted: isRedacted,
                 aspectFit: fit,
                 trailingChildOrd: trailingChildOrd,
-                trailingEntryIndex: trailingEntryIndex
+                trailingEntryIndex: trailingEntryIndex,
+                lineWidgetEntryIndex: lineWidgetEntryIndex
             )
         }
 
@@ -867,7 +898,7 @@ final class RetainedLayoutCoordinator {
                 nodeIndex: UInt32(p.myIndex),
                 style: pendingStyles.removeLast(),
                 measure: p.measureHash,
-                forceMeasureDirty: p.isRedacted || p.trailingChildOrd != nil,
+                forceMeasureDirty: p.isRedacted || p.trailingChildOrd != nil || p.lineWidgetEntryIndex != nil,
                 childMark: childMark,
                 childrenDirty: childrenDirty
             )
@@ -1267,6 +1298,9 @@ final class RetainedLayoutCoordinator {
                     if stack[parent].prepared.trailingChildOrd == childOrd,
                        let entryIdx = stack[parent].prepared.trailingEntryIndex {
                         trailingEntries[entryIdx].childFlatIndex = result.idx
+                    } else if let lw = stack[parent].prepared.lineWidgetEntryIndex {
+                        // Line-widget children sit in the field's text gaps, outside its flex flow.
+                        lineWidgetEntries[lw].childFlat[childOrd] = result.idx
                     } else {
                         store.pushChild(result.slot)
                     }
@@ -1681,10 +1715,62 @@ final class RetainedLayoutCoordinator {
             }
         }
 
+        /// `commit/inline.rs::place_line_widgets`: each widget child fills the field's content width
+        /// in the gap its layout opened below the anchor line; an unplaced child (invalid anchor)
+        /// collapses to nothing.
+        func placeLineWidgetChildren() {
+            for entry in lineWidgetEntries {
+                let pBox = store.layout(flat[entry.parentIndex].slot)
+                let x0 = pBox.padding.left + pBox.border.left
+                let x1 = max(x0, pBox.size.width - pBox.padding.right - pBox.border.right)
+                let y0 = pBox.padding.top + pBox.border.top
+                let contentW = max(0, x1 - x0)
+                var placed: [Int: (y: Float, h: Float)] = [:]
+                if !entry.resolved.lineWidgets.isEmpty {
+                    let wrapW = TextBoxGeometry.wrapWidth(entry.resolved.measureWidth(contentW), scale: scale)
+                    let shaped: ShapedText
+                    if let record = textLayouts?.map[entry.nodeId], record.isInput, record.box.maxWidth == wrapW,
+                       record.box.paragraphs == nil {
+                        shaped = record.box.shaped
+                    } else {
+                        shaped = textSystem.layoutInput(
+                            text: entry.resolved.renderedString.isEmpty ? " " : entry.resolved.renderedString,
+                            spans: entry.resolved.spans,
+                            pills: entry.resolved.pills,
+                            style: entry.resolved.style,
+                            maxWidth: wrapW,
+                            pixelScale: scale,
+                            emitGlyphs: false,
+                            request: nil, forMeasurement: true
+                        ).shaped
+                    }
+                    for pw in shaped.withLineWidgetGaps(entry.resolved.lineWidgets, scale: scale).placed {
+                        placed[pw.child] = (pw.y / max(scale, 0.0001), pw.height / max(scale, 0.0001))
+                    }
+                }
+                for (ord, childIdx) in entry.childFlat {
+                    let childSlot = flat[childIdx].slot
+                    guard let slot = placed[ord] else {
+                        trailingOverrideRects[childIdx] = MotionRect.fromXYWH(0, 0, 0, 0)
+                        continue
+                    }
+                    let room = RuneTaffy.Size<RuneTaffy.AvailableSpace>(width: .definite(contentW), height: .definite(max(0, slot.h)))
+                    runStoreComputeLayout(root: childSlot, availableSpace: room)
+                    let cBox = store.layout(childSlot)
+                    let w = cBox.size.width > 0 || contentW == 0 ? cBox.size.width : contentW
+                    let h = cBox.size.height > 0 || slot.h == 0 ? cBox.size.height : slot.h
+                    trailingOverrideRects[childIdx] = MotionRect.fromXYWH(x0, y0 + slot.y, w, h)
+                }
+            }
+        }
+        if !lineWidgetEntries.isEmpty {
+            placeLineWidgetChildren()
+        }
+
         // Taffy did not change any node, child list, or measurement. The prior solved
         // tree is a value snapshot. Text and live node records above still belong to this
         // pass. RTL mirroring and post-solve fitting can alter geometry outside Taffy.
-        let canRetainGeometry = !memoSpans.isEmpty && !hasMirroredFlow && anchorStyles.isEmpty && aspectFits.isEmpty && trailingEntries.isEmpty
+        let canRetainGeometry = !memoSpans.isEmpty && !hasMirroredFlow && anchorStyles.isEmpty && aspectFits.isEmpty && trailingEntries.isEmpty && lineWidgetEntries.isEmpty
         if canRetainGeometry, !geometryChanged, let previous = lastMemoLayout {
             reusedMemoGeometry = true
             return previous

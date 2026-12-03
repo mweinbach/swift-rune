@@ -1107,7 +1107,7 @@ public extension Runtime {
             let el = node.el
             let hasScroll = !el.layout.scrollAxes.isEmpty
             let editLens = el.hasEditLens ? el.handlers.editLens : nil
-            let editSnapshot: TextEdit? = editLens?.get(inputState ?? state)
+            let editSnapshot: TextEdit? = editLens.map { el.withEditDisplayOverrides($0.get(inputState ?? state)) }
             let isSecure = el.isSecure || (editSnapshot?.isSecure == true) || securePaths.contains(node.path)
             let childNodes: [AccessibilityNode] = isSecure ? [] : edges.project(
                 edges.children(of: idx),
@@ -1151,10 +1151,10 @@ public extension Runtime {
                     if hasReplaced && edit.preedit == nil, let spoken = A11ySpokenText.spokenText(for: el) {
                         editText = spoken
                     } else {
-                        editText = edit.text
+                        editText = edit.a11yExposedText
                     }
                     editChars = edit.text.count
-                    editSel = [0, edit.anchor, 0, edit.cursor]
+                    editSel = edit.a11yExposedSelection
                 } else {
                     editText = nil
                 }
