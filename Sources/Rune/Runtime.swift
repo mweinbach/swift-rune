@@ -267,6 +267,8 @@ public struct ElementInfo: Sendable, Equatable {
     public var raised: Bool = false
     /// True when this visible `El.systemMaterial` fell back to its flat fill due to native material cap.
     public var materialFallback: Bool = false
+    /// Test selector identifier (`El.testId`, `ElementInfo::test_id`, upstream 320e59160).
+    public var testId: String? = nil
 
     /// Synthetic text ranges share their owner's layout coordinate system.
     internal func committedTextTarget(_ box: MotionRect) -> MotionRect {
@@ -709,7 +711,7 @@ public final class Runtime<State> {
             if windowFocused != oldValue {
                 if windowFocused {
                     caretBlinkMachine.activity()
-                } else {
+                } else if !nonactivatingOverlay {
                     caretBlinkMachine.deactivate()
                 }
             }
@@ -955,6 +957,13 @@ public final class Runtime<State> {
     public var onFileDrop: ((inout State, FileDropPhase, inout Tx) -> Void)? = nil
     public var onAppFileDrop: ((inout State, [URL], inout Tx) -> Void)? = nil
     public var nativeOverlay: Bool = false
+    /// A `KeyPolicy::None` non-activating overlay that never takes OS keyboard focus: its focused
+    /// field still shows and blinks its caret (`HostState::nonactivating_overlay`, bf6616fc3).
+    public var nonactivatingOverlay: Bool = false
+    /// Validated `App.testIdAttribute` name; `nil` means `"data-testid"` (`HostState::test_id_attribute`, 320e59160).
+    internal var testIdAttributeOverride: String? = nil
+    /// Wayland `DecorationMode::Server` interior resize-band policy and bands (`Titlebar`, 28d905ac6).
+    internal var serverResizeEdgesState = ServerResizeEdgesState()
     public let urlOpener = UrlOpener(headless: true)
     public let flightRecorder = FlightRecorder()
     public let matchedFlightRegistry = MatchedFlightRegistry()
@@ -3471,6 +3480,11 @@ public final class Runtime<State> {
             let symbol = cx.envState.captionColor ?? (systemDark ? Color.white : .black)
             let frame = caption.frame(around: rootEl, symbol: symbol, scale: pixelScale,
                                       zoom: cxSettings.zoomState.k, fitHeight: fitHeight)
+            return (appendHotOverlayIfNeeded(to: frame, cx: &cx), passHelpLook, effReducedMotion)
+        }
+        if let sides = serverResizeEdgesState.edges {
+            // Wayland `DecorationMode::Server` interior resize bands (`measure.rs`, 28d905ac6).
+            let frame = TitlebarResizeEdges.frame(around: rootEl, sides: sides, zoom: cxSettings.zoomState.k, fitHeight: fitHeight)
             return (appendHotOverlayIfNeeded(to: frame, cx: &cx), passHelpLook, effReducedMotion)
         }
         return (appendHotOverlayIfNeeded(to: rootEl, cx: &cx), passHelpLook, effReducedMotion)
@@ -10050,7 +10064,7 @@ public final class Runtime<State> {
                         // Selection highlight
                         if isFocused && edit.hasSelection && edit.preedit == nil && !showingPlaceholder {
                             let displayRange = resolvedInput.selectionRange(for: edit)
-                            let baseSelCol = el.fieldSelectionColor(foreground: defaultViewFg, active: windowFocused)
+                            let baseSelCol = el.fieldSelectionColor(foreground: defaultViewFg, active: caretWindowFocused)
                             let selCol = baseSelCol.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
                             let lineRects = textSystem.selectionRects(
                                 in: shaped,
@@ -10301,7 +10315,7 @@ public final class Runtime<State> {
                                 && caretRectPx.x < devInputClip.x + devInputClip.z
                                 && caretRectPx.y + caretRectPx.w > devInputClip.y
                                 && caretRectPx.y < devInputClip.y + devInputClip.w
-                            if windowFocused && caretInClip {
+                            if caretWindowFocused && caretInClip {
                                 let fp = CaretFingerprint.forInput(node: snap.nodeId, edit: edit)
                                 let allowBlink = el.caretBlinkEnabled && !edit.hasSelection && edit.preedit == nil
                                 if caretBlinkVisible(target: fp, allowBlink: allowBlink) {
@@ -16075,6 +16089,7 @@ public final class Runtime<State> {
                 "fill": e.fill.hexString(),
             ]
             if let k = e.key { obj["key"] = k }
+            if let ti = e.testId { obj["testId"] = ti }
             if let l = e.label { obj["label"] = l }
             if let t = e.text { obj["text"] = t }
             if let c = e.textColor { obj["color"] = c.hexString() }
@@ -17272,7 +17287,7 @@ public final class Runtime<State> {
         explicitWindowFocusForBlink = focused
         if focused {
             caretBlinkMachine.activity()
-        } else {
+        } else if !nonactivatingOverlay {
             caretBlinkMachine.deactivate()
         }
         if prevBlinkFocus != focused && (focusedInputNodeIndex() != nil || caretBrowsingFocusedHostPath() != nil) {
@@ -17549,6 +17564,8 @@ public final class Runtime<State> {
               pointerPosition.y < viewport.y else {
             return .default
         }
+        // A `.windowResize` edge under the pointer shows its resize cursor (`input/cursor`, 28d905ac6).
+        if let resize = windowResizeCursor() { return resize }
 
         var curIdx: Int?
         if let tp = pressedPath, let idx = nodeByPath[tp], !flatNodes[idx].effectiveInert {
@@ -17611,6 +17628,8 @@ public final class Runtime<State> {
         let wasVisible = liveVisible
         let changed = (visible != wasVisible)
         let wokeFromLiveWake = liveLane.setVisible(visible)
+        // A hidden or occluded window drops its caret blink wakes (`set_live_visible`, bf6616fc3).
+        if !visible { caretBlinkMachine.deactivate() }
         if !wokeFromLiveWake && visible && !wasVisible && liveLane.dirty {
             (customLiveWaker ?? waker).wake()
         }
