@@ -996,6 +996,8 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
     private let sharedWakeFlag: DesktopWakeFlag
     public var resizeAnchor: ResizeAnchor
     public var sizeLimits: ((Float, Float), (Float, Float)?)
+    /// `Tx.setWindowAspectRatio` / `App.aspectRatio`, latched per turn (`2a85fdc73`).
+    public private(set) var aspectRatio: (Float, Float)?
     private var visibleWorkArea: [Float] = [0, 0, 1920, 1080]
 
     public init(
@@ -1084,6 +1086,7 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
         self.onReadyHook = spec.onReady
         self.resizeAnchor = spec.options.resizeAnchor
         self.sizeLimits = spec.options.sizeLimits(appMin: spec.appSpec.minSize.map { ($0.x, $0.y) })
+        self.aspectRatio = spec.options.aspectRatio
         self.keepRunning = spec.keepRunning
         self.isPanel = spec.macosWindow.nonactivatingPanel || spec.macosWindow.launcher
         self.isMain = isMain
@@ -1341,9 +1344,22 @@ public final class DesktopWindow<State>: DesktopMember, DesktopCaptureWindow {
 
     private func applyFitOrResize() {
         let scale = runtime.windowScale()
+        if let ratio = runtime.takeWindowAspectRatio() { aspectRatio = ratio }
         if let req = runtime.takeWindowFrameRequest(), let reqSize = req.size {
-            let clamped = WindowFrame.clampSize(reqSize, min: sizeLimits.0, max: sizeLimits.1)
-            let next = Self.anchoredFrame(from: frame, toSize: clamped, anchor: resizeAnchor, scale: scale)
+            let next: [Float]
+            if let ratio = aspectRatio {
+                // 2a85fdc73: shrink an oversized request at the window's aspect ratio inside the
+                // display rather than clamping each axis (virtual_desktop/window.rs take_desktop_frame).
+                let clamped = WindowFrame.clampSizeWithAspect(reqSize, min: sizeLimits.0, max: sizeLimits.1, aspectRatio: ratio)
+                let aspect = WindowAspectConstraint(ratio: ratio, chrome: (0, 0))
+                next = WindowFrame.snapAnchored(
+                    WindowFrame.target(current: frame, outer: clamped, minOuter: sizeLimits.0, center: req.center,
+                                       visible: visibleWorkArea, anchor: resizeAnchor, aspect: aspect),
+                    scale: scale, anchor: resizeAnchor)
+            } else {
+                let clamped = WindowFrame.clampSize(reqSize, min: sizeLimits.0, max: sizeLimits.1)
+                next = Self.anchoredFrame(from: frame, toSize: clamped, anchor: resizeAnchor, scale: scale)
+            }
             frame = next
             runtime.setWindowViewport(Vec2(next[2], next[3]), pixelScale: scale)
             _ = runtime.setWindowOrigin(Vec2(next[0], next[1]))

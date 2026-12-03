@@ -247,16 +247,13 @@ struct Sync3355RuntimeVirtualGrowthStreamTests {
         run.play(0.75)
         let findings = run.finish()
         let jumps = findings.filter { Self.jumpKinds.contains($0.kind) }.map { "\($0)" }
-        // Upstream's opening under `Tx.keepOnScreen("turn")` lets go of the end rather than riding
-        // it (`ride_from_end`'s `held_above`, upstream a1c125853, another S1 slice's commit); until
-        // that lands here the end rides the fold's lifted contents up and the gate sees them move.
-        withKnownIssue("needs a1c125853 held_above in the fold reopen path", isIntermittent: true) {
-            #expect(jumps.isEmpty, "\(jumps)")
-            // The capped remainder lands offscreen: the pinned end follows it in one frame,
-            // carrying every row that shows by the same delta, so nothing visible moves.
-            let offsets = findings.filter { $0.kind == "offset-jump" }
-            #expect(offsets.allSatisfy { "\($0)".contains("carrying") }, "\(offsets)")
-        }
+        // Under `Tx.keepOnScreen("turn")` the end lets go rather than riding the fold
+        // (`ride_from_end`'s `held_above`, upstream a1c125853).
+        #expect(jumps.isEmpty, "\(jumps)")
+        // The capped remainder lands offscreen: the pinned end follows it in one frame,
+        // carrying every row that shows by the same delta, so nothing visible moves.
+        let offsets = findings.filter { $0.kind == "offset-jump" }
+        #expect(offsets.allSatisfy { "\($0)".contains("carrying") }, "\(offsets)")
     }
 
     /// An app holding a header on screen (`Tx.keepOnScreen`) while a tall fold opens at a
@@ -293,10 +290,8 @@ struct Sync3355RuntimeVirtualGrowthStreamTests {
         }
         let bad = run.finish().filter { Self.jumpKinds.contains($0.kind) }.map { "\($0)" }
         // An explicit keep at or above the fold unpins the viewport instead of riding the end
-        // (`ride_from_end`'s `held_above`, upstream a1c125853, another S1 slice's commit).
-        withKnownIssue("needs a1c125853 held_above in the fold reopen path", isIntermittent: true) {
-            #expect(moved < 0.5, "the header moved \(moved) pt from \(top): \(tops.prefix(12))")
-            #expect(bad.isEmpty, "\(bad)")
-        }
+        // (`ride_from_end`'s `held_above`, upstream a1c125853).
+        #expect(moved < 0.5, "the header moved \(moved) pt from \(top): \(tops.prefix(12))")
+        #expect(bad.isEmpty, "\(bad)")
     }
 }
