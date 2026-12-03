@@ -268,10 +268,21 @@ public struct Keycaps: Sendable {
         case .f(let n): return (modGlyphs(m) + "F\(n)", false)
         case .contextMenu: return (modGlyphs(m) + "≣", false)
         case .printScreen: return (modGlyphs(m) + "PrtSc", false)
+        case .capsLock: return (modGlyphs(m) + "Caps", false)
+        case .numLock: return (modGlyphs(m) + "NumLk", false)
         case .scrollLock: return (modGlyphs(m) + "ScrLk", false)
+        case .modeChange: return (modGlyphs(m) + "Mode", false)
+        case .groupNext: return (modGlyphs(m) + "Grp", false)
         case .pause: return (modGlyphs(m) + "Pause", false)
         case .modifier(let mod, _):
-            return (mod == .fn) ? (modGlyphs(m) + "fn", false) : (modGlyphs(m), false)
+            // Fn, AltGr, Hyper and XKB Meta have no `Mods` glyph of their own (`keycaps.rs`).
+            switch mod {
+            case .fn: return (modGlyphs(m) + "fn", false)
+            case .altGraph: return (modGlyphs(m) + "AltGr", false)
+            case .hyperLeft, .hyperRight: return (modGlyphs(m) + "Hyper", false)
+            case .metaLeft, .metaRight: return (modGlyphs(m) + "Meta", false)
+            default: return (modGlyphs(m), false)
+            }
         }
     }
 

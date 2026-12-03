@@ -83,6 +83,10 @@ internal struct RuntimeInputMachines {
     var keyReleases = KeyReleases()
     var physicalLogicalKeys: [PhysicalKeyCode: Key] = [:]
     var activePhysicalKey: PhysicalKeyCode? = nil
+    /// `Tx.keyInferred()` for the modifier release being routed (`e410b2f23`).
+    var activeKeyInferred: Bool = false
+    /// Host-reported lock / AltGr / Hyper / XKB Meta flags (`Tx.keyModifierState()`, `39ebfbf6f`).
+    var keyModifierState = KeyModifierState()
     var modifierKeys = ModifierKeysState()
     var focusMachine = FocusMachine()
     var appIme = AppImeState()

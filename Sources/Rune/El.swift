@@ -337,6 +337,10 @@ public struct Tx {
     public internal(set) var mods: Mods = .none
     public internal(set) var physicalKeyCode: PhysicalKeyCode? = nil
     public internal(set) var isKeyRepeat: Bool = false
+    /// `Tx.keyInferred()` (`e410b2f23`).
+    internal var keyInferredValue: Bool = false
+    /// `Tx.keyModifierState()` (`39ebfbf6f`).
+    internal var keyModifierStateValue = KeyModifierState()
     public internal(set) var focusedElementKey: String? = nil
     /// `Tx.textFocused()` (`#2983`): true only inside `App.onKeyCapture` when an editable text field has focus.
     public internal(set) var textFocusedValue: Bool = false

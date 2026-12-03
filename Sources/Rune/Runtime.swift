@@ -15278,6 +15278,7 @@ public final class Runtime<State> {
         case .altRight: return .altRight
         case .superLeft: return .superLeft
         case .superRight: return .superRight
+        case .hyper: return .hyperLeft
         case .fn: return .fn
         default: return nil
         }
@@ -15400,7 +15401,7 @@ public final class Runtime<State> {
     public func releaseHeldModifiers(at now: Double = 0.0) {
         let modEvents = inputMachines.modifierKeys.apply(.focusLost, consumed: false)
         for ev in modEvents {
-            _ = routeModifierKey(ev, at: now)
+            _ = routeModifierKey(ev, at: now, inferred: true)
         }
         guard !heldModifierKeys.isEmpty else { return }
         let held = heldModifierKeys
@@ -15686,7 +15687,7 @@ public final class Runtime<State> {
                     }
                 }
                 let prevEdit = edit
-                let outcome = edit.handleKey(ev, layout: editLayout, textSystem: textSystem, pixelScale: pixelScale)
+                let outcome: TextEdit.EditOutcome = hyperOrMetaTextChord(ev) ? .ignored : edit.handleKey(ev, layout: editLayout, textSystem: textSystem, pixelScale: pixelScale)
                 edit.isRevealed = stateRevealed
                 let selectionMoved = edit.cursor != prevEdit.cursor || edit.anchor != prevEdit.anchor
                 func fireInputSelectionIfNeeded() {

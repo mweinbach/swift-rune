@@ -239,6 +239,8 @@ extension Runtime {
         tx.mods = mods ?? (slice2State.currentInputTime != nil ? slice2State.currentMods : inputMachines.currentMods)
         tx.physicalKeyCode = physicalKey
         tx.isKeyRepeat = isRepeat
+        tx.keyInferredValue = inputMachines.activeKeyInferred
+        tx.keyModifierStateValue = inputMachines.keyModifierState
         tx.focusedElementKey = focusedKey ?? focusedPath.flatMap { fp in
             nodeByPath[fp].map { "#\($0)" }
         }
