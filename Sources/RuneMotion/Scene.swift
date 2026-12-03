@@ -1025,6 +1025,14 @@ public struct Scene: Sendable {
         return r.moving ? snapRect(r.rect, pixelScale: store.pixelScale) : nil
     }
 
+    /// Unquantized resting rect matching ``rest(_:)`` (before 1/64 device-px snapping),
+    /// `Scene::exact_rest` (`e598e8f9b`).
+    public func exactRest(_ id: NodeId) -> MotionRect? {
+        guard let i = slot(id) else { return nil }
+        let r = rests[i]
+        return r.moving ? r.rect : nil
+    }
+
     public func world(_ id: NodeId) -> MotionRect? {
         guard let i = slot(id) else { return nil }
         return snapRect(nodes[i].world, pixelScale: store.pixelScale)

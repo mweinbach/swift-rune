@@ -1612,6 +1612,9 @@ extension Runtime {
                   context.transform.stillScale == 1, p.phase == .present, !p.isMoving,
                   p.scale == Vec2(1, 1), p.rotate == 0, p.blur == 0, p.opacity == 1,
                   p.revealClip == nil, p.mask.isNone else { return false }
+            // Rigid self containment and paint-only offset snapping resolve in the full header.
+            guard !context.snap.carriesRigidSnap, !elPtr.pointee.paintContainsSelf,
+                  (paintStore.get(id, Props.OFFSET) ?? .zero) == .zero else { return false }
             let base = p.rect.offsetBy(Vec2(context.transform.dx, context.transform.dy))
             var rect = base.offsetBy(context.stickyShift)
             let clip = context.clip.clipPx
@@ -2051,7 +2054,7 @@ extension Runtime {
                 return (false, subtreeDynamic, effOpacity, effBlur, .zero, .zero, effInert, parentClip, nextChildTransform, isDissolveScope, false, [], false, myElementIndex, 0, 0, 0, 0, nodeScaleMotion, NO_CLIP, .zero, sc.x * scale, 0, nil, false, effectiveRotate)
             }
 
-            let exactEdgesPx = snapDisabled
+            let exactEdgesPxRaw = snapDisabled
                 ? PixelSnap.unquantizedEdgesPx(effRect, scale: scale)
                 : PixelSnap.edgesPx(effRect, scale: scale)
             let rawEdgesPx = snapDisabled
@@ -2063,14 +2066,34 @@ extension Runtime {
                 inheritedSnap.scroll(1, by: dySticky)
                 if dySticky != 0 { inheritedSnap.snapPhasePx = 0 }
             }
-            let rigidPx = inheritedSnap.rigidPixels(scale: scale)
             let canSnap = !snapDisabled && abs(effectiveRotate) < 1e-6
             let unscaled = abs(sc.x - 1) <= 1e-5 && abs(sc.y - 1) <= 1e-5 && anchor == anchorTo
+            let steps = inheritedSnap.steps || elPtr.pointee.motionSnapsEnabled
+            // `El.paintContainedSelf` and paint-only whole-pixel offset snapping (`build.rs`,
+            // upstream `98a4aa3a1` / `798ef62cd` / `e598e8f9b`).
+            let offsetAnimating = paintStore.isAnimating(nid, Props.OFFSET)
+            let nodeRigid = paintNodeRigid(
+                el: elPtr.pointee, snap: &inheritedSnap,
+                inheritedUnitScale: abs(pinh.scale.x - 1) <= 1e-5 && abs(pinh.scale.y - 1) <= 1e-5 && pinh.anchor == pinh.anchorTo,
+                inheritedOffset: SIMD2<Float>(pinh.dx, pinh.dy), shifted: shifted,
+                canSnap: canSnap, snapDisabled: snapDisabled, inFlight: inFlight, unscaled: unscaled,
+                moving: moving, steps: steps, rest: moving && !steps ? paintScene.rest(nid) : nil,
+                offsetNow: paintStore.get(nid, Props.OFFSET),
+                offsetTarget: offsetAnimating ? paintStore.target(nid, Props.OFFSET) : nil,
+                offsetAnimating: offsetAnimating, scale: scale
+            )
+            let exactEdgesPx = nodeRigid.paintExact(
+                exactEdgesPxRaw,
+                exactEdges: unscaled && !inFlight ? SIMD4<Float>(shifted.left, shifted.top, shifted.right, shifted.bottom) : nil,
+                localSize: SIMD2<Float>(shifted.width, shifted.height),
+                scale: scale,
+                snapDisabled: snapDisabled
+            )
+            let rigidPx = inheritedSnap.rigidPixels(scale: scale)
             let opensLayer = hasOwnScale || (elPtr.pointee.anchor != nil && !unscaled)
             let snapLayer = canSnap && opensLayer
                 ? pixelSnapGlides.layer(id: nid, r: exactEdgesPx, unscaled: rawEdgesPx, rigid: rigidPx, cached: parentInCache || elPtr.pointee.isolatedLayer)
                 : inheritedSnap.layer
-            let steps = inheritedSnap.steps || elPtr.pointee.motionSnapsEnabled
             let rest = canSnap && !steps ? paintScene.rest(nid) : nil
             let boxGliding = canSnap && (rest != nil || !unscaled)
             let paintedEdges: SIMD4<Float>
@@ -2081,19 +2104,29 @@ extension Runtime {
                 (paintedEdges, snapParent) = pixelSnapGlides.atRest(id: nid, r: exactEdgesPx, rigid: rigidPx, parent: inheritedSnap.parent)
             } else {
                 let growthRow = !growthRows.isEmpty && (growthRows["growth:\(nodePath)"] != nil || growthRows["fold:\(nodePath)"] != nil)
-                let motion = PixelSnap.motion(rect: shifted, rest: rest, scale: scale, anchored: elPtr.pointee.anchor != nil, growthRow: growthRow)
+                let motion: PixelSnap.Motion?
+                if nodeRigid.offDRest != .zero, unscaled, !inFlight, elPtr.pointee.anchor == nil,
+                   let rest, let exactRest = paintScene.exactRest(nid) {
+                    let rRestPaint = PixelSnap.offsetSnapRect(
+                        exactEdges: SIMD4<Float>(exactRest.left, exactRest.top, exactRest.right, exactRest.bottom),
+                        dRest: nodeRigid.offDRest, localSize: SIMD2<Float>(exactRest.width, exactRest.height), scale: scale)
+                    motion = PixelSnap.motionFromPx(now: exactEdgesPx, rest: rRestPaint, restKey: rest, growthRow: growthRow)
+                } else {
+                    motion = PixelSnap.motion(rect: shifted, rest: rest, scale: scale, anchored: elPtr.pointee.anchor != nil, growthRow: growthRow)
+                }
                 (paintedEdges, snapParent) = pixelSnapGlides.snapped(
-                    id: nid, motion: motion, r: exactEdgesPx, unscaled: rawEdgesPx,
-                    rigid: rigidPx, layer: snapLayer, scale: sc.x, parent: inheritedSnap.parent
+                    id: nid, motion: motion, r: exactEdgesPx, unscaled: unscaled ? exactEdgesPx : rawEdgesPx,
+                    snap: nodeRigid.context(rigid: rigidPx, scale: scale), layer: snapLayer, scale: sc.x, parent: inheritedSnap.parent
                 )
             }
-            let textShifted = inheritedSnap.shifted || elPtr.pointee.offset != .zero
+            let textShifted = inheritedSnap.shifted || nodeRigid.unSnappedOffset(hasOffset: elPtr.pointee.offset != .zero)
             if !isLeaf {
                 snap = inheritedSnap
                 snap.shifted = textShifted
                 snap.off = !canSnap
                 snap.steps = steps
                 snap.layer = snapLayer
+                nodeRigid.handDown(to: &snap, cover: false)
                 if let origin = elPtr.pointee.paintContain {
                     snap.containAt(SIMD2<Float>(origin.x, origin.y))
                 }
@@ -5635,6 +5668,12 @@ extension Runtime {
                 anchorInheritedZoom: anchorZoom,
                 viewport: viewport
             )
+            // The overlay and its subtree snap as one rigid unit at its anchored origin (`1820cbf81`).
+            let anchorBase = liveRect ?? paintScene.world(nid) ?? baseRect
+            let anchorUnscaled = abs(pinh.scale.x - 1.0) <= 1e-5 && abs(pinh.scale.y - 1.0) <= 1e-5
+            if anchorUnscaled {
+                inheritedSnap.placeAtAnchor(origin: PixelSnap.anchorRigidOrigin(anchorBase.left + pinh.dx, anchorBase.top + pinh.dy, scale: scale))
+            }
             if (abs(pinh.scale.x - 1.0) > 1e-5 || abs(pinh.scale.y - 1.0) > 1e-5),
                let aid = anchorParentId {
                 if let cached = newPresentedScales.motion(for: aid) {
