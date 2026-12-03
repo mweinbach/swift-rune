@@ -20,10 +20,8 @@ internal struct LuauRich {
             self.end = end
         }
 
-        /// The Swift core `RichSpan` this lowers to.
-        // TODO(api: `RichSpan.underlineColor: Color?`, upstream 89c85b2aa `rune::Span::underline:
-        // Option<Color>`): Swift's `RichSpan.underline` is a flag, so an underline draws in the
-        // run's text colour rather than the colour the segment names.
+        /// The Swift core `RichSpan` this lowers to; the underline draws in the colour the segment
+        /// names (`RichSpan.underlineColor`).
         var richSpan: RichSpan {
             var s = RichSpan(start..<end)
             s.color = color
@@ -31,7 +29,10 @@ internal struct LuauRich {
             if italic { s.italic = true }
             if mono { s.monospace = true }
             s.size = size
-            if underline != nil { s.underline = true }
+            if let underline {
+                s.underline = true
+                s.underlineColor = underline
+            }
             return s
         }
     }

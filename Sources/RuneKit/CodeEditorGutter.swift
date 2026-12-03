@@ -164,10 +164,7 @@ internal enum CodeEditorGutter {
     }
 
     /// Counts visual lines per logical line at `wrapWidth` points, cached by content, style, and
-    /// quantized width (`gutter.rs::visual_rows_per_logical_line`).
-    ///
-    /// Swift has no public `rune::text::measure_lines`, so each logical line is measured wrapped at
-    /// `wrapWidth` with `TextMeasure.measure` and its height divided by the line height.
+    /// quantized width (`gutter.rs::visual_rows_per_logical_line`, via `TextMeasure.measureLines`).
     static func visualRowsPerLogicalLine(
         _ displayText: String,
         _ lineCount: Int,
@@ -184,15 +181,28 @@ internal enum CodeEditorGutter {
             return hit
         }
 
-        var wrapping = style
-        wrapping.wrap = .wrap
-        let linePx = max(style.resolvedLineHeight, 0.0001)
-        var counts = [Int](repeating: 1, count: lineCount)
-        let bytes = Array(displayText.utf8)
-        for (i, line) in CodeEditorBytes.splitLines(bytes, 0..<bytes.count).enumerated() where i < lineCount {
-            if line.isEmpty { continue }
-            let h = TextMeasure.measure(CodeEditorBytes.string(bytes, line), style: wrapping, maxWidth: wrapWidth).y
-            counts[i] = max(1, Int((h / linePx).rounded()))
+        let lines = TextMeasure.measureLines(displayText, style: style, maxWidth: wrapWidth)
+        var counts = [Int](repeating: 0, count: lineCount)
+        if !lines.isEmpty {
+            let bytes = Array(displayText.utf8)
+            // Walk forward once in O(len) instead of rescanning from byte 0 per visual line.
+            var cursor = 0
+            var logical = 0
+            for (range, _) in lines {
+                let start = min(range.lowerBound, bytes.count)
+                while cursor < start {
+                    if bytes[cursor] == UInt8(ascii: "\n") {
+                        logical += 1
+                    }
+                    cursor += 1
+                }
+                if logical < counts.count {
+                    counts[logical] += 1
+                }
+            }
+        }
+        for i in counts.indices where counts[i] == 0 {
+            counts[i] = 1
         }
         let costBytes = displayText.utf8.count + counts.count * MemoryLayout<Int>.stride + 64
         cache.insert(key, value: counts, bytes: costBytes)

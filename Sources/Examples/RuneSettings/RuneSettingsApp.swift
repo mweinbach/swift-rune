@@ -12,6 +12,10 @@ public struct SettingsState: Sendable {
     public var appHandle: AppHandle<SettingsState>? = nil
     public var accent: Int = 0
     public var launchAtLogin: Bool = true
+    /// The OS login-item registration, once read or set (`login_item_status`, 0a3441c31).
+    public var loginItemStatus: LoginItemStatus? = nil
+    /// Bumped per toggle so a stale background result never overwrites a newer one.
+    public var loginItemSeq: UInt64 = 0
     public var menuBar: Bool = true
     public var sounds: Bool = false
     /// Slider position 0..1; animation speed is 2^(2v - 1), so the middle is 1x.
@@ -78,6 +82,30 @@ public func applyColorScheme(_ s: inout SettingsState, _ scheme: ColorScheme, _ 
     tx.setColorScheme(scheme)
     s.appHandle?.setColorScheme(scheme)
     tx.colorMotion(Tok.Motion.CALM)
+}
+
+/// Flips launch-at-login and registers it with the OS off the main thread, reverting the toggle
+/// when registration fails (`toggle_launch_at_login`, upstream 0a3441c31).
+public func toggleLaunchAtLogin(_ s: inout SettingsState) {
+    let target = !s.launchAtLogin
+    s.launchAtLogin = target
+    guard let handle = s.appHandle else { return }
+    s.loginItemSeq &+= 1
+    let seq = s.loginItemSeq
+    RuneTask.spawn(name: "settings login item") {
+        let result = setLoginItem(target)
+        handle.updateIf { s, _ in
+            guard s.loginItemSeq == seq else { return false }
+            switch result {
+            case .success(let status):
+                s.loginItemStatus = status
+                s.launchAtLogin = status.isEnabled
+            case .failure:
+                s.launchAtLogin = !target
+            }
+            return true
+        }
+    }
 }
 
 public func speedOf(_ v: Float) -> Float {
@@ -223,9 +251,15 @@ public func settingsView(_ s: SettingsState, _ cx: inout Cx<SettingsState>) -> E
                         key: "general",
                         title: "General",
                         rows: [
-                            toggleRow(p, key: "login", label: "Launch at login", on: s.launchAtLogin) {
-                                $0.launchAtLogin.toggle()
-                            },
+                            toggleRow(
+                                p,
+                                key: "login",
+                                label: s.loginItemStatus == .requiresApproval
+                                    ? "Launch at login (needs approval in System Settings)"
+                                    : "Launch at login",
+                                on: s.launchAtLogin,
+                                flip: toggleLaunchAtLogin
+                            ),
                             toggleRow(p, key: "menubar", label: "Show in menu bar", on: s.menuBar) {
                                 $0.menuBar.toggle()
                             },
@@ -1055,16 +1089,31 @@ public enum RuneSettingsApp {
                 .windowBackdrop(backdrop)
         }
 
+        RuneAppIdentity.setAppId("dev.rune.settings")
         let app = nativeMenuItems().reduce(base) { partial, item in
             partial.menuItem(item)
         }
         let handle = app.handle()
+        let readyHandle = handle
         return app.initState {
             SettingsState(
                 backdropEnabled: cliBackdrop != nil,
                 backdrop: cliBackdrop ?? .none,
                 appHandle: handle
             )
+        }
+        .onReady { _ in
+            RuneTask.spawn(name: "settings login item status") {
+                let status = loginItemStatus()
+                readyHandle.update { s, tx in
+                    guard s.loginItemSeq == 0 else { return }
+                    s.loginItemStatus = status
+                    if status.isSupported {
+                        s.launchAtLogin = status.isEnabled
+                    }
+                    tx.instant()
+                }
+            }
         }
     }
 

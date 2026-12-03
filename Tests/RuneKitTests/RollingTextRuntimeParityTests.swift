@@ -264,14 +264,12 @@ struct RollingTextRuntimeParityTests {
     func theLabelReadsAsTextInLookups() {
         let c = with("Import 3 items")
         func byText(_ text: String) -> String? { c.rt.elements().first { $0.text == text }?.key }
-        // KNOWN CORE GAP (reported to @s5-kit): Swift's ElementInfo.text doesn't fall back to the
-        // label for a role-text element without text of its own (upstream runtime/elements.rs:442).
-        withKnownIssue("core: ElementInfo.text from a role-text label") {
-            #expect(byText("Import 3 items") == "n")
-            retext(c, "Importing…")
-            c.frame(0.0)
-            #expect(byText("Importing…") == "n")
-        }
+        // ElementInfo.text falls back to the label for a role-text element without text of its own
+        // (upstream runtime/elements.rs:442; landed in S1 4d96e33e).
+        #expect(byText("Import 3 items") == "n")
+        retext(c, "Importing…")
+        c.frame(0.0)
+        #expect(byText("Importing…") == "n")
         #expect(byText("Import 3 items") == nil)
         #expect(c.rt.element(byKey: "n")?.label == "Importing…")
     }

@@ -863,6 +863,8 @@ private struct InputRichModifiers {
     var selectionStyleValue: SelectionStyle?
     var inputModeValue: InputMode?
     var autofillHint: Autofill?
+    /// Code-block and display-transform builders forwarded in call order (`rich_forwarders!`).
+    var visualEdits: [InputVisualEdit] = []
 
     func apply<State>(to field: El<State>, kit k: Kit) -> El<State> {
         var f = field.richStyle(richStyleOverride ?? kitRichStyle(k))
@@ -881,7 +883,38 @@ private struct InputRichModifiers {
         if let selectionStyleValue { f = f.selectionStyle(selectionStyleValue) }
         if let inputModeValue { f = f.inputMode(inputModeValue) }
         if let autofillHint { f = f.autofill(autofillHint) }
+        for edit in visualEdits { f = edit.apply(to: f) }
         return f
+    }
+}
+
+/// One forwarded inner-text builder (`text_input/mod.rs` `rich_forwarders!`, upstream 19d4ccfee,
+/// 226090a5e, 17b7cc5ac).
+private enum InputVisualEdit {
+    case codeBlockStyle(CodeBlockStyle)
+    case codeLineNumbers(Bool)
+    case codePadding(Float, Float)
+    case codeSpacing(Float)
+    case codeLineNumberColor(Color)
+    case codeGutterDivider(Color)
+    case conceal([Range<Int>])
+    case replaceRange(Range<Int>, String)
+    case replaceRanges([(Range<Int>, String)])
+    case textByteOrder(Bool)
+
+    func apply<State>(to e: El<State>) -> El<State> {
+        switch self {
+        case .codeBlockStyle(let s): e.codeBlockStyle(s)
+        case .codeLineNumbers(let on): e.codeLineNumbers(on)
+        case .codePadding(let x, let y): e.codePadding(x, y)
+        case .codeSpacing(let y): e.codeSpacing(y)
+        case .codeLineNumberColor(let c): e.codeLineNumberColor(c)
+        case .codeGutterDivider(let c): e.codeGutterDivider(c)
+        case .conceal(let ranges): e.conceal(ranges)
+        case .replaceRange(let r, let s): e.replaceRange(r, s)
+        case .replaceRanges(let list): e.replaceRanges(list)
+        case .textByteOrder(let on): e.textByteOrder(on)
+        }
     }
 }
 
@@ -2739,5 +2772,163 @@ extension Kit {
             .clip(true)
             .child(headerRow)
             .child(bodyCol)
+    }
+}
+
+// MARK: - Inner-text forwarders (`text_input/mod.rs` `rich_forwarders!`, 19d4ccfee/226090a5e/17b7cc5ac)
+
+extension TextInput {
+    /// Code-block style for the inner text (`El.codeBlockStyle`, 19d4ccfee).
+    public func codeBlockStyle(_ style: CodeBlockStyle) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeBlockStyle(style)); return copy
+    }
+
+    /// Line numbers in code blocks (`El.codeLineNumbers`, 19d4ccfee).
+    public func codeLineNumbers(_ on: Bool) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeLineNumbers(on)); return copy
+    }
+
+    /// Code-block padding (`El.codePadding`, 19d4ccfee).
+    public func codePadding(_ padX: Float, _ padY: Float) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codePadding(padX, padY)); return copy
+    }
+
+    /// Space above and below code blocks (`El.codeSpacing`, 19d4ccfee).
+    public func codeSpacing(_ marginY: Float) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeSpacing(marginY)); return copy
+    }
+
+    /// Code-block line-number colour (`El.codeLineNumberColor`, 19d4ccfee).
+    public func codeLineNumberColor(_ color: Color) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeLineNumberColor(color)); return copy
+    }
+
+    /// Code-block gutter divider colour (`El.codeGutterDivider`, 19d4ccfee).
+    public func codeGutterDivider(_ color: Color) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeGutterDivider(color)); return copy
+    }
+
+    /// Hides these UTF-8 byte ranges from display while keeping them in the model (`El.conceal`, 226090a5e).
+    public func conceal(_ ranges: [Range<Int>]) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.conceal(ranges)); return copy
+    }
+
+    /// Displays `replacement` in place of `range` without editing the model (`El.replaceRange`, 17b7cc5ac).
+    public func replaceRange(_ range: Range<Int>, _ replacement: String) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.replaceRange(range, replacement)); return copy
+    }
+
+    /// Displays each replacement in place of its range (`El.replaceRanges`, 17b7cc5ac).
+    public func replaceRanges(_ replacements: [(Range<Int>, String)]) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.replaceRanges(replacements)); return copy
+    }
+
+    /// Draws runs in byte order, left to right (`El.textByteOrder`, 17b7cc5ac).
+    public func textByteOrder(_ enabled: Bool) -> TextInput<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.textByteOrder(enabled)); return copy
+    }
+}
+
+extension TextArea {
+    /// Code-block style for the inner text (`El.codeBlockStyle`, 19d4ccfee).
+    public func codeBlockStyle(_ style: CodeBlockStyle) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeBlockStyle(style)); return copy
+    }
+
+    /// Line numbers in code blocks (`El.codeLineNumbers`, 19d4ccfee).
+    public func codeLineNumbers(_ on: Bool) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeLineNumbers(on)); return copy
+    }
+
+    /// Code-block padding (`El.codePadding`, 19d4ccfee).
+    public func codePadding(_ padX: Float, _ padY: Float) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codePadding(padX, padY)); return copy
+    }
+
+    /// Space above and below code blocks (`El.codeSpacing`, 19d4ccfee).
+    public func codeSpacing(_ marginY: Float) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeSpacing(marginY)); return copy
+    }
+
+    /// Code-block line-number colour (`El.codeLineNumberColor`, 19d4ccfee).
+    public func codeLineNumberColor(_ color: Color) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeLineNumberColor(color)); return copy
+    }
+
+    /// Code-block gutter divider colour (`El.codeGutterDivider`, 19d4ccfee).
+    public func codeGutterDivider(_ color: Color) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeGutterDivider(color)); return copy
+    }
+
+    /// Hides these UTF-8 byte ranges from display while keeping them in the model (`El.conceal`, 226090a5e).
+    public func conceal(_ ranges: [Range<Int>]) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.conceal(ranges)); return copy
+    }
+
+    /// Displays `replacement` in place of `range` without editing the model (`El.replaceRange`, 17b7cc5ac).
+    public func replaceRange(_ range: Range<Int>, _ replacement: String) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.replaceRange(range, replacement)); return copy
+    }
+
+    /// Displays each replacement in place of its range (`El.replaceRanges`, 17b7cc5ac).
+    public func replaceRanges(_ replacements: [(Range<Int>, String)]) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.replaceRanges(replacements)); return copy
+    }
+
+    /// Draws runs in byte order, left to right (`El.textByteOrder`, 17b7cc5ac).
+    public func textByteOrder(_ enabled: Bool) -> TextArea<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.textByteOrder(enabled)); return copy
+    }
+}
+
+extension TextField {
+    /// Code-block style for the inner text (`El.codeBlockStyle`, 19d4ccfee).
+    public func codeBlockStyle(_ style: CodeBlockStyle) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeBlockStyle(style)); return copy
+    }
+
+    /// Line numbers in code blocks (`El.codeLineNumbers`, 19d4ccfee).
+    public func codeLineNumbers(_ on: Bool) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeLineNumbers(on)); return copy
+    }
+
+    /// Code-block padding (`El.codePadding`, 19d4ccfee).
+    public func codePadding(_ padX: Float, _ padY: Float) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codePadding(padX, padY)); return copy
+    }
+
+    /// Space above and below code blocks (`El.codeSpacing`, 19d4ccfee).
+    public func codeSpacing(_ marginY: Float) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeSpacing(marginY)); return copy
+    }
+
+    /// Code-block line-number colour (`El.codeLineNumberColor`, 19d4ccfee).
+    public func codeLineNumberColor(_ color: Color) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeLineNumberColor(color)); return copy
+    }
+
+    /// Code-block gutter divider colour (`El.codeGutterDivider`, 19d4ccfee).
+    public func codeGutterDivider(_ color: Color) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.codeGutterDivider(color)); return copy
+    }
+
+    /// Hides these UTF-8 byte ranges from display while keeping them in the model (`El.conceal`, 226090a5e).
+    public func conceal(_ ranges: [Range<Int>]) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.conceal(ranges)); return copy
+    }
+
+    /// Displays `replacement` in place of `range` without editing the model (`El.replaceRange`, 17b7cc5ac).
+    public func replaceRange(_ range: Range<Int>, _ replacement: String) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.replaceRange(range, replacement)); return copy
+    }
+
+    /// Displays each replacement in place of its range (`El.replaceRanges`, 17b7cc5ac).
+    public func replaceRanges(_ replacements: [(Range<Int>, String)]) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.replaceRanges(replacements)); return copy
+    }
+
+    /// Draws runs in byte order, left to right (`El.textByteOrder`, 17b7cc5ac).
+    public func textByteOrder(_ enabled: Bool) -> TextField<State> {
+        var copy = self; copy.richModifiers.visualEdits.append(.textByteOrder(enabled)); return copy
     }
 }
