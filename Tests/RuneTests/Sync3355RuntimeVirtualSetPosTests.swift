@@ -13,7 +13,7 @@ import Testing
 
 /// Flip to `false` once `A11y/MacOSAccessibility.swift` resolves virtual rows through
 /// `VirtualA11ySetSource` (S3 hook, upstream 42b15002b `a11y/tree.rs`).
-private let awaitingProjectionHook = true
+private let awaitingProjectionHook = false
 
 private final class CallLog: @unchecked Sendable {
     private let lock = NSLock()
