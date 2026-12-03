@@ -1856,6 +1856,8 @@ final class ElColdData<State> {
     var a11yControls: String? = nil
     var a11yOwns: String? = nil
     var a11yListStart: UInt64? = nil
+    /// Test selector identifier (`El.testId`, upstream `A11yMore::test_id`, 320e59160).
+    var a11yTestId: String? = nil
     var a11yRowCount: Int? = nil
     var a11yColumnCount: Int? = nil
     var a11yRowIndex: Int? = nil
@@ -1978,6 +1980,7 @@ final class ElColdData<State> {
         c.a11yControls = a11yControls
         c.a11yOwns = a11yOwns
         c.a11yListStart = a11yListStart
+        c.a11yTestId = a11yTestId
         c.a11yRowCount = a11yRowCount
         c.a11yColumnCount = a11yColumnCount
         c.a11yRowIndex = a11yRowIndex

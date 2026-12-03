@@ -292,7 +292,7 @@ public extension AccessibilityTreeBuilder {
                 (info.role != .presentation || input?.explicitFocus == true)
             let role = AccessibilityRoleRules.projectedRole(
                 info.role,
-                keyed: info.key != nil,
+                keyed: info.key != nil || info.testId != nil,
                 labelled: AccessibilityNameSource.nonblank(info.label) != nil,
                 pressable: input?.rolePressable == true,
                 takesFocus: takesFocus,
@@ -555,6 +555,7 @@ public extension AccessibilityTreeBuilder {
                 children: controlChildren(childNodes, role: resolvedRole, name: isSecure ? nil : effectiveControlName)
             )
             projected.runtimePath = info.path
+            projected.testId = info.testId
             projected.keepsControlContent = input?.keepsControlContent == true
             return projected
         }
@@ -1155,6 +1156,8 @@ public extension Runtime {
                     editText = nil
                 }
             }
+            // `positionedText` reads its page text (`a11y_drawn_text`, 4713dca96).
+            if editText == nil, !isSecure, let ptValue = AccessibilityTreeBuilder.positionedTextValue(el) { editText = ptValue }
             let nodeId = node.key ?? node.path
 
             let parentCtx = semanticParentContext(for: idx)
@@ -1267,6 +1270,10 @@ public extension Runtime {
                 if editSel == nil {
                     editSel = projected.selection
                 }
+            }
+            // `positionedText` text runs (`a11y/text/positioned.rs`, 4713dca96).
+            if !isSecure, let runs = AccessibilityTreeBuilder.projectPositionedText(el, nodeId: nodeId, rect: rect) {
+                builtChildren.append(contentsOf: runs)
             }
             if hasLinks, let boxes = linkBoxesByPath[node.path], !boxes.isEmpty {
                 let parentFocused = (node.path == focusedPath) && !node.el.isA11yHidden
@@ -1494,12 +1501,14 @@ public extension Runtime {
             }
             #endif
             projected.runtimePath = node.path
+            projected.testId = el.a11yTestId
             projected.keepsControlContent = el.keepsControlContent
             // Bounds and focus are sampled from the current frame on every read. Fields,
             // links, grids, live bindings, relations, and custom/delegated actions depend on live state.
             changes += 1
             if reuseSemantic, el.liveText == nil, el._cold?.liveRangeValueBinding == nil,
                !hasScroll, !hasLinks, editLens == nil, el.terminalGridPayload == nil,
+               el._cold?.positionedTextPayload == nil,
                el.a11yLabelledBy == nil, el.a11yDescribedBy == nil,
                el._cold?.a11yControls == nil, el._cold?.a11yOwns == nil,
                el.a11yActionDelegate == nil, !parentCtx.delegatedA11y,

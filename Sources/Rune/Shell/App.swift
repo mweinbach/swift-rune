@@ -1286,6 +1286,8 @@ public struct App<State> {
     public var wheelGlideEnabled: Bool = true
     public var wheelCurveSetting: WheelCurve = .chromium
     public var wheelLinePoints: Float? = nil
+    /// Validated `App.testIdAttribute` name, default `"data-testid"` (`RuntimeConfig::test_id_attribute`, 320e59160).
+    public var testIdAttributeName: String = "data-testid"
     public var revealFpsValue: Float? = nil
     public var ambientFpsValue: Float? = nil
     public var unfocusedFpsValue: Float? = nil
@@ -2267,6 +2269,7 @@ public struct App<State> {
         runtime.onReopen = onReopenHook
         runtime.onOpenUrl = onOpenUrlHook
         runtime.tabVisitsControls = tabVisitsControlsEnabled
+        runtime.setTestIdAttribute(testIdAttributeName)
         AppRuntimeConfigurer.configureShortcuts(
             runtime: runtime,
             entries: globalShortcuts,

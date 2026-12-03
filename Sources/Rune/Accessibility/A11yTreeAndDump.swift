@@ -515,6 +515,7 @@ enum AccessibilityDumpField: String, CodingKey {
     case sort, scroll, selection, chars
     case anchor, selectable, documentText, inlineStart, inlineEnd, pageScrollX, pageContentWidth, font
     case family, size, weight, lineHeight, tracking, italic, align
+    case testId
 }
 
 protocol AccessibilityDumpFields {
@@ -612,6 +613,8 @@ public enum AccessibilityDump {
         let resolvedRole = (forBrowser ? node.webDocument?.role : nil) ?? defaultRole
         try fields.set(.key, node.id)
         try fields.set(.role, resolvedRole)
+        // `El.testId` (320e59160): the web mirror writes it under `App.testIdAttribute`.
+        if let ti = node.testId, !ti.isEmpty { try fields.set(.testId, ti) }
         if let rd = node.roleDescription {
             try fields.set(.roleDescription, rd)
         }
