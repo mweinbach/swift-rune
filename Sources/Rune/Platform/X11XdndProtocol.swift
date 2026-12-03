@@ -115,12 +115,13 @@ public enum X11Xdnd {
         /// `DragOperations::ALL` (Copy | Move | Link; never Ask).
         public static let all: Operations = [.copy, .move, .link]
 
-        /// Bridges Swift's `DragOperation` (Copy/Move/Link; `generic` has no XDND action).
+        /// Bridges Swift's `DragOperation` (Copy/Move/Link/Ask; `generic` has no XDND action).
         public init(_ operations: DragOperation) {
             var set: Operations = []
             if operations.contains(.copy) { set.insert(.copy) }
             if operations.contains(.move) { set.insert(.move) }
             if operations.contains(.link) { set.insert(.link) }
+            if operations.contains(.ask) { set.insert(.ask) }
             self = set
         }
 
