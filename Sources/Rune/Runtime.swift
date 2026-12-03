@@ -14234,6 +14234,7 @@ public final class Runtime<State> {
         if mouse && recordRawPointerButton(button, pressed: true) {
             return
         }
+        if mouse { interruptScrollCoast(nil) }
         let inputMark = noteInput(at: now)
         let focusBeforePress = focusedPath
         defer {
