@@ -329,7 +329,14 @@ private func datePickerDayCell<State>(
         .label(day.date.fullLabel)
         .rowIndex(a11yRow)
         .columnIndex(a11yCol)
-        .focusSelected(isSelected)
+        // Upstream marks the selected day with `focus_selected(is_selected)`. In the Swift Runtime
+        // `focusSelected` also moves keyboard focus onto any newly mounted selected node
+        // (`checkFocusAndRevealSelected`), which would yank focus back to the selected day when
+        // paging months by keyboard. `itemSelected` carries the same selected state to
+        // `ElementInfo.itemSelected` / accessibility without the focus steal.
+        // TODO(s5-kit api): switch back to `.focusSelected(isSelected)` once the core Runtime
+        // matches upstream (no focus steal for re-mounted selected nodes outside focus groups).
+        .itemSelected(isSelected)
         .size(datePickerCellW, datePickerCellH)
         .center()
         .rounded(k.radius.sm)
