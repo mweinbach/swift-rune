@@ -2726,7 +2726,7 @@ extension Runtime {
                 )
                 if focused && edit.hasSelection && edit.preedit == nil && !resolvedInput.showingPlaceholder {
                     let displayRange = resolvedInput.selectionRange(for: edit)
-                    let color = elPtr.pointee.fieldSelectionColor(foreground: defaultForeground, active: windowFocused)
+                    let color = elPtr.pointee.fieldSelectionColor(foreground: defaultForeground, active: caretWindowFocused)
                     let fill = premulSIMD4(color, opacity: localOpacity, srgb: srgbBlend)
                     for box in textSystem.selectionRects(in: shaped, utf8Range: displayRange, pixelScale: inputBox.pixelScale) {
                         let rect = TextBoxGeometry.pixelRect(origin: SIMD2(textLeft, textTop),
@@ -2849,7 +2849,7 @@ extension Runtime {
                         && caretRectPx.x < inputClipEdges.z
                         && caretRectPx.y + caretRectPx.w > inputClipEdges.y
                         && caretRectPx.y < inputClipEdges.w
-                    if windowFocused && caretInClip {
+                    if caretWindowFocused && caretInClip {
                         let fp = CaretFingerprint.forInput(node: nid, edit: edit)
                         let allowBlink = elPtr.pointee.caretBlinkEnabled && !edit.hasSelection && edit.preedit == nil
                         if !publishHitGeometry || caretBlinkVisible(target: fp, allowBlink: allowBlink) {

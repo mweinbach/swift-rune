@@ -5100,6 +5100,7 @@ public final class OverlayHandle<State>: @unchecked Sendable {
         )
         rt.recordEvents = false
         rt.nativeOverlay = true
+        rt.nonactivatingOverlay = !opts.keyPolicy.takesKeys
         rt.modifierKeysEnabled = opts.modifierKeys
         rt.srgbBlend = opts.srgbBlend
         if let smoothing = opts.fontSmoothing {
