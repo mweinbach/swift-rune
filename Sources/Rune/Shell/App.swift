@@ -1284,6 +1284,8 @@ public struct App<State> {
     public var colorSchemeValue: ColorScheme = .default
     public var windowBackdropValue: WindowBackdrop = .default
     public var windowsWindowValue: WindowsWindowOptions = .default
+    /// Interior resize bands in Wayland `DecorationMode::Server` (`App::resize_edges`, `28d905ac6`).
+    public var resizeEdgesValue: ResizeEdges = .auto
     public var appIdValue: String? = nil
     public var emojiFamilyName: String? = nil
     public var maxNativeMaterialsValue: Int = 4

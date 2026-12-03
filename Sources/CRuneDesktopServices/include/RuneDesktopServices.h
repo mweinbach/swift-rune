@@ -5,6 +5,7 @@
 #include "RuneDesktopHotkeys.h"
 #include "RuneDesktopSpell.h"
 #include "RuneLinuxTray.h"
+#include "RuneDesktopOpenUrlActivation.h"
 
 #ifdef __cplusplus
 extern "C" {

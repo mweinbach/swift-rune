@@ -116,3 +116,4 @@ int32_t rune_linux_transient_outcome(RuneLinuxWindow *host);
 void rune_linux_transient_release(RuneLinuxWindow *host);
 
 #include "RuneLinuxOverlay.h"
+#include "RuneLinuxActivationToken.h"

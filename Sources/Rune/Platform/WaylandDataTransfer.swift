@@ -270,6 +270,14 @@ public enum WaylandDragMime {
         }
     }
 
+    /// Maps offered operations to the Wayland action bitmask (`copy`, `move`, and `ask`); Wayland's
+    /// `wl_data_device` protocol has no Link action (`dnd_action_mask`, `99f808675`).
+    public static func dndActionMask(_ operations: DragOperation) -> UInt32 {
+        var mask = dndActionMask(offersCopy: operations.contains(.copy), offersMove: operations.contains(.move))
+        if operations.contains(.ask) { mask |= dndActionAsk }
+        return mask
+    }
+
     /// Maps `DragItem` Copy/Move flags to the Wayland `wl_data_device_manager::dnd_action` mask.
     public static func dndActionMask(offersCopy: Bool, offersMove: Bool) -> UInt32 {
         var mask = dndActionNone
@@ -366,12 +374,17 @@ public enum WaylandDragSourceMachine {
         case none
         case copy
         case move
+        /// `dnd_action::ask` (`99f808675`): compliant v3 compositors resolve it to Copy/Move via a
+        /// post-drop `wl_data_source.action` before `dnd_finished`.
+        case ask
 
         public static func fromWaylandMask(_ mask: UInt32) -> SourceAction {
             if (mask & WaylandDragMime.dndActionMove) != 0 {
                 return .move
             } else if (mask & WaylandDragMime.dndActionCopy) != 0 {
                 return .copy
+            } else if (mask & WaylandDragMime.dndActionAsk) != 0 {
+                return .ask
             } else {
                 return .none
             }
@@ -383,7 +396,7 @@ public enum WaylandDragSourceMachine {
             switch self {
             case .copy: return .copied
             case .move: return .moved
-            case .none:
+            case .none, .ask:
                 if (offeredActions & WaylandDragMime.dndActionCopy) != 0 {
                     return .copied
                 } else if (offeredActions & WaylandDragMime.dndActionMove) != 0 {
