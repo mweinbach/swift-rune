@@ -100,6 +100,12 @@ internal protocol HeadlessPoolWindow: AnyObject {
     func treeJSONData(realTime: Double, settle: HeadlessRunner.SettleOutcome?) throws -> Data
     func settlePasses(at realT: Double)
     func finishRun(standardError: FileHandle)
+    /// `Tx.openSharedWindow` / `AppHandle.openSharedWindow` queued windows over this window's state
+    /// (`HeadlessApp::has_pending_shared_windows`, `b7c08e2ae`).
+    var hasPendingSharedWindows: Bool { get }
+    func takePendingSharedWindows() -> [AnyWindowSpec]
+    /// A shared-state write from another window left this one dirty (`needs_commit`, `b7c08e2ae`).
+    var needsCatchUp: Bool { get }
 }
 
 extension HeadlessPoolWindow {
@@ -229,6 +235,8 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         rt.applyCapturePresets()
         rt.applyTx(initTx, at: 0.0, markDirtyIfNotLiveOnly: false)
         spec.configureRuntime?(rt)
+        // `b7c08e2ae`: a primary app with `App.sharedWindow` windows shares its state with them.
+        rt.linkPrimarySharedState(owner: spec.appShared, waker: waker)
         rt.textDisplayPolicy = own.applyingTextDisplayOverrides(to: spec.textDisplayPolicy)
         if let mode = own.fontSmoothing ?? args.fontSmoothing {
             rt.fontSmoothing = mode
@@ -310,6 +318,8 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
             life.finish()
             shortcutGuard?.close()
             shortcutGuard = nil
+            // A closed shared window drops only itself, never the shared state (`b7c08e2ae`).
+            runtime.unlinkSharedState()
         }
         runtime.clearShellRequests()
     }
@@ -648,7 +658,14 @@ internal final class HeadlessHostedWindow<State>: HeadlessPoolWindow {
         for req in runtime.urlOpener.takeRequests() {
             standardError.write(Data("rune: open_url \(req.url) (headless: not opened)\n".utf8))
         }
+        runtime.unlinkSharedState()
     }
+
+    var hasPendingSharedWindows: Bool { !life.isFinished && runtime.hasPendingSharedWindows }
+
+    func takePendingSharedWindows() -> [AnyWindowSpec] { runtime.takePendingSharedWindows() }
+
+    var needsCatchUp: Bool { !life.isFinished && life.isShown && runtime.hasPendingCommit }
 }
 
 // MARK: - Window pool (`WindowPool`)
@@ -753,8 +770,12 @@ internal final class HeadlessWindowPool {
     @discardableResult
     func drainOpened(args: ToolingArgs, desktop: VirtualDesktop, currentFrame: Int?, startup: Bool) -> Bool {
         var added = false
-        while opened.hasOpened() {
-            let specs = opened.take()
+        while hasPendingOpens() {
+            var specs = opened.take()
+            // `b7c08e2ae`: shared windows a window's `Tx` / `AppHandle` opened join the same queue.
+            for w in windows where w.hasPendingSharedWindows {
+                specs.append(contentsOf: RuneMultiWindow.flatten(w.takePendingSharedWindows()))
+            }
             if specs.isEmpty { break }
             for spec in specs {
                 if spec.key.isEmpty {
@@ -815,9 +836,14 @@ internal final class HeadlessWindowPool {
                 i += 1
             }
             settleActive()
-            if !opened.hasOpened() && !windows.contains(where: \.pending) { break }
+            if !hasPendingOpens() && !windows.contains(where: \.pending) { break }
         }
         return capturePlace
+    }
+
+    /// `WindowPool::has_pending_opens`.
+    func hasPendingOpens() -> Bool {
+        opened.hasOpened() || windows.contains { $0.hasPendingSharedWindows }
     }
 
     /// Switches the active script window to the live window keyed `key` (`select_window`).
@@ -882,9 +908,11 @@ internal final class HeadlessWindowPool {
 internal enum HeadlessWindows {
     /// Whether a run needs the multi-window pool: `--window KEY` names no static window, the
     /// script switches windows, or `--list-windows` lists windows a `--scene` opens.
-    static func wantsPool(_ args: ToolingArgs, staticKeys: [String]) throws -> Bool {
+    static func wantsPool(_ args: ToolingArgs, staticKeys: [String], hasShared: Bool = false) throws -> Bool {
         guard args.desktopPath == nil, args.htmlPath == nil else { return false }
         if args.listWindows { return args.sceneName != nil }
+        // `b7c08e2ae` `run_headless_windows_selected`: windows sharing state run together.
+        if hasShared && staticKeys.count > 1 && !args.listScenes { return true }
         if let key = args.windowName, !staticKeys.contains(key) { return true }
         return try scriptSteps(args).contains { if case .selectWindow = $0.action { true } else { false } }
     }
@@ -921,7 +949,7 @@ internal enum HeadlessWindows {
         let all = flat + factoryOpened
         try RuneMultiWindow.validate(all)
         let staticKeys = all.map(\.key)
-        guard try !factoryOpened.isEmpty || wantsPool(args, staticKeys: staticKeys) else { return nil }
+        guard try !factoryOpened.isEmpty || wantsPool(args, staticKeys: staticKeys, hasShared: all.contains(where: \.isShared)) else { return nil }
         if args.listWindows && args.sceneName == nil {
             for key in staticKeys { print(key) }
             return HeadlessRunner.Output(
@@ -958,9 +986,13 @@ internal enum HeadlessWindows {
         let steps = try scriptSteps(args)
         let wake = HeadlessWakeSignal()
         let desktop = VirtualDesktop.single(scale: Double(scale))
+        // `run_headless_windows_selected`: the selected window takes `--scene` unless it shares
+        // another window's state, when window 0 (its primary) does.
+        let selectedIndex = args.windowName.flatMap { key in windows.firstIndex { $0.key == key } }
+        let sceneIndex = selectedIndex.map { windows[$0].isShared ? 0 : $0 } ?? 0
         let initial: [any HeadlessPoolWindow] = windows.enumerated().compactMap { i, w in
             let config = HeadlessPoolWindowConfig(args: args, selected: args.windowName.map { $0 == w.key } ?? (i == 0),
-                                                  applyScene: i == 0, scale: scale, dark: dark, wake: wake)
+                                                  applyScene: i == sceneIndex, scale: scale, dark: dark, wake: wake)
             return w.intoHeadless(config)
         }
         let pool = HeadlessWindowPool(windows: initial, args: args, desktop: desktop, scale: scale, dark: dark,
@@ -1219,6 +1251,16 @@ private struct HeadlessPoolLoop {
                 dumped += 1
             }
             pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+            // `b7c08e2ae`: catch up visible windows the capture window dirtied through shared state.
+            for _ in 0..<4 {
+                var stepped = false
+                for (i, w) in pool.windows.enumerated() where pool.capture != i && w.needsCatchUp {
+                    w.step(dt: 0.0, desktop: desktop, realT: realT)
+                    stepped = true
+                }
+                if !stepped { break }
+                pool.drainAll(args: args, desktop: desktop, t: realT, currentFrame: k)
+            }
         }
 
         guard let cap = pool.capture else { throw missingWindow() }
