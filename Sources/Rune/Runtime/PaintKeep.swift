@@ -606,4 +606,137 @@ public struct PaintKeep: Sendable {
             set = []
         }
     }
+
+    // MARK: - Folded layers (`keep_scan.rs::unmark_after`, upstream `7ce33b941`)
+
+    /// A layer opened by node `owner` at instance `start` folded into its one primitive and took
+    /// its marker out: what its subtree recorded after the marker moves down one. Only nodes
+    /// recorded after `owner` this paint can have, all below `hi`.
+    ///
+    /// Any descendant whose recorded range contains that folded primitive now points at an
+    /// instance mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of
+    /// `owner` on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
+    public static func unmarkAfter(recs: inout [PaintRec], owner: Int, start: Int, hi: Int) {
+        let upper = min(max(hi, owner + 1), recs.count)
+        guard owner + 1 < upper else { return }
+        let s = UInt32(clamping: start)
+        for i in (owner + 1)..<upper {
+            if recs[i].inst.0 > s { recs[i].inst.0 -= 1 }
+            if recs[i].inst.1 > s { recs[i].inst.1 -= 1 }
+            if recs[i].inst.0 <= s && s < recs[i].inst.1 {
+                recs[i].keep = false
+            }
+        }
+    }
+
+    /// `unmarkAfter` on this keep's records.
+    public mutating func unmarkAfter(owner: Int, start: Int, hi: Int) {
+        Self.unmarkAfter(recs: &recs, owner: owner, start: start, hi: hi)
+    }
+
+    // MARK: - Own key (`keep_scan.rs::own_key_with`, upstream `c14bb8807`)
+
+    /// The per-node rows, dissolve flags and modal membership paint reads besides the node
+    /// (`own_key_with`). `additiveParent` is the parent's dissolve flag: a child of a dissolving
+    /// parent paints additively, so toggling the parent's dissolve must repaint a kept child.
+    public static func ownKey(
+        rowDy: Float,
+        rowH: Float,
+        rowMask: Float,
+        hasDissolve: Bool,
+        dissolve: Bool,
+        parentDissolve: Bool,
+        hasModal: Bool,
+        modalMember: Bool
+    ) -> UInt64 {
+        var h: UInt64 = 0xCBF2_9CE4_8422_2325
+        @inline(__always)
+        func mix(_ v: UInt64) {
+            h ^= v
+            h &*= 0x100_0000_01B3
+        }
+        for v in [rowDy, rowH, rowMask] { mix(UInt64(v.bitPattern)) }
+        let d = hasDissolve && dissolve
+        let additive = hasDissolve && parentDissolve
+        let modal = !hasModal || modalMember
+        mix(UInt64((d ? 1 : 0) | ((modal ? 1 : 0) << 1) | ((additive ? 1 : 0) << 2)))
+        return h
+    }
+
+    // MARK: - Scroll-shifted drawn rects (`shift.rs::shift_offset` / `shift_drawn`, upstream `187ba3760`)
+
+    /// Shifts an inherited offset `old` (points) by `delta`, keeping a value on the 1/64 px grid on
+    /// it at non-power-of-two scales (`shift_offset`).
+    @inline(__always)
+    public static func shiftOffset(_ old: Float, delta: Float, scale s: Float, pow2: Bool) -> Float {
+        if delta == 0 { return old }
+        if !pow2 && Snap.grid(old, scale: s) == old {
+            return Snap.grid(old + delta, scale: s)
+        }
+        return old + delta
+    }
+
+    /// A copied node's drawn rect `[x, y, w, h]` (points) after a scroll shift (`shift_drawn`).
+    ///
+    /// `snapOff` is `El.pixelSnap(false)` on the node or above: fresh paint keeps its exact,
+    /// unsnapped bounds, so its shifted rect comes from its exact scene rect plus its shifted
+    /// inherited offsets (`dx`, `dy`, and a growth row's height when `rowH >= 0`) instead of
+    /// rounding onto the 1/64 px grid.
+    public static func shiftDrawn(
+        _ old: SIMD4<Float>,
+        plan: ShiftPlan,
+        scale s: Float,
+        pow2: Bool,
+        snapOff: Bool,
+        shiftedDx: Float,
+        shiftedDy: Float,
+        unsnapped: (exact: MotionRect, rowH: Float)?
+    ) -> SIMD4<Float> {
+        if snapOff {
+            if let (exact, rowH) = unsnapped {
+                var raw = SIMD4<Float>(exact.left + shiftedDx, exact.top + shiftedDy, exact.right + shiftedDx, exact.bottom + shiftedDy)
+                if rowH >= 0 { raw.w = raw.y + rowH }
+                let r = raw * s
+                let screen = SIMD4<Float>(r.x, r.y, max(r.z, r.x), max(r.w, r.y))
+                return SIMD4<Float>(screen.x / s, screen.y / s, (screen.z - screen.x) / s, (screen.w - screen.y) / s)
+            }
+            let nx = plan.ddx == 0 ? old.x : old.x + plan.ddx
+            let ny = plan.ddy == 0 ? old.y : old.y + plan.ddy
+            return SIMD4<Float>(nx, ny, old.z, old.w)
+        }
+        let nx = plan.ddx == 0 ? old.x : (pow2 ? old.x + plan.ddx : Snap.grid(old.x + plan.ddx, scale: s))
+        let ny = plan.ddy == 0 ? old.y : (pow2 ? old.y + plan.ddy : Snap.grid(old.y + plan.ddy, scale: s))
+        return SIMD4<Float>(nx, ny, old.z, old.w)
+    }
+
+    /// Whether a fresh drawn rect `a` matches the shifted copy `b` (`check_shifted`'s drawn-rect
+    /// comparison): unsnapped rects on the grid and power-of-two scales compare exactly.
+    public static func drawnMatches(_ a: SIMD4<Float>, _ b: SIMD4<Float>, snapOff: Bool, onGrid: Bool, pow2: Bool) -> Bool {
+        if snapOff {
+            return onGrid ? a == b : !(0..<4).contains { abs(a[$0] - b[$0]) > 1e-4 }
+        }
+        if pow2 { return a == b }
+        return a.x == b.x && a.y == b.y && abs(a.z - b.z) <= 1e-4 && abs(a.w - b.w) <= 1e-4
+    }
+
+    // MARK: - Text epochs (`types.rs::Node::text_epoch`, upstream `36b387414`)
+
+    /// A node's text layout from text epoch `nodeTextEpoch` was shaped before the current
+    /// `TextSystem` epoch (`drop_shaped`: async CJK fallback arrival, a font family switch,
+    /// runtime font registration or a language change): it must lay out again, and a kept
+    /// paint of it must not be copied (`Measurement::relayout` / `paint_keep`).
+    @inline(__always)
+    public static func textEpochStale(nodeTextEpoch: UInt64, current: UInt64, hasText: Bool) -> Bool {
+        hasText && nodeTextEpoch != current
+    }
+
+    /// Bumps `rec`'s paint epoch to `next` when its text epoch went stale, so `PaintKeep`
+    /// repaints it rather than copying stale `.notdef` quads. True when it bumped.
+    @discardableResult
+    public static func invalidateStaleText(_ rec: inout PaintRec, nodeTextEpoch: UInt64, current: UInt64, hasText: Bool, next: UInt32) -> Bool {
+        guard textEpochStale(nodeTextEpoch: nodeTextEpoch, current: current, hasText: hasText) else { return false }
+        rec.epoch = next
+        rec.keep = false
+        return true
+    }
 }

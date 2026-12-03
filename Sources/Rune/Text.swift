@@ -222,10 +222,23 @@ public struct TextStyle: Sendable, Hashable, Codable {
     /// Authored UTF-8 byte ranges kept on one line (CSS `white-space: nowrap`, upstream `27807fd84` / `#3050`).
     /// Not encoded so existing `TextStyle` JSON snapshots stay backward compatible.
     public var noWrapRanges: [Range<Int>] = []
+    /// Per-range font family and OpenType feature overrides over UTF-8 bytes (`TextCold::span_styles`,
+    /// `El.spanFamily`, upstream `2bc25b066`; see `SpanStyle.swift`). Not encoded.
+    public var spanStyles: [SpanStyle] = []
     /// Padded `SpanBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
     internal var spanBoxSpacers: [SpanBoxRun] = []
     /// Embedded `InlineBoxRun` spacers attached via `layoutCutRich` / rich layout (`99e3b6c4a`).
     internal var inlineBoxSpacers: [InlineBoxRun] = []
+    /// Strict logical left-to-right byte order with UAX #9 bidi reordering bypassed
+    /// (`TextDir::ByteOrder`, `El::text_byte_order`, upstream 17b7cc5ac). Part of the shape key
+    /// through `Hashable` (`hash::byte_ordered`). Not encoded. See `TextStyle.byteOrder(_:)`.
+    public internal(set) var isByteOrder: Bool = false
+    /// Continuation-line hanging indent (`TextCold::hanging_indent`, `El::hanging_indent`,
+    /// upstream `c49e2103e`). Not encoded.
+    public var hangingIndent: HangingIndent = .none
+    /// `Block.code` gutter, padding and spacing (`TextCold::code_block_style`, upstream
+    /// `19d4ccfee`). Not encoded.
+    public var codeBlockStyle: CodeBlockStyle = .default
 
     fileprivate func blockInsetsPx(at paragraph: Int, scale: Float, rtl: Bool) -> SIMD2<Float> {
         if placeholderIndent > 0 {
@@ -234,6 +247,7 @@ public struct TextStyle: Sendable, Hashable, Codable {
         }
         guard paragraph < paragraphBlocks.count else { return .zero }
         let block = paragraphBlocks[paragraph]
+        if block == .code { return codeBlockInsetsPx(at: paragraph, scale: scale) }
         let left = (block.indentPt(fontSize: size) * scale).rounded()
         return SIMD2(left, block == .code ? left : 0)
     }
@@ -507,6 +521,13 @@ public struct TextSpan: Sendable, Hashable {
     public var size: Float?
     /// Room (points) its background takes past the text on each side (`Span::bg_pad`).
     public var pad: Float
+    /// Underline colour (`Span::underline: Option<Color>`, 89c85b2aa); `nil` draws the underline
+    /// in the text colour. Only drawn while `underline` is on.
+    public var underlineColor: Color? = nil
+    /// Font family override for this span (`El::span_family`, upstream `2bc25b066`; `.family(_:)`).
+    public var fontFamily: SpanFamily? = nil
+    /// OpenType features layered on the element's for this span (`El::span_features`; `.feature(_:_:)`).
+    public var fontFeatures: [FontFeature] = []
 
     public init(
         _ text: String,
@@ -801,6 +822,9 @@ public struct ShapedText: @unchecked Sendable {
     public var lineHeight: Float
     public var glyphs: [PositionedGlyph]
     public var underlines: [SIMD4<Float>]
+    /// Per underline in `underlines`, its `Span::underline` colour (`nil` = the text colour);
+    /// empty when every underline takes the text colour.
+    public var underlineColors: [Color?] = []
     public var strikethroughs: [SIMD4<Float>] = []
     public var backgrounds: [(SIMD4<Float>, Color)]
     public var pillChips: [PillChipQuad] = []
@@ -1318,10 +1342,12 @@ public final class GlyphAtlas: @unchecked Sendable {
         return mode.pipeline
     }
 
-    internal func effectiveSmoothingLevel() -> Int {
+    /// Non-`.on` modes never read the host `AppleFontSmoothing` level (upstream e1394b86f).
+    internal func effectiveSmoothingLevel(for mode: FontSmoothing = .on) -> Int {
         let (respect, level) = lock.withLock { (_respectUserFontSmoothing, _displayContext.profile.appleFontSmoothingLevel) }
         guard respect else { return AppleFontSmoothingPreference.defaultLevel }
-        return level ?? AppleFontSmoothingPreference.currentLevel()
+        if let level { return level }
+        return mode.honoursUserSmoothing ? AppleFontSmoothingPreference.currentLevel() : AppleFontSmoothingPreference.defaultLevel
     }
 
     private var pageZero: R8Atlas
@@ -2414,7 +2440,7 @@ public final class GlyphAtlas: @unchecked Sendable {
         let ctx = displayContext
         let profile = ctx.profile
         let pipeline = effectivePipeline(for: mode)
-        let smoothingLevel = effectiveSmoothingLevel()
+        let smoothingLevel = effectiveSmoothingLevel(for: mode)
         let dilate = classic && pipeline.dilate
         let effectiveSubpixel = ctx.effectiveSubpixel(for: mode, dualSourceSupported: true)
         let lcdFilter = ctx.effectiveLcdFilter
@@ -2949,6 +2975,56 @@ public final class GlyphAtlas: @unchecked Sendable {
         generation &+= 1
         baseGeneration = generation
         lock.unlock()
+    }
+
+    /// Frees every glyph and icon mask page, placement map, fill queue and outline record,
+    /// leaving one empty page with a fresh generation so no earlier placement or reusable slot
+    /// matches again (`Atlas::release_masks`, upstream 72250ec39). Keeps the renderer's outline
+    /// support and row limit, and the font smoothing / display settings. A hidden overlay calls
+    /// this (through `TextSystem.releaseMasks()`) when it releases its GPU surface.
+    public func releaseMasks() {
+        lock.lock()
+        pageZero = R8Atlas(width: 1, height: 1)
+        backingAllocated = false
+        page0Dirty = nil
+        overflowPages = []
+        evictionCandidates = []
+        #if canImport(CoreText) && canImport(CoreGraphics)
+        glyphCache = [:]
+        #endif
+        portableGlyphCache = [:]
+        iconCache = [:]
+        colorGlyphCache = [:]
+        colorGlyphByIndex = [:]
+        colorGlyphBytes = 0
+        lcdOutlineMasks = [:]
+        lcdGroupMasks = [:]
+        outlineMaskFills = []
+        savedMaskPlan = nil
+        savedPagePlans = nil
+        combinedSnapshot = nil
+        publishedPages = nil
+        #if os(Windows)
+        lastWindowsMask = nil
+        #endif
+        #if os(WASI) && canImport(CRuneDesktopText)
+        lastBrowserMask = nil
+        lastBrowserGeometry = nil
+        browserWhiteRows = [:]
+        for i in browserCoverage.indices { browserCoverage[i].reset() }
+        #endif
+        clock &+= 1
+        resetsCount &+= 1
+        maskPageEpochs = [0: resetsCount]
+        outlineResetEpoch = resetsCount
+        page0Shelf.reset(age: clock)
+        page0Gen = allocPageGenLocked()
+        generation &+= 1
+        baseGeneration = generation
+        // The released page starts a new revision so no earlier patch applies to it.
+        pageChanges = [0: PageChange(revision: generation, rawRevision: generation)]
+        lock.unlock()
+        outlineLock.withLock { outlineStorage?.store.release() }
     }
 
     private func growCPURowsLocked(needRows: Int) -> Int {
@@ -3845,6 +3921,8 @@ public final class TextSystem: @unchecked Sendable {
         var underline: Bool
         var strikethrough: Bool
         var background: Color?
+        /// `Span::underline` colour, `nil` for the text colour.
+        var underlineColor: Color? = nil
         /// Inline code (`Span::mono`): its background is its font's content area (`#983`).
         var monospace: Bool = false
         /// `Span::bg_pad` in points.
@@ -4319,6 +4397,8 @@ public final class TextSystem: @unchecked Sendable {
     public let colorIcons = ColorIconRasterizer()
     internal let animatedIcons = SVGAnimatedIcons()
     private var languageTagOverride: String?
+    /// Per-script fallback families (`TextSystem::script_fallbacks`, upstream `2bc25b066`; `ScriptFonts.swift`).
+    internal let scriptFallbacks = ScriptFallbackBox()
     private var usesScopedFamilies = true
     #if os(Windows) || os(Linux) || (os(WASI) && RUNE_BROWSER_TEXT)
     // Each window or browser document can choose different faces for the same family slot.
@@ -4373,6 +4453,8 @@ public final class TextSystem: @unchecked Sendable {
             normalized.wrapAnywhere = false
             normalized.paragraphBlocks = []
             normalized.placeholderIndent = 0
+            normalized.hangingIndent = .none
+            normalized.codeBlockStyle = .default
             normalized.elide = .end
             normalized.maxLines = 0
             normalized.exactLines = false
@@ -4385,6 +4467,10 @@ public final class TextSystem: @unchecked Sendable {
 
     public var smoothing: FontSmoothing = .platformDefault {
         didSet {
+            // `set_font_smoothing`: `PipelineState::from_mode` never queries `AppleFontSmoothing`
+            // (upstream e1394b86f); `.on` honouring the host preference stays deferred.
+            let state = ApplePipelineState.fromMode(smoothing, respectUserSmoothing: respectUserFontSmoothing)
+            lock.withLock { _applePipelineState = state }
             if smoothing != oldValue {
                 lock.lock()
                 measureCache.removeAll(keepingCapacity: true)
@@ -4458,17 +4544,32 @@ public final class TextSystem: @unchecked Sendable {
 
     /// Controls whether `FontSmoothing.on` honours the host macOS `AppleFontSmoothing` user setting.
     /// Returns `true` when the active `applePipeline` actually changed (`193336757`).
+    ///
+    /// Never queries the host `AppleFontSmoothing` preference itself (upstream e1394b86f): a
+    /// deferred side of the transition compares against the process-wide cached value only.
     @discardableResult
     public func setRespectUserFontSmoothing(_ respect: Bool) -> Bool {
-        let prevPipeline = applePipeline
+        let mode = smoothing
         let changedSetting: Bool = lock.withLock {
             guard _respectUserFontSmoothing != respect else { return false }
             _respectUserFontSmoothing = respect
             return true
         }
         guard changedSetting else { return false }
+        let prevPipeline = peekApplePipeline(mode: mode, respect: !respect)
+        let nextState = ApplePipelineState.fromMode(mode, respectUserSmoothing: respect)
+        lock.withLock { _applePipelineState = nextState }
+        let nextPipeline = peekApplePipeline(mode: mode, respect: respect)
         glyphAtlas.respectUserFontSmoothing = respect
-        let nextPipeline = applePipeline
+        let pipelineChanged: Bool
+        switch (prevPipeline, nextPipeline) {
+        case let (a?, b?): pipelineChanged = a != b
+        // `(Deferred, Resolved(b))`: `cached_smoothing_allowed_by_user().is_some_and(..)`.
+        case (nil, _?): pipelineChanged = false
+        // `(Resolved(a), Deferred)`: `cached_smoothing_allowed_by_user().is_none_or(..)`.
+        case (_?, nil): pipelineChanged = true
+        case (nil, nil): pipelineChanged = false
+        }
         lock.lock()
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
@@ -4478,7 +4579,45 @@ public final class TextSystem: @unchecked Sendable {
         layoutCache.removeAll(keepingCapacity: true)
         clearLayoutSlots()
         lock.unlock()
-        return prevPipeline != nextPipeline
+        return pipelineChanged
+    }
+
+    /// `macos::smoothing::PipelineState`: the active mode's CoreGraphics pipeline, resolved or
+    /// deferred until first observation (`FontSmoothing.on` honouring `AppleFontSmoothing`).
+    private var _applePipelineState: ApplePipelineState = ApplePipelineState.fromMode(.platformDefault, respectUserSmoothing: true)
+
+    /// Whether the Apple pipeline is still waiting to resolve `AppleFontSmoothing` on first use
+    /// (`TextSystem::apple_pipeline_deferred`, upstream e1394b86f).
+    internal var applePipelineDeferred: Bool {
+        lock.withLock { _applePipelineState == .deferred }
+    }
+
+    /// The active pipeline without querying the host preference: `nil` when it would need the
+    /// uncached `AppleFontSmoothing` value.
+    private func peekApplePipeline(mode: FontSmoothing, respect: Bool) -> ApplePipeline? {
+        guard respect else { return mode.pipeline(smoothingAllowedByUser: true) }
+        if let level = displayProfile.appleFontSmoothingLevel {
+            return mode.pipeline(smoothingAllowedByUser: level > 0)
+        }
+        guard mode.honoursUserSmoothing else { return mode.pipeline(smoothingAllowedByUser: true) }
+        if case let .resolved(p) = lock.withLock({ _applePipelineState }) { return p }
+        return AppleFontSmoothingPreference.cachedSmoothingAllowedByUser.map { mode.pipeline(smoothingAllowedByUser: $0) }
+    }
+
+    /// Resolves and caches a deferred pipeline (`Smoothing::resolve`): the first glyph
+    /// rasterization / pipeline read of a live `.on` text system queries `AppleFontSmoothing` once.
+    @discardableResult
+    private func resolveApplePipeline() -> ApplePipeline {
+        let mode = smoothing
+        let state = lock.withLock { _applePipelineState }
+        switch state {
+        case let .resolved(p):
+            return p
+        case .deferred:
+            let p = mode.pipeline
+            lock.withLock { _applePipelineState = .resolved(p) }
+            return p
+        }
     }
 
     public func effectivePipeline(for mode: FontSmoothing) -> ApplePipeline {
@@ -4491,7 +4630,27 @@ public final class TextSystem: @unchecked Sendable {
         return mode.pipeline
     }
 
-    public var applePipeline: ApplePipeline { effectivePipeline(for: smoothing) }
+    public var applePipeline: ApplePipeline {
+        let mode = smoothing
+        guard respectUserFontSmoothing else { return mode.pipeline(smoothingAllowedByUser: true) }
+        if let level = displayProfile.appleFontSmoothingLevel {
+            return mode.pipeline(smoothingAllowedByUser: level > 0)
+        }
+        return resolveApplePipeline()
+    }
+
+    /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
+    /// (keeping the renderer's support and row limit), shaped glyph runs and colour glyphs,
+    /// advancing the atlas page generation so no earlier placement or slot matches again
+    /// (`TextSystem::release_masks`, upstream 72250ec39). Layout metrics, compiled icon
+    /// animations and icon classifications stay; the next draw re-rasterizes what it needs.
+    public func releaseMasks() {
+        glyphAtlas.releaseMasks()
+        lock.lock()
+        shapeCache.removeAll(keepingCapacity: false)
+        elisionCache.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
 
     private struct CachedShape {
         var shaped: ShapedText
@@ -5083,6 +5242,7 @@ public final class TextSystem: @unchecked Sendable {
         let mappedPills = cut?.pills(leaf.pills) ?? leaf.pills
         if let cut {
             style.noWrapRanges = cut.noWrapRanges(style.noWrapRanges)
+            style.spanStyles = cut.spanStyles(style.spanStyles)
             style.spanBoxSpacers = cut.spanBoxes(style.spanBoxSpacers)
             style.inlineBoxSpacers = cut.inlineBoxes(style.inlineBoxSpacers, contentLength: content.utf8.count)
         }
@@ -5388,6 +5548,7 @@ public final class TextSystem: @unchecked Sendable {
             return false
         }
         languageTagOverride = normalized
+        languageShapedEpoch &+= 1
         measureCache.removeAll(keepingCapacity: true)
         shapeCache.removeAll(keepingCapacity: true)
         elisionCache.removeAll(keepingCapacity: true)
@@ -5399,8 +5560,33 @@ public final class TextSystem: @unchecked Sendable {
         return true
     }
 
+    /// Drops shaped and measured layouts (`TextSystem::drop_shaped`), e.g. when script fallbacks change.
+    internal func dropShapedLayouts() {
+        lock.lock()
+        measureCache.removeAll(keepingCapacity: true)
+        shapeCache.removeAll(keepingCapacity: true)
+        elisionCache.removeAll(keepingCapacity: true)
+        typesetterCache.removeAll(keepingCapacity: true)
+        preparedShapeCache.removeAll(keepingCapacity: true)
+        clearLayoutSlots()
+        lock.unlock()
+        glyphCache.clear()
+    }
+
     /// Cache epoch for the active family slots, including a thread-scoped measurement override.
     public var currentFontEpoch: UInt64 { activeFamilies().epoch }
+
+    /// Bumped by `setLanguage`, the one shaped-cache drop the family epoch does not cover.
+    private var languageShapedEpoch: UInt64 = 0
+
+    /// Generation that changes whenever shaped caches are dropped (font families, runtime faces,
+    /// async / script fallbacks and emoji family through `currentFontEpoch`, plus language
+    /// changes) (`TextSystem::text_epoch`, upstream 36b387414). Text layouts, measurements and
+    /// painted quads retained from an older epoch must be re-shaped.
+    public var textEpoch: UInt64 {
+        let language = lock.withLock { languageShapedEpoch }
+        return currentFontEpoch ^ (language &* 0x9E37_79B9_7F4A_7C15)
+    }
 
     private final class PrettyWrapStorage: @unchecked Sendable {
         let lock = NSLock()
@@ -5696,6 +5882,7 @@ public final class TextSystem: @unchecked Sendable {
     }
 
     private func syncGlobalFamiliesIfNeeded() {
+        followScriptFonts()
         let langEpoch = TextLanguageRegistry.currentEpoch()
         let activeFontEpoch = currentFontEpoch
         var clearGlyphs = false
@@ -5719,6 +5906,7 @@ public final class TextSystem: @unchecked Sendable {
             let globalTag = TextLanguageRegistry.currentLanguageTag()
             if languageTagOverride != globalTag {
                 languageTagOverride = globalTag
+                languageShapedEpoch &+= 1
                 measureCache.removeAll(keepingCapacity: true)
                 shapeCache.removeAll(keepingCapacity: true)
                 elisionCache.removeAll(keepingCapacity: true)
@@ -6139,6 +6327,7 @@ public final class TextSystem: @unchecked Sendable {
         spanBoxes: [SpanBoxRun] = [],
         inlineBoxes: [InlineBoxRun] = [],
         noWrapRanges: [Range<Int>] = [],
+        spanStyles: [SpanStyle]? = nil,
         style: TextStyle,
         maxWidth: Float?,
         pixelScale: Float,
@@ -6150,6 +6339,7 @@ public final class TextSystem: @unchecked Sendable {
         if maxWidth == nil { cutStyle.wrap = .noWrap }
         else if cutStyle.wrap == .noWrap || cutStyle.wrap == .ellipsis { cutStyle.wrap = .wrap }
         cutStyle.noWrapRanges = noWrapRanges
+        if let spanStyles { cutStyle.spanStyles = spanStyles }
         cutStyle.spanBoxSpacers = spanBoxes
         cutStyle.inlineBoxSpacers = inlineBoxes
         return layoutKeyed(
@@ -6176,6 +6366,7 @@ public final class TextSystem: @unchecked Sendable {
         spanBoxes: [SpanBoxRun] = [],
         inlineBoxes: [InlineBoxRun] = [],
         noWrapRanges: [Range<Int>] = [],
+        spanStyles: [SpanStyle]? = nil,
         style: TextStyle,
         maxWidth: Float?,
         pixelScale: Float,
@@ -6186,6 +6377,7 @@ public final class TextSystem: @unchecked Sendable {
         if maxWidth == nil { cutStyle.wrap = .noWrap }
         else if cutStyle.wrap == .noWrap || cutStyle.wrap == .ellipsis { cutStyle.wrap = .wrap }
         cutStyle.noWrapRanges = noWrapRanges
+        if let spanStyles { cutStyle.spanStyles = spanStyles }
         cutStyle.spanBoxSpacers = spanBoxes
         cutStyle.inlineBoxSpacers = inlineBoxes
         return layoutKeyed(
@@ -6553,7 +6745,8 @@ public final class TextSystem: @unchecked Sendable {
         bypassCache: Bool = false,
         pretty: Bool = false
     ) -> ShapedText {
-        measureRuntimePhase(.text) {
+        if emitGlyphs { _ = applePipeline }
+        return measureRuntimePhase(.text) {
             var result = GlyphAtlas.withInitialSpanInks(spans, emitGlyphs: emitGlyphs) {
                 shapeImpl(
                     text: text,
@@ -6594,6 +6787,7 @@ public final class TextSystem: @unchecked Sendable {
         let bypassCache = requestedBypass || isPreparingLayouts
         var style = style
         if style.fontSmoothing == .systemDefault { style.fontSmoothing = smoothing }
+        style = style.byteOrderNormalized
         let authText = paintSpans.map { $0.map(\.text).joined() } ?? text
         let spans = TextSpan.layoutSpans(paintSpans)
         func painted(_ shape: ShapedText) -> ShapedText {
@@ -6771,6 +6965,7 @@ public final class TextSystem: @unchecked Sendable {
             let mappedPills = cut.pills(pills)
             var cutStyle = uncutStyle
             cutStyle.noWrapRanges = cut.noWrapRanges(uncutStyle.noWrapRanges)
+            cutStyle.spanStyles = cut.spanStyles(uncutStyle.spanStyles)
             cutStyle.spanBoxSpacers = cut.spanBoxes(uncutStyle.spanBoxSpacers)
             cutStyle.inlineBoxSpacers = cut.inlineBoxes(uncutStyle.inlineBoxSpacers, contentLength: authText.utf8.count)
             var shaped = GlyphAtlas.withElidedSpanInks(cut, emitGlyphs: glyphs) {
@@ -6967,18 +7162,26 @@ public final class TextSystem: @unchecked Sendable {
             let emptyH = Self.specLineHeight(lineCount: 1, lineHeightPt: lhPt, scale: scale, exact: style.exactLines)
             let insets = style.blockInsetsPx(at: 0, scale: scale, rtl: style.direction == .rtl) / scale
             let emptyOriginX = style.direction == .rtl ? max(insets.x, (maxWidth ?? 0) - insets.y) : insets.x
-            return ShapedText(
-                size: Vec2(insets.x, emptyH),
+            // An empty code block keeps its spacing above and below (`19d4ccfee`).
+            let codeGapPt = style.codeVerticalGapPx(scale: scale) / scale
+            var empty = ShapedText(
+                size: Vec2(insets.x, emptyH + 2 * codeGapPt),
                 lineCount: 1,
                 lineHeight: lhPt,
                 glyphs: [],
                 underlines: [],
                 backgrounds: [],
-                lineStrings: [(0, "", 0, emptyOriginX, nil)],
+                lineStrings: [(0, "", codeGapPt, emptyOriginX, nil)],
                 forcedDirection: style.direction,
                 drawnText: "",
                 lineGlyphRanges: [0..<0]
             )
+            if codeGapPt > 0 {
+                empty.grownLineTopsPt = [codeGapPt]
+                empty.grownLineHeightsPt = [lhPt]
+                empty.grownLineMetricHeightsPt = [lhPt]
+            }
+            return empty
         }
         recordShapeCall()
 
@@ -7071,6 +7274,7 @@ public final class TextSystem: @unchecked Sendable {
         languageTag: String?,
         fixedBreakPolicy: Bool = false
     ) -> TextPreparedShape {
+        let style = style.byteOrderNormalized
         let lhPt = style.resolvedLineHeight
         let lhPx = lhPt * scale
         let (shapedText, markerMap, preparedPills, preparedSpacers) = Self.preparePills(
@@ -7128,6 +7332,9 @@ public final class TextSystem: @unchecked Sendable {
                 start = next
             }
         }
+        if style.isByteOrder {
+            TextByteOrder.apply(to: attrStr, paragraphStyle: Self.paragraphStyle(rtl: false))
+        }
 
         // Foreground is resolved at the logical glyph cluster after shaping.
         let pillMarkerKey = "RunePillMarker" as CFString
@@ -7184,6 +7391,7 @@ public final class TextSystem: @unchecked Sendable {
                             underline: span.underline,
                             strikethrough: span.strikethrough,
                             background: span.background,
+                            underlineColor: span.underline ? span.underlineColor : nil,
                             monospace: span.monospace,
                             pad: span.pad
                         ))
@@ -7192,6 +7400,7 @@ public final class TextSystem: @unchecked Sendable {
                 authU16Cursor += u16Count
             }
         }
+        applySpanStylesAndScriptFallbacks(attrStr, authText: authText, spans: spans, style: style, scale: scale, markerMap: markerMap)
 
         // Install CTRunDelegate width reservations on pill/icon placeholder scalars.
         var pillMarkerU16 = Set<Int>()
@@ -7360,7 +7569,7 @@ public final class TextSystem: @unchecked Sendable {
     ) -> ShapedText {
         let authText = prepared.authText
         let shapedText = prepared.shapedText
-        let style = styleOverride ?? prepared.style
+        let style = (styleOverride ?? prepared.style).byteOrderNormalized
         let scale = prepared.scale
         let lhPt = style.resolvedLineHeight
         let lhPx = lhPt * scale
@@ -7429,6 +7638,15 @@ public final class TextSystem: @unchecked Sendable {
             let insets = style.blockInsetsPx(at: paragraph, scale: scale, rtl: paraIsRTL)
             let availableWidthPx = maxWidth.map { max(1, $0 * scale - insets.x - insets.y) }
             let effectiveWrapWidthPx = style.wrap == .wrap ? availableWidthPx.map { CGFloat($0) } : nil
+            // Continuation-line hanging indent (`indent::resolve_hanging`, `c49e2103e`): measured once
+            // the paragraph wraps, then every line after its first is indented by it.
+            var paraHangPx: Float? = nil
+            func continuationHangPx(_ ts: CTTypesetter) -> Float {
+                if let cached = paraHangPx { return cached }
+                let px = HangingIndentLayout.paragraphPx(style.hangingIndent, typesetter: ts, text: shapedNS, start: u16Start, end: hardEnd, scale: scale)
+                paraHangPx = px
+                return px
+            }
 
             let segStart = u16Start
             if segStart == hardEnd {
@@ -7470,8 +7688,9 @@ public final class TextSystem: @unchecked Sendable {
                         var count: CFIndex
                         var emergency = false
                         var hangingStart: Int?
+                        let hangPx: Float = (lineIdxInPara > 0 && effectiveWrapWidthPx != nil && !style.hangingIndent.isNone) ? continuationHangPx(typesetter) : 0
                         if let wrapW = effectiveWrapWidthPx {
-                            let targetW = lineCaps?[lineIdxInPara] ?? wrapW
+                            let targetW = lineCaps?[lineIdxInPara] ?? (hangPx > 0 ? max(1, wrapW - CGFloat(hangPx)) : wrapW)
                             let suggested: CFIndex
                             if style.wrapAnywhere {
                                 suggested = CTTypesetterSuggestLineBreak(typesetter, cursor, Double(targetW))
@@ -7653,7 +7872,7 @@ public final class TextSystem: @unchecked Sendable {
                                 }
                             }
                             let baseLine = trimmed < count ? CTTypesetterCreateLine(typesetter, CFRangeMake(cursor, trimmed)) : ctLine
-                            let targetWPx = Double(availableWidthPx)
+                            let targetWPx = Double(max(1, availableWidthPx - hangPx))
                             if let jLine = CTLineCreateJustifiedLine(baseLine, 1.0, targetWPx) {
                                 ctLine = jLine
                             }
@@ -7666,7 +7885,7 @@ public final class TextSystem: @unchecked Sendable {
                             // spaces within it. The full CTLine still supplies every caret and glyph.
                             let word = CTTypesetterCreateLine(typesetter, CFRangeMake(cursor, hangingStart))
                             let wordWidthPx = Float(CTLineGetTypographicBounds(word, nil, nil, nil))
-                            let available = isParaLast ? max(0, (maxWidth ?? 0) * scale - insets.x - insets.y) : 0
+                            let available = isParaLast ? max(0, (maxWidth ?? 0) * scale - insets.x - insets.y - hangPx) : 0
                             fittingWidthPx = max(wordWidthPx, min(wPx, available))
                         }
                         out.append((ctLine, cursor, count, isParaLast, wPx, twPx, fittingWidthPx, emergency))
@@ -7680,7 +7899,7 @@ public final class TextSystem: @unchecked Sendable {
                 // `#933`: pills and `wrapAnywhere` text wrap prettily too (`line_break::break_new`
                 // breaks once with the pills' adjustments, scores, then breaks again with the caps
                 // first and the pills' adjustments after them).
-                if pretty, style.paragraphBlocks.isEmpty,
+                if pretty, style.paragraphBlocks.isEmpty, style.hangingIndent.isNone,
                    let wrapW = effectiveWrapWidthPx,
                    style.wrap == .wrap,
                    style.align != .justified,
@@ -7719,10 +7938,13 @@ public final class TextSystem: @unchecked Sendable {
                     }
                 }
 
-                for entry in paraLines {
+                for (lineInPara, entry) in paraLines.enumerated() {
                     let a0 = markerMap.authU16(forShapedU16: entry.segStart)
                     let a1 = markerMap.authU16(forShapedU16: entry.segStart + entry.count)
                     let sub = authoredSlice(fromAuthU16: a0, toAuthU16: a1)
+                    // A hanging continuation line starts inside its inline-start edge (`c49e2103e`).
+                    let hang = lineInPara > 0 ? (paraHangPx ?? 0) : 0
+                    let lineInsets = hang > 0 ? (paraIsRTL ? SIMD2(insets.x, insets.y + hang) : SIMD2(insets.x + hang, insets.y)) : insets
                     visualLines.append(VisualLine(
                         ctLine: entry.ctLine,
                         authUTF8Start: authUTF8Cursor,
@@ -7735,7 +7957,7 @@ public final class TextSystem: @unchecked Sendable {
                         trailingWsPx: entry.twPx,
                         isRTL: paraIsRTL,
                         isParaLast: entry.isParaLast,
-                        insetsPx: insets,
+                        insetsPx: lineInsets,
                         fittingWidthPx: entry.fittingWidthPx
                     ))
                     authUTF8Cursor += sub.utf8.count
@@ -7810,12 +8032,24 @@ public final class TextSystem: @unchecked Sendable {
                 lineGrowthPx = []
             }
         }
+        // `Block.code` outer spacing and inner vertical padding (`paragraphs/layout.rs` `code_vgap`,
+        // `19d4ccfee`): the lines of each code run move down past the gap before it.
+        let codeGapPx = style.codeVerticalGapPx(scale: scale)
+        if codeGapPx > 0, !visualLines.isEmpty {
+            if grownBoxes.isEmpty {
+                grownBoxes = CodeBlockLayout.uniformBoxes(count: visualLines.count, lineHeightPx: lhPx)
+                grownLineHeightsPx = Array(repeating: lhPx, count: visualLines.count)
+            }
+            let paras = CodeBlockLayout.paragraphIndices(lineU16Starts: visualLines.map(\.u16Start), in: shapedNS)
+            grownExtraPx += CodeBlockLayout.applyVerticalGaps(&grownBoxes, paragraphs: paras, blocks: style.paragraphBlocks, gapPx: codeGapPx)
+        }
 
         // CoreText clusters use UTF-16 indices in the string containing pill markers.
         // Carry authored bytes to paint so bidi runs and ligatures take their mark's ink.
         let byteAtUTF16 = emitGlyphs ? authoredByteOffsets(prepared) : []
         var glyphsOut: [PositionedGlyph] = []
         var underlinesOut: [SIMD4<Float>] = []
+        var underlineColorsOut: [Color?] = []
         var underlineLineEnds: [Float] = []
         let placementEpoch = emitGlyphs ? glyphAtlas.resets : 0
         var glyphPensOut: [GlyphPen] = []
@@ -7956,6 +8190,7 @@ public final class TextSystem: @unchecked Sendable {
                     if dec.underline {
                         let uy = baselineYPx * invS + max(1.0, style.size * 0.12)
                         underlinesOut.append(SIMD4<Float>(xPt, uy, wPt, strokeThicknessPt))
+                        underlineColorsOut.append(dec.underlineColor)
                         // Where its line's glyph runs end (points, alignment in), for `underline_edges`:
                         // inline boxes (pills, inline icons) don't count (`underline.rs:12-15`).
                         if lineGlyphEndPx == nil { lineGlyphEndPx = Self.glyphRunsEndPx(item.ctLine) }
@@ -8180,6 +8415,9 @@ public final class TextSystem: @unchecked Sendable {
             lineGlyphRanges: lineGlyphRanges
         )
         shapedOut.grownLineTopsPt = grownBoxes.map { $0.topPx * invS }
+        if underlineColorsOut.contains(where: { $0 != nil }) {
+            shapedOut.underlineColors = underlineColorsOut
+        }
         shapedOut.grownLineHeightsPt = grownBoxes.map { ($0.bottomPx - $0.topPx) * invS }
         shapedOut.grownLineMetricHeightsPt = grownLineHeightsPx.map { $0 * invS }
         shapedOut.lineIsRTL = visualLines.map(\.isRTL)
@@ -8354,6 +8592,7 @@ public final class TextSystem: @unchecked Sendable {
         if !prepared.decoratedRanges.isEmpty && !measured.hasGlyphs {
             if let prior = previous?.box.shaped, matchingWidth {
                 box.shaped.underlines = prior.underlines
+                box.shaped.underlineColors = prior.underlineColors
                 box.shaped.underlineLineEndsPt = prior.underlineLineEndsPt
                 box.shaped.strikethroughs = prior.strikethroughs
                 box.shaped.backgrounds = prior.backgrounds
@@ -9286,17 +9525,35 @@ public final class TextSystem: @unchecked Sendable {
                 lines.append((cursorUTF8, "", 0, isRTL, true, insets, cursorUTF8))
             } else if style.wrap == .wrap, let maxW = availableWidth {
                 let usePretty = pretty && !isRTL && style.align != .justified && style.maxLines == 0
-                    && !style.family.isMonospace && !containsStrongRTL(para)
-                let wrapped = PrettyLineBreaker.wrap(para, width: maxW, fontSize: style.size,
-                                                     wrapAnywhere: style.wrapAnywhere, pretty: usePretty,
-                                                     utf8Start: cursorUTF8, pillRanges: pillRanges,
-                                                     noWrapRanges: style.noWrapRanges) { ch, local in
-                    let byte = cursorUTF8 + local
-                    return (charAdvance(ch, atUTF8: byte), leadExtra(atUTF8: byte),
-                            trailExtra(endingAtUTF8: byte + ch.utf8.count))
+                    && !style.family.isMonospace && !containsStrongRTL(para) && style.hangingIndent.isNone
+                func wrapAt(_ text: String, base: Int, width: Float, pretty: Bool) -> [(start: Int, text: String, width: Float)] {
+                    PrettyLineBreaker.wrap(text, width: width, fontSize: style.size,
+                                           wrapAnywhere: style.wrapAnywhere, pretty: pretty,
+                                           utf8Start: cursorUTF8 + base, pillRanges: pillRanges,
+                                           noWrapRanges: style.noWrapRanges) { ch, local in
+                        let byte = cursorUTF8 + base + local
+                        return (charAdvance(ch, atUTF8: byte), leadExtra(atUTF8: byte),
+                                trailExtra(endingAtUTF8: byte + ch.utf8.count))
+                    }
+                }
+                var wrapped = wrapAt(para, base: 0, width: maxW, pretty: usePretty)
+                // Continuation lines wrap inside the hanging indent (`c49e2103e`).
+                var hangPt: Float = 0
+                if !style.hangingIndent.isNone, wrapped.count > 1 {
+                    hangPt = HangingIndentLayout.portablePt(style.hangingIndent, paragraph: para, scale: scale) { ch, local in
+                        let byte = cursorUTF8 + local
+                        return leadExtra(atUTF8: byte) + charAdvance(ch, atUTF8: byte) + trailExtra(endingAtUTF8: byte + ch.utf8.count)
+                    }
+                    if hangPt > 0 {
+                        let restStart = wrapped[1].start
+                        let rest = String(decoding: Array(para.utf8)[restStart...], as: UTF8.self)
+                        let tail = wrapAt(rest, base: restStart, width: max(invS, maxW - hangPt), pretty: false)
+                        wrapped = [wrapped[0]] + tail.map { (start: $0.start + restStart, text: $0.text, width: $0.width) }
+                    }
                 }
                 for (i, line) in wrapped.enumerated() {
-                    lines.append((cursorUTF8 + line.start, line.text, line.width, isRTL, i == wrapped.count - 1, insets, cursorUTF8))
+                    let lineInsets = (i > 0 && hangPt > 0) ? (isRTL ? SIMD2(insets.x, insets.y + hangPt) : SIMD2(insets.x + hangPt, insets.y)) : insets
+                    lines.append((cursorUTF8 + line.start, line.text, line.width, isRTL, i == wrapped.count - 1, lineInsets, cursorUTF8))
                 }
             } else if style.wrap == .ellipsis, let maxW = availableWidth, maxW > 0 {
                 let chars = Array(para)

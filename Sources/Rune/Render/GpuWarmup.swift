@@ -196,6 +196,10 @@ public final class PrewarmSlot: @unchecked Sendable {
     private var slotGeneration: UInt64 = 0
     private var result: WarmedGpuHandle?
     private let prepared: PrewarmPrepared?
+    /// Shut down (`State::Done` after `shutdown`): `start` and `take` do nothing until `reopen`.
+    private var shut = false
+    /// Warm-up threads still running, which `shutdown` waits for (`Slot::active`).
+    private var active = 0
 
     public init(prepared: PrewarmPrepared? = nil) {
         self.prepared = prepared
@@ -214,7 +218,7 @@ public final class PrewarmSlot: @unchecked Sendable {
         emitEvents: Bool = false
     ) {
         cond.lock()
-        guard currentState == .idle else {
+        guard currentState == .idle, !shut else {
             cond.unlock()
             return
         }
@@ -223,6 +227,7 @@ public final class PrewarmSlot: @unchecked Sendable {
         let myGen = slotGeneration
         currentState = .running
         result = nil
+        active += 1
         cond.unlock()
 
         startGpuWarmThread(named: "rune-gpu-prewarm") { [weak self] in
@@ -246,6 +251,7 @@ public final class PrewarmSlot: @unchecked Sendable {
             } else {
                 discarded = warmed
             }
+            self.active = max(0, self.active - 1)
             self.cond.broadcast()
             self.cond.unlock()
             _ = discarded
@@ -259,7 +265,7 @@ public final class PrewarmSlot: @unchecked Sendable {
         while currentState == .running && slotGeneration == waitGen {
             cond.wait()
         }
-        guard slotGeneration == waitGen, currentState == .done else {
+        guard !shut, slotGeneration == waitGen, currentState == .done else {
             cond.unlock()
             return nil
         }
@@ -324,6 +330,51 @@ public final class PrewarmSlot: @unchecked Sendable {
         let s = currentState
         cond.unlock()
         return s
+    }
+
+    /// Shut down before process teardown (`prewarm::shutdown`, upstream `d7ca6c5eb`): marks the
+    /// slot done *before* dropping waiting `prewarmGpuWith` callbacks, so a concurrent `take()` or
+    /// `start()` cannot adopt a device whose callbacks were already discarded, then waits up to
+    /// `timeout` seconds for in-flight warm-up threads to exit.
+    @discardableResult
+    public func shutdown(timeout: TimeInterval = WarmMachine.shutdownTimeoutSeconds) -> WarmMachine.ShutdownOutcome {
+        let dropped: WarmedGpuHandle?
+        cond.lock()
+        slotGeneration &+= 1
+        dropped = result
+        result = nil
+        currentState = .done
+        shut = true
+        cond.broadcast()
+        cond.unlock()
+        _ = dropped
+        prepared?.forget(dropWaiting: true)
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        cond.lock()
+        defer { cond.unlock() }
+        while active > 0 {
+            if !cond.wait(until: deadline) {
+                return active > 0 ? .timedOut(remaining: active) : .drained
+            }
+        }
+        return .drained
+    }
+
+    /// Opens a shut-down slot again once no warm-up thread is left (`Slot::reopen`).
+    public func reopen() {
+        cond.lock()
+        if shut && active == 0 {
+            shut = false
+            currentState = .idle
+        }
+        cond.unlock()
+    }
+
+    /// Whether the slot is shut down (`State::Done` after `shutdown`).
+    public var isShutDown: Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        return shut
     }
 }
 
@@ -561,6 +612,17 @@ public final class WarmGpuCoordinator: @unchecked Sendable {
 
     /// Access to the background prewarm slot.
     public var slot: PrewarmSlot { prewarmSlot }
+
+    /// Shuts the prewarm slot down before teardown (`prewarm::shutdown`, `d7ca6c5eb`).
+    @discardableResult
+    public func shutdownPrewarm(timeout: TimeInterval = WarmMachine.shutdownTimeoutSeconds) -> WarmMachine.ShutdownOutcome {
+        prewarmSlot.shutdown(timeout: timeout)
+    }
+
+    /// Reopens a shut-down prewarm slot (`device::reopen_prewarm`).
+    public func reopenPrewarm() {
+        prewarmSlot.reopen()
+    }
 
     /// Clears any parked or prewarmed handle (for tests).
     public func resetForTesting() {

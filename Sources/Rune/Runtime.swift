@@ -115,10 +115,13 @@ public enum AnimSource {
     public static let textFill: UInt32 = 1 << 10
     /// A monochrome SMIL animated SVG icon is advancing (`ICON_ANIM`, #1291).
     public static let iconAnim: UInt32 = 1 << 11
+    /// A visible `El.shader` opted into the runtime clock (`SHADER_CLOCK`, 06df7e80e).
+    public static let shaderClock: UInt32 = 1 << 12
 
     private static let allNames: [String] = [
         "tracks", "growth", "scroll", "reveal", "loop",
         "scale-settle", "video", "text-flight", "live", "virtual-fill", "text-fill", "icon-anim",
+        "shader-clock",
     ]
 
     public static func names(_ bits: UInt32) -> [String] {
@@ -1231,6 +1234,9 @@ public final class Runtime<State> {
     internal var loopRuntime = LoopRuntime()
     internal var loopClock = LoopClock()
     internal var elSliceRenderState = ElSliceRenderState()
+    /// `El.shader` passes emitted by the last paint, and whether a visible one runs the clock (06df7e80e).
+    internal var paintElementShaders: [ElementShaderDraw] = []
+    internal var paintShaderClocksActive = false
     internal var wordRevealStore = WordRevealStore()
     private var timeScaledNodeIds: Set<NodeId> = []
     private var sceneRideTrailingIds: Set<NodeId> = []
@@ -1389,6 +1395,8 @@ public final class Runtime<State> {
     }
     /// Mount time (scaled runtime `t`) per `(NodeId, SVGIcon)` for finite-duration animated icons (#1291).
     internal var iconAnimMounts: [IconAnimMountKey: Double] = [:]
+    /// Per-instance playback clocks for icons with explicit rate/playback (`IconPlaybackRuntime.swift`, upstream 2ba27b264).
+    internal let iconPlayback = IconPlaybackRuntimeState()
 
     internal func beginAnimatedIconFrame() {
         animatedIconsActive = false
@@ -1423,6 +1431,9 @@ public final class Runtime<State> {
         opacity: Float,
         at now: Double
     ) -> AnimatedIconQuad? {
+        if let controls = iconAnimControls(nodeId: nodeId) {
+            return sampleControlledAnimatedIcon(svg, controls: controls, nodeId: nodeId, pixelSize: pixelSize, drawnSize: drawnSize, origin: origin, mirrored: mirrored, color: color, opacity: opacity, at: now)
+        }
         let alphaMin: Float = 1.0 / 255.0
         guard !reducedMotion, opacity > alphaMin, color.a > alphaMin else { return nil }
         let scaledNow = cxSettings.scaledTime(at: now)
@@ -1667,6 +1678,8 @@ public final class Runtime<State> {
     /// Atlas-space coverage adjustments collected only while a motion gate is recording.
     internal var motionRasterGlyphs: MotionGateRasterGlyphs?
     internal var imagePacker = ImageAtlasPacker()
+    /// `El.textGradient` glyph cache and `El.textStroke` / `El.textShadow` masks (Render/TextFxPaint.swift).
+    internal let textFx = TextFxPaintState()
     private var imagePlayback = ImagePlayback()
     private var shownPixelIDs: Set<UInt64> = []
     internal var fieldSpelling = FieldSpelling()
@@ -9581,7 +9594,7 @@ public final class Runtime<State> {
                             && abs(effGlyphTurn) <= 1e-6
                             && abs(avgScale - 1.0) < 1e-5
                         let iconKind = textSystem.iconKind(svg)
-                        if iconKind == .animatedMono, !reducedMotion, drawn > 1e-4 {
+                        if iconKind == .animatedMono, !reducedMotion || iconPlaybackHonoredUnderReducedMotion(p.id), drawn > 1e-4 {
                             let canvas: Int
                             let scaleSide: Float?
                             let atX: Float
@@ -9985,6 +9998,8 @@ public final class Runtime<State> {
                                             fill: c4,
                                             clip: devClip
                                         ))
+                                    case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                                        _ = ShapeGradientPaint.pushReference(op, at: { p in SIMD2<Float>((baseX + p.x * scaleVec.x) * pxScale, (rowY + p.y * scaleVec.y) * pxScale) }, opacity: localAlpha, srgb: srgbBlend, clip: devClip, primitives: &primitives)
                                     case let .tris(points, colors):
                                         let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
                                         for t in 0..<masks.count {
@@ -11083,7 +11098,10 @@ public final class Runtime<State> {
             modified.anchor = SIMD2<Float>(pinh.anchor.x, pinh.anchor.y)
             modified.anchorTo = SIMD2<Float>(pinh.anchorTo.x, pinh.anchorTo.y)
             modified.snap = input.inh.snap
-            modified.snap.placeAtAnchor()
+            // The overlay and its subtree snap as one rigid unit at its anchored origin (`1820cbf81`).
+            let anchorBase = anchorBaseRectById[p.id] ?? p.rect
+            modified.snap.placeAtAnchor(origin: anchorScaleActive ? nil : PixelSnap.anchorRigidOrigin(
+                anchorBase.left + pinh.dx, anchorBase.top + pinh.dy, scale: pixelScale))
             modified.offsetDelta = Vec2(pinh.dx, pinh.dy)
             modified.fullDelta = Vec2(pinh.dx, pinh.dy)
             modified.scaleMotion = effScaleMotion
@@ -11417,7 +11435,7 @@ public final class Runtime<State> {
 
         let loopSlideMoving = loopRuntime.isSlideActive(id: p.id, nodeTime: scene.store.nodeTime(p.id), reducedMotion: reducedMotion)
         let nodeMoving = p.isMoving || inh.parentMoving || trailingMoved || liveSpatialSpringingById.contains(p.id) || loopSlideMoving
-        let rExact = snapDisabled ? PixelSnap.unquantizedEdgesPx(rect, scale: pxScale) : PixelSnap.edgesPx(rect, scale: pxScale)
+        let rExactRaw = snapDisabled ? PixelSnap.unquantizedEdgesPx(rect, scale: pxScale) : PixelSnap.edgesPx(rect, scale: pxScale)
         let rawEdgesPx = snapDisabled ? PixelSnap.unquantizedEdgesPx(rawRect, scale: pxScale) : PixelSnap.edgesPx(rawRect, scale: pxScale)
         let ownStickyDelta = (el.anchor != nil && !snap.isSticky)
             ? SIMD2<Float>.zero
@@ -11435,8 +11453,31 @@ public final class Runtime<State> {
         if ownStickyDelta.y != 0 {
             boxSnap.snapPhasePx = 0
         }
-        let rigidPx = boxSnap.rigidPixels(scale: pxScale)
         let canSnap = !snapDisabled && abs(p.rotate) < 1e-6
+        let unscaled = abs(scaleVec.x - 1.0) <= 1e-5 && abs(scaleVec.y - 1.0) <= 1e-5 && anchor == anchorTo
+        let steps = inh.snap.steps || el.motionSnapsEnabled
+        // `El.paintContainedSelf` and paint-only whole-pixel offset snapping (`build.rs`,
+        // upstream `98a4aa3a1` / `798ef62cd` / `e598e8f9b`).
+        let isFlightNode = input.flightCover != nil
+        let offAnim = scene.store.isAnimating(p.id, Props.OFFSET)
+        let nodeRigid = paintNodeRigid(
+            el: el, snap: &boxSnap,
+            inheritedUnitScale: abs(inh.scale.x - 1) <= 1e-5 && abs(inh.scale.y - 1) <= 1e-5 && inh.anchor == inh.anchorTo,
+            inheritedOffset: SIMD2<Float>(inh.offsetDelta.x, inh.offsetDelta.y), shifted: rawRect,
+            canSnap: canSnap, snapDisabled: snapDisabled, inFlight: isFlightNode, unscaled: unscaled,
+            moving: nodeMoving, steps: steps, rest: nodeMoving && !steps ? scene.rest(p.id) : nil,
+            offsetNow: scene.store.get(p.id, Props.OFFSET),
+            offsetTarget: offAnim ? scene.store.target(p.id, Props.OFFSET) : nil,
+            offsetAnimating: offAnim, scale: pxScale
+        )
+        let rExact = nodeRigid.paintExact(
+            rExactRaw,
+            exactEdges: unscaled && !isFlightNode ? SIMD4<Float>(rawRect.left, rawRect.top, rawRect.right, rawRect.bottom) : nil,
+            localSize: SIMD2<Float>(rawRect.width, rawRect.height),
+            scale: pxScale,
+            snapDisabled: snapDisabled
+        )
+        let rigidPx = boxSnap.rigidPixels(scale: pxScale)
         let filterMargin = (input.ancestorBlur + blurPt * scaleVec.x) * pxScale * 3.0 + 2.0
         let snaps = canSnap && (el.isolatedLayer || (
             max(rExact[2], rExact[0]) >= max(visClip.left * pxScale, 0) - filterMargin
@@ -11444,7 +11485,6 @@ public final class Runtime<State> {
             && max(rExact[3], rExact[1]) >= max(visClip.top * pxScale, 0) - filterMargin
             && rExact[1] <= min(visClip.bottom * pxScale, Float(devH)) + filterMargin
         ))
-        let unscaled = abs(scaleVec.x - 1.0) <= 1e-5 && abs(scaleVec.y - 1.0) <= 1e-5 && anchor == anchorTo
         let ownScaleSpringMoving = paintMotion.unheldScale.contains(p.id)
             && scene.store.nodeTimeScale(p.id) > 0
         let ownLiveScaleMoving = el.liveBindings.contains(where: { b in
@@ -11469,7 +11509,6 @@ public final class Runtime<State> {
         let snapLayer = (canSnap && opensSnapLayer)
             ? pixelSnapGlides.layer(id: p.id, r: rExact, unscaled: rawEdgesPx, rigid: rigidPx, cached: el.isolatedLayer)
             : inh.snap.layer
-        let steps = inh.snap.steps || el.motionSnapsEnabled
         let restForMotion: MotionRect?
         if !snaps || !nodeMoving || steps {
             restForMotion = nil
@@ -11495,14 +11534,17 @@ public final class Runtime<State> {
                 motion: mot,
                 r: rExact,
                 unscaled: rawArg,
-                rigid: rigidPx,
+                snap: nodeRigid.context(rigid: rigidPx, scale: pxScale),
                 layer: snapLayer,
                 scale: avgScale,
                 parent: inh.snap.parent
             )
         }
-        // An `El.offset` here or above: its text moves with its box (`Inherit::shifted`, #963).
-        let snapShifted = inh.snap.shifted || el.offset.x != 0 || el.offset.y != 0
+        // An unsnapped `El.offset` here or above: its text moves with its box (`Inherit::shifted`,
+        // #963). A pixel-snapped offset keeps the text's exact place (`un_snapped_offset`).
+        let snapShifted = inh.snap.shifted || nodeRigid.unSnappedOffset(hasOffset: el.offset.x != 0 || el.offset.y != 0)
+        // What this node's rigid snap hands its children (`next_cold.snap_offset`, `self_origin_delta`).
+        nodeRigid.handDown(to: &boxSnap, cover: false)
         // Its exact resting place against its snapped one, inside its containment's own rounding
         // (`LeafBox::exact_off`, #935).
         let textExactOffPx = TextBoxGeometry.leafExactOff(rest: snapRest, rigid: boxSnap.steady * pxScale, containPx: boxSnap.contain * pxScale, shifted: snapShifted)
@@ -12333,6 +12375,8 @@ public final class Runtime<State> {
                         fill: c4,
                         clip: devClip
                     ))
+                case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                    _ = ShapeGradientPaint.pushReference(op, at: transformPoint, opacity: localAlpha, srgb: srgbBlend, clip: devClip, primitives: &primitives)
                 case let .tris(points, colors):
                     let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
                     for t in 0..<masks.count {
@@ -16784,6 +16828,7 @@ public final class Runtime<State> {
             setFontFamilies(sans, mono)
         }
         applyTxWheelSettings(tx)
+        applyTxScriptFallbacks(tx)
         var blurDroppedFocus = false
         if tx.blurFocusRequested {
             blurDroppedFocus = (focusedPath != nil || focusedKey != nil)

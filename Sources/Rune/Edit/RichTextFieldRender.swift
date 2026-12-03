@@ -48,13 +48,22 @@ internal enum RichTextFieldRender {
 
         // Backgrounds span every visual line in a consecutive run, including hard breaks.
         var run: (block: Block, top: Float, bottom: Float)?
+        // Code runs' gutter numbers (`19d4ccfee`): each paragraph's first-line baseline.
+        let codeStyle = font.codeBlockStyle
+        var codeCount = 0
+        var codeNums: [(baseline: Float, number: Int)] = []
+        var gutterRuns: [CodeBlockGutter.Run] = []
         func flushRun() {
+            defer { codeCount = 0; codeNums = [] }
             guard let r = run else { return }
             switch r.block {
             case .code:
-                let pad = scaleVec.y == 1 ? (2 * sy).rounded() : 2 * sy
+                let pad = codeStyle.layout.paintPadYPx(scale: pxScale, tk: scaleVec.y)
                 rect(SIMD4(originX, r.top - pad, boxWidth, r.bottom - r.top + 2 * pad),
                      6 * sx, richStyle.codeBlockBg)
+                if codeStyle.hasLineNumbers {
+                    gutterRuns.append(.init(top: r.top - pad, height: r.bottom - r.top + 2 * pad, paragraphCount: codeCount, numbers: codeNums))
+                }
             case .quote:
                 let w = scaleVec.x == 1 ? max(2, (3 * sx).rounded()) : max(3 * sx, 2 * scaleVec.x)
                 let x = originX + 2 * sx
@@ -77,18 +86,40 @@ internal enum RichTextFieldRender {
         var counts = Array(repeating: 0, count: Int(Block.maxListLevel) + 1)
         var markers: [(block: Block, number: Int, baseline: Float)] = []
         let lines = displayText.isEmpty ? [] : textSystem.visualLines(in: shaped)
+        func lineBaselinePt(_ index: Int, _ topPt: Float) -> Float {
+            if lines.isEmpty {
+                return topPt + font.size * 0.8
+            } else if index < shaped.lineBaselinesPx.count {
+                return shaped.lineBaselinesPx[index] / shapingScale
+            }
+            // The portable glyph baseline is 78 percent down its line.
+            return topPt + shaped.lineHeight * 0.78
+        }
         // An empty formatted field still has one line's decoration.
         for index in 0..<max(1, lines.count) {
             let start = lines.isEmpty ? 0 : lines[index].utf8Start
             while para + 1 < starts.count, starts[para + 1] <= start { para += 1 }
             let block = para < blocks.count ? blocks[para] : .paragraph
-            let topPt = lines.isEmpty ? 0 : lines[index].originY
+            let topPt = lines.isEmpty ? shaped.lineTopPt(0) : lines[index].originY
             let top = originY + topPt * sy
             let height = lines.isEmpty ? font.resolvedLineHeight : shaped.lineBoxHeightPt(index)
             let bottom = top + height * sy
             if run?.block != block { flushRun() }
             if block == .code || block == .quote {
                 run = (block, run?.top ?? top, bottom)
+            } else if block == .rule {
+                // A horizontal rule: a hairline across the box at the line's vertical middle
+                // (`emit_block_decorations`, upstream `3a146c000`).
+                let ruleH = scaleVec.y == 1 ? max(1, pxScale.rounded()) : max(scaleVec.y, sy)
+                let midY = (top + bottom) * 0.5 - ruleH * 0.5
+                rect(SIMD4(originX, scaleVec.y == 1 ? midY.rounded() : midY, boxWidth, ruleH),
+                     ruleH * 0.5, richStyle.quoteBar)
+            }
+            if block == .code, para != previousPara {
+                codeCount += 1
+                if codeStyle.hasLineNumbers {
+                    codeNums.append((originY + lineBaselinePt(index, topPt) * sy, codeCount))
+                }
             }
 
             guard para != previousPara else { continue }
@@ -103,18 +134,13 @@ internal enum RichTextFieldRender {
             if case .bullet = block { counts[depth] = 0 }
             guard !isSoft else { continue }
             if case .numbered = block { counts[depth] += 1 }
-            let baselinePt: Float
-            if lines.isEmpty {
-                baselinePt = font.size * 0.8
-            } else if index < shaped.lineBaselinesPx.count {
-                baselinePt = shaped.lineBaselinesPx[index] / shapingScale
-            } else {
-                // The portable glyph baseline is 78 percent down its line.
-                baselinePt = topPt + shaped.lineHeight * 0.78
-            }
+            let baselinePt = lineBaselinePt(index, topPt)
             markers.append((block, counts[depth], originY + baselinePt * sy))
         }
         flushRun()
+        CodeBlockGutter.paint(runs: gutterRuns, style: codeStyle, richStyle: richStyle, font: font, textColor: textColor,
+                              textSystem: textSystem, originX: originX, scaleVec: scaleVec, pxScale: pxScale,
+                              shapingScale: shapingScale, rect: rect, glyph: glyph)
 
         let ink = richStyle.marker ?? textColor.alpha(0.68)
         var labelFont = font

@@ -432,6 +432,11 @@ public enum FrameSource: Sendable {
     #if canImport(CoreVideo) && canImport(IOSurface) && canImport(Metal)
     case pixelBuffer(CoreVideoPixelBuffer)
     #endif
+    #if os(WASI)
+    /// A browser `<video>` frame the page copies into an `Rgba8Unorm` texture
+    /// (`Source::WebVideo`, upstream `dad596564`; see `WebVideoFrame`).
+    case webVideo(WebVideoFrame)
+    #endif
 }
 
 /// Immutable surface frame pushed into a `NativeSurface`.

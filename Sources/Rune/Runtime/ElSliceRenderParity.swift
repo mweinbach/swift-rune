@@ -543,6 +543,13 @@ internal extension Runtime {
                     newSubscriptions.append(px.subscribe(liveLane.waker))
                 }
             }
+            if !exiting, let shader = node.el.elementShader, shader.hasLive {
+                // `El::shader` Live uniforms wake the live lane (`live_latch.rs`, 06df7e80e).
+                sampled = true
+                for source in shader.liveSources where seenTokens.insert(ObjectIdentifier(source)).inserted {
+                    newSubscriptions.append(source.subscribe(liveLane.waker))
+                }
+            }
             if !exiting, let rotSrc = node.el._cold?.liveRotationBinding?.live.source {
                 sampled = true
                 let oid = ObjectIdentifier(rotSrc)

@@ -792,7 +792,8 @@ public final class OutlineStore: @unchecked Sendable {
     }
 
     private func push(_ incoming: [SIMD4<UInt32>], relative: Bool) -> UInt32? {
-        let at = used
+        // Texel 0 stays reserved even after `release()` emptied the store (upstream 72250ec39).
+        let at = max(used, 1)
         let end = at + incoming.count
         guard end <= Int(maxTextureRows * Self.width) else {
             full = true
@@ -828,11 +829,28 @@ public final class OutlineStore: @unchecked Sendable {
         guard full && !pinned else { return false }
         generation &+= 1
         full = false
-        used = 1
+        used = texels.isEmpty ? 0 : 1
         glyphs.removeAll(keepingCapacity: true)
         emptyGlyphs = 0
         hints.removeAll(keepingCapacity: true)
         return true
+    }
+
+    /// Releases every outline record and frees its backing storage, keeping the renderer's
+    /// `support` and row limit (`OutlineStore::release`, upstream 72250ec39). Advances
+    /// `generation` so captured tiles and GPU snapshots never match the freed records.
+    public func release() {
+        texels = []
+        used = 0
+        glyphs = [:]
+        emptyGlyphs = 0
+        hints = [:]
+        dirty = nil
+        full = false
+        generation &+= 1
+        #if os(Linux) || os(Windows) || os(Android)
+        desktopCoverage.clear()
+        #endif
     }
 
     public func usedTexels() -> ArraySlice<SIMD4<UInt32>> {
@@ -863,6 +881,7 @@ public final class OutlineStore: @unchecked Sendable {
     public func takeDirty() -> (UInt32, [UInt8])? {
         guard let (y0, y1) = dirty else { return nil }
         dirty = nil
+        guard y1 > y0 else { return nil }
         let start = Int(y0 * Self.width)
         let end = Int(y1 * Self.width)
         var bytes: [UInt8] = []
@@ -877,7 +896,8 @@ public final class OutlineStore: @unchecked Sendable {
     }
 
     public func invalidate() {
-        dirty = (0, rows)
+        let rows = self.rows
+        dirty = rows > 0 ? (0, rows) : nil
     }
 
     /// Unconditionally resets stored vector glyph outlines and bumps `generation` (font hot reload).

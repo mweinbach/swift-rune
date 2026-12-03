@@ -83,11 +83,23 @@ public struct MotionSequence: Sendable, Equatable {
     public var frames: [Beat]
     public var delay: Double
     internal var mode: SequenceMode
+    /// Sample cadence in Hz (`Sequence::fps`); `Cycle.DISPLAY_RATE` samples every display frame.
+    public internal(set) var fps: Float
 
     public init(frames: [Beat], delay: Double = 0.0) {
         self.frames = frames.sorted { $0.at < $1.at }
         self.delay = max(0.0, delay)
         self.mode = .hold
+        self.fps = Cycle.DISPLAY_RATE
+    }
+
+    /// Sample cadence in Hz, defaulting to `Cycle.DISPLAY_RATE` (`0.0`, every display frame,
+    /// still respecting window `ambient_fps`). Positive finite values clamp to `>= 1.0` Hz;
+    /// non-positive or non-finite values return to display-rate sampling (`Sequence::fps`).
+    public func fps(_ fps: Float) -> MotionSequence {
+        var copy = self
+        copy.fps = normalizeSequenceFps(fps)
+        return copy
     }
 
     public func delay(_ seconds: Double) -> MotionSequence {
@@ -168,6 +180,15 @@ public struct MotionSequence: Sendable, Equatable {
         }
         return frames[frames.count - 1]
     }
+}
+
+/// `normalize_sequence_fps`: positive finite rates clamp to `>= 1.0` Hz; anything else is
+/// `Cycle.DISPLAY_RATE`.
+internal func normalizeSequenceFps(_ fps: Float) -> Float {
+    if fps.isFinite && fps > 0.0 {
+        return fps < 1.0 ? 1.0 : fps
+    }
+    return Cycle.DISPLAY_RATE
 }
 
 /// A looping opacity curve sampled from wall clock time: `stops` are `(fraction 0...1, opacity)` pairs

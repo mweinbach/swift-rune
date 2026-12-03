@@ -811,15 +811,19 @@ extension TextSystem {
         }
 
         let lineColor = defaultTextColor.scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
+        let colored = shaped.underlineColors.count == shaped.underlines.count
+        for (i, u) in shaped.underlines.enumerated() {
+            // `Span::underline` colour (89c85b2aa), else the text colour.
+            let fill = colored ? (shaped.underlineColors[i]?.scaleAlpha(localAlpha).simd4(srgb: srgbBlend) ?? lineColor) : lineColor
+            guard fill.w > 0.0005 else { continue }
+            primitives.append(.roundedRect(
+                rect: place.underline(u, lineEndPt: i < shaped.underlineLineEndsPt.count ? shaped.underlineLineEndsPt[i] : nil),
+                fill: fill,
+                clip: devClip,
+                turn: rot
+            ))
+        }
         if lineColor.w > 0.0005 {
-            for (i, u) in shaped.underlines.enumerated() {
-                primitives.append(.roundedRect(
-                    rect: place.underline(u, lineEndPt: i < shaped.underlineLineEndsPt.count ? shaped.underlineLineEndsPt[i] : nil),
-                    fill: lineColor,
-                    clip: devClip,
-                    turn: rot
-                ))
-            }
             for st in shaped.strikethroughs {
                 primitives.append(.roundedRect(
                     rect: place.line(st),

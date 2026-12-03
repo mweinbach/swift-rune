@@ -68,6 +68,8 @@ public struct HTMLGradientSpec: Sendable, Equatable {
     public enum Geometry: Sendable, Equatable {
         case radial(center: Vec2, radius: Vec2)
         case linear(angleRadians: Float)
+        /// Conic sweep (`GradientGeometry::Conic`): normalized centre, CSS start angle in radians.
+        case conic(center: Vec2, fromAngle: Float)
     }
 
     public var geometry: Geometry
@@ -698,6 +700,15 @@ public enum HTMLCSSExporter {
         var layers: [String] = []
         if let spec = el.runtimeExtras["htmlRadialSpec"] as? HTMLGradientSpec {
             layers.append(gradientCSS(spec, size: size))
+        } else if let conic = el.runtimeExtras[RenderExtrasKey.radialGradient] as? RenderRadialGradientSpec,
+                  let fromAngle = conic.conicFromAngle {
+            layers.append(gradientCSS(
+                HTMLGradientSpec(
+                    geometry: .conic(center: conic.center, fromAngle: fromAngle),
+                    stops: conic.stops.map { ($0.offset, $0.color) }
+                ),
+                size: size
+            ))
         } else if let grad = el.gradient {
             switch grad {
             case let .radial(inner, outer):
@@ -790,6 +801,8 @@ public enum HTMLCSSExporter {
         case let .linear(angle):
             let deg = angle * 180.0 / .pi
             return "linear-gradient(\(num(deg))deg,\(stops))"
+        case let .conic(center, fromAngle):
+            return "conic-gradient(from \(num(fromAngle))rad at \(num(center.x * 100.0))% \(num(center.y * 100.0))%,\(stops))"
         }
     }
 
@@ -844,6 +857,12 @@ public enum HTMLCSSExporter {
         }
         let resolvedColor = el.textColor ?? Tok.theme(dark: systemDark).text
         d.append(Decl("color", color(resolvedColor)))
+        // `css.rs` text-indent, else the continuation-line hanging indent (`c49e2103e`).
+        if s.textIndent != 0 {
+            d.append(Decl("text-indent", px(s.textIndent)))
+        } else if let hang = s.hangingIndent.cssTextIndent(px: { px($0) }) {
+            d.append(Decl("text-indent", hang))
+        }
 
         switch s.align {
         case .leading: break
@@ -854,6 +873,7 @@ public enum HTMLCSSExporter {
         if (el.runtimeExtras["htmlTextJustify"] as? Bool) == true {
             d.append(Decl("text-align", "justify"))
         }
+        textFxCSS(el, into: &d)
         if s.wrap == .ellipsis {
             d.append(Decl("white-space", "pre"))
             d.append(Decl("overflow", "hidden"))
@@ -868,9 +888,10 @@ public enum HTMLCSSExporter {
 
     public static func textHTML<State>(_ el: El<State>) -> String {
         let links = (el.runtimeExtras["htmlLinks"] as? [HTMLLink]) ?? []
+        let spanStyles = el.textStyle.spanStyles
         if let spans = el.richSpans {
             let full = spans.map(\.text).joined()
-            if links.isEmpty {
+            if links.isEmpty && spanStyles.isEmpty {
                 var out = ""
                 for sp in spans {
                     let piece = ToolingHTML.escape(sp.text)
@@ -898,18 +919,19 @@ public enum HTMLCSSExporter {
                 spanRanges.append((cursor, cursor + len, sp))
                 cursor += len
             }
-            return renderContentWithLinks(full, spanRanges: spanRanges, links: links)
+            return renderContentWithLinks(full, spanRanges: spanRanges, links: links, spanStyles: spanStyles)
         }
         let plain = el.plainText ?? el.liveText?.get() ?? ""
-        return renderContentWithLinks(plain, spanRanges: [], links: links)
+        return renderContentWithLinks(plain, spanRanges: [], links: links, spanStyles: spanStyles)
     }
 
     private static func renderContentWithLinks(
         _ content: String,
         spanRanges: [(start: Int, end: Int, span: TextSpan)],
-        links: [HTMLLink]
+        links: [HTMLLink],
+        spanStyles: [SpanStyle] = []
     ) -> String {
-        if links.isEmpty && spanRanges.isEmpty {
+        if links.isEmpty && spanRanges.isEmpty && spanStyles.isEmpty {
             return ToolingHTML.escape(content)
         }
         let utf8 = Array(content.utf8)
@@ -917,6 +939,7 @@ public enum HTMLCSSExporter {
         var cuts: [Int] = [0, total]
         for s in spanRanges { cuts.append(s.start); cuts.append(s.end) }
         for l in links { cuts.append(l.startUTF8); cuts.append(l.endUTF8) }
+        for s in spanStyles { cuts.append(s.start); cuts.append(s.end) }
 
         let validBounds: Set<Int> = {
             var set: Set<Int> = [0, total]
@@ -955,6 +978,7 @@ public enum HTMLCSSExporter {
                 if s.underline { style += "text-decoration:underline;" }
                 if s.italic { style += "font-style:italic;" }
             }
+            style += SpanStyle.css(spanStyles, a, b)
             if style.isEmpty {
                 out += piece
             } else {
@@ -976,6 +1000,7 @@ public enum HTMLCSSExporter {
         }
 
         var currentFill: (Color, String)? = nil
+        var gradientDefs: [String] = []
         func flushFill() {
             if let (c, d) = currentFill {
                 out += "<path fill=\"\(color(c))\" d=\"\(d)\"/>"
@@ -1027,11 +1052,69 @@ public enum HTMLCSSExporter {
                     let triPts = [pts[t * 3], pts[t * 3 + 1], pts[t * 3 + 2]]
                     out += "<polygon fill=\"\(color(c))\" points=\"\(pointsStr(triPts))\"/>"
                 }
+            case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                // Shape gradient fills export as `<defs>` gradients referenced by `url(#sgN)` (`8fd139591`).
+                flushFill()
+                out += svgGradientFill(op, defs: &gradientDefs, pointsStr: pointsStr)
             }
         }
         flushFill()
+        if !gradientDefs.isEmpty, let open = out.range(of: ">") {
+            out.insert(contentsOf: "<defs>" + gradientDefs.joined() + "</defs>", at: open.upperBound)
+        }
         out += "</svg>"
         return out
+    }
+
+    /// One gradient-filled shape op as SVG, appending its `<linearGradient>` / `<radialGradient>`
+    /// (id `sg<index>`) to `defs` (`runtime/web/export/css.rs` shape gradients).
+    private static func svgGradientFill(_ op: Shape.Op, defs: inout [String], pointsStr: ([Vec2]) -> String) -> String {
+        func gradientDef(_ g: ShapeGradient) -> String {
+            let id = "sg\(defs.count)"
+            let stops = g.stops.map { s in
+                "<stop offset=\"\(num(s.offset))\" stop-color=\"\(color(s.color))\"/>"
+            }.joined()
+            switch g.kind {
+            case let .linear(start, end):
+                defs.append("<linearGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" x1=\"\(num(start.x))\" y1=\"\(num(start.y))\" x2=\"\(num(end.x))\" y2=\"\(num(end.y))\">\(stops)</linearGradient>")
+            case let .linearAngle(angle):
+                let (dx, dy) = (sinf(angle) * 0.5, -cosf(angle) * 0.5)
+                defs.append("<linearGradient id=\"\(id)\" x1=\"\(num(0.5 - dx))\" y1=\"\(num(0.5 - dy))\" x2=\"\(num(0.5 + dx))\" y2=\"\(num(0.5 + dy))\">\(stops)</linearGradient>")
+            case let .radial(center, radius, rotation):
+                var transform = ""
+                if abs(rotation) > 1e-6 || abs(radius.x - radius.y) > 1e-6 {
+                    let deg = rotation * 180 / Float.pi
+                    let sy = radius.x > 0 ? radius.y / radius.x : 1
+                    transform = " gradientTransform=\"translate(\(num(center.x)) \(num(center.y))) rotate(\(num(deg))) scale(1 \(num(sy))) translate(\(num(-center.x)) \(num(-center.y)))\""
+                }
+                defs.append("<radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"\(num(center.x))\" cy=\"\(num(center.y))\" r=\"\(num(radius.x))\"\(transform)>\(stops)</radialGradient>")
+            }
+            return "url(#\(id))"
+        }
+        func contoursD(_ contours: [[Vec2]]) -> String {
+            contours.map { "M" + pointsStr($0).replacingOccurrences(of: " ", with: "L") + "Z" }.joined()
+        }
+        switch op {
+        case let .fillGradient(pts, g):
+            return "<path fill=\"\(gradientDef(g))\" d=\"\(contoursD([pts]))\"/>"
+        case let .fillCompoundGradient(contours, rule, g):
+            let ruleAttr = rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
+            return "<path fill=\"\(gradientDef(g))\"\(ruleAttr) d=\"\(contoursD(contours))\"/>"
+        case let .fillAreaGradient(area, g):
+            let ruleAttr = area.rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
+            return "<path fill=\"\(gradientDef(g))\"\(ruleAttr) d=\"\(contoursD(area.contours))\"/>"
+        case let .rectGradient(r, radii, g):
+            guard r.count >= 4 else { return "" }
+            let fill = gradientDef(g)
+            if Set(radii).count <= 1 {
+                let rx = radii.first ?? 0
+                let rAttr = rx > 0 ? " rx=\"\(num(rx))\"" : ""
+                return "<rect x=\"\(num(r[0]))\" y=\"\(num(r[1]))\" width=\"\(num(r[2]))\" height=\"\(num(r[3]))\"\(rAttr) fill=\"\(fill)\"/>"
+            }
+            return "<path fill=\"\(fill)\" d=\"\(contoursD([Shape.roundedRectPoints(r, radii: radii)]))\"/>"
+        default:
+            return ""
+        }
     }
 }
 

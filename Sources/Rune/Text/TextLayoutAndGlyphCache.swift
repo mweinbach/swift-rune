@@ -137,7 +137,7 @@ extension TextSpan {
     /// The same font, decoration geometry and line breaking apply throughout a foreground-only run.
     var affectsLayout: Bool {
         !text.isEmpty && (weight != nil || italic || monospace || size != nil || background != nil
-            || underline || strikethrough || overline)
+            || underline || strikethrough || overline || hasSpanStyle)
     }
 
     static func layoutSpans(_ spans: [TextSpan]?) -> [TextSpan]? {
@@ -186,6 +186,7 @@ extension TextSpan {
             && !strikethrough && !other.strikethrough && !overline && !other.overline
             && weight == other.weight && size == other.size
             && italic == other.italic && monospace == other.monospace
+            && fontFamily == other.fontFamily && fontFeatures == other.fontFeatures
     }
 }
 

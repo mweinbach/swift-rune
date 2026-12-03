@@ -39,6 +39,9 @@ internal struct RenderRadialGradientSpec: Sendable, Equatable {
     var center: Vec2
     var radius: RadialRadius
     var stops: [GradientStop]
+    /// Non-nil for a conic (sweep) gradient (`GradientGeometry::Conic { from_angle }`): CSS radians,
+    /// `0` at 12 o'clock sweeping clockwise. Conic stops share the radial `P_RADIAL` colour springs.
+    var conicFromAngle: Float? = nil
 }
 
 internal struct RenderBorderGradientSpec: Sendable, Equatable {
@@ -132,6 +135,41 @@ extension El {
             stops: stops.sorted { $0.offset < $1.offset }
         )
         return copy
+    }
+
+    /// A conic (sweep) gradient painted over the fill and clipped to the element's rounded corners,
+    /// matching CSS `conic-gradient(from <fromAngle>rad at <cx>% <cy>%, ...)` (`El::conic_gradient`).
+    ///
+    /// `center` is in normalized element coordinates (`(0.5, 0.5)` is the centre). `fromAngle` is in
+    /// radians following CSS convention: `0` starts at 12 o'clock and sweeps clockwise (`.pi / 2` at
+    /// 3 o'clock). It is applied directly every frame without springing, so wrapping past `2π` never
+    /// springs backwards. `stops` are up to 16 positions along `0...1` around one full turn; the stop
+    /// colours spring in Oklab like `radialGradient`. A non-finite `center`/`fromAngle` or no finite
+    /// stops clears any gradient set earlier.
+    public func conicGradient(
+        center: Vec2 = Vec2(0.5, 0.5),
+        fromAngle: Float = 0,
+        stops: [GradientStop]
+    ) -> Self {
+        var copy = self
+        let valid = center.x.isFinite && center.y.isFinite && fromAngle.isFinite
+        guard valid, let normalized = normalizeGradientStops(stops) else {
+            copy.runtimeExtras[RenderExtrasKey.radialGradient] = nil
+            return copy
+        }
+        copy.runtimeExtras[RenderExtrasKey.radialGradient] = RenderRadialGradientSpec(
+            center: center,
+            radius: .farthestCorner,
+            stops: normalized,
+            conicFromAngle: fromAngle
+        )
+        return copy
+    }
+
+    /// `conicGradient` taking upstream-style `(position, color)` pairs (`El::conic_gradient`).
+    public func conicGradient(center: Vec2 = Vec2(0.5, 0.5), fromAngle: Float = 0, stops: [(Float, Color)]) -> Self {
+        let finite = stops.filter { $0.0.isFinite }
+        return conicGradient(center: center, fromAngle: fromAngle, stops: finite.map { GradientStop($0.1, at: $0.0) })
     }
 
     /// Gradient border (`El::border_gradient`).
@@ -265,6 +303,24 @@ extension El {
 
 // MARK: - Premultiplied Color & Gradient Helpers
 
+/// Upper bound on gradient stops (`el::visuals::MAX_GRADIENT_STOPS`).
+internal let maxElGradientStops = 16
+
+/// Finite stops clamped to `0...1`, sorted, capped at 16; a lone stop is widened to `0` and `1`
+/// (`el::visuals::normalize_gradient_stops`). Returns nil when no finite stop remains.
+internal func normalizeGradientStops(_ raw: [GradientStop]) -> [GradientStop]? {
+    var stops = raw.filter { $0.offset.isFinite }
+    guard !stops.isEmpty else { return nil }
+    stops = Array(stops.enumerated().sorted { a, b in
+        a.element.offset != b.element.offset ? a.element.offset < b.element.offset : a.offset < b.offset
+    }.map(\.element).prefix(maxElGradientStops))
+    if stops.count == 1 {
+        let c = stops[0].color
+        stops = [GradientStop(c, at: 0), GradientStop(c, at: 1)]
+    }
+    return stops
+}
+
 @inline(__always)
 private func premulSIMD4(_ c: Color, opacity: Float = 1.0, srgb: Bool) -> SIMD4<Float> {
     let v = c.simd4(srgb: srgb)
@@ -351,6 +407,7 @@ private func emitStopSpans(
     }
     let count = stops.count
     let isRadial = uv.z > 0.0
+    let skipsClear = uv.z != 0.0
     let w = rect.z
     let h = rect.w
     let cx = uv.x
@@ -365,7 +422,7 @@ private func emitStopSpans(
         let s1 = stops[j + 1]
         let c0 = premulSIMD4(s0.color, opacity: opacity, srgb: srgb)
         let c1 = premulSIMD4(s1.color, opacity: opacity, srgb: srgb)
-        if isRadial && c0.w <= 0.0005 && c1.w <= 0.0005 {
+        if skipsClear && c0.w <= 0.0005 && c1.w <= 0.0005 {
             continue
         }
         let lowerOpen = j > 0
@@ -659,7 +716,9 @@ private func inheritFade(
         let inset = edge < 2 ? (rect[edge] - origin[edge]) : (origin[edge] - rect[edge])
         let o = fadeMagnitude(own[edge])
         let w = fadeMagnitude(width[edge])
-        if o > 0 && (o >= w || inset >= w) {
+        // Upstream 0fe180b4b `soft_edges::inherit_fade`: a nested fade inset from the inherited
+        // one takes over even when narrower.
+        if GrowthCardPaint.ownFadeTakesOver(own: o, inherited: w, inset: inset) {
             width[edge] = own[edge]
             origin[edge] = rect[edge]
         }
@@ -737,6 +796,10 @@ private struct RenderClipState {
     // Per-axis inherited fade with the nearest scroll viewport's own ramp omitted.
     var withoutScrollWidth: SIMD4<Float> = .zero
     var withoutScrollOrigin: SIMD4<Float> = NO_CLIP
+    /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
+    /// marked with `El.growthCard` keep their rounded bottom border intact while growing
+    /// (`InhCold::growth_bottom`, upstream 0fe180b4b).
+    var growthBottomPx: Float? = nil
 }
 
 private typealias PaintHeader = (
@@ -840,12 +903,17 @@ extension Runtime {
     /// Evaluates view + layout + motion and builds an upstream-parity 128-byte `RenderFrame` (`render::Instance` + `Clip` + `Effect` + `SystemMaterial`).
     @discardableResult
     public func renderFrame(at now: Double) -> RenderFrame {
-        withRenderFrame(at: now) { settled, frameOut, time in
+        // Capture answers from the last frame run first; this frame then answers new requests
+        // (`Tx.captureFrame` / `Tx.captureSubtree`, `a06ef8f49`, `ed5a47449`).
+        deliverCaptureAnswers(at: now)
+        let built = withRenderFrame(at: now) { settled, frameOut, time in
             if RasterCheck.enabled && !isAnimating {
                 return freshRasterCheck(settled, frameOut: frameOut, at: time).frame
             }
             return settled
         }
+        fulfillCaptures(after: built)
+        return built
     }
 
     /// Compare a settled paint with a fresh one at the same scene time and view state.
@@ -911,6 +979,8 @@ extension Runtime {
         syncTextDisplayContext()
         let displayCtx = textSystem.displayContext
         cyclePaint.begin(generation: viewCommitCount)
+        paintElementShaders.removeAll(keepingCapacity: true)
+        paintShaderClocksActive = false
         if publishHitGeometry { kitHooks.unseenPresence.beginFrame() }
         activePaintedLoopWake = nil
         activePaintedLoopsAnimating = false
@@ -985,6 +1055,7 @@ extension Runtime {
             labelDrawCommit = viewCommitCount
         }
         var nextLabelDraws: [NodeId: RetainedLabelDraws] = [:]
+        textFx.beginFrame()
         if !freshRaster {
             swap(&nextLabelDraws, &spareLabelDraws)
             nextLabelDraws.removeAll(keepingCapacity: true)
@@ -1252,6 +1323,9 @@ extension Runtime {
         func hasLiveAnimatedIconOnNode(_ n: UnsafePointer<FlatNode>, el: UnsafePointer<El<State>>) -> Bool {
             guard !reducedMotion, textSystem.hasAnimatedIcons else { return false }
             let nid = n.pointee.nodeId
+            if let controlled = controlledIconAnimLive(nodeId: nid, el: el.pointee, icons: el.pointee.iconPayload.map { [$0.0] } ?? [], at: scaledAnimNow) {
+                return controlled
+            }
             if let (svg, _) = el.pointee.iconPayload {
                 let mountT = iconMountTime(node: nid, icon: svg, fallback: scaledAnimNow)
                 if textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: mountT) {
@@ -1296,6 +1370,7 @@ extension Runtime {
                 || n.el.runtimeExtra(RenderExtrasKey.effectSpec) != nil
                 || n.el.runtimeExtra("systemMaterial") != nil
                 || n.el.backdropBlur > 0
+                || (n.el.elementShader.map { $0.usesClock || $0.hasLive } ?? false)
                 || withUnsafePointer(to: n) { nPtr in
                     nPtr.pointee.element.withValuePointer { hasLiveAnimatedIconOnNode(nPtr, el: $0) }
                 }
@@ -1564,6 +1639,37 @@ extension Runtime {
             marks.append(0)
         }
 
+        /// Appends `El.textGradient` glyph draws (Render/TextFxPaint.swift) with their atlas fixups.
+        func appendTextFx(_ draw: TextFxDraw, forceScaled: Bool) {
+            if let page = draw.glyphPage {
+                glyphFixups.append((instances.count, draw.instance.uv, draw.instance.rect.z, draw.instance.rect.w, page, forceScaled))
+            } else if let edges = draw.imageEdges {
+                imageFixups.append((instances.count, edges, draw.imageSize.x, draw.imageSize.y))
+            }
+            instances.append(draw.instance)
+            marks.append(0)
+        }
+        /// Inserts `El.textShadow` / `El.textStroke` passes at `start`, behind the text's fills.
+        func spliceTextFx(_ draws: [TextFxDraw], at start: Int, glyphFixupStart: Int, imageFixupStart: Int, forceScaled: Bool) {
+            guard !draws.isEmpty, start <= instances.count else { return }
+            let n = draws.count
+            for i in glyphFixupStart..<glyphFixups.count where glyphFixups[i].index >= start { glyphFixups[i].index += n }
+            for i in imageFixupStart..<imageFixups.count where imageFixups[i].index >= start { imageFixups[i].index += n }
+            var glyphFix: [GlyphUVFixup] = []
+            var imageFix: [(index: Int, texelEdges: SIMD4<Float>, imgW: Float, imgH: Float)] = []
+            for (k, d) in draws.enumerated() {
+                if let page = d.glyphPage {
+                    glyphFix.append((start + k, d.instance.uv, d.instance.rect.z, d.instance.rect.w, page, forceScaled))
+                } else if let edges = d.imageEdges {
+                    imageFix.append((start + k, edges, d.imageSize.x, d.imageSize.y))
+                }
+            }
+            glyphFixups.insert(contentsOf: glyphFix, at: min(glyphFixupStart, glyphFixups.count))
+            imageFixups.insert(contentsOf: imageFix, at: min(imageFixupStart, imageFixups.count))
+            instances.insert(contentsOf: draws.map(\.instance), at: start)
+            marks.insert(contentsOf: repeatElement(0, count: n), at: min(start, marks.count))
+        }
+
         #if DEBUG
         // Leave the unoptimized geometry stack frame before invoking the font rasterizer.
         var pendingTextPaint: (() -> Void)?
@@ -1612,6 +1718,9 @@ extension Runtime {
                   context.transform.stillScale == 1, p.phase == .present, !p.isMoving,
                   p.scale == Vec2(1, 1), p.rotate == 0, p.blur == 0, p.opacity == 1,
                   p.revealClip == nil, p.mask.isNone else { return false }
+            // Rigid self containment and paint-only offset snapping resolve in the full header.
+            guard !context.snap.carriesRigidSnap, !elPtr.pointee.paintContainsSelf,
+                  (paintStore.get(id, Props.OFFSET) ?? .zero) == .zero else { return false }
             let base = p.rect.offsetBy(Vec2(context.transform.dx, context.transform.dy))
             var rect = base.offsetBy(context.stickyShift)
             let clip = context.clip.clipPx
@@ -2051,7 +2160,7 @@ extension Runtime {
                 return (false, subtreeDynamic, effOpacity, effBlur, .zero, .zero, effInert, parentClip, nextChildTransform, isDissolveScope, false, [], false, myElementIndex, 0, 0, 0, 0, nodeScaleMotion, NO_CLIP, .zero, sc.x * scale, 0, nil, false, effectiveRotate)
             }
 
-            let exactEdgesPx = snapDisabled
+            let exactEdgesPxRaw = snapDisabled
                 ? PixelSnap.unquantizedEdgesPx(effRect, scale: scale)
                 : PixelSnap.edgesPx(effRect, scale: scale)
             let rawEdgesPx = snapDisabled
@@ -2063,14 +2172,34 @@ extension Runtime {
                 inheritedSnap.scroll(1, by: dySticky)
                 if dySticky != 0 { inheritedSnap.snapPhasePx = 0 }
             }
-            let rigidPx = inheritedSnap.rigidPixels(scale: scale)
             let canSnap = !snapDisabled && abs(effectiveRotate) < 1e-6
             let unscaled = abs(sc.x - 1) <= 1e-5 && abs(sc.y - 1) <= 1e-5 && anchor == anchorTo
+            let steps = inheritedSnap.steps || elPtr.pointee.motionSnapsEnabled
+            // `El.paintContainedSelf` and paint-only whole-pixel offset snapping (`build.rs`,
+            // upstream `98a4aa3a1` / `798ef62cd` / `e598e8f9b`).
+            let offsetAnimating = paintStore.isAnimating(nid, Props.OFFSET)
+            let nodeRigid = paintNodeRigid(
+                el: elPtr.pointee, snap: &inheritedSnap,
+                inheritedUnitScale: abs(pinh.scale.x - 1) <= 1e-5 && abs(pinh.scale.y - 1) <= 1e-5 && pinh.anchor == pinh.anchorTo,
+                inheritedOffset: SIMD2<Float>(pinh.dx, pinh.dy), shifted: shifted,
+                canSnap: canSnap, snapDisabled: snapDisabled, inFlight: inFlight, unscaled: unscaled,
+                moving: moving, steps: steps, rest: moving && !steps ? paintScene.rest(nid) : nil,
+                offsetNow: paintStore.get(nid, Props.OFFSET),
+                offsetTarget: offsetAnimating ? paintStore.target(nid, Props.OFFSET) : nil,
+                offsetAnimating: offsetAnimating, scale: scale
+            )
+            let exactEdgesPx = nodeRigid.paintExact(
+                exactEdgesPxRaw,
+                exactEdges: unscaled && !inFlight ? SIMD4<Float>(shifted.left, shifted.top, shifted.right, shifted.bottom) : nil,
+                localSize: SIMD2<Float>(shifted.width, shifted.height),
+                scale: scale,
+                snapDisabled: snapDisabled
+            )
+            let rigidPx = inheritedSnap.rigidPixels(scale: scale)
             let opensLayer = hasOwnScale || (elPtr.pointee.anchor != nil && !unscaled)
             let snapLayer = canSnap && opensLayer
                 ? pixelSnapGlides.layer(id: nid, r: exactEdgesPx, unscaled: rawEdgesPx, rigid: rigidPx, cached: parentInCache || elPtr.pointee.isolatedLayer)
                 : inheritedSnap.layer
-            let steps = inheritedSnap.steps || elPtr.pointee.motionSnapsEnabled
             let rest = canSnap && !steps ? paintScene.rest(nid) : nil
             let boxGliding = canSnap && (rest != nil || !unscaled)
             let paintedEdges: SIMD4<Float>
@@ -2081,19 +2210,29 @@ extension Runtime {
                 (paintedEdges, snapParent) = pixelSnapGlides.atRest(id: nid, r: exactEdgesPx, rigid: rigidPx, parent: inheritedSnap.parent)
             } else {
                 let growthRow = !growthRows.isEmpty && (growthRows["growth:\(nodePath)"] != nil || growthRows["fold:\(nodePath)"] != nil)
-                let motion = PixelSnap.motion(rect: shifted, rest: rest, scale: scale, anchored: elPtr.pointee.anchor != nil, growthRow: growthRow)
+                let motion: PixelSnap.Motion?
+                if nodeRigid.offDRest != .zero, unscaled, !inFlight, elPtr.pointee.anchor == nil,
+                   let rest, let exactRest = paintScene.exactRest(nid) {
+                    let rRestPaint = PixelSnap.offsetSnapRect(
+                        exactEdges: SIMD4<Float>(exactRest.left, exactRest.top, exactRest.right, exactRest.bottom),
+                        dRest: nodeRigid.offDRest, localSize: SIMD2<Float>(exactRest.width, exactRest.height), scale: scale)
+                    motion = PixelSnap.motionFromPx(now: exactEdgesPx, rest: rRestPaint, restKey: rest, growthRow: growthRow)
+                } else {
+                    motion = PixelSnap.motion(rect: shifted, rest: rest, scale: scale, anchored: elPtr.pointee.anchor != nil, growthRow: growthRow)
+                }
                 (paintedEdges, snapParent) = pixelSnapGlides.snapped(
-                    id: nid, motion: motion, r: exactEdgesPx, unscaled: rawEdgesPx,
-                    rigid: rigidPx, layer: snapLayer, scale: sc.x, parent: inheritedSnap.parent
+                    id: nid, motion: motion, r: exactEdgesPx, unscaled: unscaled ? exactEdgesPx : rawEdgesPx,
+                    snap: nodeRigid.context(rigid: rigidPx, scale: scale), layer: snapLayer, scale: sc.x, parent: inheritedSnap.parent
                 )
             }
-            let textShifted = inheritedSnap.shifted || elPtr.pointee.offset != .zero
+            let textShifted = inheritedSnap.shifted || nodeRigid.unSnappedOffset(hasOffset: elPtr.pointee.offset != .zero)
             if !isLeaf {
                 snap = inheritedSnap
                 snap.shifted = textShifted
                 snap.off = !canSnap
                 snap.steps = steps
                 snap.layer = snapLayer
+                nodeRigid.handDown(to: &snap, cover: false)
                 if let origin = elPtr.pointee.paintContain {
                     snap.containAt(SIMD2<Float>(origin.x, origin.y))
                 }
@@ -2112,6 +2251,21 @@ extension Runtime {
                 let hl = snapHairlineRect(finalPaintedEdges, exact: exactEdgesPx)
                 finalPaintedEdges = hl.edges
                 hairlineAlpha = hl.alpha
+            }
+            if let gb = parentClip.growthBottomPx, let card = elPtr.pointee.paintGrowthCard,
+               let clamped = GrowthCardPaint.clampedBottom(
+                   top: finalPaintedEdges.y, bottom: finalPaintedEdges.w, growthBottom: gb,
+                   insetBottom: card.insetBottom, minH: card.minH, scale: sc.y * scale)
+            {
+                // `El::growth_card`: inside a streaming growth row, the card's painted bottom stops
+                // at the row's presented bottom; keep its rounded bottom edge crisp and opaque
+                // there instead of fading its side borders off into space.
+                finalPaintedEdges.w = clamped
+                parentClip.fadeWidth.w = 0
+                if clamped <= gb + 1.0 {
+                    parentClip.clipPx.w = max(parentClip.clipPx.w, clamped + 1.0)
+                }
+                parentClip.fade = packFade(width: parentClip.fadeWidth, origin: parentClip.fadeOrigin, clip: parentClip.clipPx)
             }
             let rectPx = SIMD4<Float>(finalPaintedEdges.x, finalPaintedEdges.y, max(0, finalPaintedEdges.z - finalPaintedEdges.x), max(0, finalPaintedEdges.w - finalPaintedEdges.y))
             // A plain container can overflow back into view through one of its children.
@@ -2258,7 +2412,8 @@ extension Runtime {
                 frameFadeStops: &frameFadeStops,
                 savedNodeStates: &savedNodeStates,
                 instances: &instances,
-                marks: &marks
+                marks: &marks,
+                now: now
             )
             let blurHole = layerSetup.blurHole
             let layerStartIdx = layerSetup.layerStartIdx
@@ -2270,7 +2425,18 @@ extension Runtime {
             let activeClip = layerSetup.activeClip
             let activeFade = layerSetup.activeFade
             let activeGlyphBaseFade = layerSetup.activeGlyphBaseFade
-            let nextChildClip = layerSetup.nextChildClip
+            var nextChildClip = layerSetup.nextChildClip
+            // A streaming (or still-paced) growth row hands its presented bottom to the cards
+            // inside it; everything else passes its parent's on (`growth_bottom`, 0fe180b4b).
+            nextChildClip.growthBottomPx = parentClip.growthBottomPx
+            if !growthRows.isEmpty {
+                let key = elPtr.pointee.foldGlideSpec != nil ? "fold:\(nodePath)" : "growth:\(nodePath)"
+                if let g = growthRows[key], GrowthCardPaint.rowSetsGrowthBottom(
+                    clip: g.edge.clip, overflow: g.edge.overflow, streaming: g.track.streaming, paced: g.track.isPaced)
+                {
+                    nextChildClip.growthBottomPx = boundsClipPx.w
+                }
+            }
             let effectEmitted = layerSetup.effectEmitted
 
             // 2-6. System material, outer drop shadows, background fill, gradients, borders, inset shadows, effect slot
@@ -2390,9 +2556,10 @@ extension Runtime {
                     (sx, sy) = (swScale, scale * sc.y)
                     (ox, oy) = (atX, atY)
                 }
-                let quantize = shapeSnaps
+                let directTurn = layerSetup.directShapeTurn
+                let quantize = shapeSnaps && directTurn == nil
                 @inline(__always)
-                func shapeAt(_ p: Vec2) -> SIMD2<Float> {
+                func shapeAtUpright(_ p: Vec2) -> SIMD2<Float> {
                     if quantize {
                         return SIMD2<Float>(
                             ox + PixelSnap.quantizePx(p.x * sx),
@@ -2401,8 +2568,56 @@ extension Runtime {
                     }
                     return SIMD2<Float>(ox + p.x * sx, oy + p.y * sy)
                 }
+                // A pure shape leaf turns its geometry directly about its pivot (`8fd139591`).
+                let turnSC = directTurn.map { (sinf($0.angle), cosf($0.angle), $0.pivot) }
+                @inline(__always)
+                func shapeAt(_ p: Vec2) -> SIMD2<Float> {
+                    let q = shapeAtUpright(p)
+                    guard let (sin, cos, pivot) = turnSC else { return q }
+                    return ShapeGradientPaint.rotPx(q, pivot, sin, cos)
+                }
+                /// Resolves an upright shape rect `[x, y, w, h]` to device px with rect snapping (`resolve_rect_edges`).
+                func rectEdgesPx(_ r: [Float]) -> SIMD4<Float>? {
+                    if shapeSnaps {
+                        let edgePx: SIMD4<Float>
+                        let snapRigid: SIMD2<Float>
+                        if effective.viewBox == nil {
+                            edgePx = SIMD4<Float>(
+                                PixelSnap.snapPx(effRect.left + r[0], scale: scale),
+                                PixelSnap.snapPx(effRect.top + r[1], scale: scale),
+                                PixelSnap.snapPx(effRect.left + r[0] + r[2], scale: scale),
+                                PixelSnap.snapPx(effRect.top + r[1] + r[3], scale: scale)
+                            )
+                            snapRigid = rigidPx
+                        } else {
+                            edgePx = SIMD4<Float>(
+                                ox + r[0] * sx,
+                                oy + r[1] * sy,
+                                ox + (r[0] + r[2]) * sx,
+                                oy + (r[1] + r[3]) * sy
+                            )
+                            snapRigid = .zero
+                        }
+                        let snapped = PixelSnap.snap(edgePx, motion: .zero, rigid: snapRigid, parent: nil) { _, c in c }.0
+                        let bw = snapped.z - snapped.x
+                        let bh = snapped.w - snapped.y
+                        guard bw > 0, bh > 0 else { return nil }
+                        return SIMD4<Float>(snapped.x, snapped.y, bw, bh)
+                    }
+                    let roX = effective.viewBox != nil ? rectPx.x : (shapeStill ? exactEdgesPx.x : atX)
+                    let roY = effective.viewBox != nil ? rectPx.y : (shapeStill ? exactEdgesPx.y : atY)
+                    let bw = r[2] * sx
+                    let bh = r[3] * sy
+                    guard bw > 0, bh > 0 else { return nil }
+                    return SIMD4<Float>(roX + r[0] * sx, roY + r[1] * sy, bw, bh)
+                }
 
                 for op in effective.ops {
+                    if ShapeGradientPaint.pushProduction(
+                        op, at: shapeAt, atUpright: shapeAtUpright, directTurn: directTurn, rectEdgesPx: rectEdgesPx,
+                        origin: SIMD2<Float>(ox, oy), k: SIMD2<Float>(sx, sy), kPx: swScale, opacity: localOpacity,
+                        srgb: srgbBlend, clip: activeClip, fade: activeFade, instances: &instances, marks: &marks
+                    ) { continue }
                     switch op {
                     case let .stroke(points, closed, strokeWidth, cap, color):
                         guard points.count >= 2 else { continue }
@@ -2513,40 +2728,19 @@ extension Runtime {
                             (radii.count > 2 ? radii[2] : 0) * swScale,
                             (radii.count > 3 ? radii[3] : 0) * swScale
                         )
-                        let emittedRect: SIMD4<Float>
-                        if shapeSnaps {
-                            let edgePx: SIMD4<Float>
-                            let snapRigid: SIMD2<Float>
-                            if effective.viewBox == nil {
-                                edgePx = SIMD4<Float>(
-                                    PixelSnap.snapPx(effRect.left + r[0], scale: scale),
-                                    PixelSnap.snapPx(effRect.top + r[1], scale: scale),
-                                    PixelSnap.snapPx(effRect.left + r[0] + r[2], scale: scale),
-                                    PixelSnap.snapPx(effRect.top + r[1] + r[3], scale: scale)
-                                )
-                                snapRigid = rigidPx
-                            } else {
-                                edgePx = SIMD4<Float>(
-                                    ox + r[0] * sx,
-                                    oy + r[1] * sy,
-                                    ox + (r[0] + r[2]) * sx,
-                                    oy + (r[1] + r[3]) * sy
-                                )
-                                snapRigid = .zero
+                        if directTurn != nil {
+                            // A turned rect flattens to its rounded polygon (`push_shape` `Op::Rect` arm).
+                            let pts = Shape.roundedRectPoints(r, radii: radii)
+                            let px = pts.map(shapeAt)
+                            for (indices, aaMask) in Shape.triangulate(pts) {
+                                instances.append(ShapeGradientPaint.triangleInstance(
+                                    px[indices[0]], px[indices[1]], px[indices[2]], aa: UInt32(aaMask), fill: col,
+                                    clip: activeClip, fade: activeFade))
+                                marks.append(0)
                             }
-                            let snapped = PixelSnap.snap(edgePx, motion: .zero, rigid: snapRigid, parent: nil) { _, c in c }.0
-                            let bw = snapped.z - snapped.x
-                            let bh = snapped.w - snapped.y
-                            guard bw > 0, bh > 0 else { continue }
-                            emittedRect = SIMD4<Float>(snapped.x, snapped.y, bw, bh)
-                        } else {
-                            let roX = effective.viewBox != nil ? rectPx.x : (shapeStill ? exactEdgesPx.x : atX)
-                            let roY = effective.viewBox != nil ? rectPx.y : (shapeStill ? exactEdgesPx.y : atY)
-                            let bw = r[2] * sx
-                            let bh = r[3] * sy
-                            guard bw > 0, bh > 0 else { continue }
-                            emittedRect = SIMD4<Float>(roX + r[0] * sx, roY + r[1] * sy, bw, bh)
+                            continue
                         }
+                        guard let emittedRect = rectEdgesPx(r) else { continue }
                         instances.append(RenderInstance(
                             rect: emittedRect,
                             radii: r4,
@@ -2558,6 +2752,8 @@ extension Runtime {
                             fade: activeFade
                         ))
                         marks.append(0)
+                    case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                        continue // painted by `ShapeGradientPaint.pushProduction` above
                     case let .tris(points, colors):
                         let masks = ShapeTriangulate.outerEdgeMasks(forTrianglePoints: points)
                         for t in 0..<masks.count {
@@ -3193,6 +3389,9 @@ extension Runtime {
                 } else {
                     labelGlyphs = shaped.glyphs
                 }
+                // `El.textGradient` / `El.textStroke` / `El.textShadow` (Render/TextFxPaint.swift).
+                let labelTextGradient = elPtr.pointee.textGradientSpec
+                let labelGlyphEffects = elPtr.pointee.hasGlyphEffects
                 let canRetain = !freshRaster && restsExact && !labelHasParagraphs && !forceScaled && !isRotatedScope && !inCacheScope
                     && glide == .zero && raster == nil && outlineMode == nil && !lcdMask
                     && inkMode == textSystem.smoothing && motionRasterGlyphs == nil
@@ -3200,6 +3399,7 @@ extension Runtime {
                     && elPtr.pointee.advanceInRun == nil && !elPtr.pointee.isSecure && elPtr.pointee.textHighlights == nil
                     && wordFadeMask == nil && linkInks.isEmpty && !labelGlyphs.isEmpty
                     && shaped.lineGlyphRanges.count == 1
+                    && labelTextGradient == nil && !labelGlyphEffects
                 let runInk = premulSIMD4(defaultTextColor, opacity: localOpacity, srgb: srgbBlend)
                 let visible = SIMD4<Float>(glyphClipEdges.x, shownY0, glyphClipEdges.z, shownY1)
                 let emitResets = textSystem.glyphAtlas.resets
@@ -3214,6 +3414,14 @@ extension Runtime {
                 } else {
                     let firstDraw = instances.count
                     let firstFixup = glyphFixups.count
+                    let firstImageFixup = imageFixups.count
+                    var fxGlyphs: [(glyph: PositionedGlyph, rect: SIMD4<Float>, alpha: Float)] = []
+                    let gradSampler = labelTextGradient.flatMap { grad in
+                        TextGradientSampler(grad, box: SIMD4<Float>(
+                            boxLeft * scale - glideOffset.x, restY,
+                            max(drawnInnerW, shaped.size.x * sc.x) * scale, max(drawnInnerH, shaped.size.y * sc.y) * scale
+                        ), srgb: srgbBlend)
+                    }
                     var runBounds = SIMD4<Float>(.infinity, .infinity, -.infinity, -.infinity)
                     let baselines = (restsExact && !labelHasParagraphs) ? TextBoxGeometry.roundedBaselines(originYPx: restOrigin.y, shaped: shaped) : []
                     let placements = TextBoxGeometry.GlyphPlacementBatch(shaped: shaped, atlas: textSystem.glyphAtlas,
@@ -3229,6 +3437,7 @@ extension Runtime {
                             restsExact: restsExact && !labelHasParagraphs, baselines: baselines, line: &baselineLine, atlas: textSystem.glyphAtlas,
                             raster: labelHasParagraphs ? nil : raster, placements: placements
                         )
+                        if labelGlyphEffects { fxGlyphs.append((gq, placement, gAlpha)) }
                         if !isRotatedScope && (placement.y + placement.w < shownY0 || placement.y > shownY1 ||
                                                placement.x + placement.z < glyphClipEdges.x || placement.x > glyphClipEdges.z) { continue }
                         if canRetain {
@@ -3248,9 +3457,23 @@ extension Runtime {
                             desktopOutline = native.outlineGroup(for: gq, line: baselineLine, shaped: shaped, atlas: textSystem.glyphAtlas)
                         }
                         #endif
+                        if let gradSampler, gq.color == nil, selectionInk?.color(for: glyph) == nil,
+                           linkInkColor(for: glyph, ranges: linkInks) == nil,
+                           let draw = textGradientGlyph(gq, rect: placement, sampler: gradSampler, alpha: gAlpha,
+                                                        gamma: { textSystem.coverageExponent($0, mode: inkMode, srgbBlend: srgbBlend) },
+                                                        clip: glyphClipEdges, fade: glyphFade) {
+                            appendTextFx(draw, forceScaled: forceScaled)
+                            continue
+                        }
                         appendTextGlyph(gq, rect: placement, ink: gcol, clip: glyphClipEdges, fade: glyphFade,
                                         forceScaled: forceScaled, outlineMode: outlineMode, desktopOutline: desktopOutline,
                                         lcdLayout: lcdLayout, lcdFilter: lcdFilter, lcdMask: lcdMask, styleMode: inkMode)
+                    }
+                    if labelGlyphEffects, !fxGlyphs.isEmpty {
+                        let draws = textEffectDraws(stroke: elPtr.pointee.textStrokeSpec, shadows: elPtr.pointee.textShadowSpecs,
+                                                    glyphs: fxGlyphs, pxPerPt: scale * sc.x, srgb: srgbBlend,
+                                                    clip: glyphClipEdges, fade: glyphFade)
+                        spliceTextFx(draws, at: firstDraw, glyphFixupStart: firstFixup, imageFixupStart: firstImageFixup, forceScaled: forceScaled)
                     }
                     if canRetain, instances.count - firstDraw == labelGlyphs.count,
                        glyphFixups.count - firstFixup == labelGlyphs.count,
@@ -3926,6 +4149,13 @@ extension Runtime {
             animSources |= AnimSource.loop
         }
         finishAnimatedIconFrame(at: now)
+        if paintShaderClocksActive && cxSettings.viewTimeScale > 0 {
+            // A visible clocked `El::shader` keeps drawing frames (`AnimSource::SHADER_CLOCK`).
+            isAnimating = true
+            animSources |= AnimSource.shaderClock
+        } else {
+            animSources &= ~AnimSource.shaderClock
+        }
 
         let clear = clearColor.simd4(srgb: srgbBlend)
         var output = RenderFrame(
@@ -3961,6 +4191,8 @@ extension Runtime {
         output.glyphPagePatches = glyphAtlas.patches
         output.rawGlyphPagePatches = glyphAtlas.rawPatches
         output.elidedLayers = elidedLayers
+        paintElementShaders = ElementShaderDraw.remap(paintElementShaders, to: output.instances)
+        output.elementShaders = paintElementShaders
         imagePacker.publish(into: &output)
         if publishHitGeometry {
             lastPaintInstanceCount = instances.count
@@ -4381,6 +4613,7 @@ extension Runtime {
             && el.backdropBlur <= 0
             && el.runtimeExtra(RenderExtrasKey.effectSpec) == nil
             && el.runtimeExtra("systemMaterial") == nil
+            && el.runtimeExtra(RenderExtrasKey.elementShader) == nil
             && !hasDynamicInSubtree()
         let effScale = sc.x * scale
         var nodePaintHash: UInt64 = 0xCBF2_9CE4_8422_2325
@@ -4719,7 +4952,29 @@ extension Runtime {
             marks.append(0)
         }
 
-        if let rGrad = radialGradSpec, !rGrad.stops.isEmpty {
+        if let rGrad = radialGradSpec, let fromAngle = rGrad.conicFromAngle, !rGrad.stops.isEmpty {
+            // Conic: `uv` = `[cx, cy, -1, from_angle]` in rect-local device pixels and radians.
+            let animatedStops: [GradientStop] = rGrad.stops.prefix(16).enumerated().map { idx, stop in
+                let c = paintStore.get(nid, radialStopProps[idx]).map(Color.init) ?? stop.color
+                return GradientStop(c, at: stop.offset)
+            }
+            let tau = 2 * Float.pi
+            let from = fromAngle - (fromAngle / tau).rounded(.down) * tau
+            let uv = SIMD4<Float>(rGrad.center.x * rectPx.z, rGrad.center.y * rectPx.w, -1.0, from < tau ? from : 0)
+            emitStopSpans(
+                stops: animatedStops,
+                rect: rectPx,
+                radii: shapeRadiiPx,
+                uv: uv,
+                clip: activeClip,
+                fade: activeFade,
+                soft: softEdge,
+                opacity: localOpacity,
+                srgb: srgbBlend,
+                into: &instances,
+                marks: &marks
+            )
+        } else if let rGrad = radialGradSpec, !rGrad.stops.isEmpty {
             let centerLocal = Vec2(rGrad.center.x * effRect.width, rGrad.center.y * effRect.height)
             if let (rxPt, ryPt) = resolveRadialRadii(rGrad.radius, centerLocal: centerLocal, size: Vec2(effRect.width, effRect.height)) {
                 let animatedStops: [GradientStop] = rGrad.stops.prefix(16).enumerated().map { idx, stop in
@@ -5242,7 +5497,7 @@ extension Runtime {
                 default: return false
                 }
             }()
-            if iconKind == .animatedMono, !reducedMotion {
+            if iconKind == .animatedMono, !reducedMotion || iconPlaybackHonoredUnderReducedMotion(nid) {
                 let col = premulSIMD4(iconColor, opacity: localOpacity, srgb: srgbBlend)
                 let rotated = parentIsRotated || abs(el.rotate) > 1e-4
                 let exactSide = min(effRect.width, effRect.height) * scale
@@ -5511,6 +5766,8 @@ extension Runtime {
         var activeGlyphBaseFade: SIMD4<UInt32>
         var nextChildClip: RenderClipState
         var effectEmitted: Bool
+        /// `(angle, pivot px)` when a pure shape leaf turns directly without a turned layer (`8fd139591`).
+        var directShapeTurn: (angle: Float, pivot: SIMD2<Float>)? = nil
     }
 
     @inline(never)
@@ -5635,6 +5892,12 @@ extension Runtime {
                 anchorInheritedZoom: anchorZoom,
                 viewport: viewport
             )
+            // The overlay and its subtree snap as one rigid unit at its anchored origin (`1820cbf81`).
+            let anchorBase = liveRect ?? paintScene.world(nid) ?? baseRect
+            let anchorUnscaled = abs(pinh.scale.x - 1.0) <= 1e-5 && abs(pinh.scale.y - 1.0) <= 1e-5
+            if anchorUnscaled {
+                inheritedSnap.placeAtAnchor(origin: PixelSnap.anchorRigidOrigin(anchorBase.left + pinh.dx, anchorBase.top + pinh.dy, scale: scale))
+            }
             if (abs(pinh.scale.x - 1.0) > 1e-5 || abs(pinh.scale.y - 1.0) > 1e-5),
                let aid = anchorParentId {
                 if let cached = newPresentedScales.motion(for: aid) {
@@ -5920,7 +6183,8 @@ extension Runtime {
         frameFadeStops: inout SIMD2<Float>,
         savedNodeStates: inout [NodeId: SavedRaisedNodeState],
         instances: inout [RenderInstance],
-        marks: inout [UInt32]
+        marks: inout [UInt32],
+        now: Double
     ) -> PaintHeaderLayerSetup {
         var rectClip = initialRectClip
         var mergedFadeWidth = initialMergedFadeWidth
@@ -6065,7 +6329,16 @@ extension Runtime {
         let layerOp = el.elLayerOpacity
         let paintEffOpacity = (effOpacity * layerOp).clamped(to: 0...1)
         let layerOpacityNeedsLayer = paintEffOpacity > 0.001 && paintEffOpacity < 0.999 && layerOp < 0.999 && (hasChildren || ownPaintsCount >= 2)
-        let needsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer
+        // `El::shader` isolates its subtree so the fragment shader can sample it (paint/build/layers.rs).
+        let ownShader = el.elementShader
+        let shaderIsolate = ownShader != nil && paintEffOpacity > 0.001 && rectPx.z > 0 && rectPx.w > 0
+        let otherNeedsLayer = el.isolatedLayer || cacheEligible || effBlur > 0.05 || hasCutout || isDissolveScope || parentIsDissolve || opacityNeedsLayer || fadeNeedsLayer || roundedTextNeedsLayer || layerOpacityNeedsLayer || shaderIsolate
+        // A pure vector-shape leaf turns its geometry directly instead of opening a turned layer (`8fd139591`).
+        let directShapeTurn = abs(el.rotate) > 1e-4 && ShapeGradientPaint.canDirectRotateShape(
+            el: el, isLeaf: isLeaf, ownRounded: ownRound != nil, effBlur: effBlur, cacheEligible: cacheEligible,
+            needsOtherLayer: otherNeedsLayer, hasClipScope: hasClipScope, effBg: effBg, hasBorderColor: borderGradSpec != nil,
+            hasBoxGradient: linearGradSpec != nil || radialGradSpec != nil, hasEffect: effectSpec != nil, isSticky: node.isSticky)
+        let needsLayer = otherNeedsLayer || (abs(el.rotate) > 1e-4 && !directShapeTurn)
 
         var nextChildClip: RenderClipState
         if needsLayer {
@@ -6181,7 +6454,7 @@ extension Runtime {
 
         // 1b. Self-fading backdrop effect slot (`b171244f2`, `layers.rs:419-442` + `slots.rs::push_backdrop_effect`):
         let ownLayerIsNonOpacity = el.isolatedLayer || cacheEligible || effBlur > 0.05 || abs(el.rotate) > 1e-4
-            || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer
+            || hasCutout || isDissolveScope || parentIsDissolve || fadeNeedsLayer || roundedTextNeedsLayer || shaderIsolate
         var effectEmitted = false
         if !ownLayerIsNonOpacity,
            let eff = effectSpec,
@@ -6273,6 +6546,24 @@ extension Runtime {
                     pivot: turnPivot
                 )
             }
+            if shaderIsolate, let shader = ownShader {
+                let effScale = max(sc.x * scale, 1e-4)
+                let resolved = shader.uniformData.resolve()
+                let draw = ElementShaderDraw(
+                    layerInstance: UInt32(instances.count),
+                    spec: shader.spec,
+                    logicalSize: SIMD2<Float>(rectPx.z / effScale, rectPx.w / effScale),
+                    elementRect: rectPx,
+                    scale: effScale,
+                    time: shader.usesClock ? Float(now) : 0,
+                    params: resolved.params,
+                    paramCount: resolved.count
+                )
+                if shader.usesClock { paintShaderClocksActive = true }
+                scopeInst.params.w = layerShaderParam
+                scopeInst.uv = packU64ToFloat4(draw.stateHash)
+                paintElementShaders.append(draw)
+            }
             innerLayerStartIdx = instances.count
             instances.append(scopeInst)
             marks.append(0)
@@ -6290,7 +6581,8 @@ extension Runtime {
             activeFade: activeFade,
             activeGlyphBaseFade: activeGlyphBaseFade,
             nextChildClip: nextChildClip,
-            effectEmitted: effectEmitted
+            effectEmitted: effectEmitted,
+            directShapeTurn: directShapeTurn ? (el.rotate, turnPivot) : nil
         )
     }
 }

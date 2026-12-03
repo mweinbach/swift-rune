@@ -267,6 +267,12 @@ public protocol Compositor<State>: AnyObject {
     func releaseGpu()
     var isAnimating: Bool { get }
     var drawsOwnContent: Bool { get }
+    /// Opts in to partial frames: a frame where only small regions change redraws only them into the
+    /// frame the window keeps (`Compositor::partial_frames`, `73a372dd6`). Return true only when
+    /// everything the compositor paints goes through `drawUI` / `drawUI(withEffects:)` and its hooks
+    /// keep inside `EffectSite.scissor`; then call `CompositorFrame.effectsUnchanged()` on frames whose
+    /// effect slots paint what they painted in the last. False by default: every frame draws whole.
+    var partialFrames: Bool { get }
     func summary() -> String?
 }
 
@@ -275,6 +281,7 @@ public extension Compositor {
     func releaseGpu() {}
     var isAnimating: Bool { false }
     var drawsOwnContent: Bool { true }
+    var partialFrames: Bool { false }
     func summary() -> String? { nil }
 }
 
@@ -286,6 +293,9 @@ public final class AnyCompositor<State> {
     private let animatingImpl: () -> Bool
     private let drawsOwnImpl: () -> Bool
     private let summaryImpl: () -> String?
+    private let partialFramesImpl: () -> Bool
+    /// One follow-up frame asked for by `CompositorFrame.requestRedraw()` (`Frame::request_redraw`).
+    private var redrawPending = false
 
     public init<C: Compositor>(_ compositor: C) where C.State == State {
         self.featuresImpl = { compositor.features }
@@ -294,6 +304,7 @@ public final class AnyCompositor<State> {
         self.animatingImpl = { compositor.isAnimating }
         self.drawsOwnImpl = { compositor.drawsOwnContent }
         self.summaryImpl = { compositor.summary() }
+        self.partialFramesImpl = { compositor.partialFrames }
     }
 
     private init(
@@ -310,6 +321,7 @@ public final class AnyCompositor<State> {
         self.animatingImpl = isAnimating
         self.drawsOwnImpl = drawsOwnContent
         self.summaryImpl = summary
+        self.partialFramesImpl = { false }
     }
 
     /// Adapts a legacy `RuneCompositor` from `FlightAndMemo.swift`.
@@ -337,9 +349,14 @@ public final class AnyCompositor<State> {
     }
 
     public var features: CompositorFeatures { featuresImpl() }
-    public func render(frame: CompositorFrame<State>) { renderImpl(frame) }
+    public func render(frame: CompositorFrame<State>) {
+        renderImpl(frame)
+        redrawPending = frame.takeRedrawRequest()
+    }
     public func releaseGpu() { releaseGpuImpl() }
-    public var isAnimating: Bool { animatingImpl() }
+    /// The compositor's own animating state, or one follow-up frame it requested.
+    public var isAnimating: Bool { animatingImpl() || redrawPending }
     public var drawsOwnContent: Bool { drawsOwnImpl() }
+    public var partialFrames: Bool { partialFramesImpl() }
     public func summary() -> String? { summaryImpl() }
 }

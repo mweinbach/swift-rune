@@ -84,5 +84,6 @@ int rune_gl_render(RuneGL *renderer, int width, int height, const float *clear_r
 #include "CRuneGLCompletion.h"
 #include "RuneGLFrame.h"
 #include "RuneGLLayerCache.h"
+#include "RuneGLPresentDamage.h"
 
 #endif

@@ -103,8 +103,22 @@ internal enum RecorderBackend {
     }
 
     private static func open(url: URL, options: RecorderOptions) -> Result<(AVAudioRecorder, AudioObjectID?), RecorderError> {
-        guard let device = defaultInputDevice() else {
+        guard let defaultDevice = defaultInputDevice() else {
             return .failure("no microphone is connected")
+        }
+        let device: AudioObjectID
+        if let uid = options.deviceId {
+            guard let found = AudioInputMacOS.findInputDeviceID(uid) else {
+                return .failure(RecorderError("input device '\(uid)' was not found"))
+            }
+            guard found == defaultDevice else {
+                return .failure(RecorderError(
+                    "recording to a non-default device ('\(uid)') isn't supported by AVAudioRecorder yet; use AudioInputStream for per-device capture"
+                ))
+            }
+            device = found
+        } else {
+            device = defaultDevice
         }
         switch makeRecorder(url: url, options: options) {
         case .failure(let err):

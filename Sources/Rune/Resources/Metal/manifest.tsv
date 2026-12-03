@@ -1,7 +1,7 @@
 # name	fnv64
-shader	846140adaffa6eaa
-shader_windfoil	62451410e347e7a6
-shader_windfoil_rgb	e296d88de35b9e06
+shader	18debb6c4990ab0d
+shader_windfoil	ac7af6e27275bd09
+shader_windfoil_rgb	8f7b20c4b6152fe9
 layer_blur	1de55b8be9ca2f09
 backdrop_blur	d9827e07ba3302c7
 backdrop_composite	60bdaffea342da14

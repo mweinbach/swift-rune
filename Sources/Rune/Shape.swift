@@ -415,6 +415,11 @@ public struct Path: Sendable, Equatable {
 
     public init() {}
 
+    /// A path made of already-flattened `subpaths` (used by `Path.rotated`).
+    internal init(subpaths: [Subpath]) {
+        self.subpaths = subpaths
+    }
+
     public static func new() -> Path {
         Path()
     }
@@ -573,6 +578,14 @@ public struct Shape: Sendable, Equatable {
         case fillArea(area: Area, color: Color)
         case rect(rect: [Float], radii: [Float], color: Color)
         case tris(points: [Vec2], colors: [Color])
+        /// A simple polygon filled with a `ShapeGradient` (`Op::FillGradient`, `8fd139591`).
+        case fillGradient(points: [Vec2], gradient: ShapeGradient)
+        /// Compound contours filled together under `rule` with a gradient (`Op::FillCompoundGradient`).
+        case fillCompoundGradient(contours: [[Vec2]], rule: FillRule, gradient: ShapeGradient)
+        /// A pre-triangulated `Area` filled with a gradient (`Op::FillAreaGradient`).
+        case fillAreaGradient(area: Area, gradient: ShapeGradient)
+        /// A (rounded) axis-aligned rectangle filled with a gradient (`Op::RectGradient`).
+        case rectGradient(rect: [Float], radii: [Float], gradient: ShapeGradient)
     }
 
     public enum Style: Sendable, Equatable {
@@ -615,6 +628,14 @@ public struct Shape: Sendable, Equatable {
                 for c in contours { addClosedContour(c) }
             case let .fillArea(area, _):
                 for c in area.contours { addClosedContour(c) }
+            case let .fillGradient(points, _):
+                addClosedContour(points)
+            case let .fillCompoundGradient(contours, _, _):
+                for c in contours { addClosedContour(c) }
+            case let .fillAreaGradient(area, _):
+                for c in area.contours { addClosedContour(c) }
+            case let .rectGradient(r, radii, _):
+                addClosedContour(Shape.roundedRectPoints(r, radii: radii))
             case let .rect(r, _, _):
                 guard r.count >= 4 else { continue }
                 addClosedContour([
@@ -647,6 +668,8 @@ public struct Shape: Sendable, Equatable {
                 return .fill(color)
             case let .tris(_, colors):
                 return .fill(colors.first ?? .transparent)
+            case let .fillGradient(_, g), let .fillCompoundGradient(_, _, g), let .fillAreaGradient(_, g), let .rectGradient(_, _, g):
+                return .fill(g.stops.first?.color ?? .transparent)
             case let .stroke(_, _, width, cap, color):
                 return .stroke(color: color, width: width, roundCap: cap == .round)
             }
@@ -655,6 +678,20 @@ public struct Shape: Sendable, Equatable {
     }
 
     public init() {}
+
+    /// A shape holding `ops` directly (used by `Shape.rotated`).
+    internal init(ops: [Op], viewBox: Vec2?) {
+        self.ops = ops
+        self.viewBox = viewBox
+    }
+
+    /// A copy with `op` appended (shared by the gradient builders in `Core/ShapeGradient.swift`).
+    internal func appendingOp(_ op: Op) -> Shape {
+        var copy = self
+        copy.ops.append(op)
+        copy.legacyPath = nil
+        return copy
+    }
 
     public static func new() -> Shape {
         Shape()
@@ -875,7 +912,8 @@ public struct Shape: Sendable, Equatable {
             switch op {
             case let .stroke(points, closed, _, _, _):
                 return sum + (closed ? points.count : max(0, points.count - 1))
-            case .fill, .fillCompound, .fillArea, .rect, .tris:
+            case .fill, .fillCompound, .fillArea, .rect, .tris,
+                 .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
                 return sum + 1
             }
         }
@@ -981,6 +1019,26 @@ public struct Shape: Sendable, Equatable {
                 let a = fillFadeAlpha()
                 if a > 0 {
                     outOps.append(.tris(points: points, colors: colors.map { $0.scaleAlpha(a) }))
+                }
+            case let .fillGradient(points, gradient):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.fillGradient(points: points, gradient: gradient.withAlpha(a)))
+                }
+            case let .fillCompoundGradient(contours, rule, gradient):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.fillCompoundGradient(contours: contours, rule: rule, gradient: gradient.withAlpha(a)))
+                }
+            case let .fillAreaGradient(area, gradient):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.fillAreaGradient(area: area, gradient: gradient.withAlpha(a)))
+                }
+            case let .rectGradient(r, radii, gradient):
+                let a = fillFadeAlpha()
+                if a > 0 {
+                    outOps.append(.rectGradient(rect: r, radii: radii, gradient: gradient.withAlpha(a)))
                 }
             }
         }

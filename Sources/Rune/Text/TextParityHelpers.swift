@@ -835,8 +835,10 @@ extension FontSmoothing {
     /// The CoreGraphics stages glyphs rasterise with: all of them for `.on`, all but the dilation
     /// for `.off`. On macOS `.on` draws as `.off` when the user turned smoothing off
     /// (`AppleFontSmoothing` 0), as AppKit and SwiftUI then do (`#954`).
+    /// Non-`.on` modes never query `AppleFontSmoothing` (upstream e1394b86f).
     public var pipeline: ApplePipeline {
-        pipeline(smoothingAllowedByUser: AppleFontSmoothingPreference.smoothingAllowedByUser)
+        guard honoursUserSmoothing else { return pipeline(smoothingAllowedByUser: true) }
+        return pipeline(smoothingAllowedByUser: AppleFontSmoothingPreference.smoothingAllowedByUser)
     }
 
     public func support(
@@ -902,6 +904,15 @@ public struct RichLayoutOptions: Equatable, Sendable {
 
     public func directed(_ direction: TextBaseDirection) -> RichLayoutOptions {
         var c = self; c.direction = direction; return c
+    }
+
+    /// Strict logical left-to-right byte order, bypassing UAX #9 reordering and explicit bidi
+    /// controls such as U+202E (`RichLayoutOptions::byte_order`, upstream 17b7cc5ac). Off by default.
+    public var byteOrder: Bool = false
+
+    /// `RichLayoutOptions::byte_order`.
+    public func byteOrder(_ enabled: Bool) -> RichLayoutOptions {
+        var c = self; c.byteOrder = enabled; return c
     }
 }
 
@@ -990,6 +1001,7 @@ public enum TextMeasure {
         case .rtl: effectiveStyle.direction = .rtl
         case .auto: break
         }
+        if options.byteOrder { effectiveStyle = effectiveStyle.byteOrder(true) }
         return ThreadTextMeasurer.current.withSystem { system in
             let shaped = system.shape(
                 text: text,
