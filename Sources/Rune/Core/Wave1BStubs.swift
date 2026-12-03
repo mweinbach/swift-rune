@@ -1728,6 +1728,9 @@ public typealias DragOperations = DragOperation
 
 public extension DragOperation {
     /// Resolves the default OS drag operation for the current modifier keys (`DragOperations::resolve`).
+    /// With no modifier preference it falls back to Copy, then Move, then Link, then Ask
+    /// (`99f808675`: an Ask-only offer resolves to `.ask`, and a modifier never picks Ask), then
+    /// Swift's drop-target `.generic`.
     func resolve(_ mods: Mods) -> DragOperation? {
         if isEmpty { return nil }
         if mods.cmd && mods.alt && contains(.link) { return .link }
@@ -1736,6 +1739,7 @@ public extension DragOperation {
         if contains(.copy) { return .copy }
         if contains(.move) { return .move }
         if contains(.link) { return .link }
+        if contains(.ask) { return .ask }
         if contains(.generic) { return .generic }
         return nil
     }

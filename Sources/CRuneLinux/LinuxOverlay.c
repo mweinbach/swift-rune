@@ -211,7 +211,9 @@ static void unrealize(GtkGLArea *area, gpointer data) {
 }
 static guint mods(guint state) {
     return ((state & GDK_SHIFT_MASK) ? RuneLinuxShift : 0) | ((state & GDK_CONTROL_MASK) ? RuneLinuxControl : 0) |
-           ((state & GDK_MOD1_MASK) ? RuneLinuxAlt : 0) | ((state & GDK_SUPER_MASK) ? RuneLinuxSuper : 0);
+           ((state & GDK_MOD1_MASK) ? RuneLinuxAlt : 0) | ((state & GDK_SUPER_MASK) ? RuneLinuxSuper : 0) |
+           ((state & GDK_LOCK_MASK) ? RuneLinuxCapsLock : 0) |
+           (gdk_keymap_get_num_lock_state(gdk_keymap_get_for_display(gdk_display_get_default())) ? RuneLinuxNumLock : 0);
 }
 static gboolean input_event(GtkWidget *widget, GdkEvent *e, gpointer data) {
     RuneLinuxOverlay *s = data;

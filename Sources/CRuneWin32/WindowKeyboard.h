@@ -8,7 +8,10 @@ static uint32_t modifiers(void) {
     return (GetKeyState(VK_SHIFT) < 0 ? 1 : 0) | (GetKeyState(VK_CONTROL) < 0 ? 2 : 0) |
            (GetKeyState(VK_MENU) < 0 ? 4 : 0) |
            ((GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) ? 8 : 0) |
-           (GetKeyState(VK_RMENU) < 0 ? 16 : 0);
+           (GetKeyState(VK_RMENU) < 0 ? 16 : 0) |
+           /* Lock toggles (`39ebfbf6f`, winit `key_toggled`): Caps 32, Num 64, Scroll 128. */
+           ((GetKeyState(VK_CAPITAL) & 1) ? 32 : 0) | ((GetKeyState(VK_NUMLOCK) & 1) ? 64 : 0) |
+           ((GetKeyState(VK_SCROLL) & 1) ? 128 : 0);
 }
 
 // Resolve shortcut punctuation with the active layout and Shift/Caps Lock, independently

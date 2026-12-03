@@ -263,6 +263,10 @@ public enum LinuxKeyMap {
         case 0xFF63, 0xFF9E: return .insert          // XK_Insert, XK_KP_Insert
         case 0xFF61, 0xFF15: return .printScreen     // XK_Print, XK_Sys_Req
         case 0xFF14: return .scrollLock              // XK_Scroll_Lock
+        case 0xFFE5: return .capsLock                // XK_Caps_Lock (`39ebfbf6f`)
+        case 0xFF7F: return .numLock                 // XK_Num_Lock
+        case 0xFF7E: return .modeChange              // XK_Mode_switch
+        case 0xFE08: return .groupNext               // XK_ISO_Next_Group
         case 0xFF13, 0xFF6B: return .pause           // XK_Pause, XK_Break
         case 0xFF91...0xFF94:                        // XK_KP_F1..XK_KP_F4
             return .f(UInt8(symbol - 0xFF91 + 1))
@@ -302,6 +306,9 @@ enum LinuxDesktopKey {
         case 0x40000068...0x40000073: return .f(UInt8(code - 0x40000068 + 13))
         case 0x40000046: return .printScreen
         case 0x40000047: return .scrollLock
+        case 0x40000039: return .capsLock     // SDLK_CAPSLOCK (`39ebfbf6f`)
+        case 0x40000053: return .numLock      // SDLK_NUMLOCKCLEAR
+        case 0x40000101: return .modeChange   // SDLK_MODE (Mode_switch / AltGr on some layouts)
         case 0x40000048: return .pause
         case 0x40000049: return .insert
         case 0x4000004a: return .home
@@ -957,6 +964,13 @@ final class LinuxWindowSession<State> {
                         ctrl: event.modifiers & UInt32(RuneLinuxControl) != 0,
                         alt: event.modifiers & UInt32(RuneLinuxAlt) != 0,
                         logo: event.modifiers & UInt32(RuneLinuxSuper) != 0)
+        switch event.kind {
+        case RuneLinuxMotion, RuneLinuxButton, RuneLinuxWheel, RuneLinuxKey, RuneLinuxText, RuneLinuxPreedit:
+            // `SDL_GetModState` / key `mod` lock and AltGr bits (`39ebfbf6f`); wake and touch
+            // events carry no modifier state.
+            runtime.setKeyModifierState(HostKeyModifierState.linux(event.modifiers))
+        default: break
+        }
         switch event.kind {
         case RuneLinuxKey: key(event, mods: mods, at: now)
         case RuneLinuxText:

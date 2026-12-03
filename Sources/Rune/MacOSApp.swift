@@ -1847,6 +1847,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
 
     override func keyDown(with event: NSEvent) {
         displayLinkDriver.markUrgent()
+        syncKeyModifierState(event)
         let focused = window?.isKeyWindow ?? true
         let imeAllowed = runtime.hasImeTarget && !runtime.hasSecureFocus && focused
         let optionAsAlt = imeAllowed && runtime.effectiveImeOptionAsAlt
@@ -1861,6 +1862,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
     }
 
     override func keyUp(with event: NSEvent) {
+        syncKeyModifierState(event)
         if runtime.hasImeTarget && !runtime.hasSecureFocus && textInputBridge.hasMarkedText() {
             return
         }
@@ -1897,7 +1899,14 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
         renderTick()
     }
 
+    /// Caps Lock for `Tx.keyModifierState()` on every AppKit key / modifier-flags event
+    /// (`39ebfbf6f`, winit `event_mods` `CAPS_LOCK`).
+    private func syncKeyModifierState(_ event: NSEvent) {
+        runtime.setKeyModifierState(HostKeyModifierState.appKit(modifierFlags: event.modifierFlags.rawValue))
+    }
+
     private func dispatchFlagsChanged(_ event: NSEvent) {
+        syncKeyModifierState(event)
         let now = nowSeconds()
         let fnTransitions = fnKeyMonitor.take()
         if !fnTransitions.isEmpty {

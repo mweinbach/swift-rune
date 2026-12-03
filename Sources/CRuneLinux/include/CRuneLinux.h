@@ -32,7 +32,9 @@ typedef struct {
     char *text;
 } RuneLinuxEvent;
 
-enum { RuneLinuxShift = 1, RuneLinuxControl = 2, RuneLinuxAlt = 4, RuneLinuxSuper = 8, RuneLinuxAltGr = 16 };
+/* Lock bits (`39ebfbf6f`): Caps Lock, Num Lock and Scroll Lock are active (toggled on). */
+enum { RuneLinuxShift = 1, RuneLinuxControl = 2, RuneLinuxAlt = 4, RuneLinuxSuper = 8, RuneLinuxAltGr = 16,
+       RuneLinuxCapsLock = 32, RuneLinuxNumLock = 64, RuneLinuxScrollLock = 128 };
 
 RuneLinuxWindow *rune_linux_open(const char *title, RuneLinuxWindowOptions options);
 void rune_linux_set_altgr_resolver(int (*resolve)(uint32_t window_id));
