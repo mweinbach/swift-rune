@@ -84,6 +84,9 @@ public struct GalleryState: Sendable {
     /// The lazy-branches tree story's files and loaded folder ids.
     public var lazyFiles: TreeModel<FileNode<EmptyFileData>> = galleryLazyFiles()
     public var lazyLoaded: Set<String> = []
+    /// The checkbox tree story's files and checked leaf ids.
+    public var checkboxFiles: TreeModel<FileNode<EmptyFileData>> = galleryCheckboxFiles()
+    public var checkboxChecked: Set<String> = galleryCheckboxChecked()
     /// Open tree context menu: (story key, row id, anchor point).
     public var treeMenu: (which: String, id: String, press: PointerPress)? = nil
     /// Last context-menu action picked in the tree story.
@@ -242,6 +245,35 @@ public func galleryLazyFiles() -> TreeModel<FileNode<EmptyFileData>> {
     m.setExpanded("src", true)
     m.select("remote")
     return m
+}
+
+/// A file tree with tri-state checkboxes for `rune-tree--checkboxes`.
+public func galleryCheckboxFiles() -> TreeModel<FileNode<EmptyFileData>> {
+    let paths = [
+        "src/app.rs",
+        "src/tree.rs",
+        "src/theme.rs",
+        "tests/smoke.rs",
+        "tests/a11y.rs",
+        "docs/guide.md",
+        "docs/api.md",
+        "Cargo.toml",
+        "README.md",
+    ]
+    var m = FileTreeBuilder()
+        .key("checkbox-files")
+        .compactFolders(false)
+        .build(paths.map { ($0, EmptyFileData()) })
+    m.setExpanded("src", true)
+    m.setExpanded("tests", true)
+    m.select("src")
+    return m
+}
+
+/// Initial checked leaves for `rune-tree--checkboxes`: `src` is partly checked, `tests` is
+/// checked, and `docs` is unchecked.
+public func galleryCheckboxChecked() -> Set<String> {
+    ["src/app.rs", "src/theme.rs", "tests/smoke.rs", "tests/a11y.rs", "Cargo.toml"]
 }
 
 public func resolveGalleryKit(_ s: GalleryState, dark: Bool, hotTheme: JsonTheme? = nil) -> Kit {
@@ -470,6 +502,7 @@ public let galleryStories: [(id: String, render: GalleryStoryRenderer)] = [
     ("rune-tree--files", fileTreeStory),
     ("rune-tree--scroll-menu", fileTreeScrollMenu),
     ("rune-tree--lazy-branches", fileTreeLazyBranches),
+    ("rune-tree--checkboxes", fileTreeCheckboxes),
     ("rune-split-view--flat-main", splitViewFlatMain),
     ("rune-table--options", tableOptions),
     ("rune-table--wide", tableWide),
@@ -598,6 +631,10 @@ public func applyStorySetup(_ state: inout GalleryState, storyId: String) {
     if storyId == "rune-tree--lazy-branches" {
         state.lazyFiles = galleryLazyFiles()
         state.lazyLoaded.removeAll()
+    }
+    if storyId == "rune-tree--checkboxes" {
+        state.checkboxFiles = galleryCheckboxFiles()
+        state.checkboxChecked = galleryCheckboxChecked()
     }
     if storyId == "rune-focus--key-preview" {
         state.keyPreviewEdit = TextEdit("")
