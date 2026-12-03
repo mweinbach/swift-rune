@@ -1183,8 +1183,8 @@ internal extension Runtime {
         let lineRects = textSystem.selectionRects(in: shaped, utf8Range: drawnRange(range), pixelScale: pxScale)
         guard !lineRects.isEmpty else { return nil }
         let style = resolvedSelectionStyle(for: snap)
-        let picked = style?.pick(active: windowFocused)
-        let fallbackHl = windowFocused
+        let picked = style?.pick(active: caretWindowFocused)
+        let fallbackHl = caretWindowFocused
             ? (el.selectionColor ?? Tok.accent(0, dark: systemDark).alpha(0.28))
             : (el.selectionColor ?? Tok.accent(0, dark: systemDark).alpha(0.28)).scaleAlpha(0.55)
         let hlColor = (picked?.highlight ?? fallbackHl).scaleAlpha(localAlpha).simd4(srgb: srgbBlend)
