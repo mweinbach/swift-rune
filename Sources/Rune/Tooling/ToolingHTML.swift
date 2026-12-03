@@ -972,6 +972,7 @@ public enum HTMLCSSExporter {
         }
 
         var currentFill: (Color, String)? = nil
+        var gradientDefs: [String] = []
         func flushFill() {
             if let (c, d) = currentFill {
                 out += "<path fill=\"\(color(c))\" d=\"\(d)\"/>"
@@ -1023,11 +1024,69 @@ public enum HTMLCSSExporter {
                     let triPts = [pts[t * 3], pts[t * 3 + 1], pts[t * 3 + 2]]
                     out += "<polygon fill=\"\(color(c))\" points=\"\(pointsStr(triPts))\"/>"
                 }
+            case .fillGradient, .fillCompoundGradient, .fillAreaGradient, .rectGradient:
+                // Shape gradient fills export as `<defs>` gradients referenced by `url(#sgN)` (`8fd139591`).
+                flushFill()
+                out += svgGradientFill(op, defs: &gradientDefs, pointsStr: pointsStr)
             }
         }
         flushFill()
+        if !gradientDefs.isEmpty, let open = out.range(of: ">") {
+            out.insert(contentsOf: "<defs>" + gradientDefs.joined() + "</defs>", at: open.upperBound)
+        }
         out += "</svg>"
         return out
+    }
+
+    /// One gradient-filled shape op as SVG, appending its `<linearGradient>` / `<radialGradient>`
+    /// (id `sg<index>`) to `defs` (`runtime/web/export/css.rs` shape gradients).
+    private static func svgGradientFill(_ op: Shape.Op, defs: inout [String], pointsStr: ([Vec2]) -> String) -> String {
+        func gradientDef(_ g: ShapeGradient) -> String {
+            let id = "sg\(defs.count)"
+            let stops = g.stops.map { s in
+                "<stop offset=\"\(num(s.offset))\" stop-color=\"\(color(s.color))\"/>"
+            }.joined()
+            switch g.kind {
+            case let .linear(start, end):
+                defs.append("<linearGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" x1=\"\(num(start.x))\" y1=\"\(num(start.y))\" x2=\"\(num(end.x))\" y2=\"\(num(end.y))\">\(stops)</linearGradient>")
+            case let .linearAngle(angle):
+                let (dx, dy) = (sinf(angle) * 0.5, -cosf(angle) * 0.5)
+                defs.append("<linearGradient id=\"\(id)\" x1=\"\(num(0.5 - dx))\" y1=\"\(num(0.5 - dy))\" x2=\"\(num(0.5 + dx))\" y2=\"\(num(0.5 + dy))\">\(stops)</linearGradient>")
+            case let .radial(center, radius, rotation):
+                var transform = ""
+                if abs(rotation) > 1e-6 || abs(radius.x - radius.y) > 1e-6 {
+                    let deg = rotation * 180 / Float.pi
+                    let sy = radius.x > 0 ? radius.y / radius.x : 1
+                    transform = " gradientTransform=\"translate(\(num(center.x)) \(num(center.y))) rotate(\(num(deg))) scale(1 \(num(sy))) translate(\(num(-center.x)) \(num(-center.y)))\""
+                }
+                defs.append("<radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"\(num(center.x))\" cy=\"\(num(center.y))\" r=\"\(num(radius.x))\"\(transform)>\(stops)</radialGradient>")
+            }
+            return "url(#\(id))"
+        }
+        func contoursD(_ contours: [[Vec2]]) -> String {
+            contours.map { "M" + pointsStr($0).replacingOccurrences(of: " ", with: "L") + "Z" }.joined()
+        }
+        switch op {
+        case let .fillGradient(pts, g):
+            return "<path fill=\"\(gradientDef(g))\" d=\"\(contoursD([pts]))\"/>"
+        case let .fillCompoundGradient(contours, rule, g):
+            let ruleAttr = rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
+            return "<path fill=\"\(gradientDef(g))\"\(ruleAttr) d=\"\(contoursD(contours))\"/>"
+        case let .fillAreaGradient(area, g):
+            let ruleAttr = area.rule == .evenOdd ? " fill-rule=\"evenodd\"" : ""
+            return "<path fill=\"\(gradientDef(g))\"\(ruleAttr) d=\"\(contoursD(area.contours))\"/>"
+        case let .rectGradient(r, radii, g):
+            guard r.count >= 4 else { return "" }
+            let fill = gradientDef(g)
+            if Set(radii).count <= 1 {
+                let rx = radii.first ?? 0
+                let rAttr = rx > 0 ? " rx=\"\(num(rx))\"" : ""
+                return "<rect x=\"\(num(r[0]))\" y=\"\(num(r[1]))\" width=\"\(num(r[2]))\" height=\"\(num(r[3]))\"\(rAttr) fill=\"\(fill)\"/>"
+            }
+            return "<path fill=\"\(fill)\" d=\"\(contoursD([Shape.roundedRectPoints(r, radii: radii)]))\"/>"
+        default:
+            return ""
+        }
     }
 }
 
