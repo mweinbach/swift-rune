@@ -763,7 +763,9 @@ private typealias PaintHeader = (
     activeFade: SIMD4<UInt32>,
     effScale: Float,
     nodePaintHash: UInt64,
-    elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)?
+    elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)?,
+    needsFocusRing: Bool,
+    effectiveRotate: Float
 )
 
 private struct PaintContext {
@@ -983,7 +985,11 @@ extension Runtime {
             labelDrawCommit = viewCommitCount
         }
         var nextLabelDraws: [NodeId: RetainedLabelDraws] = [:]
-        if !freshRaster { nextLabelDraws.reserveCapacity(labelDraws.count) }
+        if !freshRaster {
+            swap(&nextLabelDraws, &spareLabelDraws)
+            nextLabelDraws.removeAll(keepingCapacity: true)
+            if nextLabelDraws.capacity < labelDraws.count { nextLabelDraws.reserveCapacity(labelDraws.count) }
+        }
 
         let scale = max(pixelScale, 0.5)
         let widthPx = max(1, Int((viewport.x * scale).rounded()))
@@ -1008,7 +1014,8 @@ extension Runtime {
         let hasSticky = topology.hasSticky
         let hasRaised = topology.hasRaised
         let hasAnimatedTracks = paintStore.activeLen != 0
-        let canPaintFocusRing = focusedPath != nil || cxSettings.viewDefaults.forceFocusRings
+        let forceFocusRings = cxSettings.viewDefaults.forceFocusRings
+        let canPaintFocusRing = focusedPath != nil || forceFocusRings
         let mountedCount = flatNodes.count
         let exitNodesSnapshot = topology.exits
         func renderNode(_ slot: Int) -> FlatNode { slot >= 0 ? flatNodes[slot] : exitNodesSnapshot[~slot] }
@@ -1178,7 +1185,7 @@ extension Runtime {
         let hasGroupOpacity = topology.hasGroupOpacity || hasGroupFades
         // Group opacity follows the current parent in paint order. Raised or dissolving
         // branches can draw out of order or inspect children before the first child paints.
-        let needsInteractionPrepass = (hasGroupOpacity && hasRaised) || topology.hasPressColor
+        let needsInteractionPrepass = (hasGroupOpacity && hasRaised) || (topology.hasPressColor && (canPress || hasLiveTracks))
             || !topology.dissolveIndices.isEmpty || !loopRuntime.tracks.isEmpty || !exitingIds.isEmpty
         if needsInteractionPrepass {
             var pending: [(slot: Int, scope: InteractionScope)] = []
@@ -1242,24 +1249,25 @@ extension Runtime {
         }
 
         let scaledAnimNow = cxSettings.scaledTime(at: now)
-        func hasLiveAnimatedIconOnNode(_ n: FlatNode) -> Bool {
+        func hasLiveAnimatedIconOnNode(_ n: UnsafePointer<FlatNode>, el: UnsafePointer<El<State>>) -> Bool {
             guard !reducedMotion, textSystem.hasAnimatedIcons else { return false }
-            if let (svg, _) = n.el.iconPayload {
-                let mountT = iconMountTime(node: n.nodeId, icon: svg, fallback: scaledAnimNow)
+            let nid = n.pointee.nodeId
+            if let (svg, _) = el.pointee.iconPayload {
+                let mountT = iconMountTime(node: nid, icon: svg, fallback: scaledAnimNow)
                 if textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: mountT) {
                     return true
                 }
             }
-            if let shaped = nodeTextLayouts[n.nodeId]?.box.shaped {
+            if let shaped = nodeTextLayouts[nid]?.box.shaped {
                 for chip in shaped.pillChips {
                     if let svg = chip.icon,
-                       textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: iconMountTime(node: n.nodeId, icon: svg, fallback: scaledAnimNow)) {
+                       textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: iconMountTime(node: nid, icon: svg, fallback: scaledAnimNow)) {
                         return true
                     }
                 }
                 for inline in shaped.inlineIcons {
                     if let svg = inline.icon,
-                       textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: iconMountTime(node: n.nodeId, icon: svg, fallback: scaledAnimNow)) {
+                       textSystem.iconAnimLive(svg, at: scaledAnimNow, mountTime: iconMountTime(node: nid, icon: svg, fallback: scaledAnimNow)) {
                         return true
                     }
                 }
@@ -1288,7 +1296,9 @@ extension Runtime {
                 || n.el.runtimeExtra(RenderExtrasKey.effectSpec) != nil
                 || n.el.runtimeExtra("systemMaterial") != nil
                 || n.el.backdropBlur > 0
-                || hasLiveAnimatedIconOnNode(n)
+                || withUnsafePointer(to: n) { nPtr in
+                    nPtr.pointee.element.withValuePointer { hasLiveAnimatedIconOnNode(nPtr, el: $0) }
+                }
             }
         }
 
@@ -1562,8 +1572,17 @@ extension Runtime {
         // Publish resting geometry without running the material painter for clipped boxes
         // and plain fills. Their children still paint with inherited snapping.
         let canProjectGeometry = publishHitGeometry && !hasRaised && !hasHolds && !hasPresenceFlights
-            && !hasAnimatedTracks && !canPress && !canPaintFocusRing && growthRows.isEmpty
+            && !hasAnimatedTracks && !canPress && !forceFocusRings && growthRows.isEmpty
             && activeTextFlights.isEmpty && !needsInteractionPrepass && exitingIds.isEmpty
+
+        let hasFrameGrowthSnapOffsets = !slice2State.frameGrowthSnapOffsetsY.isEmpty
+        @inline(__always)
+        func nodeGrowthSnapOffsetY(_ nodePtr: UnsafePointer<FlatNode>) -> Float {
+            let base = nodePtr.pointee.growthRowProjectionY + nodePtr.pointee.growthContentShiftY
+            return hasFrameGrowthSnapOffsets
+                ? base + (slice2State.frameGrowthSnapOffsetsY[nodePtr.pointee.nodeId] ?? 0)
+                : base
+        }
 
         // Sticky constraints use the presented bounds of scroll ancestors, before their own
         // sticky displacement. A sampled local offset does not move the constraint box.
@@ -1608,6 +1627,9 @@ extension Runtime {
                 guard rect.bottom + margin < max(0, clip.y) / scale ||
                         rect.top - margin > min(Float(heightPx), clip.w) / scale else { return false }
             }
+            if let fp = focusedPath, nodePtr.pointee.path == fp || elPtr.pointee.focusRingColor != nil {
+                return false
+            }
             guard elSliceRenderState.scaleSettles[id] == nil, !elSliceRenderState.groupFadeIds.contains(id),
                   !isActiveVirtualPath(nodePtr.pointee.path),
                   !dissolveParentIds.contains(id), !flightTargets.contains(id), !flightSources.contains(id)
@@ -1625,8 +1647,14 @@ extension Runtime {
                 childClip.fadeOrigin.x = childClip.withoutScrollOrigin.x
                 childClip.fade = packFade(width: childClip.fadeWidth, origin: childClip.fadeOrigin, clip: clip)
             }
+            let preEdges = PixelSnap.edgesPx(rect, scale: scale)
+            let preDrawClip = childClip.clipPx
+            let inPreDrawBand = !clipMisses
+                && (nodePtr.pointee.isSticky
+                    || (preEdges.w >= max(0, preDrawClip.y) - 2 && preEdges.y <= min(Float(heightPx), preDrawClip.w) + 2
+                        && preEdges.z >= max(0, preDrawClip.x) - 2 && preEdges.x <= min(Float(widthPx), preDrawClip.z) + 2))
             if !isLeaf || paintsBox {
-                guard childClip.fadeWidth == .zero, childClip.fade == .zero,
+                guard (!inPreDrawBand || (childClip.fadeWidth == .zero && childClip.fade == .zero)),
                       context.opacity == 1, snap.layer == 0, paintScene.rest(id) == nil
                 else { return false }
                 // A rectangular cut through a rounded corner requires a separate layer.
@@ -1697,7 +1725,7 @@ extension Runtime {
 
             childClip.rectPt = intersectRects(childClip.rectPt, rect)
             if !isLeaf || paintsBox {
-                snap.grow(growthSnapOffsetY(for: nodePtr.pointee))
+                snap.grow(nodeGrowthSnapOffsetY(nodePtr))
                 if nodePtr.pointee.isSticky {
                     let dySticky = stickyShift.y - context.stickyShift.y
                     snap.scroll(0, by: stickyShift.x - context.stickyShift.x)
@@ -1749,7 +1777,7 @@ extension Runtime {
 
         @inline(never)
         func paintNodeHeader(
-            _ slot: Int, _ nodePtr: UnsafePointer<FlatNode>, el: El<State>, presented: Presented?, loop: LoopSampleResult?,
+            _ slot: Int, _ nodePtr: UnsafePointer<FlatNode>, elPtr: UnsafePointer<El<State>>, effectiveRotate: Float, presented: Presented?, loop: LoopSampleResult?,
             parentClip inheritedClip: RenderClipState,
             snap: inout PixelSnap.Inherit,
             stickyShift: inout Vec2,
@@ -1765,11 +1793,11 @@ extension Runtime {
             parentInCache: Bool = false,
             parentIsRotated: Bool = false
         ) -> PaintHeader {
-            let node = nodePtr.pointee
-            let nid = node.nodeId
-            currentInheritedMark = el.elMark ?? currentInheritedMark
+            let nid = nodePtr.pointee.nodeId
+            let hasExtras = elPtr.pointee.runtimeExtraCount > 0
+            currentInheritedMark = elPtr.pointee.elMark ?? currentInheritedMark
             var parentClip = inheritedClip
-            if let edge = el.stickyConfig?.edge {
+            if let edge = elPtr.pointee.stickyConfig?.edge {
                 let slot: Int
                 switch edge {
                 case .left: slot = 0
@@ -1782,7 +1810,7 @@ extension Runtime {
             }
             let geom = paintHeaderResolveGeometryAndStyle(
                 nodePtr: nodePtr,
-                el: el,
+                el: elPtr.pointee,
                 presented: presented,
                 loop: loop,
                 parentClipRectPt: parentClip.rectPt,
@@ -1813,7 +1841,7 @@ extension Runtime {
                 nodeHoverFracById: nodeHoverFracById,
                 nodeOwnOpacityById: nodeOwnOpacityById,
                 nodePressById: nodePressById,
-                hasLiveAnimatedIcon: { hasLiveAnimatedIconOnNode(node) },
+                hasLiveAnimatedIcon: { hasLiveAnimatedIconOnNode(nodePtr, el: elPtr) },
                 anchorLookup: { key in renderNodes.first(where: { $0.key == key }) ?? flatNodes.first(where: { $0.key == key }) },
                 resolveNodeHoverFrac: { nPtr, elPtr, inertFlag in
                     resolveNodeHoverFrac(nPtr, el: elPtr, inert: inertFlag)
@@ -1864,6 +1892,14 @@ extension Runtime {
             let pressTint = geom.pressTint
             let focused = geom.focused
             let effBg = geom.effBg
+            let nodePath = nodePtr.pointee.path
+            let needsFocusRing = canPaintFocusRing && !elPtr.pointee.noFocusRing && !hasActiveTextLinks(elPtr.pointee) && (
+                forceFocusRings
+                || elPtr.pointee.focusWithinRing != nil
+                || (focused && (focusVisible || elPtr.pointee.role == .textInput))
+                || (focusedPath != nil && focusVisible && elPtr.pointee.focusRingColor != nil)
+                || (focusedPath != nil && focusVisible && elPtr.pointee._cold?.focusRingFor != nil)
+            )
 
             let myElementIndex = publishHitGeometry ? newElements.count : rasterNodeCount
             if !publishHitGeometry { rasterNodeCount += 1 }
@@ -1872,15 +1908,15 @@ extension Runtime {
             if !publishHitGeometry, !rasterTurns.isEmpty, let parentElementIndex {
                 turn = rasterTurns[parentElementIndex]
             }
-            let hasOwnTurn = abs(el.rotate) > 1e-4
+            let hasOwnTurn = abs(effectiveRotate) > 1e-4
             if hasOwnTurn {
-                let pivot = Vec2(effRect.x + effRect.width * el.origin.x, effRect.y + effRect.height * el.origin.y)
-                let localTurn = Turn.about(pivot, radians: el.rotate)
+                let pivot = Vec2(effRect.x + effRect.width * elPtr.pointee.origin.x, effRect.y + effRect.height * elPtr.pointee.origin.y)
+                let localTurn = Turn.about(pivot, radians: effectiveRotate)
                 turn = turn.map { $0.after(localTurn) } ?? localTurn
             }
             let infoRect = turn?.bbox(effRect) ?? effRect
             if !isExiting && (!exitingIds.isEmpty || infoRect != effRect) {
-                drawnOverrides[node.path] = infoRect
+                drawnOverrides[nodePath] = infoRect
             }
             var infoOpacity = effOpacity
             let infoExiting = isExiting || parentScope?.exiting == true
@@ -1891,7 +1927,7 @@ extension Runtime {
                 let localClip = parentScope?.localClip ?? parentClip.rectPt
                 let world = turn?.bbox(home) ?? home
                 let screen = intersectRects(parentScope?.outerClip ?? initialClipPt, initialClipPt)
-                let baseOpacity = (parentScope?.opacity ?? parentOpacity) * (liveOpacity ?? presented?.opacity ?? el.opacity)
+                let baseOpacity = (parentScope?.opacity ?? parentOpacity) * (liveOpacity ?? presented?.opacity ?? elPtr.pointee.opacity)
                 loopVisible = baseOpacity >= 1.0 / 255.0 && localClip.width > 0 && localClip.height > 0 &&
                     home.right > localClip.left - margin && home.left < localClip.right + margin &&
                     home.bottom > localClip.top - margin && home.top < localClip.bottom + margin &&
@@ -1899,20 +1935,20 @@ extension Runtime {
                     world.bottom > screen.top - margin && world.top < screen.bottom + margin
                 if loopVisible { schedulePaintedLoop(track, id: nid) }
             }
-            let shadows = resolvedShadows(for: nid, authored: el.shadows)
-            let editLens = el.hasEditLens ? el.handlers.editLens : nil
+            let shadows = resolvedShadows(for: nid, authored: elPtr.pointee.shadows)
+            let editLens = elPtr.pointee.hasEditLens ? elPtr.pointee.handlers.editLens : nil
             let edit = isExiting ? nil : editLens?.get(state)
             let moving = presented?.isMoving == true
-            let growing = !movingGrowthPaths.isEmpty && movingGrowthPaths.contains(node.path)
+            let growing = !movingGrowthPaths.isEmpty && movingGrowthPaths.contains(nodePath)
             let flightTarget = !flightTargets.isEmpty && flightTargets.contains(nid)
             let inFlight = flightTarget || (!flightSources.isEmpty && flightSources.contains(nid))
-            let effectSpec = el.runtimeExtra(RenderExtrasKey.effectSpec) as? RenderEffectSpec
+            let effectSpec = hasExtras ? (elPtr.pointee.runtimeExtra(RenderExtrasKey.effectSpec) as? RenderEffectSpec) : nil
             if publishHitGeometry {
                 let carried = paintCarriedScroll(nodePtr)
                 let hitOut = paintHeaderPublishHitAndElement(
                     slot: slot,
                     nodePtr: nodePtr,
-                    el: el,
+                    el: elPtr.pointee,
                     presented: presented,
                     nid: nid,
                     myElementIndex: myElementIndex,
@@ -1968,7 +2004,7 @@ extension Runtime {
             }
             if moving { hasInheritedFlags = true }
 
-            let isDissolveScope = dissolveParentIds.contains(nid)
+            let isDissolveScope = hasDissolve && dissolveParentIds.contains(nid)
             // A retained table cell can be mounted far beyond its scroll viewport. Keep its
             // geometry and inspection records, but do not resolve glyphs or emit draws below a
             // clip which cannot cover a framebuffer pixel. Layers may render beyond the window.
@@ -1977,12 +2013,12 @@ extension Runtime {
                 || (parentClip.viewportApplies && (clip.z < -1 || clip.w < -1
                     || clip.x > Float(widthPx) + 1 || clip.y > Float(heightPx) + 1))
             let canCullToViewport = parentClip.viewportApplies && !parentInCache && !parentIsRotated
-                && el.rotate == 0 && effBlur == 0 && !el.isolatedLayer && effectSpec == nil
+                && effectiveRotate == 0 && effBlur == 0 && !elPtr.pointee.isolatedLayer && effectSpec == nil
             // Ordinary box ink and icons can reject distant overscan before
             // snapping, resolving materials, or touching an atlas. Keep geometry above.
-            let isLeaf = topology.children(of: node).isEmpty
+            let isLeaf = topology.children(at: slot).isEmpty
             let (clippedBox, clippedSingleLine) = paintHeaderCheckCull(
-                el: el,
+                el: elPtr.pointee,
                 clip: clip,
                 clipMisses: clipMisses,
                 canCullToViewport: canCullToViewport,
@@ -1994,17 +2030,17 @@ extension Runtime {
                 focused: focused
             )
             if clipMisses || clippedSingleLine || clippedBox, isLeaf, !parentInCache, !parentIsRotated,
-               el.surfacePayload == nil, el.pixelsPayload == nil, el.role != .textInput,
-               editLens == nil, !hasActiveTextLinks(el), !el.isSecure,
-               el.runtimeExtra(RenderExtrasKey.cacheEnabled) == nil, activeTextFlights.isEmpty {
+               elPtr.pointee.surfacePayload == nil, elPtr.pointee.pixelsPayload == nil, elPtr.pointee.role != .textInput,
+               editLens == nil, !hasActiveTextLinks(elPtr.pointee), !elPtr.pointee.isSecure,
+               (!hasExtras || elPtr.pointee.runtimeExtra(RenderExtrasKey.cacheEnabled) == nil), activeTextFlights.isEmpty {
                 snap = rootSnap
-                return (false, subtreeDynamic, effOpacity, effBlur, .zero, .zero, effInert, parentClip, nextChildTransform, isDissolveScope, false, [], false, myElementIndex, 0, 0, 0, 0, nodeScaleMotion, NO_CLIP, .zero, sc.x * scale, 0, nil)
+                return (false, subtreeDynamic, effOpacity, effBlur, .zero, .zero, effInert, parentClip, nextChildTransform, isDissolveScope, false, [], false, myElementIndex, 0, 0, 0, 0, nodeScaleMotion, NO_CLIP, .zero, sc.x * scale, 0, nil, false, effectiveRotate)
             }
             if effOpacity <= 0.001 && (!isExiting || parentOpacity == 0) {
                 if publishHitGeometry && !isLeaf {
-                    let clip = el.runtimeExtra(RenderExtrasKey.clipSpec) as? RenderClipSpec
-                    if el.layout.clipOverflow || el.clipRadius != nil || el.clipCorners != nil
-                        || el.clipFade != nil || clip != nil {
+                    let clip = hasExtras ? (elPtr.pointee.runtimeExtra(RenderExtrasKey.clipSpec) as? RenderClipSpec) : nil
+                    if elPtr.pointee.layout.clipOverflow || elPtr.pointee.clipRadius != nil || elPtr.pointee.clipCorners != nil
+                        || elPtr.pointee.clipFade != nil || clip != nil {
                         parentClip.rectPt = visibleClipPt
                         hitScopesByDepth[hitDepth].localClip = hitScopesByDepth[hitDepth].localClip.map {
                             intersectRects($0, effRect)
@@ -2012,7 +2048,7 @@ extension Runtime {
                     }
                 }
                 snap = rootSnap
-                return (false, subtreeDynamic, effOpacity, effBlur, .zero, .zero, effInert, parentClip, nextChildTransform, isDissolveScope, false, [], false, myElementIndex, 0, 0, 0, 0, nodeScaleMotion, NO_CLIP, .zero, sc.x * scale, 0, nil)
+                return (false, subtreeDynamic, effOpacity, effBlur, .zero, .zero, effInert, parentClip, nextChildTransform, isDissolveScope, false, [], false, myElementIndex, 0, 0, 0, 0, nodeScaleMotion, NO_CLIP, .zero, sc.x * scale, 0, nil, false, effectiveRotate)
             }
 
             let exactEdgesPx = snapDisabled
@@ -2021,20 +2057,20 @@ extension Runtime {
             let rawEdgesPx = snapDisabled
                 ? PixelSnap.unquantizedEdgesPx(shifted, scale: scale)
                 : PixelSnap.edgesPx(shifted, scale: scale)
-            if el.anchor == nil || node.isSticky {
+            if elPtr.pointee.anchor == nil || nodePtr.pointee.isSticky {
                 let dySticky = stickyShift.y - parentShift.y
                 inheritedSnap.scroll(0, by: stickyShift.x - parentShift.x)
                 inheritedSnap.scroll(1, by: dySticky)
                 if dySticky != 0 { inheritedSnap.snapPhasePx = 0 }
             }
             let rigidPx = inheritedSnap.rigidPixels(scale: scale)
-            let canSnap = !snapDisabled && abs(el.rotate) < 1e-6
+            let canSnap = !snapDisabled && abs(effectiveRotate) < 1e-6
             let unscaled = abs(sc.x - 1) <= 1e-5 && abs(sc.y - 1) <= 1e-5 && anchor == anchorTo
-            let opensLayer = hasOwnScale || (el.anchor != nil && !unscaled)
+            let opensLayer = hasOwnScale || (elPtr.pointee.anchor != nil && !unscaled)
             let snapLayer = canSnap && opensLayer
-                ? pixelSnapGlides.layer(id: nid, r: exactEdgesPx, unscaled: rawEdgesPx, rigid: rigidPx, cached: parentInCache || el.isolatedLayer)
+                ? pixelSnapGlides.layer(id: nid, r: exactEdgesPx, unscaled: rawEdgesPx, rigid: rigidPx, cached: parentInCache || elPtr.pointee.isolatedLayer)
                 : inheritedSnap.layer
-            let steps = inheritedSnap.steps || el.motionSnapsEnabled
+            let steps = inheritedSnap.steps || elPtr.pointee.motionSnapsEnabled
             let rest = canSnap && !steps ? paintScene.rest(nid) : nil
             let boxGliding = canSnap && (rest != nil || !unscaled)
             let paintedEdges: SIMD4<Float>
@@ -2044,30 +2080,30 @@ extension Runtime {
             } else if rest == nil && unscaled {
                 (paintedEdges, snapParent) = pixelSnapGlides.atRest(id: nid, r: exactEdgesPx, rigid: rigidPx, parent: inheritedSnap.parent)
             } else {
-                let growthRow = !growthRows.isEmpty && (growthRows["growth:\(node.path)"] != nil || growthRows["fold:\(node.path)"] != nil)
-                let motion = PixelSnap.motion(rect: shifted, rest: rest, scale: scale, anchored: el.anchor != nil, growthRow: growthRow)
+                let growthRow = !growthRows.isEmpty && (growthRows["growth:\(nodePath)"] != nil || growthRows["fold:\(nodePath)"] != nil)
+                let motion = PixelSnap.motion(rect: shifted, rest: rest, scale: scale, anchored: elPtr.pointee.anchor != nil, growthRow: growthRow)
                 (paintedEdges, snapParent) = pixelSnapGlides.snapped(
                     id: nid, motion: motion, r: exactEdgesPx, unscaled: rawEdgesPx,
                     rigid: rigidPx, layer: snapLayer, scale: sc.x, parent: inheritedSnap.parent
                 )
             }
-            let textShifted = inheritedSnap.shifted || el.offset != .zero
+            let textShifted = inheritedSnap.shifted || elPtr.pointee.offset != .zero
             if !isLeaf {
                 snap = inheritedSnap
                 snap.shifted = textShifted
                 snap.off = !canSnap
                 snap.steps = steps
                 snap.layer = snapLayer
-                if let origin = el.paintContain {
+                if let origin = elPtr.pointee.paintContain {
                     snap.containAt(SIMD2<Float>(origin.x, origin.y))
                 }
-                snap.scroll(1, by: node.virtualWindowSnapOriginY)
-                snap.scroll(0, by: -node.scrollShift.x)
-                snap.scroll(1, by: -(node.scrollShift.y + extraScrollY))
-                if el.layout.scrollAxes.contains(.vertical) {
-                    snap.snapPhasePx += advanceSnapPhase(for: node, drawnY: node.scrollShift.y + extraScrollY, scale: scale)
+                snap.scroll(1, by: nodePtr.pointee.virtualWindowSnapOriginY)
+                snap.scroll(0, by: -nodePtr.pointee.scrollShift.x)
+                snap.scroll(1, by: -(nodePtr.pointee.scrollShift.y + extraScrollY))
+                if elPtr.pointee.layout.scrollAxes.contains(.vertical) {
+                    snap.snapPhasePx += advanceSnapPhase(for: nodePtr.pointee, drawnY: nodePtr.pointee.scrollShift.y + extraScrollY, scale: scale)
                 }
-                snap.parent = snap.rigid == inheritedSnap.rigid && PixelSnap.frames(el, effectiveFill: effBg, effectiveBorder: presentedBorder)
+                snap.parent = snap.rigid == inheritedSnap.rigid && PixelSnap.frames(elPtr.pointee, effectiveFill: effBg, effectiveBorder: presentedBorder)
                     ? snapParent : nil
             }
             var finalPaintedEdges = paintedEdges
@@ -2083,15 +2119,15 @@ extension Runtime {
             // box is outside the draw clip. Composited scopes use the full layer setup.
             if clippedBox, !isLeaf, !hasRaised, !isExiting, !isDissolveScope, !parentIsDissolve,
                ownOpacity == 1, parentClip.roundedMask == nil, parentClip.fadeWidth == .zero, parentClip.fade == .zero,
-               growthRows.isEmpty, el.layout.scrollAxes.isEmpty, !el.layout.clipOverflow || radiiPt == .zero,
-               el.clipRadius == nil, el.clipCorners == nil, el.clipFade == nil, el.gradient == nil,
-               el.borderWidth == 0, el.borderSides == nil,
-               el.iconPayload == nil, el.imagePayload == nil, el.surfacePayload == nil, el.pixelsPayload == nil,
-               el.liveText == nil, editLens == nil, loop == nil,
+               growthRows.isEmpty, elPtr.pointee.layout.scrollAxes.isEmpty, !elPtr.pointee.layout.clipOverflow || radiiPt == .zero,
+               elPtr.pointee.clipRadius == nil, elPtr.pointee.clipCorners == nil, elPtr.pointee.clipFade == nil, elPtr.pointee.gradient == nil,
+               elPtr.pointee.borderWidth == 0, elPtr.pointee.borderSides == nil,
+               elPtr.pointee.iconPayload == nil, elPtr.pointee.imagePayload == nil, elPtr.pointee.surfacePayload == nil, elPtr.pointee.pixelsPayload == nil,
+               elPtr.pointee.liveText == nil, editLens == nil, loop == nil,
                paintedEdges.w < max(0, clip.y) - 2 || paintedEdges.y > min(Float(heightPx), clip.w) + 2 {
                 var nextClip = parentClip
                 nextClip.rectPt = visibleClipPt
-                if el.layout.clipOverflow {
+                if elPtr.pointee.layout.clipOverflow {
                     nextClip.clipPx = intersectClipRects(nextClip.clipPx, SIMD4(rectPx.x, rectPx.y, rectPx.x + rectPx.z, rectPx.y + rectPx.w))
                     if publishHitGeometry {
                         hitScopesByDepth[hitDepth].localClip = hitScopesByDepth[hitDepth].localClip.map {
@@ -2101,13 +2137,13 @@ extension Runtime {
                 }
                 return (true, subtreeDynamic, effOpacity, 0, rectPx, radiiPx, effInert, nextClip,
                         nextChildTransform, false, false, [], false, myElementIndex, 0, 0, 0, 0,
-                        nodeScaleMotion, nextClip.clipPx, .zero, sc.x * scale, 0, nil)
+                        nodeScaleMotion, nextClip.clipPx, .zero, sc.x * scale, 0, nil, needsFocusRing, effectiveRotate)
             }
             let boundsClipPx = SIMD4<Float>(rectPx.x, rectPx.y, rectPx.x + rectPx.z, rectPx.y + rectPx.w)
             let hasChildren = hasRaised ? topology.children(at: slot).contains { !renderNode($0).el.isRaised } : !isLeaf
             let cacheAndFade = paintHeaderResolveCacheAndFade(
-                el: el,
-                node: node,
+                el: elPtr.pointee,
+                node: nodePtr.pointee,
                 nid: nid,
                 hasChildren: hasChildren,
                 editLensNil: editLens == nil,
@@ -2131,8 +2167,8 @@ extension Runtime {
                 commitGen: commitGen,
                 displayGeometryHash: displayCtx.geometryHash,
                 now: now,
-                hasDynamicInSubtree: { hasDynamicInSubtree(node) },
-                hasLiveTextInSubtree: { hasLiveTextInSubtree(node) }
+                hasDynamicInSubtree: { hasDynamicInSubtree(nodePtr.pointee) },
+                hasLiveTextInSubtree: { hasLiveTextInSubtree(nodePtr.pointee) }
             )
             let clipSpec = cacheAndFade.clipSpec
             let linearGradSpec = cacheAndFade.linearGradSpec
@@ -2150,12 +2186,12 @@ extension Runtime {
             let nodePaintHash = cacheAndFade.nodePaintHash
             let elideCache = cacheAndFade.elideCache
 
-            let rectClip = (ownRound == nil && (el.layout.clipOverflow || (clipSpec?.clipRect ?? false) || clipFadeLTRB != nil || clipSpec?.fadeLinear != nil))
+            let rectClip = (ownRound == nil && (elPtr.pointee.layout.clipOverflow || (clipSpec?.clipRect ?? false) || clipFadeLTRB != nil || clipSpec?.fadeLinear != nil))
                 ? intersectClipRects(parentClip.clipPx, boundsClipPx)
                 : parentClip.clipPx
             var mergedFadeWidth = parentClip.fadeWidth
             var mergedFadeOrigin = parentClip.fadeOrigin
-            let hasClipScope = el.layout.clipOverflow || (clipSpec?.clipRect ?? false) || ownRound != nil || clipFadeLTRB != nil || clipSpec?.fadeLinear != nil
+            let hasClipScope = elPtr.pointee.layout.clipOverflow || (clipSpec?.clipRect ?? false) || ownRound != nil || clipFadeLTRB != nil || clipSpec?.fadeLinear != nil
             if publishHitGeometry && hasClipScope {
                 hitScopesByDepth[hitDepth].localClip = hitScopesByDepth[hitDepth].localClip.map {
                     intersectRects($0, effRect)
@@ -2170,8 +2206,8 @@ extension Runtime {
             let imageFixupStartIdx = imageFixups.count
             let markStartIdx = marks.count
             let layerSetup = paintHeaderSetupLayersAndClips(
-                el: el,
-                node: node,
+                el: elPtr.pointee,
+                node: nodePtr.pointee,
                 nid: nid,
                 myElementIndex: myElementIndex,
                 parentClip: parentClip,
@@ -2239,8 +2275,8 @@ extension Runtime {
 
             // 2-6. System material, outer drop shadows, background fill, gradients, borders, inset shadows, effect slot
             paintHeaderBoxDecorationsAndEffect(
-                el: el,
-                node: node,
+                el: elPtr.pointee,
+                node: nodePtr.pointee,
                 nid: nid,
                 myElementIndex: myElementIndex,
                 effRect: effRect,
@@ -2299,9 +2335,9 @@ extension Runtime {
             )
 
             // 8. Image (`RGBA8Atlas` / `Pixels` + optional `SurfaceFit`, `pixelsTint`, `imageFilter`, `pixelsWrap`)
-            if el.imagePayload != nil || el.pixelsPayload != nil {
+            if elPtr.pointee.imagePayload != nil || elPtr.pointee.pixelsPayload != nil {
                 paintHeaderImageAndPixels(
-                    el: el,
+                    el: elPtr.pointee,
                     rectPx: rectPx,
                     radiiPx: radiiPx,
                     activeClip: activeClip,
@@ -2550,19 +2586,19 @@ extension Runtime {
                 }
             }
 
-            if !el.shapes.isEmpty || el._cold?.shapeBuilder != nil {
+            if !elPtr.pointee.shapes.isEmpty || elPtr.pointee._cold?.shapeBuilder != nil {
                 let drawFrac = (presented?.draw ?? 1.0).clamped(to: 0...1)
-                for shape in el.shapes { paintShape(shape, drawFrac: drawFrac) }
-                if let builder = el._cold?.shapeBuilder {
+                for shape in elPtr.pointee.shapes { paintShape(shape, drawFrac: drawFrac) }
+                if let builder = elPtr.pointee._cold?.shapeBuilder {
                     paintShape(builder(Vec2(effRect.width, effRect.height), scale), drawFrac: drawFrac)
                 }
             }
 
             // 10. Icon (`SVGIcon`) & TerminalGrid
-            if el.iconPayload != nil || el.terminalGridPayload != nil {
+            if elPtr.pointee.iconPayload != nil || elPtr.pointee.terminalGridPayload != nil {
                 paintHeaderIconAndTerminalGrid(
-                    el: el,
-                    node: node,
+                    el: elPtr.pointee,
+                    node: nodePtr.pointee,
                     nid: nid,
                     myElementIndex: myElementIndex,
                     effRect: effRect,
@@ -2590,7 +2626,7 @@ extension Runtime {
                     publishHitGeometry: publishHitGeometry,
                     loopVisible: loopVisible,
                     loopRotation: loop?.rotation,
-                    lcdAvailable: el.terminalGridPayload != nil ? supportsLCDMasks() : false,
+                    lcdAvailable: elPtr.pointee.terminalGridPayload != nil ? supportsLCDMasks() : false,
                     now: now,
                     paintStore: paintStore,
                     motionRasterActive: motionRasterGlyphs != nil,
@@ -2604,32 +2640,32 @@ extension Runtime {
             }
 
             // 11. Text (`editLens` textInput / `plainText` / `richSpans` / `advanceIn`)
-            let isTextFlightTarget = activeTextFlights.contains { $0.targetNodeId == nid }
+            let isTextFlightTarget = !activeTextFlights.isEmpty && activeTextFlights.contains { $0.targetNodeId == nid }
             func rasterWindow(clip: SIMD4<Float>, originY: Float) -> TextRasterWindow? {
                 let margin = effBlur * scale * 3 + (effectSpec?.bleed ?? 0) * max(sc.x, sc.y) * scale + 2
                 return TextRasterWindow.paint(top: clip.y, bottom: clip.w, viewport: viewport.y * scale,
                                               origin: originY, scale: sc.y * scale, margin: margin,
-                                              transformed: parentIsRotated || abs(el.rotate) > 1e-4 ||
+                                              transformed: parentIsRotated || abs(effectiveRotate) > 1e-4 ||
                                                 parentInCache || cacheEligible || isTextFlightTarget)
             }
             @inline(never)
             func paintField(_ value: TextEdit) {
                 var edit = value
-                if el.isSecure {
+                if elPtr.pointee.isSecure {
                     edit.isSecure = true
-                    if let revealed = el.revealedOverride { edit.isRevealed = revealed }
+                    if let revealed = elPtr.pointee.revealedOverride { edit.isRevealed = revealed }
                 }
-                let textTop = effRect.y + el.layout.padding.top * sc.y
-                let innerW = max(0, (effRect.width - (el.layout.padding.left + el.layout.padding.right) * sc.x) / max(1e-4, sc.x))
+                let textTop = effRect.y + elPtr.pointee.layout.padding.top * sc.y
+                let innerW = max(0, (effRect.width - (elPtr.pointee.layout.padding.left + elPtr.pointee.layout.padding.right) * sc.x) / max(1e-4, sc.x))
                 let resolvedInput = ElDisplayResolver.resolveInput(
-                    el: el,
+                    el: elPtr.pointee,
                     edit: edit,
                     innerWidth: innerW,
                     pxScale: rasterScale * scale
                 )
-                let defaultTextColor = liveTextColor ?? el.textColor ?? defaultForeground
+                let defaultTextColor = liveTextColor ?? elPtr.pointee.textColor ?? defaultForeground
                 let textCol = resolvedInput.showingPlaceholder
-                    ? el.fieldPlaceholderColor(foreground: defaultForeground)
+                    ? elPtr.pointee.fieldPlaceholderColor(foreground: defaultForeground)
                     : defaultTextColor
                 let inputClipEdges = intersectClipRects(activeClip, boundsClipPx)
                 let inputWindow = rasterWindow(clip: inputClipEdges, originY: textTop * scale)
@@ -2638,18 +2674,18 @@ extension Runtime {
                     style: resolvedInput.style, maxWidth: resolvedInput.maxWidthForShape,
                     pixelScale: rasterScale * scale, emitGlyphs: !resolvedInput.renderedString.isEmpty,
                     keep: resolvedInput.isSecure ? .secret : .cached,
-                    request: Self.paragraphRequest(field: nid, el: el, edit: edit, resolved: resolvedInput),
+                    request: Self.paragraphRequest(field: nid, el: elPtr.pointee, edit: edit, resolved: resolvedInput),
                     rasterWindow: inputWindow
                 )
                 let inputBox = prepareVisibleParagraphs(in: layout, field: nid, window: inputWindow)
-                let fieldStyleMode = el.textStyle.fontSmoothing == .systemDefault ? textSystem.smoothing : el.textStyle.fontSmoothing
-                let (outlineMode, lcdLayout, lcdFilter, lcdMask) = directOutlineMode(el.textStyle.fontSmoothing, node: nid, moving: nodeScaleMotion != .still)
+                let fieldStyleMode = elPtr.pointee.textStyle.fontSmoothing == .systemDefault ? textSystem.smoothing : elPtr.pointee.textStyle.fontSmoothing
+                let (outlineMode, lcdLayout, lcdFilter, lcdMask) = directOutlineMode(elPtr.pointee.textStyle.fontSmoothing, node: nid, moving: nodeScaleMotion != .still)
                 let shaped = inputBox.shaped
                 let scrollX = computeSingleLineScroll(
-                    path: node.path, edit: edit, shaped: shaped, isFocused: focused,
+                    path: nodePath, edit: edit, shaped: shaped, isFocused: focused,
                     showingPlaceholder: resolvedInput.showingPlaceholder, innerWidthPt: innerW, pixelScale: inputBox.pixelScale
                 )
-                let textLeft = effRect.x + (el.layout.padding.left - scrollX) * sc.x
+                let textLeft = effRect.x + (elPtr.pointee.layout.padding.left - scrollX) * sc.x
                 let forceScaled = nodeScaleMotion != .still
                     || abs(sc.x - rasterScale) > 1e-4
                     || abs(sc.y - rasterScale) > 1e-4
@@ -2657,7 +2693,7 @@ extension Runtime {
                     RichTextFieldRender.emitBlockDecorations(
                         blocks: resolvedInput.blocks, softBreaks: edit.softBreaks,
                         richStyle: resolvedInput.richStyle, displayText: resolvedInput.showingPlaceholder ? "" : resolvedInput.renderedString, shaped: shaped,
-                        textSystem: textSystem, font: resolvedInput.showingPlaceholder ? el.textStyle : resolvedInput.style, textColor: defaultTextColor,
+                        textSystem: textSystem, font: resolvedInput.showingPlaceholder ? elPtr.pointee.textStyle : resolvedInput.style, textColor: defaultTextColor,
                         innerW: innerW * sc.x, textOriginX: textLeft, textOriginY: textTop,
                         scaleVec: sc, pxScale: scale, shapingScale: rasterScale * scale,
                         rect: { rect, radius, color in
@@ -2681,16 +2717,16 @@ extension Runtime {
                     sc: sc,
                     rasterScale: rasterScale,
                     localOpacity: localOpacity,
-                    spanRadius: el.elSpanRadius,
+                    spanRadius: elPtr.pointee.elSpanRadius,
                     defaultTextColor: defaultTextColor,
                     clipEdges: inputClipEdges,
                     fade: activeFade,
-                    rotated: parentIsRotated || abs(el.rotate) > 1e-4,
-                    restingImage: !inheritedSnap.off && nodeScaleMotion == .still && !boxGliding && unscaled && !(parentIsRotated || abs(el.rotate) > 1e-4)
+                    rotated: parentIsRotated || abs(effectiveRotate) > 1e-4,
+                    restingImage: !inheritedSnap.off && nodeScaleMotion == .still && !boxGliding && unscaled && !(parentIsRotated || abs(effectiveRotate) > 1e-4)
                 )
                 if focused && edit.hasSelection && edit.preedit == nil && !resolvedInput.showingPlaceholder {
                     let displayRange = resolvedInput.selectionRange(for: edit)
-                    let color = el.fieldSelectionColor(foreground: defaultForeground, active: windowFocused)
+                    let color = elPtr.pointee.fieldSelectionColor(foreground: defaultForeground, active: windowFocused)
                     let fill = premulSIMD4(color, opacity: localOpacity, srgb: srgbBlend)
                     for box in textSystem.selectionRects(in: shaped, utf8Range: displayRange, pixelScale: inputBox.pixelScale) {
                         let rect = TextBoxGeometry.pixelRect(origin: SIMD2(textLeft, textTop),
@@ -2701,16 +2737,16 @@ extension Runtime {
                         marks.append(0)
                     }
                 }
-                let departing = (el.spellcheck || resolvedInput.showingPlaceholder) && activeTextFlights.contains {
-                    FlightSelector.selects($0.state.sourceKey, path: node.path, key: node.key)
+                let departing = (elPtr.pointee.spellcheck || resolvedInput.showingPlaceholder) && activeTextFlights.contains {
+                    FlightSelector.selects($0.state.sourceKey, path: nodePath, key: nodePtr.pointee.key)
                         && $0.state.alphas(target: $0.state.destination, now: now, reducedMotion: reducedMotion).source > 0
                 }
-                if el.spellcheck && !resolvedInput.isSecure && !isExiting && !departing {
+                if elPtr.pointee.spellcheck && !resolvedInput.isSecure && !isExiting && !departing {
                     let color = premulSIMD4(FieldSpelling.color, opacity: localOpacity, srgb: srgbBlend)
-                    fieldSpelling.paint(edit: edit, focusedPath: focused ? node.path : nil,
+                    fieldSpelling.paint(edit: edit, focusedPath: focused ? nodePath : nil,
                         now: currentTime, box: inputBox, system: textSystem,
                         origin: Vec2(textLeft, textTop), scale: sc, pixels: scale,
-                        clip: inputClipEdges, rotated: parentIsRotated || abs(el.rotate) > 1e-4) { marker, radius in
+                        clip: inputClipEdges, rotated: parentIsRotated || abs(effectiveRotate) > 1e-4) { marker, radius in
                             instances.append(RenderInstance(rect: marker, radii: SIMD4(repeating: radius), fill: color,
                                 border: .zero, params: SIMD4(0, KIND_RECT, 0, 1), uv: .zero, clip: inputClipEdges, fade: activeFade))
                             marks.append(0)
@@ -2718,7 +2754,7 @@ extension Runtime {
                 } else if focused {
                     fieldSpelling.watch = nil
                 }
-                let fieldMarks = resolvedInput.showingPlaceholder || resolvedInput.isSecure ? [] : el.textHighlights ?? []
+                let fieldMarks = resolvedInput.showingPlaceholder || resolvedInput.isSecure ? [] : elPtr.pointee.textHighlights ?? []
                 for quad in TextHighlightPainter.fieldQuads(
                     marks: fieldMarks, box: inputBox, system: textSystem,
                     origin: Vec2(textLeft, textTop), transform: sc, pixelScale: scale
@@ -2738,7 +2774,7 @@ extension Runtime {
                 } else if let paragraphs = inputBox.paragraphs {
                     let top = (inputClipEdges.y / scale - textTop) * paragraphs.scale / max(sc.y, 1e-4)
                     let bottom = (inputClipEdges.w / scale - textTop) * paragraphs.scale / max(sc.y, 1e-4)
-                    let allRows = parentIsRotated || abs(el.rotate) > 1e-4
+                    let allRows = parentIsRotated || abs(effectiveRotate) > 1e-4
                     let rows = allRows ? (-Float.infinity, Float.infinity) : (top, bottom)
                     if paragraphs.waiting { textRows[nid] = rows }
                     inputGlyphs = paragraphs.glyphs(top: rows.0, bottom: rows.1, using: textSystem, inks: inputBox.spanInks)
@@ -2752,7 +2788,7 @@ extension Runtime {
                     let gy = (textTop + gq.rect.y * sc.y) * scale
                     let gw = max(1.0, gq.rect.z * sc.x * scale)
                     let gh = max(1.0, gq.rect.w * sc.y * scale)
-                    if !parentIsRotated, abs(el.rotate) <= 1e-4, gx + gw < inputClipEdges.x || gx > inputClipEdges.z { continue }
+                    if !parentIsRotated, abs(effectiveRotate) <= 1e-4, gx + gw < inputClipEdges.x || gx > inputClipEdges.z { continue }
                     let ink = fieldMarks.last { $0.fg != nil && $0.byteRange.contains(gq.utf8Offset) }?.fg ?? gq.color ?? textCol
                     let gcol = premulSIMD4(ink, opacity: localOpacity, srgb: srgbBlend)
                     appendTextGlyph(gq, rect: SIMD4(gx, gy, gw, gh), ink: gcol,
@@ -2804,7 +2840,7 @@ extension Runtime {
                     if publishHitGeometry, let report = newCaptured[myElementIndex] {
                         report.info.caret = [x, y, width, height]
                     }
-                    if publishHitGeometry && !el.isSecure && !isExiting {
+                    if publishHitGeometry && !elPtr.pointee.isSecure && !isExiting {
                         imeArea = customImeArea ?? [x, y, max(2.0, width), height]
                     }
                     let caretRectPx = SIMD4(x * scale, y * scale, max(2, width * scale), height * scale)
@@ -2815,9 +2851,9 @@ extension Runtime {
                         && caretRectPx.y < inputClipEdges.w
                     if windowFocused && caretInClip {
                         let fp = CaretFingerprint.forInput(node: nid, edit: edit)
-                        let allowBlink = el.caretBlinkEnabled && !edit.hasSelection && edit.preedit == nil
+                        let allowBlink = elPtr.pointee.caretBlinkEnabled && !edit.hasSelection && edit.preedit == nil
                         if !publishHitGeometry || caretBlinkVisible(target: fp, allowBlink: allowBlink) {
-                            let color = el.fieldCaretColor(foreground: defaultForeground)
+                            let color = elPtr.pointee.fieldCaretColor(foreground: defaultForeground)
                             instances.append(RenderInstance(
                                 rect: caretRectPx,
                                 radii: SIMD4(repeating: scale), fill: premulSIMD4(color, opacity: localOpacity, srgb: srgbBlend),
@@ -2831,9 +2867,9 @@ extension Runtime {
             @inline(never)
             func paintLabel() {
                 let resolvedText = ElDisplayResolver.resolveText(
-                    el: el,
-                    rawText: el.plainText,
-                    isSecure: el.isSecure
+                    el: elPtr.pointee,
+                    rawText: elPtr.pointee.plainText,
+                    isSecure: elPtr.pointee.isSecure
                 )
                 let (outlineMode, lcdLayout, lcdFilter, lcdMask) = directOutlineMode(resolvedText.style.fontSmoothing, node: nid, moving: nodeScaleMotion != .still)
                 let raster = isTextFlightTarget ? nil : labelRasters.raster(scale: rasterScale, still: nodeScaleMotion == .still)
@@ -2845,30 +2881,31 @@ extension Runtime {
                 let exactOffset = restsExact ? TextBoxGeometry.leafExactOff(
                     rest: snapParent, rigid: inheritedSnap.steady * scale, containPx: inheritedSnap.contain * scale, shifted: textShifted
                 ) : .zero
-                let boxLeft = (paintedEdges.x + exactOffset.x) / scale + el.layout.padding.left * sc.x
-                let textTop = (paintedEdges.y + exactOffset.y) / scale + el.layout.padding.top * sc.y
-                let drawnInnerW = max(0, rectPx.z / scale - (el.layout.padding.left + el.layout.padding.right) * sc.x)
-                let drawnInnerH = max(0, rectPx.w / scale - (el.layout.padding.top + el.layout.padding.bottom) * sc.y)
-                let layoutInnerW = max(0, node.targetRect.width - el.layout.padding.left - el.layout.padding.right)
+                let pad = elPtr.pointee.layout.padding
+                let boxLeft = (paintedEdges.x + exactOffset.x) / scale + pad.left * sc.x
+                let textTop = (paintedEdges.y + exactOffset.y) / scale + pad.top * sc.y
+                let drawnInnerW = max(0, rectPx.z / scale - (pad.left + pad.right) * sc.x)
+                let drawnInnerH = max(0, rectPx.w / scale - (pad.top + pad.bottom) * sc.y)
+                let layoutInnerW = max(0, nodePtr.pointee.targetRect.width - pad.left - pad.right)
                 let glidingText = boxGliding && unscaled && nodeScaleMotion == .still
                 let glide = glidingText ? Vec2(PixelSnap.textGlide(paintedEdges.x), PixelSnap.textGlide(paintedEdges.y)) : .zero
                 let glideOffset = glidingText ? SIMD2<Float>(paintedEdges.x - paintedEdges.x.rounded(), paintedEdges.y - paintedEdges.y.rounded()) : .zero
                 let restY = textTop * scale - glideOffset.y
-                let defaultTextColor = applyPressColor(pressTint.color, to: liveTextColor ?? paintStore.get(nid, Props.TEXT_COLOR).map(Color.init) ?? el.textColor ?? defaultForeground, frac: pressTint.frac)
+                let defaultTextColor = applyPressColor(pressTint.color, to: liveTextColor ?? paintStore.get(nid, Props.TEXT_COLOR).map(Color.init) ?? elPtr.pointee.textColor ?? defaultForeground, frac: pressTint.frac)
                 let inkMode = resolvedText.style.fontSmoothing == .systemDefault ? textSystem.smoothing : resolvedText.style.fontSmoothing
                 let wrapWidth = TextBoxGeometry.wrapWidth(layoutInnerW, scale: shapeScale)
-                let isRotatedScope = parentIsRotated || abs(el.rotate) > 1e-4
+                let isRotatedScope = parentIsRotated || abs(effectiveRotate) > 1e-4
                 let inCacheScope = parentInCache || cacheEligible
                 let window = rasterWindow(clip: activeClip, originY: restY)
                 var shaped = GlyphAtlas.withBaseInk(defaultTextColor, mode: inkMode, system: textSystem) {
                     #if os(WASI) && RUNE_BROWSER_TEXT
                     if restsExact, glide == .zero, raster == nil, motionRasterGlyphs == nil,
-                       !isExiting, !isTextFlightTarget, !isRotatedScope, !inCacheScope, el.liveText == nil,
-                       el.elRevealWordFade == nil, el.textHighlights == nil, el.elStrikes.isEmpty, !hasActiveTextLinks(el),
-                       selectableRanges[node.path] == nil, let window, let measured = nodeTextLayouts[nid], !measured.isInput,
+                       !isExiting, !isTextFlightTarget, !isRotatedScope, !inCacheScope, elPtr.pointee.liveText == nil,
+                       elPtr.pointee.elRevealWordFade == nil, elPtr.pointee.textHighlights == nil, elPtr.pointee.elStrikes.isEmpty, !hasActiveTextLinks(elPtr.pointee),
+                       selectableRanges[nodePath] == nil, let window, let measured = nodeTextLayouts[nid], !measured.isInput,
                        resolvedText.matchesMountedLabel(measured.box, using: textSystem, maxWidth: wrapWidth,
                                                         pixelScale: shapeScale, window: window) {
-                        let offset = TextBoxGeometry.inlineOffset(align: el.textStyle.align, wrap: resolvedText.style.wrap,
+                        let offset = TextBoxGeometry.inlineOffset(align: elPtr.pointee.textStyle.align, wrap: resolvedText.style.wrap,
                             shaped: measured.box.shaped, innerWidth: drawnInnerW, textScale: sc.x, pixelScale: scale)
                         let current = measured.box.applyingSpanInks(resolvedText.spans)
                         if let painted = textSystem.browserLabelPaint(current, restingXPx: (boxLeft + offset) * scale, fresh: freshRaster) {
@@ -2885,7 +2922,7 @@ extension Runtime {
                         return kept.shaped
                     }
                     if !isExiting, let byLineReq = Self.staticByLineParagraphRequest(
-                        nodeId: nid, el: el, style: resolvedText.style,
+                        nodeId: nid, el: elPtr.pointee, style: resolvedText.style,
                         spans: resolvedText.spans, pills: resolvedText.pills
                     ) {
                         let hasSpans = (resolvedText.spans?.isEmpty == false)
@@ -2908,10 +2945,10 @@ extension Runtime {
                     return resolvedText.shape(using: textSystem, maxWidth: wrapWidth, pixelScale: shapeScale,
                                               emitGlyphs: true, glidePx: glide, rasterWindow: window)
                 }
-                let labelParagraphBox: TextLayoutBox? = (!isExiting && el.isByLine)
+                let labelParagraphBox: TextLayoutBox? = (!isExiting && elPtr.pointee.isByLine)
                     ? (nodeTextLayouts[nid]?.box).flatMap { $0.paragraphs != nil ? $0 : nil }
                     : nil
-                let textLeft = boxLeft + TextBoxGeometry.inlineOffset(align: el.textStyle.align,
+                let textLeft = boxLeft + TextBoxGeometry.inlineOffset(align: elPtr.pointee.textStyle.align,
                     wrap: resolvedText.truncateFade ? .noWrap : resolvedText.style.wrap, shaped: shaped,
                     innerWidth: drawnInnerW, textScale: sc.x, pixelScale: scale)
                 let restOrigin = SIMD2<Float>(textLeft * scale - glideOffset.x, restY)
@@ -2925,10 +2962,10 @@ extension Runtime {
                     || abs(sc.y - rasterScale) > 1e-4
                 var glyphClipEdges = activeClip
                 var glyphFade = activeGlyphBaseFade
-                if resolvedText.truncateFade || el.liveText != nil {
+                if resolvedText.truncateFade || elPtr.pointee.liveText != nil {
                     let baseClipRect = SIMD4<Float>(activeClip.x, activeClip.y, max(0, activeClip.z - activeClip.x), max(0, activeClip.w - activeClip.y))
                     let fadeRes = ElDisplayResolver.truncateFadeParams(
-                        el: el,
+                        el: elPtr.pointee,
                         shaped: shaped,
                         innerW: drawnInnerW,
                         innerH: drawnInnerH,
@@ -2969,7 +3006,7 @@ extension Runtime {
                         var packed = packFade(width: widths, origin: origins, clip: glyphClipEdges)
                         packed.w = glyphFade.w
                         glyphFade = packed
-                    } else if el.liveText != nil && fadeRes.isTruncated {
+                    } else if elPtr.pointee.liveText != nil && fadeRes.isTruncated {
                         glyphClipEdges = SIMD4<Float>(
                             fadeRes.glyphClip.x,
                             fadeRes.glyphClip.y,
@@ -2988,7 +3025,7 @@ extension Runtime {
                 let visibleMinY = shownY0 - bandPadPx
                 let visibleMaxY = shownY1 + bandPadPx
                 var selectionInk: SelectablePaintInk?
-                if (!selectableRanges.isEmpty && selectableRanges[node.path] != nil) || (!markedPaths.isEmpty && markedPaths.contains(node.path)) {
+                if (!selectableRanges.isEmpty && selectableRanges[nodePath] != nil) || (!markedPaths.isEmpty && markedPaths.contains(nodePath)) {
                     func paintSelection(_ rect: SIMD4<Float>, _ straight: SIMD4<Float>, radius: Float, reach: Float?) {
                         let color = SIMD4(straight.x * straight.w, straight.y * straight.w,
                                           straight.z * straight.w, straight.w)
@@ -3008,28 +3045,30 @@ extension Runtime {
                         }
                     }
                     selectionInk = emitSelectableHighlightIfNeeded(
-                        snap: node, el: el, isExiting: isExiting, activeSelectionRanges: selectableRanges,
+                        snap: nodePtr.pointee, el: elPtr.pointee, isExiting: isExiting, activeSelectionRanges: selectableRanges,
                         textOriginX: textLeft, textOriginY: textTop, scaleVec: sc, pxScale: scale,
                         localAlpha: localOpacity, shaped: shaped,
                         emitMark: { paintSelection($0, $1, radius: 0, reach: nil) },
                         emitHighlight: { paintSelection($0, $1, radius: $2, reach: $3) }
                     )
                 }
-                let linkInks = recordAndEmitTextLinks(
-                    snap: node, el: el, text: resolvedText.displayedText, authoredText: resolvedText.authoredText,
-                    caseMap: resolvedText.caseMap, shaped: shaped, elided: shaped.elided,
-                    textOriginX: textLeft, textOriginY: textTop, scaleVec: sc, pxScale: scale, shapeScale: shapeScale,
-                    localAlpha: localOpacity, defaultTextColor: defaultTextColor, isFocused: focused,
-                    isExiting: isExiting, shouldEmit: !isTextFlightTarget, visClip: visibleClipPt, linkBoxes: &newLinkBoxes
-                ) { rect, radius, fill, border, width in
-                    instances.append(RenderInstance(
-                        rect: rect, radii: SIMD4(repeating: radius),
-                        fill: premulSIMD4(fill, opacity: localOpacity, srgb: srgbBlend),
-                        border: premulSIMD4(border, opacity: localOpacity, srgb: srgbBlend),
-                        params: SIMD4(width, KIND_RECT, 0, 1), uv: .zero, clip: glyphClipEdges, fade: glyphFade
-                    ))
-                    marks.append(0)
-                }
+                let linkInks: [TextLinkInkRange] = (hasActiveTextLinks(elPtr.pointee) && !isExiting)
+                    ? recordAndEmitTextLinks(
+                        snap: nodePtr.pointee, el: elPtr.pointee, text: resolvedText.displayedText, authoredText: resolvedText.authoredText,
+                        caseMap: resolvedText.caseMap, shaped: shaped, elided: shaped.elided,
+                        textOriginX: textLeft, textOriginY: textTop, scaleVec: sc, pxScale: scale, shapeScale: shapeScale,
+                        localAlpha: localOpacity, defaultTextColor: defaultTextColor, isFocused: focused,
+                        isExiting: isExiting, shouldEmit: !isTextFlightTarget, visClip: visibleClipPt, linkBoxes: &newLinkBoxes
+                    ) { rect, radius, fill, border, width in
+                        instances.append(RenderInstance(
+                            rect: rect, radii: SIMD4(repeating: radius),
+                            fill: premulSIMD4(fill, opacity: localOpacity, srgb: srgbBlend),
+                            border: premulSIMD4(border, opacity: localOpacity, srgb: srgbBlend),
+                            params: SIMD4(width, KIND_RECT, 0, 1), uv: .zero, clip: glyphClipEdges, fade: glyphFade
+                        ))
+                        marks.append(0)
+                    }
+                    : []
                 emitTextBackdropsAndPills(
                     nodeId: nid,
                     shaped: shaped,
@@ -3038,15 +3077,15 @@ extension Runtime {
                     sc: sc,
                     rasterScale: rasterScale,
                     localOpacity: localOpacity,
-                    spanRadius: el.elSpanRadius,
+                    spanRadius: elPtr.pointee.elSpanRadius,
                     defaultTextColor: defaultTextColor,
                     clipEdges: activeClip,
                     fade: activeFade,
-                    rotated: parentIsRotated || abs(el.rotate) > 1e-4,
-                    restingImage: !inheritedSnap.off && nodeScaleMotion == .still && !boxGliding && unscaled && !(parentIsRotated || abs(el.rotate) > 1e-4),
+                    rotated: parentIsRotated || abs(effectiveRotate) > 1e-4,
+                    restingImage: !inheritedSnap.off && nodeScaleMotion == .still && !boxGliding && unscaled && !(parentIsRotated || abs(effectiveRotate) > 1e-4),
                     cullY: isRotatedScope ? nil : (visibleMinY, visibleMaxY)
                 )
-                var combinedHighlights = el.textHighlights ?? []
+                var combinedHighlights = elPtr.pointee.textHighlights ?? []
                 let ringHls = ElDisplayResolver.spanRingHighlights(spanRings: resolvedText.spanRings, spans: resolvedText.spans)
                 if !ringHls.isEmpty {
                     combinedHighlights.append(contentsOf: ringHls)
@@ -3101,14 +3140,14 @@ extension Runtime {
                         }
                     }
                 }
-                if !el.elStrikes.isEmpty {
+                if !elPtr.pointee.elStrikes.isEmpty {
                     let strikeQuads = ShellSliceRenderHelpers.strikeQuads(
-                        strikes: el.elStrikes,
-                        richSpans: el.richSpans,
+                        strikes: elPtr.pointee.elStrikes,
+                        richSpans: elPtr.pointee.richSpans,
                         text: resolvedText.displayedText,
                         shaped: shaped,
                         textSystem: textSystem,
-                        styleSize: el.textStyle.size,
+                        styleSize: elPtr.pointee.textStyle.size,
                         defaultTextColor: defaultTextColor,
                         textOriginX: textLeft,
                         textOriginY: textTop,
@@ -3133,7 +3172,7 @@ extension Runtime {
                     }
                 }
                 let revealClock = paintStore.nodeTimeScale(nid) != 1.0 ? paintStore.nodeTime(nid) : lastScaledAnimNow
-                let wordFadeMask = ((el.elRevealWordFade ?? -1) >= 0)
+                let wordFadeMask = ((elPtr.pointee.elRevealWordFade ?? -1) >= 0)
                     ? wordRevealStore.mask(for: nid, text: resolvedText.displayedText, shaped: shaped, textSystem: textSystem, pixelScale: scale, now: revealClock)
                     : nil
                 let labelHasParagraphs = labelParagraphBox?.paragraphs != nil
@@ -3157,8 +3196,8 @@ extension Runtime {
                 let canRetain = !freshRaster && restsExact && !labelHasParagraphs && !forceScaled && !isRotatedScope && !inCacheScope
                     && glide == .zero && raster == nil && outlineMode == nil && !lcdMask
                     && inkMode == textSystem.smoothing && motionRasterGlyphs == nil
-                    && el.liveText == nil && pressTint.frac == 0 && selectionInk == nil
-                    && el.advanceInRun == nil && !el.isSecure && el.textHighlights == nil
+                    && elPtr.pointee.liveText == nil && pressTint.frac == 0 && selectionInk == nil
+                    && elPtr.pointee.advanceInRun == nil && !elPtr.pointee.isSecure && elPtr.pointee.textHighlights == nil
                     && wordFadeMask == nil && linkInks.isEmpty && !labelGlyphs.isEmpty
                     && shaped.lineGlyphRanges.count == 1
                 let runInk = premulSIMD4(defaultTextColor, opacity: localOpacity, srgb: srgbBlend)
@@ -3248,9 +3287,9 @@ extension Runtime {
             @inline(never)
             func finishPaint() {
                 paintHeaderFinishOutlineAndMarks(
-                    el: el,
-                    nodeIndex: node.index,
-                    nodePath: node.path,
+                    el: elPtr.pointee,
+                    nodeIndex: nodePtr.pointee.index,
+                    nodePath: nodePath,
                     isExiting: isExiting,
                     effInert: effInert,
                     effRect: effRect,
@@ -3278,7 +3317,7 @@ extension Runtime {
                 paintField(value)
                 finishPaint()
                 #endif
-            } else if (el.plainText?.isEmpty == false) || (el.richSpans?.isEmpty == false) || el.advanceInRun != nil {
+            } else if (elPtr.pointee.plainText?.isEmpty == false) || (elPtr.pointee.richSpans?.isEmpty == false) || elPtr.pointee.advanceInRun != nil {
                 #if DEBUG
                 pendingTextPaint = {
                     paintLabel()
@@ -3292,12 +3331,15 @@ extension Runtime {
                 finishPaint()
             }
 
-            return (true, subtreeDynamic, paintEffOpacity, effBlur, rectPx, radiiPx, effInert, nextChildClip, nextChildTransform, isDissolveScope, needsLayer, outerLayerStarts, cacheEligible, myElementIndex, innerLayerStartIdx, surfaceStartIdx, glyphFixupStartIdx, imageFixupStartIdx, nodeScaleMotion, activeClip, activeFade, effScale, nodePaintHash, elideCache)
+            return (true, subtreeDynamic, paintEffOpacity, effBlur, rectPx, radiiPx, effInert, nextChildClip, nextChildTransform, isDissolveScope, needsLayer, outerLayerStarts, cacheEligible, myElementIndex, innerLayerStartIdx, surfaceStartIdx, glyphFixupStartIdx, imageFixupStartIdx, nodeScaleMotion, activeClip, activeFade, effScale, nodePaintHash, elideCache, needsFocusRing, effectiveRotate)
         }
 
         @inline(never)
         func paintNodeFooter(
             _ nodePtr: UnsafePointer<FlatNode>,
+            elPtr: UnsafePointer<El<State>>,
+            effectiveRotate: Float,
+            needsFocusRing: Bool,
             activeClip: SIMD4<Float>,
             activeFade: SIMD4<UInt32>,
             effOpacity: Float,
@@ -3316,42 +3358,43 @@ extension Runtime {
             nodePaintHash: UInt64,
             elideCache: (sig: UInt64, relBounds: SIMD4<Float>, k: Float)?
         ) {
-            let node = nodePtr.pointee
-            let nid = node.nodeId
-            let el = node.el
-            let localOpacity = ((needsLayer ? 1.0 : effOpacity) * el.elPaintAlpha).clamped(to: 0...1)
+            let nid = nodePtr.pointee.nodeId
+            let localOpacity = ((needsLayer ? 1.0 : effOpacity) * elPtr.pointee.elPaintAlpha).clamped(to: 0...1)
 
             // 13. Focus ring
-            if !hasActiveTextLinks(el),
-               let overlay = resolvedFocusRingOverlay(
-                el: el,
-                snapIndex: node.index,
-                snapPath: node.path,
-                isExiting: exitingIds.contains(nid),
-                effectiveInert: node.effectiveInert,
-                isFocused: focusedPath == node.path && !exitingIds.contains(nid),
-                forceFocusRings: cxSettings.viewDefaults.forceFocusRings,
-                defaultRingOutline: cxSettings.viewDefaults.focusRing ?? Outline(width: 2.0, offset: el.focusRingOffset, color: Tok.accent(0, dark: systemDark)),
-                devRect: rectPx,
-                devRadii: radiiPx,
-                pxScale: scale
-            ) {
-                instances.append(RenderInstance(
-                    rect: overlay.rect,
-                    radii: SIMD4<Float>(
-                        overlay.radii.x >= 0 ? overlay.radii.x : abs(radiiPx.x),
-                        overlay.radii.y >= 0 ? overlay.radii.y : abs(radiiPx.y),
-                        overlay.radii.z >= 0 ? overlay.radii.z : abs(radiiPx.z),
-                        overlay.radii.w >= 0 ? overlay.radii.w : abs(radiiPx.w)
-                    ),
-                    fill: .zero,
-                    border: premulSIMD4(overlay.color, opacity: localOpacity, srgb: srgbBlend),
-                    params: SIMD4<Float>(overlay.widthPx, KIND_RECT, 0, 1.0),
-                    uv: .zero,
-                    clip: activeClip,
-                    fade: activeFade
-                ))
-                marks.append(0)
+            if needsFocusRing {
+                let isExiting = !exitingIds.isEmpty && exitingIds.contains(nid)
+                let snapPath = nodePtr.pointee.path
+                if let overlay = resolvedFocusRingOverlay(
+                    el: elPtr.pointee,
+                    snapIndex: nodePtr.pointee.index,
+                    snapPath: snapPath,
+                    isExiting: isExiting,
+                    effectiveInert: nodePtr.pointee.effectiveInert,
+                    isFocused: focusedPath == snapPath && !isExiting,
+                    forceFocusRings: forceFocusRings,
+                    defaultRingOutline: cxSettings.viewDefaults.focusRing ?? Outline(width: 2.0, offset: elPtr.pointee.focusRingOffset, color: Tok.accent(0, dark: systemDark)),
+                    devRect: rectPx,
+                    devRadii: radiiPx,
+                    pxScale: scale
+                ) {
+                    instances.append(RenderInstance(
+                        rect: overlay.rect,
+                        radii: SIMD4<Float>(
+                            overlay.radii.x >= 0 ? overlay.radii.x : abs(radiiPx.x),
+                            overlay.radii.y >= 0 ? overlay.radii.y : abs(radiiPx.y),
+                            overlay.radii.z >= 0 ? overlay.radii.z : abs(radiiPx.z),
+                            overlay.radii.w >= 0 ? overlay.radii.w : abs(radiiPx.w)
+                        ),
+                        fill: .zero,
+                        border: premulSIMD4(overlay.color, opacity: localOpacity, srgb: srgbBlend),
+                        params: SIMD4<Float>(overlay.widthPx, KIND_RECT, 0, 1.0),
+                        uv: .zero,
+                        clip: activeClip,
+                        fade: activeFade
+                    ))
+                    marks.append(0)
+                }
             }
 
             if needsLayer {
@@ -3396,7 +3439,7 @@ extension Runtime {
                             subpixelGeometryHash: displayCtx.geometryHash,
                             glyphAtlas: textSystem.glyphAtlas,
                             imageVersion: imagePacker.version(at:),
-                            userKey: el.runtimeExtra(RenderExtrasKey.cacheKey) as? UInt64
+                            userKey: elPtr.pointee.runtimeExtra(RenderExtrasKey.cacheKey) as? UInt64
                         )
                         var bx0 = rectPx.x
                         var by0 = rectPx.y
@@ -3421,7 +3464,7 @@ extension Runtime {
                         if cw > 4096 || ch > 4096 {
                             elSliceRenderState.nodeCaches.removeValue(forKey: nid)
                         } else {
-                            if abs(el.rotate) <= 1e-4 {
+                            if abs(effectiveRotate) <= 1e-4 {
                                 instances[innerLayerIdx].rect = SIMD4<Float>(bx0, by0, cw, ch)
                             }
                             let prev = elSliceRenderState.nodeCaches[nid]
@@ -3457,26 +3500,31 @@ extension Runtime {
         var footers: [(slot: Int, header: PaintHeader)] = []
 
         func finishNode(_ nodePtr: UnsafePointer<FlatNode>, _ h: PaintHeader, dynamic subtreeDynamic: Bool) {
-            paintNodeFooter(
-                nodePtr,
-                activeClip: h.activeClip,
-                activeFade: h.activeFade,
-                effOpacity: h.effOpacity,
-                effBlur: h.effBlur,
-                rectPx: h.rectPx,
-                radiiPx: h.radiiPx,
-                needsLayer: h.needsLayer,
-                outerLayerStarts: h.outerLayerStarts,
-                cacheEligible: h.cacheEligible,
-                subtreeDynamic: subtreeDynamic,
-                layerStartIdx: h.layerStartIdx,
-                surfaceStartIdx: h.surfaceStartIdx,
-                glyphFixupStartIdx: h.glyphFixupStartIdx,
-                imageFixupStartIdx: h.imageFixupStartIdx,
-                effScale: h.effScale,
-                nodePaintHash: h.nodePaintHash,
-                elideCache: h.elideCache
-            )
+            nodePtr.pointee.element.withValuePointer { elPtr in
+                paintNodeFooter(
+                    nodePtr,
+                    elPtr: elPtr,
+                    effectiveRotate: h.effectiveRotate,
+                    needsFocusRing: h.needsFocusRing,
+                    activeClip: h.activeClip,
+                    activeFade: h.activeFade,
+                    effOpacity: h.effOpacity,
+                    effBlur: h.effBlur,
+                    rectPx: h.rectPx,
+                    radiiPx: h.radiiPx,
+                    needsLayer: h.needsLayer,
+                    outerLayerStarts: h.outerLayerStarts,
+                    cacheEligible: h.cacheEligible,
+                    subtreeDynamic: subtreeDynamic,
+                    layerStartIdx: h.layerStartIdx,
+                    surfaceStartIdx: h.surfaceStartIdx,
+                    glyphFixupStartIdx: h.glyphFixupStartIdx,
+                    imageFixupStartIdx: h.imageFixupStartIdx,
+                    effScale: h.effScale,
+                    nodePaintHash: h.nodePaintHash,
+                    elideCache: h.elideCache
+                )
+            }
         }
 
         @discardableResult
@@ -3522,7 +3570,7 @@ extension Runtime {
                     let nodeId = nodePtr.pointee.nodeId
                     let presented = presentedSlots.isEmpty
                         ? presentedById[nodeId] : frameOut.nodes[presentedSlots[slot]]
-                    let loop = loopSamples[nodeId]
+                    let loop = loopSamples.isEmpty ? nil : loopSamples[nodeId]
                     let joinedGrowth = !slice2State.joinedRowsWithoutRevealMask.isEmpty && slice2State.joinedRowsWithoutRevealMask.contains(nodeId)
                     let didProject = canProjectGeometry && nodePtr.pointee.paintTraits.contains(.offscreenGeometry) && !joinedGrowth && loop == nil && presented != nil && nodePtr.pointee.element.withValuePointer { elPtr in
                         projectGeometry(slot, nodePtr, elPtr, presented!, &context, isLeaf: children.isEmpty)
@@ -3559,32 +3607,46 @@ extension Runtime {
                         }()
                         let turn = (presented?.rotate ?? authoredTurn) + (isMonoRotIconLeaf ? 0 : (loop?.rotation ?? 0))
                         let h: PaintHeader
+                        // `paintNodeHeader`'s extracted helpers read `el.rotate`, so the element they see must
+                        // carry the effective turn: borrow the authored element only when the turn matches.
                         if turn == authoredTurn && !joinedGrowth {
-                            h = paintNodeHeader(
-                                slot, nodePtr, el: nodePtr.pointee.el, presented: presented, loop: loop,
-                                parentClip: context.clip, snap: &snap, stickyShift: &stickyShift, inheritedInert: context.inert, groupHover: &groupHover, parentOpacity: context.opacity,
-                                enclosingLayerOpacity: context.enclosingOpacity, inheritedTransform: context.transform,
-                                parentIsDissolve: context.dissolve, parentScaleMotion: context.scaleMotion,
-                                parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated
-                            )
+                            h = nodePtr.pointee.element.withValuePointer { elPtr in
+                                let header = paintNodeHeader(
+                                    slot, nodePtr, elPtr: elPtr, effectiveRotate: turn, presented: presented, loop: loop,
+                                    parentClip: context.clip, snap: &snap, stickyShift: &stickyShift, inheritedInert: context.inert, groupHover: &groupHover, parentOpacity: context.opacity,
+                                    enclosingLayerOpacity: context.enclosingOpacity, inheritedTransform: context.transform,
+                                    parentIsDissolve: context.dissolve, parentScaleMotion: context.scaleMotion,
+                                    parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated
+                                )
+                                #if DEBUG
+                                if let paint = pendingTextPaint {
+                                    pendingTextPaint = nil
+                                    paint()
+                                }
+                                #endif
+                                return header
+                            }
                         } else {
                             var adjusted = presentedGrowthElement(nodePtr.pointee)
                             adjusted.rotate = turn
-                            h = paintNodeHeader(
-                                slot, nodePtr, el: adjusted, presented: presented, loop: loop,
-                                parentClip: context.clip, snap: &snap, stickyShift: &stickyShift, inheritedInert: context.inert, groupHover: &groupHover, parentOpacity: context.opacity,
-                                enclosingLayerOpacity: context.enclosingOpacity, inheritedTransform: context.transform,
-                                parentIsDissolve: context.dissolve, parentScaleMotion: context.scaleMotion,
-                                parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated
-                            )
+                            h = withUnsafePointer(to: adjusted) { elPtr in
+                                let header = paintNodeHeader(
+                                    slot, nodePtr, elPtr: elPtr, effectiveRotate: turn, presented: presented, loop: loop,
+                                    parentClip: context.clip, snap: &snap, stickyShift: &stickyShift, inheritedInert: context.inert, groupHover: &groupHover, parentOpacity: context.opacity,
+                                    enclosingLayerOpacity: context.enclosingOpacity, inheritedTransform: context.transform,
+                                    parentIsDissolve: context.dissolve, parentScaleMotion: context.scaleMotion,
+                                    parentElementIndex: context.element, hitDepth: context.hitDepth + 1, parentInCache: context.inCache, parentIsRotated: context.rotated
+                                )
+                                #if DEBUG
+                                if let paint = pendingTextPaint {
+                                    pendingTextPaint = nil
+                                    paint()
+                                }
+                                #endif
+                                return header
+                            }
                         }
-                        #if DEBUG
-                        if let paint = pendingTextPaint {
-                            pendingTextPaint = nil
-                            paint()
-                        }
-                        #endif
-                        let needsFooter = h.continueSubtree && (canPaintFocusRing || h.needsLayer || !h.outerLayerStarts.isEmpty)
+                        let needsFooter = h.continueSubtree && (h.needsFocusRing || h.needsLayer || !h.outerLayerStarts.isEmpty)
                         if (h.continueSubtree || publishHitGeometry), let first = children.first {
                             context = PaintContext(
                                 clip: h.nextChildClip, inert: h.nextInert, groupHover: groupHover, snap: snap, stickyShift: stickyShift,
@@ -3907,7 +3969,11 @@ extension Runtime {
                 swap(&glyphFixups, &paintGlyphFixups)
             }
         }
-        if !freshRaster { labelDraws = nextLabelDraws }
+        if !freshRaster {
+            swap(&labelDraws, &nextLabelDraws)
+            nextLabelDraws.removeAll(keepingCapacity: true)
+            swap(&nextLabelDraws, &spareLabelDraws)
+        }
         return output
     }
 

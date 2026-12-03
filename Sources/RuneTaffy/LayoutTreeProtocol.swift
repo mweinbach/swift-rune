@@ -53,7 +53,7 @@ internal protocol LayoutTree: AnyObject {
     func cacheClear(_ node: NodeId)
     func cacheGet(_ node: NodeId, _ input: LayoutInput) -> LayoutOutput?
     func cacheStore(_ node: NodeId, _ input: LayoutInput, _ output: LayoutOutput)
-    func measureLeafNode(_ node: NodeId, _ input: LayoutInput) -> LayoutOutput
+    func measureLeafNode(_ node: NodeId, _ style: TaffyStyle, _ input: LayoutInput) -> LayoutOutput
 }
 
 // MARK: - Block Context for Margin Collapsing
@@ -86,8 +86,8 @@ extension Rect where T == LengthPercentageAuto {
     }
 }
 
-internal func computeRootLayout(
-    tree: any LayoutTree,
+internal func computeRootLayout<Tree: LayoutTree>(
+    tree: Tree,
     root: NodeId,
     availableSpace: Size<AvailableSpace>
 ) {
@@ -178,7 +178,7 @@ internal func computeRootLayout(
     tree.setUnroundedLayout(root, rootLayout)
 }
 
-internal func computeHiddenLayout(tree: any LayoutTree, node: NodeId) -> LayoutOutput {
+internal func computeHiddenLayout<Tree: LayoutTree>(tree: Tree, node: NodeId) -> LayoutOutput {
     tree.visitSubtree(node, inheriting: ()) { child, _ in
         tree.cacheClear(child)
         tree.setUnroundedLayout(child, .zero)
@@ -225,8 +225,8 @@ internal func fitContentRowLimit(style: TaffyStyle, input: LayoutInput) -> Float
     return availW
 }
 
-internal func computeNodeLayout(
-    tree: any LayoutTree,
+internal func computeNodeLayout<Tree: LayoutTree>(
+    tree: Tree,
     node: NodeId,
     input: LayoutInput,
     blockContext: UnsafeMutablePointer<BlockContext>? = nil
@@ -258,13 +258,15 @@ internal func computeNodeLayout(
             tree.containerDepth = grew ? 1 : nextDepth
             defer { tree.containerDepth = previousDepth }
             var out: LayoutOutput
+            var hasOutOfFlow = false
             switch style.display {
             case .block:
-                out = computeBlockLayout(tree: tree, node: node, input: input, blockContext: blockContext)
+                (out, hasOutOfFlow) = computeBlockLayout(tree: tree, node: node, style: style, input: input, blockContext: blockContext)
             case .flowRoot:
-                out = computeBlockLayout(tree: tree, node: node, input: input, blockContext: nil)
+                (out, hasOutOfFlow) = computeBlockLayout(tree: tree, node: node, style: style, input: input, blockContext: nil)
             case .flex:
-                var r = computeFlexboxLayout(tree: tree, node: node, input: input)
+                var r: LayoutOutput
+                (r, hasOutOfFlow) = computeFlexboxLayout(tree: tree, node: node, style: style, input: input)
                 if let availW = fitRowAvail, r.size.width > availW {
                     let minInputs = LayoutInput(
                         runMode: .computeSize,
@@ -276,7 +278,7 @@ internal func computeNodeLayout(
                         availableSpace: Size(width: .minContent, height: input.availableSpace.height),
                         verticalMarginsAreCollapsible: input.verticalMarginsAreCollapsible
                     )
-                    let minW = computeFlexboxLayout(tree: tree, node: node, input: minInputs).size.width
+                    let minW = computeFlexboxLayout(tree: tree, node: node, style: style, input: minInputs).0.size.width
                     let clampedW = Swift.min(r.size.width, Swift.max(availW, minW))
                     if clampedW < r.size.width {
                         if input.runMode == .computeSize && input.axis == .horizontal {
@@ -292,23 +294,23 @@ internal func computeNodeLayout(
                                 availableSpace: input.availableSpace,
                                 verticalMarginsAreCollapsible: input.verticalMarginsAreCollapsible
                             )
-                            r = computeFlexboxLayout(tree: tree, node: node, input: clampedInputs)
+                            (r, hasOutOfFlow) = computeFlexboxLayout(tree: tree, node: node, style: style, input: clampedInputs)
                         }
                     }
                 }
                 out = r
             case .grid:
-                out = computeGridLayout(tree: tree, node: node, input: input)
+                (out, hasOutOfFlow) = computeGridLayout(tree: tree, node: node, style: style, input: input)
             case .none:
                 out = .hidden
             }
-            if input.runMode == .performLayout {
-                computeOutOfFlowLayout(tree: tree, node: node, containerOutput: &out)
+            if input.runMode == .performLayout && hasOutOfFlow {
+                computeOutOfFlowLayout(tree: tree, node: node, parentStyle: style, containerOutput: &out)
             }
             return out
         }
     case (_, false):
-        output = computeLeafLayout(tree: tree, node: node, input: input)
+        output = computeLeafLayout(tree: tree, node: node, style: style, input: input)
     }
 
     tree.cacheStore(node, input, output)
@@ -317,13 +319,14 @@ internal func computeNodeLayout(
 
 // MARK: - Leaf Layout
 
-internal func computeLeafLayout(
-    tree: any LayoutTree,
+internal func computeLeafLayout<Tree: LayoutTree>(
+    tree: Tree,
     node: NodeId,
+    style: TaffyStyle,
     input: LayoutInput
 ) -> LayoutOutput {
-    computeLeafLayoutCore(input: input, style: tree.style(node)) { measureInput in
-        tree.measureLeafNode(node, measureInput)
+    computeLeafLayoutCore(input: input, style: style) { measureInput in
+        tree.measureLeafNode(node, style, measureInput)
     }
 }
 

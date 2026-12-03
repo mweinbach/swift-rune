@@ -11,10 +11,10 @@ import simd
 /// Child arrays are immutable snapshots during flattening. Referencing an element in its
 /// existing array avoids a second allocation and copy of the declarative tree per flat node.
 internal struct FlatElement<State> {
-    private var siblings: ContiguousArray<El<State>>
+    private var siblings: [El<State>]
     private var index: Int
 
-    init(_ siblings: ContiguousArray<El<State>>, at index: Int) {
+    init(_ siblings: [El<State>], at index: Int) {
         self.siblings = siblings
         self.index = index
     }
@@ -1505,6 +1505,10 @@ public final class Runtime<State> {
     internal var lastPaintInstanceCount = 0
     internal var spareElementReports: [PaintedElement] = []
     internal var spareFlatNodes: [FlatNode] = []
+    internal var spareLabelDraws: [NodeId: RetainedLabelDraws] = [:]
+    private var spareScrollChildClips: [MotionRect] = []
+    private var spareScrollChildClipFades: [[EdgeFadeSpec]] = []
+    private var spareScrollShifts: [(sticky: Vec2, world: Vec2)] = []
     internal var replayedFlatMemoNodes: Int { flatMemoPaths.values.reduce(0) { $0 + $1.replayedNodes } }
     internal var replayedVirtualFlatRoots: Int { flatMemoPaths.values.count(where: \.replayedRowRoot) }
     internal var flatMemoPaths: [NodeId: FlatMemoPaths<State>] = [:]
@@ -2843,9 +2847,11 @@ public final class Runtime<State> {
         }
         liveStore.sample(at: animNow)
 
-        activeTextFlights.removeAll { flight in
-            flight.state.isSettled(at: animNow, reducedMotion: reducedMotion)
-                || !frameOut.nodes.contains { $0.id == flight.targetNodeId && !$0.isExiting }
+        if !activeTextFlights.isEmpty {
+            activeTextFlights.removeAll { flight in
+                flight.state.isSettled(at: animNow, reducedMotion: reducedMotion)
+                    || !frameOut.nodes.contains { $0.id == flight.targetNodeId && !$0.isExiting }
+            }
         }
 
         let activeWordReveals = wordRevealStore.hasActiveFades { scene.store.nodeTimeScale($0) }
@@ -2895,36 +2901,46 @@ public final class Runtime<State> {
 
         // Prune snapshots of exiting nodes that have finished exiting
         hasActiveExitingNodes = frameOut.nodes.contains(where: \.isExiting)
-        let finishedExitedIds = exitingSnapshots.keys.filter { frameOut.poseIndex[$0] == nil }
-        wordRevealStore.prune(exitedIds: finishedExitedIds)
-        for id in finishedExitedIds {
-            exitingSnapshots.removeValue(forKey: id)
-            elSliceRenderState.groupRestIds.remove(id)
-            atBottomStates.removeValue(forKey: id)
-            farFromBottomStates.removeValue(forKey: id)
-            loopRuntime.tracks.removeValue(forKey: id)
+        if !exitingSnapshots.isEmpty {
+            let finishedExitedIds = exitingSnapshots.keys.filter { frameOut.poseIndex[$0] == nil }
+            if !finishedExitedIds.isEmpty {
+                wordRevealStore.prune(exitedIds: finishedExitedIds)
+                for id in finishedExitedIds {
+                    exitingSnapshots.removeValue(forKey: id)
+                    elSliceRenderState.groupRestIds.remove(id)
+                    atBottomStates.removeValue(forKey: id)
+                    farFromBottomStates.removeValue(forKey: id)
+                    loopRuntime.tracks.removeValue(forKey: id)
+                }
+                wordRevealStore.capOrphans(mountedIds: Set(nodeIndexById.keys))
+                let keep = liveLane.dirty
+                rebuildLiveSubscriptionsIncludingExiting()
+                liveLane.pruned(keep)
+            }
         }
-        if !finishedExitedIds.isEmpty {
-            wordRevealStore.capOrphans(mountedIds: Set(nodeIndexById.keys))
-            let keep = liveLane.dirty
-            rebuildLiveSubscriptionsIncludingExiting()
-            liveLane.pruned(keep)
-        }
-        for id in exitingTextLayouts.keys where frameOut.poseIndex[id] == nil {
-            exitingTextLayouts.removeValue(forKey: id)
+        if !exitingTextLayouts.isEmpty {
+            for id in exitingTextLayouts.keys where frameOut.poseIndex[id] == nil {
+                exitingTextLayouts.removeValue(forKey: id)
+            }
         }
         pruneScaleSettles()
-        activeFlightIds = activeFlightIds.filter {
-            frameOut.poseIndex[$0] != nil && (scene.isEdgeAnimating($0) || scene.hasEnteringAncestor($0))
+        if !activeFlightIds.isEmpty {
+            activeFlightIds = activeFlightIds.filter {
+                frameOut.poseIndex[$0] != nil && (scene.isEdgeAnimating($0) || scene.hasEnteringAncestor($0))
+            }
         }
-        launchedFlightIds = launchedFlightIds.filter {
-            frameOut.poseIndex[$0] != nil && (scene.isEdgeAnimating($0) || scene.hasEnteringAncestor($0))
+        if !launchedFlightIds.isEmpty {
+            launchedFlightIds = launchedFlightIds.filter {
+                frameOut.poseIndex[$0] != nil && (scene.isEdgeAnimating($0) || scene.hasEnteringAncestor($0))
+            }
         }
         if !launchScrollById.isEmpty {
             launchScrollById = launchScrollById.filter { launchedFlightIds.contains($0.key) }
         }
-        unclippedMatchedFlightIds = unclippedMatchedFlightIds.filter {
-            frameOut.poseIndex[$0] != nil && (scene.isEdgeAnimating($0) || scene.hasEnteringAncestor($0))
+        if !unclippedMatchedFlightIds.isEmpty {
+            unclippedMatchedFlightIds = unclippedMatchedFlightIds.filter {
+                frameOut.poseIndex[$0] != nil && (scene.isEdgeAnimating($0) || scene.hasEnteringAncestor($0))
+            }
         }
         lastFrameOutput = frameOut
 
@@ -3032,7 +3048,7 @@ public final class Runtime<State> {
         pendingCaretFollow = pendingCaretFollow || follow
     }
 
-    internal func anchoredOverlayHasScaleTrack(_ el: El<State>, nodeId: NodeId) -> Bool {
+    internal func anchoredOverlayHasScaleTrack(_ el: borrowing El<State>, nodeId: NodeId) -> Bool {
         el.scale != Vec2(1, 1)
             || el.liveBindings.contains(where: { $0.target == .scale })
             || scene.store.has(nodeId, Props.SCALE)
@@ -4849,7 +4865,7 @@ public final class Runtime<State> {
             // guarantees the child buffer and may return a differently styled root.
             let virtualRows = canReplayFlat && expandedContextOverride == nil &&
                 el.virtualEstimate != nil && el.layout.scrollAxes.isEmpty ? virtualExpansion.builtVirtualRows[path] : nil
-            let siblings = ContiguousArray(el.children)
+            let siblings = el.children
             for cIdx in (0..<childCount).reversed() {
                 let address = childPaths.addresses[cIdx]
                 let row = virtualRows.flatMap { rows in address.key.flatMap { rows[$0] } }
@@ -6799,31 +6815,41 @@ public final class Runtime<State> {
 
     @inline(never)
     private func seedVirtualRowLayoutOffsets(nodes: [FlatNode], specs: inout [NodeSpec]) {
-        for i in nodes.indices where i < specs.count {
-            let n = nodes[i]
-            guard let pIdx = n.parentIndex, pIdx >= 0, pIdx < nodes.count else { continue }
-            let parentEl = nodes[pIdx].el
-            guard parentEl.virtualEstimate != nil,
-                  parentEl.growthSpec == nil,
-                  parentEl.foldGlideSpec == nil,
-                  let explicitLayout = n.el.layoutAnim,
-                  !n.el.hasInstantChanges,
-                  !n.el.hasLiveRectBinding,
-                  let resolvedLa = specs[i].layoutAnim else { continue }
-            if case .instant = resolvedLa.y.curve {} else { continue }
-            if case .instant = explicitLayout.y.curve { continue }
-            guard scene.hasNode(n.nodeId),
-                  !scene.isExiting(n.nodeId),
-                  let prevFrame = scene.get(n.nodeId, Props.FRAME) else { continue }
-            let dy = prevFrame.y - n.localRect.y
-            guard abs(dy) > 0.5 else { continue }
-            let curOffset = scene.get(n.nodeId, Props.OFFSET) ?? .zero
-            scene.set(n.nodeId, Props.OFFSET, Vec2(curOffset.x, curOffset.y + dy))
-            if specs[i].offsetAnim == nil {
-                specs[i].offsetAnim = Anim<Vec2>(
-                    curve: explicitLayout.y.curve,
-                    delay: explicitLayout.y.delay
-                )
+        guard !activeVirtualPaths.isEmpty else { return }
+        let count = min(nodes.count, specs.count)
+        nodes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for i in 0..<count {
+                let nPtr = base + i
+                guard let pIdx = nPtr.pointee.parentIndex, pIdx >= 0, pIdx < buf.count else { continue }
+                let parentPtr = base + pIdx
+                let parentEligible = parentPtr.pointee.element.withValuePointer { pEl in
+                    pEl.pointee.virtualEstimate != nil
+                        && pEl.pointee.growthSpec == nil
+                        && pEl.pointee.foldGlideSpec == nil
+                }
+                guard parentEligible else { continue }
+                let explicitLayout: LayoutAnim? = nPtr.pointee.element.withValuePointer { nEl in
+                    guard !nEl.pointee.hasInstantChanges, !nEl.pointee.hasLiveRectBinding else { return nil }
+                    return nEl.pointee.layoutAnim
+                }
+                guard let explicitLayout, let resolvedLa = specs[i].layoutAnim else { continue }
+                if case .instant = resolvedLa.y.curve {} else { continue }
+                if case .instant = explicitLayout.y.curve { continue }
+                let nid = nPtr.pointee.nodeId
+                guard scene.hasNode(nid),
+                      !scene.isExiting(nid),
+                      let prevFrame = scene.get(nid, Props.FRAME) else { continue }
+                let dy = prevFrame.y - nPtr.pointee.localRect.y
+                guard abs(dy) > 0.5 else { continue }
+                let curOffset = scene.get(nid, Props.OFFSET) ?? .zero
+                scene.set(nid, Props.OFFSET, Vec2(curOffset.x, curOffset.y + dy))
+                if specs[i].offsetAnim == nil {
+                    specs[i].offsetAnim = Anim<Vec2>(
+                        curve: explicitLayout.y.curve,
+                        delay: explicitLayout.y.delay
+                    )
+                }
             }
         }
     }
@@ -6964,10 +6990,14 @@ public final class Runtime<State> {
     }
 
     internal func nodeTakesFocus(_ el: borrowing El<State>) -> Bool {
-        nodeTakesFocus(el, webFocus: cxSettings.viewDefaults.webFocus)
+        Self.nodeTakesFocusStatic(el, webFocus: cxSettings.viewDefaults.webFocus)
     }
 
     internal func nodeTakesFocus(_ el: borrowing El<State>, webFocus: Bool) -> Bool {
+        Self.nodeTakesFocusStatic(el, webFocus: webFocus)
+    }
+
+    internal static func nodeTakesFocusStatic(_ el: borrowing El<State>, webFocus: Bool) -> Bool {
         if el.a11yDisabled { return false }
         if el.focusable { return true }
         guard webFocus, !el.focusOptOut else { return false }
@@ -6980,66 +7010,117 @@ public final class Runtime<State> {
     }
 
     internal func updateScrollPositions(at now: Double) {
-        guard !flatNodes.isEmpty else { return }
+        let count = flatNodes.count
+        guard count > 0 else { return }
         let fullWindowClip = MotionRect.fromXYWH(0, 0, viewport.x, viewport.y)
-        var childClips = [MotionRect](repeating: fullWindowClip, count: flatNodes.count)
-        var childClipFades = [[EdgeFadeSpec]](repeating: [], count: flatNodes.count)
+        var childClips: [MotionRect] = []
+        swap(&childClips, &spareScrollChildClips)
+        childClips.removeAll(keepingCapacity: true)
+        if childClips.capacity < count { childClips.reserveCapacity(count) }
+        var childClipFades: [[EdgeFadeSpec]] = []
+        swap(&childClipFades, &spareScrollChildClipFades)
+        childClipFades.removeAll(keepingCapacity: true)
         var shifts: [(sticky: Vec2, world: Vec2)] = []
-        shifts.reserveCapacity(flatNodes.count)
+        swap(&shifts, &spareScrollShifts)
+        shifts.removeAll(keepingCapacity: true)
+        if shifts.capacity < count { shifts.reserveCapacity(count) }
+        defer {
+            childClips.removeAll(keepingCapacity: true)
+            swap(&childClips, &spareScrollChildClips)
+            childClipFades.removeAll(keepingCapacity: true)
+            swap(&childClipFades, &spareScrollChildClipFades)
+            shifts.removeAll(keepingCapacity: true)
+            swap(&shifts, &spareScrollShifts)
+        }
 
-        for i in flatNodes.indices {
+        let hasKeeps = !scrollRequestsState.keeps.isEmpty
+        var hasAnyClipFades = false
+        var anchorIndexByKey: [String: Int]? = nil
+        let specCount = lastCommittedSpecs.count
+        let scaledNow = cxSettings.scaledTime(at: now)
+
+        for i in 0..<count {
             let parentIdx = flatNodes[i].parentIndex
             let parentOrigin: Vec2
             let parentScroll: Vec2
             let inheritedClip: MotionRect
-            let inheritedClipFades: [EdgeFadeSpec]
             if let p = parentIdx {
                 parentOrigin = flatNodes[p].targetRect.origin
                 parentScroll = flatNodes[p].scrollShift
                 inheritedClip = childClips[p]
-                inheritedClipFades = childClipFades[p]
             } else {
                 parentOrigin = .zero
                 parentScroll = .zero
                 inheritedClip = fullWindowClip
-                inheritedClipFades = []
+            }
+
+            let (anchorSpec, ownScale, hasScrollAxes, wantsScrollFade, hasScrollObserver, clipFadeSpec, hasGrowthReveal, authoredGrowthFade, clipsChildren) = flatNodes[i].element.withValuePointer { elPtr -> (Anchor?, Vec2, Bool, Bool, Bool, SIMD4<Float>?, Bool, SIMD4<Float>?, Bool) in
+                let axes = elPtr.pointee.layout.scrollAxes
+                let isScroll = !axes.isEmpty
+                let wantsFade = isScroll && (elPtr.pointee.scrollEdgeFadeWidth > 0 || elPtr.pointee.scrollFadeStyle.end != nil)
+                let hasObs = isScroll && elPtr.pointee.hasAuthoredHandlers
+                let cf = elPtr.pointee.clipFade
+                let gr = elPtr.pointee.growthReveal
+                let clips = elPtr.pointee.layout.clipOverflow
+                    || elPtr.pointee.clipRadius != nil
+                    || elPtr.pointee.clipCorners != nil
+                    || cf != nil
+                return (elPtr.pointee.anchor, elPtr.pointee.scale, isScroll, wantsFade, hasObs, cf, gr != nil, gr?.authoredFade, clips)
             }
 
             let lr = flatNodes[i].localRect
             var worldX = parentOrigin.x + lr.x - parentScroll.x
             var worldY = parentOrigin.y + lr.y - parentScroll.y + flatNodes[i].growthContentShiftY
-            if let a = flatNodes[i].el.anchor,
-               let anchorFlat = flatNodes.first(where: { $0.key == a.key }) {
-                let aSticky = anchorFlat.index < shifts.count ? shifts[anchorFlat.index].sticky : .zero
-                let aParentScale = anchorFlat.parentIndex.map { flatNodes[$0].inheritedScale } ?? 1.0
-                let triggerZoomed = (aSticky == .zero)
-                    ? anchorFlat.zoomedTargetRect
-                    : anchorFlat.zoomedTargetRect.offsetBy(Vec2(aSticky.x * aParentScale, aSticky.y * aParentScale))
-                let boundaryRect: MotionRect? = a.boundaryKey.flatMap { bk in
-                    flatNodes.first(where: { $0.key == bk })?.zoomedTargetRect
+            if let a = anchorSpec {
+                if anchorIndexByKey == nil {
+                    var map: [String: Int] = Dictionary(minimumCapacity: count / 4)
+                    flatNodes.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return }
+                        for j in 0..<buf.count {
+                            if let k = (base + j).pointee.key, map[k] == nil {
+                                map[k] = j
+                            }
+                        }
+                    }
+                    anchorIndexByKey = map
                 }
-                let placement = AnchorLayoutHelper.zoomedPlacement(
-                    anchor: a,
-                    triggerZoomed: triggerZoomed,
-                    anchorScale: aParentScale,
-                    localSize: flatNodes[i].localSize,
-                    overlayOwnScale: flatNodes[i].el.scale,
-                    hasScaleTrack: anchoredOverlayHasScaleTrack(flatNodes[i].el, nodeId: flatNodes[i].nodeId),
-                    viewport: viewport,
-                    boundaryRect: boundaryRect
-                )
-                if let overlayKey = flatNodes[i].key {
-                    cxSettings.lastCommittedAnchorPlacements[overlayKey] = (side: placement.side, align: placement.align)
+                if let aIdx = anchorIndexByKey?[a.key] {
+                    let aSticky = aIdx < shifts.count ? shifts[aIdx].sticky : .zero
+                    let aParentScale = flatNodes[aIdx].parentIndex.map { flatNodes[$0].inheritedScale } ?? 1.0
+                    let aZoomed = flatNodes[aIdx].zoomedTargetRect
+                    let triggerZoomed = (aSticky == .zero)
+                        ? aZoomed
+                        : aZoomed.offsetBy(Vec2(aSticky.x * aParentScale, aSticky.y * aParentScale))
+                    let hasScaleTrack = flatNodes[i].element.withValuePointer { elPtr in
+                        anchoredOverlayHasScaleTrack(elPtr.pointee, nodeId: flatNodes[i].nodeId)
+                    }
+                    let boundaryRect: MotionRect? = a.boundaryKey.flatMap { bk in
+                        anchorIndexByKey?[bk].map { flatNodes[$0].zoomedTargetRect }
+                    }
+                    let placement = AnchorLayoutHelper.zoomedPlacement(
+                        anchor: a,
+                        triggerZoomed: triggerZoomed,
+                        anchorScale: aParentScale,
+                        localSize: flatNodes[i].localSize,
+                        overlayOwnScale: ownScale,
+                        hasScaleTrack: hasScaleTrack,
+                        viewport: viewport,
+                        boundaryRect: boundaryRect
+                    )
+                    if let overlayKey = flatNodes[i].key {
+                        cxSettings.lastCommittedAnchorPlacements[overlayKey] = (side: placement.side, align: placement.align)
+                    }
+                    cxSettings.lastCommittedAnchorPlacements[a.key] = (side: placement.side, align: placement.align)
+                    worldX = placement.unscaledOrigin.x
+                    worldY = placement.unscaledOrigin.y
                 }
-                cxSettings.lastCommittedAnchorPlacements[a.key] = (side: placement.side, align: placement.align)
-                worldX = placement.unscaledOrigin.x
-                worldY = placement.unscaledOrigin.y
             }
             if parentIdx == nil, let page = documentPage {
                 worldY -= page.top
             }
             let oldTarget = flatNodes[i].targetRect
-            let newTarget = MotionRect.fromXYWH(worldX, worldY, flatNodes[i].localSize.x, flatNodes[i].localSize.y)
+            let localSize = flatNodes[i].localSize
+            let newTarget = MotionRect.fromXYWH(worldX, worldY, localSize.x, localSize.y)
             flatNodes[i].targetRect = newTarget
             let parentScale = parentIdx.map { flatNodes[$0].inheritedScale } ?? 1.0
             let worldDelta = Vec2(newTarget.x - oldTarget.x, newTarget.y - oldTarget.y)
@@ -7047,20 +7128,26 @@ public final class Runtime<State> {
             if zoomedDelta != .zero {
                 flatNodes[i].zoomedTargetRect = flatNodes[i].zoomedTargetRect.offsetBy(zoomedDelta)
             }
-            let parentScrollSticky: Vec2 = (flatNodes[i].el.anchor != nil && !flatNodes[i].isSticky)
+            let isSticky = flatNodes[i].isSticky
+            let parentScrollSticky: Vec2 = (anchorSpec != nil && !isSticky)
                 ? .zero
                 : (parentIdx.map { shifts[$0].sticky } ?? .zero)
-            let myScrollSticky = computeStickyShift(
-                nodeIndex: i,
-                parentStickyShift: parentScrollSticky,
-                nodes: flatNodes,
-                rectOf: { $0.targetRect }
-            ).shift
+            let myScrollSticky: Vec2
+            if isSticky || hasKeeps {
+                myScrollSticky = computeStickyShift(
+                    nodeIndex: i,
+                    parentStickyShift: parentScrollSticky,
+                    nodes: flatNodes,
+                    rectOf: { $0.targetRect }
+                ).shift
+            } else {
+                myScrollSticky = parentScrollSticky
+            }
             shifts.append((sticky: myScrollSticky, world: worldDelta))
             flatNodes[i].clipRect = inheritedClip
-            flatNodes[i].activeClipFades = inheritedClipFades
+
             var scrollFadeInfo: EdgeFadeSpec? = nil
-            if !flatNodes[i].el.layout.scrollAxes.isEmpty {
+            if hasScrollAxes {
                 let path = flatNodes[i].path
                 let maxExt = scrollMaxExtents[path] ?? .zero
                 let rawScroll = scrollOffsets[path] ?? .zero
@@ -7069,40 +7156,57 @@ public final class Runtime<State> {
                 let clamped = Vec2(clampedX, clampedY)
                 scrollOffsets[path] = clamped
                 flatNodes[i].scrollShift = Vec2(flatNodes[i].flow == .rtl ? -clamped.x : clamped.x, clamped.y)
-                dispatchScrollOffsetObserverIfChanged(for: flatNodes[i], at: cxSettings.scaledTime(at: now), instant: false)
-                if flatNodes[i].el.scrollEdgeFadeWidth > 0 || flatNodes[i].el.scrollFadeStyle.end != nil {
+                if hasScrollObserver {
+                    dispatchScrollOffsetObserverIfChanged(for: flatNodes[i], at: scaledNow, instant: false)
+                }
+                if wantsScrollFade {
                     scrollFadeInfo = computeScrollFadeSpec(for: flatNodes[i])
                 }
             } else {
                 flatNodes[i].scrollShift = .zero
             }
-            flatNodes[i].ownScrollFade = scrollFadeInfo
-            var nodeChildFades = inheritedClipFades
-            if let sf = scrollFadeInfo {
-                nodeChildFades.append(sf)
+            if scrollFadeInfo != nil || !flatNodes[i].cold.isEmpty {
+                flatNodes[i].ownScrollFade = scrollFadeInfo
             }
-            if let cf = flatNodes[i].el.clipFade {
-                nodeChildFades.append(
-                    EdgeFadeSpec(
-                        rect: intersectRects(inheritedClip, newTarget),
-                        widths: cf,
-                        strengths: SIMD4<Float>(repeating: 1.0),
-                        growthRow: flatNodes[i].el.growthReveal == nil ? nil : flatNodes[i].nodeId,
-                        authoredFade: flatNodes[i].el.growthReveal?.authoredFade
+
+            if !hasAnyClipFades && (scrollFadeInfo != nil || clipFadeSpec != nil) {
+                hasAnyClipFades = true
+                childClipFades = [[EdgeFadeSpec]](repeating: [], count: count)
+            }
+            if hasAnyClipFades {
+                let inheritedClipFades = parentIdx.map { childClipFades[$0] } ?? []
+                if !inheritedClipFades.isEmpty || !flatNodes[i].cold.isEmpty {
+                    flatNodes[i].activeClipFades = inheritedClipFades
+                }
+                var nodeChildFades = inheritedClipFades
+                if let sf = scrollFadeInfo {
+                    nodeChildFades.append(sf)
+                }
+                if let cf = clipFadeSpec {
+                    nodeChildFades.append(
+                        EdgeFadeSpec(
+                            rect: intersectRects(inheritedClip, newTarget),
+                            widths: cf,
+                            strengths: SIMD4<Float>(repeating: 1.0),
+                            growthRow: hasGrowthReveal ? flatNodes[i].nodeId : nil,
+                            authoredFade: authoredGrowthFade
+                        )
                     )
-                )
+                }
+                childClipFades[i] = nodeChildFades
+            } else if !flatNodes[i].cold.isEmpty {
+                flatNodes[i].activeClipFades = []
             }
-            childClipFades[i] = nodeChildFades
-            let el = flatNodes[i].el
-            childClips[i] = (el.layout.clipOverflow || el.clipRadius != nil || el.clipCorners != nil || el.clipFade != nil)
-                ? intersectRects(inheritedClip, newTarget)
-                : inheritedClip
+
+            childClips.append(clipsChildren ? intersectRects(inheritedClip, newTarget) : inheritedClip)
             let nid = flatNodes[i].nodeId
             let parentDelta = parentIdx.map { shifts[$0].world } ?? .zero
             let localDelta = Vec2(worldDelta.x - parentDelta.x, worldDelta.y - parentDelta.y)
-            scene.translateFrame(nid, by: localDelta, screenDelta: worldDelta, carryTakeoff: !launchedFlightIds.contains(nid))
+            if localDelta != .zero || worldDelta != .zero {
+                scene.translateFrame(nid, by: localDelta, screenDelta: worldDelta, carryTakeoff: !launchedFlightIds.contains(nid))
+            }
 
-            if i < lastCommittedSpecs.count {
+            if i < specCount {
                 lastCommittedSpecs[i].rect = newTarget
             }
         }
@@ -8255,8 +8359,10 @@ public final class Runtime<State> {
         for j in (ownerIdx + 1)..<flatNodes.count {
             let p = flatNodes[j].path
             if !p.hasPrefix(prefix) { break }
-            let jel = flatNodes[j].el
-            if (jel.focusRingColor != nil || jel.noFocusRing) && focusOwnerIndex(of: j) == ownerIdx {
+            let hasOverride = flatNodes[j].element.withValuePointer { jel in
+                jel.pointee.focusRingColor != nil || jel.pointee.noFocusRing
+            }
+            if hasOverride && focusOwnerIndex(of: j) == ownerIdx {
                 return true
             }
         }
@@ -8264,7 +8370,7 @@ public final class Runtime<State> {
     }
 
     internal func resolvedFocusRingOverlay(
-        el: El<State>,
+        el: borrowing El<State>,
         snapIndex: Int,
         snapPath: String,
         isExiting: Bool,
@@ -8277,8 +8383,10 @@ public final class Runtime<State> {
         pxScale: Float
     ) -> (rect: SIMD4<Float>, radii: SIMD4<Float>, color: Color, widthPx: Float)? {
         guard !el.noFocusRing else { return nil }
+        // Read before the local func: `el` is a borrowing parameter and must not be captured.
+        let customFocusRingRadius = el._cold?.focusRingRadius
         func resolvedRadii(off: Float) -> SIMD4<Float> {
-            if let customR = el._cold?.focusRingRadius {
+            if let customR = customFocusRingRadius {
                 let r = max(0, customR * pxScale + off)
                 return SIMD4<Float>(repeating: r)
             }
@@ -8357,7 +8465,7 @@ public final class Runtime<State> {
     }
 
     private func emitFocusRingIfNeeded(
-        el: El<State>,
+        el: borrowing El<State>,
         snapIndex: Int,
         snapPath: String,
         isExiting: Bool,
@@ -13286,51 +13394,65 @@ public final class Runtime<State> {
         // First non-transparent visual or interactive blocker stops hits on non-ancestor elements beneath it.
         var firstBlockerPath: String? = nil
 
-        for path in orderedPaths.reversed() {
-            guard let idx = nodeByPath[path], idx < flatNodes.count else { continue }
-            let node = flatNodes[idx]
-            if node.effectiveInert { continue }
+        return flatNodes.withUnsafeBufferPointer { buf -> (node: FlatNode, rect: MotionRect, localPoint: Vec2)? in
+            guard let base = buf.baseAddress else { return nil }
+            let nodeCount = buf.count
+            for path in orderedPaths.reversed() {
+                guard let idx = nodeByPath[path], idx < nodeCount else { continue }
+                let nodePtr = base + idx
+                if nodePtr.pointee.effectiveInert { continue }
 
-            let geom = hitGeometryByPath[path]
-            if let geom {
-                if geom.isExiting || geom.opacity <= 0.001 { continue }
-                guard let localWindowPt = geom.unturnedLocalPoint(for: point) else { continue }
-                if hasActiveTextLinks(node.el) && !node.el.isSelectable && linkIndex(atPath: path, at: point) == nil {
-                    continue
-                }
+                let geom = hitGeometryByPath[path]
+                if let geom {
+                    if geom.isExiting || geom.opacity <= 0.001 { continue }
+                    guard let localWindowPt = geom.unturnedLocalPoint(for: point) else { continue }
+                    let linkOnly = nodePtr.pointee.element.withValuePointer { elPtr in
+                        hasActiveTextLinks(elPtr.pointee) && !elPtr.pointee.isSelectable
+                    }
+                    if linkOnly && linkIndex(atPath: path, at: point) == nil {
+                        continue
+                    }
 
-                if !ignoreBlockers, let blocker = firstBlockerPath, !blocker.hasPrefix(path + "/") {
-                    continue
-                }
-                if predicate == nil || predicate!(node) {
-                    return (node, geom.rect, Vec2(localWindowPt.x - geom.rect.x, localWindowPt.y - geom.rect.y))
-                }
-                if !ignoreBlockers && firstBlockerPath == nil && (geom.hasVisualBlocker || geom.isInteractiveBlocker) {
-                    firstBlockerPath = path
-                }
-            } else {
-                if node.el.opacity <= 0.001 { continue }
-                let infoRect = presentedRectByPath[path] ?? node.targetRect
-                let hitBox = intersectRects(node.clipRect, infoRect)
-                guard halfOpenContains(hitBox, point) else { continue }
-                if hasActiveTextLinks(node.el) && !node.el.isSelectable && linkIndex(atPath: path, at: point) == nil {
-                    continue
-                }
-                if !ignoreBlockers, let blocker = firstBlockerPath, !blocker.hasPrefix(path + "/") {
-                    continue
-                }
-                if predicate == nil || predicate!(node) {
-                    return (node, infoRect, Vec2(point.x - infoRect.x, point.y - infoRect.y))
-                }
-                let hasVis = node.el.background.a > 0.001 || node.el.gradient != nil ||
-                    (node.el.borderWidth > 0 && node.el.borderColor.a > 0.001) ||
-                    node.el.imagePayload != nil || node.el.pixelsPayload != nil || node.el.backdropBlur >= 0.5 || !node.el.shapes.isEmpty
-                if !ignoreBlockers && firstBlockerPath == nil && (hasVis || node.el.explicitHit || node.el.isModal) {
-                    firstBlockerPath = path
+                    if !ignoreBlockers, let blocker = firstBlockerPath, !blocker.hasPrefix(path + "/") {
+                        continue
+                    }
+                    if predicate == nil || predicate!(nodePtr.pointee) {
+                        return (nodePtr.pointee, geom.rect, Vec2(localWindowPt.x - geom.rect.x, localWindowPt.y - geom.rect.y))
+                    }
+                    if !ignoreBlockers && firstBlockerPath == nil && (geom.hasVisualBlocker || geom.isInteractiveBlocker) {
+                        firstBlockerPath = path
+                    }
+                } else {
+                    let (opacity, linkOnly, hasVis, isBlocker) = nodePtr.pointee.element.withValuePointer { elPtr -> (Float, Bool, Bool, Bool) in
+                        let op = elPtr.pointee.opacity
+                        if op <= 0.001 { return (op, false, false, false) }
+                        let lo = hasActiveTextLinks(elPtr.pointee) && !elPtr.pointee.isSelectable
+                        let vis = elPtr.pointee.background.a > 0.001 || elPtr.pointee.gradient != nil ||
+                            (elPtr.pointee.borderWidth > 0 && elPtr.pointee.borderColor.a > 0.001) ||
+                            elPtr.pointee.imagePayload != nil || elPtr.pointee.pixelsPayload != nil ||
+                            elPtr.pointee.backdropBlur >= 0.5 || !elPtr.pointee.shapes.isEmpty
+                        return (op, lo, vis, elPtr.pointee.explicitHit || elPtr.pointee.isModal)
+                    }
+                    if opacity <= 0.001 { continue }
+                    let infoRect = presentedRectByPath[path] ?? nodePtr.pointee.targetRect
+                    let hitBox = intersectRects(nodePtr.pointee.clipRect, infoRect)
+                    guard halfOpenContains(hitBox, point) else { continue }
+                    if linkOnly && linkIndex(atPath: path, at: point) == nil {
+                        continue
+                    }
+                    if !ignoreBlockers, let blocker = firstBlockerPath, !blocker.hasPrefix(path + "/") {
+                        continue
+                    }
+                    if predicate == nil || predicate!(nodePtr.pointee) {
+                        return (nodePtr.pointee, infoRect, Vec2(point.x - infoRect.x, point.y - infoRect.y))
+                    }
+                    if !ignoreBlockers && firstBlockerPath == nil && (hasVis || isBlocker) {
+                        firstBlockerPath = path
+                    }
                 }
             }
+            return nil
         }
-        return nil
     }
 
     internal func hitTestAll(
