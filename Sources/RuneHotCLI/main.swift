@@ -8,6 +8,7 @@ import Darwin
 import Glibc
 #endif
 
+#if os(macOS) || os(Linux) || os(Windows)
 // MARK: - rune-hot Developer CLI
 
 enum RuneHotCLI {
@@ -513,3 +514,7 @@ enum RuneHotCLI {
 }
 
 RuneHotCLI.main()
+#else
+// rune-hot drives swiftc through Foundation.Process, which exists only on desktop platforms.
+print("rune-hot is only available on macOS, Linux, and Windows.")
+#endif

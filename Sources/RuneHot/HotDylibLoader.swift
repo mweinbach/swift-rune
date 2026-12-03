@@ -225,8 +225,9 @@ public final class HotDylibCompiler: @unchecked Sendable {
     /// Compiles `sourceFiles` into a fresh monotonically numbered `.dylib` via temp file + atomic rename
     /// (preventing Apple Silicon code-signature invalidation and dyld path caching).
     public func compile(sourceFiles: [URL]) -> Result<CompileOutput, CompileFailure> {
-        #if os(WASI)
-        return .failure(CompileFailure([HotBuildError(source: "swift", message: "Direct swiftc compilation unavailable on WASI")]))
+        #if !(os(macOS) || os(Linux) || os(Windows))
+        // `Foundation.Process` only exists on desktop platforms (iOS/tvOS/watchOS/visionOS/WASI).
+        return .failure(CompileFailure([HotBuildError(source: "swift", message: "Direct swiftc compilation unavailable on this platform")]))
         #else
         guard !sourceFiles.isEmpty else {
             return .failure(CompileFailure([HotBuildError(source: "swift", message: "No Swift source files supplied")]))

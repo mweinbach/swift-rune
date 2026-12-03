@@ -581,13 +581,13 @@ public enum RuneLauncherApp {
         #if os(macOS)
         launcherOptions = WindowOptions.launcherPanel()
         #else
-        launcherOptions = WindowOptions(
+        launcherOptions = ConfiguredWindowOptions(options: WindowOptions(
             minSize: Vec2(360.0, 140.0),
             resizable: true,
             transparent: true,
             borderless: true,
             visible: false
-        ).configured()
+        ))
         #endif
 
         var windows: [AnyWindowSpec] = [
