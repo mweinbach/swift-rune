@@ -1009,6 +1009,8 @@ public final class Runtime<State> {
     internal var armedDragOut: (path: String, key: String?, startWindow: Vec2, bounds: MotionRect, threshold: Float)? = nil
     internal var activeDragOut: (path: String, key: String?, onEnd: ((inout State, DragOutcome, inout Tx) -> Void)?)? = nil
     internal var pendingDragOutStart: DragOutStart? = nil
+    /// In-app typed payload drag and drop state (`runtime/input/app_drag.rs`, `Runtime/AppDragRuntime.swift`).
+    internal let appDragState = AppDragState<State>()
     /// Whether standalone physical modifier transitions (`ModifierKey`) are tracked and dispatched (`keys.rs`).
     public var modifierKeysEnabled: Bool {
         get { inputMachines.modifierKeys.enabled }
@@ -1993,7 +1995,7 @@ public final class Runtime<State> {
     public var hasPendingCommit: Bool { needsCommit || textSystem.windowFontFamiliesBehind }
 
     /// Whether any deferred layout or paint observer callbacks await the next frame.
-    public var hasPendingActions: Bool { !pendingLayoutActions.isEmpty || !pendingPaintHovers.isEmpty }
+    public var hasPendingActions: Bool { !pendingLayoutActions.isEmpty || !pendingPaintHovers.isEmpty || hasQueuedAppDragActions }
 
     /// Supplies the native content origin in physical desktop pixels for drag reports.
     public func setWindowPixels(_ origin: (Int32, Int32)?) {
@@ -2307,6 +2309,7 @@ public final class Runtime<State> {
         frameLandingHoldIds.removeAll(keepingCapacity: true)
         finishKeeps(cut: false)
         finishPostFrameHooks(at: now)
+        observeAppDragModal()
         if rewindRecorder != nil {
             captureRewindFrame(at: now)
         }
@@ -2532,6 +2535,7 @@ public final class Runtime<State> {
         frameTookDispatchedInput()
         dispatchPendingPaintHover(at: now, allowSettleBeforeInput: false)
         flushPlatformFrameWork(at: now)
+        flushAppDragFrameWork(at: now)
         pollPlaygroundIfNeeded(at: now)
         applyPlaygroundIfNeeded(at: now)
         flushPendingPasteRequests(at: now)
@@ -13843,7 +13847,7 @@ public final class Runtime<State> {
         let h = node.el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onBackgroundPress != nil || h.onDoubleClick != nil ||
             h.onPointerDown != nil || h.onDrag != nil || h.dragOut != nil || h.pointerLockHandler != nil ||
-            node.el.attachedDragOutItem != nil || h.editLens != nil ||
+            node.el.attachedDragOutItem != nil || node.el.appDragSource != nil || h.editLens != nil ||
             nodeTakesFocus(node.el) || node.el.pressBg != nil || node.el.pressColor != nil || node.el.pressScaleFactor != nil ||
             node.el.isModal || node.el.pressFocusesBelow || (node.el.role == .button && node.el.explicitHit)
     }
@@ -13936,6 +13940,7 @@ public final class Runtime<State> {
             }
         }
 
+        if appDragState.store.isGloballyActive { appDragPointerMove(to: pos) }
         let moveHits = hitTestAll(at: pos, predicate: { $0.el.handlers.onPointerMove != nil })
         var moveDispatched = false
         var moveAllLiveOnly = true
@@ -13960,6 +13965,9 @@ public final class Runtime<State> {
         }
 
         if checkArmedDragOutMove(to: pos, at: now) {
+            return
+        }
+        if stepPendingAppDrag(to: pos, at: now) {
             return
         }
 
@@ -14253,6 +14261,7 @@ public final class Runtime<State> {
         // last position before targeting the new press (`13c24067e`).
         if button == .primary {
             pressDownEndPriorPrimaryPress(at: now, mouse: mouse)
+            cancelAppDragWith(escaped: false)
         }
         if button != .secondary {
             primaryPointerHeld = true
@@ -14925,8 +14934,13 @@ public final class Runtime<State> {
         } else {
             armedDragOut = nil
         }
+        // An in-app payload drag source arms instead of `onDrag` (`press.rs` `app_drag_threshold`).
+        let armsAppDrag = optedButton && button == .primary && !hasDragOut && node.el.appDragSource != nil
+        if armsAppDrag {
+            armAppDrag(path: node.path, origin: pos, threshold: node.el.handlers.dragThreshold ?? DragItem.defaultThreshold)
+        }
 
-        if optedButton && node.el.handlers.onDrag != nil && !hasDragOut {
+        if optedButton && node.el.handlers.onDrag != nil && !hasDragOut && !armsAppDrag {
             let dragLiveOnly = pressDownStartDrag(
                 nodeIndex: nodeIndex,
                 at: pos,
@@ -14969,6 +14983,11 @@ public final class Runtime<State> {
             endInputDispatch(inputMark, queuedAction: releaseQueuedPress)
         }
         if button == .primary, endActiveEdgeDrag(at: pos, touchId: nil, cancelled: false, at: now) {
+            pointerPosition = pos
+            primaryPointerHeld = false
+            return
+        }
+        if button == .primary, finishAppDragOnUp(at: pos) {
             pointerPosition = pos
             primaryPointerHeld = false
             return
@@ -15350,6 +15369,9 @@ public final class Runtime<State> {
         defer {
             activeByKeys = prevByKeys
         }
+        if case .key(let code, _, true, _) = event, code == .escape, escapeAppDrag() {
+            return true
+        }
         if case .key(let code, _, true, _) = event, code == .escape, cancelActiveDrag(at: nil, time: now) {
             return true
         }
@@ -15491,6 +15513,9 @@ public final class Runtime<State> {
         dismissHelp(at: now)
         // 1. Escape releases pointer lock or cancels an in-progress drag (`DragPhase.up`, `isCancelled = true`)
         if ev.key == .escape, releasePointerLock(at: now) {
+            return true
+        }
+        if ev.key == .escape, escapeAppDrag() {
             return true
         }
         if ev.key == .escape, cancelActiveDrag(at: nil, time: now) {

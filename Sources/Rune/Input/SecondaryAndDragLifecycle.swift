@@ -74,7 +74,7 @@ extension Runtime {
 
     /// Whether an outbound OS drag completion is pending (`Runtime::drag_ends_pending`).
     public var dragEndsPending: Bool {
-        !inputMachines.dragEndSink.isEmpty
+        !inputMachines.dragEndSink.isEmpty || hasAppDragPending
     }
 
     // MARK: - Pointer Leave, Window Move, Cancel & Lost Release
@@ -89,6 +89,9 @@ extension Runtime {
             inputMachines.pressedLeft = true
         } else {
             pointerExit(at: now)
+        }
+        if appDragState.hasHover || appDragState.store.isGloballyActive {
+            appDragPointerLeave()
         }
     }
 
@@ -185,6 +188,8 @@ extension Runtime {
     /// and `onDragEnd(..., cancelled: true)` (`pointer.rs:122`).
     @discardableResult
     internal func cancelActiveDrag(at point: Vec2? = nil, time now: Double) -> Bool {
+        // An in-app payload drag cancels first (`cancel_drag_with` -> `cancel_app_drag_with`).
+        if cancelAppDragForDragCancel() { return true }
         guard let drag = activeDrag else {
             guard selectionState.isDraggingSelection || selectionState.edgeScroll.isRunning else {
                 return false

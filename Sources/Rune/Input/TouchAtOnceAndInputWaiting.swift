@@ -132,6 +132,7 @@ extension Runtime {
         let h = node.el.handlers
         return h.onClick != nil || h.onClickPress != nil || h.onDoubleClick != nil || h.onHover != nil
             || h.onDrag != nil || h.dragOut != nil || node.el.attachedDragOutItem != nil
+            || node.el.appDragSource != nil
     }
 
     /// `top_target`'s test: an element that takes primary input, selectable text included.
