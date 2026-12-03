@@ -519,6 +519,7 @@ extension Runtime {
         vState.gap = virtualGapY(el.layout)
         let prevKeys = vState.lastKeys
         let isIndexed = (el.virtualRowsSource != nil)
+        vState.captureA11ySetPositions(from: el, indexed: isIndexed)
         let est = el.effectiveVirtualEstimate
 
         let count: Int

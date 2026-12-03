@@ -158,10 +158,13 @@ private final class AccessibilityProjectionRead {
     fileprivate struct VirtualIndex {
         let places: VirtualRowPlaces<String>
         let mounted: Range<Int>
+        /// `El.virtualRowSetPos` / eager `virtualize` set placement (upstream 42b15002b).
+        let setSource: VirtualA11ySetSource
 
         init(_ list: RuntimeVirtualListState) {
             places = list.rowPlaces
             mounted = list.lastMountedRange
+            setSource = list.a11ySetSource
         }
 
         func position(path: String, key: String?) -> Int? {
@@ -1339,13 +1342,12 @@ public extension Runtime {
             let isOrderedSetContainer = AccessibilityRoleRules.orderedSet(role: resolvedRole, rawRole: el.a11yRawRole)
             let isTableContainer = AccessibilityRoleRules.tableContainer(resolvedRole)
             let virtualPos = parentList?.position(path: node.path, key: node.key)
-            let virtualParentLen = parentList?.places.keys.count
+            // `a11y_virtual_set_pos` (upstream 42b15002b): `El.virtualRowSetPos` / eager `virtualize` filtering.
+            let virtualSet = isSetItem ? virtualPos.flatMap {
+                parentList?.setSource.setPos(rowIndex: $0, containerIsOrderedSet: AccessibilityRoleRules.orderedSet(role: parentCtx.role, rawRole: parentCtx.rawRole))
+            } : nil
 
-            let resolvedPosInSet: Int? = {
-                if let explicit = el.a11yPosInSet?.position { return max(1, explicit) - 1 }
-                if isSetItem, let pos = virtualPos { return pos }
-                return nil
-            }()
+            let resolvedPosInSet = VirtualA11ySetResolver.positionInSet(explicit: el.a11yPosInSet?.position, virtual: virtualSet)
 
             // Propagate child `positionInSet(_, size)` up to ordered-set containers respecting level ordering
             // so deeper levelled items in a flat tree do not overwrite the top level's size.
@@ -1379,14 +1381,12 @@ public extension Runtime {
                     return explicit
                 }
                 if let containerSize = containerPropagatedSetSize { return containerSize }
-                if let ownerCount = virtualOwner?.places.keys.count, isOrderedSetContainer {
-                    return ownerCount
+                if isOrderedSetContainer, let ownerSize = virtualOwner?.setSource.containerSetSize(containerIsOrderedSet: true) {
+                    return ownerSize
                 }
                 // Virtual list items carry `sizeOfSet` for both ordered-set containers (`list`/`listbox`)
                 // and non-set containers (`article` in a virtual `log`/`region`/`scrollView`, commit 0ce3699cf).
-                if isSetItem, let vLen = virtualParentLen {
-                    return vLen
-                }
+                if let virtualSet { return virtualSet.size }
                 return nil
             }()
 

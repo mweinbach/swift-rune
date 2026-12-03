@@ -198,6 +198,10 @@ internal struct RuntimeVirtualListState: Sendable {
     /// start), if any (`VirtualList::pinned_header`).
     var pinnedHeader: Int? = nil
     var gap: Float = 0
+    /// `El.virtualRowSetPos` callback and eager `virtualize` item ordinals (`VirtualList::{set_pos,
+    /// eager_set_items}`, upstream 42b15002b; see Accessibility/VirtualRowSetPos.swift).
+    var setPos: VirtualRowSetPos? = nil
+    var eagerSetItems: VirtualEagerSetItems? = nil
 
     /// The rows' extent, their padding included, for rows totalling `total` (`VirtualList::extent`).
     func extent(total: Float) -> Float {
