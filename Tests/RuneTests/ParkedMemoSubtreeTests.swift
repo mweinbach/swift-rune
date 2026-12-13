@@ -174,14 +174,15 @@ struct ParkedMemoSubtreeTests {
             #expect(rt.retainedLayout.liveSlotCount == rt.flatNodes.count)
             #expect(stats.count <= ParkedMemoStore.countLimit)
             #expect(stats.nodes <= ParkedMemoStore.nodeLimit)
-            #expect(stats.bytes <= ParkedMemoStore.byteLimit)
+            #expect(stats.accountedBytes <= ParkedMemoStore.byteLimit)
+            #expect(stats.leaseBytes <= ParkedMemoStore.byteLimit)
         }
         #if os(iOS) || os(Android) || os(WASI)
         #expect(ParkedMemoStore.countLimit == 16)
         #expect(ParkedMemoStore.byteLimit == 2 << 20)
         #else
         #expect(ParkedMemoStore.countLimit == 256)
-        #expect(ParkedMemoStore.byteLimit == 4 << 20)
+        #expect(ParkedMemoStore.byteLimit == 3 << 20)
         #endif
         #expect(rt.memo.parkedMemoStatistics.count == ParkedMemoStore.countLimit)
         #expect(rt.memo.parkedMemoStatistics.leaseBytes > 0)
@@ -203,24 +204,24 @@ struct ParkedMemoSubtreeTests {
         #expect(rt.memo.parkedMemoStatistics.leaseBytes == 0)
     }
 
-    @Test func nineTabsRetainBoundedLabelsWithFullBuildGeometry() throws {
+    @Test func nineTabsReleaseParkedLabelsAndRecoverMeasuredGeometry() throws {
         let rt = runtime(), clients = [rt, runtime(false)]
         step(clients, 0)
+        let original = rt.nodeTextLayouts.mapValues { $0.box }
+        #expect(original.count == 8)
         for tab in 1...8 { step(clients, tab, tab: tab) }
         let stats = rt.memo.parkedMemoStatistics
         #expect(stats.count == 8)
-        #expect(stats.retainedTextLayouts >= 64)
-        #expect(stats.bytes <= ParkedMemoStore.byteLimit)
-        let first = try #require(rt.memo.parkedMemoRecords().first)
-        // Remove ordinary layout-cache hits so only the parked projection
-        // can recover the original immutable label objects.
+        #expect(stats.accountedBytes <= ParkedMemoStore.byteLimit)
+        #expect(stats.leaseBytes <= ParkedMemoStore.byteLimit)
+        // A warm projection must leave the fresh layout in place even if
+        // another owner still holds a reference to a previously drawn label.
         for client in clients { client.textSystem.clearLayoutCaches() }
         step(clients, 9, tab: 0)
         #expect(rt.memo.parkedMemoStatistics.splices > stats.splices)
-        #expect(first.textLayouts.count == 8)
-        for (id, box) in first.textLayouts {
+        for (id, box) in original {
             let layout = try #require(rt.nodeTextLayouts[id])
-            #expect(layout.box === box)
+            #expect(layout.box !== box)
             #expect(layout.box.shapeKey == box.shapeKey)
             #expect(layout.box.shaped.size == box.shaped.size)
         }
@@ -249,11 +250,17 @@ struct ParkedMemoSubtreeTests {
             return col().key("root").sizeFull().child(body)
         }
         _ = rt.frame(at: 0)
-        #expect(rt.nodeTextLayouts.values.contains { $0.box.shaped.custom != nil })
+        let original = rt.nodeTextLayouts.values.first { $0.box.shaped.custom != nil }?.box
+        #expect(original != nil)
         rt.update(at: 0.02) { tab, tx in tab = 1; tx.instant() }
         _ = rt.frame(at: 0.02)
         #expect(rt.memo.parkedMemoStatistics.count == 1)
-        #expect(rt.memo.parkedMemoStatistics.retainedTextLayouts == 0)
+        rt.textSystem.clearLayoutCaches()
+        rt.update(at: 0.04) { tab, tx in tab = 0; tx.instant() }
+        _ = rt.frame(at: 0.04)
+        let current = rt.nodeTextLayouts.values.first { $0.box.shaped.custom != nil }?.box
+        #expect(current != nil && current !== original)
+        #expect(current?.shaped.size == original?.shaped.size)
     }
 
     @Test func oneLargeDetachParksInDocumentOrderWithinTheStagingBudget() {
@@ -291,8 +298,8 @@ struct ParkedMemoSubtreeTests {
         let rt = runtime()
         step([rt], 0)
         step([rt], 1, tab: 1)
-        let singleBytes = rt.memo.parkedMemoStatistics.bytes
-        #expect(singleBytes > 0)
+        let singleBytes = rt.memo.parkedMemoStatistics.accountedBytes
+        #expect(singleBytes > rt.memo.parkedMemoStatistics.bytes)
         rt.memo.evictPrefix("tab-0")
         #expect(rt.memo.parkedMemoStatistics.count == 0)
         #if DEBUG
@@ -302,7 +309,8 @@ struct ParkedMemoSubtreeTests {
         let first = rt.memo.parkedMemoRecords().first?.root
         step([rt], 3, tab: 3)
         #expect(rt.memo.parkedMemoStatistics.count == 1)
-        #expect(rt.memo.parkedMemoStatistics.bytes <= singleBytes + 256)
+        #expect(rt.memo.parkedMemoStatistics.accountedBytes <= singleBytes + 256)
+        #expect(rt.memo.parkedMemoStatistics.leaseBytes <= singleBytes + 256)
         #expect(rt.memo.parkedMemoRecords().first?.root != first)
         rt.memo.rest()
         rt.memo.setParkedMemoLimitForTesting(1)

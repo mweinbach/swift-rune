@@ -474,6 +474,27 @@ private struct RetainedSlot: Sendable {
 /// Retained flat-arena layout store integrated with commit-pass reconciliation
 /// (mirroring `rune_taffy::LayoutStore`).
 public struct LayoutStore: Sendable {
+    // A dense owner array avoids random hash probes when testing a cached
+    // subtree. Zero also denotes an unused slot, so track its real owner.
+    private var slotKeys: [UInt64] = []
+    private var zeroKeySlot: UInt32?
+    private var boxWrites = CommittedBoxWrites()
+
+    @inline(__always)
+    internal func slotOwnsKey(_ key: UInt64, _ slot: SlotId) -> Bool {
+        let i = Int(slot.rawValue)
+        let match = key == 0 ? zeroKeySlot == slot.rawValue : i < slotKeys.count && slotKeys[i] == key
+        assert(match == (byKey.get(key) == slot.rawValue))
+        return match
+    }
+
+    /// An applied tree has copied the latest boxes. Failed layout attempts
+    /// must leave this set intact so a retry sees every applicable write.
+    public mutating func clearBoxWritten() { boxWrites.arm() }
+    public var boxesCleanSinceApply: Bool { boxWrites.armed }
+    @inline(__always)
+    public func isBoxWritten(_ slot: SlotId) -> Bool { boxWrites.contains(Int(slot.rawValue)) }
+
     private var slots: [RetainedSlot] = []
     private var measures: [UInt32: UInt64] = [:]
     private var cacheOverflows = CacheOverflowPool()
@@ -495,6 +516,7 @@ public struct LayoutStore: Sendable {
     public init(capacity: Int = 32) {
         slots.reserveCapacity(capacity)
         nodeIdx.reserveCapacity(capacity)
+        slotKeys.reserveCapacity(capacity)
         byKey = SlotIndexMap(minimumCapacity: capacity)
         prevChildren.reserveCapacity(capacity)
         currChildren.reserveCapacity(capacity)
@@ -527,7 +549,7 @@ public struct LayoutStore: Sendable {
 
     public func canReuse(key: UInt64, slot: SlotId) -> Bool {
         let idx = Int(slot.rawValue)
-        return byKey.get(key) == slot.rawValue
+        return slotOwnsKey(key, slot)
             && idx < nodeIdx.count
             && nodeIdx[idx] == unmountedIdx
             && !slots[idx].mutated
@@ -564,6 +586,8 @@ public struct LayoutStore: Sendable {
         let batch = Array(items)
         for (oldKey, _, slot, _) in batch {
             let removed = byKey.remove(oldKey)
+            slotKeys[Int(slot.rawValue)] = 0
+            if oldKey == 0 { zeroKeySlot = nil }
             assert(removed == slot.rawValue, "rekeyAndReuseBatch: oldKey \(oldKey) did not map to slot \(slot.rawValue)")
         }
         for (_, newKey, slot, nodeIndex) in batch {
@@ -571,13 +595,20 @@ public struct LayoutStore: Sendable {
                 roundedLayouts.removeValue(forKey: stale)
                 coldAux.removeValue(forKey: stale)
                 if !gridDetails.isEmpty { gridDetails.removeValue(forKey: stale) }
+                measures.removeValue(forKey: stale)
+                cacheOverflows.release(&slots[Int(stale)].overflow)
                 slots[Int(stale)] = RetainedSlot()
+                nodeIdx[Int(stale)] = unmountedIdx
+                slotKeys[Int(stale)] = 0
+                if newKey == 0 { zeroKeySlot = nil }
                 free.append(stale)
                 if prevLive > 0 {
                     prevLive -= 1
                 }
             }
             byKey.set(newKey, slot.rawValue)
+            slotKeys[Int(slot.rawValue)] = newKey
+            if newKey == 0 { zeroKeySlot = slot.rawValue }
             reuseSlot(slot, nodeIndex: nodeIndex)
         }
     }
@@ -608,6 +639,7 @@ public struct LayoutStore: Sendable {
 
         if let s = byKey.get(key) {
             let idx = Int(s)
+            assert(slotOwnsKey(key, SlotId(s)))
             let firstVisit = nodeIdx[idx] == unmountedIdx
             if firstVisit {
                 visitedExisting += 1
@@ -644,6 +676,7 @@ public struct LayoutStore: Sendable {
 
                 let styleChanged = slotBuf[idx].style != style
                 if styleChanged {
+                    boxWrites.mark(idx)
                     slotBuf[idx].preserveStylePaddingIfNeeded(newStyle: style, slotRaw: s, coldAux: &coldAux)
                     slotBuf[idx].style = style
                 }
@@ -692,19 +725,24 @@ public struct LayoutStore: Sendable {
                 s = freeS
                 slots[Int(freeS)] = slot
                 nodeIdx[Int(freeS)] = nodeIndex
+                slotKeys[Int(freeS)] = key
             } else {
                 if slots.count == slots.capacity {
                     let nextCap = Swift.max(32, slots.count + (slots.count >> 1))
                     slots.reserveCapacity(nextCap)
                     nodeIdx.reserveCapacity(nextCap)
+                    slotKeys.reserveCapacity(nextCap)
                 }
                 s = UInt32(slots.count)
                 slots.append(slot)
                 nodeIdx.append(nodeIndex)
+                slotKeys.append(key)
             }
             if let measure { measures[s] = measure }
             mutatedSlots.append(s)
             byKey.set(key, s)
+            if key == 0 { zeroKeySlot = s }
+            boxWrites.mark(Int(s))
             return (SlotId(s), true)
         }
     }
@@ -721,6 +759,8 @@ public struct LayoutStore: Sendable {
                 if slots[Int(s)].hasContext { measures.removeValue(forKey: s) }
                 cacheOverflows.release(&slots[Int(s)].overflow)
                 slots[Int(s)] = RetainedSlot()
+                slotKeys[Int(s)] = 0
+                if k == 0 { zeroKeySlot = nil }
                 free.append(s)
                 toRemove.append(k)
             }
@@ -786,6 +826,9 @@ public struct LayoutStore: Sendable {
         var nextNodeIdx: [UInt32] = []
         nextNodeIdx.reserveCapacity(capacity)
         var nextKeys = SlotIndexMap(minimumCapacity: capacity)
+        var owners: [UInt64] = []
+        owners.reserveCapacity(capacity)
+        var zero: UInt32?
         byKey.forEach { key, old in
             let dest = UInt32(nextSlots.count)
             let index = Int(old)
@@ -795,6 +838,8 @@ public struct LayoutStore: Sendable {
             let node = nodeIdx[index]
             remap(node, SlotId(dest))
             nextKeys.set(key, dest)
+            owners.append(key)
+            if key == 0 { zero = dest }
             nextSlots.append(slot)
             nextNodeIdx.append(node)
         }
@@ -831,6 +876,9 @@ public struct LayoutStore: Sendable {
         slots = nextSlots
         nodeIdx = nextNodeIdx
         byKey = nextKeys
+        slotKeys = owners
+        zeroKeySlot = zero
+        boxWrites.disarm()
         free = []
     }
 
@@ -846,10 +894,13 @@ public struct LayoutStore: Sendable {
         if live == 0 {
             slots.removeAll(keepingCapacity: !idleRest)
             nodeIdx.removeAll(keepingCapacity: !idleRest)
+            slotKeys.removeAll(keepingCapacity: !idleRest)
+            zeroKeySlot = nil
             free.removeAll(keepingCapacity: !idleRest)
             if !idleRest {
                 trimArray(&slots, to: 64)
                 trimArray(&nodeIdx, to: 64)
+                trimArray(&slotKeys, to: 64)
             }
             mutatedSlots.removeAll(keepingCapacity: !idleRest)
             currChildren.removeAll(keepingCapacity: !idleRest)
@@ -888,6 +939,7 @@ public struct LayoutStore: Sendable {
         while nodeIdx.last == unmountedIdx {
             slots.removeLast()
             nodeIdx.removeLast()
+            slotKeys.removeLast()
         }
         if slots.count < before {
             let end = UInt32(slots.count)
@@ -897,10 +949,12 @@ public struct LayoutStore: Sendable {
         let cap = idleRest ? slots.count : max(64, slots.count * 2)
         trimArray(&slots, to: cap)
         trimArray(&nodeIdx, to: cap)
+        trimArray(&slotKeys, to: cap)
     }
 
     private mutating func trimAuxiliary(idleRest: Bool, remapped: Bool) {
         byKey.trim(idleRest: idleRest)
+        boxWrites.trim(slots: slots.count, idleRest: idleRest)
         if !remapped {
             trimSideTable(&measures, minimum: 16, idleRest: idleRest)
             trimSideTable(&gridDetails, minimum: 8, idleRest: idleRest)
@@ -938,7 +992,7 @@ public struct LayoutStore: Sendable {
     }
 
     public func mountedStyle(key: UInt64, slot: SlotId) -> TaffyStyle? {
-        guard byKey.get(key) == slot.rawValue else { return nil }
+        guard slotOwnsKey(key, slot) else { return nil }
         let i = Int(slot.rawValue)
         guard nodeIdx.indices.contains(i), nodeIdx[i] != unmountedIdx else { return nil }
         return slots[i].style
@@ -1002,6 +1056,7 @@ public struct LayoutStore: Sendable {
             slots[idx].mutated = true
             mutatedSlots.append(id.rawValue)
         }
+        boxWrites.mark(idx)
         slots[idx].preserveStylePaddingIfNeeded(newStyle: style, slotRaw: id.rawValue, coldAux: &coldAux)
         slots[idx].style = style
         if !gridDetails.isEmpty { gridDetails.removeValue(forKey: id.rawValue) }
@@ -1018,6 +1073,7 @@ public struct LayoutStore: Sendable {
     /// input key from the temporary style.
     public mutating func restoreStyleAfterSubtree(_ id: SlotId, style: TaffyStyle) {
         let index = Int(id.rawValue)
+        boxWrites.mark(index)
         slots[index].preserveStylePaddingIfNeeded(newStyle: style, slotRaw: id.rawValue, coldAux: &coldAux)
         slots[index].style = style
         if !gridDetails.isEmpty && style.display != .grid {
@@ -1082,6 +1138,7 @@ public struct LayoutStore: Sendable {
         swap(&coldAux, &adapter.coldAux)
         swap(&roundedLayouts, &adapter.roundedLayouts)
         swap(&gridDetails, &adapter.gridDetails)
+        swap(&boxWrites, &adapter.boxWrites)
         let rootNode = root.toNodeId
         computeRootLayout(tree: adapter, root: rootNode, availableSpace: availableSpace)
         lastComputedNodes = adapter.computedNodes
@@ -1094,23 +1151,28 @@ public struct LayoutStore: Sendable {
         swap(&roundedLayouts, &adapter.roundedLayouts)
         swap(&gridDetails, &adapter.gridDetails)
         swap(&coldAux, &adapter.coldAux)
+        swap(&boxWrites, &adapter.boxWrites)
         swap(&slots, &adapter.slots)
         swap(&cacheOverflows, &adapter.cacheOverflows)
     }
 
     private func clearRounding(adapter: LayoutStoreAdapter, node: NodeId) {
         adapter.visitSubtree(node, inheriting: ()) { child, _ in
-            adapter.roundedLayouts.removeValue(forKey: UInt32(child.index))
+            if adapter.roundedLayouts.removeValue(forKey: UInt32(child.index)) != nil {
+                adapter.boxWrites.mark(child.index)
+            }
         }
     }
 
     public func storageStats() -> StorageStats {
         let slotCapacity = slots.capacity
         let bytesPerSlot = MemoryLayout<RetainedSlot>.stride + MemoryLayout<UInt32>.stride
+            + MemoryLayout<UInt64>.stride
         let indexCapacity = nodeIdx.capacity + prevChildren.capacity + currChildren.capacity +
             childScratch.capacity + free.capacity + mutatedSlots.capacity
         let inlineBufferBytes = slotCapacity * MemoryLayout<RetainedSlot>.stride +
             indexCapacity * MemoryLayout<UInt32>.stride + byKey.heapBytes
+            + (slotKeys.capacity + boxWrites.words.capacity) * MemoryLayout<UInt64>.stride
         var seenStyles: Set<UnsafeRawPointer> = []
         var coldStyleBytes = 0
         byKey.forEachValue { s in
@@ -1180,7 +1242,46 @@ extension LayoutEngine {
     }
 }
 
+private struct CommittedBoxWrites: Sendable {
+    var armed = false
+    var words: [UInt64] = []
+
+    @inline(__always)
+    mutating func mark(_ index: Int) {
+        guard armed else { return }
+        let word = index >> 6
+        if word >= words.count { words.append(contentsOf: repeatElement(0, count: word + 1 - words.count)) }
+        words[word] |= 1 &<< (index & 63)
+    }
+
+    @inline(__always)
+    func contains(_ index: Int) -> Bool {
+        let word = index >> 6
+        return !armed || (word < words.count && words[word] & (1 &<< (index & 63)) != 0)
+    }
+
+    mutating func arm() {
+        words.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
+        armed = true
+    }
+
+    mutating func disarm() {
+        armed = false
+        words.removeAll(keepingCapacity: true)
+    }
+
+    mutating func trim(slots: Int, idleRest: Bool) {
+        if idleRest {
+            self = Self()
+        } else if words.capacity > max(16, 2 * ((slots + 63) >> 6)) {
+            if words.contains(where: { $0 != 0 }) { armed = false }
+            words = []
+        }
+    }
+}
+
 private final class LayoutStoreAdapter: LayoutTree {
+    var boxWrites = CommittedBoxWrites()
     var containerDepth: Int = 0
     var computedNodes = 0
     var slots: [RetainedSlot] = []
@@ -1227,11 +1328,13 @@ private final class LayoutStoreAdapter: LayoutTree {
     @inline(__always)
     func setUnroundedLayout(_ node: NodeId, _ layout: Layout) {
         let idx = node.index
+        boxWrites.mark(idx)
         slots[idx].storeUnroundedLayout(layout, slotRaw: UInt32(idx), coldAux: &coldAux)
     }
 
     @inline(__always)
     func setFinalLayout(_ node: NodeId, _ layout: Layout) {
+        boxWrites.mark(node.index)
         roundedLayouts[UInt32(node.index)] = layout
     }
 

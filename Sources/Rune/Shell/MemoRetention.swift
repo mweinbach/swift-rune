@@ -6,7 +6,8 @@ import RunePerf
 /// but propagate their largest subtree and any privacy or device restrictions.
 internal struct MemoFootprint {
     var own = 0
-    // Diagnostic only. Never participate in cold-budget admission or eviction.
+    // Captured handlers beyond the structural storage counted by own.
+    // HandlerHeap deduplicates shared functions when a memo is sealed.
     var handlerBytes = 0
     var largestNested = 0
     var mustDrop = false
@@ -15,7 +16,7 @@ internal struct MemoFootprint {
     var hasPathBinding = false
     var hasRetained = false
     var hasEditor = false
-    var maximum: Int { max(own, largestNested) }
+    var maximum: Int { max(own + handlerBytes, largestNested) }
 
     private static func bytes<T>(_ array: [T]?) -> Int {
         (array?.capacity ?? 0) * MemoryLayout<T>.stride
@@ -169,8 +170,8 @@ internal final class MemoRetention {
     #else
     static let grace: UInt64 = 128
     static let entryLimit = 2_048
-    static let byteLimit = 6 << 20
-    static let ageLimit: Double = 360
+    static let byteLimit = 3 << 20
+    static let ageLimit: Double = 120
     #endif
     static let liveGauge = MemoryGauge.heap("rune.runtime.memo.live")
     static let coldGauge = MemoryGauge.heap("rune.runtime.memo.cold")
@@ -180,10 +181,10 @@ internal final class MemoRetention {
     private(set) var coldClosureBytes = 0
     private let liveLease = MemoryLease.empty(gauge: MemoRetention.liveGauge)
     private let coldLease = MemoryLease.empty(gauge: MemoRetention.coldGauge)
-    // Cold-entry budgets and the existing Swift readback exclude diagnostic
-    // closure bytes. The process gauge contains both in a single update.
-    var chargedLiveBytes: Int { Int(liveLease.bytes) - liveClosureBytes }
-    var chargedColdBytes: Int { Int(coldLease.bytes) - coldClosureBytes }
+    // The closure totals are a breakdown of the corresponding lease.
+    // A cold admission and the memory gauge use the same byte count.
+    var chargedLiveBytes: Int { Int(liveLease.bytes) }
+    var chargedColdBytes: Int { Int(coldLease.bytes) }
     var epoch: UInt64 = 0
     var since: UInt64 = 0
     private(set) var liveBytes = 0
@@ -194,17 +195,17 @@ internal final class MemoRetention {
 
     func add(_ size: Int, cold: Bool, handlerBytes: Int) {
         if cold {
-            coldBytes += size
+            coldBytes += size + handlerBytes
             coldClosureBytes += handlerBytes
             coldCount += size > 0 ? 1 : -1
         } else {
-            liveBytes += size
+            liveBytes += size + handlerBytes
             liveClosureBytes += handlerBytes
         }
     }
     func publish() {
-        liveLease.set(Int64(liveBytes + liveClosureBytes))
-        coldLease.set(Int64(coldBytes + coldClosureBytes))
+        liveLease.set(Int64(liveBytes))
+        coldLease.set(Int64(coldBytes))
     }
     func clear() {
         since = 0

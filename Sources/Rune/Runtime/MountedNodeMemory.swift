@@ -53,7 +53,7 @@ extension Runtime.LayoutObservers {
     var retainedBytes: Int {
         var indices = laidOut.capacity + drawn.capacity + drawnRect.capacity + visible.capacity
         indices += visibleRows.capacity + scrollReports.capacity + scrollAnchors.capacity + bottomViewports.capacity
-        indices += liveSources.capacity + focusRequests.capacity + focusSelected.capacity
+        indices += liveSources.capacity + liveSamples.capacity + focusRequests.capacity + focusSelected.capacity
         indices += revealSelected.capacity + focusReturns.capacity + focusFollowsSelection.capacity + autofocus.capacity
         indices += selectionChanges.capacity + hoverTracks.capacity + pressColors.capacity + pressScales.capacity
         indices += interactionScales.capacity + interactionNodes.capacity + windowDragNodes.capacity + groupMotions.capacity

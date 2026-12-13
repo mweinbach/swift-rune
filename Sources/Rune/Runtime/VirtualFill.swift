@@ -199,6 +199,17 @@ internal struct RuntimeVirtualListState: Sendable {
     var scrollPath: String = ""
     /// That viewport's height, as last laid out (`VirtualList::viewport`).
     var viewport: Float = 0
+    /// Last solved scrollport and the window that constrained it. Retained
+    /// across a tab switch, unlike the active viewport and row handles.
+    var lastMeasuredViewport: Float = 0
+    var measuredInWindow: Vec2 = .zero
+
+    mutating func rememberViewport(_ extent: Float, in window: Vec2) {
+        guard extent.isFinite && extent > 0 else { return }
+        viewport = extent
+        lastMeasuredViewport = extent
+        measuredInWindow = window
+    }
     /// Where the list starts in its viewport's content, as last laid out (`VirtualList::top`).
     var top: Float = 0
     /// The list lies in a row of another virtual list with the same scroll viewport (an open
@@ -242,6 +253,8 @@ internal struct RuntimeVirtualListState: Sendable {
         result.isIndexed = isIndexed
         result.axis = axis
         result.measuredCross = measuredCross
+        result.lastMeasuredViewport = viewport.isFinite && viewport > 0 ? viewport : lastMeasuredViewport
+        result.measuredInWindow = measuredInWindow
         result.heightScans = heightScans
         result.reconciliation = reconciliation
         if result.measuredByKey.hasStaleExtents { result.finishDeferredHeights() }

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import RuneMotion
 @testable import Rune
@@ -24,6 +25,35 @@ struct RigidTextPaintTests {
         #expect(glide(0.01, rotated: true).movingOutline)
         #expect(glide(0.01, rotated: true).phase == .zero)
         #expect(!glide(0.01, scaling: true, covered: true).movingOutline)
+    }
+
+    @Test func nonOutlineGPUSnapsScrollUnlessExplicitlyOverridden() throws {
+        guard ScrollPixelSnap.parse(ProcessInfo.processInfo.environment["RUNE_SCROLL_PIXEL_SNAP"]) == nil else { return }
+        for override in [nil, false, true] as [Bool?] {
+            let runtime = Runtime<Void>(state: (), viewport: Vec2(240, 200), pixelScale: 1.5) { _, _ in
+                col().key("scroll").size(240, 200).scrollY(stickBottom: false)
+                    .children((0..<24).map { i -> El<Void> in
+                        el().size(220, 26).shrink(0).bg(Color.white.alpha(i == 3 ? 0.85 : 0.2))
+                    })
+            }
+            runtime.setSystemReducedMotion(false)
+            runtime.setRendererKind(.gpu)
+            runtime.setOutlineGliding(false)
+            runtime.slice2State.scrollPixelSnapOverride = override
+            _ = runtime.renderFrame(at: 0)
+            var positions: [Float] = []
+            for i in 1...14 {
+                let t = Double(i) / 120
+                runtime.wheel(WheelEvent(dx: 0, dy: -1.7), at: Vec2(120, 100), now: t)
+                let frame = runtime.renderFrame(at: t)
+                let row = try #require(frame.instances.first { $0.params.y == KIND_RECT && abs($0.fill.w - 0.85) < 0.02 })
+                positions.append(row.rect.y)
+            }
+            #expect(Set(positions).count >= 8)
+            let fractional = positions.contains { abs($0.rounded() - $0) > 0.001 }
+            #expect(fractional == (override == false))
+            #expect(runtime.paintKeepMismatches == 0)
+        }
     }
 
     private func runtime(smoothing: FontSmoothing?, cpu: Bool = false,
@@ -116,7 +146,7 @@ struct RigidTextPaintTests {
                 rt.wheel(WheelEvent(dx: 0, dy: -0.22), at: Vec2(100, 90), now: time)
                 let frame = rt.renderFrame(at: time)
                 let y = try top(frame, alpha: 0.85)
-                if cpu { #expect(y == y.rounded()) }
+                if cpu || !outlines { #expect(y == y.rounded()) }
                 let glyphs = frame.instances.filter { $0.params.y == KIND_GLYPH }
                 #expect(!glyphs.isEmpty)
                 #expect(glyphs.allSatisfy { $0.radii.w == 0 })

@@ -2,10 +2,9 @@ import RuneMotion
 import RunePerf
 
 /// A sealed owner has already paid for its authored elements in the memo
-/// cache. Parking keeps the flattened projection, structural paths and a
-/// bounded set of shaped labels. No layout-store slots travel with it.
-/// A remount measures live slots before accepting a projection, including
-/// on a measurement retry.
+/// cache. Parking preserves structural paths and solved geometry. The
+/// reinstated layout pass resolves text from its own cache, so a dormant
+/// projection cannot pin a stale or unusually large shaped label.
 internal struct ParkedMemo {
     let owner: ObjectIdentifier
     let key: NodeId
@@ -14,21 +13,6 @@ internal struct ParkedMemo {
     let nodes: Int
     let bytes: Int
     var parkedAt: Double?
-    var textLayouts: [NodeId: TextLayoutBox] = [:]
-
-    /// Count each shared shape once per projection. Custom provider clusters
-    /// and caret stops can dwarf their label even for a single UTF-8 byte.
-    static func textBytes(_ box: TextLayoutBox) -> Int {
-        var bytes = max(box.cacheCost, box.estimatedBytes) + 2 * MemoryLayout<Int>.stride
-        if let measured = box.shaped.custom?.measured {
-            bytes += measured.lines.capacity * MemoryLayout<MeasuredLine>.stride
-            for line in measured.lines {
-                bytes += line.clusters.capacity * MemoryLayout<VisualCluster>.stride
-                bytes += line.carets.capacity * MemoryLayout<CaretStop>.stride
-            }
-        }
-        return bytes
-    }
 }
 
 internal struct ParkedMemoStatistics {
@@ -37,21 +21,20 @@ internal struct ParkedMemoStatistics {
     let bytes: Int
     let leaseBytes: Int
     let splices: Int
-    let retainedTextLayouts: Int
+    let accountedBytes: Int
 }
 
 /// Protected by MemoCache's mutex. A retiring projection can own application
 /// closures, so callers keep discarded entries alive until after unlocking.
 internal struct ParkedMemoStore {
     static let minimumNodes = 16
-    static let layoutLimit = 64 << 10
     static let nodeLimit = 16_384
     #if os(iOS) || os(Android) || os(WASI)
     static let countLimit = 16
     static let byteLimit = 2 << 20
     #else
     static let countLimit = 256
-    static let byteLimit = 4 << 20
+    static let byteLimit = 3 << 20
     #endif
 
     private let lease = MemoryLease.empty(gauge: MemoRetention.coldGauge)
@@ -66,7 +49,16 @@ internal struct ParkedMemoStore {
     var statistics: ParkedMemoStatistics {
         ParkedMemoStatistics(count: records.count, nodes: nodes, bytes: bytes,
                              leaseBytes: Int(lease.bytes), splices: splices,
-                             retainedTextLayouts: records.reduce(0) { $0 + $1.textLayouts.count })
+                             accountedBytes: accountedBytes)
+    }
+
+    private var accountedBytes: Int {
+        bytes + records.capacity * MemoryLayout<ParkedMemo>.stride
+    }
+
+    private func projectedStorage(for count: Int) -> Int {
+        let capacity = count <= records.capacity ? records.capacity : max(count, records.capacity * 2)
+        return capacity * MemoryLayout<ParkedMemo>.stride
     }
 
     private mutating func publish() {
@@ -74,7 +66,7 @@ internal struct ParkedMemoStore {
             records = []
             lease.set(0)
         } else {
-            lease.set(Int64(bytes + records.capacity * MemoryLayout<ParkedMemo>.stride))
+            lease.set(Int64(accountedBytes))
         }
     }
 
@@ -106,6 +98,13 @@ internal struct ParkedMemoStore {
         }
     }
 
+    private mutating func retireOldest(into retired: inout [ParkedMemo]) {
+        let old = records.removeFirst()
+        bytes -= old.bytes
+        nodes -= old.nodes
+        retired.append(old)
+    }
+
     mutating func park(_ entries: [ParkedMemo], owners: Set<ObjectIdentifier>) -> [ParkedMemo] {
         #if DEBUG
         let limit = limitOverride ?? Self.byteLimit
@@ -113,8 +112,10 @@ internal struct ParkedMemoStore {
         let limit = Self.byteLimit
         #endif
         var retired: [ParkedMemo] = []
+        let stride = MemoryLayout<ParkedMemo>.stride
+        guard limit >= stride else { return remove { _ in true } }
         for entry in entries where owners.contains(entry.owner)
-            && (Self.minimumNodes...Self.nodeLimit).contains(entry.nodes) && entry.bytes <= limit {
+            && (Self.minimumNodes...Self.nodeLimit).contains(entry.nodes) && entry.bytes <= limit - stride {
             // Each committed unmount becomes the most recently used entry.
             // A single sealed parent can contribute several sibling ranges.
             if let index = records.firstIndex(where: { $0.owner == entry.owner && $0.key == entry.key }) {
@@ -124,15 +125,23 @@ internal struct ParkedMemoStore {
                 retired.append(old)
             }
             while !records.isEmpty && (records.count >= Self.countLimit
-                || nodes > Self.nodeLimit - entry.nodes || bytes > limit - entry.bytes) {
-                let old = records.removeFirst()
-                bytes -= old.bytes
-                nodes -= old.nodes
-                retired.append(old)
+                || nodes > Self.nodeLimit - entry.nodes
+                || bytes + projectedStorage(for: records.count + 1) > limit - entry.bytes) {
+                retireOldest(into: &retired)
             }
+            if records.isEmpty && projectedStorage(for: 1) > limit - entry.bytes { records = [] }
             records.append(entry)
             bytes += entry.bytes
             nodes += entry.nodes
+            // Swift's Array capacity is allocator-dependent. Enforce the
+            // actual post-append cost, including a single oversized deck.
+            while records.count > 1 && accountedBytes > limit {
+                retireOldest(into: &retired)
+            }
+            if accountedBytes > limit {
+                records = [entry]
+                if accountedBytes > limit { retireOldest(into: &retired) }
+            }
         }
         publish()
         return retired
@@ -244,30 +253,15 @@ extension Runtime {
             guard start >= end,
                   span.nodes.allSatisfy({ !$0.isHidden && $0.el.canParkMemoNode }) else { continue }
             var bytes = paths.retainedBytes + span.nodes.count * MemoryLayout<LayoutEngine.ResultNode>.stride
-            var labels: [NodeId: TextLayoutBox] = [:]
-            var shapes: Set<ObjectIdentifier> = []
             for node in span.nodes {
                 bytes += node.path.utf8.count + node.activeClipFades.capacity * MemoryLayout<EdgeFadeSpec>.stride
-                // The layout pass releases detached records into exitingTextLayouts
-                // before flattening. Never pin editable, redacted or run-shared shapes.
-                let id = node.nodeId
-                guard node.elided == nil, node.el._cold?.advanceInRun == nil,
-                      let record = nodeTextLayouts[id] ?? exitingTextLayouts[id], !record.isInput,
-                      record.box.paragraphs == nil, record.box.pixelScale == frame.scale,
-                      prevNodeTextLayoutsForCommit?[id]?.shapeKey == record.box.shapeKey
-                          || nodeTextLayouts[id]?.box === record.box else { continue }
-                let cost = ParkedMemo.textBytes(record.box)
-                guard cost <= ParkedMemoStore.layoutLimit else { continue }
-                if shapes.insert(ObjectIdentifier(record.box)).inserted { bytes += cost }
-                labels[id] = record.box
             }
-            bytes += labels.capacity * MemoryLayout<(NodeId, TextLayoutBox)>.stride
             guard bytes <= remainingBytes else { continue }
             end = start + size
             remainingNodes -= size
             remainingBytes -= bytes
             result.append(ParkedMemo(owner: ObjectIdentifier(paths.owner), key: key, root: root,
-                                     paths: paths, nodes: size, bytes: bytes, textLayouts: labels))
+                                     paths: paths, nodes: size, bytes: bytes))
         }
         return result
     }

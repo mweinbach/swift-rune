@@ -34,15 +34,19 @@ import Testing
         }
         #expect(!visit(0))
         let attributed = cache.liveClosureBytes
-        let structural = cache.liveBytes
+        let total = cache.liveBytes
         #expect(attributed > 0 && cache.tableBytes > 0 && cache.coldClosureBytes == 0)
-        // Diagnostic bytes must not raise the cold-entry limit or make an
-        // otherwise admissible entry evict itself.
-        cache.keepSince(cache.advancePass(), now: 2, byteLimit: structural)
-        #expect(cache.coldCount == 1 && cache.coldBytes == structural)
+        #expect(total > attributed)
+        cache.keepSince(cache.advancePass(), now: 2, byteLimit: total)
+        #expect(cache.coldCount == 1 && cache.coldBytes == total)
         #expect(cache.liveClosureBytes == 0 && cache.coldClosureBytes == attributed)
         #expect(visit(0))
         #expect(cache.liveClosureBytes == attributed && cache.coldClosureBytes == 0)
+        #expect(cache.liveBytes == total)
+        // Removing only the closure allowance must evict the entry.
+        cache.keepSince(cache.advancePass(), now: 3, byteLimit: total - attributed)
+        #expect(cache.len == 0 && cache.coldBytes == 0 && cache.coldClosureBytes == 0)
+        #expect(!visit(0))
         cache.keepSince(cache.advancePass())
         #expect(!visit(1))
         #expect(cache.liveClosureBytes == 0 && cache.coldClosureBytes == 0)

@@ -1155,12 +1155,24 @@ public final class MemoCache: @unchecked Sendable {
         unlockRetiring(retired)
     }
 
+    /// Private row prefixes carry the original list path, which can contain
+    /// public memo names. Match against the authored suffix only.
+    private static func evictionPath(_ name: String) -> String {
+        let region = name.hasPrefix("region:")
+        let value = name.dropFirst(region ? 7 : 0)
+        guard value.hasPrefix("\0v"), let separator = value.firstIndex(of: ":"),
+              let length = Int(value[value.index(value.startIndex, offsetBy: 2)..<separator]), length >= 0,
+              let slash = value.utf8.index(value.utf8.index(after: separator), offsetBy: length, limitedBy: value.utf8.endIndex),
+              slash < value.endIndex, value.utf8[slash] == 47 else { return name }
+        return (region ? "region:" : "") + String(value[value.utf8.index(after: slash)...])
+    }
+
     /// Removes all cached entries where the full key or any `/`-delimited segment starts with `prefix` (including `region:` segments).
     public func evictPrefix(_ prefix: String) {
         lock.lock()
         var evicted: [MemoEntryID] = []
         for (id, entry) in entries {
-            let key = id.name ?? entry.digestPrefix ?? ""
+            let key = Self.evictionPath(id.name ?? entry.digestPrefix ?? "")
             let matchesWhole = key.hasPrefix(prefix) || key.hasPrefix("region:\(prefix)")
             let matchesSegment = !matchesWhole && key.split(separator: "/").contains { seg in
                 if seg.hasPrefix(prefix) { return true }

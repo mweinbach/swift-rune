@@ -166,6 +166,14 @@ extension Runtime {
 }
 
 extension Runtime {
+    var virtualMeasureEnvironment: UInt64 {
+        var environment = Hasher()
+        environment.combine(pixelScale)
+        environment.combine(cxSettings.zoomState.k)
+        environment.combine(cxSettings.languagesGen)
+        return UInt64(bitPattern: Int64(environment.finalize()))
+    }
+
     /// Return false to use the eager path for first layout, key changes, grids,
     /// right-to-left layout or lists small enough to refresh in one pass.
     internal func reconcileVirtualSources(
@@ -174,11 +182,7 @@ extension Runtime {
         estimated: Float, pinned: Bool, forceAll: Bool, allowOffscreen: Bool,
         exact: VirtualExactNeed?, pass: UInt64
     ) -> Bool {
-        var environment = Hasher()
-        environment.combine(pixelScale)
-        environment.combine(cxSettings.zoomState.k)
-        environment.combine(cxSettings.languagesGen)
-        let measureKey = UInt64(bitPattern: Int64(environment.finalize()))
+        let measureKey = virtualMeasureEnvironment
         let oldMeasureKey = list.reconciliation.measuredEnvironment
         list.reconciliation.measuredEnvironment = measureKey
         list.reconciliation.resetCounts()

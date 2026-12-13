@@ -1610,6 +1610,7 @@ public final class Runtime<State> {
     public internal(set) var pressedPath: String? = nil {
         didSet {
             if pressedPath == nil {
+                touchPressVisualDue = nil
                 modifiedPress = nil
                 endPressingObservation()
             }
@@ -1617,6 +1618,7 @@ public final class Runtime<State> {
     }
     internal var activatedOnPointerDown = false
     internal var pressedByTouch = false
+    internal var touchPressVisualDue: Double?
     public internal(set) var pressedKey: String? = nil {
         didSet {
             if oldValue != nil || pressedKey != nil, !matchesAuthoredKey(oldValue, pressedKey), pointerReads.press.changed(in: memo) {
@@ -2667,6 +2669,7 @@ public final class Runtime<State> {
         var bottomViewports: [Int] = []
         var bottomChildren: [Int: [Int]] = [:]
         var liveSources: [Int] = []
+        var liveSamples: [Int] = []
         var focusRequests: [Int] = []
         var modelFocusRequests: [EditorFocusRequest] = []
         var focusSelected: [Int] = []
@@ -2751,7 +2754,7 @@ public final class Runtime<State> {
     internal var lastViewMemoEnvHash: UInt64 = MemoScope.currentEnvironmentHash()
     internal var lastViewOnlyMemoIds: Set<MemoEntryID> = []
     /// Whether the last view (or a memo it reused) read `Cx.windowSize` (`61151c174`).
-    internal var lastViewWindowSizeRead: Bool = false
+    internal var lastViewWindowReadAxes: WindowReadAxes = []
     private var spareMotionSpecs: [NodeSpec] = []
     internal var hotOverlayStatus: HotOverlayStatus = .idle
     internal var hotOverlayRevision: UInt64 = 0
@@ -5033,7 +5036,7 @@ public final class Runtime<State> {
             if collector.appDrag.observed { appDragState.observe(waker) }
         }
         lastViewOnlyMemoIds = viewTouchedBox.ids
-        lastViewWindowSizeRead = collector.windowSizeRead || viewTouchedBox.windowSizeRead
+        lastViewWindowReadAxes = collector.windowReadAxes.union(viewTouchedBox.windowReadAxes)
         cxSettings.viewDefaults = cx.envState.defaults
         viewTabIntoView = cx.tabIntoViewEnabled
         viewFocusIntoPopovers = cx.focusIntoPopoversEnabled
@@ -5401,7 +5404,7 @@ public final class Runtime<State> {
             // Fixed LiveText occupies its placeholder's slot in layout. Its actual label exists
             // only in the paint record, outside the ordinary measured-text cache. Preserve that
             // record across a remount without pinning any measured runs needed for rebreaking.
-            for i in layoutObservers.liveSources where flatNodes.indices.contains(i) {
+            for i in layoutObservers.liveSamples where flatNodes.indices.contains(i) {
                 let id = flatNodes[i].nodeId
                 guard flatNodes[i].el._cold?.liveTextLayout?.reflow == false,
                       let record = nodeTextLayouts[id], !record.isInput,
@@ -5699,6 +5702,7 @@ public final class Runtime<State> {
             cut: cut,
             snaps: commitKind.snaps,
             lands: commitKind.lands,
+            unprompted: commitKind == .unprompted,
             isRelayoutPass: isResizeRelayout,
             reducedMotionOverride: reducedMotion,
             at: now
@@ -5876,7 +5880,6 @@ public final class Runtime<State> {
                         for index in start..<specs.count { specs[index].cutMemoMotion() }
                     }
                     if paths.restoring {
-                        paths.restoreText(from: parkedForSplice, into: textLayoutCollector)
                         memo.recordParkedSplice()
                         for index in start..<newFlat.count { newFlat[index].damage = .repainted }
                         paths.finishRestore()
@@ -6098,7 +6101,8 @@ public final class Runtime<State> {
             var growthContentShiftY = item.growthPlacementShiftY + hdrRestore
             if !growthRows.isEmpty, let minTop = el._cold?.rideBottomMinTop {
                 growthContentShiftY += bottomRideShift(
-                    minTop: minTop, top: committedLayoutTarget.top, parent: parentIdx, in: newFlat
+                    minTop: minTop, top: committedLayoutTarget.top, parent: parentIdx, in: newFlat,
+                    rider: el, path: path
                 )
             }
             // A top spacer inside the stack supplies the mounted children's stationary snap origin.
@@ -6864,7 +6868,6 @@ public final class Runtime<State> {
                         for index in start..<specs.count { specs[index].cutMemoMotion() }
                     }
                     if memoPaths.restoring {
-                        memoPaths.restoreText(from: parkedForSplice, into: textLayoutCollector)
                         memo.recordParkedSplice()
                         for index in start..<newFlat.count { newFlat[index].damage = .repainted }
                         memoPaths.finishRestore()
@@ -7635,7 +7638,7 @@ public final class Runtime<State> {
         )
         cachedResizeBuild?.memoEnvHash = lastViewMemoEnvHash
         cachedResizeBuild?.viewOnlyMemoIds = lastViewOnlyMemoIds
-        cachedResizeBuild?.noteWindowSize(cxWindowSize(), read: lastViewWindowSizeRead)
+        cachedResizeBuild?.noteWindowSize(cxWindowSize(), read: lastViewWindowReadAxes)
         cachedResizeBuild?.virtualRowCache = pass.virtualExpansion.builtVirtualRows
         stateUnchangedSinceBuild = true
         pendingResizeRelayout = false
@@ -7991,6 +7994,7 @@ public final class Runtime<State> {
         accessibilityProjectionCache?.committed(from: prevFlatNodesSnapshot, to: flatNodes,
                                                  byID: previousIndexById, reusing: pass.reusedFlatRanges)
         layoutCommitGen &+= 1
+        retainedLayout.commitLayout()
         layoutObservers.input.stamp(flatNodes, generation: layoutCommitGen)
         if let next = pass.nextMemoPaths {
             flatMemoPaths = next
@@ -8018,7 +8022,7 @@ public final class Runtime<State> {
             exitingTextLayouts.removeValue(forKey: nid)
         }
         nodeTextLayouts = pass.textLayouts
-        for i in layoutObservers.liveSources {
+        for i in layoutObservers.liveSamples {
             let id = flatNodes[i].nodeId
             guard let live = prevKeys[id]?.live, lastSecureMaskInfo[id] == nil,
                   flatNodes[i].el._cold?.liveTextLayout?.reflow == false,
@@ -9090,7 +9094,7 @@ public final class Runtime<State> {
         }
         // A reused node keeps its live-binding latches, which a landing commit drops so live tracks snap (`726ccc36`).
         if commitKind.lands || commitCut {
-            for i in layoutObservers.liveSources {
+            for i in layoutObservers.liveSamples {
                 let n = pass.nodes[i]
                 for b in n.el.liveBindings {
                     liveSeenSeq.removeValue(forKey: LiveKey(path: n.path, target: b.target))
@@ -10879,6 +10883,32 @@ public final class Runtime<State> {
         return currentTime
     }
 
+    /// Remount may move an exterior layout subtree without sampling it.
+    /// Read the publication sequence without latching it, including a write
+    /// that arrived between the last frame and the current scroll input.
+    func exteriorSizesAtRest(_ node: borrowing FlatNode) -> Bool {
+        for binding in node.el.liveBindings where binding.target.isSize {
+            let key = LiveKey(path: node.path, target: binding.target)
+            let slot = LiveSizeSlot(node: node.nodeId, target: binding.target)
+            let prop = binding.target.sizeProp
+            let source = binding.source
+            guard let sample = retainedLayout.liveSizes[slot], sample.source == source.id,
+                  let seen = liveSeenSeq[key], seen.sourceId == source.id,
+                  livePulseRelease[key] == nil,
+                  !liveStore.isAnimating(key.id, prop),
+                  liveStore.get(key.id, prop) == sample.points,
+                  liveStore.target(key.id, prop) == sample.points else { return false }
+            let snapshot = source.readSnapshot()
+            guard seen.sequence == snapshot.seq else { return false }
+            if let tween = source.linearSpec {
+                guard let start = liveTweenStarts[source.id] else { return false }
+                let value = tween.sample(to: snapshot.lanes, elapsed: currentTime - start.time)
+                if value.active || sanitizedLiveSize(value.value.l0) != sample.points { return false }
+            }
+        }
+        return true
+    }
+
     /// Read a layout value without attaching an unmounted tween to this clock.
     func peekLiveScalar(_ source: LiveSource) -> Float {
         let lanes = source.readSnapshot().lanes
@@ -10911,7 +10941,7 @@ public final class Runtime<State> {
 
     private func updateLiveBindings(at now: Double, launchAt: Double, rectsOnly: Bool = false) -> Bool {
         var anyTweenOrPulsePending = false
-        for index in layoutObservers.liveSources {
+        for index in layoutObservers.liveSamples {
             var node = flatNodes[index]
             if !rectsOnly, let source = node.el.liveText {
                 let text = source.get()
@@ -14523,8 +14553,16 @@ public final class Runtime<State> {
                 parent: marquee ? nil : inh.snap.parent
             )
         }
+        var growthEdges = boxEdgesPx
+        if snaps, unscaled, snapLayer == 0, !isFlightNode, !isAnchoredOverlay,
+           !growthRows.isEmpty, !el.hasMovingSizeFraction(store: liveStore, path: snap.path),
+           let bottom = snappedGrowthBottom(snap, phase: boxSnap, pose: scrollPose,
+                rest: restForMotion, presentedTop: rawRect.top, exactBottom: rExact.w, rigidY: rigidPx.y,
+                restOffset: nodeRigid.offDRest.y, scale: pxScale) {
+            growthEdges.w = bottom
+        }
         let (paintedEdges, hairlineAlpha) = el._cold?.isHairline == true
-            ? PixelSnap.hairline(boxEdgesPx, exact: rExact) : (boxEdgesPx, Float(1))
+            ? PixelSnap.hairline(growthEdges, exact: rExact) : (growthEdges, Float(1))
         // Paint the rounded lower edge where the enclosing growth row is this
         // frame. Preserve the full layout and hit target as more text arrives.
         var snappedEdgesPx = paintedEdges
@@ -17122,7 +17160,7 @@ public final class Runtime<State> {
     internal func isNodePressedVisually(path: String, effectiveInert: Bool, restingContains: Bool? = nil) -> Bool {
         guard !effectiveInert else { return false }
         if activeModalPath != nil && !modalMemberPaths.contains(path) { return false }
-        let primary = modifiedPress == nil && pressedPath == path && pressedPointerInside
+        let primary = modifiedPress == nil && pressedPath == path && pressVisualActive
         let secondary = pressedPath == nil && secondaryCapturedPath == path
         guard primary || (!pointerHasLeft && (secondary || pressedTint?.path == path)
                 && (restingContains ?? pressRestingContains(path: path, at: pointerPosition))) else { return false }
@@ -17596,7 +17634,8 @@ public final class Runtime<State> {
         var inEditSubtree: Bool
     }
 
-    internal func pressDown(at pos: Vec2, button: PointerButton = .primary, mods: Mods = .none, at now: Double, mouse: Bool) {
+    internal func pressDown(at pos: Vec2, button: PointerButton = .primary, mods: Mods = .none,
+                            at now: Double, mouse: Bool, touchClock: Double? = nil) {
         accessKeys.disarm()
         cancelPendingKeySequence()
         if mouse && recordRawPointerButton(button, pressed: true) {
@@ -17745,7 +17784,7 @@ public final class Runtime<State> {
                 return
             }
             guard let flags = pressDownRecordClicksAndHold(nodeIndex: nodeIndex, at: pos, rawLocal: rawLocal, direct: direct,
-                                                            button: button, mods: mods, at: now, mouse: mouse) else { return }
+                                                            button: button, mods: mods, at: now, mouse: mouse, touchClock: touchClock) else { return }
             let focusedField = mouse && focusedPath.flatMap(focusedInputElement(at:))?.hasEditLens == true
             let downFocusChanged = mouse && pressDownUpdateFocus(nodeIndex: nodeIndex, at: pos, flags: flags, at: now)
             if downFocusChanged {
@@ -18065,7 +18104,8 @@ public final class Runtime<State> {
 
     @inline(never)
     private func pressDownRecordClicksAndHold(
-        nodeIndex: Int, at pos: Vec2, rawLocal: Vec2, direct: Bool, button: PointerButton, mods: Mods, at now: Double, mouse: Bool
+        nodeIndex: Int, at pos: Vec2, rawLocal: Vec2, direct: Bool, button: PointerButton, mods: Mods, at now: Double,
+        mouse: Bool, touchClock: Double?
     ) -> PressDownHitFlags? {
         let node = flatNodes[nodeIndex]
         let optedButton = (button == .primary) || (node.el.handlers.pointerButtons?.accepts(button) == true)
@@ -18111,6 +18151,7 @@ public final class Runtime<State> {
             handleSelectablePointerDown(at: pos, button: button, mods: mods, hitInteractiveNode: node, at: now)
         }
         holdPress(path: node.path, key: node.key, button: button, touch: !mouse)
+        if let touchClock { armTouchPressDelay(node: nodeIndex, now: touchClock, eventTime: now) }
         syncPressScale(at: cxSettings.scaledTime(at: now), cut: false)
         // `inputMachines.pressedButton` is the same store as `pressedButton` (set above).
         if optedButton && cxSettings.viewDefaults.webFocus && !preservesSel && !preservesFocus {
@@ -20784,7 +20825,8 @@ public final class Runtime<State> {
             commitWhyPending |= CommitWhy.relayout
             userResizeNeedsCut = false
         }
-        if fitHeight && viewVP.x == viewport.x && viewScale == pixelScale {
+        if (fitHeight || fitWidth) && (fitWidth || viewVP.x == viewport.x)
+            && (fitHeight || viewVP.y == viewport.y) && viewScale == pixelScale {
             let shift = viewport.y != viewVP.y && (isPageMode || fitWindowState.anchor.verticalFraction != 0)
             suppressViewportCommitFlag = true
             cxSettings.isApplyingZoom = true
@@ -20792,6 +20834,11 @@ public final class Runtime<State> {
             cxSettings.isApplyingZoom = false
             suppressViewportCommitFlag = false
             if shift { updateScrollPositions(at: currentTime) }
+            if let cached = cachedResizeBuild, windowSizeMovedSinceBuild(cached) {
+                needsCommit = true
+                pendingResizeRelayout = true
+                commitWhyPending |= CommitWhy.relayout
+            }
             return
         }
         if viewVP != viewport || viewScale != pixelScale {
@@ -20816,7 +20863,8 @@ public final class Runtime<State> {
         cxSettings.zoomState.window = newViewport
         cxSettings.zoomState.windowScale = targetScale.isFinite ? max(targetScale, 0.5) : 1
         let (viewVP, viewScale) = cxSettings.zoomState.view()
-        if fitHeight && viewVP.x == viewport.x && viewScale == pixelScale {
+        if (fitHeight || fitWidth) && (fitWidth || viewVP.x == viewport.x)
+            && (fitHeight || viewVP.y == viewport.y) && viewScale == pixelScale {
             let shift = viewport.y != viewVP.y && (isPageMode || fitWindowState.anchor.verticalFraction != 0)
             suppressViewportCommitFlag = true
             cxSettings.isApplyingZoom = true
@@ -20824,6 +20872,11 @@ public final class Runtime<State> {
             cxSettings.isApplyingZoom = false
             suppressViewportCommitFlag = false
             if shift { updateScrollPositions(at: currentTime) }
+            if let cached = cachedResizeBuild, windowSizeMovedSinceBuild(cached) {
+                needsCommit = true
+                pendingResizeRelayout = true
+                commitWhyPending |= CommitWhy.relayout
+            }
             return
         }
         if viewVP != viewport || viewScale != pixelScale {

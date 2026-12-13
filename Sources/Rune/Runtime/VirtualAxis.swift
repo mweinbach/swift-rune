@@ -129,6 +129,8 @@ internal struct VirtualScrollFrame: Sendable, Equatable {
     var noAnchor = false
     var resizeProportion = false
     var estimatesFromMaxHeight = false
+    var fixedWidth = false
+    var fixedHeight = false
 }
 
 extension Runtime {
@@ -142,10 +144,15 @@ extension Runtime {
         } else {
             limited = false
         }
+        func fixed(_ size: Dimension) -> Bool {
+            if case .points(let value) = size { return value.isFinite }
+            return false
+        }
         ctx.virtualScrollFrames[path] = VirtualScrollFrame(
             axes: el.layout.scrollAxes, widthBound: bound.isFinite ? bound : viewport.x,
             noAnchor: el.excludesScrollAnchor, resizeProportion: el.scrollResizeProportionEnabled,
-            estimatesFromMaxHeight: limited
+            estimatesFromMaxHeight: limited,
+            fixedWidth: fixed(el.layout.width), fixedHeight: fixed(el.layout.height)
         )
     }
 

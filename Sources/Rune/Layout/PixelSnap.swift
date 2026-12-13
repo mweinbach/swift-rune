@@ -118,14 +118,14 @@ public enum PixelSnap {
         /// Device-pixel rigid translation (`rigid * scale + SIMD2(0, snapPhasePx)`).
         @inline(__always)
         public func rigidPixels(scale: Float) -> SIMD2<Float> {
-            if !inScroll && phaseError == 0 && scrollRigidError == 0 {
+            if !inScroll && snapPhasePx == 0 && phaseError == 0 && scrollRigidError == 0 {
                 let x = rigid.x * scale
                 // Containment and replay must resolve the same half-quantum
                 // boundary, including a horizontal scroll crossing zero.
                 let quantized = rigidGliding.x || contain.x != 0
                 return SIMD2<Float>(quantized ? PixelSnap.quantizePx(x) : x, rigid.y * scale + snapPhasePx)
             }
-            let y = phaseError == 0 && scrollRigidError == 0
+            let y = snapPhasePx == 0 && phaseError == 0 && scrollRigidError == 0
                 ? PixelSnap.quantizePx(rigid.y * scale + snapPhasePx)
                 : PixelSnap.quantizeWide((Double(rigid.y) + scrollRigidError) * Double(scale) + Double(snapPhasePx) + phaseError)
             return SIMD2(PixelSnap.quantizePx(rigid.x * scale), y)

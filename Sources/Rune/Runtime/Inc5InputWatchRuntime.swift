@@ -818,6 +818,7 @@ extension Runtime {
     /// Holds primary press capture and marks hover state dirty (`capture.rs::PointerState::hold_press`, `64e388254`).
     internal func holdPress(path: String, key: String?, button: PointerButton, touch: Bool, modified: Mods? = nil) {
         pressedPath = path
+        touchPressVisualDue = nil
         modifiedPress = modified
         activatedOnPointerDown = false
         pressedByTouch = touch

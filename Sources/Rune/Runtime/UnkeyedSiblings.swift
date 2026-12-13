@@ -15,6 +15,7 @@ final class UnkeyedSiblings {
 
     private var counts: [Parent] = []
     private var touched: [Int] = []
+    private var absolute: [Int] = []
 
     #if DEBUG
     private static let lock = NSLock()
@@ -131,19 +132,37 @@ final class UnkeyedSiblings {
         old: [Runtime<State>.FlatNode], byID: [NodeId: Int],
         to pass: Runtime<State>.MeasurePassResult, collecting: Bool
     ) {
-        guard !old.isEmpty, !pass.nodes.isEmpty else { return }
-        let nodes = pass.nodes
+        changes(old: old, byID: byID, nodes: pass.nodes, currentByID: pass.indexById,
+                reused: pass.reusedFlatRanges, checking: collecting || _isDebugAssertConfiguration()) { i in
+            // Only placement is discontinuous. Preserve style and presence.
+            pass.specs[i].layoutAnim = .instant
+        } warn: { path, message in
+            if collecting { pass.warnings.append(message) }
+            #if DEBUG
+            Self.diagnose(path, message: message)
+            #endif
+        }
+    }
+
+    func changes<State>(
+        old: [Runtime<State>.FlatNode], byID: [NodeId: Int],
+        nodes: [Runtime<State>.FlatNode], currentByID: [NodeId: Int],
+        reused: [(current: Range<Int>, previous: Range<Int>)], checking: Bool,
+        snap: (Int) -> Void, warn: (String, String) -> Void
+    ) {
+        guard !old.isEmpty, !nodes.isEmpty else { return }
         if nodes.count > counts.count {
             counts.append(contentsOf: repeatElement(Parent(), count: nodes.count - counts.count))
         }
         defer {
             for parent in touched { counts[parent] = Parent() }
             touched.removeAll(keepingCapacity: true)
+            absolute.removeAll(keepingCapacity: absolute.capacity <= 128)
         }
-        let skip = Self.interiors(pass.reusedFlatRanges, old: old, new: nodes)
+        let skip = Self.interiors(reused, old: old, new: nodes)
         walk(old.count, skipping: skip.before) { i in
             guard old[i].key == nil, let before = old[i].ancestorIndex,
-                  let parent = pass.indexById[old[before].nodeId] else { return }
+                  let parent = currentByID[old[before].nodeId] else { return }
             if counts[parent].before == 0 { touched.append(parent) }
             counts[parent].before += 1
         }
@@ -151,6 +170,19 @@ final class UnkeyedSiblings {
             guard nodes[i].key == nil, let parent = nodes[i].ancestorIndex else { return }
             if counts[parent].before == 0 && counts[parent].after == 0 { touched.append(parent) }
             counts[parent].after += 1
+            if !checking && nodes[i].el.layout.isAbsolute { absolute.append(i) }
+        }
+        // Only absolute children can require a snap. Avoid another walk
+        // over every in-flow sibling when diagnostics are disabled.
+        if !checking {
+            for i in absolute {
+                guard let parent = nodes[i].ancestorIndex, counts[parent].changed,
+                      let o = byID[nodes[i].nodeId], old[o].key == nil,
+                      let op = old[o].ancestorIndex, old[op].nodeId == nodes[parent].nodeId,
+                      old[o].localRect != nodes[i].localRect else { continue }
+                snap(i)
+            }
+            return
         }
         guard touched.contains(where: { counts[$0].changed }) else { return }
         walk(nodes.count, skipping: skip.after) { i in
@@ -160,11 +192,9 @@ final class UnkeyedSiblings {
             guard let o = byID[nodes[i].nodeId], old[o].key == nil,
                   let op = old[o].ancestorIndex, old[op].nodeId == nodes[parent].nodeId else { return }
             if nodes[i].el.layout.isAbsolute, old[o].localRect != nodes[i].localRect {
-                // Only frame placement is discontinuous. Preserve simultaneous
-                // style, presence and explicit enter/exit motion on this node.
-                pass.specs[i].layoutAnim = .instant
+                snap(i)
             }
-            guard (collecting || _isDebugAssertConfiguration()), !group.warned,
+            guard !group.warned,
                   group.ordinal < min(group.before, group.after) else { return }
             let oldMask = Self.inputMask(old[o])
             let mask = Self.inputMask(nodes[i])
@@ -178,10 +208,7 @@ final class UnkeyedSiblings {
                 "(\(group.before) -> \(group.after) unkeyed children, reused \(String(reflecting: nodes[i].path))). " +
                 "Inserting or removing earlier unkeyed siblings reassigns their identity. " +
                 "Give dynamic siblings .key(...)."
-            if collecting { pass.warnings.append(message) }
-            #if DEBUG
-            Self.diagnose(path, message: message)
-            #endif
+            warn(path, message)
         }
     }
 }

@@ -2809,6 +2809,13 @@ extension Runtime {
                     ? snapParent : nil
             }
             var finalPaintedEdges = paintedEdges
+            if canSnap, unscaled, snapLayer == 0, !inFlight, elPtr.pointee.anchor == nil,
+               !growthRows.isEmpty, !elPtr.pointee.hasMovingSizeFraction(store: paintLiveStore, path: nodePath),
+               let bottom = snappedGrowthBottom(nodePtr.pointee, phase: inheritedSnap, pose: scrollPose,
+                    rest: rest, presentedTop: shifted.top, exactBottom: exactEdgesPx.w, rigidY: rigidPx.y,
+                    restOffset: nodeRigid.offDRest.y, scale: scale) {
+                finalPaintedEdges.w = bottom
+            }
             var hairlineAlpha: Float = 1.0
             if elPtr.pointee._cold?.isHairline == true {
                 let hl = snapHairlineRect(finalPaintedEdges, exact: exactEdgesPx)

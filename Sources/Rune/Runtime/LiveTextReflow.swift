@@ -122,7 +122,7 @@ extension Runtime {
     /// Scene frames are in the parent's local coordinates, unlike NodeSpec.
     func changedLiveTextInstant() -> Bool? {
         var dirty = false, instant = true
-        for index in layoutObservers.liveSources {
+        for index in layoutObservers.liveSamples {
             let n = flatNodes[index]
             let inline = n.el._cold?.inlineBoxes?.isEmpty == false
             let reflow = n.el._cold?.liveTextLayout?.reflow == true

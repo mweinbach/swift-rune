@@ -66,7 +66,7 @@ extension Runtime {
         let shared = node.el.hoverGroupShare.map { context.shared.contains($0) } ?? false
         let inside = pointer || keyboard || shared
         let captured = context.captured == node.path &&
-            (inputMachines.secondaryCapture.isHeld ? inside : pressedPointerInside)
+            (inputMachines.secondaryCapture.isHeld ? inside : pressVisualActive)
         let shadowed = context.alone != index && (context.alonePath.map { Self.hoverHolds(outer: node.path, inner: $0) } ?? false)
         if !shared, let cap = context.captured, !Self.hoverHolds(outer: node.path, inner: cap) {
             guard pointer, current != 1, Self.hoverHolds(outer: cap, inner: node.path) else { return false }

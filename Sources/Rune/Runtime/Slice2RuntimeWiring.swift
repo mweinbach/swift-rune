@@ -342,12 +342,13 @@ extension Runtime {
             syncPresentedScrollChromeForInput()
             mode = .caught(vertical: vNode?.nodeId, motion: caught)
         } else {
-            pressDown(at: pos, mods: mods, at: time, mouse: false)
+            let clock = holdClock ?? nowClock()
+            pressDown(at: pos, mods: mods, at: time, mouse: false, touchClock: clock)
             if pressDragsAtOnce() && pressDragAxis() == nil {
                 applyTouchEffects(TouchScrollMachine.step(&slice2State.touchScroll, .up(id: vNode?.nodeId, velocity: 0)), at: time)
                 mode = .drag
             } else {
-                let due = armTouchLongPress(at: pos, time: time, now: holdClock ?? nowClock(),
+                let due = armTouchLongPress(at: pos, time: time, now: clock,
                                             suppressed: pressSuppressesHold())
                 mode = .pending(scroll: vNode?.nodeId, holdDue: due)
             }
@@ -551,6 +552,7 @@ extension Runtime {
             commitTouchTap(at: caption ? finger.origin : pos, time: time)
         }
         let releasePos = isPan ? finger.origin : pos
+        if case .pending = finger.mode { flashDelayedTouchPress(at: releasePos) }
         pointerUp(at: releasePos, at: time)
         // Upstream leaves no hover under a lifted finger.
         pointerLeave(at: time)
@@ -575,6 +577,7 @@ extension Runtime {
 
     internal func fireTouchHold(at now: Double) {
         guard pendingTouches.isEmpty else { return }
+        fireTouchPressDelay(at: now)
         guard let finger = slice2State.touchFinger, case .pending = finger.mode else { return }
         if longPress.timer.tick(at: now) { _ = commitTouchHold(at: now) }
     }
@@ -845,7 +848,7 @@ extension Runtime {
         return (payload, el.handlers.touchAtOnce, el._cold?.touchDragHorizontal, el.handlers.onSecondaryClick != nil)
     }
 
-    private func pressDragsElement() -> Bool {
+    internal func pressDragsElement() -> Bool {
         guard let source = pressDragSource() else { return false }
         return !source.payload || source.atOnce || source.horizontal != nil
     }

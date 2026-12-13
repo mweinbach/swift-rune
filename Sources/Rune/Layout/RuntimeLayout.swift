@@ -167,6 +167,11 @@ final class RetainedLayoutCoordinator {
         let descendants: ArraySlice<RetainedLayoutKey>
         init(descendants: ArraySlice<RetainedLayoutKey>) { self.descendants = descendants }
 
+        // A cached subtree can sit out entire solves. Only the copy used by
+        // the previous publication can be validated with this frame's bits.
+        var checkedGeneration: UInt64?
+        var checkedKey: UInt64?
+        var checkedSlot: SlotId?
         var rootBox = RuneTaffy.Layout.zero
         var descendantBoxes: [RuneTaffy.Layout] = []
         var result: LayoutEngine.ResultNode?
@@ -284,6 +289,45 @@ final class RetainedLayoutCoordinator {
     }
 
     private var store = RuneTaffy.LayoutEngine()
+    private var boxGeneration: UInt64 = 0
+    private var publishedBoxes: UInt64?
+    private(set) var skippedBoxReads = 0
+
+    /// Arm tracking only when the corresponding flattened tree was installed.
+    /// Aborted measurements and size probes must not erase pending writes.
+    func commitLayout() {
+        #if !BaselineTaffy
+        publishedBoxes = boxGeneration
+        store.clearBoxWritten()
+        #endif
+    }
+
+    private func descendantsUnchanged(
+        _ cache: MemoGeometry, root: RuneTaffy.Layout, node: borrowing PreparedNode
+    ) -> Bool {
+        #if !BaselineTaffy
+        if let publishedBoxes, cache.checkedGeneration == publishedBoxes,
+           boxGeneration == publishedBoxes &+ 1, store.boxesCleanSinceApply,
+           node.storeKey == cache.checkedKey, node.slot == cache.checkedSlot,
+           root == cache.rootBox, root.size.width > 0, root.size.height > 0,
+           root.location.x.bitPattern == cache.rootBox.location.x.bitPattern,
+           root.location.y.bitPattern == cache.rootBox.location.y.bitPattern,
+           cache.descendants.count == cache.descendantBoxes.count {
+            // LayoutStore checked key ownership before lending these slots.
+            // Moved or discarded candidates still use full box comparison.
+            var untouched = true
+            for child in cache.descendants where store.isBoxWritten(child.slot) {
+                untouched = false
+                break
+            }
+            if untouched {
+                skippedBoxReads += cache.descendants.count
+                return true
+            }
+        }
+        #endif
+        return store.geometryMatches(cache.descendants, reversedBoxes: cache.descendantBoxes)
+    }
     /// Detached memo projections must not pin retired layout slots.
     internal var liveSlotCount: Int { store.liveCount }
     var supportsSubtreeLayout: Bool { store.supportsSubtreeLayout }
@@ -398,7 +442,7 @@ final class RetainedLayoutCoordinator {
             return
         }
         var dimensions = 0, labels = 0
-        for i in runtime.layoutObservers.liveSources {
+        for i in runtime.layoutObservers.liveSamples {
             let el = runtime.flatNodes[i].el
             if el.hasLiveSize { dimensions += 1 }
             if el._cold?.liveTextLayout?.reflow == true { labels += 1 }
@@ -609,6 +653,8 @@ final class RetainedLayoutCoordinator {
         subtree: SubtreeRoot? = nil,
         onLiveIdsReady: ((Set<RuneMotion.NodeId>) -> Void)? = nil
     ) -> LayoutEngine.ResultNode {
+        boxGeneration &+= 1
+        skippedBoxReads = 0
         var flat: [PreparedNode] = []
         var flatChildOffsets: [Int] = []
         var visitChildOffsetScratch: [Int] = []
@@ -2255,7 +2301,11 @@ final class RetainedLayoutCoordinator {
                     if !slotsRemapped, var result = cache.result,
                        box.size == cache.rootBox.size, box.contentSize == cache.rootBox.contentSize,
                        box.padding == cache.rootBox.padding, box.border == cache.rootBox.border,
-                       store.geometryMatches(cache.descendants, reversedBoxes: cache.descendantBoxes) {
+                       descendantsUnchanged(cache, root: box, node: flat[index]) {
+                        cache.checkedGeneration = boxGeneration
+                        cache.checkedKey = flat[index].storeKey
+                        cache.checkedSlot = flat[index].slot
+                        cache.rootBox = box
                         result.layout.localRect = MotionRect.fromXYWH(box.location.x, box.location.y,
                                                                      box.size.width, box.size.height)
                         solved.append((box, result))
@@ -2315,6 +2365,9 @@ final class RetainedLayoutCoordinator {
                 if let cache = capture {
                     if index == geometryRuns[memoIndex].range.lowerBound {
                         cache.result = result
+                        cache.checkedGeneration = boxGeneration
+                        cache.checkedKey = flat[index].storeKey
+                        cache.checkedSlot = flat[index].slot
                         memoIndex -= 1
                         capture = nil
                     } else {

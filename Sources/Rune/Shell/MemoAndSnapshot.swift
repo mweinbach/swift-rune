@@ -201,16 +201,22 @@ public enum MemoRead: Sendable, Equatable {
 
     /// A `Cx.windowSize` read, and the content size in view points it returned (`61151c174`).
     case windowSize(width: Float, height: Float)
+    case windowWidth(Float)
+    case windowHeight(Float)
     case visibleViewport(SIMD4<Float>)
     case unoccludedViewportSize(Vec2)
     case keyboardResizesViewport(Bool)
     case clockGeneration(UInt64)
     case wallWake(Duration)
 
-    internal var readsWindowMetrics: Bool {
+    internal var readsWindowMetrics: Bool { !windowAxes.isEmpty }
+
+    internal var windowAxes: WindowReadAxes {
         switch self {
-        case .windowSize, .visibleViewport, .unoccludedViewportSize, .keyboardResizesViewport: return true
-        default: return false
+        case .windowWidth: return .width
+        case .windowHeight: return .height
+        case .windowSize, .visibleViewport, .unoccludedViewportSize, .keyboardResizesViewport: return .both
+        default: return []
         }
     }
 
@@ -231,6 +237,7 @@ public enum MemoRead: Sendable, Equatable {
         case let (.visibleViewport(a), .visibleViewport(b)): return a == b
         case let (.unoccludedViewportSize(a), .unoccludedViewportSize(b)): return a == b
         case let (.keyboardResizesViewport(a), .keyboardResizesViewport(b)): return a == b
+        case let (.windowWidth(a), .windowWidth(b)), let (.windowHeight(a), .windowHeight(b)): return a == b
         case let (.windowSize(w1, h1), .windowSize(w2, h2)): return w1 == w2 && h1 == h2
         default: return false
         }
@@ -275,6 +282,8 @@ public enum MemoRead: Sendable, Equatable {
             return geometry.viewportMetrics.map { $0.unoccluded == size } ?? true
         case .keyboardResizesViewport(let resizes):
             return geometry.viewportMetrics.map { $0.keyboardResizes == resizes } ?? true
+        case .windowWidth(let width): return geometry.windowSize.map { $0.x == width } ?? true
+        case .windowHeight(let height): return geometry.windowSize.map { $0.y == height } ?? true
         case .windowSize(let width, let height):
             // `Seen::window_size == size`; geometry built outside a runtime knows no window.
             guard let seen = geometry.windowSize else { return true }
@@ -309,7 +318,8 @@ public enum MemoRead: Sendable, Equatable {
         case let (.wallWake(a), .wallWake(b)): return a == b
         case let (.fieldSelectionRects(k1, _), .fieldSelectionRects(k2, _)): return k1 == k2
         case let (.tracked(c1, _), .tracked(c2, _)): return c1 == c2
-        case (.windowSize, .windowSize), (.visibleViewport, .visibleViewport),
+        case (.windowWidth, .windowWidth), (.windowHeight, .windowHeight),
+             (.windowSize, .windowSize), (.visibleViewport, .visibleViewport),
              (.unoccludedViewportSize, .unoccludedViewportSize),
              (.keyboardResizesViewport, .keyboardResizesViewport): return true
         default: return false
@@ -411,7 +421,7 @@ final class MemoBuildScope: @unchecked Sendable {
     var verificationState: Any?
     #endif
     /// A `Cx.windowSize` read was made or replayed in this scope (`Replayed::window_size`).
-    var windowSizeRead: Bool = false
+    var windowReadAxes: WindowReadAxes = []
 
     init(cache: MemoCache, envHash: UInt64, geometry: MemoGeometry, pass: UInt64) {
         self.cache = cache
@@ -426,12 +436,15 @@ final class MemoBuildScope: @unchecked Sendable {
         else if prefixStack.count == 1 { local = prefixStack[0] + "/" + id }
         else { local = (prefixStack + [id]).joined(separator: "/") }
         guard let row = virtualRow else { return local }
-        return "row:\(row.list.utf8.count):\(row.list):\(row.key.utf8.count):\(row.key)/\(local)"
+        // Keep the exact UTF-8 scoped key, including separators in authored
+        // list and row keys, outside the user-visible memo namespace.
+        let owner = "\(row.list.utf8.count):\(row.list):\(row.key)"
+        return "\0v\(owner.utf8.count):\(owner)/\(local)"
     }
 
     func resetForVirtualRow() {
         virtualRow = nil
-        windowSizeRead = false
+        windowReadAxes = []
         sawPortal = false
         prefixStack.removeAll(keepingCapacity: true)
         seenScopedIds.removeAll(keepingCapacity: true)
@@ -455,7 +468,7 @@ final class MemoBuildScope: @unchecked Sendable {
         let nested = nestedFrames
         let warnings = regionWarnings
         let portal = sawPortal
-        let size = windowSizeRead
+        let size = windowReadAxes
         let tracked = TrackedRecorder.pause()
         TrackedRecorder.resume(tracked)
         do {
@@ -470,7 +483,7 @@ final class MemoBuildScope: @unchecked Sendable {
             nestedFrames = nested
             regionWarnings = warnings
             sawPortal = portal
-            windowSizeRead = size
+            windowReadAxes = size
             TrackedRecorder.resume(tracked)
             throw error
         }
@@ -480,7 +493,7 @@ final class MemoBuildScope: @unchecked Sendable {
         if case .wallWake(let deadline) = read, !isVerificationDryRun {
             geometry.wallClock?.request(deadline)
         }
-        if read.readsWindowMetrics { windowSizeRead = true }
+        windowReadAxes.formUnion(read.windowAxes)
         if case .tracked(let id, let version) = read {
             TrackedRecorder.record(id: id, version: version)
         }
@@ -559,7 +572,7 @@ public enum MemoScope {
         var ids: Set<MemoEntryID> = []
         var reads = MemoReadSet()
         var trackedReads = TrackedReads()
-        var windowSizeRead = false
+        var windowReadAxes: WindowReadAxes = []
     }
 
     /// Runs `body` inside an active `MemoScope` backed by `cache`.
@@ -595,7 +608,7 @@ public enum MemoScope {
             lastWarnings = scope.regionWarnings
             lastWarningsLock.unlock()
             touchedIdsOut.ids = scope.allTouchedScopedIds
-            touchedIdsOut.windowSizeRead = scope.windowSizeRead
+            touchedIdsOut.windowReadAxes = scope.windowReadAxes
         }
         return try $current.withValue(scope, operation: body)
     }
@@ -632,7 +645,7 @@ public enum MemoScope {
             touchedIdsOut.ids = scope.allTouchedScopedIds
             touchedIdsOut.reads = scope.topLevelReads
             touchedIdsOut.trackedReads = tracked
-            touchedIdsOut.windowSizeRead = scope.windowSizeRead
+            touchedIdsOut.windowReadAxes = scope.windowReadAxes
         }
         return out
     }

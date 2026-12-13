@@ -41,6 +41,7 @@ internal struct LongPressState<State> {
 extension Runtime {
     internal var holdDeadline: Double? {
         let due = min(longPress.mouse?.due ?? .infinity, longPress.timer.deadline ?? .infinity,
+                      touchPressDelayDeadline ?? .infinity,
                       gestureBridge.nextDeadline ?? .infinity)
         return due.isFinite ? due : nil
     }

@@ -107,24 +107,10 @@ internal final class FlatMemoPaths<State> {
     /// Ordinary memo roots are flattened normally. Only their immutable
     /// descendants are kept. A sibling range instead includes its first node.
     var parkRoot: NodeId?
-    private var restoreIndex = -1
-    var restoring: Bool { restoreIndex >= 0 }
+    private(set) var restoring = false
 
-    func finishRestore() { restoreIndex = -1 }
+    func finishRestore() { restoring = false }
 
-    /// A successful splice has already matched the text epoch, scale,
-    /// environment and solved child rectangles. A probe may still have used
-    /// a distinct text width. Only restore the actual matching shape.
-    func restoreText(from deck: [ParkedMemo], into collector: RetainedLayoutCoordinator.TextLayoutCollector) {
-        guard deck.indices.contains(restoreIndex) else { return }
-        for (id, box) in deck[restoreIndex].textLayouts {
-            guard let fresh = collector.map[id], !fresh.isInput, fresh.box !== box,
-                  fresh.box.shapeKey == box.shapeKey, fresh.box.maxWidth == box.maxWidth,
-                  fresh.box.paragraphs == nil, fresh.box.shaped.custom?.measured == box.shaped.custom?.measured
-            else { continue }
-            collector.map[id] = .init(box: box, isInput: false)
-        }
-    }
     private var slots: [FlatChildPaths?] = [nil]
 
     var retainedBytes: Int {
@@ -148,11 +134,11 @@ internal final class FlatMemoPaths<State> {
     /// the original projection if this trial is discarded.
     convenience init(_ owner: MemoLayoutChildren<State>, restoring key: NodeId, from deck: [ParkedMemo]) {
         self.init(owner)
-        guard let index = deck.lastIndex(where: { $0.key == key && $0.owner == ObjectIdentifier(owner) }),
-              let original = deck[index].paths as? FlatMemoPaths<State>, original.owner === owner else { return }
+        guard let record = deck.last(where: { $0.key == key && $0.owner == ObjectIdentifier(owner) }),
+              let original = record.paths as? FlatMemoPaths<State>, original.owner === owner else { return }
         slots = original.slots
         span = original.span
-        restoreIndex = index
+        restoring = true
     }
 
     func children(at slot: Int, source: [El<State>], parent: String, parentId: NodeId) -> FlatChildPaths {

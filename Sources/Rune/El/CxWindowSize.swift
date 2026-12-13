@@ -3,6 +3,18 @@ import RuneMotion
 
 // MARK: - Cx.windowSize (`runtime/cx/window.rs`, `61151c174`)
 
+/// Axes whose values influenced the last build, including reused memo content.
+internal struct WindowReadAxes: OptionSet, Sendable {
+    let rawValue: UInt8
+    static let width = Self(rawValue: 1)
+    static let height = Self(rawValue: 2)
+    static let both: Self = [.width, .height]
+
+    func moved(from old: Vec2, to new: Vec2) -> Bool {
+        (contains(.width) && old.x != new.x) || (contains(.height) && old.y != new.y)
+    }
+}
+
 extension Cx {
     /// The window's content size in view points `(width, height)` that this commit lays out into
     /// (the headless viewport in headless runs, the stage size in an open playground, or the
@@ -27,6 +39,22 @@ extension Cx {
         return (size.x, size.y)
     }
 
+    /// The current content width in view points. A height-only resize can reuse this view.
+    public func windowWidth() -> Float {
+        let width = (envState.windowSize ?? untrackedViewport).x
+        layoutCollector.windowReadAxes.insert(.width)
+        MemoScope.recordLayoutRead(.windowWidth(width))
+        return width
+    }
+
+    /// The current content height in view points. A width-only resize can reuse this view.
+    public func windowHeight() -> Float {
+        let height = (envState.windowSize ?? untrackedViewport).y
+        layoutCollector.windowReadAxes.insert(.height)
+        MemoScope.recordLayoutRead(.windowHeight(height))
+        return height
+    }
+
     /// A nested stage's window size, as the stage lays it out (`Cx::set_window_size`).
     internal mutating func setWindowSize(_ size: Vec2) {
         envState.windowSize = size
@@ -37,9 +65,9 @@ extension Cx {
 extension ResizeCachedViewBuild {
     /// Records the `Cx.windowSize` the build was made at (`Reuse::built`'s `window_size`) and
     /// whether the view read it (`CommitState::set_window_size_read`).
-    func noteWindowSize(_ size: Vec2, read: Bool) {
+    func noteWindowSize(_ size: Vec2, read: WindowReadAxes) {
         windowSize = size
-        windowSizeRead = read
+        windowReadAxes = read
     }
 }
 
@@ -57,18 +85,23 @@ extension Runtime {
     /// Whether the last build read `Cx.windowSize` and it has changed since (`commit_kind`'s
     /// `window_size_read && window_size != cx_window_size()`): such a commit runs the view.
     internal func windowSizeMovedSinceBuild(_ cached: ResizeCachedViewBuild<State>) -> Bool {
-        cached.windowSizeRead && cached.windowSize != cxWindowSize()
+        cached.windowReadAxes.union(retainedRegions.windowReadAxes)
+            .moved(from: cached.windowSize, to: cxWindowSize())
     }
 
     /// Whether the last committed view (or a memo it reused) read `Cx.windowSize`
     /// (`CommitState::window_size_read`).
-    public var windowSizeRead: Bool { cachedResizeBuild?.windowSizeRead ?? lastViewWindowSizeRead }
+    public var windowSizeRead: Bool { !windowReadAxes.isEmpty }
+
+    internal var windowReadAxes: WindowReadAxes {
+        (cachedResizeBuild?.windowReadAxes ?? lastViewWindowReadAxes).union(retainedRegions.windowReadAxes)
+    }
 
     /// Page-mode hook (`runtime/web/page.rs::set_band`): a layout-viewport height change commits
     /// when the view reads `Cx.windowSize`, so it rebuilds at the new height. A band-only change
     /// leaves it alone.
     internal func noteDocumentPageView(from old: Float, to new: Float) {
-        guard old != new, windowSizeRead else { return }
+        guard old != new, windowReadAxes.contains(.height) else { return }
         needsCommit = true
         commitWhyPending |= CommitWhy.relayout
     }

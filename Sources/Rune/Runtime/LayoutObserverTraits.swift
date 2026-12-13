@@ -15,7 +15,7 @@ struct LayoutObserverTraits {
         case pictureAspect, secureOrEditable, kitHoverDelay, scrollViewport, isolatedOrTransition
         case pressColor, pressScale, groupMotion, pressOffset, interactionScale, retainedLayer, nativeView
         case versionedShape, freezeSelection, portalRoot, retainedRegion, drawnHelp, pointerMove, interactionGeometry, dragHit, windowDrag, sticky
-        case mount, countedLoop, keymap, traceKey
+        case mount, countedLoop, keymap, traceKey, liveSample
     }
 
     private(set) var bits: UInt64 = 0
@@ -45,14 +45,18 @@ struct LayoutObserverTraits {
             }
         }
         if el.isSecure || el.hasEditLens { add(.secureOrEditable) }
+        // Pixels and immutable texture bindings wake the subscription lane
+        // without taking part in every animation tick. A node can have both.
+        let samples = el.liveText != nil || !el.liveBindings.isEmpty ||
+            el.elementShader?.hasLive == true || el._cold?.shapeBuilder?.source != nil ||
+            el._cold?.liveRotationBinding != nil || el._cold?.liveRangeValueBinding != nil
+        if samples { add(.liveSample) }
         if el.pixelsPayload != nil {
             add(.liveSource)
             if el.layout.aspectRatio == nil, (el.layout.width == .auto) != (el.layout.height == .auto) {
                 add(.pictureAspect)
             }
-        } else if el.liveText != nil || !el.liveBindings.isEmpty || (el.elementShader.map { $0.hasLive || $0.hasTextures } ?? false)
-                    || el._cold?.shapeBuilder?.source != nil || el._cold?.liveRotationBinding != nil
-                    || el._cold?.liveRangeValueBinding != nil
+        } else if samples || el.elementShader?.hasTextures == true
                     || (el._cold != nil && el.pillChips.contains { $0.pillPixels != nil || $0.inlineImage != nil }) {
             add(.liveSource)
         }
@@ -197,6 +201,7 @@ extension Runtime.LayoutObservers {
             case .hoverCurve: hasHoverCurves = true
             case .inputPills: inputPills.append(i)
             case .liveSource: liveSources.append(i)
+            case .liveSample: liveSamples.append(i)
             case .groupOpacity: groupOpacity.append(i)
             case .matchedFlight: matchedFlights.append(i)
             case .heldLandingWidth: heldLandingWidths.append(i)

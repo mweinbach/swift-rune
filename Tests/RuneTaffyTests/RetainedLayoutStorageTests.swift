@@ -19,8 +19,8 @@ struct RetainedLayoutStorageTests {
         #expect(MemoryLayout<BoxLayout>.stride == 32)
         let empty = LayoutStore(capacity: 0).storageStats()
         #expect(empty.totalRetainedBytes == 0)
-        #expect(empty.bytesPerSlot <= 148)
-        if MemoryLayout<Int>.size == 8 { #expect(empty.bytesPerSlot == 148) }
+        #expect(empty.bytesPerSlot <= 156)
+        if MemoryLayout<Int>.size == 8 { #expect(empty.bytesPerSlot == 156) }
         var pool = CacheOverflowPool()
         var a = RetainedCache(), b = RetainedCache()
         var first = NO_OVERFLOW, second = NO_OVERFLOW
@@ -316,5 +316,80 @@ struct RetainedLayoutStorageTests {
         }
         #expect(store.layout(slots[2]).location == old)
         #expect(store.lastComputedNodes > 0)
+    }
+
+    @Test func denseOwnersDistinguishZeroRecyclingRekeyAndIdleClear() {
+        var store = LayoutStore(capacity: 0)
+        func mountCell(_ key: UInt64, index: UInt32) -> SlotId {
+            let mark = store.beginChildren()
+            return store.syncNode(key: key, nodeIndex: index, style: .default, measure: nil,
+                                  forceMeasureDirty: false, childMark: mark, childrenDirty: false).0
+        }
+        store.beginCommit()
+        let zero = mountCell(0, index: 0)
+        let one = mountCell(1, index: 1)
+        let two = mountCell(2, index: 2)
+        let last = mountCell(.max, index: 3)
+        store.finishFlatten()
+        store.compactIfSparse { _, _ in }
+        #expect(store.mountedStyle(key: 0, slot: zero) != nil)
+        #expect(store.mountedStyle(key: .max, slot: last) != nil)
+        store.beginCommit()
+        #expect(store.canReuse(key: 0, slot: zero))
+        #expect(!store.canReuse(key: 0, slot: one))
+        for (i, slot) in [one, two, last].enumerated() { store.reuseSlot(slot, nodeIndex: UInt32(i)) }
+        store.finishFlatten()
+        #expect(!store.slotOwnsKey(0, zero))
+        #expect(store.mountedStyle(key: 0, slot: zero) == nil)
+        store.beginCommit()
+        let recycled = mountCell(3, index: 0)
+        #expect(recycled == zero)
+        #expect(!store.slotOwnsKey(0, recycled))
+        store.rekeyAndReuseBatch([(1, 0, one, 1), (2, UInt64.max, two, 2)])
+        store.finishFlatten()
+        #expect(store.mountedStyle(key: 0, slot: one) != nil)
+        #expect(store.slotOwnsKey(.max, two))
+        #expect(!store.slotOwnsKey(.max, last))
+        #expect(!store.slotOwnsKey(0, last))
+        store.beginCommit()
+        store.rekeyAndReuseBatch([(0, 3, one, 1), (3, 0, recycled, 0)])
+        store.finishFlatten()
+        #expect(store.slotOwnsKey(0, recycled))
+        #expect(store.slotOwnsKey(3, one))
+        store.beginCommit()
+        store.finishFlatten()
+        store.trimInPlace(idleRest: true)
+        #expect(!store.slotOwnsKey(0, recycled))
+        #expect(store.storageStats().totalRetainedBytes == 0)
+    }
+
+    @Test func discardedPassesCannotEraseEarlierBoxWrites() {
+        var store = LayoutStore()
+        let slots = mount(&store, count: 96)
+        #expect(!store.boxesCleanSinceApply)
+        #expect(store.isBoxWritten(slots[67]))
+        solve(&store, root: slots[0])
+        store.clearBoxWritten()
+        #expect(store.boxesCleanSinceApply)
+        #expect(!store.isBoxWritten(slots[0]))
+        var changed = store.style(slots[67])
+        changed.setPaddingAll(8)
+        store.setStyleAndMarkAncestors(slots[67], style: changed, ancestors: [slots[0]])
+        #expect(store.isBoxWritten(slots[67]))
+        #expect(!store.isBoxWritten(slots[3]))
+        // Commit to the same slots twice without publishing either result.
+        _ = mount(&store, count: 96)
+        _ = mount(&store, count: 96)
+        #expect(store.isBoxWritten(slots[67]))
+        #expect(!store.isBoxWritten(slots[3]))
+        solve(&store, root: slots[0])
+        #expect(store.isBoxWritten(slots[0]))
+        store.clearBoxWritten()
+        #expect(!store.isBoxWritten(slots[67]))
+        store.restoreStyleAfterSubtree(slots[3], style: changed)
+        #expect(store.isBoxWritten(slots[3]))
+        store.trimInPlace(idleRest: true)
+        #expect(!store.boxesCleanSinceApply)
+        #expect(store.isBoxWritten(slots[0]))
     }
 }

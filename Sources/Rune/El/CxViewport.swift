@@ -104,7 +104,7 @@ extension Runtime {
     private func updateViewport(_ update: (inout HostViewportState) -> Void) {
         let previous = cxSettings.viewportState
         update(&cxSettings.viewportState)
-        if cxSettings.viewportState != previous && windowSizeRead { markNeedsCommit() }
+        if cxSettings.viewportState != previous && windowReadAxes == .both { markNeedsCommit() }
     }
 
     /// Overrides the visible window rect in unzoomed points. Pass `nil` to derive it from the visual viewport or keyboard.
@@ -112,7 +112,7 @@ extension Runtime {
         let previous = cxSettings.viewportState
         updateViewport { $0.setVisible(rect) }
         guard cxSettings.viewportState != previous else { return }
-        if windowSizeRead || requestAnchorRelayout() {
+        if windowReadAxes == .both || requestAnchorRelayout() {
             cxSettings.keyboardRead.geometryPending = true
         }
     }

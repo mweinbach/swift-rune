@@ -46,7 +46,7 @@ internal final class ResizeCachedViewBuild<State> {
     /// The `Cx.windowSize` the cached build was built at, and whether the view (or a memo it
     /// reused) read it (`Reuse::window_size`/`window_size_read`, `61151c174`).
     var windowSize: Vec2 = .zero
-    var windowSizeRead: Bool = false
+    var windowReadAxes: WindowReadAxes = []
     var memoEnvHash: UInt64
     var viewOnlyMemoIds: Set<MemoEntryID>
     var virtualRowCache: [String: [String: Runtime<State>.CachedVirtualRow]]

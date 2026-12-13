@@ -128,7 +128,7 @@ enum HotDispatch {
         let collector = cx.layoutCollector
         let reads = collector.reads
         let viewport = collector.viewportRead
-        let windowSize = collector.windowSizeRead
+        let windowSize = collector.windowReadAxes
         let drag = collector.appDrag
         var proposed = cx
         proposed.envState.reads = CxReadsLog(copying: cx.envState.reads)
@@ -139,7 +139,7 @@ enum HotDispatch {
         } catch {
             collector.reads = reads
             collector.viewportRead = viewport
-            collector.windowSizeRead = windowSize
+            collector.windowReadAxes = windowSize
             collector.appDrag = drag
             report(name, error)
             return $originalsOnly.withValue(true) { original(state, &cx) }

@@ -33,6 +33,8 @@ extension MemoRead {
         case .fieldSelectionRects(let key, _): "field_selection \(key)"
         case .tracked(let id, let version): "state \(id) v\(version)"
         case .windowSize: "window_size"
+        case .windowWidth: "window_width"
+        case .windowHeight: "window_height"
         case .visibleViewport: "visible_viewport"
         case .unoccludedViewportSize: "unoccluded_viewport_size"
         case .keyboardResizesViewport: "keyboard_resizes_viewport"

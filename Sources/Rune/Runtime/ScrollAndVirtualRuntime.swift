@@ -441,7 +441,7 @@ extension Runtime {
         return (expanded, ctx)
     }
 
-    private func walkVirtualSubtrees(
+    internal func walkVirtualSubtrees(
         _ el: inout El<State>,
         parentPath: String,
         siblingIndex: Int,
@@ -673,7 +673,17 @@ extension Runtime {
             ? (nextScrollPath.flatMap { ctx.virtualScrollFrames[$0]?.widthBound } ?? viewport.x)
             : (scrollEstHeight ?? viewport.y)
         var vpH: Float
-        if pendingResizeRelayout, let oldVpH, let oldRootH,
+        // On a restored list the viewport may be a flexible remainder
+        // below unmeasured header chrome. A fixed new extent wins, and a
+        // stale window, zoom, scale, locale or axis invalidates the seed.
+        if let parked, !ctx.retry, let frame = ctx.virtualScrollFrames[vpPath],
+           (oldVpH == nil || nodeByPath[vpPath] == nil),
+           !(horizontal ? frame.fixedWidth : frame.fixedHeight),
+           parked.axis.horizontal == horizontal, parked.measuredInWindow == viewport,
+           parked.reconciliation.measuredEnvironment == virtualMeasureEnvironment,
+           parked.lastMeasuredViewport.isFinite, parked.lastMeasuredViewport > 0 {
+            vpH = max(1, min(bound, vState.axisMain(viewport), parked.lastMeasuredViewport))
+        } else if pendingResizeRelayout, let oldVpH, let oldRootH,
            abs(vState.axisMain(viewport) - oldRootH) > 0.5, abs(oldVpH - oldRootH) < 0.5 {
             vpH = max(1, bound)
         } else {
@@ -871,7 +881,13 @@ extension Runtime {
                 && !vState.deferredOverscan && vState.lastCommittedOffsetY != curOffsetY
                 && !vState.lastMountedRange.overlaps(vState.visibleRange(
                     offset: windowOffsetY, viewport: vpH, prefix: prefix, count: count))
-            vState.deferredOverscan = canDefer && (freshLanding || jumped || (!ctx.retry && vState.deferredOverscan))
+            // Only initial, non-landing startup keeps the original pinned
+            // budget. Switching to a new tab takes one visible window first.
+            let pinnedLanding = fresh && listPinned && !proportional && !measureTail
+                && (ctx.spreadPinned || commitCount > 0)
+            let continuing = !ctx.retry && vState.deferredOverscan && !forceAll && !measureTail
+            vState.deferredOverscan = pinnedLanding || (listPinned && continuing)
+                || (canDefer && (freshLanding || jumped || continuing))
             (mounted, wantedMore, missing) = vState.overscanWindow(
                 offset: windowOffsetY,
                 viewport: vpH,
@@ -880,7 +896,7 @@ extension Runtime {
                 indexed: isIndexed,
                 pinnedIndices: pinned,
                 pinned: listPinned || measureTail,
-                spreadPinned: (fresh && listPinned && !proportional && ctx.spreadPinned) || freshLanding,
+                spreadPinned: pinnedLanding || freshLanding,
                 estimated: est,
                 retry: ctx.retry,
                 estimateFromLimit: !horizontal && oldVpH == nil &&
@@ -1667,6 +1683,8 @@ extension Runtime {
         inheritedScale: Float,
         settleAll: Bool,
         snaps: Bool,
+        unprompted: Bool,
+        inActiveFold: Bool,
         isRelayoutPass: Bool,
         at now: Double,
         accum: inout GrowthWalkAccum
@@ -1803,8 +1821,15 @@ extension Runtime {
             let live = !reading && !mode.resized && (el.storageKeyId.map {
                 liveWindow?.visibleKeys.contains($0) == true && liveWindow?.quietMounts.contains($0) == false
             } ?? false)
-            let instantGrowth = settleAll || reading || el.hasInstantChanges
-                || (!streaming && (((snaps || mode.instant) && !live) || mode.resized))
+            // Background commits may retarget an opening fold or append an inner
+            // row. An explicit snap, resize or a newly mounted virtual row still lands.
+            let previousTrack = growthRows[gKey]?.track
+            let activeFold = glideArg != nil && previousTrack?.moving == true
+            let preserveMotion = activeFold || (inActiveFold && (previousTrack == nil || previousTrack?.moving == true))
+            let snapChange = mode.instant || (snaps && !(unprompted && preserveMotion))
+            let readingCut = reading && !activeFold
+            let instantGrowth = settleAll || readingCut || el.hasInstantChanges
+                || (!streaming && ((snapChange && !live) || mode.resized))
             if var existing = growthRows[gKey] {
                 let prevTarget = existing.track.target
                 let prevH = existing.track.h
@@ -1814,7 +1839,8 @@ extension Runtime {
                 existing.foldLimit = limit
                 existing.naturalHeight = unlaggedH
                 existing.track.setKind(streaming: streaming, whole: whole, glide: glideArg)
-                if (instantGrowth && abs(naturalH - prevTarget) > 1e-4) || settleAll || reading {
+                if (instantGrowth && abs(naturalH - prevTarget) > 1e-4) || settleAll
+                    || (mode.resized && activeFold) || readingCut {
                     existing.track = existing.track.restarted(at: naturalH)
                     existing.track.restedAt = !existing.track.moving && existing.track.isPaced ? now : nil
                     existing.withheld = 0
@@ -1992,6 +2018,7 @@ extension Runtime {
         cut: Bool,
         snaps: Bool,
         lands: Bool,
+        unprompted: Bool,
         isRelayoutPass: Bool = false,
         reducedMotionOverride: Bool? = nil,
         at now: Double
@@ -2013,6 +2040,7 @@ extension Runtime {
             path: String,
             retainedKey: String?,
             inGrowthSpec: GrowthSpec?,
+            inActiveFold: Bool,
             parentStackPath: String?,
             enclosingScrollPath: String?,
             parentWorldY: Float,
@@ -2024,6 +2052,7 @@ extension Runtime {
             path: rootPath,
             retainedKey: nil,
             inGrowthSpec: nil,
+            inActiveFold: false,
             parentStackPath: nil,
             enclosingScrollPath: nil,
             parentWorldY: 0,
@@ -2044,6 +2073,8 @@ extension Runtime {
                 inheritedScale: item.inheritedScale,
                 settleAll: settleAll,
                 snaps: snaps,
+                unprompted: unprompted,
+                inActiveFold: item.inActiveFold,
                 isRelayoutPass: isRelayoutPass,
                 at: now,
                 accum: &accum
@@ -2056,6 +2087,8 @@ extension Runtime {
             if !item.el.children.isEmpty && item.el.children.count == item.res.children.count {
                 var childSeen: [String: Int] = [:]
                 let start = dfsStack.count
+                let insideFold = item.el.layout.scrollAxes.isEmpty && (item.inActiveFold ||
+                    (item.el.foldGlideSpec != nil && growthRows["fold:" + item.path]?.track.moving == true))
                 let prior = nextGrowth == nil ? nil : growthStacks[item.path]?.order
                 var slot = 0
                 for i in 0..<item.el.children.count {
@@ -2083,6 +2116,7 @@ extension Runtime {
                         path: path ?? "\(item.path)/\(seg)",
                         retainedKey: retainedKey,
                         inGrowthSpec: nextGrowth,
+                        inActiveFold: insideFold,
                         parentStackPath: ownStackPath,
                         enclosingScrollPath: nextScrollPath,
                         parentWorldY: childParentWorldY,
@@ -2421,7 +2455,8 @@ extension Runtime {
     /// Apply a ride once, relative to the nearest growth row in the same
     /// scroll viewport. A stack itself has no row height to lend to its tail.
     internal func bottomRideShift(
-        minTop: Float, top: Float, parent: Int?, in nodes: borrowing [FlatNode]
+        minTop: Float, top: Float, parent: Int?, in nodes: borrowing [FlatNode],
+        rider: borrowing El<State>, path: String
     ) -> Float {
         var candidate = parent
         while let index = candidate {
@@ -2431,7 +2466,10 @@ extension Runtime {
                 let key = (ancestor.el.foldGlideSpec == nil ? "growth:" : "fold:") + ancestor.path
                 if let entry = growthRows[key] {
                     let row = ancestor.committedLayoutTarget
-                    let shift = max(entry.track.h - row.height, min(0, minTop - (top - row.top)))
+                    let deficit = nestedGrowthHeightDelta(in: rider, path: path)
+                    let effectiveHeight = max(0, row.height - deficit,
+                        deficit > 0 ? min(entry.track.h, row.height) : 0)
+                    let shift = max(entry.track.h - effectiveHeight, min(0, minTop - (top - row.top)))
                     return abs(shift) > 1e-4 ? shift : 0
                 }
             }
@@ -2944,6 +2982,7 @@ extension Runtime {
                 proportional = result.applied
                 if result.retry { needsRetry = true }
             }
+            vState.rememberViewport(vState.axisMain(sInfo.size), in: viewport)
             virtualLists[meta.listPath] = vState
             scrollViewportSizes[meta.scrollPath] = sInfo.size
             if virtualGridNeedsRetry(listPath: meta.listPath, laidOutWidth: listWidths[meta.listPath]) { needsRetry = true }
@@ -3070,7 +3109,9 @@ extension Runtime {
         if let lIdx = nodeByPath[listPath], let sIdx = scrollIdx {
             Self.measureVirtualPlacement(&vState, listIdx: lIdx, scrollIdx: sIdx, nodes: flatNodes)
         }
-        vState.viewport = vpH
+        if let size = scrollViewportSizes[scrollPath] {
+            vState.rememberViewport(vState.axisMain(size), in: viewport)
+        }
         let stickyPin = !vState.axis.horizontal && nodeByPath[scrollPath].map { flatNodes[$0].el.layout.stickBottom } == true
             && wasPinnedToBottom.contains(scrollPath)
         vState.setCamera(preciseScrollOffset(path: scrollPath))
@@ -3228,7 +3269,7 @@ extension Runtime {
                 pinned: listPinned
             )
             vState.wantsMoreFrames = listWanted
-            vState.deferredOverscan = vState.deferredOverscan && listWanted && !listPinned
+            vState.deferredOverscan = vState.deferredOverscan && listWanted
             vState.missingOverscanRows = listMissing
             virtualLists[listPath] = vState
             let position = preciseScrollOffset(path: scrollPath)
@@ -3466,6 +3507,11 @@ extension Runtime {
             guard scale > 1e-4 else { continue }
             let delta = (drawnI.top - drawnS.top) / scale - k.was
             let giving = k.hold.map { $0.justFinishedGive || descendingHeaders.contains($0.path) } ?? false
+            let clamped = delta < 0 && k.hold.map { hold in
+                guard hold.justFinishedShut || foldHeaderShutting(hold.path),
+                      let header = scrollKeepBounds(hold.path) else { return false }
+                return (header.top - drawnS.top) / scale <= hold.inset - 1.0 / 64.0
+            } == true
             let explicitGive = k.explicit && giving
             let stick = sNode.el.layout.stickBottom
             let offset = preciseScrollOffset(path: k.viewport).y
@@ -3492,19 +3538,20 @@ extension Runtime {
             let nid = NodeId.hash("scroll:\(k.viewport)")
             scrollStore.snap(nid, Props.SCROLL, to: next)
             scrollOffsets[k.viewport] = next
-            if !giving && abs(actual - Double(delta)) < 1.0 / 64.0 {
+            if !giving && !clamped && abs(actual - Double(delta)) < 1.0 / 64.0 {
                 snapStationaryKeep(sNode)
             }
             scrollGlidingPaths.remove(k.viewport)
             markScrollKeepMoved(k.viewport)
             deltas[k.viewport, default: .zero].y += projected - oldProjected
-            if !giving { noteSnapPhaseAnchorShift(viewport: k.viewport, delta: actual) }
+            if !giving && !clamped { noteSnapPhaseAnchorShift(viewport: k.viewport, delta: actual) }
             noteScrollSource(.programmatic, path: k.viewport)
             keepLanded(path: k.viewport, stick: stick, delta: delta,
                        want: want, toY: toY, max: maxY, explicitGive: explicitGive)
         }
-        for i in scrollRequestsState.keeps.indices where scrollRequestsState.keeps[i].hold?.justFinishedGive == true {
+        for i in scrollRequestsState.keeps.indices where scrollRequestsState.keeps[i].hold != nil {
             scrollRequestsState.keeps[i].hold?.justFinishedGive = false
+            scrollRequestsState.keeps[i].hold?.justFinishedShut = false
         }
 
         // A centred row or text mark can move again when neighbouring virtual rows measure.

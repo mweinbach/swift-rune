@@ -32,19 +32,27 @@ extension Runtime {
     }
 
     private static func retainedSubtreeBlocker(
-        _ el: borrowing El<State>, isHost: Bool = false
+        _ el: borrowing El<State>, isHost: Bool = false, hasInteriorScroll: Bool = false
     ) -> RetainedFallbackReason? {
         if !isHost && el._cold?.retainedRegion != nil { return .nestedRetained }
         if el.hasEditLens || el.isImeCursor { return .focusOrIme }
-        if el.isSecure || el.virtualEstimate != nil || el.virtualRowsSource != nil ||
-           el._cold?.virtualItemsSource != nil || !el.layout.scrollAxes.isEmpty ||
-           el.growthSpec != nil || el.anchor != nil || el._cold?.spanYOfKey != nil ||
-           el._cold?.portalData != nil ||
-           el.layout.aspectFit != nil || el.flightId != nil || el.stickyConfig != nil ||
+        let scroll = !el.layout.scrollAxes.isEmpty
+        if el.isSecure || el.anchor != nil || el._cold?.spanYOfKey != nil ||
+           el._cold?.portalData != nil || el.layout.aspectFit != nil || el.flightId != nil ||
            el.isModal || el._cold?.handlersBox?.value.onPathBind != nil { return .unsupportedSubtree }
-        if isHost && (el.plainText != nil || el.liveText != nil) { return .unsupportedSubtree }
+        // A generated list may only window against a viewport that this
+        // splice owns. App-windowed items supply their own visible keys.
+        if !hasInteriorScroll && (el.virtualEstimate != nil || el.virtualRowsSource != nil) {
+            return .unsupportedSubtree
+        }
+        if isHost && (scroll || el.growthSpec != nil || el.stickyConfig != nil ||
+                      el._cold?.virtualItemsSource != nil || el.plainText != nil || el.liveText != nil) {
+            return .unsupportedSubtree
+        }
         for i in el.children.indices {
-            if let blocked = retainedSubtreeBlocker(el.children[i]) { return blocked }
+            if let blocked = retainedSubtreeBlocker(el.children[i], hasInteriorScroll: hasInteriorScroll || scroll) {
+                return blocked
+            }
         }
         return nil
     }
@@ -60,8 +68,17 @@ extension Runtime {
               host.el._cold?.retainedPathBinding == false, host.el.children.count == 1 else {
             return .failure(.unsupportedSubtree)
         }
-        if let focusedPath, focusedPath == host.path || focusedPath.hasPrefix(host.path + "/") {
+        let prefix = host.path + "/"
+        if let focusedPath, focusedPath == host.path || focusedPath.hasPrefix(prefix) {
             return .failure(.focusOrIme)
+        }
+        if virtualInputs.keys.contains(where: { $0 == host.path || $0.hasPrefix(prefix) }) {
+            return .failure(.focusOrIme)
+        }
+        if activeVirtualPaths.contains(host.path) { return .failure(.unsupportedSubtree) }
+        for path in activeVirtualPaths where path.hasPrefix(prefix) {
+            guard let list = virtualLists[path], list.scrollPath.hasPrefix(prefix),
+                  path.hasPrefix(list.scrollPath + "/") else { return .failure(.unsupportedSubtree) }
         }
         if let reason = Self.retainedSubtreeBlocker(host.el, isHost: true) { return .failure(reason) }
         return .success(RetainedSplicePlan(spec: mount.spec, host: index, cursor: cursor, path: mount.path))
@@ -126,8 +143,8 @@ extension Runtime {
     /// ancestors, and their other children must have the same layout.
     private func retainedBoundsHold(_ plans: [RetainedSplicePlan<State>], _ pass: MeasurePassResult) -> Bool {
         func close(_ a: MotionRect, _ b: MotionRect) -> Bool {
-            abs(a.x - b.x) <= 0.01 && abs(a.y - b.y) <= 0.01
-                && abs(a.width - b.width) <= 0.01 && abs(a.height - b.height) <= 0.01
+            abs(a.x - b.x) <= 0.0001 && abs(a.y - b.y) <= 0.0001
+                && abs(a.width - b.width) <= 0.0001 && abs(a.height - b.height) <= 0.0001
         }
         var ancestors: Set<Int> = []
         for plan in plans {
@@ -167,6 +184,10 @@ extension Runtime {
         var authored = cached.viewRootEl
         var expanded = cached.expandedRootEl
         var updatedRows: [String: [String: CachedVirtualRow]] = [:]
+        var expansion = cached.virtualExpansion
+        var undo: (() -> Void)?
+        defer { undo?() }
+        var changedWindows = false
         let scope = MemoBuildScope(cache: memo, envHash: lastViewMemoEnvHash, geometry: currentMemoGeometry(),
                                    pass: memo.currentPass)
         #if DEBUG
@@ -197,7 +218,26 @@ extension Runtime {
                             cx.envState.reads.selectionRectsRead { return .layoutBoundsChanged }
                         if let reason = Self.retainedSubtreeBlocker(child) { return reason }
                         let repaired = KeyDiagnostics.repair(child).tree
-                        guard Self.installRetained(repaired, into: &expanded, cursor: plan.cursor[...], id: plan.spec.id),
+                        var childTree = repaired
+                        let hasVirtual = treeContainsVirtual(repaired)
+                        if hasVirtual || hasRetainedWindows(plan.path, in: expansion) {
+                            if undo == nil { undo = retainedWindowUndo() }
+                            changedWindows = true
+                            discardRetainedWindows(plan.path, in: &expansion)
+                            if hasVirtual {
+                                let allowed = !commitCut && !commitKind.snaps && !commitKind.lands && !reducedMotion
+                                guard windowRetainedChild(&childTree, plan: plan, root: expanded,
+                                                          reorder: allowed, context: &expansion)
+                                else { return .unsupportedSubtree }
+                                // The builder may have supplied an editor, portal, nested
+                                // region or an unscrolled list inside a generated row.
+                                if let reason = Self.retainedSubtreeBlocker(childTree) { return reason }
+                                if expansion.virtualInputs.keys.contains(where: { $0.hasPrefix(plan.path + "/") }) {
+                                    return .focusOrIme
+                                }
+                            }
+                        }
+                        guard Self.installRetained(childTree, into: &expanded, cursor: plan.cursor[...], id: plan.spec.id),
                               installRetainedSource(repaired, plan: plan, authored: &authored,
                                                     cached: cached, staged: &updatedRows)
                         else { return .parentMissing }
@@ -208,6 +248,8 @@ extension Runtime {
         }
         if let error { return fail(error) }
         let previous = cached.expandedRootEl
+        let originalExpansion = cached.virtualExpansion
+        if changedWindows { cached.virtualExpansion = expansion }
         retainedRegions.independentSolve = solveRetainedSubtrees(plans, root: expanded)
         defer { retainedRegions.independentSolve = nil }
         cached.expandedRootEl = expanded
@@ -217,9 +259,15 @@ extension Runtime {
             rejectRetainedLayout: { !self.retainedBoundsHold(plans, $0) }
         ) else {
             cached.expandedRootEl = previous
+            cached.virtualExpansion = originalExpansion
             return fail(.layoutBoundsChanged)
         }
+        undo = nil
         cached.viewRootEl = authored
+        if changedWindows {
+            retireRetainedWindowMemos(from: originalExpansion, to: expansion, keeping: cached.viewOnlyMemoIds)
+            cached.virtualRowCache = expansion.builtVirtualRows
+        }
         // Publish only after both the new geometry and its reads survived.
         if !updatedRows.isEmpty {
             for (path, rows) in updatedRows {
@@ -228,7 +276,6 @@ extension Runtime {
             cached.virtualExpansion.builtVirtualRows = cached.virtualRowCache
         }
         cached.viewOnlyMemoIds.formUnion(scope.allTouchedScopedIds)
-        if scope.windowSizeRead { cached.windowSizeRead = true }
         if !scope.topLevelReads.isEmpty { memo.appendViewReads(scope.topLevelReads, pass: scope.pass) }
         result.viewRootEl = authored
         retainedRegions.lastSpliceOrder = ids

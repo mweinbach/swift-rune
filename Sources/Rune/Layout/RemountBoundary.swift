@@ -223,10 +223,12 @@ private extension El {
 
     var isBoundaryList: Bool { virtualEstimate != nil || virtualRowsSource != nil }
 
-    var hasRemountHazard: Bool {
+    var hasRemountHazard: Bool { hasLiveSize || hasNonSizeRemountHazard }
+
+    var hasNonSizeRemountHazard: Bool {
         layout.sticky != nil || stickyConfig != nil || flightId != nil ||
         layout.aspectFit != nil || holdLandingWidthEnabled || _cold?.spanYOfKey != nil ||
-        hasLiveSize || liveText != nil || foldGlideSpec != nil ||
+        liveText != nil || foldGlideSpec != nil ||
         _cold?.retainedRegion != nil
     }
 
@@ -328,7 +330,9 @@ extension Runtime {
                     reads.anchorKeys.insert(key)
                 }
             }
-            guard !el.isSecure, !el.isImeCursor, !el.hasRemountHazard, el.growthSpec == nil || el.isBoundaryList,
+            guard !el.isSecure, !el.isImeCursor, !el.hasNonSizeRemountHazard,
+                  !el.hasLiveSize || exteriorSizesAtRest(n),
+                  el.growthSpec == nil || el.isBoundaryList,
                   el.trailingLastLineSpec == nil, el._cold?.inlineBoxes == nil, !el.hasLineWidgets
             else { throw .exteriorHazard }
             let style = el.layout
@@ -766,6 +770,31 @@ extension Runtime {
         return false
     }
 
+
+    /// With no changed window there is no spine plan. Build the equivalent
+    /// protection only if an exterior live size actually needs proof.
+    /// Bit zero propagates down through scroll/virtual/portal contents,
+    /// bit one marks ancestors of scrollports and virtual containers.
+    private func unchangedWindowRoles() -> [UInt8] {
+        var result = [UInt8](repeating: 0, count: flatNodes.count)
+        for i in flatNodes.indices {
+            let node = flatNodes[i]
+            let el = node.el
+            let scope = !el.layout.scrollAxes.isEmpty || el.isBoundaryList || el._cold?.virtualItemsSource != nil
+            if scope || el._cold?.portalData != nil || (node.parentIndex.map { result[$0] & 1 != 0 } ?? false) {
+                result[i] |= 1
+            }
+            if scope {
+                var parent = node.parentIndex
+                while let p = parent, result[p] & 2 == 0 {
+                    result[p] |= 2
+                    parent = flatNodes[p].parentIndex
+                }
+            }
+        }
+        return result
+    }
+
     /// An item version can change without changing any mounted key.
     /// Retain the solved geometry in that case, refreshing only editor text.
     private func reuseUnchangedWindows(
@@ -775,13 +804,18 @@ extension Runtime {
         guard !flatNodes.isEmpty, frozenSelectionTexts.isEmpty, anchorPaintOrder.suppressed.isEmpty
         else { return nil }
         var text = nodeTextLayouts
+        var protected: [UInt8]?
         for i in flatNodes.indices {
             let n = flatNodes[i]
             let el = n.el
             guard !el.isSecure, !el.inheritsSecureText, el.anchor == nil,
-                  el.layout.aspectFit == nil, el._cold?.spanYOfKey == nil, !el.hasLiveSize,
+                  el.layout.aspectFit == nil, el._cold?.spanYOfKey == nil,
                   el.trailingLastLineSpec == nil, el._cold?.inlineBoxes == nil, !el.hasLineWidgets,
                   el.advanceInRun == nil, el.liveText == nil else { return nil }
+            if el.hasLiveSize {
+                if protected == nil { protected = unchangedWindowRoles() }
+                guard protected?[i] == 0, exteriorSizesAtRest(n) else { return nil }
+            }
             if el.pixelsPayload != nil, el.layout.aspectRatio == nil,
                (el.layout.width == .auto) != (el.layout.height == .auto) { return nil }
             if el.hasEditLens {

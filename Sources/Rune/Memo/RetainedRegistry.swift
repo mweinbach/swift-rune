@@ -8,6 +8,7 @@ internal final class RetainedRegistry<State> {
         let path: String
         let generation: UInt64
         var duplicate = false
+        var windowReadAxes: WindowReadAxes = []
         var isLive: Bool { spec.owner?.generation == generation }
     }
 
@@ -22,7 +23,17 @@ internal final class RetainedRegistry<State> {
     private var staged: Set<UInt64> = []
     private(set) var stagedDuplicates: Set<UInt64> = []
 
+    var stagedAxes: [UInt64: WindowReadAxes] = [:]
+    private(set) var windowReadAxes: WindowReadAxes = []
+    private var unmountedAxes: WindowReadAxes = []
+
+    private func refreshWindowReads() {
+        windowReadAxes = mounted.values.reduce(into: unmountedAxes) { $0.formUnion($1.windowReadAxes) }
+    }
+
     func beginExpansion() {
+        stagedAxes.removeAll(keepingCapacity: true)
+        unmountedAxes = []
         staged.removeAll(keepingCapacity: true)
         stagedDuplicates.removeAll(keepingCapacity: true)
     }
@@ -56,6 +67,7 @@ internal final class RetainedRegistry<State> {
     // sets for staging and keeps the last solved geometry for local splices.
     var estimatedBytes: Int {
         var bytes = queue.estimatedBytes + PaintKeep.bytes(mounted) + PaintKeep.bytes(lastSpliceOrder)
+        bytes += PaintKeep.bytes(stagedAxes)
         bytes += (staged.capacity + stagedDuplicates.capacity) * MemoryLayout<UInt64>.stride
         bytes += geometryNodes * MemoryLayout<LayoutEngine.ResultNode>.stride
         for entry in mounted.values {
@@ -69,6 +81,7 @@ internal final class RetainedRegistry<State> {
         guard memory.lease != nil || seen || !mounted.isEmpty else { return }
         if mounted.contains(where: { !$0.value.isLive }) {
             mounted = mounted.filter { $0.value.isLive }
+            refreshWindowReads()
             if mounted.isEmpty {
                 seen = false
                 previousGeometry = nil
@@ -80,6 +93,7 @@ internal final class RetainedRegistry<State> {
         if idleRest {
             queue.rest()
             PaintKeep.shrinkDict(&mounted, maxCapacity: 16)
+            PaintKeep.shrinkDict(&stagedAxes, maxCapacity: 8)
             PaintKeep.shrinkSet(&staged, maxCapacity: 8)
             PaintKeep.shrinkSet(&stagedDuplicates, maxCapacity: 8)
             PaintKeep.shrinkArray(&lastSpliceOrder, maxCapacity: 8)
@@ -129,23 +143,33 @@ internal final class RetainedRegistry<State> {
     /// Only mount nodes that survived the final measure pass. In particular
     /// do not connect speculative rows or a discarded zoom/settle pass.
     func publish(_ runtime: Runtime<State>) {
-        guard seen || !mounted.isEmpty else { return }
+        guard seen || !mounted.isEmpty || !windowReadAxes.isEmpty else { return }
         var previous = mounted
         mounted = [:]
         mounted.reserveCapacity(previous.count)
         for index in runtime.layoutObservers.retainedHosts {
             let node = runtime.flatNodes[index]
-            guard let spec = node.el._cold?.retainedRegion, let owner = spec.owner else { continue }
+            guard let spec = node.el._cold?.retainedRegion else { continue }
+            let axes = stagedAxes[spec.id] ?? previous[spec.id]?.windowReadAxes ?? []
+            guard let owner = spec.owner else {
+                unmountedAxes.formUnion(axes)
+                continue
+            }
             if mounted[spec.id] != nil {
                 mounted[spec.id]?.duplicate = true
                 continue
             }
             let old = previous.removeValue(forKey: spec.id)
             guard let generation = owner.mount(in: queue, samePath: old?.path == node.path,
-                                               wake: runtime.liveLane.waker) else { continue }
-            mounted[spec.id] = Mount(spec: spec, path: node.path, generation: generation)
+                                               wake: runtime.liveLane.waker) else {
+                unmountedAxes.formUnion(axes)
+                continue
+            }
+            mounted[spec.id] = Mount(spec: spec, path: node.path, generation: generation, windowReadAxes: axes)
         }
         for gone in previous.values { gone.spec.owner?.disconnect(generation: gone.generation) }
+        stagedAxes.removeAll(keepingCapacity: true)
+        refreshWindowReads()
         seen = !mounted.isEmpty
         if !seen { previousGeometry = nil }
         environment = runtime.currentResizeBuildEnv()
@@ -209,11 +233,26 @@ extension Runtime {
         return cx
     }
 
-    internal func buildRegion(_ spec: RetainedSpec<State>, cx: inout Cx<State>) -> El<State> {
+    internal func buildRegion(_ spec: RetainedSpec<State>, cx: inout Cx<State>, captureReads: Bool = true) -> El<State> {
         cx.providedScope = spec.provided
         // The region identity, not its position or builder closure, owns the
         // namespace. Two regions can use identical application memo IDs.
         let scope = MemoScope.current
+        // Keep each host's reads independent so a successful local splice
+        // can drop a previous dependency as well as acquire a new one.
+        let collector = cx.layoutCollector
+        let saved = collector.windowReadAxes
+        let replayed = scope?.windowReadAxes
+        collector.windowReadAxes = []
+        scope?.windowReadAxes = []
+        defer {
+            if captureReads {
+                let reads = collector.windowReadAxes.union(scope?.windowReadAxes ?? [])
+                retainedRegions.stagedAxes[spec.id, default: []].formUnion(reads)
+            }
+            collector.windowReadAxes = saved
+            if let replayed { scope?.windowReadAxes = replayed }
+        }
         scope?.prefixStack.append("\u{1f}retained.\(spec.id)")
         defer { _ = scope?.prefixStack.popLast() }
         return withProvided(spec.provided) {
@@ -327,7 +366,7 @@ extension Runtime {
                       let childIndex = flatNodes[index].el._cold?.retainedChildIndex,
                       flatNodes[index].el.children.indices.contains(childIndex) else { continue }
                 var cx = regionContext()
-                let fresh = buildRegion(mount.spec, cx: &cx)
+                let fresh = buildRegion(mount.spec, cx: &cx, captureReads: false)
                 let old = flatNodes[index].el.children[childIndex]
                 if let diff = MemoDifference.first(old, fresh, state: state) {
                     warnings.append("rune: stale retained region #\(id) at \(mount.path)\(diff.path) (\(diff.kind))")

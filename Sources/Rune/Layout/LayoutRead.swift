@@ -181,7 +181,11 @@ final class LayoutReadCollector {
     var viewportRead: Bool = false
     var appDrag = DragViewRead()
     /// `Cx.windowSize` was read by this view pass (`61151c174`).
-    var windowSizeRead: Bool = false
+    var windowReadAxes: WindowReadAxes = []
+    var windowSizeRead: Bool {
+        get { !windowReadAxes.isEmpty }
+        set { windowReadAxes = newValue ? .both : [] }
+    }
 
     init(rects: [String: [Float]?] = [:]) {
         self.rects = rects

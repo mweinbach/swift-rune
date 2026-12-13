@@ -41,8 +41,8 @@ struct MemoRetentionTests {
         #else
         #expect(MemoRetention.grace == 128)
         #expect(MemoRetention.entryLimit == 2_048)
-        #expect(MemoRetention.byteLimit == 6 << 20)
-        #expect(MemoRetention.ageLimit == 360)
+        #expect(MemoRetention.byteLimit == 3 << 20)
+        #expect(MemoRetention.ageLimit == 120)
         #endif
     }
 

@@ -54,7 +54,7 @@ extension PixelSnap.Inherit {
     }
 
     mutating func combinePhase(_ next: SnapPhase.Value) {
-        let sum = Double(snapPhasePx) + phaseError + Double(next.rigid)
+        let sum = Double(snapPhasePx) + phaseError + Double(next.rigid) + next.residual
         let remainder = SnapPhase.remainder(sum)
         let carry = SnapPhase.integer(sum - remainder)
         setPhase(rigid: remainder, exact: exactPhase + next.exact - Double(carry),
@@ -174,5 +174,38 @@ extension PixelSnap.Inherit {
             }
         }
         return edges
+    }
+}
+
+extension Runtime {
+    /// The growing edge and the next row share a grid. Round the natural
+    /// bottom and the rigid travel separately, just as for that row's top.
+    func snappedGrowthBottom(
+        _ node: borrowing FlatNode, phase: borrowing PixelSnap.Inherit,
+        pose: PixelSnap.ScrollPoseY?, rest: MotionRect?, presentedTop: Float,
+        exactBottom: Float, rigidY: Float, restOffset: Float, scale: Float
+    ) -> Float? {
+        guard !growthRows.isEmpty, scale > 0, scale.isFinite,
+              let entry = growthRows[(node.el.foldGlideSpec == nil ? "growth:" : "fold:") + node.path] else { return nil }
+        let height = entry.naturalHeight
+        let delta = entry.track.h - height
+        guard abs(delta) > 1e-4, delta.isFinite else { return nil }
+        var edge = copy phase
+        edge.grow(delta)
+        let bottomRigid = edge.rigidPixels(scale: scale).y
+        let travel = phase.rigidGliding.y ? bottomRigid + phase.rigidCorr.y : floor(bottomRigid + 0.5)
+        let byY = rest.map { (presentedTop - $0.top) * scale } ?? 0
+        let free: Float
+        if phase.inScroll, let pose {
+            let id = node.nodeId
+            let origin = rest == nil ? scene.exactScrollPose(id)?.1 : scene.exactRestWithYF64(id)?.1
+            guard let origin else { return nil }
+            let dy = pose.dy - (Double(phase.rigid.y) + phase.scrollRigidError)
+            free = PixelSnap.quantizeWide((origin + Double(height) + dy) * Double(scale)
+                + Double(restOffset) - phase.exactPhase)
+        } else {
+            free = PixelSnap.quantizePx((exactBottom - byY - delta * scale) - rigidY)
+        }
+        return floor(free + 0.5) + travel + byY
     }
 }

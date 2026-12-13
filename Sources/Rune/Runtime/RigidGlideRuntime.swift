@@ -10,16 +10,16 @@ enum ScrollPixelSnap {
         }
     }
 
-    static func enabled(scale: Float, android: Bool, override: Bool?) -> Bool {
-        override ?? (android && scale.isFinite && scale >= 2)
+    static func enabled(scale: Float, android: Bool, override: Bool?, outlineGliding: Bool = true) -> Bool {
+        override ?? (!outlineGliding || (android && scale.isFinite && scale >= 2))
     }
 
     private static let forced = parse(ProcessInfo.processInfo.environment["RUNE_SCROLL_PIXEL_SNAP"])
-    static func enabled(scale: Float) -> Bool {
+    static func enabled(scale: Float, outlineGliding: Bool = true) -> Bool {
         #if os(Android)
-        enabled(scale: scale, android: true, override: forced)
+        enabled(scale: scale, android: true, override: forced, outlineGliding: outlineGliding)
         #else
-        enabled(scale: scale, android: false, override: forced)
+        enabled(scale: scale, android: false, override: forced, outlineGliding: outlineGliding)
         #endif
     }
 }
@@ -62,13 +62,50 @@ extension Runtime {
         return false
     }
 
-    func viewportGivingWay(_ path: String) -> Bool {
-        scrollRequestsState.keeps.contains { keep in
-            guard keep.viewport == path, let hold = keep.hold else { return false }
-            return hold.justFinishedGive || foldHeaders.contains { row, header in
-                header == hold.path && growthRows[row]?.track.give != nil
+    func foldHeaderShutting(_ path: String) -> Bool {
+        foldHeaders.contains { key, header in
+            guard header == path, let row = growthRows[key] else { return false }
+            return row.track.isShut && row.track.moving
+        }
+    }
+
+    /// A descending header can leave its sticky position before the scrollport
+    /// reaches the end. Lock motion to the header's resting grid in that case.
+    func viewportFoldHoldTargetY(_ viewport: borrowing FlatNode) -> Double? {
+        guard scrollRequestsState.hasKeeps else { return nil }
+        let path = viewport.path
+        for keep in scrollRequestsState.keeps where keep.viewport == path {
+            guard let hold = keep.hold else { continue }
+            let row = foldHeaders.first { $0.value == hold.path }?.key
+            let end = max(0, slice2State.scrollModes[path]?.hand.laid ?? preciseScrollMax(path: path).y)
+            if hold.justFinishedGive || row.flatMap({ growthRows[$0]?.track.give }) != nil { return end }
+            guard hold.justFinishedShut || foldHeaderShutting(hold.path),
+                  let h = nodeByPath[hold.path] else { continue }
+            var fold = row.flatMap { nodeByPath[Self.growthRowPath(forKey: $0)] }
+            if fold == nil {
+                var parent = flatNodes[h].parentIndex
+                while let i = parent, i != viewport.index {
+                    let node = flatNodes[i]
+                    if node.el.growthSpec == nil && growthRows["fold:" + node.path] != nil {
+                        fold = i
+                        break
+                    }
+                    parent = node.parentIndex
+                }
+            }
+            guard let fold, let track = growthRows["fold:" + flatNodes[fold].path]?.track else { continue }
+            let origin = wideScrollLayouts[path]?.origin ?? 0
+            let offset = preciseScrollOffset(path: path).y
+            let inset = Double(hold.inset)
+            let base = viewport.committedLayoutTarget.top
+            let headerY = Double(flatNodes[h].committedLayoutTarget.top - base) + origin
+            guard headerY - offset <= inset - 1.0 / 64.0 else { continue }
+            let foldY = Double(flatNodes[fold].committedLayoutTarget.top - base) + origin
+            if foldY + Double(track.h) <= offset + inset + Double(flatNodes[h].localRect.height) + 1e-3 {
+                return min(end, max(0, headerY - inset))
             }
         }
+        return nil
     }
 
     func scrollRigidMotionY(_ node: borrowing FlatNode)
@@ -91,8 +128,9 @@ extension Runtime {
         // Following a changing stack keeps the pinned tail's resting pixel phase.
         // Releasing it here shifts otherwise stationary rows for the whole fold.
         let user = slice2State.userHandMoving(path)
-        let giving = scrollY && stackMoving && !user && viewportGivingWay(path)
-        let hold = scrollY && !scrollDriven && !user && stackMoving
+        let giving = scrollY && stackMoving && !user && viewportFoldHoldTargetY(node) != nil
+        let following = pinned || giving || viewportKept(path)
+        let hold = scrollY && !scrollDriven && !user && stackMoving && following
         let driven = scrollDriven || (scrollY && (pinned || giving) && stackMoving)
         let reflow = !driven && !manual && !user && !stackMoving && scene.store.activeLen == 0
         return (driven, reflow, hold, hold && giving && !pinned)
@@ -134,7 +172,7 @@ extension Runtime {
             snap.rigidGliding = .init()
             return
         }
-        if scroll && (slice2State.scrollPixelSnapOverride ?? ScrollPixelSnap.enabled(scale: scale)) {
+        if scroll && (slice2State.scrollPixelSnapOverride ?? ScrollPixelSnap.enabled(scale: scale, outlineGliding: outlineGliding())) {
             pixelSnapGlides.restRigid(id, raw: raw)
             for axis in 0..<2 where !snap.rigidGliding[axis] { snap.rigidCorr[axis] = 0 }
         } else if scroll {
@@ -142,14 +180,14 @@ extension Runtime {
             let path = node.path
             var target: Float?
             if vertical.targetEnd, let drawnY {
-                let end = slice2State.scrollModes[path]?.hand.laid ?? preciseScrollMax(path: path).y
+                let end = viewportFoldHoldTargetY(node) ?? slice2State.scrollModes[path]?.hand.laid ?? preciseScrollMax(path: path).y
                 // Preserve the scroll residual when the viewport is rebased
                 // above 2^24. Only the final device position is quantized.
                 let y = Double(snap.rigid.y) + snap.scrollRigidError + (drawnY - end)
                 if y.isFinite {
                     let y32 = Float(y)
                     let error = y - Double(y32)
-                    if error == 0 && snap.phaseError == 0 {
+                    if error == 0 && snap.snapPhasePx == 0 && snap.phaseError == 0 {
                         target = PixelSnap.quantizePx(y32 * scale + snap.snapPhasePx)
                     } else {
                         target = PixelSnap.quantizeWide(y * Double(scale) + Double(snap.snapPhasePx) + snap.phaseError)

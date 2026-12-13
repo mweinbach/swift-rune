@@ -35,6 +35,7 @@ extension SnapPhase {
     /// boundary. The integer carry preserves the full displacement through nesting.
     internal struct Value: Equatable, Sendable {
         var rigid: Float = 0
+        var residual: Double = 0
         var exact: Double = 0
         var shift: Int64 = 0
 
@@ -42,7 +43,7 @@ extension SnapPhase {
 
         func combining(_ other: Self) -> Self {
             let sum = exact + other.exact
-            let quant = (Double(rigid) - exact) + (Double(other.rigid) - other.exact)
+            let quant = (Double(rigid) + residual - exact) + (Double(other.rigid) + other.residual - other.exact)
             let rem = SnapPhase.remainder(sum)
             let carry = SnapPhase.integer(sum - rem)
             return SnapPhase.paired(
@@ -89,10 +90,13 @@ extension SnapPhase {
 
     internal static func paired(phase: Double, quant: Double, shift: Int64) -> Value {
         let centered = center(phase)
-        let (rigid, wrap) = quantized(centered + (quant.isFinite ? quant : 0))
+        let sum = centered + (quant.isFinite ? quant : 0)
+        let (rigid, wrap) = quantized(sum)
+        let residual = (sum - Double(wrap)) - Double(rigid)
         let exact = centered - Double(wrap)
         let carry = remainder(phase) >= 0.5 ? Int64(1) : 0
-        return Value(rigid: rigid, exact: exact == 0 ? 0 : exact, shift: add(add(shift, carry), wrap))
+        return Value(rigid: rigid, residual: abs(residual) < 1e-11 ? 0 : residual,
+                     exact: exact == 0 ? 0 : exact, shift: add(add(shift, carry), wrap))
     }
 
     internal static func tolerance(_ magnitude: Double, scale: Double, floor: Double) -> Double {
@@ -152,7 +156,7 @@ extension SnapPhase {
         /// Compare both edges. Subtree growth can anchor the bottom while the top stays
         /// put. A translated row can also coexist with an independent viewport resize.
         func compare(
-            _ previous: ScrollRowEdges, _ current: ScrollRowEdges, rowShift: Double
+            _ previous: ScrollRowEdges, _ current: ScrollRowEdges, rowShift: Double, transient: Bool
         ) -> PinnedReflow? {
             let adjusted = exact - rowShift
             let top = current.top - previous.top
@@ -168,7 +172,10 @@ extension SnapPhase {
             if follows && top * de > 0 && topMatches { return .pure(layout: top, rounding: dd - top) }
             if follows && bottom * de > 0 && bottomMatches { return .pure(layout: bottom, rounding: dd - bottom) }
             if abs(top - bottom) * scale <= tolerance {
-                if abs(de) * scale <= tolerance && abs(top) * scale <= tolerance { return PinnedReflow.none }
+                if abs(de) * scale <= tolerance && abs(top) * scale <= tolerance {
+                    if transient && follows && abs(dd) * scale > 1e-9 { return .pure(layout: 0, rounding: dd) }
+                    return PinnedReflow.none
+                }
                 if previousExact > 0 && adjusted > 0 { return .shared(top) }
                 if top * de > 0 && top * dd > 0 {
                     let magnitude = min(abs(top), abs(de), abs(dd))
@@ -186,7 +193,7 @@ extension SnapPhase {
         ) -> (PinnedReflow, Double) {
             func evaluate(_ old: ScrollRowEdges, _ row: ScrollRowSample) -> (PinnedReflow, Double)? {
                 let dy = transient && tracksShift ? row.shift : 0
-                guard let result = compare(old, row.edges, rowShift: dy) else { return nil }
+                guard let result = compare(old, row.edges, rowShift: dy, transient: transient) else { return nil }
                 return (result, dy)
             }
 

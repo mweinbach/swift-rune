@@ -183,6 +183,8 @@ internal struct ScrollKeepHold: Equatable, Sendable {
     /// The growth track clears its share on the last step. One more
     /// followKeeps pass must still consume that descending header.
     var justFinishedGive = false
+    /// Preserve the last bottom-clamped sample until followKeeps consumes it.
+    var justFinishedShut = false
 }
 
 internal enum ScrollKeepResolution {

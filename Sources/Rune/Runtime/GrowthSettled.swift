@@ -70,6 +70,11 @@ extension Runtime {
             guard var entry = working[key] else { continue }
             let nowMoving = entry.track.moving
             if entry.track.wasMoving && !nowMoving {
+                if entry.track.isShut, let header = foldHeaders[key] {
+                    for i in scrollRequestsState.keeps.indices where scrollRequestsState.keeps[i].hold?.path == header {
+                        scrollRequestsState.keeps[i].hold?.justFinishedShut = true
+                    }
+                }
                 let path = Self.growthRowPath(forKey: key)
                 if let idx = nodeByPath[path], flatNodes.indices.contains(idx),
                    flatNodes[idx].el.onGrowthSettledHandler != nil {

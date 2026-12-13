@@ -121,6 +121,7 @@ extension Runtime {
         stamp.mark(pressedTint != nil, bit: 14)
         stamp.mark(keyboardFocus != nil, bit: 15)
         stamp.mark(inputMachines.pressedStillInside, bit: 16)
+        stamp.mark(pressVisualActive, bit: 17)
         return stamp
     }
 

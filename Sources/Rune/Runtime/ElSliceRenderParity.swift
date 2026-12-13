@@ -528,6 +528,7 @@ internal extension Runtime {
             cur = flatNodes[i].parentIndex
         }
         guard insideScroll else { return }
+        if pressedByTouch { snapTouchPressToRest(flatNodes[pIdx].nodeId) }
         pressedPath = nil
         pressedKey = nil
         syncPressScale(at: cxSettings.scaledTime(at: now), cut: false)
@@ -538,6 +539,13 @@ internal extension Runtime {
     }
 
     func rebuildLiveSubscriptionsIncludingExiting() {
+        if layoutObservers.liveSources.isEmpty && liveSubscriptions.isEmpty && exitingSnapshots.isEmpty {
+            pruneLiveBindingTracks(keeping: [])
+            retainedLayout.retainMountedSizes(in: self)
+            liveLane.subscribed(false)
+            liveLane.waker.discardUnsubscribed(preserving: textSystem.asyncFallbacksReady || fieldSpelling.arrival.pending)
+            return
+        }
         // Sources return their existing active subscription for this wake. Keep it installed
         // until replacements are present, so a concurrent publication can always notify.
         var newSubscriptions: [LiveSubscription] = []

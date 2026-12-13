@@ -384,7 +384,7 @@ extension Runtime {
         let shared = share.map { ctx.shared.contains($0) } ?? false
         let inside = pointerInside || shared
             || (isGroup && n.el._cold?.hoverGroupPointer != true && hoverKeyboardWithin(n))
-        let captureInside = inputMachines.secondaryCapture.isHeld ? inside : pressedPointerInside
+        let captureInside = inputMachines.secondaryCapture.isHeld ? inside : pressVisualActive
         let held = ctx.captured == n.path && captureInside
         let allowed = hoverAllowed(n)
         let shadowed = ctx.alone != i && (ctx.alonePath.map { Self.hoverHolds(outer: n.path, inner: $0) } ?? false)
