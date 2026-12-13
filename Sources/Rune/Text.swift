@@ -5775,13 +5775,22 @@ public final class TextSystem: @unchecked Sendable {
         var langEpoch: UInt64
     }
 
-    private struct CachedElision {
-        var elision: TextElision
-        var withoutGlyphs: ShapedText
+    // Keep the shaped result out of the hash table. A full ShapedText in
+    // every unused bucket would consume most of the elision budget.
+    private final class CachedElision {
+        let elision: TextElision
+        let withoutGlyphs: ShapedText
+        let cost: Int
         var generation: UInt64
-        var cost: Int
-        /// Elision commit epoch it was last used in (`elisionEpoch`; also `rest()`'s staleness clock).
-        var epoch: UInt64 = 0
+        var epoch: UInt64
+
+        init(elision: TextElision, withoutGlyphs: ShapedText, generation: UInt64, cost: Int, epoch: UInt64) {
+            self.elision = elision
+            self.withoutGlyphs = withoutGlyphs
+            self.generation = generation
+            self.cost = cost
+            self.epoch = epoch
+        }
     }
 
     internal struct PreparedPill {
@@ -6924,7 +6933,7 @@ public final class TextSystem: @unchecked Sendable {
         endCommit(activeKeys: [])
     }
 
-    /// Whether an entry last used in commit `used` is two or more commits behind commit `g`.
+    /// Whether an entry was last used before commit `g`.
     /// Entries a sweep stamped with the commit just begun (`used > g`) count as fresh.
     private static func isStale(used: UInt64, lastCommit g: UInt64) -> Bool {
         used < g
@@ -7016,7 +7025,7 @@ public final class TextSystem: @unchecked Sendable {
         if keepWarm {
             let expired = ParagraphState.activeTrimKeys(in: &elisionCache, at: last,
                 budget: coldTrim ? ParagraphState.coldTrimElisionBytes : ParagraphState.staleElisionBytes,
-                used: { $0.generation }, cost: { $0.cost }, held: { _ in false })
+                used: { $0.generation }, cost: { $0.cost }, held: { !isKnownUniquelyReferenced(&$0) })
             for key in expired { elisionCache.removeValue(forKey: key) }
         } else {
             elisionCache = elisionCache.filter {
@@ -7787,13 +7796,17 @@ public final class TextSystem: @unchecked Sendable {
         glyphCache.forget(shapeKey: key)
     }
 
-    // Fresh entries may exceed the budget. Only layouts absent from the last two
-    // commits share the 2 MiB allowance, matching text/layout/cache.rs.
+    // Fresh and mounted layouts may exceed the stale budget. Include map
+    // capacity so a departing tab is budgeted as soon as it leaves the view.
     private func sweepLayoutCache(at generation: UInt64) -> [TextShapeKey] {
-        guard layoutCacheCost > UInt64(ParagraphState.staleBytes) else { return [] }
-        let evicted = ParagraphState.staleKeys(in: layoutCache, at: generation, budget: ParagraphState.staleBytes,
-                                              used: { $0.lastUsedCommit }, cost: { $0.cacheCost })
+        let budget = ParagraphState.staleBytes
+        guard layoutLease.bytes > budget else { return [] }
+        let evicted = ParagraphState.staleKeys(in: &layoutCache, at: generation, budget: budget,
+            used: { $0.lastUsedCommit }, cost: { $0.cacheCost },
+            held: { $0.preparedPass != nil || !isKnownUniquelyReferenced(&$0) })
         for key in evicted { removeLayoutSlot(key) }
+        ParagraphState.shrinkOversized(&layoutCache, budget: budget)
+        layoutLease.sync(layoutCache, payload: layoutCacheCost)
         return evicted
     }
 
@@ -7840,10 +7853,14 @@ public final class TextSystem: @unchecked Sendable {
         lock.lock()
         refresh(layoutCommitSeq)
         let evictedKeys = sweepLayoutCache(at: layoutCommitSeq)
-        if !elisionCache.isEmpty {
-            let expired = ParagraphState.staleKeys(in: elisionCache, at: layoutCommitSeq,
-                budget: ParagraphState.staleElisionBytes, used: { $0.generation }, cost: { $0.cost })
+        if elisionLease.bytes > ParagraphState.staleElisionBytes {
+            let budget = ParagraphState.staleElisionBytes
+            let expired = ParagraphState.staleKeys(in: &elisionCache, at: layoutCommitSeq,
+                budget: budget, used: { $0.generation }, cost: { $0.cost },
+                held: { !isKnownUniquelyReferenced(&$0) })
             for key in expired { removeElision(key) }
+            ParagraphState.shrinkOversized(&elisionCache, budget: budget)
+            elisionLease.sync(elisionCache, payload: elisionCost)
         }
         let orphaned = dropOrphanShapes(afterRemoving: evictedKeys)
         layoutCommitSeq &+= 1

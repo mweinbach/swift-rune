@@ -12,11 +12,11 @@ struct TextCacheBudgetTests {
         #expect(ParagraphState.staleRunBytes == 96 << 10)
         let expected = 672 << 10
         #else
-        #expect(ParagraphState.staleBytes == 4 << 20)
+        #expect(ParagraphState.staleBytes == 5 << 20)
         #expect(ParagraphState.staleParagraphBytes == 512 << 10)
         #expect(ParagraphState.staleElisionBytes == 256 << 10)
         #expect(ParagraphState.staleRunBytes == 256 << 10)
-        let expected = 5_120 << 10
+        let expected = 6 << 20
         #endif
         let total = ParagraphState.staleBytes + ParagraphState.staleParagraphBytes
             + ParagraphState.staleElisionBytes + ParagraphState.staleRunBytes
@@ -29,7 +29,7 @@ struct TextCacheBudgetTests {
         #expect(GlyphAtlas.colorGlyphIdleBudgetBytes == 1 << 20)
     }
 
-    @Test func runsBelongToOneSystemAndRetainCurrentAndPreviousCommits() {
+    @Test func runCellsProtectHeldAndCurrentLayoutsAndBudgetThePreviousCommit() {
         let system = TextSystem()
         let independent = TextSystem()
         let style = TextStyle(size: 13)
@@ -45,20 +45,18 @@ struct TextCacheBudgetTests {
         #expect(count == 216)
         #expect(system.runCellLayouts.bytes > ParagraphState.staleRunBytes)
         system.endCommit()
-        system.endCommit()
         #expect(system.runCellLayouts.count == count)
-        _ = cells(run, system)
         system.endCommit()
         #expect(system.runCellLayouts.count < count)
         let heldCost = UInt64(ParagraphState.layoutCost(textBytes: run.utf8.count))
-        #expect(system.runCellLayouts.bytes <= heldCost + UInt64(ParagraphState.staleRunBytes))
+        #expect(system.runCellLayouts.lease.bytes <= Int(heldCost) + ParagraphState.staleRunBytes)
         #expect(cells(run, system) === held)
         system.endCommit()
         system.endCommit()
         system.trimUnused()
         #if !os(iOS) && !os(Android) && !os(WASI) && !arch(wasm32)
         #expect(system.runCellLayouts.count > 1)
-        #expect(system.runCellLayouts.bytes <= heldCost + UInt64(ParagraphState.staleRunBytes))
+        #expect(system.runCellLayouts.lease.bytes <= Int(heldCost) + ParagraphState.staleRunBytes)
         for _ in 0..<128 { system.endCommit() }
         system.trimUnused()
         #endif
@@ -81,11 +79,11 @@ struct TextCacheBudgetTests {
         let before = system.cachedElisionBytes
         #expect(before > ParagraphState.staleElisionBytes)
         system.endCommit()
-        system.endCommit()
         #expect(system.cachedElisionBytes == before)
         system.endCommit()
-        #expect(system.cachedElisionBytes <= ParagraphState.staleElisionBytes)
-        #expect(system.cachedElisionBytes > ParagraphState.staleElisionBytes * 9 / 10)
+        let bytes = Int(system.cachedElisionBytes) + system.cachedElisionMapBytes
+        #expect(bytes <= ParagraphState.staleElisionBytes)
+        #expect(bytes > ParagraphState.staleElisionBytes * 9 / 10)
         system.releaseHidden()
         #expect(system.cachedElisionBytes == 0)
     }
@@ -165,7 +163,7 @@ extension TextCacheBudgetTests {
         #expect(system.cachedLayoutCount == 0)
     }
 
-    @Test func aClosedViewReclaimsSubFourMiBOfLayoutsWithoutEvictingMountedText() {
+    @Test func aClosedViewReclaimsSubFiveMiBOfLayoutsWithoutEvictingMountedText() {
         let system = TextSystem()
         func layout(_ text: String, width: Float = 400) -> TextLayoutBox {
             system.layoutKeyed(text: text, style: TextStyle(size: 14), maxWidth: width,
@@ -173,7 +171,7 @@ extension TextCacheBudgetTests {
         }
         let held = layout("Mounted memoized label that must survive cold trim")
         let body = String(repeating: "fn render_code_line(idx: usize, payload: &str) -> usize { payload.len() + idx } ", count: 4)
-        let target: UInt64 = ParagraphState.keepsWarmLayouts ? 3_850_000 : 128 << 10
+        let target: UInt64 = ParagraphState.keepsWarmLayouts ? 4_850_000 : 128 << 10
         for i in 0..<1_024 {
             if system.cachedLayoutBytes >= target { break }
             _ = layout("Line \(i) " + body, width: 600)

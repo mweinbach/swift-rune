@@ -33,10 +33,13 @@ internal final class RunCellLayoutCache: @unchecked Sendable {
     func endCommit() {
         lock.withLock {
             let budget = ParagraphState.staleRunBytes
-            if totalBytes > UInt64(budget) {
-                let expired = ParagraphState.staleKeys(in: entries, at: generation,
-                    budget: budget, used: { $0.used }, cost: { $0.cost })
+            if lease.bytes > budget {
+                let expired = ParagraphState.staleKeys(in: &entries, at: generation,
+                    budget: budget, used: { $0.used }, cost: { $0.cost },
+                    held: { !isKnownUniquelyReferenced(&$0.layout) })
                 for key in expired { remove(key) }
+                ParagraphState.shrinkOversized(&entries, budget: budget)
+                lease.sync(entries, payload: totalBytes)
             }
             generation &+= 1
         }

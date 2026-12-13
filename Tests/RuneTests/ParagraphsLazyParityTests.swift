@@ -391,10 +391,10 @@ struct ParagraphsLazyParityTests {
         #expect(ParagraphState.staleBytes == 384 << 10)
         #expect(ParagraphState.staleParagraphBytes == 96 << 10)
         #else
-        #expect(ParagraphState.staleBytes == 4 << 20)
+        #expect(ParagraphState.staleBytes == 5 << 20)
         #expect(ParagraphState.staleParagraphBytes == 512 << 10)
         #endif
-        // `evict_to`: stale entries past the budget go oldest first; the last two commits' stay.
+        // Simulate unmounted rows sharing one fixture. Age one spends the stale budget.
         let laid = try #require(ts.paragraphState.cache.values.first?.layout)
         var cache: [UInt64: ParagraphCacheEntry] = [:]
         for (k, used) in [(1, 10), (2, 9), (3, 7), (4, 5)] as [(UInt64, UInt64)] {
@@ -402,11 +402,15 @@ struct ParagraphsLazyParityTests {
             e.cost = 100
             cache[k] = e
         }
-        ParagraphState.evict(&cache, 10, budget: 150)
-        // Ages 0 and 1 aren't stale; of the stale (ages 3 and 5) only the younger fits.
-        #expect(Set(cache.keys) == [1, 2, 3])
-        ParagraphState.evict(&cache, 10, budget: 0)
+        func evict(_ budget: Int) {
+            let expired = ParagraphState.staleKeys(in: &cache, at: 10, budget: budget,
+                used: { $0.used }, cost: { $0.cost }, held: { _ in false })
+            for key in expired { cache.removeValue(forKey: key) }
+        }
+        evict(TextLayoutLease.mapBytes(cache) + 150)
         #expect(Set(cache.keys) == [1, 2])
+        evict(0)
+        #expect(Set(cache.keys) == [1])
         #expect(ParagraphCacheEntry(laid, used: 0, textLen: 10).cost == 10 * 40 + 1_280)
     }
 

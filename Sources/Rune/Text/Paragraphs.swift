@@ -796,7 +796,7 @@ internal final class ParagraphState: @unchecked Sendable {
         held: (inout Entry) -> Bool
     ) -> [Key] {
         let maxAge = trimMaxAgeCommits
-        let limit = UInt64(max(0, budget))
+        let limit = entryBudget(&cache, budget)
         var staleBytes: UInt64 = 0
         var expired = false
         var i = cache.startIndex
@@ -857,7 +857,7 @@ internal final class ParagraphState: @unchecked Sendable {
     static let staleElisionBytes = 96 << 10
     static let staleRunBytes = 96 << 10
     #else
-    static let staleBytes = 4 << 20
+    static let staleBytes = 5 << 20
     static let staleParagraphBytes = 512 << 10
     static let staleElisionBytes = 256 << 10
     static let staleRunBytes = 256 << 10
@@ -928,10 +928,12 @@ internal final class ParagraphState: @unchecked Sendable {
     func endCommit() {
         lock.lock()
         defer { lock.unlock() }
-        if cacheCost > UInt64(Self.staleParagraphBytes) {
-            let stale = Self.staleKeys(in: cache, at: generation, budget: Self.staleParagraphBytes,
-                                       used: { $0.used }, cost: { $0.cost })
+        if lease.bytes > Self.staleParagraphBytes {
+            let stale = Self.staleKeys(in: &cache, at: generation, budget: Self.staleParagraphBytes,
+                used: { $0.used }, cost: { $0.cost }, held: { !isKnownUniquelyReferenced(&$0.layout) })
             for key in stale { remove(key) }
+            Self.shrinkOversized(&cache, budget: Self.staleParagraphBytes)
+            lease.sync(cache, payload: cacheCost)
         }
         lastParagraphs = nil
         lastDiff = nil
@@ -1004,29 +1006,45 @@ internal final class ParagraphState: @unchecked Sendable {
         else { Self.shrink(&ascii, floor: 32) }
     }
 
-    /// `evict_to`: drops what `cache` hasn't used in the last two commits once it outgrows
-    /// `budget`, least recently used first; a commit's layouts are kept together while the
-    /// budget lasts.
-    static func evict(_ cache: inout [UInt64: ParagraphCacheEntry], _ g: UInt64, budget: Int) {
-        let keys = staleKeys(in: cache, at: g, budget: budget, used: { $0.used }, cost: { $0.cost })
-        for key in keys { cache.removeValue(forKey: key) }
+    /// Budget the dictionary's native storage as well as the stale payloads.
+    /// After a large view closes an oversized table can otherwise consume the
+    /// entire budget even when only a few labels remain.
+    static func shrinkOversized<Key, Entry>(_ cache: inout [Key: Entry], budget: Int) {
+        if TextLayoutLease.mapBytes(cache) > budget { shrink(&cache, floor: 16) }
     }
 
-    /// Find the first generation that does not fit. Entries in that generation get its
-    /// remaining room in cache iteration order, including smaller entries after a miss.
-    static func staleKeys<Key, Entry>(in cache: [Key: Entry], at generation: UInt64, budget: Int,
-                                       used: (Entry) -> UInt64, cost: (Entry) -> Int) -> [Key] {
-        var bytesByAge: [UInt64: UInt64] = [:]
+    private static func entryBudget<Key, Entry>(_ cache: inout [Key: Entry], _ budget: Int) -> UInt64 {
+        shrinkOversized(&cache, budget: budget)
+        return UInt64(max(0, budget - TextLayoutLease.mapBytes(cache)))
+    }
+
+    /// Entries leave the live set on the first commit that no longer uses
+    /// them. Keep externally held entries and spend the budget newest first.
+    /// Index the dictionary in place so checking uniqueness doesn't pin it.
+    static func staleKeys<Key, Entry>(
+        in cache: inout [Key: Entry], at generation: UInt64, budget: Int,
+        used: (Entry) -> UInt64, cost: (Entry) -> Int, held: (inout Entry) -> Bool
+    ) -> [Key] {
+        var room = entryBudget(&cache, budget)
         var total: UInt64 = 0
-        for entry in cache.values {
-            let age = generation &- used(entry)
-            guard age >= 2 else { continue }
-            let bytes = UInt64(cost(entry))
-            bytesByAge[age, default: 0] += bytes
-            total += bytes
+        var index = cache.startIndex
+        while index != cache.endIndex {
+            if used(cache.values[index]) < generation && !held(&cache.values[index]) {
+                total += UInt64(cost(cache.values[index]))
+            }
+            index = cache.index(after: index)
         }
-        var room = UInt64(budget)
         guard total > room else { return [] }
+
+        var bytesByAge: [UInt64: UInt64] = [:]
+        index = cache.startIndex
+        while index != cache.endIndex {
+            let stamp = used(cache.values[index])
+            if stamp < generation && !held(&cache.values[index]) {
+                bytesByAge[generation - stamp, default: 0] += UInt64(cost(cache.values[index]))
+            }
+            index = cache.index(after: index)
+        }
         var cutoff = UInt64.max
         for age in bytesByAge.keys.sorted() {
             let bytes = bytesByAge[age]!
@@ -1037,12 +1055,13 @@ internal final class ParagraphState: @unchecked Sendable {
             room -= bytes
         }
         var removed: [Key] = []
-        for index in cache.indices {
-            let entry = cache.values[index]
-            let age = generation &- used(entry)
-            guard age >= cutoff else { continue }
-            if age == cutoff {
-                let bytes = UInt64(cost(entry))
+        index = cache.startIndex
+        while index != cache.endIndex {
+            defer { index = cache.index(after: index) }
+            let stamp = used(cache.values[index])
+            guard stamp < generation, generation - stamp >= cutoff, !held(&cache.values[index]) else { continue }
+            if generation - stamp == cutoff {
+                let bytes = UInt64(cost(cache.values[index]))
                 if bytes <= room {
                     room -= bytes
                     continue

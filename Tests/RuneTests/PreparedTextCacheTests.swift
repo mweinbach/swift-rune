@@ -241,7 +241,7 @@ struct PreparedTextCacheTests {
         #expect(system.cachedLayoutBox(for: otherFont.shapeKey) == nil)
     }
 
-    @Test func commitBudgetKeepsActiveWidthsAndProtectsTheCurrentAndPreviousCommits() {
+    @Test func commitBudgetKeepsActiveWidthsAndPinnedBoxesWithoutAFloatingPreviousTab() {
         let system = TextSystem()
         let style = TextStyle(size: 16, wrap: .wrap)
         func width(_ width: Float) -> TextLayoutBox {
@@ -254,42 +254,38 @@ struct PreparedTextCacheTests {
         let active: Set<TextShapeKey> = [mounted.shapeKey]
         let oldest = layout("oldest", in: system)
         system.endCommit(activeKeys: active)
-        // Keep a single view larger than the desktop 4 MiB as well as the mobile
+        // Keep a single view larger than the desktop 5 MiB as well as the mobile
         // 384 KiB budget. Like rune-text's quality_tests, pad each label.
         let padding = String(repeating: "x", count: 80)
         let labels = (0..<1_500).map { String(format: "label %04d ", $0) + padding }
         func show() { for label in labels { _ = layout(label, in: system) } }
         show()
         let all = system.cachedLayoutCount
-        for _ in 0..<2 {
-            system.endCommit(activeKeys: active)
-            #expect(system.cachedLayoutCount == all)
-            #expect(system.cachedLayoutBox(for: oldest.shapeKey) === oldest)
-        }
+        system.endCommit(activeKeys: active)
+        #expect(system.cachedLayoutCount == all)
         let recent = layout("just mounted", in: system)
         system.endCommit(activeKeys: active)
-        #expect(system.cachedLayoutBox(for: oldest.shapeKey) == nil)
+        #expect(system.cachedLayoutBox(for: oldest.shapeKey) === oldest)
         #expect(system.cachedLayoutBox(for: recent.shapeKey) === recent)
         #expect(width(180) === mounted)
         #expect(width(35) === alternate)
         #expect(alternate.lastUsedCommit == mounted.lastUsedCommit)
-        let staleCount = system.cachedLayoutCount - 3
+        let staleCount = system.cachedLayoutCount - 4
         let labelCost = ParagraphState.layoutCost(textBytes: labels[0].utf8.count)
-        #expect(staleCount == ParagraphState.staleBytes / labelCost)
+        #expect(staleCount == (ParagraphState.staleBytes - system.cachedLayoutMapBytes) / labelCost)
         let before = system.shapedCount
         show()
         #expect(Int(system.shapedCount - before) == labels.count - staleCount)
-        for _ in 0..<2 {
-            system.endCommit(activeKeys: active)
-            #expect(system.cachedLayoutCount == labels.count + 3)
-        }
+        system.endCommit(activeKeys: active)
+        #expect(system.cachedLayoutCount == labels.count + 4)
+        withExtendedLifetime((recent, oldest, alternate, mounted)) {}
     }
 
     @Test func commitBudgetKeepsRecentStaleLabelsAcrossAReturn() {
         let system = TextSystem()
         let padding = String(repeating: "x", count: 80)
         func label(_ i: Int) -> String { String(format: "label %04d ", i) + padding }
-        let first = layout(label(0), in: system)
+        let firstKey = layout(label(0), in: system).shapeKey
         system.endCommit()
         for i in 1..<1_500 {
             _ = layout(label(i), in: system)
@@ -297,10 +293,10 @@ struct PreparedTextCacheTests {
         }
         let last = layout(label(1_499), in: system)
         for _ in 0..<8 { system.endCommit() }
-        let cost = system.cachedLayoutCount * last.cacheCost
+        let cost = (system.cachedLayoutCount - 1) * last.cacheCost + system.cachedLayoutMapBytes
         #expect(cost <= ParagraphState.staleBytes)
         #expect(cost > ParagraphState.staleBytes * 9 / 10)
-        #expect(system.cachedLayoutBox(for: first.shapeKey) == nil)
+        #expect(system.cachedLayoutBox(for: firstKey) == nil)
         let shaped = system.shapedCount
         #expect(layout(label(1_499), in: system) === last)
         #expect(system.shapedCount == shaped)
@@ -324,25 +320,22 @@ struct PreparedTextCacheTests {
     }
 
     @Test func cutoffCommitKeepsSmallerLayoutsThatFitItsRemainingRoom() {
-        let system = TextSystem()
-        let oldest = layout("oldest", in: system)
-        system.endCommit()
-        let small = layout("é", in: system)
-        let large = layout(String(repeating: "界", count: 60), in: system)
-        #expect(small.cacheCost == 1_280 + 2 * 40)
-        #expect(large.cacheCost == 1_280 + 180 * 40)
-        system.endCommit()
-        // Leave room for the small entry only, independent of platform budget.
-        let charge = ParagraphState.layoutCost(textBytes: "young row 000000".utf8.count)
-        let young = (ParagraphState.staleBytes - small.cacheCost) / charge
-        let room = ParagraphState.staleBytes - young * charge
-        #expect(room >= small.cacheCost && room < large.cacheCost)
-        for i in 0..<young { _ = layout(String(format: "young row %06d", i), in: system) }
-        for _ in 0..<3 { system.endCommit() }
-        #expect(system.cachedLayoutBox(for: oldest.shapeKey) == nil)
-        #expect(system.cachedLayoutBox(for: large.shapeKey) == nil)
-        #expect(system.cachedLayoutBox(for: small.shapeKey) === small)
-        #expect(system.cachedLayoutCount == young + 1)
+        let small = ParagraphState.layoutCost(textBytes: "é".utf8.count)
+        let large = ParagraphState.layoutCost(textBytes: String(repeating: "界", count: 60).utf8.count)
+        #expect(small == 1_280 + 2 * 40)
+        #expect(large == 1_280 + 180 * 40)
+        // The newest row and the small cutoff row fit. A mounted old entry
+        // has a separate owner and never spends the departing view's allowance.
+        let young = ParagraphState.layoutCost(textBytes: "young row 000000".utf8.count)
+        var cache: [String: (used: UInt64, cost: Int, held: Bool)] = [
+            "oldest": (1, small, false), "large": (2, large, false),
+            "small": (2, small, false), "young": (3, young, false),
+            "mounted": (1, large, true), "live": (4, large, false)
+        ]
+        let budget = TextLayoutLease.mapBytes(cache) + young + small
+        let expired = ParagraphState.staleKeys(in: &cache, at: 4, budget: budget,
+            used: { $0.used }, cost: { $0.cost }, held: { $0.held })
+        #expect(Set(expired) == ["oldest", "large"])
     }
 
     @Test func aPassOverBudgetReleasesItsLargestLooseLayoutFirst() {
