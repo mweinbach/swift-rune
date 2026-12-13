@@ -777,7 +777,20 @@ public final class WebAppHost<State> {
             guard enterTerminalGpuLoss(reason, kind: stage == .`init` ? .initFailed : .deviceLost) else { return }
         } else {
             resetCanvasShaders()
+            let wasPreview = drawMode == .cpu(.pendingGpu)
+            switch stage {
+            case .`init`: drawMode = .cpu(.initFailed)
+            case .shader: drawMode = .cpu(.shaderFailed)
+            case .handoverTimeout: drawMode = .cpu(.handoverTimedOut)
+            case .deviceLost: drawMode = .cpu(.webGpuExhausted)
+            }
             runtime.setRendererKind(.cpu)
+            if wasPreview {
+                // A quiet app still needs to replace the low-DPR preview.
+                presentation.touch.markFull()
+                browserPacing.requested = true
+                runtime.waker.wake()
+            }
         }
         onGpuFallback?(GpuFallback(stage: stage, reason: reason))
     }
@@ -1454,6 +1467,10 @@ public final class WebAppHost<State> {
     /// A lost browser context cannot satisfy partial image uploads. Keep the
     /// placements for the CPU fallback, but retire their old device contents.
     func changeCanvasDevice(restored: Bool) {
+        if !terminalLatch.failed {
+            if restored { drawMode = .gpu }
+            else { drawMode = webStart.isCpuFirst ? .cpu(.webGpuRecovering) : .contextLost }
+        }
         surfaceHealth = .default
         if !restored {
             resetCanvasDevice()

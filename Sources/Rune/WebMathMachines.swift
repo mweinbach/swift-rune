@@ -37,6 +37,37 @@ public enum WebStart: String, Sendable, Equatable, Hashable, Codable {
     }
 }
 
+extension WebMath {
+    /// Limit the temporary software preview before GPU startup. Both the
+    /// backing buffer and the independently rounded paint target must fit.
+    static func cpuBackingScale(width: Int, height: Int, native: Float, viewport: Vec2, cap: Bool) -> Float {
+        guard cap, native.isFinite, native > 0 else { return native }
+        let maximum = 2_000_000.0
+        let w = Float(max(1, width)), h = Float(max(1, height))
+        let ceiling = min(native, 1.25)
+        func fits(_ scale: Float) -> Bool {
+            func pixels(_ width: Float, _ height: Float) -> Double {
+                Double(max(1, width.rounded())) * Double(max(1, height.rounded()))
+            }
+            let ratio = scale / native
+            return pixels(w * ratio, h * ratio) <= maximum &&
+                pixels(viewport.x * scale, viewport.y * scale) <= maximum
+        }
+        if fits(ceiling) { return ceiling }
+        let estimate = Float(Double(native) * (maximum / (Double(w) * Double(h))).squareRoot())
+        var high = min(ceiling, estimate * 1.01)
+        if !high.isFinite || high <= 0 || fits(high) { high = ceiling }
+        var low = min(high, estimate * 0.99)
+        while low > Float.leastNormalMagnitude && !fits(low) { low *= 0.5 }
+        for _ in 0..<28 {
+            let mid = low + (high - low) * 0.5
+            if mid <= low || mid >= high { break }
+            if fits(mid) { low = mid } else { high = mid }
+        }
+        return max(Float.leastNormalMagnitude, low)
+    }
+}
+
 /// GPU backend kind for web canvas selection (`web_math::WebBackend`).
 public enum WebBackend: String, Sendable, Equatable, Hashable {
     case webGPU

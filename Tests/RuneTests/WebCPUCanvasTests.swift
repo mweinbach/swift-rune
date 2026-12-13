@@ -118,3 +118,37 @@ import Testing
         #expect(rects.contains { $0[0] <= 30 && $0[1] <= 30 && $0[2] >= 60 && $0[3] >= 160 })
     }
 }
+
+extension WebCPUCanvasTests {
+    @Test func browserBootCapBoundsRoundedBuffersWithoutChangingPermanentRendering() {
+        for (width, height, dpr): (Int, Int, Float) in [(5120, 2880, 2), (3840, 2160, 1), (2732, 2048, 2),
+                                                       (16384, 256, 1.01), (2013, 1988, 1.5)] {
+            let viewport = Vec2(Float(width) / dpr, Float(height) / dpr)
+            let capped = WebMath.cpuBackingScale(width: width, height: height, native: dpr, viewport: viewport, cap: true)
+            #expect(capped > 0 && capped <= min(dpr, 1.25))
+            let ratio = capped / dpr
+            #expect((Float(width) * ratio).rounded() * (Float(height) * ratio).rounded() <= 2_000_000)
+            #expect((viewport.x * capped).rounded() * (viewport.y * capped).rounded() <= 2_000_000)
+            #expect(WebMath.cpuBackingScale(width: width, height: height, native: dpr, viewport: viewport, cap: false) == dpr)
+        }
+    }
+
+    @MainActor
+    @Test func onlyTemporaryCPUFramesHaveACappedBackingScale() throws {
+        let app = App(size: Vec2(44, 96), state: ()) { _, _ in el().sizeFull().bg(.black) }
+            .cpuFirst(.gpu)
+        let host = WebAppHost(app: app, devicePixelRatio: 3)
+        let session = WebBrowserSession(host)
+        defer { session.closeCanvas() }
+        try #require(host.drawMode == .cpu(.pendingGpu))
+        let preview = try #require(try session.cpuFrame(at: 0, force: true))
+        #expect(preview.rects == [[0, 0, 55, 120]])
+        #expect(host.runtime.pixelScale == 3)
+        #expect(host.runtime.viewport == Vec2(44, 96))
+        host.notifyGpuFallback(stage: .`init`, reason: "adapter unavailable")
+        #expect(host.drawMode == .cpu(.initFailed))
+        let fallback = try #require(try session.cpuFrame(at: 0.1, force: false))
+        #expect(fallback.rects == [[0, 0, 132, 288]])
+        #expect(host.runtime.pixelScale == 3)
+    }
+}

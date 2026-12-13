@@ -243,6 +243,7 @@ final class WebBrowserSession {
         resetGPU = { host.resetCanvasDevice() }
         surfaceStatus = { host.webSurfaceStatus($0, reason: $1) }
         installGPUAdapter = { data in
+            if !host.terminalLatch.failed { host.drawMode = .gpu }
             guard let info = try? JSONDecoder().decode(AdapterInfo.self, from: data) else { return }
             let adapter = GpuFallbackCandidate.forDriver(backend: info.api, device: info.renderer,
                 vendor: info.vendor, software: info.software == true)
@@ -1005,7 +1006,17 @@ final class WebBrowserSession {
             let canvas = previous ?? WebCPUCanvas(glyphAtlas: atlas, transparent: host.config.transparent)
             canvas.registerTracker(host.runtime.residentCacheTracker)
             let start = atlas.outlineFillStats.elapsedNs
-            let frame = try host.renderGPUFrame(at: now, stagingCPU: true)
+            var frame = try host.renderGPUFrame(at: now, stagingCPU: true)
+            let nativeScale = host.runtime.pixelScale
+            let cap = host.drawMode == .cpu(.pendingGpu) && !referenceSurfaces &&
+                host.inCanvas?.hasVisible != true
+            let scale = WebMath.cpuBackingScale(width: frame.width, height: frame.height,
+                native: nativeScale, viewport: host.runtime.viewport, cap: cap)
+            // Repaint the committed scene without advancing state, input or
+            // the native layout scale. Keep native pixels if isolation fails.
+            if scale < nativeScale, let preview = try? host.runtime.paintAtScale(scale).get() {
+                frame = preview.frame
+            }
             sentPrewarm = false
             host.runtime.retainPrewarmRequests()
             if frame.residentTracker == nil { canvas.registerTracker(nil) }
