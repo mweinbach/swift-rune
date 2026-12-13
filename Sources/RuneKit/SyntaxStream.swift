@@ -316,6 +316,8 @@ extension Syntax {
             themed?.shrink(to: 64)
         }
 
+        func freezeIfReady() { session.freezeIfReady() }
+
         func trimScratch(resting: Bool) {
             session.shrinkScratch()
             lineScratch = []
@@ -333,19 +335,27 @@ extension Syntax {
     /// least to most recently used. The session charges its own storage separately.
     internal final class LexerState: @unchecked Sendable {
         private let whole = Highlighter()
-        private var webGeneration = Syntax.webReadyGeneration()
+        private var webGeneration = RuneHighlights.webModuleGeneration()
 
         private func syncWebGeneration() {
-            let generation = Syntax.webReadyGeneration()
+            let generation = RuneHighlights.webModuleGeneration()
             if generation != webGeneration {
                 webGeneration = generation
                 resetAll()
             }
         }
 
+        private(set) var lastProvisional = false
+
+        private func checkedTokens(language: Language, code: String) -> [HighlightSpan] {
+            let result = whole.highlightChecked(code, language: language)
+            lastProvisional = result.provisional
+            return result.tokens
+        }
+
         func lexUncached(language: Language, code: String) -> [HighlightSpan] {
             syncWebGeneration()
-            let tokens = whole.highlight(code, language: language)
+            let tokens = checkedTokens(language: language, code: code)
             syncLease()
             return tokens
         }
@@ -368,6 +378,7 @@ extension Syntax {
         }
 
         func resetAll() {
+            lastProvisional = false
             streams = []
             last = []
             singleLine = nil
@@ -417,6 +428,10 @@ extension Syntax {
         }
 
         private func evictStreams() {
+            #if os(WASI) && RUNE_BROWSER_ASSETS
+            // A dormant stream can shed its isolated guest and thaw on edit.
+            for stream in streams.dropLast() { stream.freezeIfReady() }
+            #endif
             if streamBytes > Syntax.streamCacheBytes / 2 { evictStale() }
             while streams.count > Syntax.maxStreams || (streams.count > 1 && streamBytes > Syntax.streamCacheBytes) {
                 streams.removeFirst()
@@ -425,7 +440,7 @@ extension Syntax {
         }
 
         private func highlightWhole(_ language: Language, _ code: String) -> [SyntaxHighlight] {
-            let tokens = whole.highlight(code, language: language)
+            let tokens = checkedTokens(language: language, code: code)
             var out: [SyntaxHighlight] = []
             out.reserveCapacity(min(tokens.count, Syntax.maxTokens))
             var capped = false
@@ -449,6 +464,7 @@ extension Syntax {
 
         func highlights(language: Language, code: String) -> [SyntaxHighlight] {
             syncWebGeneration()
+            lastProvisional = false
             if needsWholeLineEndings(code) { return highlightLine(language, code) }
             if let stream = continuing(language, code) {
                 evictStreams()
@@ -462,6 +478,7 @@ extension Syntax {
                 return stream.highlights
             }
             let out = highlightWhole(language, code)
+            guard !lastProvisional else { return out }
             if let index = longestPrefix(language, code, strict: false) {
                 last.remove(at: index)
             } else if last.count >= Syntax.maxLast {
@@ -474,6 +491,7 @@ extension Syntax {
 
         private func streaming(_ language: Language, _ code: String) -> CachedStream? {
             syncWebGeneration()
+            lastProvisional = false
             guard !needsWholeLineEndings(code) else { return nil }
             if let stream = continuing(language, code) { return stream }
             guard code.utf8.contains(0x0A) else { return nil }
@@ -497,7 +515,7 @@ extension Syntax {
                 return prior.2
             }
             let out = highlightWhole(language, code)
-            singleLine = (language, code, out)
+            if !lastProvisional { singleLine = (language, code, out) }
             syncLease()
             return out
         }

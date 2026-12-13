@@ -1,5 +1,6 @@
 import Foundation
 import Rune
+import RuneHighlights
 import RunePerf
 
 /// Sorted highlighter output merges in a single pass with no cut storage.
@@ -78,21 +79,24 @@ internal final class DiffHighlightChunk: Sendable {
     let starts: [UInt32]
     let runs: [PackedChunkRun]
     let customColors: [Color]
+    let provisional: Bool
 
     init(starts: [UInt32], language: String?, text: String, highlighter: SyntaxHighlighter) {
         self.starts = starts
         if highlighter.isBuiltin {
             // The chunk cache owns these tokens. Avoid retaining another
             // source string and an unpacked highlight array in the code cache.
-            runs = Self.lex(language: language, code: text)
+            let result = Syntax.lexBuiltinChecked(language: language, code: text)
+            provisional = result.provisional
+            runs = Self.packBuiltin(result.tokens)
             customColors = []
         } else {
+            provisional = false
             (runs, customColors) = Self.pack(highlighter.highlight(language: language, code: text))
         }
     }
 
-    private static func lex(language: String?, code: String) -> [PackedChunkRun] {
-        let tokens = Syntax.lexBuiltinUncached(language: language, code: code)
+    private static func packBuiltin(_ tokens: [HighlightSpan]) -> [PackedChunkRun] {
         var runs: [PackedChunkRun] = []
         runs.reserveCapacity(min(tokens.count, Syntax.maxTokens))
         for token in tokens {
@@ -445,6 +449,7 @@ internal final class DiffHighlightCache: @unchecked Sendable {
             )
             chunk = lock.withLock {
                 if let cached = cache.get(key) { return cached }
+                if computed.provisional { return computed }
                 cache.insert(key, computed)
                 lease.set(Int64(clamping: cache.bytes))
                 return computed

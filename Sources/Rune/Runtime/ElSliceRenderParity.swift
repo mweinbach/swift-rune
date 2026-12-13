@@ -651,7 +651,8 @@ internal extension Runtime {
                 let node = mounted ?? exitingSnapshots[id]
                 let size = node?.targetRect.size ?? .zero
                 let baseOffset = node?.el.offset ?? .zero
-                let off = Vec2(baseOffset.x + frac.x * size.x, baseOffset.y + frac.y * size.y)
+                let x = node?.mirroredInRtl == true ? -frac.x : frac.x
+                let off = Vec2(baseOffset.x + x * size.x, baseOffset.y + frac.y * size.y)
                 scene.set(id, Props.OFFSET, off)
                 elSliceRenderState.loopOffsetSyncedIds.insert(id)
             } else if elSliceRenderState.loopOffsetSyncedIds.remove(id) != nil {

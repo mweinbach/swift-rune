@@ -972,12 +972,22 @@ public struct MarkdownCut: Sendable, Equatable, Hashable {
     public var blocks: Int
     public var sources: Int
     public var tasks: Int
+    /// Siblings preceding this restart point inside the top-level list.
+    /// Nil indicates a restart at the start of a top-level block.
+    public var listItems: Int? = nil
+    public var listTight: Bool = false
 
     public init(at: Int, blocks: Int, sources: Int, tasks: Int) {
         self.at = at
         self.blocks = blocks
         self.sources = sources
         self.tasks = tasks
+    }
+
+    public init(at: Int, blocks: Int, sources: Int, tasks: Int, listItems: Int?, listTight: Bool) {
+        self.init(at: at, blocks: blocks, sources: sources, tasks: tasks)
+        self.listItems = listItems
+        self.listTight = listTight
     }
 }
 
@@ -2080,6 +2090,13 @@ private struct ParsedSlice {
     let patchStart: Int?
 }
 
+private let markdownItemKeys = (0..<64).map { "i\($0)" }
+
+@inline(__always)
+private func markdownItemKey(_ index: Int) -> String {
+    markdownItemKeys.indices.contains(index) ? markdownItemKeys[index] : "i\(index)"
+}
+
 private func markdownMayDefineReferences(in bytes: Substring.UTF8View) -> Bool {
     var bracket = false
     for byte in bytes {
@@ -2840,7 +2857,8 @@ public final class MarkdownDocCache: @unchecked Sendable {
             })
             base.doc.cuts.append(contentsOf: doc.cuts.dropFirst().map {
                 MarkdownCut(at: $0.at + delta, blocks: $0.blocks + index,
-                            sources: $0.sources + oldSourceCount, tasks: $0.tasks + oldTaskCount)
+                            sources: $0.sources + oldSourceCount, tasks: $0.tasks + oldTaskCount,
+                            listItems: $0.listItems, listTight: $0.listTight)
             })
             base.childBytes += MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: index + 1, sourceIndex: oldSourceCount)
             base.tableTail = MarkdownTableTail.detect(
@@ -2888,6 +2906,54 @@ public final class MarkdownDocCache: @unchecked Sendable {
                                  streaming: streaming, allowEdited: allowEdited, eofScan: scan, parse: parse)
     }
 
+    /// A list sub-cut starts at the first byte of a real top-level
+    /// sibling. The tail's first list replaces only its open siblings. A
+    /// marker change, loose transition or changed nesting requires the
+    /// whole parser because the prefix may have acquired different meaning.
+    private func mergeListTail(
+        _ base: ParsedEntry, cut: MarkdownCut, settled: Int, source: String,
+        tail: inout MarkdownParsedDoc, maps: inout [MarkdownBlockMap],
+        starts: inout [Int], metadata: inout [MarkdownPreBlock]
+    ) -> Bool {
+        let index = cut.blocks
+        guard settled > 0, base.doc.blocks.indices.contains(index),
+              base.doc.maps.indices.contains(index), base.meta.indices.contains(index),
+              base.doc.blockStarts.indices.contains(index),
+              case let .list(initial, previous) = base.doc.blocks[index],
+              case let .list(previousMaps) = base.doc.maps[index],
+              settled <= previous.count, settled <= previousMaps.count, settled <= base.meta[index].items.count,
+              tail.blocks.count == maps.count, tail.blocks.count == starts.count,
+              case let .list(start, first)? = tail.blocks.first,
+              case let .list(firstMaps)? = maps.first, first.count == firstMaps.count,
+              (start == nil) == (initial == nil), metadata.first?.items.count == first.count,
+              tail.cuts.first == MarkdownCut(at: 0, blocks: 0, sources: 0, tasks: 0,
+                                             listItems: nil, listTight: cut.listTight) else { return false }
+        if cut.listTight {
+            let end = tail.blockStarts.dropFirst().first ?? source.utf8.count
+            var blank = false
+            for line in source.utf8.prefix(end).split(separator: 10, omittingEmptySubsequences: false) {
+                if line.allSatisfy({ $0 == 32 || $0 == 9 || $0 == 13 }) { blank = true }
+                else if blank { return false }
+            }
+        }
+
+        // Preserve nested buffers and the already-computed per-item hashes.
+        // Both maps and task offsets use byte positions in the full source.
+        func join<T>(_ prior: [T], _ fresh: [T]) -> [T] {
+            var combined: [T] = []
+            combined.reserveCapacity(settled + fresh.count)
+            combined.append(contentsOf: prior.prefix(settled))
+            combined.append(contentsOf: fresh)
+            return combined
+        }
+        tail.blocks[0] = .list(start: initial, items: join(previous, first))
+        maps[0] = .list(join(previousMaps, firstMaps))
+        metadata[0] = MarkdownMemoMeta.rebuildListMeta(
+            start: initial, items: join(base.meta[index].items, metadata[0].items))
+        starts[0] = base.doc.blockStarts[index]
+        return true
+    }
+
     private func incrementalExtend(
         base: inout ParsedEntry,
         baseLen: Int,
@@ -2909,10 +2975,17 @@ public final class MarkdownDocCache: @unchecked Sendable {
               let tailStr = utf8Slice(source, range: cut.at..<bytes.count) else { return nil }
         let slice = parse(tailStr)
         guard !slice.hasReferences, allowEdited || !slice.edited else { return nil }
-        let tail = slice.doc
-        let shiftedMaps = tail.maps.map { $0.shiftedSrc(cut.at) }
-        let tailMeta = MarkdownMemoMeta.precomputeBlocks(tail.blocks, maps: shiftedMaps)
-        base.childBytes -= MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: cut.blocks, sourceIndex: cut.sources)
+        var tail = slice.doc
+        var shiftedMaps = tail.maps.map { $0.shiftedSrc(cut.at) }
+        var starts = tail.blockStarts.map { $0 + cut.at }
+        var tailMeta = MarkdownMemoMeta.precomputeBlocks(tail.blocks, maps: shiftedMaps)
+        if let settled = cut.listItems {
+            guard mergeListTail(base, cut: cut, settled: settled, source: tailStr,
+                                tail: &tail, maps: &shiftedMaps, starts: &starts, metadata: &tailMeta)
+            else { return nil }
+        }
+        base.childBytes -= MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: cut.blocks,
+                                                     sourceIndex: cut.sources, settledItems: cut.listItems)
         // Reuse the old arrays when the grown prefix was the sole owner. Array COW
         // keeps earlier snapshots and documents also drawn in this commit intact.
         base.doc.blocks.replaceSubrange(cut.blocks..., with: tail.blocks)
@@ -2921,10 +2994,15 @@ public final class MarkdownDocCache: @unchecked Sendable {
         base.doc.tasks.replaceSubrange(cut.tasks..., with: tail.tasks.map { task in
             task.map { MarkdownTaskState(state: $0.state, markerOffset: $0.markerOffset + cut.at) }
         })
-        base.doc.blockStarts.replaceSubrange(cut.blocks..., with: tail.blockStarts.map { $0 + cut.at })
+        base.doc.blockStarts.replaceSubrange(cut.blocks..., with: starts)
         base.doc.maps.replaceSubrange(cut.blocks..., with: shiftedMaps)
-        base.doc.cuts.replaceSubrange(cutIdx..., with: tail.cuts.map {
-            MarkdownCut(at: $0.at + cut.at, blocks: $0.blocks + cut.blocks, sources: $0.sources + cut.sources, tasks: $0.tasks + cut.tasks)
+        base.doc.cuts.replaceSubrange(cutIdx..., with: tail.cuts.map { restart in
+            let siblings = restart.blocks == 0
+                ? cut.listItems.map { $0 + (restart.listItems ?? 0) } ?? restart.listItems
+                : restart.listItems
+            return MarkdownCut(at: restart.at + cut.at, blocks: restart.blocks + cut.blocks,
+                               sources: restart.sources + cut.sources, tasks: restart.tasks + cut.tasks,
+                               listItems: siblings, listTight: restart.listTight)
         })
         base.edited = base.edited || slice.edited
         base.eofDeepTail = base.edited ? nil : Self.detectEofDeepTail(source: source, blocks: base.doc.blocks, maps: base.doc.maps)
@@ -2944,7 +3022,8 @@ public final class MarkdownDocCache: @unchecked Sendable {
         }
         base.eofScan = scan
         base.noteAppend(source, from: baseLen)
-        base.childBytes += MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: cut.blocks, sourceIndex: cut.sources)
+        base.childBytes += MarkdownCacheBytes.suffix(base.doc, base.meta, blockIndex: cut.blocks,
+                                                     sourceIndex: cut.sources, settledItems: cut.listItems)
         return tail.blocks.count
     }
 }
@@ -3947,7 +4026,7 @@ public enum MarkdownParser {
             case root(lines: [LineSlice], index: Int, blocks: [MarkdownDocBlock], maps: [MarkdownBlockMap], starts: [Int])
             case quote(lines: [LineSlice], index: Int, blockStart: Int, blocks: [MarkdownDocBlock], maps: [MarkdownBlockMap])
             case mergedQuote(lines: [LineSlice], index: Int, rangeEnd: Int)
-            case list(blockStart: Int, start: UInt64?, pendingItems: [PendingListItem], nextItem: Int, items: [[MarkdownDocBlock]], itemMaps: [[MarkdownBlockMap]])
+            case list(blockStart: Int, start: UInt64?, tight: Bool, pendingItems: [PendingListItem], nextItem: Int, items: [[MarkdownDocBlock]], itemMaps: [[MarkdownBlockMap]])
             case siblingList(pendingItems: [PendingListItem], nextItem: Int, rangeEnd: Int)
             case item(lines: [LineSlice], index: Int, blocks: [MarkdownDocBlock], maps: [MarkdownBlockMap])
             case tailLines(lines: [LineSlice], index: Int)
@@ -4194,7 +4273,7 @@ public enum MarkdownParser {
                     blocks.append(block)
                     maps.append(map)
                     frames[idx] = .item(lines: lines, index: cursor, blocks: blocks, maps: maps)
-                case .list(let bs, let start, let pending, let nextIt, var items, var itemMaps):
+                case .list(let bs, let start, let tight, let pending, let nextIt, var items, var itemMaps):
                     if !items.isEmpty {
                         items[items.count - 1].append(block)
                         itemMaps[itemMaps.count - 1].append(map)
@@ -4203,7 +4282,7 @@ public enum MarkdownParser {
                         items.append([block])
                         itemMaps.append([map])
                     }
-                    frames[idx] = .list(blockStart: bs, start: start, pendingItems: pending, nextItem: nextIt, items: items, itemMaps: itemMaps)
+                    frames[idx] = .list(blockStart: bs, start: start, tight: tight, pendingItems: pending, nextItem: nextIt, items: items, itemMaps: itemMaps)
                 case .mergedQuote, .siblingList, .tailLines:
                     preconditionFailure("nearestRealContainerIndex returned non-real frame")
                 }
@@ -4212,10 +4291,10 @@ public enum MarkdownParser {
             func appendCompletedItem(blocks: [MarkdownDocBlock], maps: [MarkdownBlockMap]) {
                 guard !probing else { return }
                 for idx in stride(from: frames.count - 1, through: 0, by: -1) {
-                    if case .list(let bs, let start, let pending, let nextIt, var items, var itemMaps) = frames[idx] {
+                    if case .list(let bs, let start, let tight, let pending, let nextIt, var items, var itemMaps) = frames[idx] {
                         items.append(blocks)
                         itemMaps.append(maps)
-                        frames[idx] = .list(blockStart: bs, start: start, pendingItems: pending, nextItem: nextIt, items: items, itemMaps: itemMaps)
+                        frames[idx] = .list(blockStart: bs, start: start, tight: tight, pendingItems: pending, nextItem: nextIt, items: items, itemMaps: itemMaps)
                         return
                     }
                 }
@@ -4226,11 +4305,11 @@ public enum MarkdownParser {
                 readDeepDefinitions(sourceBytes[range])
                 let (block, bmap) = MarkdownParser.buildDeepTail(source: source, range: range)
                 let idx = nearestRealContainerIndex()
-                if case .list(let bs, let start, let pending, let nextIt, var items, var itemMaps) = frames[idx] {
+                if case .list(let bs, let start, let tight, let pending, let nextIt, var items, var itemMaps) = frames[idx] {
                     tasks.append(nil)
                     items.append([block])
                     itemMaps.append([bmap])
-                    frames[idx] = .list(blockStart: bs, start: start, pendingItems: pending, nextItem: nextIt, items: items, itemMaps: itemMaps)
+                    frames[idx] = .list(blockStart: bs, start: start, tight: tight, pendingItems: pending, nextItem: nextIt, items: items, itemMaps: itemMaps)
                 } else {
                     appendToNearestRealContainer(block, map: bmap, blockStart: range.lowerBound)
                 }
@@ -4268,7 +4347,7 @@ public enum MarkdownParser {
                     switch popped {
                     case let .quote(_, _, bs, blocks, maps):
                         appendToNearestRealContainer(.quote(blocks), map: .quote(maps), blockStart: bs)
-                    case let .list(bs, start, _, _, items, itemMaps):
+                    case let .list(bs, start, _, _, _, items, itemMaps):
                         if !items.isEmpty {
                             appendToNearestRealContainer(.list(start: start, items: items), map: .list(itemMaps), blockStart: bs)
                         }
@@ -4327,14 +4406,29 @@ public enum MarkdownParser {
                 }
                 let topIdx = frames.count - 1
                 switch frames[topIdx] {
-                case let .list(bs, start, pendingItems, nextItem, items, itemMaps):
+                case let .list(bs, start, tight, pendingItems, nextItem, items, itemMaps):
                     if nextItem >= pendingItems.count {
                         _ = popFrame()
                         appendToNearestRealContainer(.list(start: start, items: items), map: .list(itemMaps), blockStart: bs)
                         continue
                     }
                     let next = pendingItems[nextItem]
-                    frames[topIdx] = .list(blockStart: bs, start: start, pendingItems: pendingItems, nextItem: nextItem + 1, items: items, itemMaps: itemMaps)
+                    if topIdx == 1, !items.isEmpty, pastBoundItems == 0, !probing,
+                       let prior = cuts.last, prior.at < next.rawStart,
+                       prior.at == bs || prior.listItems != nil,
+                       openDisplayFrom.map({ next.rawStart <= $0 }) ?? true {
+                        // Only true siblings at the outer level can restart
+                        // independently. Nested and synthetic lists stay intact.
+                        let at = next.rawStart
+                        var indent = 0
+                        while at + indent < sourceBytes.count, sourceBytes[at + indent] == 32 { indent += 1 }
+                        if indent <= 3, at + indent < sourceBytes.count, sourceBytes[at + indent] != 9 {
+                            cuts.append(MarkdownCut(at: at, blocks: prior.blocks, sources: sources.count,
+                                                    tasks: tasks.count, listItems: items.count,
+                                                    listTight: prior.listTight))
+                        }
+                    }
+                    frames[topIdx] = .list(blockStart: bs, start: start, tight: tight, pendingItems: pendingItems, nextItem: nextItem + 1, items: items, itemMaps: itemMaps)
 
                     if firstMergedQuoteIndex() != nil || firstSiblingListIndex() != nil {
                         pastBoundItems += 1
@@ -4721,6 +4815,7 @@ public enum MarkdownParser {
                     let startNum = firstMarker.start
                     var contentIndent = firstMarker.contentIndent
                     var pendingItems: [PendingListItem] = []
+                    var tight = true
                     var html = ContainerHTMLTail()
                     var j = i
                     while j < lines.count {
@@ -4740,10 +4835,12 @@ public enum MarkdownParser {
                                pm.ordered == isOrdered, pm.marker == firstMarker.marker,
                                !isHorizontalRule(peekStr), emptyItem || pm.indent < contentIndent {
                                 if emptyItem { contentIndent = 4 }
+                                tight = false
                                 j = peek
                                 continue
                             }
                             if emptyItem || indentWidth(peekStr, column: lines[peek].column) < contentIndent { break }
+                            tight = false
                             html.append("")
                             for blank in lines[j..<peek] {
                                 let rawBlank = utf8Slice(source, range: blank.contentRange) ?? ""
@@ -4796,6 +4893,9 @@ public enum MarkdownParser {
                             break
                         }
                     }
+                    if isRoot, !probing, cuts.last?.at == blockStartByte {
+                        cuts[cuts.count - 1].listTight = tight
+                    }
                     let listRangeEnd = (j > i ? lines[j - 1].lineEnd : lines[i].lineEnd)
                     advanceLineCursor(to: j)
 
@@ -4803,6 +4903,7 @@ public enum MarkdownParser {
                         pushFrame(.list(
                             blockStart: blockStartByte,
                             start: isOrdered ? startNum : nil,
+                            tight: tight,
                             pendingItems: pendingItems,
                             nextItem: 0,
                             items: [],
@@ -4959,7 +5060,17 @@ public enum MarkdownParser {
                 var pBlocks: [MarkdownDocBlock] = []
                 var pMaps: [MarkdownBlockMap] = []
                 var pStarts: [Int] = []
-                let numbered = topRealIsListOrItem() ? [] : numberedInterruptions(paraRanges, bytes: sourceBytes)
+                // Only loose items contain true paragraphs. In tight items
+                // a continuation like "2. nested" remains ordinary text.
+                let container = nearestRealContainerIndex()
+                let tightItem: Bool
+                if case .item = frames[container], container > 0,
+                   case let .list(_, _, tight, _, _, _, _) = frames[container - 1] {
+                    tightItem = tight
+                } else {
+                    tightItem = topRealIsListOrItem()
+                }
+                let numbered = tightItem ? [] : numberedInterruptions(paraRanges, bytes: sourceBytes)
                 let firstEnd = numbered.first?.line ?? paraRanges.count
                 emitParagraphLines(
                     firstEnd == paraRanges.count ? paraRanges : Array(paraRanges.prefix(firstEnd)),
@@ -7114,6 +7225,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         var highlightCurrentRing: (Color, Float)?
         var task: MarkdownTaskPaint
         var diagram: MarkdownDiagramPaint
+        var diagramFlowchart: FlowchartGeometry
 
         init(
             text: Color,
@@ -7199,7 +7311,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             highlightCurrentFg: Color?,
             highlightCurrentRing: (Color, Float)?,
             task: MarkdownTaskPaint,
-            diagram: MarkdownDiagramPaint
+            diagram: MarkdownDiagramPaint,
+            diagramFlowchart: FlowchartGeometry = .default
         ) {
             self.text = text
             self.muted = muted
@@ -7285,6 +7398,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
             self.highlightCurrentRing = highlightCurrentRing
             self.task = task
             self.diagram = diagram
+            self.diagramFlowchart = diagramFlowchart
         }
 
         func copy() -> Storage {
@@ -7316,7 +7430,8 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
                 diffHunk: diffHunk, textFloor: textFloor, syntax: syntax, highlight: highlight, selection: selection,
                 highlightBg: highlightBg, highlightFg: highlightFg, highlightRing: highlightRing,
                 highlightCurrentBg: highlightCurrentBg, highlightCurrentFg: highlightCurrentFg,
-                highlightCurrentRing: highlightCurrentRing, task: task, diagram: diagram
+                highlightCurrentRing: highlightCurrentRing, task: task, diagram: diagram,
+                diagramFlowchart: diagramFlowchart
             )
         }
     }
@@ -7417,6 +7532,16 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
     public var highlightCurrentFg: Color? { get { _s.highlightCurrentFg } set { ensureUnique(); _s.highlightCurrentFg = newValue } }
     public var highlightCurrentRing: (Color, Float)? { get { _s.highlightCurrentRing } set { ensureUnique(); _s.highlightCurrentRing = newValue } }
     public var task: MarkdownTaskPaint { get { _s.task } set { ensureUnique(); _s.task = newValue } }
+    /// Geometry used for plain rectangles in Mermaid flowcharts.
+    public var diagramFlowchart: FlowchartGeometry { _s.diagramFlowchart }
+
+    public func diagramFlowchartGeometry(_ geometry: FlowchartGeometry) -> Self {
+        var copy = self
+        copy.ensureUnique()
+        copy._s.diagramFlowchart = geometry
+        return copy
+    }
+
     public var diagram: MarkdownDiagramPaint { get { _s.diagram } set { ensureUnique(); _s.diagram = newValue } }
 
     public static func == (lhs: MarkdownStyle, rhs: MarkdownStyle) -> Bool {
@@ -7466,7 +7591,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         a.highlightRing?.0 == b.highlightRing?.0 && a.highlightRing?.1 == b.highlightRing?.1 &&
         a.highlightCurrentBg == b.highlightCurrentBg && a.highlightCurrentFg == b.highlightCurrentFg &&
         a.highlightCurrentRing?.0 == b.highlightCurrentRing?.0 && a.highlightCurrentRing?.1 == b.highlightCurrentRing?.1 &&
-        a.task == b.task && a.diagram == b.diagram
+        a.task == b.task && a.diagram == b.diagram && a.diagramFlowchart == b.diagramFlowchart
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -7563,6 +7688,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         hasher.combine(a.highlightCurrentRing?.1)
         hasher.combine(a.task)
         hasher.combine(a.diagram)
+        hasher.combine(a.diagramFlowchart)
     }
 
     public static func fromKit(_ k: Kit) -> MarkdownStyle {
@@ -8114,6 +8240,7 @@ public struct MarkdownStyle: Sendable, Equatable, Hashable {
         var t = MermaidTheme.neutral(dark: text.luminance > diagram.surface.luminance)
             .minScale(diagram.minScale)
             .maxItems(diagram.maxItems)
+            .flowchartGeometry(diagramFlowchart)
         t.text = diagram.text
         t.muted = diagram.muted
         t.surface = diagram.surface
@@ -10047,6 +10174,7 @@ public struct MarkdownView<State>: Sendable {
 
         var h = MarkdownPairHasher()
         if fenced { h.writeUInt64(registry.generation) }
+        h.writeSyntaxGeneration()
         h.writeDigest(MarkdownRenderer<State>.computeBaseDigest(view: self, style: style))
         h.writeString(config.source)
         h.writeOptionalString(config.rootKey)
@@ -10499,6 +10627,7 @@ private final class MarkdownRenderer<State> {
             hash.writeBool(config.wrapCode)
             hashCodeFrameKeys(into: &hash)
         }
+        if summary.flags & MarkdownPreFlags.hasDiff != 0 { hash.writeSyntaxGeneration() }
         if summary.flags & MarkdownPreFlags.hasMermaid != 0 {
             hashDiagramKeys(into: &hash)
         }
@@ -10796,6 +10925,7 @@ private final class MarkdownRenderer<State> {
     /// Upstream `code_frame.as_ref().map(|w| (w.frame_key, w.wrap_key))`: present only when a
     /// code wire exists (a code frame, a code wrap callback, or the wrap default).
     private func hashCodeFrameKeys(into h: inout MarkdownPairHasher) {
+        h.writeSyntaxGeneration()
         guard view.codeFrameHandler != nil || view.config.codeWrapFn != nil || view.config.wrapCode else {
             h.writeByte(0)
             return
@@ -10894,6 +11024,7 @@ private final class MarkdownRenderer<State> {
                     h.writeString(code)
                 case let (.diff(src), mapVal):
                     guard canMemoFlags(MarkdownPreFlags.hasDiff) else { return false }
+                    h.writeSyntaxGeneration()
                     let open: Bool = if case .diff(open: true, _) = mapVal { true } else { false }
                     h.writeByte(4)
                     h.writeBool(open)
@@ -11014,6 +11145,7 @@ private final class MarkdownRenderer<State> {
                 h.writeBool(view.config.wrapCode)
                 hashCodeFrameKeys(into: &h)
             }
+            if (p.flags & MarkdownPreFlags.hasDiff) != 0 { h.writeSyntaxGeneration() }
             if (p.flags & MarkdownPreFlags.hasMermaid) != 0 {
                 hashDiagramKeys(into: &h)
             }
@@ -11057,6 +11189,7 @@ private final class MarkdownRenderer<State> {
                 h.writeBool(view.config.wrapCode)
                 hashCodeFrameKeys(into: &h)
             }
+            if (p.flags & MarkdownPreFlags.hasDiff) != 0 { h.writeSyntaxGeneration() }
             if (p.flags & MarkdownPreFlags.hasMermaid) != 0 {
                 hashDiagramKeys(into: &h)
             }
@@ -11083,6 +11216,7 @@ private final class MarkdownRenderer<State> {
         var h = MarkdownPairHasher()
         h.writeByte(3)
         h.writeDigest(baseDigest)
+        h.writeSyntaxGeneration()
         h.writeBool(wrapped)
         h.writeString(code)
         if let src = source {
@@ -11105,6 +11239,7 @@ private final class MarkdownRenderer<State> {
         var h = MarkdownPairHasher()
         h.writeByte(6)
         h.writeDigest(baseDigest)
+        h.writeSyntaxGeneration()
         h.writeString(src)
         if !view.config.highlightsList.isEmpty, let m = map {
             h.writeSpanMap(m)
@@ -11640,7 +11775,8 @@ private final class MarkdownRenderer<State> {
     }
 
     @inline(never)
-    private func buildMemoisedItemBody(
+    private func buildMemoisedListItem(
+        frame: ListFrame, index: Int, gap: Float, task: MarkdownTaskState?,
         item: [MarkdownDocBlock],
         ipre: MarkdownPreItem?,
         imap: [MarkdownBlockMap],
@@ -11653,7 +11789,19 @@ private final class MarkdownRenderer<State> {
         let diffAt = nextDiff
         let diffN = ipre.map { Int($0.diffN) }
             ?? item.reduce(0) { $0 + MarkdownMemoMeta.sourceCount($1, diffs: true) }
-        let body = cachedSubtree(digest) {
+        let direction = ipre.map(\.dir) ?? MarkdownBidi.blocksDirection(item)
+        var key = MarkdownPairHasher()
+        key.writeByte(4)
+        key.writeDigest(digest)
+        key.writeInt(index)
+        key.writeFloat(gap)
+        key.writeFloat(frame.indent)
+        key.writeDirection(direction)
+        key.writeBool(frame.start != nil)
+        if let first = frame.start { key.writeUInt64(first) }
+        key.writeBool(task != nil)
+        if let task { key.writeByte(task.state.rawValue) }
+        let result = cachedSubtree(key.finish128()) {
             Markdown.noteBlockBuild()
             self.nextDiff = diffAt
             self.nextSource = srcAt
@@ -11671,16 +11819,31 @@ private final class MarkdownRenderer<State> {
                 lastDir: nil,
                 curCol: col().wFull()
             )
-            let b = self.runFrames(initial: [.blocks(itemFrame)], quotePlainCache: &subQpc).shrink(1)
+            let body = self.runFrames(initial: [.blocks(itemFrame)], quotePlainCache: &subQpc)
             assert(self.nextDiff == diffAt + diffN)
             assert(self.nextSource == srcAt + srcN)
             assert(self.nextTask == taskAt + taskN)
-            return b
+            let itemRow: El<State>
+            if let task {
+                itemRow = self.renderTaskItemBody(
+                    k: index, n: 0, indent: frame.indent, item: item, itemBody: body,
+                    markerOffset: task.markerOffset, state: task.state)
+            } else {
+                let raw = self.withReveal(self.renderListMarker(
+                    start: frame.start, k: index, indent: frame.indent, space: &frame.space))
+                let marker = frame.start != nil ? raw.role("list-marker") : raw.a11yHidden()
+                itemRow = row().key(markdownItemKey(index)).role(.listItem).wFull()
+                    .child(marker).child(body.shrink(1))
+            }
+            let directed = itemRow.markdownDirection(direction)
+            return gap > 0 ? directed.mt(gap) : directed
         }
         nextDiff = diffAt + diffN
         nextSource = srcAt + srcN
         nextTask = taskAt + taskN
-        return body
+        // The set grows as tokens arrive. Keep the accessibility count out
+        // of the cached element and refresh it even on a cache hit.
+        return result.positionInSet(index + 1, size: frame.realN)
     }
 
     @inline(never)
@@ -11695,7 +11858,7 @@ private final class MarkdownRenderer<State> {
                 frame.pendingItem = nil
                 let rowEl: El<State>
                 if p.isDeepTail {
-                    rowEl = row().key("i\(p.k)").wFull().pl(frame.indent).child(itemBody.shrink(1))
+                    rowEl = row().key(markdownItemKey(p.k)).wFull().pl(frame.indent).child(itemBody.shrink(1))
                 } else if let task = p.task {
                     rowEl = renderTaskItemBody(
                         k: p.k, n: frame.realN, indent: frame.indent, item: frame.items[p.k],
@@ -11705,7 +11868,7 @@ private final class MarkdownRenderer<State> {
                     let rawMarker = withReveal(renderListMarker(start: frame.start, k: p.k, indent: frame.indent, space: &frame.space))
                     let marker = frame.start != nil ? rawMarker.role("list-marker") : rawMarker.a11yHidden()
                     rowEl = row()
-                        .key("i\(p.k)")
+                        .key(markdownItemKey(p.k))
                         .role(.listItem)
                         .positionInSet(p.k + 1, size: frame.realN)
                         .wFull()
@@ -11777,7 +11940,8 @@ private final class MarkdownRenderer<State> {
                 lead: (frame.savedFlow.cols, lead, beforeBreaks)
             )
 
-            if task == nil && frame.allowMemo && !itemOpenTail {
+            let stableTask = task == nil || view.onTaskHandler == nil || view.config.areTasksReadOnly
+            if stableTask && frame.allowMemo && !itemOpenTail {
                 let srcAt = nextSource
                 let srcN = ipre.map { Int($0.srcN) } ?? item.reduce(0) { $0 + MarkdownMemoMeta.sourceCount($1) }
                 let taskAt = nextTask
@@ -11786,22 +11950,12 @@ private final class MarkdownRenderer<State> {
                     item, pre: ipre, imap: imap,
                     srcRange: (srcAt, srcN), taskRange: (taskAt, taskN)
                 ) {
-                    let body = buildMemoisedItemBody(
+                    let element = buildMemoisedListItem(
+                        frame: frame, index: k, gap: gapMt, task: task,
                         item: item, ipre: ipre, imap: imap,
                         srcAt: srcAt, srcN: srcN, taskAt: taskAt, taskN: taskN, digest: digest
                     )
-                    let rawMarker = withReveal(renderListMarker(start: frame.start, k: k, indent: frame.indent, space: &frame.space))
-                    let marker = frame.start != nil ? rawMarker.role("list-marker") : rawMarker.a11yHidden()
-                    let rowEl: El<State> = row()
-                        .key("i\(k)")
-                        .role(.listItem)
-                        .positionInSet(k + 1, size: frame.realN)
-                        .wFull()
-                        .child(marker)
-                        .child(body)
-                    let direction = ipre.map(\.dir) ?? MarkdownBidi.blocksDirection(item)
-                    let directed = rowEl.markdownDirection(direction)
-                    frame.listCol.children.append(gapMt > 0 ? directed.mt(gapMt) : directed)
+                    frame.listCol.children.append(element)
                     continue
                 }
             }
@@ -13081,7 +13235,7 @@ private final class MarkdownRenderer<State> {
         }.joined(separator: "\n")
 
         var r: El<State> = row()
-            .key("i\(k)")
+            .key(markdownItemKey(k))
             .role(.checkbox)
             .label(bodyText)
         if active != nil {

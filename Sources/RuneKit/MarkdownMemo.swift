@@ -157,6 +157,15 @@ private enum MarkdownHashSeeds {
 /// Two independent 128-bit-keyed SipHash-1-3 lanes fed directly from hashed inputs
 /// (`crates/rune-kit/src/markdown/memo.rs:PairHasher`).
 internal struct MarkdownPairHasher {
+    /// A worker completion replaces provisional colors for already-settled code.
+    /// Leave native digests and the keys of settled prose blocks unchanged.
+    mutating func writeSyntaxGeneration() {
+        #if os(WASI)
+        let generation = Syntax.webReadyGeneration()
+        if generation != 0 { writeUInt64(generation) }
+        #endif
+    }
+
     private var a: SipHash13Lane
     private var b: SipHash13Lane
 

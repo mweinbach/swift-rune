@@ -146,6 +146,7 @@ public struct Toolbar<State> {
 
     private var keyId: String
     private var titleText: String?
+    private var labelText: String?
     private var subtitleText: String?
     private var leadingItems: [El<State>] = []
     private var centerEl: El<State>?
@@ -168,6 +169,9 @@ public struct Toolbar<State> {
         copy.centerEl = nil
         return copy
     }
+    /// Explicit accessible name for a custom center or a group of actions.
+    /// A blank label falls back to the visible title.
+    public func label(_ label: String) -> Self { var c = self; c.labelText = kitNonblank(label); return c }
     public func subtitle(_ value: String?) -> Self { var c = self; c.subtitleText = value; return c }
     public func leading(_ element: El<State>?) -> Self {
         var copy = self
@@ -208,16 +212,15 @@ public struct Toolbar<State> {
             .key(keyId)
             .role(.toolbar)
             .wFull().h(toolbarHeight(k))
-            .pl(12 + leadingInset).pr(12 + trailingInset)
-            .gap(gap).itemsCenter()
+            .itemsCenter()
             .bg(fillColor ?? (systemMaterialSpec != nil ? k.c.bgBase : k.c.page))
             .windowDrag()
         if let systemMaterialSpec {
             bar = bar.systemMaterial(systemMaterialSpec.0, blending: systemMaterialSpec.1)
         }
         if hasBottomBorder { bar = bar.borderSides(bottom: 1, color: k.c.borderMuted) }
+        if let name = labelText ?? titleText { bar = bar.label(name) }
         if let titleText, !titleText.isEmpty {
-            bar = bar.label(titleText)
             let title: El<State> = text(titleText).key("\(keyId)-title")
                 .font(k.ty.uiMedium).color(k.c.textBase).ellipsis().a11yHidden()
             if let subtitleText, !subtitleText.isEmpty {
@@ -229,10 +232,22 @@ public struct Toolbar<State> {
             }
         }
         if let center {
-            bar = bar.child(row().key("\(keyId)-center").pin(top: 0, right: 0, bottom: 0, left: 0)
-                .center().px(96).child(center))
+            // Equal flexible wings center the middle until the larger side runs out
+            // of room. Then the middle shifts, shrinks, and clips horizontally.
+            let leading: El<State> = row().grow(1).shrink(0).hFull().itemsCenter()
+                .child(row().key("\(keyId)-leading").hFull().pl(12 + leadingInset)
+                    .gap(4).itemsCenter().children(leadingItems))
+            let middle: El<State> = row().key("\(keyId)-center").shrink().minW(0).hFull().center().clipX()
+                .child(el().w(gap).shrink().minW(0).a11yHidden())
+                .child(center.shrink(16_384))
+                .child(el().w(gap).shrink().minW(0).a11yHidden())
+            let trailing: El<State> = row().grow(1).shrink(0).hFull().justifyEnd().itemsCenter()
+                .child(row().key("\(keyId)-trailing").hFull().pr(12 + trailingInset)
+                    .gap(4).itemsCenter().children(trailingItems))
+            return bar.child(leading).child(middle).child(trailing)
         }
 
+        bar = bar.pl(12 + leadingInset).pr(12 + trailingInset).gap(gap)
         // Let the leading title shrink down to a legible minimum before
         // compressing the actions. Keep the rightmost actions reachable.
         let minimum = leadingItems.isEmpty ? 0 : k.textSize(96)

@@ -989,6 +989,7 @@ internal extension Runtime {
             specs: specs,
             times: times,
             startFor: { elSliceRenderState.loopCatchUp.loopStart(id: $0, scene: scene) },
+            timeFor: { scene.store.nodeTime($0) },
             // A hidden node is still mounted, so its loop cools and keeps its
             // clock. An exit snapshot can outlive its children in the scene.
             // It must not lend its old phase to a newly mounted subtree.
@@ -1012,18 +1013,18 @@ internal extension Runtime {
     /// Samples a node's active loop track (periodic/sequence tracks use `at`; `Cycle` uses unscaled
     /// wall-clock `wallNow` so it retains its cadence even when animation time is paused).
     func sampleLoopPresentation(id: NodeId, nodeSize: Vec2, at now: Double, wallNow: Double) -> LoopSampleResult? {
-        loopRuntime.sample(id: id, nodeSize: nodeSize, at: now, wall: wallNow, reducedMotion: reducedMotion)
+        guard var sample = loopRuntime.sample(
+            id: id, nodeSize: nodeSize, at: now, wall: wallNow, reducedMotion: reducedMotion
+        ) else { return nil }
+        if sample.offset.x != 0, (mountedNode(id) ?? exitingSnapshots[id])?.mirroredInRtl == true {
+            sample.offset.x = -sample.offset.x
+        }
+        return sample
     }
 
     func sampleLoopPresentation(id: NodeId, nodeSize: Vec2, wallNow: Double) -> LoopSampleResult? {
         guard !loopRuntime.tracks.isEmpty else { return nil }
-        return loopRuntime.sample(
-            id: id,
-            nodeSize: nodeSize,
-            at: scene.store.nodeTime(id),
-            wall: wallNow,
-            reducedMotion: reducedMotion
-        )
+        return sampleLoopPresentation(id: id, nodeSize: nodeSize, at: scene.store.nodeTime(id), wallNow: wallNow)
     }
 
     /// True when any non-sleeping loop needs frame advances (`isAnimating`).

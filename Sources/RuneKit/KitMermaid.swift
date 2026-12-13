@@ -5,6 +5,7 @@ import RuneMermaid
 /// Kit-styled Mermaid diagram integration (`rune_kit::mermaid`) powered by `RuneMermaid`.
 public enum KitMermaid {
     public typealias DiagramStyle = MermaidTheme
+    public typealias FlowchartGeometry = RuneMermaid.FlowchartGeometry
     public typealias Drawing<State> = MermaidDrawing<State>
     public typealias Hover = MermaidHover
     public typealias MermaidError = RuneMermaid.MermaidError

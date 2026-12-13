@@ -94,7 +94,26 @@ internal enum MarkdownCacheBytes {
 
     /// Child buffers of the suffix only. Top-level array capacities are
     /// charged separately so a streaming append need not walk old blocks.
-    static func suffix(_ doc: MarkdownParsedDoc, _ meta: [MarkdownPreBlock], blockIndex: Int, sourceIndex: Int) -> Int {
+    static func suffix(
+        _ doc: MarkdownParsedDoc, _ meta: [MarkdownPreBlock],
+        blockIndex: Int, sourceIndex: Int, settledItems: Int? = nil
+    ) -> Int {
+        if let settledItems,
+           case let .list(_, items) = doc.blocks[blockIndex],
+           case let .list(maps) = doc.maps[blockIndex] {
+            // The same nested arrays and payloads survive on both sides of
+            // the splice. Charge just the changed slots and outer capacities.
+            var bytes = array(items) + array(maps) + meta[blockIndex].heapBytes()
+            for item in items.dropFirst(settledItems) {
+                bytes += array(item)
+                for child in item { bytes += block(child) }
+            }
+            for item in maps.dropFirst(settledItems) {
+                bytes += array(item)
+                for child in item { bytes += map(child) }
+            }
+            return bytes + suffix(doc, meta, blockIndex: blockIndex + 1, sourceIndex: sourceIndex)
+        }
         var result = 0
         for item in doc.blocks.dropFirst(blockIndex) { result += block(item) }
         for item in doc.maps.dropFirst(blockIndex) { result += map(item) }

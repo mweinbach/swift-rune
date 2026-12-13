@@ -361,7 +361,8 @@ extension Runtime {
             }
             guard track.dwellRemaining(at: time) == nil else { throw LoopStepRefusal("a slide dwelling") }
             let size = node.targetRect.size
-            return Vec2(fraction.x * size.x, fraction.y * size.y)
+            let x = node.mirroredInRtl ? -fraction.x : fraction.x
+            return Vec2(x * size.x, fraction.y * size.y)
         }
         var steps: [SlideStep] = []
         steps.reserveCapacity(cyclePaint.slides.count)

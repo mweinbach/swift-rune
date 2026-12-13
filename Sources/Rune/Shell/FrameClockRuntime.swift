@@ -2,6 +2,12 @@ import Foundation
 import RuneMotion
 
 extension Runtime {
+    /// Simulates the next host frame after a gap, including clock catch-up for running motion.
+    @discardableResult
+    public func frameAfterGap(_ gap: Double) -> Bool {
+        FrameClock.advanceBy(self, gap: gap.isFinite ? max(0, gap) : 0)
+    }
+
     /// Advances logical time by `dt`, evaluates one frame pass, and steps animations by `dt`
     /// (`Runtime::frame(dt)` / `frame_split(0.0, dt)`).
     @discardableResult

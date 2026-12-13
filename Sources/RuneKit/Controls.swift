@@ -367,15 +367,16 @@ public struct Checkbox<State> {
         let disabled = visualState == .disabled
         var root: El<State> = row()
             .key(key)
-            .gap(12)
             .itemsCenter()
             .child(k.controlFocusRing(control, forced: visualState == .focus).a11yHidden())
-        if let labelText {
+        let label = hidesLabel ? nil : labelText.flatMap { $0.isEmpty ? nil : $0 }
+        let description = descriptionText.flatMap { $0.isEmpty ? nil : $0 }
+        if label != nil || description != nil {
             var content: El<State> = col().key("\(key)-content").traceKey("content").shrink(1).a11yHidden()
-            if !hidesLabel {
+            if let labelText = label {
                 content = content.child(text(labelText).key("\(key)-label").traceKey("label").font(k.ty.textSmall.lh(k.textSize(24))).color(c.stdText))
             }
-            if let descriptionText {
+            if let descriptionText = description {
                 content = content.child(
                     text(descriptionText)
                         .key("\(key)-description").traceKey("description")
@@ -384,9 +385,7 @@ public struct Checkbox<State> {
                         .wrapText()
                 )
             }
-            if !content.children.isEmpty {
-                root = root.child(content)
-            }
+            root = root.gap(12).child(content)
         }
         var toggle = Headless.Checkbox(checked, root)
             .indeterminate(isIndeterminate).disabled(disabled).withActs(acts)
@@ -1047,6 +1046,7 @@ extension Kit {
     }
 
     func iconButtonContent<State>(
+        skinOverride: ButtonSkinOverride? = nil,
         key: String, glyph: IconButtonContent<State>, label labelText: String,
         size: ControlSize, width: Float? = nil, height: Float? = nil, mirror: Bool = false,
         variant: ButtonVariant, disabled: Bool = false, visualState: ControlVisualState,
@@ -1055,27 +1055,41 @@ extension Kit {
     ) -> El<State> {
         let state: ControlVisualState = disabled ? .disabled : visualState
         let active = expanded == true || pressed == true
-        var skin = buttonSkin(variant == .primary ? .accent : variant)
-        if variant == .primary || variant == .accent {
-            skin.icon = c.submitIcon
-        } else if variant == .danger {
-            skin = buttonSkin(.ghost)
-            skin.fill = c.danger.bg
-            skin.ring = (1, c.danger.border)
-            skin.icon = c.danger.fg
-        } else if variant == .ghostMuted && (state == .pressed || active || (state == .hover && skin.hover.a > 0)) {
-            skin.icon = c.iconBase
-        } else if variant == .ghostDanger && (state == .pressed || state == .hover || active) {
-            skin.icon = c.danger.fg
+        let toggle = active && (variant.isGhost || variant == .outline)
+        let resolved = ButtonSkinOverride.resolve(skinOverride, active: toggle) {
+            var skin = buttonSkin(variant == .primary ? .accent : variant)
+            if variant == .primary || variant == .accent {
+                skin.icon = c.submitIcon
+            } else if variant == .danger {
+                skin = buttonSkin(.ghost)
+                skin.fill = c.danger.bg
+                skin.ring = (1, c.danger.border)
+                skin.ink = c.danger.fg
+                skin.icon = c.danger.fg
+            }
+            if toggle {
+                let look = iconButtonLook()
+                skin.fill = look.activeFill ?? skin.pressed
+                if variant == .ghostMuted { skin.icon = c.iconBase }
+                if variant == .ghostDanger {
+                    skin.hover = c.hover
+                    skin.pressed = c.pressed
+                    skin.icon = c.danger.fg
+                }
+                if let hover = look.activeHover { skin.hover = hover }
+                if let ink = look.activeInk { skin.icon = ink }
+            }
+            return skin
         }
-        if active && (variant.isGhost || variant == .outline) {
-            let look = iconButtonLook()
-            skin.fill = look.activeFill ?? skin.pressed
-            if variant == .ghostDanger { skin.hover = c.hover; skin.pressed = c.pressed }
-            if let hover = look.activeHover { skin.hover = hover }
-            if let ink = look.activeInk { skin.icon = ink }
+        var skin = resolved.skin
+        if resolved.inheritHoverInk && !toggle {
+            if variant == .ghostMuted && (state == .pressed || (state == .hover && skin.hover.a > 0)) {
+                skin.icon = c.iconBase
+            } else if variant == .ghostDanger && (state == .pressed || state == .hover) {
+                skin.icon = c.danger.fg
+            }
         }
-        let live = state == .rest && !ariaDisabled && !active
+        let live = resolved.inheritHoverInk && state == .rest && !ariaDisabled && !active
         let danger = live && variant == .ghostDanger
         let muted = live && variant == .ghostMuted && skin.hover.a > 0 && skin.icon != c.iconBase
 

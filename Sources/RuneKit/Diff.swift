@@ -1823,6 +1823,7 @@ struct DiffFileUI: Sendable, Equatable, Hashable {
 }
 
 private struct DiffRowStyle: Equatable {
+    let lexerGeneration = Syntax.webReadyGeneration()
     let kit: Kit
     let look: DiffLook
     let syntaxTheme: SyntaxTheme
@@ -4914,6 +4915,7 @@ public struct DiffView<State>: Sendable {
     }
 
     private struct CodeAppearance: Equatable {
+        let lexerGeneration = Syntax.webReadyGeneration()
         let text: String
         let changes: [Range<Int>]
         let overlays: [TextHighlight]
@@ -4926,6 +4928,7 @@ public struct DiffView<State>: Sendable {
         let textColor: Color
         let wordColor: Color
         let lineColor: Color
+        let muted: Color
         let contrastFloor: Float
         let tabSize: Int
         let wrap: Bool
@@ -5081,17 +5084,20 @@ public struct DiffView<State>: Sendable {
         let appearance = CodeAppearance(text: lineText, changes: changed, overlays: overlays, document: state.highlightVersion,
                                         source: source, lineVersion: state.highlightProvider?.lineVersion(file: file, at: source) ?? 0,
                                         highlighter: resolved.id, theme: syntaxTheme, font: font,
-                                        textColor: paints[.text], wordColor: wordBg, lineColor: lineBg,
+                                        textColor: paints[.text], wordColor: wordBg, lineColor: lineBg, muted: paints[.muted],
                                         contrastFloor: kit.textFloor(), tabSize: look.tabSize, wrap: wrap)
         var codeEl: El<State> = memo(cellKey, deps: appearance) {
             let highlights = state.highlightsFor(file: file, side: source.side, line: source.line, text: lineText, using: resolved)
-            let shown = DiffViewHelpers.formattedCode(lineText, tabSize: look.tabSize, wrap: wrap)
-            let spans = DiffViewHelpers.mergeCodeSpans(code: shown.text, offsetMap: shown.sourceOffsets,
-                                                       highlights: highlights, changedRanges: changed,
-                                                       defaultColor: paints[.text], syntaxTheme: syntaxTheme, wordBg: wordBg, lineBg: lineBg, contrastFloor: kit.textFloor())
+            let shown = DiffViewHelpers.prepareCode(lineText, tabSize: look.tabSize, wrap: wrap)
+            var spans = DiffViewHelpers.mergeCodeSpans(
+                code: shown.body, offsetMap: shown.sourceOffsets,
+                highlights: shown.clamp(highlights), changedRanges: changed,
+                defaultColor: paints[.text], syntaxTheme: syntaxTheme, wordBg: wordBg,
+                lineBg: lineBg, contrastFloor: kit.textFloor())
+            if shown.truncated { spans.append(TextSpan("…", color: paints[.muted])) }
             var code: El<State> = rich(spans).font(font)
             if !overlays.isEmpty {
-                code = code.textHighlights(DiffRowHighlights.project(overlays, code: lineText, offsets: shown.sourceOffsets))
+                code = code.textHighlights(DiffRowHighlights.project(overlays, code: shown.raw, offsets: shown.sourceOffsets))
             }
             for range in shown.uncopied { code = code.uncopied(range) }
             return wrap ? code.wrapText().wFull() : code.noWrap()
@@ -5532,40 +5538,96 @@ extension Kit {
 
 /// Pure helper functions used by `DiffView` (`rune_kit::diff::view` free helpers).
 internal enum DiffViewHelpers: Sendable {
-    /// Keeps source tabs and maps syntax ranges and clipboard exclusions into the displayed UTF-8 text.
-    static func formattedCode(_ raw: String, tabSize: Int = 4, wrap: Bool) -> (text: String, sourceOffsets: [Int]?, uncopied: [Range<Int>]) {
+    /// Excludes the trailing ellipsis. Only the display layer is capped.
+    /// Editing, search and line selection retain the complete document.
+    static let maxShapedLineBytes = 4096
+
+    static func truncateShapedLine(_ source: String) -> (prefix: String, truncated: Bool) {
+        let bytes = source.utf8
+        guard bytes.count > maxShapedLineBytes else { return (source, false) }
+        var end = bytes.index(bytes.startIndex, offsetBy: maxShapedLineBytes)
+        while bytes[end] & 0xc0 == 0x80 { bytes.formIndex(before: &end) }
+        return (String(decoding: bytes[..<end], as: UTF8.self), true)
+    }
+
+    struct PreparedCode {
+        /// Only the source bytes present in the body participate in the
+        /// projection of syntax marks and external highlight ranges.
+        var raw: String
+        var body: String
+        var sourceOffsets: [Int]?
+        var uncopied: [Range<Int>]
+        var truncated: Bool
+
+        var text: String { truncated ? body + "…" : body }
+
+        func clamp(_ highlights: [SyntaxHighlight]) -> [SyntaxHighlight] {
+            guard truncated else { return highlights }
+            let end = raw.utf8.count
+            return highlights.compactMap { span in
+                let lower = max(0, span.range.lowerBound)
+                let upper = min(end, span.range.upperBound)
+                guard lower < upper else { return nil }
+                return SyntaxHighlight(range: lower..<upper, paint: span.paint)
+            }
+        }
+    }
+
+    static func formattedCode(
+        _ raw: String, tabSize: Int = 4, wrap: Bool
+    ) -> (text: String, sourceOffsets: [Int]?, uncopied: [Range<Int>]) {
+        let shown = prepareCode(raw, tabSize: tabSize, wrap: wrap)
+        return (shown.text, shown.sourceOffsets, shown.uncopied)
+    }
+
+    /// Bound expansion before appending any scalar or tab padding. Offsets
+    /// always stop before the ellipsis, including a cut through a tab stop.
+    static func prepareCode(_ source: String, tabSize: Int, wrap: Bool) -> PreparedCode {
+        var (raw, truncated) = truncateShapedLine(source)
         guard raw.utf8.contains(where: { $0 == 9 || (wrap && ($0 == 46 || $0 == 40 || $0 == 91 || $0 == 47)) }) else {
-            return (raw, nil, [])
+            let end = raw.utf8.count
+            return PreparedCode(raw: raw, body: raw, uncopied: truncated ? [end..<(end + 3)] : [],
+                                truncated: truncated)
         }
         let step = max(1, tabSize)
         var shown = ""
         var offsets: [Int] = []
         var inserted: [Range<Int>] = []
-        shown.reserveCapacity(raw.utf8.count + 8)
+        shown.reserveCapacity(min(maxShapedLineBytes, raw.utf8.count + 8))
         offsets.reserveCapacity(raw.utf8.count + 1)
         var col = 0
         let scalars = raw.unicodeScalars
         var i = scalars.startIndex
         while i < scalars.endIndex {
             let scalar = scalars[i]
-            i = scalars.index(after: i)
             let byte = shown.utf8.count
+            guard scalar.utf8.count <= maxShapedLineBytes - byte else { truncated = true; break }
+            i = scalars.index(after: i)
             offsets.append(contentsOf: byte..<(byte + scalar.utf8.count))
             shown.unicodeScalars.append(scalar)
             let start = shown.utf8.count
             if scalar == "\t" {
-                let pad = step - 1 - col % step
+                let wanted = step - 1 - col % step
+                let pad = min(wanted, maxShapedLineBytes - start)
                 shown.append(String(repeating: " ", count: pad))
+                if pad < wanted { truncated = true }
                 col += pad
             } else if wrap, scalar == "." || scalar == "(" || scalar == "[" || scalar == "/",
                       i < scalars.endIndex, !scalars[i].properties.isWhitespace {
+                guard maxShapedLineBytes - start >= 3 else { truncated = true; break }
                 shown.unicodeScalars.append("\u{200B}")
             }
             if shown.utf8.count > start { inserted.append(start..<shown.utf8.count) }
             col += 1
         }
-        offsets.append(shown.utf8.count)
-        return (shown, offsets, inserted)
+        let end = shown.utf8.count
+        if offsets.count < raw.utf8.count {
+            raw = String(decoding: raw.utf8.prefix(offsets.count), as: UTF8.self)
+        }
+        offsets.append(end)
+        if truncated { inserted.append(end..<(end + 3)) }
+        return PreparedCode(raw: raw, body: shown, sourceOffsets: offsets,
+                            uncopied: inserted, truncated: truncated)
     }
 
     /// Merges syntax highlight spans and intra-line changed word ranges into coalesced `TextSpan` slices.

@@ -79,6 +79,7 @@ public struct Layer: Sendable, Equatable {
             if now >= end { return (0, 0) }
             let tau = Float(max(0.0, now - t0))
             let e = MotionMath.exp(-sigma * tau)
+            if e == 0 { return (0, 0) }
             let (sn, cs) = MotionMath.sinCos(omegaD * tau)
             return (e * (a * cs + b * sn), e * (c * cs + d * sn))
 
@@ -86,6 +87,8 @@ public struct Layer: Sendable, Equatable {
             if now >= end { return (0, 0) }
             let tau = Float(max(0.0, now - t0))
             let e = MotionMath.exp(-omega * tau)
+            if e == 0 { return (0, 0) }
+            if tau == 0 { return (a, c) }
             return ((a + b * tau) * e, (c + d * tau) * e)
 
         case let .over(r1, r2, c1, c2):
@@ -93,12 +96,15 @@ public struct Layer: Sendable, Equatable {
             let tau = Float(max(0.0, now - t0))
             let e1 = MotionMath.exp(r1 * tau)
             let e2 = MotionMath.exp(r2 * tau)
-            return (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+            let p1 = e1 == 0 ? 0 : c1 * e1, p2 = e2 == 0 ? 0 : c2 * e2
+            let v1 = e1 == 0 ? 0 : c1 * r1 * e1, v2 = e2 == 0 ? 0 : c2 * r2 * e2
+            return (p1 + p2, v1 + v2)
 
         case let .decay(rate, a):
             if now >= end { return (0, 0) }
             let tau = Float(max(0.0, now - t0))
             let e = MotionMath.exp(-rate * tau)
+            if e == 0 { return (0, 0) }
             return (a * e, -rate * a * e)
 
         case let .tween(duration, a, v0, easing):
@@ -202,11 +208,14 @@ public struct Layer: Sendable, Equatable {
                 d: -a * wd - sigma * b
             )
         } else {
-            let root = sqrtf(max(1e-8, zeta * zeta - 1.0))
-            let r1 = -omega * (zeta - root)
-            let r2 = -omega * (zeta + root)
-            let c1 = (v0 - r2 * a) / (r1 - r2)
-            kind = .over(r1: r1, r2: r2, c1: c1, c2: a - c1)
+            // Rationalizing the slow root prevents cancellation at high damping.
+            let w = Double(omega), z = Double(zeta)
+            let sum = z + (z * z - 1).squareRoot()
+            let r1 = -w / sum, r2 = -w * sum
+            let invDiff = 1 / (r1 - r2)
+            let c1 = (Double(v0) - r2 * Double(a)) * invDiff
+            let c2 = (r1 * Double(a) - Double(v0)) * invDiff
+            kind = .over(r1: Float(r1), r2: Float(r2), c1: Float(c1), c2: Float(c2))
         }
         return Layer(t0: t0, end: .infinity, kind: kind)
     }

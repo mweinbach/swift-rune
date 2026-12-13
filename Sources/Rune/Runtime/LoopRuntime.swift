@@ -29,6 +29,7 @@ struct LoopRuntime {
         specs: [(id: NodeId, spec: LoopSpec)],
         times: [NodeId: UInt32] = [:],
         startFor: (NodeId) -> Double,
+        timeFor: (NodeId) -> Double? = { _ in nil },
         sceneContains: (NodeId) -> Bool,
         reducedMotion: Bool,
         cut: Bool
@@ -46,8 +47,9 @@ struct LoopRuntime {
                 track = existing
                 // Only slides, conic sweeps and dashes use the repeat count.
                 // Retiming an unrelated loop preserves its phase.
-                track.retimeWithTimes(spec: spec, times: limit, at: nodeStart)
-                track.setEnabled(true, at: nodeStart, snap: cut || track.held(reducedMotion))
+                let now = timeFor(id) ?? nodeStart
+                track.retimeWithTimesAt(spec: spec, times: limit, at: now, start: nodeStart)
+                track.setEnabled(true, at: now, snap: cut || track.held(reducedMotion))
             } else if let limit {
                 track = LoopTrack.withTimes(spec, times: limit, now: nodeStart)
             } else {
@@ -60,7 +62,7 @@ struct LoopRuntime {
         }
         for id in Array(tracks.keys) where !seen.contains(id) {
             if sceneContains(id) {
-                let nodeStart = startFor(id)
+                let nodeStart = timeFor(id) ?? startFor(id)
                 let snap = cut || held(id, reducedMotion: reducedMotion)
                 tracks[id]?.setEnabled(false, at: nodeStart, snap: snap)
                 if cut { tracks[id]?.finish() }

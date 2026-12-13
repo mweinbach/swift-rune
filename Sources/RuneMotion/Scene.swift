@@ -1210,6 +1210,15 @@ public struct Scene: Sendable {
         return nodeAnchor(i)
     }
 
+    /// Maximum blur of a running or delayed entrance or exit, in points.
+    public func activePresenceBlur(_ id: NodeId) -> Float {
+        guard !store.reducedMotion, let i = slot(id) else { return 0 }
+        switch presence(i) {
+        case let .entering(a, b), let .exiting(a, b): return max(0, a.6, b.6)
+        default: return 0
+        }
+    }
+
     public func presenceScales(_ id: NodeId) -> Bool {
         guard !store.reducedMotion, let i = slot(id) else { return false }
         let (from, to) = presence(i).pair

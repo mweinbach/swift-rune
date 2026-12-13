@@ -14,6 +14,41 @@ public struct Spring: Sendable, Hashable, Codable {
         self.bounce = bounce.clamped(to: -0.999...0.999)
     }
 
+    /// Validate an untrusted duration and bounce without silently clamping either value.
+    public static func tryNew(duration: Float, bounce: Float = 0) -> Spring? {
+        guard duration >= 1e-6, duration < 1e4, bounce > -1, bounce < 1 else { return nil }
+        // The original Swift initializer clamps bounce more tightly for authored animations.
+        var spring = Spring(duration: duration)
+        spring.bounce = bounce
+        return spring
+    }
+
+    public static func tryFromResponse(_ response: Float, dampingFraction: Float) -> Spring? {
+        guard response >= 1e-6, response < 1e4 else { return nil }
+        return tryFromOmegaZeta(omega: 2 * .pi / response, zeta: dampingFraction)
+    }
+
+    public static func tryFromOmegaZeta(omega: Float, zeta: Float) -> Spring? {
+        guard omega.isFinite, omega > 0, zeta.isFinite, zeta > 0 else { return nil }
+        let bounce = zeta <= 1 ? 1 - zeta : 1 / zeta - 1
+        return tryNew(duration: 2 * .pi / omega, bounce: bounce.clamped(to: -0.999...0.999))
+    }
+
+    public static func tryFromStiffnessDamping(
+        stiffness: Float, damping: Float, mass: Float = 1
+    ) -> Spring? {
+        guard stiffness.isFinite, stiffness > 0, damping.isFinite, damping > 0,
+              mass.isFinite, mass > 0 else { return nil }
+        // Compute ratios before narrowing to avoid overflow in k*m or k/m.
+        let k = Double(stiffness), m = Double(mass)
+        return tryFromOmegaZeta(omega: Float((k / m).squareRoot()),
+                                zeta: Float(Double(damping) / (2 * (k * m).squareRoot())))
+    }
+
+    public static func tryFromMotion(visualDuration: Float, bounce: Float = 0) -> Spring? {
+        tryNew(duration: visualDuration * 1.2, bounce: bounce)
+    }
+
     public static let none = Spring(duration: 1e-6, bounce: 0.0)
     public static let `default` = Spring(duration: 0.5, bounce: 0.0)
     public static let smooth = Spring(duration: 0.5, bounce: 0.0)
@@ -38,6 +73,9 @@ public struct Spring: Sendable, Hashable, Codable {
 
     /// Construct from classical `(stiffness, damping)` assuming unit mass `m = 1`.
     public static func fromStiffnessDamping(stiffness: Float, damping: Float, mass: Float = 1.0) -> Spring {
+        if let spring = tryFromStiffnessDamping(stiffness: stiffness, damping: damping, mass: mass) {
+            return spring
+        }
         let m = max(mass, 1e-5)
         let k = max(stiffness, 1e-5)
         let omega = sqrtf(k / m)
@@ -94,9 +132,9 @@ public struct Spring: Sendable, Hashable, Codable {
     @inlinable
     public var dampingRatio: Float {
         if bounce >= 0 {
-            return max(1e-4, 1.0 - bounce)
+            return bounce < 1 ? 1 - bounce : 1e-4
         } else {
-            return 1.0 / max(1e-4, 1.0 + bounce)
+            return bounce > -1 ? 1 / (1 + bounce) : 1e4
         }
     }
 
@@ -126,34 +164,9 @@ public struct Spring: Sendable, Hashable, Codable {
     /// Position and velocity at `t` seconds after leaving `x0` with velocity `v0` toward `target`.
     public func sample(from x0: Float, velocity v0: Float, target: Float, at t: Float) -> (position: Float, velocity: Float) {
         if t <= 0 { return (x0, v0) }
-        let omega = self.omega
-        let zeta = self.dampingRatio
-        let a = x0 - target
-        if abs(zeta - 1.0) < 1e-4 {
-            let b = v0 + omega * a
-            let e = MotionMath.exp(-omega * t)
-            let lin = a + b * t
-            return (target + lin * e, (b - omega * lin) * e)
-        } else if zeta < 1.0 {
-            let sigma = zeta * omega
-            let omegaD = omega * sqrtf(max(1e-8, 1.0 - zeta * zeta))
-            let b = (v0 + sigma * a) / omegaD
-            let e = MotionMath.exp(-sigma * t)
-            let angle = omegaD * t
-            let (sn, cs) = MotionMath.sinCos(angle)
-            let off = e * (a * cs + b * sn)
-            let vel = e * ((b * omegaD - sigma * a) * cs - (a * omegaD + sigma * b) * sn)
-            return (target + off, vel)
-        } else {
-            let s = sqrtf(max(1e-8, zeta * zeta - 1.0))
-            let r1 = -omega * (zeta - s)
-            let r2 = -omega * (zeta + s)
-            let c1 = (v0 - r2 * a) / (r1 - r2)
-            let c2 = a - c1
-            let e1 = MotionMath.exp(r1 * t)
-            let e2 = MotionMath.exp(r2 * t)
-            return (target + c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
-        }
+        let layer = Layer.springUnbounded(self, at: 0, offset: x0 - target, v0: v0)
+        let state = layer.sample(at: Double(t))
+        return (target + state.offset, state.velocity)
     }
 
     /// Seconds until a unit step (0 -> 1 from rest) stays within `epsilon` of the target

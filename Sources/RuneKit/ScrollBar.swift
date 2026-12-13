@@ -2189,8 +2189,17 @@ extension ScrollBarLiveSlot {
         let shows = trackMetrics(for: at, style: style, corner: 0).shows
         let thumbWidth = wideLocked ? style.hoverWidth : style.width
         let visible: Bool
+        var onPlateau = false
         switch barState {
         case .noOverflow where !shows: visible = false
+        case .overlay(phase: .hidden, glide: .idle) where overlay && liveOpacity.get() <= 1e-4:
+            visible = false
+        case let .overlay(phase: .pulsing(until), glide: .idle)
+            where overlay && shows && now < until - ScrollBarVisibilityMachine.fadeTail:
+            guard (style.gutter && !style.inside) || hitGate.ready(after: Double(style.revealHitDelay), at: now)
+            else { return nil }
+            visible = true
+            onPlateau = true
         case .always(glide: .idle) where shows && !overlay: visible = true
         case .overlay(phase: .held, glide: .idle), .overlay(phase: .heldScrolled, glide: .idle):
             let holding: Bool
@@ -2203,7 +2212,11 @@ extension ScrollBarLiveSlot {
         default: return nil
         }
         if visible {
-            guard abs(liveOpacity.get() - 1) <= 1e-4, abs(liveThumb.get().width - thumbWidth) <= 1e-3,
+            // During a pulse, the Live stores its rest value while the painted
+            // track holds at one. The renderer still certifies the thumb quad.
+            let opacity = liveOpacity.get()
+            guard abs(opacity - 1) <= 1e-4 || (onPlateau && abs(opacity) <= 1e-4),
+                  abs(liveThumb.get().width - thumbWidth) <= 1e-3,
                   liveFill.get() == thumbFillColorLocked(style: style) else { return nil }
         }
         let spec = VerticalNativeChromeSpec(
@@ -2225,8 +2238,13 @@ extension ScrollBarLiveSlot {
         lastPos.viewport = at.drawn
         lastMetrics = trackMetrics(for: lastPos, style: lastStyle, corner: corner).metrics
         lastNow = now
-        if overlay, case .overlay = barState {
+        if overlay, case let .overlay(phase, _) = barState, phase != .hidden {
             barState = .overlay(phase: .heldScrolled(holdUntil: now + lastStyle.holdDuration), glide: .idle)
+            if case .pulsing = phase {
+                liveOpacity.storeQuiet(1)
+                liveHit.storeQuiet(0.019)
+                hitGate = .ready
+            }
         }
         // Scene already landed the rects. Do not request a redundant frame.
         liveSlot.storeQuiet(slot)

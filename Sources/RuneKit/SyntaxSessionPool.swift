@@ -5,12 +5,18 @@ import RuneHighlights
 public struct SyntaxSessionPool<Key: Equatable>: Sequence {
     public typealias Element = (key: Key, session: SyntaxSession)
     public static var defaultMaxSessions: Int { 8 }
-    public static var defaultMaxBytes: Int { 16 << 20 }
+    public static var defaultMaxBytes: Int {
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        3 << 20
+        #else
+        16 << 20
+        #endif
+    }
     public let maxSessions: Int
     public let maxBytes: Int
     private var entries: [Element] = []
 
-    public init(maxSessions: Int = 8, maxBytes: Int = 16 << 20) {
+    public init(maxSessions: Int = 8, maxBytes: Int = SyntaxSessionPool<Key>.defaultMaxBytes) {
         self.maxSessions = Swift.max(1, maxSessions)
         self.maxBytes = Swift.max(0, maxBytes)
     }
@@ -35,6 +41,9 @@ public struct SyntaxSessionPool<Key: Equatable>: Sequence {
             active.setConfig(config)
             active.resetWithLang(language, source)
         } else {
+            #if os(WASI) && RUNE_BROWSER_ASSETS
+            for entry in entries { entry.session.freezeIfReady() }
+            #endif
             session = SyntaxSession(language: language, source: source, config: config)
             evict(incoming: session.memoryBytes) { _ in }
             entries.append((key, session))

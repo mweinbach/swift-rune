@@ -105,25 +105,26 @@ enum DiffMeasure {
 
         file.forEachLine(includeZeroHunk: includeZeroHunk) { line in
             if line.isEmpty { return }
-            let bytes = line.utf8
+            let (prefix, truncated) = DiffViewHelpers.truncateShapedLine(line)
+            let bytes = prefix.utf8
             if let ascii, ascii.fixedPitch {
                 if isPrintableASCII(bytes) {
-                    let cols = bytes.count
+                    let cols = bytes.count + (truncated ? 1 : 0)
                     if bestAscii.map({ cols > $0.cols }) ?? true {
                         bestAscii = (cols, line)
                     }
                     return
                 }
                 if isPrintableASCIIOrTab(bytes) {
-                    let cols = tabbedColumns(bytes, monoFamily: monoFamily, tabSize: tabSize)
+                    let cols = tabbedColumns(bytes, monoFamily: monoFamily, tabSize: tabSize, rawOver: truncated)
                     if bestTabbed.map({ cols > $0.cols }) ?? true {
                         bestTabbed = (cols, line)
                     }
                     return
                 }
-                candidates.append((lineUpperBound(line, ascii: (ascii.advances, ascii.widest), fontSize: font.size, monoFamily: monoFamily), line))
+                candidates.append((lineUpperBound(prefix, rawOver: truncated, ascii: (ascii.advances, ascii.widest), fontSize: font.size, monoFamily: monoFamily), line))
             } else {
-                candidates.append((lineUpperBound(line, ascii: ascii.map { ($0.advances, $0.widest) }, fontSize: font.size, monoFamily: monoFamily), line))
+                candidates.append((lineUpperBound(prefix, rawOver: truncated, ascii: ascii.map { ($0.advances, $0.widest) }, fontSize: font.size, monoFamily: monoFamily), line))
             }
         }
 
@@ -145,12 +146,15 @@ enum DiffMeasure {
         return bestW
     }
 
-    /// Measures one unwrapped line exactly as `DiffView` lays it out (tabs expanded with
-    /// `expandTabs`, then shaped with `TextMeasure.measure`).
+    /// Uses the same tab stops and display cap as the unwrapped code view.
+    static func shapedUnwrappedLine(_ line: String, tabSize: Int = 4) -> String {
+        DiffViewHelpers.prepareCode(line, tabSize: tabSize, wrap: false).text
+    }
+
     static func measureLine(_ line: String, font: TextStyle, tabSize: Int = 4) -> Float {
         var single = font
         single.wrap = .noWrap
-        return TextMeasure.measure(expandTabs(line, tabSize: tabSize), style: single).x
+        return TextMeasure.measure(shapedUnwrappedLine(line, tabSize: tabSize), style: single).x
     }
 
     /// Whether every byte of `s` is printable ASCII (`0x20..<0x7f`).
@@ -162,32 +166,31 @@ enum DiffMeasure {
         s.allSatisfy { (0x20..<0x7f).contains($0) || $0 == 9 }
     }
 
-    /// Exact rendered column count of a printable-ASCII-or-tab line in a fixed-pitch font after
-    /// `expandTabs` (and `rune-text`'s `mono_tab_stops` when `monoFamily` is true).
-    static func tabbedColumns(_ bytes: String.UTF8View, monoFamily: Bool, tabSize: Int = 4) -> Int {
-        let step = max(1, tabSize)
-        var col = 0
-        var mcol = 0
+    /// Column count after tab expansion, the display cap and the optional
+    /// ellipsis. A tab remains one source byte even when its padding is cut.
+    static func tabbedColumns(
+        _ bytes: String.UTF8View, monoFamily: Bool, tabSize: Int = 4, rawOver: Bool = false
+    ) -> Int {
+        let step = max(1, min(tabSize, DiffViewHelpers.maxShapedLineBytes + 1))
+        let limit = DiffViewHelpers.maxShapedLineBytes
+        var bytesShown = 0
+        var columns = 0
+        var truncated = rawOver
         for b in bytes {
-            if b == 9 {
-                let pad = step - 1 - (col % step)
-                col += 1 + pad
-                if monoFamily {
-                    mcol += (step - (mcol % step)) + pad
-                } else {
-                    mcol += 1 + pad
-                }
-            } else {
-                col += 1
-                mcol += 1
+            let desired = b == 9 ? step - bytesShown % step : 1
+            let shown = min(desired, limit - bytesShown)
+            if shown > 0 {
+                bytesShown += shown
+                columns += b == 9 && monoFamily ? step - columns % step + shown - 1 : shown
             }
+            if shown < desired { truncated = true; break }
         }
-        return mcol
+        return columns + (truncated ? 1 : 0)
     }
 
     /// Conservative upper bound in points for a line's unwrapped rendered width, used to prune exact
     /// `TextMeasure.measure` calls via branch-and-bound.
-    static func lineUpperBound(_ line: String, ascii: (advances: [Float], widest: Float)?, fontSize: Float, monoFamily: Bool) -> Float {
+    static func lineUpperBound(_ line: String, rawOver: Bool = false, ascii: (advances: [Float], widest: Float)?, fontSize: Float, monoFamily: Bool) -> Float {
         let tabMult: Float = monoFamily ? 7 : 4
         if let ascii {
             let tabW = tabMult * max(ascii.widest, ascii.advances[0])
@@ -203,6 +206,7 @@ enum DiffMeasure {
                     sum += nonAsciiUB
                 }
             }
+            if rawOver { sum += nonAsciiUB }
             return sum * 1.05 + 2
         }
         let charUB = max(fontSize, 1)
@@ -216,6 +220,7 @@ enum DiffMeasure {
                 sum += charUB * 3
             }
         }
+        if rawOver { sum += charUB * 3 }
         return sum + 2
     }
 }

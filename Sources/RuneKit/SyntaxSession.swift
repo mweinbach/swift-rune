@@ -96,7 +96,8 @@ public final class SyntaxSession: @unchecked Sendable {
     public func compact() -> Bool { updating { $0.compact() } }
 
     /// Freeze settled lines without changing tokens, text or the edit revision.
-    /// The next real mutation transparently restores incremental state.
+    /// Releases the live browser guest and raw token scratch. The next
+    /// real mutation transparently restores incremental state.
     @discardableResult
     public func freezeIfReady() -> Bool {
         lock.withLock {

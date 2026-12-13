@@ -68,6 +68,14 @@ public struct LoopSpec: Sendable, Equatable {
     public var mode: LoopMode
     public var kind: LoopKind
     public var essential: Bool
+    public var followClock: Bool = false
+
+    /// Let a finite animation catch up to its deadline after late or missed frames.
+    public func followClock(_ on: Bool = true) -> Self {
+        var copy = self
+        copy.followClock = on
+        return copy
+    }
 
     public init(period: Double, delay: Double = 0.0, mode: LoopMode = .wrap, kind: LoopKind, essential: Bool = false) {
         self.period = max(period, 1e-6)
@@ -320,15 +328,22 @@ public struct LoopTrack: Sendable {
     /// An unchanged `(spec, times)` is a no-op; switching to, from, or between finite specs
     /// restarts the track from `now`.
     public mutating func retimeWithTimes(spec newSpec: LoopSpec, times newTimes: UInt32?, at now: Double) {
+        retimeWithTimesAt(spec: newSpec, times: newTimes, at: now, start: now)
+    }
+
+    /// Restart a finite track at presentation time while retaining a periodic loop's phase at now.
+    public mutating func retimeWithTimesAt(
+        spec newSpec: LoopSpec, times newTimes: UInt32?, at now: Double, start: Double
+    ) {
         precondition(newSpec.period.isFinite && newSpec.period > 0.0, "LoopTrack period must be finite and positive")
         let effectiveTimes: UInt32? = supportsTimes(newSpec.kind) ? newTimes : nil
         if spec == newSpec && times == effectiveTimes { return }
         let newFinite = isOneShotKind(newSpec.kind) || effectiveTimes != nil
         if isFinite || newFinite {
             if let n = effectiveTimes {
-                self = LoopTrack(spec: newSpec, times: n, now: now)
+                self = LoopTrack(spec: newSpec, times: n, now: start)
             } else {
-                self = LoopTrack(spec: newSpec, now: now)
+                self = LoopTrack(spec: newSpec, now: start)
             }
             return
         }
@@ -359,9 +374,9 @@ public struct LoopTrack: Sendable {
         amplitude.shift(delta)
     }
 
-    /// Moves a periodic loop `dt` further along its rhythm; finite tracks keep their place.
+    /// Advances periodic and clock-following finite tracks across missed time.
     public mutating func advance(by dt: Double) {
-        if !isFinite, case let .playing(since) = phaseState {
+        if !isFinite || spec.followClock, case let .playing(since) = phaseState {
             phaseState = .playing(since: since - dt)
         }
     }

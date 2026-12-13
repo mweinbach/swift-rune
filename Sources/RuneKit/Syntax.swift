@@ -36,6 +36,7 @@ public enum Syntax: Int, CaseIterable, Sendable, Hashable {
         RuneHighlights.setWebWaker(callback)
     }
     public static func webReadyGeneration() -> UInt64 { RuneHighlights.webReadyGeneration() }
+    internal static func webModuleGeneration() -> UInt64 { RuneHighlights.webModuleGeneration() }
 
     /// Maps a `RuneHighlights.HighlightToken` (or its parent capture name) to a `Syntax` kind.
     public static func kind(for token: HighlightToken) -> Syntax? {
@@ -53,19 +54,30 @@ public enum Syntax: Int, CaseIterable, Sendable, Hashable {
     }
 
     /// Built-in highlights for an already-bounded `code` slice (`syntax::builtin_rc`).
-    fileprivate static func builtinBounded(language: String?, code: String) -> [SyntaxHighlight] {
-        guard let lang = language.map(Language.fromNameOrAuto), lang != .plain else {
-            return []
-        }
-        guard !code.isEmpty else { return [] }
-        return lexerState.highlights(language: lang, code: code)
+    fileprivate static func builtinBounded(
+        language: String?, code: String
+    ) -> ([SyntaxHighlight], Bool) {
+        guard let lang = language.map(Language.fromNameOrAuto), lang != .plain, !code.isEmpty
+        else { return ([], false) }
+        let lexer = lexerState
+        let highlights = lexer.highlights(language: lang, code: code)
+        return (highlights, lexer.lastProvisional)
     }
 
     /// Token scopes for use by Kit components that provide their own cache.
     internal static func lexBuiltinUncached(language: String?, code: String) -> [HighlightSpan] {
-        guard let lang = language.map(Language.fromNameOrAuto), lang != .plain else { return [] }
+        lexBuiltinChecked(language: language, code: code).tokens
+    }
+
+    internal static func lexBuiltinChecked(
+        language: String?, code: String
+    ) -> (tokens: [HighlightSpan], provisional: Bool) {
+        guard let lang = language.map(Language.fromNameOrAuto), lang != .plain else { return ([], false) }
         let limited = limitedSource(code)
-        return limited.isEmpty ? [] : lexerState.lexUncached(language: lang, code: limited)
+        guard !limited.isEmpty else { return ([], false) }
+        let lexer = lexerState
+        let tokens = lexer.lexUncached(language: lang, code: limited)
+        return (tokens, lexer.lastProvisional)
     }
 
     /// Cached built-in syntax highlighting.
@@ -448,20 +460,29 @@ public struct SyntaxHighlighter: Sendable {
     internal func highlightWithSource(
         language: String?, code: String
     ) -> (source: SyntaxSharedSource, highlights: [SyntaxHighlight]) {
+        let result = highlightWithSourceChecked(language: language, code: code)
+        return (result.source, result.highlights)
+    }
+
+    internal func highlightWithSourceChecked(
+        language: String?, code: String
+    ) -> (source: SyntaxSharedSource, highlights: [SyntaxHighlight], provisional: Bool) {
         let limited = Syntax.limitedSource(code)
         let cache = Self.cache
         let key = CacheKey(id: identity, language: language.map(KitSourceKey.init), code: KitSourceKey(limited))
-        if let hit = cache.get(key) { return hit }
-        let result: [SyntaxHighlight]
+        if let hit = cache.get(key) { return (hit.0, hit.1, false) }
+        let result: [SyntaxHighlight], provisional: Bool
         if let fn {
             result = Self.tidy(fn(language, limited), source: limited)
+            provisional = false
         } else {
-            result = Syntax.builtinBounded(language: language, code: limited)
+            (result, provisional) = Syntax.builtinBounded(language: language, code: limited)
         }
         let entry = (SyntaxSharedSource(key.code), result)
+        if provisional { return (entry.0, result, true) }
         let bytes = (language?.utf8.count ?? 0) + result.count * MemoryLayout<SyntaxHighlight>.stride + 96
         cache.insertWithWeights(key, value: entry, bytes: limited.utf8.count + bytes, gaugeBytes: bytes)
-        return entry
+        return (entry.0, result, false)
     }
 
     /// A growing source keeps an incremental session without filling the settled-code cache.
@@ -510,10 +531,11 @@ public struct SyntaxHighlighter: Sendable {
                       theme: theme, offset: offset, compact: compact)
         }
         if let hit = cache.get(key(KitSourceKey(limited))) { return hit.spans }
-        let (source, highlights) = highlightWithSource(language: language, code: limited)
+        let (source, highlights, provisional) = highlightWithSourceChecked(language: language, code: limited)
         let spans: ThemedSpans = compact
             ? .colors(theme.colorSpans(highlights, offset: offset))
             : .full(theme.spans(highlights, offset: offset))
+        guard !provisional else { return spans }
         let bytes = (language?.utf8.count ?? 0) + spans.bytes + 96
         cache.insertWithWeights(key(source.key), value: (source, spans),
                                 bytes: source.leasedBytes + bytes, gaugeBytes: bytes)
@@ -573,7 +595,7 @@ public struct SyntaxHighlighter: Sendable {
         let id: KitSourceKey
         let language: KitSourceKey?
         let code: KitSourceKey
-        let generation = Syntax.webReadyGeneration()
+        let generation = Syntax.webModuleGeneration()
     }
 
     private typealias CachedHighlights = (source: SyntaxSharedSource, highlights: [SyntaxHighlight])

@@ -108,8 +108,9 @@ internal enum CodeEditorHighlight {
         guard !prefix.isEmpty else { return [] }
         let key = syntaxKey(highlighter, lang, theme, prefix)
         if let hit = cache.get(key) { return hit.spans }
-        let (source, highlights) = highlighter.highlightWithSource(language: lang, code: prefix)
-        return store(key, source, theme.spans(highlights, offset: 0))
+        let (source, highlights, provisional) = highlighter.highlightWithSourceChecked(language: lang, code: prefix)
+        let spans = theme.spans(highlights, offset: 0)
+        return provisional ? spans : store(key, source, spans)
     }
 
     private static func syntaxKey(
@@ -117,7 +118,7 @@ internal enum CodeEditorHighlight {
     ) -> SpanKey {
         SpanKey(kind: 0, id: KitSourceKey("\(highlighter.isBuiltin):\(highlighter.id)"),
                 lang: lang.map(KitSourceKey.init), theme: theme, src: KitSourceKey(code),
-                generation: Syntax.webReadyGeneration())
+                generation: Syntax.webModuleGeneration())
     }
 
     /// Store the lexer's exact source buffer, even when this request came from

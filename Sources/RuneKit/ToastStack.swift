@@ -512,6 +512,18 @@ extension ToastStack: Sendable where Payload: Sendable {}
 extension ToastStack.Slot: Equatable where Payload: Equatable {}
 extension ToastStack: Equatable where Payload: Equatable {}
 
+private enum ToastProgress {
+    case value(Float)
+    case paused(Float)
+    case countdown(fraction: Float, period: Double, delay: Double, dueBits: UInt64)
+
+    var fraction: Float {
+        switch self {
+        case .value(let fraction), .paused(let fraction), .countdown(let fraction, _, _, _): return fraction
+        }
+    }
+}
+
 /// Fluent toast card matching `rune_kit::toast::Toast` (`@opencode/ui` feedback/toast).
 public struct Toast<State>: ToastObserving {
     public struct ActionItem {
@@ -536,7 +548,7 @@ public struct Toast<State>: ToastObserving {
     private var roleName = "status"
     private var live: LiveRegion?
     private var observers = ToastObservers()
-    private var progressValue: Float?
+    private var progressValue: ToastProgress?
     private var progressTint: Color?
     private var progressThickness: Float = 3
 
@@ -631,7 +643,7 @@ public struct Toast<State>: ToastObserving {
     }
     public func onClose(_ f: @escaping (inout State) -> Void) -> Self { onClose { state, _ in f(&state) } }
 
-    public func progress(_ fraction: Float) -> Self { with { $0.progressValue = clampUnit(fraction) } }
+    public func progress(_ fraction: Float) -> Self { with { $0.progressValue = .value(clampUnit(fraction)) } }
     public func progressColor(_ color: Color) -> Self { with { $0.progressTint = color } }
     public func progressHeight(_ height: Float) -> Self {
         with { if height.isFinite { $0.progressThickness = max(0, height) } }
@@ -647,11 +659,24 @@ public struct Toast<State>: ToastObserving {
         case .paused(let left): remaining = left
         }
         guard remaining.isFinite, totalSecs.isFinite, totalSecs > 0 else { return 0 }
-        return clampUnit(Float(remaining / totalSecs))
+        return Float(max(0, min(1, remaining / totalSecs)))
     }
 
     public func countdown(_ timer: ToastTimer, totalSecs: Double, now: Double) -> Self {
-        with { $0.progressValue = Self.countdownFraction(timer, totalSecs: totalSecs, now: now) }
+        with { toast in
+            guard let fraction = Self.countdownFraction(timer, totalSecs: totalSecs, now: now) else {
+                toast.progressValue = nil
+                return
+            }
+            guard case .running(let due) = timer, fraction > 0 else {
+                toast.progressValue = .paused(fraction)
+                return
+            }
+            let remaining = due - now
+            toast.progressValue = .countdown(
+                fraction: fraction, period: min(remaining, totalSecs),
+                delay: max(0, remaining - totalSecs), dueBits: due == 0 ? 0 : due.bitPattern)
+        }
     }
 
     /// Retains the original Swift child keys such as "saved-dismiss".
@@ -747,10 +772,28 @@ public struct Toast<State>: ToastObserving {
             root = root.child(actionsRow)
         }
         if let progressValue {
-            let fill: El<State> = el().key("progress-fill").hFull().wFrac(progressValue)
+            let fill: El<State> = el().key("progress-fill").hFull().wFrac(progressValue.fraction)
                 .bg(progressTint ?? kit.c.borderActive).a11yHidden()
-            let track: El<State> = row().key("progress").pin(right: 0, bottom: 0, left: 0)
-                .h(progressThickness).bg(kit.c.surfaceBase).a11yHidden().child(fill)
+            var track: El<State> = row().key("progress").pin(right: 0, bottom: 0, left: 0)
+                .h(progressThickness).bg(kit.c.surfaceBase).clipSoft(0).a11yHidden()
+            switch progressValue {
+            case .value:
+                track = track.child(fill)
+            case .paused:
+                track = track.instantChanges().child(
+                    row().key("progress-paused").wFull().hFull().transition(.none).a11yHidden()
+                        .child(fill.transition(.none)))
+            case let .countdown(_, period, delay, dueBits):
+                // A new deadline restarts even if the duration is identical.
+                let bits = String(dueBits, radix: 16)
+                let key = "progress-run-" + String(repeating: "0", count: 16 - bits.count) + bits
+                var spec = LoopSpec.slide(period: period, from: .zero, to: Vec2(-1, 0))
+                    .easing(.linear).followClock()
+                spec.delay = delay
+                track = track.instantChanges().child(
+                    row().key(key).wFull().hFull().transition(.none).a11yHidden()
+                        .child(fill.mirrorInRtl().transition(.none).looping(spec).loopTimes(1)))
+            }
             let clip: El<State> = el().key("progress-clip").pin(top: 0, right: 0, bottom: 0, left: 0)
                 .clipRounded(8).a11yHidden().child(track)
             root = root.child(clip)

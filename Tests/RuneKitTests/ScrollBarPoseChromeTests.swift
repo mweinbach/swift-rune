@@ -198,6 +198,53 @@ struct ScrollBarPoseChromeTests {
         #expect(!driver.pollExpiredPoseHold(at: 2))
     }
 
+    @Test func postPaintCertificationRefusesMissingThumbBytes() throws {
+        let rt = list(native.alwaysVisible())
+        let bridge = try #require(rt.presentBridge)
+        let index = try #require(rt.flatNodes.firstIndex { $0.key == "document" })
+        let node = rt.flatNodes[index]
+        let spec = RetainedLayerSpec(id: 1).withScroll(.vertical(.vertical(0, 2_400), initialY: 0))
+        let capture = OpenRetainedCapture(
+            nodeIndex: index, rootNode: node.nodeId, spec: spec, baseBounds: .zero,
+            baseClip: .zero, provenInterval: .vertical(0, 2_400), fixedViewportBox: true)
+        #expect(!rt.retainedScrollChromeBlocksOpen(index))
+        #expect(rt.retainedScrollChromeNeedsRetry(capture, bridge: bridge, instances: [],
+                                                   geometry: rt.hitGeometryByPath))
+    }
+
+    @Test func pulsePlateauPromotesToAQuietHoldAndHiddenStaysHidden() throws {
+        let style = native
+        let slot = ScrollBarLiveSlot(style: style)
+        let driver = NativeBarChromeDriver(slot: slot, style: style, overlay: true)
+        var pos = ScrollPos(max: Vec2(0, 700), viewport: Vec2(240, 160), drawn: Vec2(240, 160))
+        driver.onNormalScroll(pos, scrolled: false, instant: true, now: 0)
+        #expect(driver.snapshotVerticalNative(now: 0)?.visible == false)
+        driver.commitPoseScroll(pos, slotLocalRect: [0, 0, 12, 32], thumbLocalRect: [0, 0, 4, 32],
+                                overlay: true, now: 0.01)
+        #expect(driver.postPoseHoldWake(at: 0.02) == nil)
+        pos.offset.y = 48
+        driver.onNormalScroll(pos, scrolled: true, instant: false, now: 1)
+        guard case let .overlay(.pulsing(until), .idle) = slot.barState else {
+            Issue.record("Expected a scroll pulse before the hold")
+            return
+        }
+        let end = until - ScrollBarVisibilityMachine.fadeTail
+        let plateau = try #require(driver.snapshotVerticalNative(now: end - 0.01))
+        #expect(plateau.visible)
+        #expect(driver.snapshotVerticalNative(now: end) == nil)
+        let opacity = slot.liveOpacity.source.readSnapshot().seq
+        let hit = slot.liveHit.source.readSnapshot().seq
+        driver.commitPoseScroll(pos, slotLocalRect: [0, 10, 12, 32],
+                                thumbLocalRect: [0, 0, plateau.spec.thumbWidth, 32],
+                                overlay: true, now: end - 0.01)
+        #expect(slot.liveOpacity.get() == 1 && slot.liveHit.get() == 0.019)
+        #expect(slot.hitGate == .ready)
+        #expect(slot.liveOpacity.source.readSnapshot().seq == opacity)
+        #expect(slot.liveHit.source.readSnapshot().seq == hit)
+        #expect(driver.snapshotVerticalNative(now: end)?.visible == true)
+        #expect(driver.postPoseHoldWake(at: end) != nil)
+    }
+
     @Test func quietCommitLandsThumbAndHitRectWithoutASecondWake() throws {
         let style = native.thumbOnly().alwaysVisible()
         let slot = ScrollBarLiveSlot(style: style)

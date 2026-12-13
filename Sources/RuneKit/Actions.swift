@@ -117,6 +117,7 @@ public struct Button<State> {
     private var key: String
     private var label: ButtonLabelSpec<State>
     private var variant: ButtonVariant = .neutral
+    private var skinOverride: ButtonSkinOverride?
     private var size: ControlSize = .regular
     private var legacy: ButtonSize?
     private var leadingIcon: SVGIcon?
@@ -141,6 +142,20 @@ public struct Button<State> {
     public init(key: String = "button", label: ButtonLabelSpec<State>) {
         self.key = key
         self.label = label
+    }
+
+    /// Replace the variant's colors and surface effects while keeping its layout and interaction.
+    public func skin(_ skin: ButtonSkin) -> Self {
+        var c = self
+        c.skinOverride = .fixed(skin)
+        return c
+    }
+
+    /// Customize the resolved variant at build time. A later skin override replaces this one.
+    public func skinWith(_ transform: @escaping (ButtonSkin) -> ButtonSkin) -> Self {
+        var c = self
+        c.skinOverride = .transform(transform)
+        return c
     }
 
     public func variant(_ v: ButtonVariant) -> Self { var c = self; c.variant = v; return c }
@@ -191,6 +206,7 @@ public struct Button<State> {
 
     public func build(_ k: Kit) -> El<State> {
         let button = k.actionButton(
+            skinOverride: skinOverride,
             key: key,
             label: label,
             variant: variant,
@@ -259,6 +275,7 @@ public struct IconButton<State> {
     private var explicitHeight: Float?
     private var mirrorGlyph = false
     private var variant: ButtonVariant = .neutral
+    private var skinOverride: ButtonSkinOverride?
     private var size: ControlSize = .regular
     private var visualState: ControlVisualState = .rest
     private var labelText: String?
@@ -299,6 +316,20 @@ public struct IconButton<State> {
     public func mirrorInRtl(_ enabled: Bool = true) -> Self { var c = self; c.mirrorGlyph = enabled; return c }
     public func mirrorInRTL(_ enabled: Bool = true) -> Self { mirrorInRtl(enabled) }
 
+    /// Replace the variant's colors and surface effects while keeping its layout and interaction.
+    public func skin(_ skin: ButtonSkin) -> Self {
+        var c = self
+        c.skinOverride = .fixed(skin)
+        return c
+    }
+
+    /// Customize the resolved variant at build time. A later skin override replaces this one.
+    public func skinWith(_ transform: @escaping (ButtonSkin) -> ButtonSkin) -> Self {
+        var c = self
+        c.skinOverride = .transform(transform)
+        return c
+    }
+
     public func variant(_ v: ButtonVariant) -> Self { var c = self; c.variant = v; return c }
     public func size(_ s: ControlSize) -> Self { var c = self; c.size = s; return c }
     public func controlSize(_ s: ControlSize) -> Self { size(s) }
@@ -323,6 +354,7 @@ public struct IconButton<State> {
     public func build(_ k: Kit) -> El<State> {
         let a11yLabel = labelText ?? helpText ?? ""
         var node: El<State> = k.iconButtonContent(
+            skinOverride: skinOverride,
             key: key,
             glyph: glyph,
             label: a11yLabel,
@@ -361,11 +393,33 @@ extension ButtonVariant {
     var isGhost: Bool { self == .ghost || self == .ghostMuted || self == .ghostFaint || self == .ghostDanger }
 }
 
+enum ButtonSkinOverride {
+    case fixed(ButtonSkin)
+    case transform((ButtonSkin) -> ButtonSkin)
+
+    /// A fixed skin owns its icon ink. A transform inherits variant hover ink only
+    /// when it leaves the resolved icon color unchanged.
+    static func resolve(
+        _ override: Self?, active: Bool, variant: () -> ButtonSkin
+    ) -> (skin: ButtonSkin, inheritHoverInk: Bool) {
+        switch override {
+        case .fixed(var custom):
+            if active { custom.fill = custom.pressed }
+            return (custom, false)
+        case .transform(let apply):
+            let base = variant()
+            let skin = apply(base)
+            return (skin, skin.icon == base.icon)
+        case nil: return (variant(), true)
+        }
+    }
+}
+
 /// Resolved surface tokens for a button variant: fill, sheen, shadows, ring, hover/press
 /// overlays, ink, icon colour and disabled layer opacity (`rune_kit::ButtonSkin`, `1dcbb2c30`).
 /// Construct from a `ButtonVariant` via `ButtonSkin.forVariant` and apply to any custom element
 /// via `ButtonSkin.paint`.
-public struct ButtonSkin: Sendable {
+public struct ButtonSkin: Sendable, Equatable {
     public var fill: Color
     public var hover: Color
     public var pressed: Color
@@ -399,6 +453,24 @@ public struct ButtonSkin: Sendable {
         self.ring = ring
         self.disabledOpacity = disabledOpacity
     }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.fill == rhs.fill && lhs.hover == rhs.hover && lhs.pressed == rhs.pressed &&
+            lhs.ink == rhs.ink && lhs.icon == rhs.icon && lhs.shadows == rhs.shadows &&
+            lhs.sheen?.0 == rhs.sheen?.0 && lhs.sheen?.1 == rhs.sheen?.1 &&
+            lhs.ring?.0 == rhs.ring?.0 && lhs.ring?.1 == rhs.ring?.1 &&
+            lhs.disabledOpacity == rhs.disabledOpacity
+    }
+
+    public func fill(_ value: Color) -> Self { var c = self; c.fill = value; return c }
+    public func hover(_ value: Color) -> Self { var c = self; c.hover = value; return c }
+    public func pressed(_ value: Color) -> Self { var c = self; c.pressed = value; return c }
+    public func ink(_ value: Color) -> Self { var c = self; c.ink = value; return c }
+    public func icon(_ value: Color) -> Self { var c = self; c.icon = value; return c }
+    public func shadows(_ value: [Shadow]) -> Self { var c = self; c.shadows = value; return c }
+    public func sheen(_ value: (Color, Color)?) -> Self { var c = self; c.sheen = value; return c }
+    public func ring(_ value: (Float, Color)?) -> Self { var c = self; c.ring = value; return c }
+    public func disabledOpacity(_ value: Float) -> Self { var c = self; c.disabledOpacity = value; return c }
 
     /// Resolves the kit's surface tokens for `variant` (`ButtonSkin::for_variant`).
     public static func forVariant(_ k: Kit, _ variant: ButtonVariant) -> ButtonSkin {
@@ -516,15 +588,49 @@ extension Kit {
         pressed: Bool? = nil,
         onClick: ((inout State, inout Tx) -> Void)?
     ) -> El<State> {
+        actionButton(skinOverride: nil, key: key, label: labelSpec, variant: variant, size: size,
+                     legacySize: legacySize, leadingIcon: leadingIcon, trailingIcon: trailingIcon,
+                     leadingWith: leadingWith, trailingWith: trailingWith, help: help, shortcut: shortcut,
+                     showShortcut: showShortcut, disabled: disabled, visualState: visualState,
+                     ariaDisabled: ariaDisabled, pressOnReturn: pressOnReturn, expanded: expanded,
+                     pressed: pressed, onClick: onClick)
+    }
+
+    fileprivate func actionButton<State>(
+        skinOverride: ButtonSkinOverride?,
+        key: String,
+        label labelSpec: ButtonLabelSpec<State>,
+        variant: ButtonVariant = .neutral,
+        size: ControlSize = .regular,
+        legacySize: ButtonSize? = nil,
+        leadingIcon: SVGIcon? = nil,
+        trailingIcon: SVGIcon? = nil,
+        leadingWith: ((Color) -> El<State>)? = nil,
+        trailingWith: ((Color) -> El<State>)? = nil,
+        help: String? = nil,
+        shortcut: String? = nil,
+        showShortcut: Bool = false,
+        disabled: Bool = false,
+        visualState: ControlVisualState = .rest,
+        ariaDisabled: Bool = false,
+        pressOnReturn: Bool = false,
+        expanded: Bool? = nil,
+        pressed: Bool? = nil,
+        onClick: ((inout State, inout Tx) -> Void)?
+    ) -> El<State> {
         let state: ControlVisualState = disabled ? .disabled : visualState
-        var skin = buttonSkin(variant)
-        if (expanded == true || pressed == true) && state != .disabled && !ariaDisabled && variant.isGhost {
-            skin.fill = skin.pressed
-            if variant == .ghostMuted {
-                skin.ink = c.textBase
-                skin.icon = c.iconBase
+        let active = (expanded == true || pressed == true) && state != .disabled && !ariaDisabled && variant.isGhost
+        let skin = ButtonSkinOverride.resolve(skinOverride, active: active) {
+            var skin = buttonSkin(variant)
+            if active {
+                skin.fill = skin.pressed
+                if variant == .ghostMuted {
+                    skin.ink = c.textBase
+                    skin.icon = c.iconBase
+                }
             }
-        }
+            return skin
+        }.skin
         let (boxHeight, padding, corner, glyph): (Float, Float, Float, Float) = {
             if let legacySize {
                 let icon = textSize(16)
