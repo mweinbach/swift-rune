@@ -615,7 +615,7 @@ enum CanvasMath {
     }
 
     static func roundedRect(x0: Float, y0: Float, x1: Float, y1: Float, r: Float) -> [Vec2] {
-        let radius = max(0.0, min(r, min((x1 - x0) * 0.5, (y1 - y0) * 0.5)))
+        let radius = r.isFinite ? max(0, min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5)) : 0
         if radius < 0.5 {
             return [Vec2(x0, y0), Vec2(x1, y0), Vec2(x1, y1), Vec2(x0, y1)]
         }

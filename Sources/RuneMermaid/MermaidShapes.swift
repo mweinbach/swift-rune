@@ -308,12 +308,14 @@ enum ShapeRenderer {
         return (c.x - glyph * 0.5, y0, c.x + glyph * 0.5, y0 + glyph)
     }
 
-    static func outline(shape: NodeShape, center c: Vec2, size s: Vec2) -> [Vec2] {
+    static func outline(shape: NodeShape, center c: Vec2, size s: Vec2, rectRadius: Float = FlowchartGeometry.default.rectRadius) -> [Vec2] {
         let (x0, y0, x1, y1) = bounds(c, s)
         let h = s.y
         let cy = c.y
         switch shape {
-        case .rect, .subroutine, .dividedRect, .linedRect, .windowPane, .taggedRect:
+        case .rect:
+            return CanvasMath.roundedRect(x0: x0, y0: y0, x1: x1, y1: y1, r: rectRadius)
+        case .subroutine, .dividedRect, .linedRect, .windowPane, .taggedRect:
             return CanvasMath.roundedRect(x0: x0, y0: y0, x1: x1, y1: y1, r: 3.0)
         case .round:
             return CanvasMath.roundedRect(x0: x0, y0: y0, x1: x1, y1: y1, r: 10.0)
@@ -425,12 +427,13 @@ enum ShapeRenderer {
         center ctr: Vec2,
         size: Vec2,
         colors: (fill: Color, border: Color, text: Color),
-        paint: MermaidTheme
+        paint: MermaidTheme,
+        rectRadius: Float = FlowchartGeometry.default.rectRadius
     ) {
         let (x0, y0, x1, y1) = bounds(ctr, size)
         let h = size.y
         let (fill, border, textColor) = colors
-        let path = paint.analyticFills ? CanvasPath.nodeFill(shape, center: ctr, size: size) : nil
+        let path = paint.analyticFills ? CanvasPath.nodeFill(shape, center: ctr, size: size, rectRadius: rectRadius) : nil
         var at = ctr
 
         func line(_ pts: [Vec2]) {
@@ -450,9 +453,9 @@ enum ShapeRenderer {
             c.stroke(brace(x: x0 + 6.0, y0: y0 + 2.0, y1: y1 - 2.0, side: -1.0), closed: false, width: 1.25, color: border)
             c.stroke(brace(x: x1 - 6.0, y0: y0 + 2.0, y1: y1 - 2.0, side: 1.0), closed: false, width: 1.25, color: border)
         case .filledCircle, .fork:
-            c.fill(outline(shape: shape, center: ctr, size: size), color: paint.line, path: path)
+            c.fill(outline(shape: shape, center: ctr, size: size, rectRadius: rectRadius), color: paint.line, path: path)
         case .framedCircle:
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: paint.line, width: 1.5, path: path)
+            c.shape(outline(shape: shape, center: ctr, size: size, rectRadius: rectRadius), fill: fill, border: paint.line, width: 1.5, path: path)
             let dot = paint.analyticFills ? CanvasPath.ellipse(center: ctr, rx: 5.5, ry: 5.5) : nil
             c.fill(CanvasMath.ellipse(center: ctr, rx: 5.5, ry: 5.5), color: paint.line, path: dot)
         case .hourglass:
@@ -469,7 +472,7 @@ enum ShapeRenderer {
                 let d = k * stack
                 c.shape(documentPts(x0 + d, y0 + 2.0 * stack - d, x1 - 2.0 * stack + d, y1 - d), fill: fill, border: border, width: 1.0)
             }
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0, path: path)
+            c.shape(outline(shape: shape, center: ctr, size: size, rectRadius: rectRadius), fill: fill, border: border, width: 1.0, path: path)
             at = Vec2(ctr.x - stack, ctr.y + stack - 3.0)
         case .stackedRect:
             for k: Float in [2.0, 1.0] {
@@ -479,13 +482,13 @@ enum ShapeRenderer {
                     ? CanvasPath.roundedRect(Vec2(left, top), right - left, bottom - top) : nil
                 c.shape(rectPts(left, top, right, bottom), fill: fill, border: border, width: 1.0, path: back)
             }
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0, path: path)
+            c.shape(outline(shape: shape, center: ctr, size: size, rectRadius: rectRadius), fill: fill, border: border, width: 1.0, path: path)
             at = Vec2(ctr.x - stack, ctr.y + stack)
         case .note:
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: paint.noteFill, border: paint.noteBorder, width: 1.0, path: path)
+            c.shape(outline(shape: shape, center: ctr, size: size, rectRadius: rectRadius), fill: paint.noteFill, border: paint.noteBorder, width: 1.0, path: path)
             c.stroke([Vec2(x1 - 10.0, y0), Vec2(x1 - 10.0, y0 + 10.0), Vec2(x1, y0 + 10.0)], closed: false, width: 1.0, color: paint.noteBorder)
         default:
-            c.shape(outline(shape: shape, center: ctr, size: size), fill: fill, border: border, width: 1.0, path: path)
+            c.shape(outline(shape: shape, center: ctr, size: size, rectRadius: rectRadius), fill: fill, border: border, width: 1.0, path: path)
             switch shape {
             case .subroutine:
                 line([Vec2(x0 + 8.0, y0), Vec2(x0 + 8.0, y1)])

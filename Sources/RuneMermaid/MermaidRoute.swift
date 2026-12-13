@@ -48,7 +48,8 @@ struct RouteCtx {
         shapes: [NodeShape],
         labels: [Vec2?],
         across: Bool,
-        ends: [(Int, Int)]
+        ends: [(Int, Int)],
+        rectRadius: Float = FlowchartGeometry.default.rectRadius
     ) {
         self.placed = placed
         self.sizes = sizes
@@ -59,7 +60,7 @@ struct RouteCtx {
         self.centers = placed.centers
         let swap: (Vec2) -> Vec2 = { p in across ? Vec2(p.y, p.x) : p }
         self.outlines = (0..<sizes.count).map { v in
-            ShapeRenderer.outline(shape: shapes[v], center: swap(placed.centers[v]), size: sizes[v]).map(swap)
+            ShapeRenderer.outline(shape: shapes[v], center: swap(placed.centers[v]), size: sizes[v], rectRadius: rectRadius).map(swap)
         }
         self.twins = RouteMath.computeTwins(ends)
         let nodeBoxes: [(Float, Float, Float, Float)] = (0..<sizes.count).map { v in
@@ -220,6 +221,19 @@ struct RouteCtx {
 
     func screen(_ p: Vec2) -> Vec2 {
         across ? Vec2(p.y, p.x) : p
+    }
+
+    /// Rightmost intersection in screen coordinates, including curved self-loop anchors.
+    func rightOutlineX(_ v: Int, at y: Float) -> Float {
+        let polygon = outlines[v]
+        var best: Float?
+        for i in polygon.indices {
+            let a = screen(polygon[i]), b = screen(polygon[(i + 1) % polygon.count])
+            if (a.y - y) * (b.y - y) > 0 || abs(a.y - b.y) < 1e-4 { continue }
+            let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+            best = max(best ?? x, x)
+        }
+        return best ?? (screen(centers[v]).x + sizes[v].x / 2)
     }
 
     func size(_ v: Int) -> Vec2 {

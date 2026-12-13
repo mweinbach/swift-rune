@@ -27,17 +27,20 @@ try {
         {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory:null});
     wasi.initialize(instance);
     api = instance.exports;
-    check(api.rune_mermaid_probe && api.rune_web_mermaid_ready && api.rune_web_mermaid_measure,
+    check(api.rune_mermaid_probe && api.rune_web_mermaid_reply && api.rune_web_mermaid_ready && api.rune_web_mermaid_measure,
         'Missing Swift diagram exports');
     for (let step = 0; step <= 5; ++step) {
         let state = api.rune_mermaid_probe(step);
-        for (let i = 0; i < 250 && state === 0; ++i) {
+        for (let i = 0; i < 1250 && state === 0; ++i) {
             await new Promise(resolve => setTimeout(resolve, 20));
             state = api.rune_mermaid_probe(step);
         }
         check(state === step + 1, 'Diagram step ' + step + ' returned ' + state);
         await Promise.resolve();
         if (step === 0) check(requests === 0, 'Unsupported header triggered a download');
+        if (step === 2 && typeof Worker === 'function') {
+            check(api.rune_mermaid_probe(6) > 1, 'Missing diagram worker completion');
+        }
         if (step === 2) check(requests === 1, 'Expected one guest fetch, got ' + requests);
     }
     check(requests === 2 && failures === 1, 'Missing failure or recovery');

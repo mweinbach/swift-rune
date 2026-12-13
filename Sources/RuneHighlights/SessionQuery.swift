@@ -70,9 +70,8 @@ extension HighlightSession {
         guard let wasm, let length = lineByteLen(line) else { return nil }
         if length == 0 { return "" }
         guard let ptr = try? wasm.liveLineTextPtr(Int32(line)) else { return nil }
-        let start = Int(UInt32(bitPattern: ptr))
-        guard start <= wasm.mem.count - length else { return nil }
-        return String(decoding: wasm.mem[start..<(start + length)], as: UTF8.self)
+        guard let bytes = try? wasm.read(at: Int(ptr), count: length) else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public func lineEnding(_ line: Int) -> LineEnding? {
@@ -155,17 +154,18 @@ extension HighlightSession {
             guard count > 0 else { return status }
             let wide = try wasm.liveLineFlags(idx) & 4 != 0
             let stride = wide ? 8 : 4
-            let base = Int(UInt32(bitPattern: try wasm.liveLineTokPtr(idx)))
-            guard base <= wasm.mem.count, count <= (wasm.mem.count - base) / stride else { throw WasmTrap.trap }
+            let base = Int(try wasm.liveLineTokPtr(idx))
+            guard base >= 0, count <= (wasm.memorySize - base) / stride else { throw WasmTrap.trap }
+            let bytes = try wasm.read(at: base, count: count * stride)
             let ascii = try Int(wasm.liveLineLen(idx)) == len
             var cursor = Utf16Cursor(ascii ? "" : lineText(line) ?? "")
             var start = 0
             out.reserveCapacity(count)
             for i in 0..<count {
-                let at = base + i * stride
-                let word = readU32LE(wasm.mem, at)
-                let units = Int(wide ? word : word & 0x00ff_ffff)
-                let type = wide ? readU32LE(wasm.mem, at + 4) : word >> 24
+                let at = i * stride
+                let word = bytes.lexerWord(at: at)
+                guard let units = Int(exactly: wide ? word : word & 0x00ff_ffff) else { throw WasmTrap.trap }
+                let type = wide ? bytes.lexerWord(at: at + 4) : word >> 24
                 let end = ascii ? min(len, units) : cursor.byteAt(units)
                 if end > start, type != 0, let id = UInt8(exactly: type), let kind = HighlightToken.Kind(rawValue: id) {
                     out.append(.init(utf8Range: start..<end, token: .init(kind)))

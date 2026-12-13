@@ -13,10 +13,19 @@ public func setWebMermaidURL(_ url: String) {
     #endif
 }
 
-/// Changes whenever browser parsing becomes available or unavailable.
+/// Changes when browser parsing becomes available or a queued diagram makes progress.
 public func webReadyGeneration() -> UInt64 {
     #if os(WASI) && RUNE_BROWSER_ASSETS
     MermaidBrowser.generation
+    #else
+    0
+    #endif
+}
+
+/// Scene cache identity changes with the loaded guest, never with an unrelated reply.
+func webModuleGeneration() -> UInt64 {
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    MermaidBrowser.moduleGeneration
     #else
     0
     #endif
@@ -139,6 +148,11 @@ public func runeWebMermaidReady(_ attempt: UInt64, _ success: Int32) {
     MermaidBrowser.finished(attempt: attempt, success: success != 0)
 }
 
+@_cdecl("rune_web_mermaid_reply")
+public func runeWebMermaidReply(_ requestID: UInt32, _ count: Int32) {
+    MermaidBrowser.received(requestID, count: Int(count))
+}
+
 @_cdecl("rune_web_mermaid_measure")
 public func runeWebMermaidMeasure(_ lines: Int32, _ textLength: Int32, _ count: Int32) -> UInt64 {
     MermaidBrowser.measure(lines: lines != 0, textLength: Int(textLength), count: Int(count))
@@ -149,12 +163,19 @@ enum MermaidBrowser {
     nonisolated(unsafe) private static var machine = MermaidModuleMachine()
     nonisolated(unsafe) private static var activeFont: TextStyle?
     nonisolated(unsafe) private(set) static var generation: UInt64 = 0
+    nonisolated(unsafe) private(set) static var moduleGeneration: UInt64 = 0
+    nonisolated(unsafe) private static let bridge = MermaidWorkerBridge()
+    private static var transport: Int32 {
+        rune_browser_mermaid(Operation.transport.rawValue, 0, nil, 0, nil, 0, nil, 0)
+    }
+    static var usesWorker: Bool { isReady && transport == 2 }
+    static var usesPackets: Bool { isReady && transport > 0 }
     nonisolated(unsafe) static var waker: (@Sendable () -> Void)?
     static var isReady: Bool { machine.state == .ready }
     static var isFailed: Bool { machine.state == .failed }
 
     private enum Operation: Int32 {
-        case fetch = 0, invalidate, supported, scene, svg, output, measurement, writeLines
+        case fetch = 0, invalidate, supported, scene, svg, output, measurement, writeLines, transport, exchange, post
     }
 
     static func setURL(_ url: String) {
@@ -175,9 +196,55 @@ enum MermaidBrowser {
         case let .startFetch(attempt, url):
             if start(.fetch, source: url, argument: attempt) < 0 { finished(attempt: attempt, success: false) }
         case .notifyStateChanged:
-            generation &+= 1
-            waker?()
+            bridge.clear()
+            moduleGeneration &+= 1
+            publish()
         }
+    }
+
+    private static func publish() {
+        generation &+= 1
+        waker?()
+    }
+
+    private static func send(_ op: Operation, id: UInt32, packet: [UInt8]) -> Int {
+        packet.withUnsafeBufferPointer {
+            Int(rune_browser_mermaid(op.rawValue, UInt64(id), $0.baseAddress, Int32($0.count), nil, 0, nil, 0))
+        }
+    }
+
+    private static func post(_ id: UInt32, _ packet: [UInt8]) -> Bool {
+        send(.post, id: id, packet: packet) == 1
+    }
+
+    private static func output(count: Int) throws -> [UInt8] {
+        guard count >= MermaidWorkerWire.headerSize,
+              count <= MermaidWorkerWire.maxOutput + MermaidWorkerWire.headerSize
+        else { throw MermaidError.internalError }
+        var bytes = [UInt8](repeating: 0, count: count)
+        guard copy(.output, bytes: &bytes) else { throw MermaidError.internalError }
+        return bytes
+    }
+
+    private static func exchange(_ id: UInt32, _ packet: [UInt8]) throws -> [UInt8] {
+        try output(count: send(.exchange, id: id, packet: packet))
+    }
+
+    static func received(_ id: UInt32, count: Int) {
+        guard let response = try? output(count: count) else {
+            // The JS host owns timeouts, suspension and worker replacement.
+            // Release every interrupted job and re-probe its transport on redraw.
+            if bridge.interrupted(id) { publish() }
+            return
+        }
+        if bridge.receive(id, bytes: response, post: post) { publish() }
+    }
+
+    static func forget(_ id: FenceId) {
+        bridge.forget(.fence(runtime: currentRuntimeId(), id: id))
+        guard usesPackets, let payload = try? MermaidWorkerWire.forget(id) else { return }
+        if usesWorker { _ = try? bridge.auxiliary(payload, post: post) }
+        _ = try? bridge.exchange(payload, using: exchange)
     }
 
     private static func start(_ op: Operation, source: String, argument: UInt64, style: [UInt8] = []) -> Int {
@@ -219,16 +286,48 @@ enum MermaidBrowser {
 
     static func supported(_ source: String, maxItems: Int) -> Bool {
         guard source.utf8.count <= MermaidWire.maxSource, ensureReady() else { return false }
+        if usesPackets {
+            guard let payload = try? MermaidWorkerWire.supported(MermaidParser.guestSource(source), maxItems: maxItems),
+                  case let .supported(ok)? = try? bridge.exchange(payload, using: exchange) else { return false }
+            return ok
+        }
         return start(.supported, source: source, argument: UInt64(clamping: maxItems)) > 0
     }
 
     private static func render(
         _ op: Operation, source: String, style: MermaidTheme, flag: Bool,
-        hover: (MermaidHover, Color)? = nil, previous: SteadyMemory? = nil
+        hover: (MermaidHover, Color)? = nil, previous: SteadyMemory? = nil,
+        fence: FenceId? = nil, reset: Bool = false
     ) throws -> [UInt8] {
         guard source.utf8.count <= MermaidWire.maxSource, activeFont == nil else { throw MermaidError.internalError }
-        let options = try MermaidWire.encodeStyleRequest(style, hover: hover, previous: previous)
         guard ensureReady() else { throw MermaidError.moduleUnavailable }
+        let options = try MermaidWire.encodeStyleRequest(
+            style, hover: hover, previous: usesPackets && fence != nil ? nil : previous)
+        if usesPackets {
+            let request = MermaidWorkerWire.Render(
+                source: MermaidParser.guestSource(source), options: options, font: style.font, svg: op == .svg,
+                flag: flag, epoch: TextMeasure.currentFontEpoch, fence: fence, reset: reset)
+            do {
+                if op == .scene, usesWorker {
+                    let key: MermaidWorkerBridge.Key
+                    if let fence {
+                        key = .fence(runtime: currentRuntimeId(), id: fence)
+                    } else {
+                        let lookup = MermaidScenes.Lookup(
+                            src: source, style: style, hover: hover, growing: flag, fontEpoch: 0)
+                        key = .scene(runtime: currentRuntimeId(), hash: lookup.hash)
+                    }
+                    switch try bridge.request(request, key: key, post: post) {
+                    case .completed(let result): return result
+                    case .pending: throw MermaidError.moduleUnavailable
+                    case .synchronous: break
+                    }
+                }
+                return try bridge.run(request, using: exchange)
+            } catch MermaidWorkerWire.WorkerFailure.measureLoop {
+                throw MermaidError.layoutLimitExceeded(diagram: String(source.prefix { !$0.isWhitespace }))
+            }
+        }
         activeFont = style.font
         defer { activeFont = nil }
         let count = start(op, source: source, argument: flag ? 1 : 0, style: options)
@@ -239,13 +338,14 @@ enum MermaidBrowser {
     }
 
     static func scene(
-        _ source: String, style: MermaidTheme, hover: (MermaidHover, Color)?, previous: SteadyMemory??
+        _ source: String, style: MermaidTheme, hover: (MermaidHover, Color)?, previous: SteadyMemory??,
+        fence: FenceId? = nil, reset: Bool = false
     ) -> MermaidScenes.Built {
         let prior = previous ?? nil
         if let error = MermaidParser.headerError(source) { return .init(result: .failure(error), memory: prior) }
         do {
             let bytes = try render(.scene, source: source, style: style, flag: previous != nil,
-                                   hover: hover, previous: prior)
+                                   hover: hover, previous: prior, fence: fence, reset: reset)
             let decoded = try MermaidWire.decodeSceneResult(bytes, font: style.font)
             let held = prior?.size ?? .zero
             let shared = decoded.result.map { scene in

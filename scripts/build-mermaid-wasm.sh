@@ -3,7 +3,7 @@
 # SwiftPM, native applications and consumers of the packaged guest need no Rust installation.
 set -euo pipefail
 
-revision=b6db6aed5a00ec9dd75e065baaad68731487102e
+revision=f2e1580ed65a896b214b4c039e051a341de573f1
 toolchain=1.99.1
 source_dir=${RUNE_UPSTREAM_DIR:-}
 assets="$(cd "$(dirname "$0")" && pwd)/mermaid"

@@ -2,6 +2,9 @@
 // requests this module. Plain text and the universal lexer run entirely in Swift.
 import { wakeRuneBrowser } from './rune-web-wake.mjs';
 import { fetchRuneGuest } from './rune-web-guest.mjs';
+import { createGuestWorker } from './rune-web-guest-worker.mjs';
+import { buildHighlightsWorkerScript, isIdStartBytes, isIdContinueBytes, MAX_WORKER_REPLY_BYTES }
+    from './rune-web-highlights-worker.mjs';
 
 const maximumBytes = 4 * 1024 * 1024;
 const trap = -2147483648;
@@ -34,7 +37,7 @@ function fetchModule(url, signal) {
 
 // Failed loads stay quiet until an explicit URL change. A stale fetch is
 // ignored even when the environment cannot interrupt the actual download.
-export function createHighlightLoader(ready, load = fetchModule) {
+export function createHighlightLoader(ready, load = fetchModule, failed) {
     let url = 'highlights.wasm';
     let phase = 'unloaded', active = null, module = null;
 
@@ -48,11 +51,12 @@ export function createHighlightLoader(ready, load = fetchModule) {
             module = result;
             phase = 'ready';
             active = null;
-            ready();
+            ready(result);
         }, () => {
             if (attempt !== active) return;
             phase = 'failed';
             active = null;
+            failed?.();
         });
     }
 
@@ -92,37 +96,57 @@ function checked(memory, pointer, length) {
 
 function instantiate(module) {
     let guest;
-    function identifier(ptr, length, pattern) {
-        if (!guest || !length) return 0;
-        try {
-            const text = decoder.decode(checked(guest.memory, ptr, length));
-            return pattern.test(text) ? 1 : 0;
-        } catch { return 0; }
-    }
     guest = new WebAssembly.Instance(module, {env: {
-        is_id_start: (ptr, len) => identifier(ptr, len, /^\p{ID_Start}/u),
-        is_id_continue: (ptr, len) => identifier(ptr, len, /^[\p{ID_Continue}\u200c\u200d]/u),
+        is_id_start: (ptr, len) => guest ? isIdStartBytes(new Uint8Array(guest.memory.buffer), ptr, len) : 0,
+        is_id_continue: (ptr, len) => guest ? isIdContinueBytes(new Uint8Array(guest.memory.buffer), ptr, len) : 0,
     }}).exports;
     return guest;
 }
 
-export function createRuneHighlightImports(getMemory, ready) {
+export function createRuneHighlightImports(getMemory, ready, getExports) {
     const guests = new Map();
-    let serial = 0, loader = null;
+    let serial = 0, loader = null, worker, output;
 
     function highlights(id, op, a, b, c, ptr, length) {
         try {
             const memory = getMemory();
             if (!loader) {
-                loader = createHighlightLoader(() => {
-                    ready?.();
-                    wakeRuneBrowser(memory);
-                });
-                instances.set(memory, {loader, guests});
+                const notify = () => { ready?.(); wakeRuneBrowser(memory); };
+                loader = createHighlightLoader(module => {
+                    if (!getExports?.()?.rune_web_highlights_reply) return notify();
+                    worker = createGuestWorker(module, {
+                        script:buildHighlightsWorkerScript, maxInput:(4 << 20) + 8, maxOutput:MAX_WORKER_REPLY_BYTES,
+                        deadline:250, ready:notify,
+                        reply(id, bytes) {
+                            output = bytes && {id, bytes};
+                            try { getExports?.()?.rune_web_highlights_reply?.(id, bytes?.length ?? 0); }
+                            finally { output = null; wakeRuneBrowser(memory); }
+                        }
+                    });
+                    worker.start();
+                }, undefined, notify);
+                instances.set(memory, {loader, guests, stop() { worker?.dispose(); }});
+
             }
             if (op === 21) {
-                loader.setURL(decoder.decode(checked(memory, ptr, length)));
+                const url = decoder.decode(checked(memory, ptr, length)).trim();
+                if (url && url !== loader.url) {
+                    worker?.dispose();
+                    worker = output = null;
+                    loader.setURL(url);
+                }
                 return 0;
+            }
+            if (op === 22) {
+                if (!loader.request() || worker?.loading) return loader.phase === 'failed' ? -2 : -1;
+                return worker?.active ? 1 : 0;
+            }
+            if (op === 23) return worker?.post(a >>> 0, checked(memory, ptr, length)) ? 1 : 0;
+            if (op === 24) {
+                if (output?.id !== (a >>> 0) || output.bytes.length !== length) return -1;
+                checked(memory, ptr, length).set(output.bytes);
+                output = null;
+                return length;
             }
             if (op === 15) {
                 const module = loader.request();
@@ -155,6 +179,7 @@ export function createRuneHighlightImports(getMemory, ready) {
 export function disposeRuneHighlights(memory) {
     const entry = instances.get(memory);
     if (!entry) return;
+    entry.stop();
     entry.loader.dispose();
     entry.guests.clear();
     instances.delete(memory);

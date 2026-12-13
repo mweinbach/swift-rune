@@ -6,6 +6,7 @@ import Rune
 /// values and counted UTF-8 strings across the two independent memories.
 enum MermaidWire {
     static let magic = Array("MD01".utf8)
+    static let geometryMagic = Array("MD02".utf8)
     static let maxSource = 512 * 1024
     static let maxStyle = (2 << 20) + 4096
     static let maxWire = 16 << 20
@@ -43,9 +44,9 @@ enum MermaidWire {
         let limit: Int
         private(set) var bytes: [UInt8]
 
-        init(_ kind: Kind) {
+        init(_ kind: Kind, customFlowchart: Bool = false) {
             limit = kind.limit
-            bytes = magic + [kind.rawValue]
+            bytes = (customFlowchart ? geometryMagic : magic) + [kind.rawValue]
             bytes.reserveCapacity(256)
         }
 
@@ -134,7 +135,8 @@ enum MermaidWire {
     static func encodeStyleRequest(
         _ style: MermaidTheme, hover: (MermaidHover, Color)? = nil, previous: SteadyMemory? = nil
     ) throws -> [UInt8] {
-        var writer = Writer(.style)
+        let geometry = style.flowchart
+        var writer = Writer(.style, customFlowchart: geometry != .default)
         for color in [style.text, style.muted, style.surface, style.surfaceBorder, style.nodeFill,
                       style.nodeBorder, style.line, style.clusterFill, style.noteFill, style.noteBorder] {
             try writer.color(color)
@@ -176,6 +178,13 @@ enum MermaidWire {
         }
         try writer.flag(previous != nil)
         if let previous { try writer.steady(previous) }
+        if geometry != .default {
+            for metric in [geometry.rectMinSize.x, geometry.rectMinSize.y,
+                           geometry.rectPadding.x, geometry.rectPadding.y,
+                           geometry.rectRadius, geometry.nodeSpacing, geometry.rankSpacing] {
+                try writer.float(metric)
+            }
+        }
         return writer.bytes
     }
 }

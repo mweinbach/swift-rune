@@ -99,7 +99,7 @@ enum MermaidScenes {
             self.hover = hover
             self.growing = growing
             self.fontEpoch = epoch
-            self.webGeneration = webGeneration ?? webReadyGeneration()
+            self.webGeneration = webGeneration ?? webModuleGeneration()
             if let h = hash {
                 self.hash = h
             } else {
@@ -402,7 +402,7 @@ enum MermaidScenes {
 
     static func cacheBuilt(_ key: Lookup, _ built: Built) {
         if case .failure(.moduleUnavailable) = built.result { return }
-        guard key.webGeneration == webReadyGeneration(),
+        guard key.webGeneration == webModuleGeneration(),
               let epoch = settledEpoch(key.fontEpoch, TextMeasure.currentFontEpoch) else { return }
         let settled = epoch == key.fontEpoch ? key : Lookup(
             src: key.src, style: key.style, hover: key.hover, growing: key.growing, fontEpoch: epoch
@@ -476,8 +476,8 @@ enum MermaidScenes {
             return hit
         }
         #if os(WASI) && RUNE_BROWSER_ASSETS
-        if !MermaidBrowser.isReady {
-            return build(trimmed, theme: theme, hover: hover, prev: .some(nil))
+        if !MermaidBrowser.isReady || MermaidBrowser.usesWorker {
+            return built(trimmed, theme: theme, hover: hover, prev: .some(nil))
         }
         #endif
         var chain: [String] = [trimmed]

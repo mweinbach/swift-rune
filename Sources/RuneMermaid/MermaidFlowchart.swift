@@ -35,7 +35,6 @@ struct FlowchartLink {
 }
 
 enum FlowchartParser {
-    private static let spacing = LayeredLayout.Spacing(node: 36.0, rank: 44.0, cluster: 14.0)
 
     static func parse(header: SourceLine, body: [SourceLine], maxItems: Int = MermaidLimits.maxItems) -> Result<FlowchartDiagram, ParseFail> {
         let trimmedHeader = header.text.trimmingCharacters(in: .whitespaces)
@@ -86,9 +85,18 @@ enum FlowchartParser {
     }
 
     static func drawCanvas(_ f: FlowchartDiagram, paint: MermaidTheme, hover: (MermaidHover, Color)?) -> Canvas? {
+        let geometry = paint.flowchart
+        let spacing = LayeredLayout.Spacing(node: geometry.nodeSpacing, rank: geometry.rankSpacing, cluster: 14)
         let nodes: [DrawNode] = f.nodes.map { n in
             let label = measureBalanced(n.label, font: paint.font)
-            return .shape(shape: n.shape, label: label, size: ShapeRenderer.nodeSize(n.shape, labelSize: label.size), cluster: n.cluster, style: n.style)
+            let size: Vec2
+            if n.shape == .rect {
+                size = Vec2(max(label.size.x + 2 * geometry.rectPadding.x, geometry.rectMinSize.x),
+                            max(label.size.y + 2 * geometry.rectPadding.y, geometry.rectMinSize.y))
+            } else {
+                size = ShapeRenderer.nodeSize(n.shape, labelSize: label.size)
+            }
+            return .shape(shape: n.shape, label: label, size: size, cluster: n.cluster, style: n.style)
         }
         let clusters = f.subgraphs.map { ClusterSpec(title: $0.title, parent: $0.parent) }
         let names = partNames(f)
@@ -100,7 +108,8 @@ enum FlowchartParser {
             clusters: clusters,
             spacing: spacing,
             paint: paint,
-            hover: hover
+            hover: hover,
+            rectRadius: geometry.rectRadius
         ) else { return nil }
         c.names = names
         return c

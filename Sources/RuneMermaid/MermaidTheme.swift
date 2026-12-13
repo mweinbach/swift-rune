@@ -1,6 +1,53 @@
 import Foundation
 import Rune
 
+/// Geometry for plain rectangles in Mermaid flowcharts. Padding is per side.
+/// Node spacing separates peers and rank spacing separates successive levels.
+public struct FlowchartGeometry: Sendable, Hashable {
+    public private(set) var rectMinSize = Vec2(60, 36)
+    public private(set) var rectPadding = Vec2(14, 8)
+    public private(set) var rectRadius: Float = 3
+    public private(set) var nodeSpacing: Float = 36
+    public private(set) var rankSpacing: Float = 44
+
+    public init() {}
+    public static let `default` = Self()
+
+    private static func metric(_ value: Float, limit: Float) -> Float {
+        value.isFinite && value > 0 ? min(value, limit) : 0
+    }
+
+    public func rectMinSize(_ size: Vec2) -> Self {
+        var copy = self
+        copy.rectMinSize = Vec2(Self.metric(size.x, limit: 4096), Self.metric(size.y, limit: 4096))
+        return copy
+    }
+
+    public func rectPadding(_ padding: Vec2) -> Self {
+        var copy = self
+        copy.rectPadding = Vec2(Self.metric(padding.x, limit: 1024), Self.metric(padding.y, limit: 1024))
+        return copy
+    }
+
+    public func rectRadius(_ radius: Float) -> Self {
+        var copy = self
+        copy.rectRadius = Self.metric(radius, limit: 2048)
+        return copy
+    }
+
+    public func nodeSpacing(_ points: Float) -> Self {
+        var copy = self
+        copy.nodeSpacing = Self.metric(points, limit: 2048)
+        return copy
+    }
+
+    public func rankSpacing(_ points: Float) -> Self {
+        var copy = self
+        copy.rankSpacing = Self.metric(points, limit: 2048)
+        return copy
+    }
+}
+
 /// Colors and typography used to draw a Mermaid diagram (`rune_mermaid::DiagramStyle`).
 public struct MermaidTheme: Hashable, Sendable {
     public var text: Color
@@ -21,6 +68,13 @@ public struct MermaidTheme: Hashable, Sendable {
     public internal(set) var maxItems: Int
     public private(set) var analyticFills = false
     public private(set) var pathBudget = PathBudget.default
+    public private(set) var flowchart = FlowchartGeometry.default
+
+    public func flowchartGeometry(_ geometry: FlowchartGeometry) -> Self {
+        var copy = self
+        copy.flowchart = geometry
+        return copy
+    }
 
     public init(
         text: Color,
@@ -125,6 +179,7 @@ public struct MermaidTheme: Hashable, Sendable {
         hasher.combine(maxItems)
         hasher.combine(analyticFills)
         hasher.combine(pathBudget)
+        hasher.combine(flowchart)
     }
 }
 

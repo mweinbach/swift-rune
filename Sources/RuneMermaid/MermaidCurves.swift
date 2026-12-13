@@ -15,7 +15,8 @@ struct CanvasPath {
     }
 
     static func roundedRect(_ origin: Vec2, _ w: Float, _ h: Float, radius: Float = 0) -> Self {
-        Self(origin: origin, spec: .roundedRect([0, 0, w, h], radius: radius < 0.5 ? 0 : radius))
+        let bounded = radius.isFinite ? max(0, min(radius, w * 0.5, h * 0.5)) : 0
+        return Self(origin: origin, spec: .roundedRect([0, 0, w, h], radius: bounded < 0.5 ? 0 : bounded))
     }
 
     static func cylinderBody(_ origin: Vec2, _ w: Float, _ h: Float, ry: Float) -> Self? {
@@ -86,7 +87,7 @@ struct CanvasPath {
         ]))
     }
 
-    static func nodeFill(_ shape: NodeShape, center: Vec2, size: Vec2) -> Self? {
+    static func nodeFill(_ shape: NodeShape, center: Vec2, size: Vec2, rectRadius: Float = FlowchartGeometry.default.rectRadius) -> Self? {
         let w = size.x, h = size.y
         guard w > 0, h > 0, w.isFinite, h.isFinite, center.x.isFinite, center.y.isFinite else { return nil }
         let localCenter = Vec2(w * 0.5, h * 0.5)
@@ -97,7 +98,9 @@ struct CanvasPath {
             return Self(origin: origin, spec: .polygon(points))
         }
         switch shape {
-        case .rect, .subroutine, .dividedRect, .linedRect, .windowPane, .taggedRect:
+        case .rect:
+            return roundedRect(origin, w, h, radius: rectRadius)
+        case .subroutine, .dividedRect, .linedRect, .windowPane, .taggedRect:
             return roundedRect(origin, w, h, radius: 3)
         case .round:
             return roundedRect(origin, w, h, radius: 10)

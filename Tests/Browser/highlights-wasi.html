@@ -23,16 +23,17 @@ try {
         {wasi_snapshot_preview1:wasi.wasiImport}, {fontDirectory:null});
     wasi.initialize(instance);
     api = instance.exports;
-    check(api.rune_lexer_probe && api.rune_web_highlights_ready, 'Missing Swift guest exports');
+    check(api.rune_lexer_probe && api.rune_web_highlights_reply && api.rune_web_highlights_ready, 'Missing Swift guest exports');
     check(api.rune_lexer_probe(0) === 1, 'Plain and universal paths');
     await Promise.resolve();
     check(requests === 0, 'Unnecessary lexer fetch');
     check(api.rune_lexer_probe(1) === 2, 'Fallback while loading');
     let state = 0;
-    for (let i = 0; i < 250 && state === 0; i++) {
+    for (let i = 0; i < 1250 && state === 0; i++) {
         await new Promise(resolve => setTimeout(resolve, 20));
         state = api.rune_lexer_probe(2);
     }
+    if (typeof Worker === 'function') check(api.rune_lexer_probe(6) > 1, 'Missing lexer worker completion');
     check(state === 3, 'Swift document and edit result ' + state);
     check(requests === 1, 'Expected one guest fetch, got ' + requests);
     result.textContent = 'PASS ' + JSON.stringify({requests, state});

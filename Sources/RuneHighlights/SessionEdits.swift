@@ -95,11 +95,9 @@ extension HighlightSession {
                 do {
                     let module = try uniqueLexer()
                     let base = try module.liveStage(size)
-                    let start = Int(UInt32(bitPattern: base))
-                    guard start <= module.mem.count - Int(size) else { throw WasmTrap.trap }
-                    module.mem.withUnsafeMutableBytes { raw in
+                    try module.write(at: Int(base), count: Int(size)) { raw in
                         func put(_ value: Int, _ offset: Int) {
-                            raw.storeBytes(of: UInt32(value).littleEndian, toByteOffset: start + offset, as: UInt32.self)
+                            raw.storeBytes(of: UInt32(value).littleEndian, toByteOffset: offset, as: UInt32.self)
                         }
                         put(batch.count, 0)
                         var cursor = header
@@ -112,7 +110,7 @@ extension HighlightSession {
                             put(cursor, row + 16)
                             put(edit.inserted.utf8.count, row + 20)
                             for byte in edit.inserted.utf8 {
-                                raw[start + cursor] = byte
+                                raw[cursor] = byte
                                 cursor += 1
                             }
                         }
@@ -135,15 +133,15 @@ extension HighlightSession {
     }
 
     private static func readChanges(_ module: WasmHighlightsModule) throws -> [LineChange] {
-        let ptr = Int(UInt32(bitPattern: try module.liveChangesPtr()))
-        guard ptr <= module.mem.count - 4 else { throw WasmTrap.trap }
-        let count = Int(readU32LE(module.mem, ptr))
-        guard count <= (module.mem.count - ptr - 4) / 16 else { throw WasmTrap.trap }
+        let ptr = Int(try module.liveChangesPtr())
+        guard let count = try Int(exactly: module.read(at: ptr, count: 4).lexerWord(at: 0)),
+              count <= (module.memorySize - ptr - 4) / 16 else { throw WasmTrap.trap }
+        let bytes = try module.read(at: ptr + 4, count: count * 16)
         var changes: [LineChange] = []
         changes.reserveCapacity(count)
         for i in 0..<count {
-            let base = ptr + 4 + i * 16
-            func word(_ offset: Int) -> Int { Int(readU32LE(module.mem, base + offset)) }
+            let base = i * 16
+            func word(_ offset: Int) -> Int { Int(clamping: bytes.lexerWord(at: base + offset)) }
             let a = word(0), b = word(4), c = word(8), d = word(12)
             guard a <= b, c <= d else { throw WasmTrap.trap }
             changes.append(.init(oldLines: a..<b, newLines: c..<d))

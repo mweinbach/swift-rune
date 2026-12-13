@@ -21,18 +21,32 @@ public struct Highlighter: Sendable {
     /// Highlights `source` using the lexer for `language`.
     /// Returns ordered, non-overlapping UTF-8 byte-range spans. Empty for `.plain` or empty input.
     public func highlight(_ source: String, language: Language) -> [HighlightSpan] {
-        guard language != .plain, !source.isEmpty else {
-            return []
-        }
-        if language == .auto { return AutoScanner.highlight(source) }
+        highlightChecked(source, language: language).tokens
+    }
+
+    /// A browser may use the universal scanner while a dedicated lexer is
+    /// loading or working. Keep provisional tokens out of settled caches.
+    /// The native implementation always returns a final answer.
+    public func highlightChecked(
+        _ source: String, language: Language
+    ) -> (tokens: [HighlightSpan], provisional: Bool) {
+        guard language != .plain, !source.isEmpty else { return ([], false) }
+        if language == .auto { return (AutoScanner.highlight(source), false) }
         if language == .msl {
             var scanner = LexerScanner(source)
             if let spec = LanguageGrammarSpecs.spec(for: .msl) {
                 LanguageGrammarSpecs.lex(&scanner, spec: spec, language: .msl)
             }
-            return scanner.spans
+            return (scanner.spans, false)
         }
-        return pool.highlight(source, language: language)
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        switch browserHighlights(language, source) {
+        case .settled(let tokens): return (tokens, false)
+        case .pending: return (AutoScanner.highlight(source), true)
+        case .synchronous: break
+        }
+        #endif
+        return (pool.highlight(source, language: language), false)
     }
 }
 
@@ -107,7 +121,7 @@ public struct HighlightStream: Sendable {
 
     internal var wasmMemoryByteCount: Int? {
         #if os(WASI) && RUNE_BROWSER_ASSETS
-        browser?.wasm?.mem.count
+        browser?.wasm?.memorySize
         #else
         storage?.wasm.mem.count
         #endif
@@ -179,7 +193,7 @@ public struct HighlightStream: Sendable {
     // Use the document scanner to replace just the uncommitted tail. This
     // does not require cloning a browser instance's unexported globals.
     private mutating func lexBrowser(_ source: String) -> StreamRuns {
-        let latest = webReadyGeneration()
+        let latest = webModuleGeneration()
         var reset = browser == nil || latest != browserGeneration || !continues(source)
         if !reset, let length = browser?.byteLen {
             let base = settledBytes
@@ -349,6 +363,7 @@ public struct HighlightStream: Sendable {
     }
 }
 
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 /// Gives back the memory past `wasmKeepPages` a large source grew. Above `wasmInputOffset` the
 /// memory holds only one call's source and records, which the next call writes before it reads,
 /// so the lexers' state (their globals and the first page) carries over.
@@ -362,11 +377,13 @@ private func trimWasm(_ wasm: WasmHighlightsModule) {
     }
 }
 
+#endif
+
 private final class WasmPool: @unchecked Sendable {
     private let lock = NSLock()
     private var wasm: WasmHighlightsModule?
 
-    var heapBytes: Int { lock.withLock { wasm?.mem.capacity ?? 0 } }
+    var heapBytes: Int { lock.withLock { wasm?.memoryCapacity ?? 0 } }
     func shrinkIdle() { lock.withLock { wasm = nil } }
 
     func highlight(_ source: String, language: Language) -> [HighlightSpan] {
@@ -380,9 +397,9 @@ private final class WasmPool: @unchecked Sendable {
         wasm = nil
         do {
             let records = try wasmRecords(module, language: language, source: source, stream: nil)
-            if module.mem.capacity <= wasmKeepPages * wasmPageSize {
-                wasm = module
-            }
+            #if !os(WASI) || !RUNE_BROWSER_ASSETS
+            if module.memoryCapacity <= wasmKeepPages * wasmPageSize { wasm = module }
+            #endif
             var out: [HighlightSpan] = []
             pushSpans(into: &out, source: source, records: records, offset: 0)
             return out
@@ -439,23 +456,19 @@ internal func wasmRecords(
     let len = copy.utf8.count
     guard let ulen = UInt32(exactly: len), len <= Int.max - wasmSlack - wasmPageSize else { try trap() }
     let pagesNeeded = 1 + (len + wasmSlack + wasmPageSize - 1) / wasmPageSize
-    let extra = pagesNeeded - wasm.mem.count / wasmPageSize
+    let extra = pagesNeeded - wasm.memorySize / wasmPageSize
     if extra > 0, wasm.grow(Int32(extra)) < 0 { try trap() }
-    copy.withUTF8 { srcBuf in
-        wasm.mem.withUnsafeMutableBytes { dstRaw in
-            guard let dstBase = dstRaw.baseAddress else { return }
-            if let srcBase = srcBuf.baseAddress, srcBuf.count > 0 {
-                dstBase.advanced(by: wasmInputOffset).copyMemory(from: srcBase, byteCount: srcBuf.count)
-            }
-            dstBase.storeBytes(of: 0 as UInt8, toByteOffset: wasmInputOffset + len, as: UInt8.self)
+    try wasm.write(at: wasmInputOffset, count: len + 1) { buffer in
+        copy.withUTF8 { bytes in
+            buffer.copyMemory(from: UnsafeRawBufferPointer(bytes))
         }
+        buffer[len] = 0
     }
-    wasm.mem[0] = language.rawValue
-    wasm.mem[1] = wasmRecordsMode
-    wasm.mem[2] = UInt8(truncatingIfNeeded: ulen)
-    wasm.mem[3] = UInt8(truncatingIfNeeded: ulen >> 8)
-    wasm.mem[4] = UInt8(truncatingIfNeeded: ulen >> 16)
-    wasm.mem[5] = UInt8(truncatingIfNeeded: ulen >> 24)
+    try wasm.write(at: 0, count: 6) { buffer in
+        buffer[0] = language.rawValue
+        buffer[1] = wasmRecordsMode
+        buffer.storeBytes(of: ulen.littleEndian, toByteOffset: 2, as: UInt32.self)
+    }
 
     switch stream {
     case nil:
@@ -464,12 +477,11 @@ internal func wasmRecords(
         try wasm.highlightStream(first ? 1 : 0)
     }
 
-    guard let at = Int(exactly: readU32LE(wasm.mem, 6)),
-          let byteLen = Int(exactly: readU32LE(wasm.mem, 10)),
-          byteLen <= wasm.mem.count, at <= wasm.mem.count - byteLen else { try trap() }
-    // The lexer has already written these records in little-endian order.
-    // Share the storage until the spans have been decoded.
-    return wasm.mem[at..<(at + byteLen)]
+    let descriptor = try wasm.read(at: 6, count: 8)
+    guard let at = Int(exactly: descriptor.lexerWord(at: 0)),
+          let byteLen = Int(exactly: descriptor.lexerWord(at: 4)),
+          byteLen.isMultiple(of: 8) else { try trap() }
+    return try wasm.read(at: at, count: byteLen)
 }
 
 internal struct Utf16Cursor {
@@ -499,7 +511,7 @@ internal struct Utf16Cursor {
     }
 }
 
-private func pushSpans(
+internal func pushSpans(
     into out: inout [HighlightSpan],
     source: String,
     records: ArraySlice<UInt8>,

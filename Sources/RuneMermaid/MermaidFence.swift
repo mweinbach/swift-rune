@@ -35,6 +35,9 @@ public func tryRenderStreamingFence<State>(
 
 /// Discard the open fence's last successful drawing on close, end or unmount.
 public func forgetFence(_ fence: FenceId) {
+    #if os(WASI) && RUNE_BROWSER_ASSETS
+    MermaidBrowser.forget(fence)
+    #endif
     MermaidScenes.fencesSlot().withValue { $0.forget(fence) }
 }
 
@@ -55,6 +58,7 @@ extension MermaidScenes {
     struct Fences {
         struct Slot {
             let id: FenceId
+            var settled = false
             var key: Lookup
             var built: Built
             var held: Bool
@@ -82,7 +86,7 @@ extension MermaidScenes {
                 if slots[index].key.sameButSource(key) {
                     slots[index].used = clock
                     slots[index].commit = commit
-                    return slots[index]
+                    return slots[index].settled ? slots[index] : nil
                 }
                 slots.remove(at: index)
             }
@@ -103,7 +107,7 @@ extension MermaidScenes {
                 + sceneBytes + (built.memory?.heapBytes() ?? 0)
             let settledKey = Lookup(src: key.src, style: key.style, hover: key.hover, growing: true,
                                     hash: 0, fontEpoch: postEpoch, webGeneration: key.webGeneration)
-            slots[i] = Slot(id: id, key: settledKey, built: built, held: held, goodSource: good,
+            slots[i] = Slot(id: id, settled: true, key: settledKey, built: built, held: held, goodSource: good,
                             bytes: bytes, used: slots[i].used, commit: slots[i].commit)
             syncGauge()
         }
@@ -150,6 +154,18 @@ extension MermaidScenes {
             return (previous.built.result, previous.held)
         }
 
+        #if os(WASI) && RUNE_BROWSER_ASSETS
+        if MermaidBrowser.usesPackets {
+            let growing = previous?.goodSource.map { extendsLines(src, previous: $0) } ?? false
+            let built = MermaidBrowser.scene(src, style: style, hover: hover, previous: .some(nil),
+                                             fence: id, reset: !growing)
+            if case .failure(.moduleUnavailable) = built.result {
+                if growing, let previous, previous.built.shared != nil { return (previous.built.result, true) }
+                return (built.result, false)
+            }
+            return settleFence(id, key: key, previous: previous, result: built)
+        }
+        #endif
         var built: Built
         if let previous, extendsLines(src, previous: previous.key.src) {
             let pre = Lookup(src: src, style: style, hover: hover, growing: true)
@@ -158,6 +174,15 @@ extension MermaidScenes {
         } else {
             built = growingBuilt(src, theme: style, hover: hover)
         }
+        return settleFence(id, key: key, previous: previous, result: built)
+    }
+
+    private static func settleFence(
+        _ id: FenceId, key: Lookup, previous: Fences.Slot?, result: Built
+    ) -> (result: Result<Shared, MermaidError>, held: Bool) {
+        if case .failure(.moduleUnavailable) = result.result { return (result.result, false) }
+        let src = key.src, slot = fencesSlot()
+        var built = result
         var held = false
         var good: String? = src
         if case .failure(let error) = built.result {
@@ -172,7 +197,7 @@ extension MermaidScenes {
             }
         }
         if let epoch = settledEpoch(key.fontEpoch, TextMeasure.currentFontEpoch),
-           key.webGeneration == webReadyGeneration() {
+           key.webGeneration == webModuleGeneration() {
             slot.withValue { $0.store(id, key: key, postEpoch: epoch, built: built, held: held, good: good) }
         }
         return (built.result, held)

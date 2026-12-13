@@ -158,7 +158,8 @@ enum LayeredDrawer {
         clusters: [ClusterSpec],
         spacing: LayeredLayout.Spacing,
         paint: MermaidTheme,
-        hover: (MermaidHover, Color)?
+        hover: (MermaidHover, Color)?,
+        rectRadius: Float = FlowchartGeometry.default.rectRadius
     ) -> Canvas? {
         let edgeFont = MermaidChart.small(paint)
         let titleFont = MermaidChart.bold(edgeFont)
@@ -177,7 +178,8 @@ enum LayeredDrawer {
             titleFont: titleFont,
             spacing: spacing,
             paint: paint,
-            hover: hover
+            hover: hover,
+            rectRadius: rectRadius
         ) else { return nil }
 
         let stay = SteadyLayout.turned()
@@ -195,7 +197,8 @@ enum LayeredDrawer {
                 titleFont: titleFont,
                 spacing: spacing,
                 paint: paint,
-                hover: hover
+                hover: hover,
+                rectRadius: rectRadius
             ), stay || down.width < canvas.width {
                 canvas = down
                 canvas.turned = true
@@ -217,7 +220,8 @@ enum LayeredDrawer {
         titleFont: TextStyle,
         spacing: LayeredLayout.Spacing,
         paint: MermaidTheme,
-        hover: (MermaidHover, Color)?
+        hover: (MermaidHover, Color)?,
+        rectRadius: Float = FlowchartGeometry.default.rectRadius
     ) -> Canvas? {
         let across = dir == .right || dir == .left
         func ax(_ s: Vec2) -> Vec2 { across ? Vec2(s.y, s.x) : s }
@@ -298,7 +302,7 @@ enum LayeredDrawer {
         let boxes = labels.map { $0.map { ax(ConnectorRenderer.labelBox($0)) } }
         let onCluster = edges.map(\.onCluster)
         let homes = nodes.map { $0.cluster.map { allChains[$0] } ?? [] }
-        let ctx = RouteCtx(placed: placed, sizes: sizes, shapes: nodes.map(\.shape), labels: boxes, across: across, ends: ends)
+        let ctx = RouteCtx(placed: placed, sizes: sizes, shapes: nodes.map(\.shape), labels: boxes, across: across, ends: ends, rectRadius: rectRadius)
             .withTitles(titleBoxes)
             .withClusterEnds(onCluster)
             .withHomes(homes, chains: allChains)
@@ -315,9 +319,9 @@ enum LayeredDrawer {
         ConnectorRenderer.drawEdges(into: &c, ctx: ctx, edges: edges, labels: labels, backs: backs, titles: titleBoxes, flip: flip, font: edgeFont, paint: paint)
 
         for (i, n) in nodes.enumerated() {
-            c.region(i, outline: ShapeRenderer.outline(shape: n.shape, center: centers[i], size: n.size))
+            c.region(i, outline: ShapeRenderer.outline(shape: n.shape, center: centers[i], size: n.size, rectRadius: rectRadius))
             c.part(.index(.node, i))
-            drawNode(into: &c, node: n, center: centers[i], paint: paint)
+            drawNode(into: &c, node: n, center: centers[i], paint: paint, rectRadius: rectRadius)
         }
         c.part(nil)
         return c
@@ -368,7 +372,7 @@ enum LayeredDrawer {
         return lo
     }
 
-    private static func drawNode(into c: inout Canvas, node: DrawNode, center ctr: Vec2, paint: MermaidTheme) {
+    private static func drawNode(into c: inout Canvas, node: DrawNode, center ctr: Vec2, paint: MermaidTheme, rectRadius: Float) {
         switch node {
         case .start:
             c.fill(CanvasMath.ellipse(center: ctr, rx: 8.0, ry: 8.0), color: paint.line)
@@ -381,7 +385,7 @@ enum LayeredDrawer {
         case let .shape(shape, label, size, _, style):
             let resolved = style.resolve(against: paint)
             let start = c.ops.count
-            ShapeRenderer.draw(into: &c, shape: shape, label: label, center: ctr, size: size, colors: resolved, paint: paint)
+            ShapeRenderer.draw(into: &c, shape: shape, label: label, center: ctr, size: size, colors: resolved, paint: paint, rectRadius: rectRadius)
             if let w = style.width {
                 for i in start..<c.ops.count {
                     if case let .stroke(pts, closed, width, cap, col) = c.ops[i] {

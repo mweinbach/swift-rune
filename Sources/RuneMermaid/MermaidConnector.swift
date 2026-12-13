@@ -112,7 +112,11 @@ enum ConnectorRenderer {
                 }
             } else {
                 let s = labels[i].map { labelBox($0).x } ?? 0.0
-                let at = selfLoop(into: &c, edge: e, center: ctx.screen(ctx.placed.centers[e.from]), size: ctx.sizes[e.from], paint: paint)
+                let center = ctx.screen(ctx.placed.centers[e.from])
+                let size = ctx.sizes[e.from]
+                let anchors = Vec2(ctx.rightOutlineX(e.from, at: center.y - size.y / 4),
+                                   ctx.rightOutlineX(e.from, at: center.y + size.y / 4))
+                let at = selfLoop(into: &c, edge: e, center: center, size: size, anchorX: anchors, paint: paint)
                 if let m = labels[i] {
                     let b = labelBox(m)
                     litLabel = (c.labels.count, (at.x, at.y - b.y * 0.5, at.x + b.x, at.y + b.y * 0.5), back)
@@ -272,11 +276,12 @@ enum ConnectorRenderer {
         edge e: LayeredEdge,
         center ctr: Vec2,
         size: Vec2,
+        anchorX: Vec2,
         paint: MermaidTheme
     ) -> Vec2 {
         let x = ctr.x + size.x * 0.5
-        let a = Vec2(x, ctr.y - size.y * 0.25)
-        let b = Vec2(x, ctr.y + size.y * 0.25)
+        let a = Vec2(anchorX.x, ctr.y - size.y * 0.25)
+        let b = Vec2(anchorX.y, ctr.y + size.y * 0.25)
         var path = [a, Vec2(x + 18.0, a.y - 4.0), Vec2(x + 26.0, ctr.y), Vec2(x + 18.0, b.y + 4.0), b]
         let n = path.count
         let dirEnd = CanvasMath.unit(path[n - 2], path[n - 1])

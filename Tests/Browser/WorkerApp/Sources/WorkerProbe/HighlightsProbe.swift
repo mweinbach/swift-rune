@@ -17,7 +17,8 @@ public func runeLexerProbe(_ operation: Int32) -> Int32 {
         return 1
     case 1:
         let fallback = lex.highlight(highlightedRust, language: .auto)
-        guard lex.highlight(highlightedRust, language: .rust) == fallback else { return -2 }
+        let first = lex.highlightChecked(highlightedRust, language: .rust)
+        guard first.provisional, first.tokens == fallback else { return -2 }
         var session = HighlightSession(.rust, highlightedRust)
         session.flush()
         guard session.stamp.lexerDigest.hasSuffix(":auto-fallback"),
@@ -26,7 +27,26 @@ public func runeLexerProbe(_ operation: Int32) -> Int32 {
         return 2
     case 2:
         guard webReadyGeneration() > 0 else { return 0 }
-        guard webReadyGeneration() == 1, lexerWakes == 1, var session = pendingGuest else { return -4 }
+        guard webReadyGeneration() == UInt64(lexerWakes), var session = pendingGuest else { return -4 }
+        let examples = [
+            highlightedRust,
+            "/* note */\nfn other() { let α = \"🎉\"; }\n",
+            "// note */\nfn other() { let α = \"🎉\"; }\n",
+            "/* text\nopen",
+            "/* text\nmore */\nfn",
+        ]
+        // Submit each distinct input, then read the same inputs again to
+        // distinguish a pending response from a completed cache hit.
+        var pending = false
+        for input in examples {
+            let checked = lex.highlightChecked(input, language: .rust)
+            if checked.provisional {
+                guard checked.tokens == lex.highlight(input, language: .auto) else { return -13 }
+                pending = true
+            }
+        }
+        if pending { return 0 }
+        guard lex.heapBytes == 0 else { return -14 }
         session.flush()
         guard session.phase == .ready, session.stamp.lexerDigest == HighlightSession.lexerDigest,
               session.revision == 1 else { return -5 }
@@ -53,6 +73,7 @@ public func runeLexerProbe(_ operation: Int32) -> Int32 {
             pendingGuest = nil
             return 3
         } catch { return -11 }
+    case 6: return Int32(clamping: lexerWakes)
     default: return -12
     }
 }

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import {
     createRuneMermaidImports, disposeRuneMermaid, validateMermaidHeader, validateMermaidModule,
 } from '../../Sources/Rune/Resources/Web/rune-web-mermaid.mjs';
+import { encodeWireFrame, decodeWireFrame } from '../../Sources/Rune/Resources/Web/rune-web-wasm-worker.mjs';
 import { fetchRuneGuest } from '../../Sources/Rune/Resources/Web/rune-web-guest.mjs';
 
 const binary = await readFile(new URL('../../scripts/mermaid/mermaid.wasm', import.meta.url));
@@ -45,7 +46,7 @@ function fixture(load) {
     };
     const {mermaid} = createRuneMermaidImports(() => memory, () => api, load);
     function invoke(operation, argument, source, options = []) {
-        const text = encoder.encode(source);
+        const text = typeof source === 'string' ? encoder.encode(source) : source;
         data().set(text, 0);
         data().set(options, text.length);
         return mermaid(operation, argument, 0, text.length, text.length, options.length, 0, 0);
@@ -79,9 +80,11 @@ function style() {
 
 test('pinned Mermaid guest declares only the expected imports and exports', async () => {
     assert.equal(createHash('sha256').update(binary).digest('hex'),
-        '4815751724bdecfe5f02f04048b92262900a661556e6a7d4deeeca62cf8173ef');
+        'cd834016df13f3ecd182887b3c379dc873075dd6490a37e0e7f4af7095842f94');
     assert.ok(validateMermaidHeader(binary));
     assert.ok(validateMermaidModule(module));
+    assert.deepEqual(WebAssembly.Module.imports(module), []);
+    assert.ok(WebAssembly.Module.exports(module).some(e => e.name === 'handle_request'));
     const empty = binary.subarray(0, 8);
     assert.ok(validateMermaidHeader(empty));
     assert.ok(!validateMermaidModule(await WebAssembly.compile(empty)));
@@ -133,6 +136,68 @@ test('obsolete and disposed WebAssembly loads never notify the reactor', async (
     assert.equal(host.invoke(2, 400n, 'flowchart TD\nA --> B'), -1);
 });
 
+// Encode independent Rust-style requests and echo the exact measurement
+// keys. This exercises both sides of a real layout, including memory growth.
+function word(value) {
+    const bytes = new Uint8Array(4);
+    new DataView(bytes.buffer).setUint32(0, value, true);
+    return bytes;
+}
+
+function scalar(value) {
+    const bytes = new Uint8Array(4);
+    new DataView(bytes.buffer).setFloat32(0, value, true);
+    return bytes;
+}
+
+function measurements(body, seen) {
+    const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+    const count = view.getUint32(1, true);
+    assert.ok(count > 0 && count <= 512);
+    const answers = [word(count)];
+    let offset = 5;
+    for (let i = 0; i < count; ++i) {
+        const start = offset;
+        const role = body[offset++], flags = body[offset++];
+        assert.ok(role <= 3 && flags <= 3);
+        assert.ok(view.getFloat32(offset, true) > 0);
+        offset += 20 + (flags & 2 ? 4 : 0);
+        const length = view.getUint32(offset, true);
+        offset += 4;
+        seen.push([role, decoder.decode(body.subarray(offset, offset + length))]);
+        offset += length;
+        offset += 2 + 12 * view.getUint16(offset, true);
+        answers.push(body.subarray(start, offset));
+        if (role === 3) answers.push(word(1), word(0), word(length), scalar(14));
+        else answers.push(scalar(length * 7), scalar(18), Uint8Array.of(0));
+    }
+    assert.equal(offset, body.length);
+    return answers;
+}
+
+function render(host, source, svg, flag) {
+    const text = encoder.encode(source), options = style();
+    let answers = [];
+    for (let round = 0; round < 8; ++round) {
+        const op = (svg ? 3 : 1) + Number(answers.length > 0);
+        const payload = Buffer.concat([Uint8Array.of(op), word(flag), new Uint8Array(16),
+            new Uint8Array(svg ? 0 : 1), word(text.length), text, word(options.length), options, ...answers]);
+        const request = encodeWireFrame(1, round + 1, payload);
+        const response = host.receive(host.invoke(9, BigInt(round + 1), request));
+        const reply = decodeWireFrame(response, 2 << 20);
+        assert.ok(reply.ok);
+        assert.equal(reply.kind, 2);
+        assert.equal(reply.requestId, round + 1);
+        if (reply.payload[0] === 2) {
+            answers = measurements(reply.payload, host.measurements);
+            continue;
+        }
+        assert.equal(reply.payload[0], svg ? 3 : 1);
+        return reply.payload.slice(1);
+    }
+    assert.fail('Mermaid did not settle after 8 measurement rounds');
+}
+
 test('real guest returns diagrams, steady state and SVG using reactor text measurements', async () => {
     const host = fixture(async () => module);
     const source = 'flowchart TD\nA[Start] -->|ok| B[Finish]';
@@ -143,17 +208,22 @@ test('real guest returns diagrams, steady state and SVG using reactor text measu
     assert.equal(host.invoke(2, 400n, source), 1);
     assert.equal(host.invoke(2, 1n, source), 0);
     assert.equal(host.invoke(2, 400n, 'kanban\nA'), 0);
-    const scene = host.receive(host.invoke(3, 0n, source, style()));
+    assert.equal(host.invoke(8, 0n, ''), 1);
+    const invalid = encodeWireFrame(1, 6, Uint8Array.of(7));
+    assert.equal(host.invoke(9, 7n, invalid), -1);
+    invalid[6] = 1;
+    assert.equal(host.invoke(9, 6n, invalid), -1);
+    const scene = render(host, source, false, 0);
     assert.deepEqual([...scene.subarray(0, 7)], [77, 68, 48, 49, 2, 0, 1]);
     assert.ok(decoder.decode(scene).includes('Finish'));
-    const growing = host.receive(host.invoke(3, 1n, source, style()));
+    const growing = render(host, source, false, 1);
     assert.equal(growing[5], 1);
-    const svg = host.receive(host.invoke(4, 1n, source, style()));
+    const svg = render(host, source, true, 1);
     assert.deepEqual([...svg.subarray(0, 6)], [77, 68, 48, 49, 3, 1]);
     assert.equal(new DataView(svg.buffer).getUint32(6, true), svg.length - 10);
     assert.ok(decoder.decode(svg.subarray(10)).includes('<svg'));
-    assert.ok(host.measurements.some(([kind, text]) => kind === 0 && text === 'Start'));
-    assert.ok(host.measurements.some(([kind, text]) => kind === 1 && text === 'Finish'));
+    assert.ok(host.measurements.some(([kind, text]) => kind === 2 && text === 'Start'));
+    assert.ok(host.measurements.some(([kind, text]) => kind === 3 && text === 'Finish'));
     assert.equal(host.mermaid(3, 0n, -1, 100, 0, 0, 0, 0), -1);
     assert.equal(host.invoke(2, 400n, source), 1);
     assert.equal(host.invoke(1, 0n, ''), 0);

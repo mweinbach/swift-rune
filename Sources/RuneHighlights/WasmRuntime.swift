@@ -68,7 +68,26 @@ func rotl64(_ x: Int64, _ n: Int64) -> Int64 {
     return Int64(bitPattern: (u &<< k) | (u &>> ((64 &- k) & 63)))
 }
 
+// Live sessions and one-shot lexing exchange only the ranges they need.
+// A native read borrows a slice until the next write. A browser read copies
+// that range from the isolated guest without retaining a shadow heap.
+#if !os(WASI) || !RUNE_BROWSER_ASSETS
 extension WasmHighlightsModule {
+    var memorySize: Int { mem.count }
+    var memoryCapacity: Int { mem.capacity }
+
+    func read(at start: Int, count: Int) throws -> ArraySlice<UInt8> {
+        guard start >= 0, count >= 0, start <= mem.count - count else { throw WasmTrap.trap }
+        return mem[start..<(start + count)]
+    }
+
+    func write(at start: Int, count: Int, _ populate: (UnsafeMutableRawBufferPointer) -> Void) throws {
+        guard start >= 0, count >= 0, start <= mem.count - count else { throw WasmTrap.trap }
+        mem.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            populate(.init(rebasing: bytes[start..<(start + count)]))
+        }
+    }
+
     @inline(__always)
     private func addr(_ a: Int32, _ off: UInt64, _ width: Int) throws -> Int {
         guard let base = Int(exactly: UInt32(bitPattern: a)),
@@ -216,6 +235,15 @@ extension WasmHighlightsModule {
             UnsafeMutableRawBufferPointer(start: base.advanced(by: d), count: count)
                 .initializeMemory(as: UInt8.self, repeating: byte)
         }
+    }
+}
+
+#endif
+
+extension ArraySlice where Element == UInt8 {
+    @inline(__always)
+    func lexerWord(at offset: Int) -> UInt32 {
+        withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
     }
 }
 

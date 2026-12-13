@@ -430,7 +430,7 @@ function canvasDirection(text) {
     return 'ltr';
 }
 
-export function createRuneTextImports(getMemory, doc = globalThis.document, spellDictionaries = [], woff2Descriptor, bundled = false, storageComplete, notificationEvent, highlightsReady, mermaidExports) {
+export function createRuneTextImports(getMemory, doc = globalThis.document, spellDictionaries = [], woff2Descriptor, bundled = false, storageComplete, notificationEvent, highlightsReady, reactorExports) {
     const runs = new Map();
     const aliases = new Map();
     const familyStacks = [new Map(), new Map()];
@@ -1240,8 +1240,8 @@ export function createRuneTextImports(getMemory, doc = globalThis.document, spel
         ...createRuneStorageImports(getMemory, storageComplete, doc?.defaultView ?? globalThis),
         ...createRuneNotificationImports(getMemory, doc, notificationEvent),
         ...createRuneIntlImports(getMemory),
-        ...createRuneHighlightImports(getMemory, highlightsReady),
-        ...createRuneMermaidImports(getMemory, mermaidExports),
+        ...createRuneHighlightImports(getMemory, highlightsReady, reactorExports),
+        ...createRuneMermaidImports(getMemory, reactorExports),
         ...createRuneMathCanvasImports(getMemory, doc),
         ...createRuneColorIconImports(getMemory, doc),
         wake(delay) { wakeRuneBrowser(getMemory(), delay); },

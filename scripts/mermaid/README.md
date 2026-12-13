@@ -1,9 +1,9 @@
 # Browser Mermaid renderer
 
 The optional browser guest runs the Mermaid parser, layout and SVG compiler
-from [Anomaly Rune](https://github.com/anomalyco/rune/tree/b6db6aed5a00ec9dd75e065baaad68731487102e/tools/mermaid-wasm).
+from [Anomaly Rune](https://github.com/anomalyco/rune/tree/f2e1580ed65a896b214b4c039e051a341de573f1/tools/mermaid-wasm).
 The guest and its Rune shim are distributed under the [MIT license](LICENSE).
-Its SHA-256 digest is 4815751724bdecfe5f02f04048b92262900a661556e6a7d4deeeca62cf8173ef.
+Its SHA-256 digest is cd834016df13f3ecd182887b3c379dc873075dd6490a37e0e7f4af7095842f94.
 
 Regenerate or verify it from a local clone that contains the pinned revision.
 Both commands use Rust 1.99.1 and the wasm32-unknown-unknown target, with a

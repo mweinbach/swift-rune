@@ -7,15 +7,23 @@ extension MermaidWire {
     /// Count limits are cumulative across ordinary and hover shapes.
     final class Reader {
         private let bytes: [UInt8]
-        private var cursor = 5
+        private(set) var cursor = 5
         private var totalOperations = 0
         private var totalPoints = 0
         private var totalCommands = 0
 
+        init(payload: [UInt8], limit: Int) throws {
+            guard payload.count <= limit else { throw Failure.limitExceeded }
+            bytes = payload
+            cursor = 0
+        }
+
         init(_ bytes: [UInt8], kind: Kind) throws {
             guard bytes.count <= kind.limit else { throw Failure.limitExceeded }
             guard bytes.count >= 5 else { throw Failure.truncated }
-            guard bytes.starts(with: magic) else { throw Failure.badMagic }
+            guard bytes.starts(with: magic) || (kind == .style && bytes.starts(with: geometryMagic)) else {
+                throw Failure.badMagic
+            }
             guard bytes[4] == kind.rawValue else { throw Failure.badKind }
             self.bytes = bytes
         }
@@ -38,7 +46,7 @@ extension MermaidWire {
             }
         }
 
-        private func word() throws -> UInt32 {
+        func word() throws -> UInt32 {
             guard cursor <= bytes.count - 4 else { throw Failure.truncated }
             defer { cursor += 4 }
             return bytes.withUnsafeBytes { buffer in
@@ -357,13 +365,22 @@ extension MermaidWire {
         guard width >= 0 else { throw Failure.negativeDimension }
         let scale = try reader.float()
         let items = try reader.count()
-        let style = try MermaidTheme(
+        var style = try MermaidTheme(
             text: colors[0], muted: colors[1], surface: colors[2], surfaceBorder: colors[3], nodeFill: colors[4],
             nodeBorder: colors[5], line: colors[6], clusterFill: colors[7], noteFill: colors[8], noteBorder: colors[9],
             font: font, maxWidth: width, minScale: scale, maxItems: items
         ).analyticFills(reader.flag()).pathBudget(reader.budget())
         let hover = try reader.flag() ? (reader.mode(), reader.color()) : nil
         let previous = try reader.flag() ? reader.steady() : nil
+        if bytes.starts(with: geometryMagic) {
+            let geometry = try FlowchartGeometry()
+                .rectMinSize(Vec2(reader.dimension(), reader.dimension()))
+                .rectPadding(Vec2(reader.dimension(), reader.dimension()))
+                .rectRadius(reader.dimension())
+                .nodeSpacing(reader.dimension())
+                .rankSpacing(reader.dimension())
+            style = style.flowchartGeometry(geometry)
+        }
         try reader.finish()
         return .init(style: style, hover: hover, previous: previous)
     }

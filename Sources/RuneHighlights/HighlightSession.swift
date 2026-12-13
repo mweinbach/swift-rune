@@ -54,7 +54,7 @@ public struct HighlightSession: Sendable {
     }
 
     public var memoryBytes: Int {
-        if let wasm { return wasm.mem.capacity }
+        if let wasm { return wasm.memoryCapacity }
         return frozen?.memoryBytes ?? auto?.memoryBytes ?? plain?.memoryBytes ?? 0
     }
 
@@ -92,7 +92,7 @@ public struct HighlightSession: Sendable {
         }
         guard let len = Int32(exactly: length) else { phase = .faulted; return }
         #if os(WASI) && RUNE_BROWSER_ASSETS
-        webGenerationChecked = webReadyGeneration()
+        webGenerationChecked = webModuleGeneration()
         guard let module = WasmHighlightsModule() else {
             installAuto(source)
             return
@@ -102,9 +102,10 @@ public struct HighlightSession: Sendable {
         #endif
         do {
             let ptr = try module.liveStage(len)
-            let offset = Int(UInt32(bitPattern: ptr))
-            guard offset <= module.mem.count - length else { throw WasmTrap.trap }
-            module.mem.replaceSubrange(offset..<(offset + length), with: source.utf8)
+            try module.write(at: Int(ptr), count: length) { raw in
+                var text = source
+                text.withUTF8 { raw.copyMemory(from: UnsafeRawBufferPointer($0)) }
+            }
             try module.liveInitDoc(ptr, len, Int32(language.rawValue))
             wasm = module
             byteLen = length
@@ -162,7 +163,7 @@ public struct HighlightSession: Sendable {
     @discardableResult
     public mutating func updateWebLexer() -> Bool {
         #if os(WASI) && RUNE_BROWSER_ASSETS
-        let latest = webReadyGeneration()
+        let latest = webModuleGeneration()
         if auto != nil, language != .auto, latest != 0, latest != webGenerationChecked {
             webGenerationChecked = latest
             var fresh = Self(language, text, config: config)
@@ -219,14 +220,14 @@ public struct HighlightSession: Sendable {
         } else {
             phase = .ready
             if floorCapacity == nil || byteLen > floorBytes {
-                floorCapacity = module.mem.capacity
+                floorCapacity = module.memoryCapacity
                 floorBytes = byteLen
             }
         }
     }
 
     private func shouldCompact(allowChurn: Bool) -> Bool {
-        guard let cap = wasm?.mem.capacity else { return false }
+        guard let cap = wasm?.memoryCapacity else { return false }
         let minimum = 2 * 1024 * 1024
         guard cap > minimum else { return false }
         // The estimate includes live scanner descriptors, text, and slack.
@@ -272,9 +273,9 @@ public struct HighlightSession: Sendable {
 
     @discardableResult
     public mutating func compact() -> Bool {
-        guard let cap = wasm?.mem.capacity else { return false }
+        guard let cap = wasm?.memoryCapacity else { return false }
         var replacement = Self(language, text, config: config)
-        guard let candidate = replacement.wasm, candidate.mem.capacity < cap else { return false }
+        guard let candidate = replacement.wasm, candidate.memoryCapacity < cap else { return false }
         replacement.revision = revision
         replacement.bumpRevision()
         self = replacement
