@@ -843,6 +843,7 @@ public struct AppWindowSpec<State> {
     // window. An independently constructed spec still owns its own handle.
     internal var pendingOpenIdentity = PendingWindowIdentity()
     internal var browserConfig = WebAppConfig()
+    internal var webRedrawKey: ((State) -> Int)?
     internal var browserHasOverlays = false
     internal var browserHasPlayground = false
     public var key: String
@@ -1073,6 +1074,7 @@ public struct AppWindowSpec<State> {
         self.externalGpu = app.externalGpuValue
         #endif
         self.browserConfig = app.webAppConfig
+        self.webRedrawKey = app.webRedrawKey
         self.browserHasOverlays = app.hasAttachedOverlays
         self.browserHasPlayground = app.playgroundHost != nil
         self.windowless = app.isWindowless
@@ -1733,6 +1735,7 @@ public struct AnyWindowSpec {
 /// Preserves full compatibility with `AppSpec<State>` while exposing `AppHandle`, lifecycle hooks,
 /// `poll(t)` / `setup(Waker)`, window options, compositor attachment, and `srgbBlend = true` default.
 public struct App<State> {
+    internal var webRedrawKey: ((State) -> Int)?
     public var title: String
     public var size: Vec2
     public var minSize: Vec2?

@@ -160,6 +160,7 @@ public final class SharedIslandRuntime<State> {
         self.runtime = runtime
         self.state = state
         self.seenVersion = state.version
+        if runtime.webRedraw == nil { runtime.webRedraw = WebRedrawFilter(key: nil) }
         self.shared = shared
         self.defaults = defaults
     }
@@ -203,6 +204,7 @@ public final class SharedIslandRuntime<State> {
             view: island.view
         )
         rt.setWindowKey(island.canvasId)
+        rt.webRedraw = WebRedrawFilter(key: island.webRedrawKey)
         rt.turnHooks = state.turnHooks
         rt.turnScope = state.turnScope
         rt.setTestIdAttribute(defaults.testIdAttribute)
@@ -304,13 +306,11 @@ public final class SharedIslandRuntime<State> {
     public func drainUpdatesAndRequests(at now: Double? = nil) -> (applied: Bool, requests: AppDrainedRequests<State>?) {
         guard let shared else { return (false, nil) }
         runtime.state = state.state
-        var anyChanged = false
-        let drained = shared.applyStateUpdates(to: runtime, at: now ?? runtime.currentTime) { changed in
-            if changed { anyChanged = true }
-        }
+        let before = runtime.webRedraw?.version
+        let drained = shared.applyStateUpdates(to: runtime, at: now ?? runtime.currentTime)
         state.state = runtime.state
         let applied = !drained.orderedUpdates.isEmpty || drained.hotDidDrain
-        if anyChanged {
+        if before != runtime.webRedraw?.version {
             seenVersion = state.bump()
         }
         return (applied, drained)
@@ -324,6 +324,9 @@ public final class SharedIslandRuntime<State> {
         if seenVersion == cur { return false }
         seenVersion = cur
         runtime.state = state.state
+        let unchanged = runtime.webSharedUpdateUnchanged()
+        state.state = runtime.state
+        if unchanged { return false }
         runtime.markNeedsCommit()
         return true
     }

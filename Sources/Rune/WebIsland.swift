@@ -182,6 +182,7 @@ public struct IslandHandle: Sendable, Hashable, CustomDebugStringConvertible {
 /// marks every sibling island sharing `State` dirty and schedules its redraw. Ignored on native
 /// targets.
 public struct WebIsland<State> {
+    internal var webRedrawKey: ((State) -> Int)?
     public let canvasId: String
     public internal(set) var view: Runtime<State>.ViewFn
     /// Fallback logical size `(width, height)` in CSS points when CSS does not size the canvas.
@@ -381,8 +382,8 @@ extension AppHandle {
     /// `<canvas id="…">` while the app is running (or at startup if called before `App.run`)
     /// (`AppHandle::mount_web_island`).
     ///
-    /// Mutating `State` in any island or via `update` marks all sibling islands dirty and
-    /// schedules their redraws. Call `IslandHandle.unmount()` on the returned handle to tear
+    /// Mutating `State` in any island or via `update` schedules the affected sibling
+    /// islands for redraw. Call `IslandHandle.unmount()` on the returned handle to tear
     /// down only that island. Ignored on native.
     @discardableResult
     public func mountWebIsland(_ island: WebIsland<State>) -> IslandHandle {

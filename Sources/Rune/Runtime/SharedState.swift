@@ -451,7 +451,11 @@ internal final class SharedState<State> {
         origin.seen = revision
         for ref in peers {
             guard let peer = ref.peer, peer.id != origin.id else { continue }
-            peer.runtime?.markNeedsCommit()
+            if let runtime = peer.runtime, runtime.webRedraw != nil {
+                if !runtime.syncSharedStateRevision() { continue }
+            } else {
+                peer.runtime?.markNeedsCommit()
+            }
             peer.waker.wake()
         }
     }
@@ -625,6 +629,7 @@ extension Runtime {
             state = value
             peer.applying = false
         }
+        if webSharedUpdateUnchanged() { return false }
         markNeedsCommit()
         return true
     }

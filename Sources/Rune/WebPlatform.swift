@@ -671,7 +671,7 @@ public final class WebAppHost<State> {
             onFrameDrawn: app.onFrameInspectHook,
             reports: FrameReports(app: app)
         )
-        configureIslandOwner(app.sharedHandle.shared)
+        configureIslandOwner(app.sharedHandle.shared, redrawKey: app.webRedrawKey)
         // App.devState (2f975a394): the same hooks the desktop dev-restart handoff uses.
         devState = app.devStateHooks
         devStateTitle = app.title

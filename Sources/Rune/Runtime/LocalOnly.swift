@@ -31,7 +31,14 @@ internal final class SharedMutation<State> {
         self.peer = nil
         if peer.currentMutation === self { peer.currentMutation = previous }
         if sharedRead || (wroteState && changed && !nodeLocal && !staysLocal) {
-            peer.shared.notifyOthers(from: peer)
+            // Window hooks temporarily swap model fields. Wait until the leave
+            // hook publishes the restored value before running sibling selectors.
+            if let runtime = peer.runtime, runtime.webRedraw != nil,
+               runtime.turnHooks != nil, runtime.turnDepth > 0 {
+                runtime.turnNeedsNotification = true
+            } else {
+                peer.shared.notifyOthers(from: peer)
+            }
         }
     }
 }

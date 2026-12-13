@@ -64,6 +64,11 @@ internal struct MemoReadSet: Sendable {
         !immediate.isEmpty || deferred.contains { $0.hasObservations }
     }
 
+    var hasTracked: Bool {
+        immediate.contains { if case .tracked = $0 { true } else { false } }
+            || deferred.contains { group in group.observedRows.values.contains { $0.hasTracked } }
+    }
+
     mutating func record(_ group: DeferredMemoReads) {
         if !deferred.contains(where: { $0 === group }) { deferred.append(group) }
     }
@@ -193,7 +198,7 @@ internal final class DeferredMemoReads: @unchecked Sendable {
 
     static func capture() -> DeferredMemoReads? {
         guard let scope = MemoScope.current, !scope.isVerificationDryRun,
-              !scope.readFrames.isEmpty || scope.virtualRow != nil else { return nil }
+              scope.recordWebRows || !scope.readFrames.isEmpty || scope.virtualRow != nil else { return nil }
         let record = DeferredMemoReads()
         scope.record(deferred: record)
         return record

@@ -1431,6 +1431,7 @@ public final class Runtime<State> {
     /// Whether snapshots of this web runtime include Playwright form controls.
     internal var webAutomation = false
     internal var webModelAccess: WebModelAccess?
+    internal var webRedraw: WebRedrawFilter<State>?
     /// Validated `App.testIdAttribute` name; `nil` means `"data-testid"` (`HostState::test_id_attribute`, 320e59160).
     internal var testIdAttributeOverride: String? = nil
     /// Wayland `DecorationMode::Server` interior resize-band policy and bands (`Titlebar`, 28d905ac6).
@@ -5023,9 +5024,13 @@ public final class Runtime<State> {
                 return measureRuntimePhase(.view) {
                     withKeyboardCues(accessKeys.visible) {
                         TextMeasure.withLentSystem(textSystem) {
-                            let root = buildPlaygroundViewIfAttached(cx: &cx)
-                            retainedRegions.beginExpansion()
-                            return expandRetainedRegions(root, cx: &cx)
+                            func buildRoot() -> El<State> {
+                                let root = buildPlaygroundViewIfAttached(cx: &cx)
+                                retainedRegions.beginExpansion()
+                                return expandRetainedRegions(root, cx: &cx)
+                            }
+                            guard window == nil, let webRedraw else { return buildRoot() }
+                            return webRedraw.record(self, buildRoot)
                         }
                     }
                 }
@@ -21119,7 +21124,17 @@ public final class Runtime<State> {
             } else {
                 survivedMinimize = nil
             }
-            let shouldDirty = changed || tx.isForceCommitRequested
+            // A queued app update can affect a sibling without invalidating this
+            // canvas. Keep the transaction active for timers, focus and redraws.
+            var localChange = changed
+            if ordered, changed, !tx.staysLocal, let webRedraw {
+                webRedraw.version &+= 1
+                if webRedraw.unchanged(self) {
+                    localChange = false
+                    sharedMutation(tx)?.sharedRead = true
+                }
+            }
+            let shouldDirty = localChange || tx.isForceCommitRequested
             let frameWork = tx.requestsFrameWork
             let settings = changesFrameSettings(tx, fromUpdate: true)
             applyTx(
@@ -21130,7 +21145,7 @@ public final class Runtime<State> {
                 runPicks: false,
                 updatePoll: phase == .update
             )
-            let stale = finishFrameLatch(before, changed: changed, frameWork: frameWork,
+            let stale = finishFrameLatch(before, changed: localChange, frameWork: frameWork,
                                          settings: settings, at: t)
             return (stale || picksDirtied, survivedMinimize)
         }

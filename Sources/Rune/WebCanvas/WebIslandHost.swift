@@ -8,7 +8,10 @@ import CRuneDesktopText
 /// subscribed to the same state as the primary. Rendering, UI focus, wheel
 /// state, atlases, media clocks and scheduling remain local to this canvas.
 extension WebAppHost {
-    func configureIslandOwner(_ owner: AppShared<State>) {
+    func configureIslandOwner(_ owner: AppShared<State>, redrawKey: ((State) -> Int)? = nil) {
+        if compositor == nil && runtime.playgroundHost == nil {
+            runtime.webRedraw = WebRedrawFilter(key: redrawKey)
+        }
         appShared = owner
         // A browser session never owns a desktop global shortcut backend,
         // including when this host runs inside a native test.
@@ -48,6 +51,7 @@ extension WebAppHost {
                                    systemDark: runtime.systemDark, waker: waker,
                                    onKey: island.onKeyHandler, view: island.view)
         other.setWindowKey(island.canvasId)
+        other.webRedraw = WebRedrawFilter(key: island.webRedrawKey)
         other.windowTitle = ""
         other.setWheelLine(runtime.wheelLine)
         other.setWheelGlide(runtime.wheelGlideEnabled)
@@ -164,7 +168,7 @@ extension TypedHostedWindowEntry {
             if let owner {
                 owner.connect(waker)
                 owner.setVisible(true)
-                host.configureIslandOwner(owner)
+                host.configureIslandOwner(owner, redrawKey: app.webRedrawKey)
             }
             host.setKeepAwake(app.keepAwakeValue)
             host.keepAwakeSource = { [runtime] in runtime.takeWindowKeepAwake() }

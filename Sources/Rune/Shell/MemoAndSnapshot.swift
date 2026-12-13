@@ -403,6 +403,7 @@ final class MemoBuildScope: @unchecked Sendable {
     fileprivate var cachedSlotIndex: [MemoDigestScope: Int] = [:]
     var readFrames: [MemoReadSet] = []
     var topLevelReads = MemoReadSet()
+    var recordWebRows = false
     var nestedFrames: [[MemoEntryID]] = []
     var allTouchedScopedIds: Set<MemoEntryID> = []
     var regionWarnings: [String] = []
