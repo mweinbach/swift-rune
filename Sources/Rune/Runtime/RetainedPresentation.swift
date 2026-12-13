@@ -44,17 +44,19 @@ extension Runtime {
         return bridge
     }
 
-    internal func hasNonVisibleRowsObserver(_ el: borrowing El<State>, viewportRoot: Bool = false) -> Bool {
+    internal func hasNonVisibleRowsObserver(_ el: borrowing El<State>, viewportRoot: Bool = false,
+                                           orthogonalScroll: Bool = false) -> Bool {
         // These two Swift observers live in extras, including on elements
         // with no boxed handlers. A pose-only move would skip both callbacks.
-        if el.scrollSnapReport != nil || el.runtimeExtra(ShellElExtrasKey.revealCaret) != nil { return true }
+        if (!orthogonalScroll && el.scrollSnapReport != nil) || el.runtimeExtra(ShellElExtrasKey.revealCaret) != nil { return true }
         guard let h = el._cold?.handlersBox?.value else { return false }
         // The ordinary overlap certificate has no information about occlusion
         // or full containment. Only the legacy observer can reuse it.
         if h.onFullyVisibleRows != nil || h.onVisibleRowsDetail != nil { return true }
         if h.drawnRectUpdate != nil && h.drawnRectSink?.hasActiveSubscribers != false { return true }
-        if h.onIntersection != nil || h.onVisible != nil || h.onDrawnLayout != nil ||
-            h.onScrollOffset != nil || h.onScroll != nil { return true }
+        if h.onIntersection != nil || h.onVisible != nil || h.onDrawnLayout != nil { return true }
+        if orthogonalScroll { return h.onVisibleRows != nil }
+        if h.onScrollOffset != nil || h.onScroll != nil { return true }
         if viewportRoot { return h.onVisibleRows != nil }
         return h.atBottomReport != nil || h.farFromBottomReport != nil || h.nearTopReport != nil
     }

@@ -118,9 +118,12 @@ struct RetainedCoverageTests {
             rt.update(at: 0.01) { _, tx in tx.scrollToInstant("scroll", x: 0, y: 2_100_012) }
             for i in 1...8 { _ = rt.renderFrame(at: Double(i) / 30) }
         }
-        let content = try #require(left.presentLayerContent(4))
-        #expect(content.virtualWindow == nil)
-        #expect(content.paintedCoverage.hasPoseBlockingDescendants)
+        // A rebased viewport paints through the ordinary local-coordinate path.
+        #expect(left.presentLayerContent(4) == nil)
+        #expect(left.presentBridge?.lastFallbackPoses[4] == FallbackPose())
+        #expect(throws: PoseRejectReason.unsupportedSubtree) {
+            try left.presentArmPoseHeadless(SIMD2(260, 200))
+        }
         func visible(_ rt: Runtime<Int>, at t: Double) -> [SIMD4<Float>] {
             rt.renderFrame(at: t).instances.compactMap { i in
                 guard i.rect.z == 180, i.rect.w == 30, i.rect.y < 160, i.rect.y + i.rect.w > 10 else { return nil }
@@ -137,5 +140,28 @@ struct RetainedCoverageTests {
             let t = 0.31 + Double(n) / 60
             #expect(visible(left, at: t) == visible(right, at: t))
         }
+    }
+}
+
+extension RetainedCoverageTests {
+    @Test func horizontalInnerScrollerDoesNotBlockVerticalPose() throws {
+        let runtime = Runtime<Int>(state: 0, viewport: Vec2(260, 200), pixelScale: 1) { _, _ in
+            let rows: El<Int> = col().key("rows").wFull().growth().virtualRows(
+                40, 32, key: { _, i in "vr-\(i)" }
+            ) { _, i in
+                let inner: El<Int> = col().key("inner-\(i)").size(180, 24).scrollX().scrollEdgeFade(24)
+                    .child(el().size(480, 24).shrink(0).bg(.black))
+                return col().key("r-\(i)").size(180, 32).child(inner)
+            }
+            let spec = RetainedLayerSpec(id: 4, scroll: .vertical(.vertical(0, 1280), initialY: 0))
+            return col().sizeFull().bg(.white).child(
+                col().key("scroll").absolute(x: 10, y: 10).size(200, 150).scrollY()
+                    .child(rows).retainedLayer(spec))
+        }
+        for i in 0...8 { _ = runtime.renderFrame(at: Double(i) / 30) }
+        let content = try #require(runtime.presentLayerContent(4))
+        #expect(!content.paintedCoverage.hasPoseBlockingDescendants)
+        let plan = try runtime.presentArmPoseHeadless(SIMD2(260, 200))
+        #expect(plan.layerId == 4)
     }
 }

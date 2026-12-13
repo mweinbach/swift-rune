@@ -31,6 +31,69 @@ extension Runtime {
         return false
     }
 
+    /// Refuse a stationary capture before touching paint indices if a sibling
+    /// scrollbar cannot supply a verified template on this frame.
+    func retainedScrollChromeBlocksOpen(_ viewport: Int) -> Bool {
+        let node = flatNodes[viewport]
+        guard let driver = node.el.handlers.scrollChrome else { return false }
+        guard !node.isHidden, !node.effectiveInert, !subtreeExiting(viewport),
+              node.el.handlers.onScrollOffset == nil, scrollOffsets[node.path] != nil,
+              abs(slice2State.scrollSlacks[node.path]?.height ?? 0) <= 1e-5,
+              let snap = driver.snapshotVerticalNative(now: nowClock()),
+              !scrollChromeAnimating(viewport) else { return true }
+        if !snap.visible {
+            // A hidden overlay has no painted GPU slot in which to reveal a thumb.
+            let spec = snap.spec
+            let length = spec.viewportSize.y - spec.topOffset - 2 * spec.inset
+            if spec.maxScroll.y > 0.5 && length >= spec.minThumb { return true }
+        }
+        if let parent = node.parentIndex {
+            for i in (parent + 1)..<retainedSubtreeEnd(parent)
+                where flatNodes[i].parentIndex == parent && flatNodes[i].key == "scroll-bar-x" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// A transient reveal is worth another arming attempt during this gesture.
+    /// Unsupported two-axis bars and arrows cannot become eligible by settling.
+    func retainedScrollChromeRevealing(_ viewport: Int) -> Bool {
+        let node = flatNodes[viewport]
+        guard !node.el.layout.scrollAxes.isEmpty, !node.isHidden, !node.effectiveInert,
+              !subtreeExiting(viewport), node.el.handlers.onScrollOffset == nil,
+              let driver = node.el.handlers.scrollChrome, scrollOffsets[node.path] != nil,
+              abs(slice2State.scrollSlacks[node.path]?.height ?? 0) <= 1e-5 else { return false }
+        if let parent = node.parentIndex {
+            for i in (parent + 1)..<retainedSubtreeEnd(parent) {
+                let key = flatNodes[i].key
+                if (flatNodes[i].parentIndex == parent && key == "scroll-bar-x") ||
+                    key == "arrow-start" || key == "arrow-end" { return false }
+            }
+        }
+        if scrollChromeAnimating(viewport) { return true }
+        let now = nowClock()
+        guard wheelCurvesY[node.path] != nil || inputMachines.wheelLock.activePhased(at: now),
+              let snap = driver.snapshotVerticalNative(now: now), snap.overlay, !snap.visible
+        else { return false }
+        let spec = snap.spec
+        return spec.maxScroll.y > 0.5 &&
+            spec.viewportSize.y - spec.topOffset - 2 * spec.inset >= spec.minThumb
+    }
+
+    /// Before capture extraction every thumb span is still in raw traversal
+    /// coordinates. A failed preflight must fall back before any indices move.
+    func retainedScrollChromeNeedsRetry(
+        _ capture: OpenRetainedCapture, bridge: PresentBridge, instances: [RenderInstance],
+        geometry: FrameGeometry<HitGeometry>
+    ) -> Bool {
+        guard capture.fixedViewportBox, capture.spec.scroll != nil, capture.spec.scrollImpulse == nil,
+              let root = mountedNode(capture.rootNode), let driver = root.el.handlers.scrollChrome else { return false }
+        return certifiedScrollChrome(root, driver: driver, bridge: bridge, zSlot: capture.instStart,
+                                     baseScrollY: capture.bakedScrollOffset.y, extraction: RetainedExtraction(),
+                                     base: instances, geometry: geometry) == nil
+    }
+
     /// The track and thumb must be independent siblings of the scrolling
     /// content. Refuse the fast path unless the evaluated bar exactly matches
     /// the draw and the pointer target published by this paint.
@@ -40,7 +103,8 @@ extension Runtime {
             guard case let .eligible(spec, captured) = bridge.frameCaptures[i],
                   let root = mountedNode(captured.rootNode), let driver = root.el.handlers.scrollChrome else { continue }
             var content = captured
-            content.scrollChrome = certifiedScrollChrome(root, driver: driver, bridge: bridge, content: captured,
+            content.scrollChrome = certifiedScrollChrome(root, driver: driver, bridge: bridge,
+                                                         zSlot: captured.zSlot, baseScrollY: captured.baseScrollOffset.y,
                                                          extraction: extraction, base: base, geometry: geometry)
             if content.scrollChrome == nil { content.paintedCoverage.hasPoseBlockingDescendants = true }
             bridge.frameCaptures[i] = .eligible(spec: spec, content: content)
@@ -48,7 +112,7 @@ extension Runtime {
     }
 
     private func certifiedScrollChrome(_ root: FlatNode, driver: any ScrollChromeDriver, bridge: PresentBridge,
-                                       content: RetainedLayerContent, extraction: RetainedExtraction,
+                                       zSlot: Int, baseScrollY: Float, extraction: RetainedExtraction,
                                        base: [RenderInstance], geometry: FrameGeometry<HitGeometry>) -> ArmedScrollChrome? {
         guard !root.effectiveInert, root.el.handlers.onScrollOffset == nil,
               let offset = scrollOffsets[root.path], abs(slice2State.scrollSlacks[root.path]?.height ?? 0) <= 1e-5,
@@ -112,13 +176,13 @@ extension Runtime {
         }
         var template: RenderInstance?
         if snap.visible {
-            guard count == 1, let first, first >= content.zSlot, base.indices.contains(first),
+            guard count == 1, let first, first >= zSlot, base.indices.contains(first),
                   base[first].primitiveKind == .rect, base[first].fade == .zero else { return nil }
             template = base[first]
         } else if count != 0 { return nil }
         let result = ArmedScrollChrome(
             spec: snap.spec, outerOrigin: SIMD2(Double(origin.left), Double(origin.top)), hitClipPt: clip,
-            dpiScale: pixelScale, armLogicalScrollY: offset.y, armBaseScrollY: content.baseScrollOffset.y,
+            dpiScale: pixelScale, armLogicalScrollY: offset.y, armBaseScrollY: baseScrollY,
             overlay: snap.overlay, trackNode: flatNodes[track].nodeId, slotNode: flatNodes[slot].nodeId,
             thumbNode: flatNodes[thumb].nodeId, pressNode: flatNodes[press].nodeId,
             baseThumbSlot: first.map(UInt32.init), thumbTemplate: template

@@ -42,7 +42,10 @@ extension PresentBridge {
                 eligible.append((spec, content))
             case let .fallback(id, traits, reason, pose, duplicate):
                 if !duplicate { lastFallbackPoses[id] = pose }
-                rejected.append((id, traits, reason, duplicate))
+                // A supported fallback was drawn directly into the base stream.
+                // Drop any previous layer via the ordinary removal path without
+                // publishing an unsupported-layer rejection.
+                if !traits.isEligible { rejected.append((id, traits, reason, duplicate)) }
             }
         }
         frameCaptures.removeAll(keepingCapacity: true)

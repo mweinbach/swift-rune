@@ -5,13 +5,16 @@ public struct FallbackPose: Sendable, Equatable {
     public var opacity: Float
     public var scrollDelta: Vec2
     public var forceIsolated: Bool
+    /// True while the presenter, rather than the runtime, is advancing this layer.
+    public var hasActiveMotion: Bool
 
     public init(translation: Vec2 = .zero, opacity: Float = 1, scrollDelta: Vec2 = .zero,
-                forceIsolated: Bool = false) {
+                forceIsolated: Bool = false, hasActiveMotion: Bool = false) {
         self.translation = translation
         self.opacity = opacity
         self.scrollDelta = scrollDelta
         self.forceIsolated = forceIsolated
+        self.hasActiveMotion = hasActiveMotion
     }
 }
 

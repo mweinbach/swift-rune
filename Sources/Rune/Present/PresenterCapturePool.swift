@@ -20,7 +20,7 @@ private final class CaptureBucket<Element>: PoolStorage {
     func accept(_ values: [Element], makeRoom: (Int) -> Bool) {
         let size = values.capacity * MemoryLayout<Element>.stride
         guard size > 0, size <= CaptureBufferPool.byteLimit else { return }
-        if free.count >= 8 {
+        if free.count >= CaptureBufferPool.buffersPerKind {
             guard let i = free.indices.min(by: { free[$0].capacity < free[$1].capacity }),
                   free[i].capacity < values.capacity else { return }
             free.remove(at: i)
@@ -62,9 +62,10 @@ private final class CaptureBucket<Element>: PoolStorage {
 }
 
 /// Capture storage has one shared byte limit across all streams and retains
-/// at most eight buffers of any single kind.
+/// at most two buffers of any single kind.
 final class CaptureBufferPool {
-    static let byteLimit = 4 << 20
+    static let buffersPerKind = 2
+    static let byteLimit = 512 << 10
     private let instances = CaptureBucket<RenderInstance>()
     private let marks = CaptureBucket<UInt32>()
     private let targets = CaptureBucket<RetainedTargetBinding>()

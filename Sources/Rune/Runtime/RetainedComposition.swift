@@ -36,6 +36,7 @@ struct RetainedExtraction {
 extension Runtime {
     private func makeRetainedContent(_ span: RetainedPaintRange, baseIndex: Int, surfaceSlot: Int,
                                      group: RetainedHitGroup, bridge: PresentBridge,
+                                     coverage: PaintedCoverage, certificate: VirtualWindowCertificate?,
                                      instances: ArraySlice<RenderInstance>, marks: ArraySlice<UInt32>)
         -> RetainedLayerContent {
         let cap = span.capture
@@ -54,8 +55,6 @@ extension Runtime {
         } else {
             key = bridge.allocContentKey()
         }
-        var coverage = retainedCoverage(cap, instances: draws)
-        let certificate = buildVirtualWindowCertificate(cap, coverage: &coverage)
         var content = RetainedLayerContent(
             key: key, layerId: cap.spec.id, rootNode: cap.rootNode, baseBounds: cap.baseBounds, baseClip: cap.baseClip,
             baseScrollOffset: cap.bakedScrollOffset, dpiScale: cap.dpiScale, instances: draws, marks: tags,
@@ -143,6 +142,7 @@ extension Runtime {
             if bridge.isManualActive && bridge.contents.isEmpty { return bridge.sampleOrLatest(time) }
             let frame = bridge.commitCaptures(viewport: presentViewport, dpiScale: pixelScale, nowS: time)
             bridge.clearBaseStream()
+            if retainedPaint?.keepGestureArm == true { bridge.requestSameGestureRearm() }
             _ = bridge.takeBuiltThisFrame()
             return frame
         }
@@ -167,19 +167,42 @@ extension Runtime {
             let range = start..<end
             let begin = base.count
             let traits = retainedLateTraits(span, instances: instances[range])
-            let fallback = traits.isEligible ? nil : bridge.fallbackPoseFor(cap.spec)
+            var fallback: FallbackPose?
+            var coverage: PaintedCoverage?
+            var certificate: VirtualWindowCertificate?
+            if traits.isEligible {
+                var measured = retainedCoverage(cap, instances: instances[range])
+                certificate = buildVirtualWindowCertificate(cap, coverage: &measured)
+                // Check before copying any buffers or translating hit targets.
+                // A late blocker leaves the raw draws in the base stream with
+                // the same outer clip as an ordinary runtime-painted viewport.
+                if cap.fixedViewportBox, cap.spec.scrollImpulse == nil,
+                   !bridge.fallbackPoseFor(cap.spec).hasActiveMotion,
+                   measured.hasPoseBlockingDescendants || measured.hasInnerLayersOrEffects ||
+                   measured.enclosingLayerDepth > 0 || measured.clipProvenance != .provenFixedRect ||
+                   retainedScrollChromeNeedsRetry(cap, bridge: bridge, instances: instances, geometry: geometry) {
+                    noteRetainedPassthrough(cap.nodeIndex, bridge: bridge)
+                    fallback = FallbackPose()
+                } else {
+                    coverage = measured
+                }
+            } else {
+                fallback = bridge.fallbackPoseFor(cap.spec)
+            }
             let group = prepareRetainedHits(span, painted: elements, geometry: geometry, links: links, fallback: fallback)
             paint.hitGroups.append(group)
             var inset = 0
-            if let pose = fallback, let reason = traits.firstUnsupported {
+            if let pose = fallback {
+                let reason = traits.firstUnsupported ?? .stickyOverlap
                 inset = appendRetainedFallback(span, pose: pose, instances: instances[range], marks: marks[range],
                                                base: &base, tags: &tags, surfaces: &surfaces, materials: &materials,
                                                hiddenSurfaces: &hiddenSurfaces, hiddenMaterials: &hiddenMaterials)
                 bridge.frameCaptures.append(.fallback(id: cap.spec.id, traits: traits, reason: reason,
                                                       pose: pose, duplicateId: cap.duplicateId))
-            } else {
+            } else if let coverage {
                 let content = makeRetainedContent(span, baseIndex: begin, surfaceSlot: cap.surfaceStart - hiddenSurfaces.count,
-                                                  group: group, bridge: bridge, instances: instances[range], marks: marks[range])
+                                                  group: group, bridge: bridge, coverage: coverage, certificate: certificate,
+                                                  instances: instances[range], marks: marks[range])
                 captureRetainedDrawnRects(cap, drawn: drawn)
                 bridge.frameCaptures.append(.eligible(spec: cap.spec, content: content))
                 for entry in group.entries { paint.keptLayerByNode[entry.id] = content.key }
@@ -222,6 +245,7 @@ extension Runtime {
             sampled = frame
         } else {
             bridge.clearBaseStream()
+            if paint.keepGestureArm { bridge.requestSameGestureRearm() }
         }
         cyclePaint.applyRetainedExtraction(extraction, shifts: bridge.shifts)
         dotPaint.applyRetainedExtraction(extraction, bridge: bridge)

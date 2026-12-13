@@ -278,10 +278,15 @@ public final class PresentBridge {
 
     func updateGauge() { lease.set(Int64(approxHeapBytes)) }
 
-    @discardableResult
-    public func rest(idleRest: Bool) -> Bool {
-        clearLazyPoseArm()
-        resetPoseToFullQuiet()
+    /// Release unused capture buffers without disarming an active scroll
+    /// or dropping the pending request to arm the next retained pose.
+    public func trimUnused() {
+        trimCaptureStorage()
+        pruneRetiredGenerations(force: false)
+        updateGauge()
+    }
+
+    private func trimCaptureStorage() {
         previousContents.removeAll(keepingCapacity: previousContents.capacity <= 16)
         capturePool.clear()
         func trim<T>(_ values: inout [T], limit: Int) {
@@ -301,6 +306,13 @@ public final class PresentBridge {
         if baseMaskOffsets.isEmpty { trim(&baseMaskOffsets, limit: 32) }
         if splicedCaptures.isEmpty { trim(&splicedCaptures, limit: 32) }
         if lastFallbackPoses.isEmpty && lastFallbackPoses.capacity > 16 { lastFallbackPoses = [:] }
+    }
+
+    @discardableResult
+    public func rest(idleRest: Bool) -> Bool {
+        clearLazyPoseArm()
+        resetPoseToFullQuiet()
+        trimCaptureStorage()
         pruneRetiredGenerations(force: true)
         if idleRest, contents.isEmpty, lastFallbackPoses.isEmpty, !isAnimating,
            !hasPendingConfirmations, activeFenceCount == 0 {

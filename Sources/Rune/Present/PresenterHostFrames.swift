@@ -157,7 +157,8 @@ extension PresentBridge {
         if let sample = latestFrame?.layer(spec.id) {
             let delta = Vec2(sample.snappedScrollOffset.x - base.x, sample.snappedScrollOffset.y - base.y)
             return FallbackPose(translation: sample.snappedTranslation, opacity: sample.opacity,
-                                scrollDelta: delta, forceIsolated: spec.forceIsolated || sample.compositing != .direct)
+                                scrollDelta: delta, forceIsolated: spec.forceIsolated || sample.compositing != .direct,
+                                hasActiveMotion: sample.hasActiveMotion)
         }
         return FallbackPose(translation: spec.translation, opacity: spec.opacity,
                             scrollDelta: lastFallbackPoses[spec.id]?.scrollDelta ?? .zero,

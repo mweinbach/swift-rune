@@ -217,26 +217,54 @@ struct PresenterBridgeTests {
         let b = bridge
         let spec = RetainedLayerSpec(id: 1)
         var large = content()
-        large.instances = Array(repeating: large.instances[0], count: 10_000)
+        large.instances = Array(repeating: large.instances[0], count: 1_000)
         _ = try commit(b, spec, large, 0)
         _ = try commit(b, spec, large, 0.01)
         #expect(b.pooledInstanceArcCount == 1)
         #expect(b.takePooledInstanceArc(0).capacity == 0)
         #expect(b.takePooledInstanceArc(2).capacity <= 64)
         #expect(b.pooledInstanceArcCount == 1)
-        var recycled = b.takePooledInstanceArc(9_000)
-        #expect(recycled.capacity >= 10_000)
+        var recycled = b.takePooledInstanceArc(900)
+        #expect(recycled.capacity >= 1_000)
         #expect(recycled.isEmpty)
         recycled.append(RenderInstance())
         #expect(large.instances[0].rect.w == 600)
         for _ in 0..<24 { b.capturePool.recycle(large) }
-        #expect(b.capturePool.pooledBytes <= 4 << 20)
-        #expect(b.pooledInstanceArcCount <= 3)
+        #expect(b.capturePool.pooledBytes <= 512 << 10)
+        #expect(b.pooledInstanceArcCount <= 2)
         #expect(!b.rest(idleRest: true))
         #expect(b.pooledInstanceArcCount == 0)
-        #expect(b.prevContent(1)?.instances.count == 10_000)
+        #expect(b.prevContent(1)?.instances.count == 1_000)
         b.commitCaptures(viewport: F.viewport, dpiScale: 1, nowS: 0.02)
         #expect(b.rest(idleRest: true))
+    }
+
+    @Test func activeTrimDoesNotCancelAnArmRequest() {
+        let runtime = Runtime<Void>(state: (), viewport: Vec2(120, 80), pixelScale: 1) { _, _ in el() }
+        let bridge = runtime.ensurePresentBridge()
+        bridge.requestLazyPoseArm()
+        #expect(bridge.wantsLazyPoseArm)
+        runtime.trimUnused()
+        #expect(bridge.wantsLazyPoseArm)
+    }
+
+    @Test func captureBuffersRespectEntryAndByteBudgets() {
+        let pool = CaptureBufferPool()
+        let rect = PresentRect(0, 0, 80, 600)
+        func sample(_ count: Int) -> RetainedLayerContent {
+            RetainedLayerContent(key: LayerContentKey(1), layerId: 1, rootNode: NodeId(10),
+                baseBounds: rect, baseClip: rect,
+                instances: Array(repeating: RenderInstance(), count: count),
+                paintedCoverage: .proven(paintedInterval: .vertical(0, 600), paintedBounds: rect))
+        }
+        for _ in 0..<8 { pool.recycle(sample(32)) }
+        #expect(pool.instanceCount == 2)
+        #expect(pool.takeInstances(20).capacity >= 32)
+        pool.clear()
+        let overLimit = (512 << 10) / MemoryLayout<RenderInstance>.stride + 1
+        pool.recycle(sample(overLimit))
+        #expect(pool.instanceCount == 0)
+        #expect(pool.pooledBytes <= 512 << 10)
     }
 
     @Test func splicesSeparateNeighboringLayersAndPreserveMarksAndSideTables() throws {

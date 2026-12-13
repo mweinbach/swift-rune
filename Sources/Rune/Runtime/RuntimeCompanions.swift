@@ -238,7 +238,7 @@ public extension Runtime {
         retainedLayout.trim(idleRest: false)
         retainedRegions.trimUnused()
         trimAccessibilityStorage()
-        _ = presentBridge?.rest(idleRest: false)
+        presentBridge?.trimUnused()
         textSystem.touchGlyphCacheLayouts(nodeTextLayouts.values.lazy.map(\.box))
         textSystem.touchGlyphCacheLayouts(exitingTextLayouts.values.lazy.map(\.box))
         if cold { textSystem.trimAfterViewClose() } else { textSystem.trimUnused() }

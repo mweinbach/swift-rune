@@ -41,7 +41,9 @@ extension PresentBridge {
     public func planArmSingleLayer(_ frame: PresentedFrame, targetSizePx: SIMD2<UInt32>,
                                    atlasEpoch: UInt64, bindingEpoch: UInt64) throws(PoseRejectReason)
         -> (armed: ArmedPoseLayer, plan: PosePlan) {
-        guard let content = contents.first, let sample = frame.layers.first else { throw .noArmedLayer }
+        guard let content = contents.first, let sample = frame.layers.first else {
+            throw lastFallbackPoses.isEmpty ? .noArmedLayer : .unsupportedSubtree
+        }
         guard contents.count <= POSE_MAX_ARMED_LAYERS, frame.layers.count <= POSE_MAX_ARMED_LAYERS
         else { throw .multipleRetainedLayers }
         guard sample.id == content.layerId else { throw .generationMismatch }

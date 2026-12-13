@@ -151,6 +151,20 @@ public func clipFadedInstanceToOuterRect(_ instance: inout RenderInstance,
         return nil
     }
     guard cut != original else { return nil }
+    // A local clip can extend outside the viewport even when its actual
+    // primitive cannot cross the edge. A layer marker also owns descendants.
+    if instance.primitiveKind != .layer, let quad = instance.quadBounds() {
+        if quad.z <= outerClipPx.x || quad.x >= outerClipPx.z ||
+           quad.w <= outerClipPx.y || quad.y >= outerClipPx.w {
+            instance.clip = SIMD4(outerClipPx.x, outerClipPx.y, outerClipPx.x, outerClipPx.y)
+            instance.fade = .zero
+            return nil
+        }
+        if quad.x >= outerClipPx.x && quad.y >= outerClipPx.y &&
+           quad.z <= outerClipPx.z && quad.w <= outerClipPx.w {
+            return nil
+        }
+    }
     if instance.fade.w != 0 { return cut }
     let widths = unpackFade(instance.fade).width
     for edge in 0..<4 where cut[edge].bitPattern != original[edge].bitPattern && abs(widths[edge]) > 0 {
@@ -164,18 +178,51 @@ public func clipFadedInstanceToOuterRect(_ instance: inout RenderInstance,
 /// viewport to every child would change its position within that scope.
 func appendTranslatedContent(_ source: ArraySlice<RenderInstance>, shift: SIMD2<Float>,
                              clip: SIMD4<Float>, into out: inout [RenderInstance]) -> Bool {
-    var depth = 0, outer = false
-    for var instance in source {
+    // Fallback composition keeps a fixed instance-to-surface index mapping.
+    var noMarks: [UInt32]?
+    return appendTranslatedContent(source, shift: shift, clip: clip, scopedBounds: nil,
+                                   marks: nil, into: &out, outMarks: &noMarks)
+}
+
+@discardableResult
+private func appendTranslatedContent(_ source: ArraySlice<RenderInstance>, shift: SIMD2<Float>,
+                                     clip: SIMD4<Float>, scopedBounds: SIMD4<Float>?, marks: [UInt32]?,
+                                     into out: inout [RenderInstance], outMarks: inout [UInt32]?) -> Bool {
+    var depth = 0, needsOuter = false
+    var runMark: UInt32?
+    for (index, raw) in source.enumerated() {
+        var instance = raw
         let kind = instance.primitiveKind
+        let mark = marks.flatMap { $0.indices.contains(index) ? $0[index] : nil } ?? 0
         if shift != .zero && kind != .layerEnd { instance.translate(dx: shift.x, dy: shift.y) }
-        if depth == 0, clipFadedInstanceToOuterRect(&instance, outerClipPx: clip) != nil {
-            outer = true
+        if depth == 0 {
+            let crosses = clipFadedInstanceToOuterRect(&instance, outerClipPx: clip) != nil
+            if let bounds = scopedBounds {
+                // Only a contiguous run crossing the fixed clip needs a wrapper.
+                // Keep each nested layer and all of its children in the same run.
+                if crosses && runMark == nil {
+                    runMark = mark
+                    out.append(.beginLayer(bounds: bounds, clip: clip))
+                    outMarks?.append(mark)
+                } else if !crosses, let previous = runMark {
+                    out.append(.endLayer())
+                    outMarks?.append(previous)
+                    runMark = nil
+                }
+            } else if crosses {
+                needsOuter = true
+            }
         }
         if kind == .layer { depth += 1 }
         if kind == .layerEnd { depth = max(0, depth - 1) }
         out.append(instance)
+        outMarks?.append(mark)
     }
-    return outer
+    if let runMark {
+        out.append(.endLayer())
+        outMarks?.append(runMark)
+    }
+    return needsOuter
 }
 
 private func appendMarks(_ marks: [UInt32]?, in range: Range<Int>, to out: inout [UInt32]?) {
@@ -198,7 +245,6 @@ public func appendSampledLayerInstances(_ sample: LayerSample, content: Retained
     let scale = presentScale(dpiScale), start = out.count
     let shift = sampleTranslationPx(sample, content: content, dpiScale: scale)
     let rootMark = content.marks?.first ?? 0
-    let markStart = outMarks?.count ?? 0
     out.reserveCapacity(start + content.instances.count + 2)
     let bounds = sample.screenBounds
     let px = SIMD4(bounds.x, bounds.y, bounds.w, bounds.h) * scale
@@ -208,13 +254,10 @@ public func appendSampledLayerInstances(_ sample: LayerSample, content: Retained
         out.append(.beginLayer(bounds: box, clip: clip, spec: LayerSpec(opacity: groupOpacity)))
         outMarks?.append(rootMark)
     }
-    let needsClip = appendTranslatedContent(content.instances[...], shift: shift, clip: clip, into: &out)
-    appendMarks(content.marks, in: content.instances.indices, to: &outMarks)
-    if needsClip && !sample.requiresIsolationTarget {
-        out.insert(.beginLayer(bounds: box, clip: clip), at: start)
-        outMarks?.insert(rootMark, at: markStart)
-    }
-    if needsClip || sample.requiresIsolationTarget {
+    appendTranslatedContent(content.instances[...], shift: shift, clip: clip,
+                            scopedBounds: sample.requiresIsolationTarget ? nil : box,
+                            marks: content.marks, into: &out, outMarks: &outMarks)
+    if sample.requiresIsolationTarget {
         out.append(.endLayer())
         outMarks?.append(rootMark)
     }

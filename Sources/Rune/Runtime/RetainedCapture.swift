@@ -36,10 +36,12 @@ final class RetainedPaintState {
     // before changing this serial, so omissions accrue to the owner.
     var openingAtlasMisses: UInt64 = 0
     var incompleteCaptures: Set<RetainedLayerId> = []
+    var keepGestureArm = false
 
     func reset() {
         pending.removeAll(keepingCapacity: true)
         seenIDs.removeAll(keepingCapacity: true)
+        keepGestureArm = false
         incompleteCaptures.removeAll(keepingCapacity: true)
         hitGroups.removeAll(keepingCapacity: true)
         drawnRectGroups.removeAll(keepingCapacity: true)
@@ -78,6 +80,17 @@ extension Runtime {
         instances.removeAll(keepingCapacity: true)
         marks.removeAll(keepingCapacity: true)
         retainedOverlayHits.removeAll(keepingCapacity: true)
+    }
+
+    /// A transient blocker may clear in the current wheel gesture. Limit the
+    /// retry to the viewport that actually owns the deferred fill or overlay.
+    internal func noteRetainedPassthrough(_ viewport: Int, bridge: PresentBridge) {
+        guard bridge.wantsLazyPoseArm, let paint = retainedPaint, !paint.keepGestureArm else { return }
+        if retainedScrollChromeRevealing(viewport) {
+            paint.keepGestureArm = true
+        } else if let (_, list) = try? structuralVirtualListForViewport(viewport) {
+            paint.keepGestureArm = list.missingOverscanRows > 0 || list.wantsMoreFrames
+        }
     }
 
     internal func openRetainedLayer(_ idx: Int, spec authored: RetainedLayerSpec, bounds: MotionRect,
@@ -129,8 +142,18 @@ extension Runtime {
         var combined = detected.traits
         if duplicate { combined.insert(.stickyOverlap) }
         let reason = combined.firstUnsupported
-        let bridge = ensurePresentBridge(reason == nil && spec.preferThreaded)
         let fixed = reason == nil && stationary
+        if fixed, spec.scrollImpulse == nil, !pose.hasActiveMotion,
+           detected.blocksPose || layerDepth > 0 || retainedScrollChromeBlocksOpen(idx) {
+            // A real viewport already painted at its authoritative scroll
+            // offset must not inherit the previous capture's scroll delta.
+            let bridge = ensurePresentBridge()
+            noteRetainedPassthrough(idx, bridge: bridge)
+            bridge.frameCaptures.append(.fallback(id: spec.id, traits: .supported2D, reason: .stickyOverlap,
+                                                  pose: FallbackPose(), duplicateId: duplicate))
+            return false
+        }
+        let bridge = ensurePresentBridge(reason == nil && spec.preferThreaded)
         paint.openingAtlasMisses = textSystem.glyphAtlas.missed
         bridge.openCapture = OpenRetainedCapture(
             nodeIndex: idx, rootNode: node.nodeId, spec: spec, layerDepth: layerDepth,
@@ -200,6 +223,7 @@ extension Runtime {
         var traits = initial
         let subtree = root..<retainedSubtreeEnd(root)
         var blocked = hasOverlayDependingOnRetainedSubtree(subtree)
+        let axes = flatNodes[root].el.layout.scrollAxes
         for i in subtree {
             let node = flatNodes[i], el = node.el
             // DOM images and native views are not part of the retained
@@ -212,7 +236,11 @@ extension Runtime {
             // clipping scope from an unbounded element. No feather is drawn.
             let shapedRoot = i == root && ((el.clipRadius ?? 0) != 0 ||
                 el.clipCorners?.array.contains(where: { $0 != 0 }) == true || (el.clipFade ?? .zero) != .zero)
-            if shapedRoot || (node.ownScrollFade?.widths ?? .zero) != .zero ||
+            // The inner offset and its edge fade do not change when the
+            // outer viewport translates along a perpendicular axis.
+            let innerAxes = el.layout.scrollAxes
+            let orthogonal = i > root && !axes.isEmpty && !innerAxes.isEmpty && axes.isDisjoint(with: innerAxes)
+            if shapedRoot || (!orthogonal && (node.ownScrollFade?.widths ?? .zero) != .zero) ||
                el._cold?.cutoutCircles?.isEmpty == false || el._cold?.mask != nil ||
                el._cold?.motionBlur != nil || el.hasAlphaCast { traits.insert(.nonRectangularClip) }
             if el.backdropBlur > 0 || el._cold?.systemMaterialParams != nil { traits.insert(.backdropBlur) }
@@ -221,7 +249,8 @@ extension Runtime {
                 traits.insert(.stickyOverlap)
             }
             if el._cold?.virtualItemsSource != nil || el.runtimeExtra(RenderExtrasKey.cacheEnabled) as? Bool == true ||
-                hasNonVisibleRowsObserver(el, viewportRoot: i == root && !el.layout.scrollAxes.isEmpty) { blocked = true }
+                hasNonVisibleRowsObserver(el, viewportRoot: i == root && !axes.isEmpty,
+                                          orthogonalScroll: orthogonal) { blocked = true }
             // A certified virtual list may report a stable visible range.
             // The certificate validates its parent, coverage and row bounds.
             if el._cold?.virtualRowsSource != nil || el._cold?.handlersBox?.value.onVisibleRows != nil {
@@ -238,9 +267,9 @@ extension Runtime {
                     if edit.focused || node.path == focusedPath { blocked = true }
                 }
                 if h.drop != nil || h.dropFileHandles != nil { traits.insert(.stickyOverlap) }
-                if i > root && h.scrollChrome != nil { blocked = true }
+                if i > root && !orthogonal && h.scrollChrome != nil { blocked = true }
             }
-            if i > root && !el.layout.scrollAxes.isEmpty { blocked = true }
+            if i > root && !orthogonal && !innerAxes.isEmpty { blocked = true }
         }
         return (traits, blocked)
     }

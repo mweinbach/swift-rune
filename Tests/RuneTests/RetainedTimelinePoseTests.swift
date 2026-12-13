@@ -88,11 +88,13 @@ struct RetainedTimelinePoseTests {
         let index = try #require(rt.anchorPaintOrder.boundaries[popup.nodeId])
         let parent = rt.flatNodes[index].parentIndex.flatMap { rt.flatNodes[$0].key }
         #expect((parent == "vp") == usesMovingBoundary)
-        let content = try #require(rt.presentLayerContent(7))
-        #expect(content.paintedCoverage.hasPoseBlockingDescendants == usesMovingBoundary)
         if usesMovingBoundary {
+            #expect(rt.presentLayerContent(7) == nil)
+            #expect(rt.presentBridge?.lastFallbackPoses[7] == FallbackPose())
             #expect(throws: PoseRejectReason.unsupportedSubtree) { try rt.presentArmPoseHeadless(size) }
         } else {
+            let content = try #require(rt.presentLayerContent(7))
+            #expect(!content.paintedCoverage.hasPoseBlockingDescendants)
             _ = try rt.presentArmPoseHeadless(size)
         }
     }
@@ -333,17 +335,21 @@ extension RetainedTimelinePoseTests {
             }
             _ = rt.renderFrame(at: 0)
             settle(rt)
-            let content = try #require(rt.presentLayerContent(4))
-            #expect(content.instances.contains { $0.fade != .zero })
-            #expect(content.paintedCoverage.clipProvenance == .provenFixedRect)
             // Truncation on the rounded edge requires an isolated mask to
             // keep the corner centers fixed. An inset label needs only its
             // own horizontal ramp, which the presenter can translate.
             if inset == 0 {
-                #expect(content.paintedCoverage.hasInnerLayersOrEffects)
-                #expect(throws: PoseRejectReason.innerLayersOrEffects) { try rt.presentArmPoseHeadless(size) }
+                #expect(rt.presentLayerContent(4) == nil)
+                #expect(rt.presentBridge?.lastFallbackPoses[4] == FallbackPose())
+                #expect(throws: PoseRejectReason.unsupportedSubtree) { try rt.presentArmPoseHeadless(size) }
+                let frame = rt.renderFrame(at: 0.5)
+                #expect(frame.instances.contains { $0.fade != .zero })
+                #expect(frame.instances.contains { $0.primitiveKind == .layer })
                 continue
             }
+            let content = try #require(rt.presentLayerContent(4))
+            #expect(content.instances.contains { $0.fade != .zero })
+            #expect(content.paintedCoverage.clipProvenance == .provenFixedRect)
             #expect(!content.paintedCoverage.hasInnerLayersOrEffects)
             #expect(content.instances.contains { $0.fade.y != 0 })
             _ = try rt.presentArmPoseHeadless(size)
@@ -472,7 +478,13 @@ extension RetainedTimelinePoseTests {
             wheel(rt, -14)
             settle(rt)
             let frame = rt.renderFrame(at: rt.currentTime)
-            if retain { try #require(rt.presentLayerContent(13) != nil) }
+            if retain {
+                // The isolated opacity groups prevent direct posing. Preserve
+                // them in the base stream with an identity fallback.
+                #expect(rt.presentLayerContent(13) == nil)
+                #expect(rt.presentBridge?.lastFallbackPoses[13] == FallbackPose())
+                #expect(!rt.presentDrainFeedback().contains(.layerFallback(.init(layer: 13, reason: .stickyOverlap))))
+            }
             var depth = 0
             for instance in frame.instances {
                 switch instance.primitiveKind {

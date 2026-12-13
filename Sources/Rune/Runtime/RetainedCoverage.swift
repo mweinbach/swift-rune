@@ -67,7 +67,7 @@ extension Runtime {
         }
     }
 
-    func retainedCoverage(_ cap: OpenRetainedCapture, instances: [RenderInstance]) -> PaintedCoverage {
+    func retainedCoverage(_ cap: OpenRetainedCapture, instances: some Collection<RenderInstance>) -> PaintedCoverage {
         var left = Float.infinity, top = Float.infinity, right = -Float.infinity, bottom = -Float.infinity
         var provenance = ClipProvenance.provenFixedRect
         for draw in instances where draw.primitiveKind != .layerEnd {

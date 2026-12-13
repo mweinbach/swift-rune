@@ -316,9 +316,15 @@ extension PresenterPoseTests {
             let inserted = appendSampledLayerInstances(sample, content: content, viewport: vp, dpiScale: 1,
                                                         out: &out, outMarks: &marks)
             try #require(inserted == 6)
-            #expect(marks == [3, 3, 4, 5, 6, 3])
-            #expect(out[0].clip == [0, 0, 200, 150])
-            #expect(out[1].fade == fade)
+            if mode == .direct {
+                #expect(marks == [3, 4, 4, 5, 6, 4])
+                #expect(out[0].fade == fade)
+                #expect(out[1].clip == [0, 0, 200, 150])
+            } else {
+                #expect(marks == [3, 3, 4, 5, 6, 3])
+                #expect(out[0].clip == [0, 0, 200, 150])
+                #expect(out[1].fade == fade)
+            }
             #expect(out[2].clip == card)
             #expect(out[2].fade.w == marker.fade.w)
             #expect(out[3].clip == NO_CLIP)
@@ -330,5 +336,37 @@ extension PresenterPoseTests {
         #expect(clipped == label)
         #expect(clipFadedInstanceToOuterRect(&clipped, outerClipPx: [0, 24, 200, 150]) == nil)
         #expect(clipped.fade == .zero)
+    }
+}
+
+extension PresenterPoseTests {
+    @Test func onlyContiguousStraddlingRunsGetOuterScopes() throws {
+        let viewport = PresentRect(0, 0, 200, 150)
+        let rounded: SIMD4<Float> = [0, -24, 200, 120]
+        func rect(_ y: Float) -> RenderInstance {
+            var value = RenderInstance(rect: [20, y, 12, 16], clip: rounded)
+            value.fade.w = packClipRadii(clip: rounded, radii: SIMD4(repeating: 6))
+            return value
+        }
+        let content = RetainedLayerContent(key: 1, layerId: 1, rootNode: NodeId(8),
+            baseBounds: viewport, baseClip: viewport,
+            instances: [rect(24), rect(-7), rect(-5), rect(60), rect(-7), rect(-22)],
+            marks: [1, 2, 3, 4, 5, 6],
+            paintedCoverage: .proven(paintedInterval: .vertical(0, 450), paintedBounds: viewport))
+        let sample = LayerSample(id: 1, contentId: 1, localBounds: viewport, clipRect: viewport,
+            screenBounds: viewport, visibleBounds: viewport, populatedScroll: .vertical(0, 450), compositing: .direct)
+        var output: [RenderInstance] = [], marks: [UInt32]? = []
+        let n = appendSampledLayerInstances(sample, content: content, viewport: viewport, dpiScale: 1,
+                                            out: &output, outMarks: &marks)
+        try #require(n == 10)
+        #expect(marks == [1, 2, 2, 3, 2, 4, 5, 5, 5, 6])
+        #expect(output[0].fade == content.instances[0].fade)
+        #expect(output[1].primitiveKind == .layer)
+        #expect(output[4].primitiveKind == .layerEnd)
+        #expect(output[5].fade == content.instances[3].fade)
+        #expect(output[6].primitiveKind == .layer)
+        #expect(output[8].primitiveKind == .layerEnd)
+        #expect(output[9].fade == .zero)
+        #expect(output[9].clip == .zero)
     }
 }
