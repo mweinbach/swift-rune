@@ -1,8 +1,29 @@
 import Rune
-import RuneKit
+@testable import RuneKit
 import Testing
 
 struct MarkdownFlowchartGeometryTests {
+    @Test func memoKeysTrackEveryFlowchartMetric() {
+        let base = MarkdownStyle.neutral(dark: true)
+        let geometry = base.diagramFlowchart
+        func digest(_ geometry: KitMermaid.FlowchartGeometry) -> MarkdownDigest128 {
+            var h = MarkdownPairHasher()
+            h.writeStyle(base.diagramFlowchartGeometry(geometry))
+            return h.finish128()
+        }
+        let original = digest(geometry)
+        for changed in [
+            geometry.rectMinSize(Vec2(120, geometry.rectMinSize.y)),
+            geometry.rectMinSize(Vec2(geometry.rectMinSize.x, 70)),
+            geometry.rectPadding(Vec2(18, geometry.rectPadding.y)),
+            geometry.rectPadding(Vec2(geometry.rectPadding.x, 14)),
+            geometry.rectRadius(6), geometry.nodeSpacing(30), geometry.rankSpacing(60)
+        ] {
+            #expect(digest(changed) != original)
+        }
+        #expect(digest(.default) == original)
+    }
+
     @Test func stylesHonorGeometryOnlyForFlowcharts() throws {
         let base = MarkdownStyle.neutral(dark: false)
         let geometry = KitMermaid.FlowchartGeometry.default.rectMinSize(Vec2(140, 32))

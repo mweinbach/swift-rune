@@ -596,6 +596,14 @@ internal struct MarkdownPairHasher {
         writeInt(s.diagram.maxItems)
         writeColor(s.diagram.hover)
         writeBool(s.diagram.hoverNeighbours)
+        let geometry = s.diagramFlowchart
+        writeFloat(geometry.rectMinSize.x)
+        writeFloat(geometry.rectMinSize.y)
+        writeFloat(geometry.rectPadding.x)
+        writeFloat(geometry.rectPadding.y)
+        writeFloat(geometry.rectRadius)
+        writeFloat(geometry.nodeSpacing)
+        writeFloat(geometry.rankSpacing)
     }
 
     mutating func writeHighlight(_ hl: MarkdownHighlight) {

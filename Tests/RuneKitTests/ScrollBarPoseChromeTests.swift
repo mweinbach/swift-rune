@@ -213,7 +213,7 @@ struct ScrollBarPoseChromeTests {
     }
 
     @Test func pulsePlateauPromotesToAQuietHoldAndHiddenStaysHidden() throws {
-        let style = native
+        let style = KitScrollBarStyle.scrollView(.neutral(dark: true)).hoverTarget()
         let slot = ScrollBarLiveSlot(style: style)
         let driver = NativeBarChromeDriver(slot: slot, style: style, overlay: true)
         var pos = ScrollPos(max: Vec2(0, 700), viewport: Vec2(240, 160), drawn: Vec2(240, 160))
