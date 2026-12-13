@@ -1354,9 +1354,8 @@ extension Runtime {
         if publishesRetained && presentBridge != nil { beginRetainedPaint(instances: &instances, marks: &marks) }
         if publishHitGeometry {
             // Small changes in glyph or shape count should fit without growing both buffers.
-            let expected = lastPaintInstanceCount + lastPaintInstanceCount / 8
-            instances.reserveCapacity(expected)
-            marks.reserveCapacity(expected)
+            PaintKeep.reserveTwin(&instances, live: lastPaintInstanceCount)
+            PaintKeep.reserveTwin(&marks, live: lastPaintInstanceCount)
         }
         var newSurfaces: [SurfaceDraw] = []
         var surfaceVideo = SurfaceVideoPaint()

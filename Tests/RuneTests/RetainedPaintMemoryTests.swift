@@ -116,3 +116,40 @@ struct RetainedPaintMemoryTests {
         #expect(fresh.instances == small.instances && fresh.marks == small.marks)
     }
 }
+
+extension RetainedPaintMemoryTests {
+    @Test func coldShapePayloadsDoNotBloatChartSegments() {
+        if MemoryLayout<Int>.size == 8 {
+            #expect(MemoryLayout<Shape.Op>.stride <= 48)
+        }
+    }
+    @Test func quantizedBucketsRespectFloorsThresholdsAndArithmeticBounds() {
+        #expect(PaintKeep.twinLimit(0, floor: 8, idle: false) == 8)
+        #expect(PaintKeep.twinLimit(6, floor: 8, idle: false) == 8)
+        #expect(PaintKeep.twinLimit(7, floor: 8, idle: false) == 64)
+        #expect(PaintKeep.twinLimit(32_000, idle: false) == 36_032)
+        #expect(PaintKeep.twinLimit(32_000, idle: false, stride: 8) == 65_536)
+        #expect(PaintKeep.twinLimit(.max, idle: false, stride: 8) == Int.max / 8)
+        #expect(PaintKeep.twinLimit(.max, idle: false) == Int.max)
+        var empty: [UInt32] = []
+        PaintKeep.reserveTwin(&empty, live: 0)
+        #expect(empty.capacity == 0)
+        PaintKeep.reserveTwin(&empty, live: 32_000)
+        #expect(empty.capacity >= 65_536)
+    }
+
+    @Test func reserveTightSmallSpareAndAvoidReallocatingLargeSpare() {
+        // 32,000 live => 36,032 quantized slots. A byte array stays below
+        // 128 KiB, a UInt64 array qualifies for the 65,536-element bucket.
+        var small: [UInt8] = []
+        small.reserveCapacity(43_000)
+        PaintKeep.trimSpare(&small, live: 32_000, idle: false)
+        #expect(small.capacity < 43_000)
+        var large: [UInt64] = []
+        large.reserveCapacity(54_000)
+        PaintKeep.trimSpare(&large, live: 32_000, idle: false)
+        #expect(large.capacity >= 54_000)
+        PaintKeep.trimSpare(&large, live: 32_000, idle: true)
+        #expect(large.capacity <= 64)
+    }
+}

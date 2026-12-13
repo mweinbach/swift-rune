@@ -3,21 +3,43 @@ import RuneMotion
 // crates/rune/src/runtime/paint/reclip.rs, runtime/rest.rs
 
 extension PaintKeep {
-    /// Retain enough space for the next active frame. A genuinely resting
-    /// window no longer needs a second copy of the high-water allocation.
-    static func twinLimit(_ count: Int, floor: Int = 64, idle: Bool) -> Int {
-        if idle { return floor }
-        return max(floor, count + min(count / 2, Int.max - count))
+    /// Match active trims to the reserve policy. Quantize smaller buffers
+    /// to 64 slots and keep large allocations in a stable power-of-two bucket.
+    static func twinLimit(_ count: Int, floor: Int = 64, idle: Bool, stride: Int = 1) -> Int {
+        let width = max(1, stride)
+        let limit = Int.max / width
+        guard !idle, count > 0 else { return min(floor, limit) }
+        let margin = max(count >> 3, min(floor >> 2, 16))
+        let raw = count + min(margin, Int.max - count)
+        let rounded = raw > Int.max - 63 ? Int.max : (raw + 63) & ~63
+        let tight = min(limit, raw <= floor ? floor : rounded)
+        guard tight * width >= 128 * 1024 else { return tight }
+        let bits = Int.bitWidth - (tight - 1).leadingZeroBitCount
+        return bits < Int.bitWidth - 1 ? min(1 << bits, limit) : limit
     }
 
-    static func trimLive<T>(_ buffer: inout [T], floor: Int = 64) {
-        if buffer.capacity > twinLimit(buffer.count, floor: floor, idle: false) {
-            buffer = buffer.map { $0 }
-        }
+    static func reserveTwin<T>(_ buffer: inout [T], live: Int, floor: Int = 64) {
+        guard live > 0 else { return }
+        let margin = max(live >> 5, min(floor >> 2, 16))
+        guard buffer.capacity < live + min(margin, Int.max - live) else { return }
+        buffer.reserveCapacity(twinLimit(live, floor: floor, idle: false, stride: MemoryLayout<T>.stride))
+    }
+
+    static func trimLive<T>(_ buffer: inout [T], floor: Int = 64, idle: Bool = false) {
+        let target = idle ? max(buffer.count, floor)
+            : twinLimit(buffer.count, floor: floor, idle: false, stride: MemoryLayout<T>.stride)
+        guard buffer.capacity > target else { return }
+        var kept: [T] = []
+        kept.reserveCapacity(target)
+        kept.append(contentsOf: buffer)
+        buffer = kept
     }
 
     static func trimSpare<T>(_ buffer: inout [T], live: Int, floor: Int = 64, idle: Bool) {
-        buffer.removeAll(keepingCapacity: buffer.capacity <= twinLimit(live, floor: floor, idle: idle))
+        let limit = twinLimit(live, floor: floor, idle: idle, stride: MemoryLayout<T>.stride)
+        let shrink = buffer.capacity > limit
+        buffer.removeAll(keepingCapacity: !shrink)
+        if shrink && !idle && live > 0 { buffer.reserveCapacity(limit) }
     }
 
     static func trimSpare<K, V>(_ buffer: inout [K: V], live: Int, floor: Int = 64, idle: Bool) {
@@ -43,8 +65,8 @@ extension PaintKeep {
     }
 
     public mutating func trimUnused(liveNodes: Int, idleRest: Bool = false) {
-        Self.trimLive(&recs)
-        Self.trimLive(&shift)
+        Self.trimLive(&recs, idle: idleRest)
+        Self.trimLive(&shift, idle: idleRest)
         Self.trimSpare(&prev, live: max(recs.count, liveNodes), idle: idleRest)
         Self.trimSpare(&prevShift, live: max(shift.count, liveNodes), idle: idleRest)
     }

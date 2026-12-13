@@ -583,6 +583,11 @@ struct VisualFootprint {
         bytes = overflow ? .max : total
     }
 
+    mutating func box<T>(_ payload: T.Type) {
+        add(Self.objectHeader)
+        add(MemoryLayout<T>.stride)
+    }
+
     mutating func buffer<T>(_ values: [T]) {
         add(values.capacity * MemoryLayout<T>.stride)
     }
@@ -603,20 +608,21 @@ public struct Shape: Sendable, Equatable {
         /// Inline endpoints for high-frequency chart segments.
         case segment(a: Vec2, b: Vec2, width: Float, cap: LineCap, color: Color)
         case hidden
-        case strokeStyled(points: [Vec2], closed: Bool, width: Float, style: StrokeStyle, color: Color)
+        // Keep uncommon style and gradient data out of every chart segment.
+        indirect case strokeStyled(points: [Vec2], closed: Bool, width: Float, style: StrokeStyle, color: Color)
         case fill(points: [Vec2], color: Color)
         case fillCompound(contours: [[Vec2]], rule: FillRule, color: Color)
         case fillArea(area: Area, color: Color)
         case rect(rect: [Float], radii: [Float], color: Color)
         case tris(points: [Vec2], colors: [Color])
         /// A simple polygon filled with a `ShapeGradient` (`Op::FillGradient`, `8fd139591`).
-        case fillGradient(points: [Vec2], gradient: ShapeGradient)
+        indirect case fillGradient(points: [Vec2], gradient: ShapeGradient)
         /// Compound contours filled together under `rule` with a gradient (`Op::FillCompoundGradient`).
-        case fillCompoundGradient(contours: [[Vec2]], rule: FillRule, gradient: ShapeGradient)
+        indirect case fillCompoundGradient(contours: [[Vec2]], rule: FillRule, gradient: ShapeGradient)
         /// A pre-triangulated `Area` filled with a gradient (`Op::FillAreaGradient`).
-        case fillAreaGradient(area: Area, gradient: ShapeGradient)
+        indirect case fillAreaGradient(area: Area, gradient: ShapeGradient)
         /// A (rounded) axis-aligned rectangle filled with a gradient (`Op::RectGradient`).
-        case rectGradient(rect: [Float], radii: [Float], gradient: ShapeGradient)
+        indirect case rectGradient(rect: [Float], radii: [Float], gradient: ShapeGradient)
         /// Reusable curve geometry, evaluated analytically when supported.
         indirect case fillDiagram(spec: DiagramPathSpec, offset: Vec2, color: Color, budget: PathBudget?)
     }
@@ -648,6 +654,7 @@ public struct Shape: Sendable, Equatable {
             case .stroke(let points, _, _, _, _), .fill(let points, _):
                 size.buffer(points)
             case .strokeStyled(let points, _, _, let style, _):
+                size.box(([Vec2], Bool, Float, StrokeStyle, Color).self)
                 size.buffer(points)
                 size.buffer(style.dashArray)
             case .fillCompound(let contours, _, _):
@@ -655,10 +662,7 @@ public struct Shape: Sendable, Equatable {
             case .fillArea(let area, _):
                 size.add(area.retainedBytes)
             case .fillDiagram(let spec, _, _, _):
-                // The diagram is the sole indirect case. Its optional budget
-                // lives inside the box even when the value is nil.
-                size.add(VisualFootprint.objectHeader)
-                size.add(MemoryLayout<(DiagramPathSpec, Vec2, Color, PathBudget?)>.stride)
+                size.box((DiagramPathSpec, Vec2, Color, PathBudget?).self)
                 size.add(VisualFootprint.objectHeader)
                 size.add(spec.heapBytes)
             case .rect(let rect, let radii, _):
@@ -668,15 +672,19 @@ public struct Shape: Sendable, Equatable {
                 size.buffer(points)
                 size.buffer(colors)
             case .fillGradient(let points, let gradient):
+                size.box(([Vec2], ShapeGradient).self)
                 size.buffer(points)
                 size.buffer(gradient.stops)
             case .fillCompoundGradient(let contours, _, let gradient):
+                size.box(([[Vec2]], FillRule, ShapeGradient).self)
                 size.contours(contours)
                 size.buffer(gradient.stops)
             case .fillAreaGradient(let area, let gradient):
+                size.box((Area, ShapeGradient).self)
                 size.add(area.retainedBytes)
                 size.buffer(gradient.stops)
             case .rectGradient(let rect, let radii, let gradient):
+                size.box(([Float], [Float], ShapeGradient).self)
                 size.buffer(rect)
                 size.buffer(radii)
                 size.buffer(gradient.stops)
