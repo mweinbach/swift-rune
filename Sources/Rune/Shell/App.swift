@@ -1117,6 +1117,7 @@ public struct AppWindowSpec<State> {
     public init(key: String, app: AppSpec<State>) {
         self.key = key
         self.maxNativeMaterials = clampMaxNativeMaterials(app.maxNativeMaterials)
+        self.frameLatency = app.frameLatency
         self.gpuLossPolicy = app.gpuLossPolicy
         self.wideColor = app.wideColor
         self.wideColorBlend = app.wideColorBlend
@@ -2033,6 +2034,7 @@ public struct App<State> {
         inspectSocketEndpoint = spec.inspectSocketEndpoint
         windowOptionsValue.inspectDenyInput = spec.inspectInputDenied
         gpuLossPolicyValue = spec.gpuLossPolicy
+        frameLatencyValue = spec.frameLatency
     }
 
     public init(
@@ -2840,6 +2842,8 @@ public struct App<State> {
         var copy = self; copy.unfocusedFpsValue = fps; return copy
     }
 
+    /// Request one or two frames in flight. On macOS and iOS this selects
+    /// two or three Metal drawables. The default is three drawables.
     public func frameLatency(_ frames: UInt32) -> App<State> {
         var copy = self; copy.frameLatencyValue = min(max(frames, 1), 2); return copy
     }
@@ -3078,6 +3082,7 @@ public struct App<State> {
         spec.familyFeatureDefaults = familyFeatureDefaults
         spec.gpuLossPolicy = gpuLossPolicyValue
         spec.maxNativeMaterials = maxNativeMaterialsValue
+        spec.frameLatency = frameLatencyValue
         spec.frameSink = frameSinkHook
         spec.gpuFrameSink = gpuFrameSinkHook
         spec.ambientFpsValue = ambientFpsValue

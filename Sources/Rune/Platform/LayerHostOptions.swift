@@ -6,6 +6,15 @@ import Foundation
 public struct LayerHostOptions: Equatable, Sendable {
     public static let `default` = Self()
     public private(set) var isTransparent = false
+    public private(set) var requestedFrameLatency: UInt32?
+
+    /// Override the app's frame latency for this host. Metal allows two or
+    /// three drawables, including the one currently displayed.
+    public func frameLatency(_ frames: UInt32) -> Self {
+        var copy = self
+        copy.requestedFrameLatency = min(max(frames, 1), 2)
+        return copy
+    }
 
     public init() {}
 
@@ -60,7 +69,8 @@ extension LayerHost {
     /// for transparent composition before drawing the runtime.
     public convenience init(spec: AppSpec<State>, scale: Float = 2, dark: Bool = true,
                             reducedMotion: Bool = false, options: LayerHostOptions, waker: Waker = Waker()) throws(EmbedError) {
-        let config = EmbedHostConfig(transparentBackground: options.isTransparent, initialSize: spec.size)
+        let config = EmbedHostConfig(transparentBackground: options.isTransparent, initialSize: spec.size,
+                                     frameLatency: options.requestedFrameLatency)
         #if canImport(Metal) && canImport(QuartzCore)
         do {
             try self.init(spec: spec, scale: scale, dark: dark, reducedMotion: reducedMotion, config: config, waker: waker)

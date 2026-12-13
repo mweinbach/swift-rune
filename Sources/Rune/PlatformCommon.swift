@@ -1525,12 +1525,15 @@ public struct EmbedHostConfig: Sendable, Equatable {
     public var transparentBackground: Bool
     public var forwardScrollEvents: Bool
     public var initialSize: Vec2
+    public var frameLatency: UInt32?
 
     public init(
         transparentBackground: Bool = false,
         forwardScrollEvents: Bool = true,
-        initialSize: Vec2 = Vec2(640, 480)
+        initialSize: Vec2 = Vec2(640, 480),
+        frameLatency: UInt32? = nil
     ) {
+        self.frameLatency = frameLatency.map { min(max($0, 1), 2) }
         self.transparentBackground = transparentBackground
         self.forwardScrollEvents = forwardScrollEvents
         self.initialSize = initialSize

@@ -1629,7 +1629,7 @@ public enum MacOSMetalLayerSurface {
         frameLatency: UInt8
     ) {
         layer.displaySyncEnabled = vsync
-        let count = Int(WindowPresentMode.frameLatency(requested: UInt32(frameLatency), macOS: true, fallback: 2)) + 1
+        let count = WindowPresentMode.drawableCount(frameLatency: UInt32(frameLatency))
         if layer.maximumDrawableCount != count {
             layer.maximumDrawableCount = count
         }

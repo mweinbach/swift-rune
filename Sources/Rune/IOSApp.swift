@@ -80,6 +80,7 @@ public enum IOSApp {
         app.wideColorDepthValue = spec.wideColorDepth
         app.systemChromeValue = spec.systemChrome
         app.maxNativeMaterialsValue = spec.maxNativeMaterials
+        app.frameLatencyValue = spec.frameLatency
         let controller = try makeViewController(app, parsed: parsed)
         controller.runeView.runtime.onAppFileDrop = spec.onFileDrop
         controller.runeView.runtime.onFileDrop = spec.onFileDropPhase
@@ -112,7 +113,8 @@ public enum IOSApp {
             runtime: runtime,
             timeScale: parsed.timeScale,
             respectSystemAppearance: parsed.darkOverride == nil && app.dark == nil,
-            backend: (parsed.forceCPU || app.cpuFirstMode.effective() == .only) ? .software : app.gpuBackendPreference
+            backend: (parsed.forceCPU || app.cpuFirstMode.effective() == .only) ? .software : app.gpuBackendPreference,
+            frameLatency: app.frameLatencyValue
         )
         controller.configure(app)
         controller.runeView.forcesReducedMotion = parsed.reducedMotion
@@ -199,6 +201,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
     private var inspectPresents: UInt64 = 0
     private var inspectAppearance: ColorScheme?
     private let startTime: TimeInterval
+    private let drawableCount: Int
     private struct Contact {
         let button: PointerButton?
         var sample: PointerTelemetry
@@ -332,7 +335,8 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         runtime: Runtime<State>,
         timeScale: Double = 1.0,
         respectSystemAppearance: Bool = true,
-        backend: GpuBackend = .auto
+        backend: GpuBackend = .auto,
+        frameLatency: UInt32? = nil
     ) throws {
         self.runtime = runtime
         #if os(iOS)
@@ -345,6 +349,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         #endif
         self.respectSystemAppearance = respectSystemAppearance
         self.startTime = CACurrentMediaTime()
+        self.drawableCount = WindowPresentMode.drawableCount(frameLatency: frameLatency)
         #if canImport(Metal)
         try GpuBackendPolicy.checkWindowBackend(backend)
         if GpuBackendPolicy.windowBackend(backend) == .software {
@@ -379,6 +384,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
                 "drawableSize": NSNull(),
             ]
             metalLayer.device = gpu.device
+            if metalLayer.maximumDrawableCount != drawableCount { metalLayer.maximumDrawableCount = drawableCount }
             MetalWindowColor(metalLayer, wide: runtime.edrWideColor, srgbBlend: runtime.srgbBlend,
                              depth: runtime.wideColorDepth()).apply(to: metalLayer)
             // Backdrop and custom compositor passes sample the drawable texture.
@@ -1181,6 +1187,7 @@ public final class RuneIOSView<State>: UIView, UITextInput {
         cpuContent?.contentsScale = CGFloat(scale)
         #if canImport(Metal) && canImport(QuartzCore)
         if let metalLayer = layer as? CAMetalLayer {
+            if metalLayer.maximumDrawableCount != drawableCount { metalLayer.maximumDrawableCount = drawableCount }
             let px = IOSInsets.drawableSizePx(viewport, scale: scale)
             let extent = CGSize(width: CGFloat(px.width), height: CGFloat(px.height))
             if metalLayer.contentsScale != CGFloat(scale) || metalLayer.drawableSize != extent {
@@ -2098,14 +2105,16 @@ public final class RuneIOSViewController<State>: UIViewController {
         runtime: Runtime<State>,
         timeScale: Double = 1.0,
         respectSystemAppearance: Bool = true,
-        backend: GpuBackend = .auto
+        backend: GpuBackend = .auto,
+        frameLatency: UInt32? = nil
     ) throws {
         self.runeView = try RuneIOSView(
             frame: .zero,
             runtime: runtime,
             timeScale: timeScale,
             respectSystemAppearance: respectSystemAppearance,
-            backend: backend
+            backend: backend,
+            frameLatency: frameLatency
         )
         super.init(nibName: nil, bundle: nil)
         handle.attach(runeView)

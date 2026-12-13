@@ -44,6 +44,7 @@ public struct AppSpec<State> {
     public var frameSink: (any FrameSink)? = nil
     public var gpuFrameSink: (any GpuFrameSink)? = nil
     public var maxNativeMaterials = MAX_NATIVE_MATERIALS
+    public var frameLatency: UInt32?
     public var gpuLossPolicy: GpuLossPolicy = .default
     var settleState: ((State) -> Bool)?
     var settleTimeout: Double?

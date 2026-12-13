@@ -178,7 +178,8 @@ public final class LayerHost<State> {
 
         self.runtime = runtime
         config = EmbedHostConfig(transparentBackground: options.isTransparent || app.windowOptionsValue.transparent,
-                                 initialSize: size.logical)
+                                 initialSize: size.logical,
+                                 frameLatency: options.requestedFrameLatency ?? app.frameLatencyValue)
         nativeCompositor = app.compositorValue
         observability = FrameReports(app: app).host
         lastViewport = size.logical
@@ -239,7 +240,9 @@ public final class LayerHost<State> {
         let size = EmbedViewport(initialSize, scale: scale, maxDimension: 16_384)
         self.runtime = Self.makeRuntime(spec: spec, viewport: size.logical, scale: size.scale,
                                         dark: dark, reducedMotion: reducedMotion, waker: waker)
-        self.config = config
+        var resolved = config
+        resolved.frameLatency = (config.frameLatency ?? spec.frameLatency).map { min(max($0, 1), 2) }
+        self.config = resolved
         self.lastViewport = size.logical
         self.lastScale = size.scale
         self.suspended = size.suspended
@@ -283,7 +286,9 @@ public final class LayerHost<State> {
         let size = EmbedViewport(initialSize, scale: scale, maxDimension: 16_384)
         self.runtime = Self.makeRuntime(spec: spec, viewport: size.logical, scale: size.scale,
                                         dark: dark, reducedMotion: reducedMotion, waker: waker)
-        self.config = config
+        var resolved = config
+        resolved.frameLatency = (config.frameLatency ?? spec.frameLatency).map { min(max($0, 1), 2) }
+        self.config = resolved
         self.lastViewport = size.logical
         self.lastScale = size.scale
         self.suspended = size.suspended
@@ -325,6 +330,8 @@ public final class LayerHost<State> {
         #if canImport(Metal) && canImport(QuartzCore)
         if let layer {
             renderer?.releaseDamageRetained()
+            let count = WindowPresentMode.drawableCount(frameLatency: config.frameLatency)
+            if layer.maximumDrawableCount != count { layer.maximumDrawableCount = count }
             layer.contentsScale = CGFloat(resolvedScale)
             layer.drawableSize = CGSize(width: CGFloat(size.width), height: CGFloat(size.height))
         }
@@ -732,6 +739,8 @@ extension LayerHost {
         self.layer = layer
         renderer = next
         layer.device = next.device
+        let count = WindowPresentMode.drawableCount(frameLatency: config.frameLatency)
+        if layer.maximumDrawableCount != count { layer.maximumDrawableCount = count }
         layer.isOpaque = !isTransparent
         MetalWindowColor(layer, wide: runtime.edrWideColor, srgbBlend: runtime.srgbBlend,
                          depth: runtime.wideColorDepth()).apply(to: layer)
@@ -770,7 +779,8 @@ extension LayerHost {
         return try EmbedError.wrapping {
             var spec = spec
             spec.makeState = { state }
-            let config = EmbedHostConfig(transparentBackground: options.isTransparent, initialSize: viewport)
+            let config = EmbedHostConfig(transparentBackground: options.isTransparent, initialSize: viewport,
+                                         frameLatency: options.requestedFrameLatency)
             return try LayerHost(layer: layer, spec: spec, scale: scale, dark: dark, config: config, waker: wake)
         }
     }
@@ -800,7 +810,8 @@ extension LayerHost {
         // No app callbacks run until validation and graphics initialization succeed.
         var spec = spec
         spec.makeState = { state }
-        let config = EmbedHostConfig(transparentBackground: options.isTransparent, initialSize: initial.logical)
+        let config = EmbedHostConfig(transparentBackground: options.isTransparent, initialSize: initial.logical,
+                                     frameLatency: options.requestedFrameLatency)
         let host = LayerHost(spec: spec, scale: initial.scale, dark: dark, config: config, waker: wake)
         host.nativeSurface = surface
         host.attached(viewport: viewport, scale: scale, limit: surface.maxDimension)

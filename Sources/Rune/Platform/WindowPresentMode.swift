@@ -24,10 +24,14 @@ enum WindowPresentMode: Sendable, Equatable, CaseIterable {
         return self == .autoNoVsync || self == .immediate ? .unpaced : .vsync
     }
 
-    /// Explicit macOS latency chooses two or three drawables. Even at
-    /// 60 Hz, keep the platform default when there was no request.
-    static func frameLatency(requested: UInt32?, macOS: Bool, fallback: UInt32) -> UInt32 {
-        guard macOS, let requested else { return fallback }
+    /// Supported desktop and iOS surfaces keep the default at every refresh
+    /// rate unless the app explicitly asks for a smaller swap chain.
+    static func frameLatency(requested: UInt32?, honorsRequest: Bool, fallback: UInt32) -> UInt32 {
+        guard honorsRequest, let requested else { return fallback }
         return min(max(requested, 1), 2)
+    }
+
+    static func drawableCount(frameLatency: UInt32?) -> Int {
+        Int(Self.frameLatency(requested: frameLatency, honorsRequest: true, fallback: 2)) + 1
     }
 }

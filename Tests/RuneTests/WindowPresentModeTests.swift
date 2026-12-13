@@ -29,12 +29,12 @@ struct WindowPresentModeTests {
         }
     }
 
-    @Test func defaultLatencyIsStableAndOnlyMacWindowsHonorAnOverride() {
-        #expect(WindowPresentMode.frameLatency(requested: nil, macOS: true, fallback: 2) == 2)
+    @Test func defaultLatencyIsStableAndSupportedHostsClampAnOverride() {
+        #expect(WindowPresentMode.frameLatency(requested: nil, honorsRequest: true, fallback: 2) == 2)
         for n in [UInt32(0), 1, 2, 3, .max] {
-            #expect(WindowPresentMode.frameLatency(requested: n, macOS: false, fallback: 1) == 1)
-            #expect(WindowPresentMode.frameLatency(requested: n, macOS: false, fallback: 2) == 2)
-            #expect(WindowPresentMode.frameLatency(requested: n, macOS: true, fallback: 2) == (n <= 1 ? 1 : 2))
+            #expect(WindowPresentMode.frameLatency(requested: n, honorsRequest: false, fallback: 1) == 1)
+            #expect(WindowPresentMode.frameLatency(requested: n, honorsRequest: false, fallback: 2) == 2)
+            #expect(WindowPresentMode.frameLatency(requested: n, honorsRequest: true, fallback: 2) == (n <= 1 ? 1 : 2))
         }
     }
 
