@@ -43,7 +43,7 @@ struct RuntimeColdTrimTests {
         #expect(runtime.memo.len >= 241)
         let system = runtime.textSystem
         let desktop = ParagraphState.keepsWarmLayouts
-        let target: UInt64 = desktop ? 3_850_000 : 160 << 10
+        let target: UInt64 = desktop ? 1_700_000 : 160 << 10
         let body = String(repeating: "let value = compute_diff_hunk(line_index, &source_buffer, &target_buffer) ", count: 4)
         for i in 0..<1_024 {
             if system.cachedLayoutBytes >= target { break }
@@ -58,7 +58,7 @@ struct RuntimeColdTrimTests {
         let memos = runtime.memo.len
         #expect(memos >= 100)
         if desktop {
-            #expect(before >= target && before <= 4 << 20)
+            #expect(before >= target && before <= 2 << 20)
             runtime.trimUnused()
             #expect(system.cachedLayoutBytes == before)
             #expect(runtime.memo.len == memos)
