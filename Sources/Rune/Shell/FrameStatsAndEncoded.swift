@@ -181,6 +181,11 @@ public final class FrameReports<State> {
         isInactive ? nil : reportCount
     }
 
+    /// The last reported attempt. Absent until tracking has reported a frame.
+    public var lastSeq: UInt64? {
+        isInactive || reportCount == 0 ? nil : reportCount - 1
+    }
+
     public static func withObservability(
         onFrameEncoded: ((FrameEncoded) -> Void)?,
         trackSeq: Bool,

@@ -64,6 +64,17 @@ struct GLProgramArchiveTests {
             archive.insert(.init(format: UInt32(i), bytes: [8]), key: key)
         }
         #expect(archive.count == 256)
+        let size = archive.retainedBytes
+        var reserved = [UInt8](repeating: 11, count: 32)
+        reserved.reserveCapacity(1024)
+        let payload = [UInt8](repeating: 6, count: 4096)
+        let extra = GLProgramArchive()
+        #expect(extra.insert(.init(format: 5, bytes: payload), key: reserved))
+        let charged = extra.retainedBytes
+        #expect(charged >= reserved.capacity + payload.capacity)
+        #expect(extra.remove(Array(repeating: 11, count: 32)))
+        #expect(charged - extra.retainedBytes == reserved.capacity + payload.capacity)
+        #expect(archive.retainedBytes == size)
         #expect(archive[first] == nil && archive[second] == nil)
         #expect(GLProgramArchive.decode(archive.encode())?.count == 256)
     }
@@ -77,6 +88,8 @@ struct GLProgramArchiveTests {
         let first = GLProgramArchive.Binary(format: 7, bytes: [1])
         let second = GLProgramArchive.Binary(format: 8, bytes: [2])
         let device = GLDeviceProgramCache(directory: root, key: key, policy: .private)
+        let open = WGPU_CPU_PIPELINE_CACHE_BYTES + WGPU_CPU_PIPELINE_CACHE_COORD_BYTES
+        #expect(device.wgpuCpuLeasedBytes == open)
         #expect(device.begin(a) == nil)
         #expect(device.begin(b) == nil)
         device.finish(a, binary: first, invalid: false)
@@ -87,7 +100,9 @@ struct GLProgramArchiveTests {
         #expect(device.coordinator.waitForDrain(until: Date(timeIntervalSinceNow: 10)))
         device.requestRelease()
         #expect(!device.isOpen)
+        #expect(device.wgpuCpuLeasedBytes == WGPU_CPU_PIPELINE_CACHE_COORD_BYTES)
         #expect(device.begin(b) == second)
+        #expect(device.wgpuCpuLeasedBytes > open)
         device.finish(b, binary: nil, invalid: false)
         #expect(device.begin(a) == first)
         device.finish(a, binary: nil, invalid: true)

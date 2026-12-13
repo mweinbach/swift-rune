@@ -258,6 +258,8 @@ void rune_overlay_ime_allow(RuneLinuxOverlay *s, int allowed) {
     } else {
         s->ime_allowed = s->composing = FALSE;
         gtk_im_context_reset(s->ime);
+        GdkRectangle empty = {0, 0, 0, 0};
+        gtk_im_context_set_cursor_location(s->ime, &empty);
         gtk_im_context_focus_out(s->ime);
         gtk_im_context_set_client_window(s->ime, NULL);
     }

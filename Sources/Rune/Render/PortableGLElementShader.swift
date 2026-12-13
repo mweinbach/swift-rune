@@ -15,6 +15,13 @@ final class PortableGLElementShaders {
     private var entries: [Entry] = []
     private var retired: [UInt32] = []
     private var records: [UInt32] = []
+    private let memory = GpuCpuMemory()
+
+    private func syncMemory() {
+        let linked = entries.reduce(0) { $0 + ($1.program == 0 ? 0 : 1) }
+        let backing = entries.capacity * MemoryLayout<Entry>.stride + retired.capacity * MemoryLayout<UInt32>.stride
+        memory.sync(backing: backing, pipelines: linked + retired.count)
+    }
     private var format: UInt64 { 1 } // The context chooses one isolated layer format at setup.
     var wake: Waker?
     var sync = false
@@ -158,6 +165,7 @@ final class PortableGLElementShaders {
             if evicted.program != 0 { retired.append(evicted.program) }
         }
         entries.append(Entry(hash: hash, program: program))
+        syncMemory()
     }
 
     private func link(_ source: String, on handle: OpaquePointer) -> UInt32 {
@@ -170,8 +178,10 @@ final class PortableGLElementShaders {
     }
 
     private func releaseRetired(on handle: OpaquePointer) {
+        guard !retired.isEmpty else { return }
         for program in retired { rune_gl_delete_element_program(handle, program) }
         retired.removeAll(keepingCapacity: true)
+        syncMemory()
     }
 
     func withPrograms<T>(_ frame: RenderFrame, on handle: OpaquePointer, _ body: () throws -> T) rethrows -> T {
@@ -228,6 +238,7 @@ final class PortableGLElementShaders {
         entries = []
         retired = []
         records = []
+        memory.sync()
         wake = nil
     }
 }

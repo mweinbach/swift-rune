@@ -58,11 +58,17 @@ internal struct AccessibilityTreeEdges {
         PaintKeep.bytes(roots) + PaintKeep.bytes(childOffsets) + PaintKeep.bytes(childSlots)
     }
 
+    var oversized: Bool {
+        AccessibilityBufferTrim.oversized(childOffsets.capacity, childOffsets.count)
+            || AccessibilityBufferTrim.oversized(childSlots.capacity, childSlots.count)
+            || AccessibilityBufferTrim.oversized(roots.capacity, roots.count)
+    }
+
     mutating func rest(valid: Bool) {
         if valid {
-            PaintKeep.shrinkArray(&roots, maxCapacity: 64)
-            PaintKeep.shrinkArray(&childOffsets, maxCapacity: 64)
-            PaintKeep.shrinkArray(&childSlots, maxCapacity: 64)
+            AccessibilityBufferTrim.array(&roots, floor: 64)
+            AccessibilityBufferTrim.array(&childOffsets, floor: 64)
+            AccessibilityBufferTrim.array(&childSlots, floor: 64)
         } else {
             roots = []
             childOffsets = []
@@ -115,12 +121,14 @@ struct AccessibilityProjectionStats {
     var nodesReused = 0
     var subtreesReused = 0
     var fingerprintsReused = 0
+    var geometryReads = 0
 }
 
 // Allocate arrays on the first accessibility read. Across commits only move
 // complete spans with unchanged authoring, topology and inherited state.
 final class AccessibilityProjectionCache {
     var stats: AccessibilityProjectionStats { current.stats }
+    var retainedNodeCapacity: Int { current.mounts.capacity }
     let frameIndex = AccessibilityFrameIndex()
     private var current = AccessibilityProjectionRead()
     fileprivate private(set) var generation: UInt64 = 0
@@ -198,6 +206,7 @@ final class AccessibilityProjectionCache {
         read.inUse = false
         guard current === read else { return }
         read.finishRead()
+        if read.oversized { read.rest() }
         syncGauge()
     }
 
@@ -348,13 +357,20 @@ private final class AccessibilityProjectionRead {
         payloadsChanged = false
     }
 
+    /// Walk temporaries are scoped locals. Only the reusable topology
+    /// buffers can retain an unusually large previous frame.
+    var oversized: Bool {
+        edges.oversized || AccessibilityBufferTrim.oversized(mounts.capacity, mounts.count)
+            || AccessibilityBufferTrim.oversized(slots.capacity, slots.count)
+    }
+
     func rest() {
         if !edgesValid { mounts = [] }
-        else { PaintKeep.shrinkArray(&mounts, maxCapacity: 64) }
+        else { AccessibilityBufferTrim.array(&mounts, floor: 64) }
         edges.rest(valid: edgesValid)
-        PaintKeep.shrinkArray(&slots, maxCapacity: 64)
-        PaintKeep.shrinkArray(&retainedRanges, maxCapacity: 16)
-        if pending != nil { PaintKeep.shrinkArray(&pending!, maxCapacity: 16) }
+        AccessibilityBufferTrim.array(&slots, floor: 64)
+        AccessibilityBufferTrim.array(&retainedRanges, floor: 16)
+        if pending != nil { AccessibilityBufferTrim.array(&pending!, floor: 16) }
     }
 
     func committed(reusing ranges: [(current: Range<Int>, previous: Range<Int>)]) {
@@ -924,6 +940,8 @@ public extension Runtime {
         }
         let mounts = storage.mounts
         @inline(__always) func currentRect(_ index: Int) -> MotionRect {
+            // Projection already rejected hidden or transparent ancestors.
+            storage.stats.geometryReads += 1
             let mount = mounts[index]
             if let presentedSlots { return presentedSlots[index] ?? mount.rect }
             return presentedRectByPath[mount.path] ?? mount.rect
@@ -2170,20 +2188,27 @@ public final class MacOSAccessibilityHost {
             }
         }
         guard runtime.shouldSyncDesktopAccessibility(heldWords: heldWords) else { return false }
+        let projection = RuneExecutionContext.uptimeNanoseconds
         let announcement = runtime.nextNativeAnnouncement(held: heldWords)
         let stamp = runtime.accessibilityFrameStamp(title: runtime.windowTitle, announcement: announcement)
         let transform = RuneAXTextField.viewToScreen(view)
         if !force, !heldWords, let stamp, let previous = runtimeStamp, stamp.sameContent(as: previous),
            callbacks === lastCallbacks, !announcementChanged(announcement) {
             let moved = viewTransform != transform || previous.presentation != stamp.presentation
+            let geometryStart = moved ? RuneExecutionContext.uptimeNanoseconds : 0
             if !moved || refreshGeometry(runtime, transform: transform) {
+                if moved {
+                    runtime.finishAccessibilityDispatch(projectingSince: projection, started: geometryStart)
+                }
                 runtimeStamp = stamp
                 runtime.finishNativeAnnouncement()
                 return false
             }
         }
         let tree = runtime.nativeAccessibilitySnapshot()
+        let dispatch = RuneExecutionContext.uptimeNanoseconds
         let held = update(tree: tree, announcement: announcement, parentView: view, callbacks: callbacks, transform: transform)
+        runtime.finishAccessibilityDispatch(projectingSince: projection, started: dispatch)
         runtime.finishNativeAnnouncement(held: held)
         runtimeStamp = stamp
         return held

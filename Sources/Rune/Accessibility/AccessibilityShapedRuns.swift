@@ -30,12 +30,14 @@ enum AccessibilityShapedRuns {
             func at(_ index: Int) -> Float { index < line.carets.count ? line.carets[index] : last }
             let positions = lengths.indices.map { (at($0) - line.rect[0]) * scale.x }
             let widths = lengths.indices.map { (at($0 + 1) - at($0)) * scale.x }
-            result.append(PositionedA11yRun(range: line.range,
+            let run = PositionedA11yRun(range: line.range,
                 rect: [rect.x + line.rect[0] * scale.x, rect.y + line.rect[1] * scale.y,
                        line.rect[2] * scale.x, line.rect[3] * scale.y],
                 lengths: lengths, positions: positions, widths: widths,
                 wordStarts: words(in: text, range: line.range, lengths: lengths, lineStart: true),
-                continuesLine: false))
+                continuesLine: false)
+            run.forEachChunk(value: part) { chunk, _, _, _ in result.append(chunk) }
+            guard result.count <= PositionedA11yRun.maxRuns else { return nil }
             byte = line.range.upperBound
         }
         return byte == text.utf8.count ? result : nil

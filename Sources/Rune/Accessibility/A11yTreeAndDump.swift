@@ -119,10 +119,12 @@ public final class AccessibilityTreeState {
             + PaintKeep.bytes(previousLiveSigs) + sentPayloadBytes
     }
 
+    var sentCapacity: Int { previous.capacity }
+
     func rest() {
-        PaintKeep.shrinkDict(&previous, maxCapacity: 64)
-        PaintKeep.shrinkDict(&liveModal, maxCapacity: 16)
-        PaintKeep.shrinkDict(&previousLiveSigs, maxCapacity: 16)
+        AccessibilityBufferTrim.dictionary(&previous, floor: 64)
+        AccessibilityBufferTrim.dictionary(&liveModal, floor: 16)
+        AccessibilityBufferTrim.dictionary(&previousLiveSigs, floor: 16)
         memory.set(RuntimeCacheGauge.accessibility, estimatedBytes)
     }
 
@@ -461,7 +463,12 @@ public final class AccessibilityTreeState {
 
         previous = next
         sentPayloadBytes = payloadBytes
-        memory.set(RuntimeCacheGauge.accessibility, estimatedBytes)
+        if AccessibilityBufferTrim.oversized(previous.capacity, previous.count)
+            || AccessibilityBufferTrim.oversized(liveModal.capacity, liveModal.count) {
+            rest()
+        } else {
+            memory.set(RuntimeCacheGauge.accessibility, estimatedBytes)
+        }
         needsFullTree = false
         held = hold
         lastChanges = AccessibilityChanges(structure: structureChanged, moved: moved)

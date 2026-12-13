@@ -31,6 +31,8 @@ int rune_gl_prepare_blur_atlas(RuneGL *renderer, const char *vertex, const char 
 void rune_gl_frame_blur_atlas(RuneGL *renderer, const uint32_t *runs, size_t count,
                               size_t first_composite, const void *vertices, size_t vertex_count);
 size_t rune_gl_layer_cpu_bytes(const RuneGL *renderer);
+/// Linked built-in programs only. Element shader handles belong to the caller.
+size_t rune_gl_linked_program_count(const RuneGL *renderer);
 RuneGLBlurAtlasStats rune_gl_blur_atlas_stats(const RuneGL *renderer);
 
 /* Ordered, borrowed one-leaf cutouts. Each record contains 32 words:

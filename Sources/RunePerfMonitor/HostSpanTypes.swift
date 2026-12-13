@@ -138,6 +138,7 @@ public struct HostSpanEntries: RandomAccessCollection, Sendable, Equatable {
 public struct StageMicroseconds: RandomAccessCollection, Sendable, Equatable {
     private var firstValues = SIMD16<UInt32>.zero
     private var lastValues = SIMD4<UInt32>.zero
+    private var fallback: UInt32 = 0
     private let length: UInt8
 
     init(count: Int = exportStageCount) {
@@ -149,10 +150,11 @@ public struct StageMicroseconds: RandomAccessCollection, Sendable, Equatable {
     public var endIndex: Int { Int(length) }
 
     public internal(set) subscript(index: Int) -> UInt32 {
-        get { index < 16 ? firstValues[index] : lastValues[index - 16] }
+        get { index < 16 ? firstValues[index] : index < 20 ? lastValues[index - 16] : fallback }
         set {
             if index < 16 { firstValues[index] = newValue }
-            else { lastValues[index - 16] = newValue }
+            else if index < 20 { lastValues[index - 16] = newValue }
+            else { fallback = newValue }
         }
     }
 }

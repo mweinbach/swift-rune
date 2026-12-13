@@ -725,6 +725,13 @@ size_t rune_layers_cache_textures(const RuneGLLayers *layers, RuneGLCachedTextur
     return rune_cache_textures(layers->cache, out, capacity);
 }
 
+size_t rune_layers_program_count(const RuneGLLayers *layers) {
+    if (!layers) return 0;
+    // The root falls back to the general compositor until its own link succeeds.
+    return (layers->program != 0) + (layers->root_program && layers->root_program != layers->program)
+        + (layers->pinned.program != 0) + (layers->production_blur != NULL);
+}
+
 size_t rune_layers_cpu_bytes(const RuneGLLayers *layers) {
     if (!layers) return 0;
     return sizeof(*layers) + layers->capacity * sizeof(*layers->levels)

@@ -167,6 +167,7 @@ public func stagePrettyLabel(_ stage: FrameStage) -> String {
     case .systemFontFallback: "Font fallback"
     case .input: "Input"
     case .motion: "Motion"
+    case .a11y: "A11y"
     case .glyphAtlas: "Glyph atlas"
     case .textWarm: "Text warm"
     case .text: "Text"

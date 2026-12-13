@@ -36,7 +36,8 @@ final class DesktopSpellChecker: DictionarySpellCheckBackend, @unchecked Sendabl
     private var generation: UInt64 = 0
 
     // Canonically equivalent Swift Strings can have different UTF-8 byte ranges.
-    private var cache: [Data: [Range<Int>]] = [:]
+    private var cache = SpellRangeCache<Data>()
+    private let memory = SpellCacheMemory()
 
     var installedLanguages: [String] {
         if let list = lock.withLock({ installed }) { return list }
@@ -132,8 +133,9 @@ final class DesktopSpellChecker: DictionarySpellCheckBackend, @unchecked Sendabl
         if cacheable {
             lock.withLock {
                 guard self.generation == generation else { return }
-                if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
-                cache[bytes] = result
+                cache.clearOverflow(limit: 256, incoming: 1)
+                cache.insert(result, for: bytes, keyBytes: SpellCacheMemory.dataBytes(bytes))
+                memory.sync(cache.bytes)
             }
         }
         return result
@@ -187,7 +189,8 @@ final class DesktopSpellChecker: DictionarySpellCheckBackend, @unchecked Sendabl
 
     private func invalidateCache() {
         generation &+= 1
-        cache.removeAll(keepingCapacity: true)
+        cache.reset()
+        memory.sync(0)
     }
 }
 #endif

@@ -13,6 +13,11 @@ struct BoundedPipelineEntries<Key: Equatable, Value> {
     }
 
     var count: Int { entries.count }
+    var retainedBytes: Int { entries.capacity * MemoryLayout<(key: Key, value: Value)>.stride }
+
+    func total(_ estimate: (Value) -> Int) -> Int {
+        entries.reduce(0) { $0 + estimate($1.value) }
+    }
     var isEmpty: Bool { entries.isEmpty }
 
     mutating func get(_ key: Key) -> Value? {
@@ -72,7 +77,11 @@ final class DevicePipelineRegistry: @unchecked Sendable {
         let variant: AnyHashable
         let type: ObjectIdentifier
     }
-    private typealias Family = BoundedPipelineEntries<Key, Any>
+    private struct Entry {
+        let value: Any
+        let pipelineCount: Int
+    }
+    private typealias Family = BoundedPipelineEntries<Key, Entry>
     private final class Slot {
         let generation: UInt64
         let onEvict: () -> Void
@@ -80,10 +89,24 @@ final class DevicePipelineRegistry: @unchecked Sendable {
         var owners = 0
         var revision: UInt64 = 0
         var families: [String: Family] = [:]
+        let memory = GpuCpuMemory()
+
+        // Compute only after cache mutations. A single linked state and a
+        // group of format or blend variants can share the same family.
+        func syncMemory() {
+            var storage = RenderHeapStorage.mapBytes(families)
+            var count = 0
+            for family in families.values {
+                storage += family.retainedBytes
+                count += family.total { $0.pipelineCount }
+            }
+            memory.sync(backing: storage, device: true, pipelines: count)
+        }
 
         init(generation: UInt64, onEvict: @escaping () -> Void) {
             self.generation = generation
             self.onEvict = onEvict
+            syncMemory()
         }
     }
 
@@ -124,6 +147,9 @@ final class DevicePipelineRegistry: @unchecked Sendable {
             guard let slot = slots[owner.device], slot.generation == owner.generation else { return nil }
             slot.owners -= 1
             guard lost || slot.owners == 0 else { return nil }
+            // A late compiler can still hold the retired slot, but can
+            // never publish to it after loss or final release.
+            slot.memory.sync()
             return slots.removeValue(forKey: owner.device)
         }
         retired?.onEvict()
@@ -143,6 +169,10 @@ final class DevicePipelineRegistry: @unchecked Sendable {
         return try gate.withBuild(build)
     }
 
+    func wgpuCpuLeasedBytes(for device: ObjectIdentifier) -> Int {
+        lock.withLock { slots[device]?.memory.bytes ?? 0 }
+    }
+
     func count(for device: ObjectIdentifier, family: String? = nil) -> Int {
         lock.withLock {
             guard let slot = slots[device] else { return 0 }
@@ -154,7 +184,7 @@ final class DevicePipelineRegistry: @unchecked Sendable {
     /// Never invoke a driver or call user code under the registry lock.
     /// A concurrent winner may be adopted only within the same generation.
     func resolve<Value>(device: ObjectIdentifier, family: String, module: AnyHashable, variant: AnyHashable,
-                        build: () throws -> Value) rethrows -> Value {
+                        pipelineCount: Int = 1, build: () throws -> Value) rethrows -> Value {
         if Self.isBypassed { return try build() }
         let key = Key(module: module, variant: variant, type: ObjectIdentifier(Value.self))
         let (slot, revision, cached): (Slot?, UInt64, Value?) = lock.withLock {
@@ -162,16 +192,18 @@ final class DevicePipelineRegistry: @unchecked Sendable {
             // Casting a missing Any? directly to an optional Value produces
             // .some(nil). Unwrap presence first, including for try? callers.
             let cached = slot.families[family]?.get(key)
-            return (slot, slot.revision, cached.flatMap { $0 as? Value })
+            return (slot, slot.revision, cached.flatMap { $0.value as? Value })
         }
         if let cached { return cached }
         guard let slot else { return try build() }
         let built = try slot.shaderBuilds.withBuild(build)
-        var retired: Any?
+        var retired: Entry?
         let result = lock.withLock {
             guard slots[device] === slot, slot.revision == revision else { return built }
-            if let value = slot.families[family]?.get(key), let winner = value as? Value { return winner }
-            retired = slot.families[family, default: Family()].insert(key, built)
+            if let value = slot.families[family]?.get(key), let winner = value.value as? Value { return winner }
+            let entry = Entry(value: built, pipelineCount: pipelineCount)
+            retired = slot.families[family, default: Family()].insert(key, entry)
+            slot.syncMemory()
             return built
         }
         withExtendedLifetime(retired) {}
@@ -189,6 +221,7 @@ final class DevicePipelineRegistry: @unchecked Sendable {
                     retired.append(contentsOf: slot.families.values)
                     slot.families.removeAll()
                 }
+                slot.syncMemory()
             }
         }
         withExtendedLifetime(retired) {}

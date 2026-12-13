@@ -70,6 +70,11 @@ struct RewindDeque<Element: Sendable>: Sendable {
         start = 0
     }
 
+    mutating func trimForBudget(minimum: Int) {
+        let floor = max(count, minimum)
+        if capacity > floor * 2 { rebuild(capacity: floor) }
+    }
+
     mutating func trim(minimum: Int = 0, exact: Bool = false) {
         let trigger = exact ? count : max(minimum, count + count / 2)
         if capacity > trigger {
@@ -160,4 +165,5 @@ struct RewindFrameClock: Sendable {
     }
 
     mutating func trim(exact: Bool) { anchors.trim(exact: exact) }
+    mutating func trimForBudget() { anchors.trimForBudget(minimum: 4) }
 }

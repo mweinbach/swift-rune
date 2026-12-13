@@ -88,26 +88,30 @@ struct StatsWindow {
     private struct StageSums {
         private var first = SIMD16<UInt64>.zero
         private var last = SIMD4<UInt64>.zero
+        private var fallback: UInt64 = 0
         subscript(_ i: Int) -> UInt64 {
-            get { i < 16 ? first[i] : last[i - 16] }
+            get { i < 16 ? first[i] : i < 20 ? last[i - 16] : fallback }
             set {
                 if i < 16 { first[i] = newValue }
-                else { last[i - 16] = newValue }
+                else if i < 20 { last[i - 16] = newValue }
+                else { fallback = newValue }
             }
         }
     }
 
     struct Slot {
-        private let times: StageTimes
-        private let allocations: UInt64
+        fileprivate var times: StageTimes
+        // Keep a statistics slot within 112 bytes, matching the compact
+        // export counter. FrameSample.uiAlloc retains the full traffic.
+        private let allocations: UInt32
         private let cacheCounts: FrameCacheCounts
         private let inputNs: UInt32
-        private let flags: UInt8
+        fileprivate var flags: UInt8
 
         init(stages: StageTimes?, cache: FrameCacheCounts?, inputToFrame: Duration?,
              uiAllocBytes: UInt64?, breached: Bool) {
             times = stages ?? .init()
-            allocations = uiAllocBytes ?? 0
+            allocations = UInt32(clamping: uiAllocBytes ?? 0)
             cacheCounts = cache ?? .init()
             inputNs = inputToFrame.map { min(UInt32.max - 1, UInt32(clamping: $0.monitorNanoseconds)) } ?? .max
             flags = (breached ? 1 : 0) | (stages != nil ? 2 : 0)
@@ -117,7 +121,7 @@ struct StatsWindow {
         var breached: Bool { flags & 1 != 0 }
         var stages: StageTimes? { flags & 2 != 0 ? times : nil }
         var cache: FrameCacheCounts? { flags & 4 != 0 ? cacheCounts : nil }
-        var uiAllocBytes: UInt64? { flags & 8 != 0 ? allocations : nil }
+        var uiAllocBytes: UInt64? { flags & 8 != 0 ? UInt64(allocations) : nil }
         var inputToFrame: Duration? { inputNs == .max ? nil : .nanoseconds(inputNs) }
     }
 
@@ -142,6 +146,28 @@ struct StatsWindow {
                         uiAllocBytes: uiAllocBytes, breached: breached)
         if let previous = slots.push(slot) { update(previous, adding: false) }
         update(slot, adding: true)
+    }
+
+    /// A11y delivery can arrive after the last draw. Update its exclusive
+    /// stage and promote the whole sample if it just crossed the budget.
+    mutating func addLatestStage(_ stage: FrameStage, duration: Duration, nowBreached: Bool) {
+        guard var slot = slots.last else { return }
+        let index = stageIndex(stage)
+        if slot.stages == nil {
+            slot.flags |= 2
+            eligibleCount += 1
+        }
+        let old = slot.times[nanos: index]
+        slot.times.addStage(stage, duration: duration)
+        let delta = slot.times[nanos: index] - old
+        sums[index] += delta
+        if slot.breached {
+            breaches[index] += delta
+        } else if nowBreached {
+            slot.flags |= 1
+            for i in 0..<exportStageCount { breaches[i] += slot.times[nanos: i] }
+        }
+        slots.replaceNewest(slot)
     }
 
     private mutating func update(_ slot: Slot, adding: Bool) {

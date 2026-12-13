@@ -62,6 +62,12 @@ struct PresentedScales {
         return .still
     }
 
+    /// Ignore motion bookkeeping when scale and visibility did not change.
+    /// The layout generation separately identifies the ordered mount slots.
+    func sameAccessibilityGeometry(as other: Self) -> Bool {
+        seen == other.seen && samples == other.samples && scaleByPath == other.scaleByPath
+    }
+
     var sampleCapacity: Int { samples.capacity }
 
     // The index dictionaries share the mount's buffers.

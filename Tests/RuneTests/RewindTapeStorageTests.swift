@@ -11,7 +11,12 @@ struct RewindTapeStorageTests {
 
     @Test func budgetCountsPackedMarksAndGaugeCountsOnlyOwnedLabelBytes() {
         var tape = RewindTape()
-        #expect(RewindRecorder().maxBytes == 8 * 1024 * 1024)
+        #expect(RewindRecorder.defaultMaxBytes == 2 * 1024 * 1024)
+        #expect(RewindRecorder.defaultWindowSeconds == 30)
+        #expect(tape.window == 30)
+        for recorder in [RewindRecorder(), RewindRecorder.newPrivacySafe()] {
+            #expect(recorder.maxBytes == 2 * 1024 * 1024 && recorder.windowSeconds == 30)
+        }
         #expect(tape.maxBytes == RewindRecorder.defaultMaxBytes)
         tape.begin(at: 0, viewport: viewport)
         tape.sampleTagged(nodeID: 10, q: q, secure: false, staticName: "static") { "never" }
@@ -19,7 +24,7 @@ struct RewindTapeStorageTests {
         tape.end()
         let budget = tape.bytes
         #expect(tape.ringBytes == 12)
-        #expect(budget == 12 + 8 + 2 * 89 + 13)
+        #expect(budget == 12 + 8 + 2 * 97 + 13)
         #expect(tape.nameHeapBytes == "dynamic".utf8.count)
         #expect(tape.recordUnchanged(writerID: 0, at: 0.001, viewport: viewport) == true)
         #expect(tape.bytes == budget + 8)

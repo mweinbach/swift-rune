@@ -236,6 +236,23 @@ internal final class PortableGLRenderer {
     private var referenceProgramReady = false
     private var referenceBlurReady = false
     private let layerCache = PortableGLLayerCache()
+    private let programMemory = GpuCpuMemory()
+    private var linkedProgramCount: Int?
+    var wgpuCpuLeasedBytes: Int { programMemory.bytes }
+
+    private func syncProgramMemory() {
+        guard let handle else {
+            linkedProgramCount = nil
+            programMemory.sync()
+            return
+        }
+        let linked = Int(clamping: rune_gl_linked_program_count(handle))
+        guard linkedProgramCount != linked else { return }
+        linkedProgramCount = linked
+        // GL discards shader objects when linking. Only the resulting
+        // programs and context remain resident.
+        programMemory.sync(device: true, pipelines: linked)
+    }
     private var errorBuffer = [CChar](repeating: 0, count: 2048)
     private var previousGlyphs: R8Atlas?
     private var previousGlyphMeta: GLPage0Meta?
@@ -363,6 +380,7 @@ internal final class PortableGLRenderer {
             }
         }
         selectLayerFormat(handle, srgbBlend: true)
+        syncProgramMemory()
     }
 
     static func bundledShader(_ name: String) throws -> String {
@@ -504,6 +522,7 @@ internal final class PortableGLRenderer {
     func prepareOutlineText(lcd: Bool, wake: Waker?) -> (outlines: Bool, lcd: Bool) {
         guard let handle, rune_gl_outline_eligible(handle) != 0 else { return (false, false) }
         func prepare(_ dual: Bool) -> Bool? {
+            defer { syncProgramMemory() }
             do {
                 var error = [CChar](repeating: 0, count: 2048)
                 let capacity = error.count
@@ -870,6 +889,7 @@ internal final class PortableGLRenderer {
             _ = rune_gl_configure_common_frame(handle, vertex, common, &error, capacity)
         }
         frameProgramReady = true
+        syncProgramMemory()
         #if os(Linux) && canImport(Glibc) && canImport(Dispatch)
         if usesBundledShaders { WindowHeapTrim.shared.postCompile() }
         #endif
@@ -892,6 +912,7 @@ internal final class PortableGLRenderer {
                 && ShaderSourceRegistry.shared.override(named: "fullscreen.vert") == nil
         }
         pinnedPrograms.compile(slots, handle: handle, cancelled: cancelled, load: shaderSource)
+        syncProgramMemory()
     }
 
     func draw(_ frame: RenderFrame) throws {
@@ -902,6 +923,7 @@ internal final class PortableGLRenderer {
         if gpuTracker.isLost {
             throw RenderError(gpuTracker.lossReason ?? "OpenGL context lost")
         }
+        defer { syncProgramMemory() }
         do { try draw() }
         catch {
             if let failure = error as? RenderError { gpuTracker.noteOpenGLFailure(failure.description) }
@@ -1926,6 +1948,7 @@ internal final class PortableGLRenderer {
     /// overrides if present) and atomically replaces active GL programs, flushing cached layers
     /// and mask pages. Active programs remain intact if any shader fails to compile.
     func reloadShaders() throws {
+        defer { syncProgramMemory() }
         disarmPose()
         guard let handle else { throw RenderError("Rune GL renderer is closed") }
         func load(_ name: String) throws -> String {
@@ -2012,6 +2035,7 @@ internal final class PortableGLRenderer {
             GLProgramCache.shared.releaseIdle()
             #endif
             self.handle = nil
+            syncProgramMemory()
         }
     }
 
@@ -2052,6 +2076,7 @@ internal final class PortableGLRenderer {
             GLProgramCache.shared.releaseIdle()
             #endif
             self.handle = nil
+            syncProgramMemory()
         }
     }
 

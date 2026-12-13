@@ -1,16 +1,16 @@
 import Rune
 import class RunePerf.ProcessCountingAllocator
 
-public let exportStageCount = 20
+public let exportStageCount = 21
 public let stageNames = [
     "redraw", "display_link", "acquire", "runtime", "view", "commit",
     "layout", "text", "glyph_atlas", "paint", "apply", "upload", "encode",
-    "submit", "present", "text_warm", "system_font_fallback", "input", "motion", "other",
+    "submit", "present", "text_warm", "system_font_fallback", "input", "motion", "a11y", "other",
 ]
 let monitorStages: [FrameStage] = [
     .redraw, .displayLink, .acquire, .runtime, .view, .commit,
     .layout, .text, .glyphAtlas, .paint, .apply, .upload, .encode,
-    .submit, .present, .textWarm, .systemFontFallback, .input, .motion,
+    .submit, .present, .textWarm, .systemFontFallback, .input, .motion, .a11y,
 ]
 
 @inline(__always)
@@ -35,6 +35,7 @@ func stageIndex(_ stage: FrameStage) -> Int {
     case .systemFontFallback: 16
     case .input: 17
     case .motion: 18
+    case .a11y: 19
     @unknown default: exportStageCount - 1
     }
 }
@@ -47,7 +48,7 @@ public enum StageGroup: String, Hashable, Sendable, CaseIterable {
 
 public func defaultStageGroup(_ stage: FrameStage) -> StageGroup {
     switch stage {
-    case .redraw, .runtime, .input, .motion: .host
+    case .redraw, .runtime, .input, .motion, .a11y: .host
     case .view, .commit: .view
     case .layout, .apply: .layout
     case .text, .glyphAtlas, .textWarm, .systemFontFallback: .text
@@ -67,14 +68,16 @@ func isNonPacingStage(_ stage: FrameStage) -> Bool {
 public struct StageTimes: Equatable, Sendable {
     private var first = SIMD16<UInt32>.zero
     private var last = SIMD4<UInt32>.zero
+    private var fallback: UInt32 = 0
 
     public init() {}
 
     subscript(nanos index: Int) -> UInt64 {
-        get { UInt64(index < 16 ? first[index] : last[index - 16]) }
+        get { UInt64(index < 16 ? first[index] : index < 20 ? last[index - 16] : fallback) }
         set {
             if index < 16 { first[index] = UInt32(clamping: newValue) }
-            else { last[index - 16] = UInt32(clamping: newValue) }
+            else if index < 20 { last[index - 16] = UInt32(clamping: newValue) }
+            else { fallback = UInt32(clamping: newValue) }
         }
     }
 
@@ -83,7 +86,7 @@ public struct StageTimes: Equatable, Sendable {
         return index < monitorStages.count ? .nanoseconds(self[nanos: index]) : .zero
     }
 
-    public var other: Duration { .nanoseconds(last[3]) }
+    public var other: Duration { .nanoseconds(fallback) }
 
     public func iter() -> some Sequence<(FrameStage, Duration)> {
         monitorStages.lazy.compactMap { stage in
@@ -156,6 +159,7 @@ struct AttemptReducer {
     private var children = SIMD64<UInt64>.zero
     private var depth = 0
     private var times = StageTimes()
+    private var postA11yStart: (at: Double, seq: UInt64?)?
     private var traffic: ThreadTraffic?
     private let counter: ProcessCountingAllocator
 
@@ -163,16 +167,44 @@ struct AttemptReducer {
         self.counter = counter
     }
 
-    mutating func reset() { phase = .idle }
+    mutating func reset() {
+        phase = .idle
+        postA11yStart = nil
+    }
 
     mutating func onInterrupted() {
+        postA11yStart = nil
         if phase == .collecting || phase == .closed { phase = .invalid }
     }
 
-    mutating func onStage(_ event: FrameStageEvent) {
+    /// A desktop accessibility turn may run after the attempt has been
+    /// encoded. Its optional sequence addresses an already retained sample.
+    @discardableResult
+    mutating func onStage(_ event: FrameStageEvent) -> (seq: UInt64?, duration: Duration)? {
+        if event.stage == .a11y && phase != .collecting {
+            if event.boundary == .begin {
+                postA11yStart = event.at.isFinite ? (event.at, event.seq) : nil
+                return nil
+            }
+            defer { postA11yStart = nil }
+            guard let start = postA11yStart, start.seq == event.seq,
+                  event.at.isFinite, event.at >= start.at else { return nil }
+            let nanos = elapsedNanos(start.at, event.at)
+            if phase == .closed && (event.seq == nil || event.seq == sequence) {
+                times.addStage(.a11y, nanos: nanos)
+                return nil
+            }
+            return (event.seq, .nanoseconds(nanos))
+        }
+        collect(event)
+        return nil
+    }
+
+    private mutating func collect(_ event: FrameStageEvent) {
         guard let seq = event.seq else { return }
         let at = event.at
         if event.stage == .redraw && event.boundary == .begin {
+            postA11yStart = nil
             phase = at.isFinite ? .collecting : .invalid
             sequence = seq
             depth = 1

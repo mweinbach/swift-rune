@@ -109,6 +109,7 @@ struct RewindDeltaRing: Sendable {
     }
 
     mutating func trim(exact: Bool) { chunks.trim(minimum: 4, exact: exact) }
+    mutating func trimForBudget() { chunks.trimForBudget(minimum: 4) }
 
     /// Cursors borrow the ring's immutable COW history. The caller can
     /// snapshot a clip outside the recorder lock while live writes continue.

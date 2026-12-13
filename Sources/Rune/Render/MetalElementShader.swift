@@ -17,7 +17,7 @@ final class MetalElementShaderCache {
     private final class Shared: @unchecked Sendable {
         let device: MTLDevice
         let sampler: MTLSamplerState
-        let pipelines = ElementShaderDeviceCache<Pipeline>()
+        let pipelines = ElementShaderDeviceCache<Pipeline>(retainsBase: true)
 
         init?(device: MTLDevice) {
             let desc = MTLSamplerDescriptor()

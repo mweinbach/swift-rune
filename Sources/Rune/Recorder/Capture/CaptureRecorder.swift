@@ -2,18 +2,23 @@
 /// IDs are serialized. Removed IDs are never silently reused after pruning.
 public struct CaptureIDTable: Sendable {
     private var nextID: UInt32 = 0
-    private var locals: [UInt64: UInt32] = [:]
+    private var locals: [RewindStableKey: UInt32] = [:]
 
     public init() {}
     public var count: Int { locals.count }
     public var isEmpty: Bool { locals.isEmpty }
-    public var approximateBytes: Int { locals.capacity * (MemoryLayout<(UInt64, UInt32)>.stride + 4) }
-    public func get(_ nodeID: UInt64) -> UInt32? { locals[nodeID] }
+    public var approximateBytes: Int { locals.capacity * (MemoryLayout<(RewindStableKey, UInt32)>.stride + 4) }
+    public func get(_ nodeID: UInt64) -> UInt32? { getKey(.raw(nodeID)) }
+    func getKey(_ key: RewindStableKey) -> UInt32? { locals[key] }
 
     public mutating func intern(_ nodeID: UInt64) -> UInt32 {
-        if let id = locals[nodeID] { return id }
+        internKey(.raw(nodeID))
+    }
+
+    mutating func internKey(_ key: RewindStableKey) -> UInt32 {
+        if let id = locals[key] { return id }
         if nextID < .max { nextID += 1 }
-        if count < Runecap.maxIDTableEntries { locals[nodeID] = nextID }
+        if count < Runecap.maxIDTableEntries { locals[key] = nextID }
         return nextID
     }
 

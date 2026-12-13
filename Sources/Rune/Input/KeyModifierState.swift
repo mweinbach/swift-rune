@@ -123,6 +123,14 @@ extension Runtime {
         inputMachines.keyModifierState = state
     }
 
+    // A blur may arrive before the first mount, or after a queued physical
+    // key release. Clear transient state even when no handler ran.
+    internal func clearHeldHostModifiers() {
+        inputMachines.keyModifierState = inputMachines.keyModifierState.clearingHeld()
+        inputMachines.currentMods = .none
+        inputMachines.controlClick = .ordinary
+    }
+
     /// The extended modifier and lock state hosts last reported (`Runtime::key_modifier_state`).
     public func keyModifierState() -> KeyModifierState {
         inputMachines.keyModifierState

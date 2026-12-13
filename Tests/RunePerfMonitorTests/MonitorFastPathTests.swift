@@ -42,7 +42,7 @@ func ordinaryFastPathWindow() throws -> WindowMonitor {
 @Suite("Monitor fast paths")
 struct MonitorFastPathTests {
     @Test func hiddenMonitorDoesNotAllocateFastPathState() throws {
-        #expect(MemoryLayout<ExportFrame>.stride <= 152)
+        #expect(MemoryLayout<ExportFrame>.stride <= 160)
         #expect(MemoryLayout<FrameCacheCounts>.size == 16)
         let monitor = try WindowMonitor()
         #expect(monitor.retainedBytes == MemoryLayout<LatencyHistogram>.size)

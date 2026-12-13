@@ -131,7 +131,9 @@ extension AccessibilityShapedRuns {
                 }
                 cursor += Int(length)
             }
-            let words: [UInt8] = window == nil ? TextSegmenter.wordStartsForLengths(part, lengths: lengths) : []
+            var words: [UInt8] = window == nil ? TextSegmenter.wordStartsForLengths(part, lengths: lengths) : []
+            if window == nil, !results.isEmpty, part.unicodeScalars.first?.properties.isWhitespace == false,
+               words.first != 0 { words.insert(0, at: 0) }
             let upper = i + 1 < lines.count ? lines[i + 1].bytes.lowerBound :
                 (line.end == .hardBreak ? count : line.bytes.upperBound)
             let br = lineBreakLength(text, at: cursor, upTo: min(count, upper), hardBreak: line.end == .hardBreak)

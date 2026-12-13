@@ -238,6 +238,9 @@ extension Runtime: SettledWindowSource {
 
     func pollRestingTimer(at now: Double, pollFallback: Bool,
                           compositorAnimating: () -> Bool, flushShell: () -> Bool) -> Bool {
+        // A poll sharing the deadline of a held accessibility update cannot
+        // consume the host turn before the native adapter has flushed it.
+        if let due = accessibilityActivity.desktopDeadline, due <= now { return true }
         let clock = wallClock() ?? now
         let due = pollWakeDeadline().map { $0 <= clock } ?? (pollFallback && poll != nil)
         guard due, timerWake.restingWake() != true,

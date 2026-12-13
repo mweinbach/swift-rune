@@ -89,23 +89,31 @@ extension AccessibilityTextProjection {
 
     func readerNodes(for runs: [PositionedA11yRun], nodeID: String, field: TextEdit?) -> [AccessibilityNode] {
         func id(_ k: Int) -> String { "\(nodeID)/run:\(k)" }
-        let children = runs.indices.map { k in
-            let (run, rawOffsets) = replacing(runs[k])
-            var node = AccessibilityNode(
-                id: id(k), role: .text, value: slice(run.range),
-                frame: .fromXYWH(run.rect[0], run.rect[1], run.rect[2], run.rect[3]),
-                characterLengths: run.lengths, characterPositions: run.positions,
-                characterWidths: run.widths, wordStarts: run.wordStarts)
-            node.roleNameOverride = "text-run"
-            node.runMap = AccessibilityRunMap(range: run.range, rawOffsets: rawOffsets,
-                previous: k > 0 && run.continuesLine ? id(k - 1) : nil,
-                next: k + 1 < runs.count && runs[k + 1].continuesLine ? id(k + 1) : nil, rtl: run.rtl, spellingError: run.spellingError)
-            return node
+        var children: [AccessibilityNode] = []
+        children.reserveCapacity(min(runs.count, PositionedA11yRun.maxRuns))
+        for i in runs.indices {
+            let (line, raw) = replacing(runs[i])
+            let linked = i + 1 < runs.count && runs[i + 1].continuesLine
+            line.forEachChunk(value: slice(line.range), rawOffsets: raw) { run, value, rawOffsets, more in
+                let k = children.count
+                guard k <= PositionedA11yRun.maxRuns else { return }
+                var node = AccessibilityNode(
+                    id: id(k), role: .text, value: value,
+                    frame: .fromXYWH(run.rect[0], run.rect[1], run.rect[2], run.rect[3]),
+                    characterLengths: run.lengths, characterPositions: run.positions,
+                    characterWidths: run.widths, wordStarts: run.wordStarts)
+                node.roleNameOverride = "text-run"
+                node.runMap = AccessibilityRunMap(range: run.range, rawOffsets: rawOffsets,
+                    previous: k > 0 && run.continuesLine ? id(k - 1) : nil,
+                    next: more || linked ? id(k + 1) : nil, rtl: run.rtl, spellingError: run.spellingError)
+                children.append(node)
+            }
+            if children.count > PositionedA11yRun.maxRuns { return [] }
         }
         guard let field, !field.isSecure,
               field.blockStorage.hasOverride(where: { $0.isHeading }) else { return children }
         let groups = RichHeadingA11y.group(
-            content: source, lineStarts: runs.map { $0.range.lowerBound },
+            content: source, lineStarts: children.map { $0.runMap?.range.lowerBound ?? 0 },
             lineTexts: children.map { $0.value ?? "" }, softBreaks: field.softBreaks,
             blockAt: { field.blockStorage[$0] })
         var headings = 0
@@ -152,8 +160,14 @@ extension AccessibilityNode {
     /// A caret at a soft wrap belongs to the following visual line.
     public var runSelection: (anchor: AccessibilityRunPosition, focus: AccessibilityRunPosition)? {
         guard !isSecure, documentSelection == nil, let offsets = textSelection,
-              offsets.count == 4, offsets[0] == 0, offsets[2] == 0 else { return nil }
+              offsets.count == 4 else { return nil }
         let runs = fieldTextRuns
+        if role == .terminal {
+            guard runs.indices.contains(offsets[0]), runs.indices.contains(offsets[2]) else { return nil }
+            return (.init(runID: runs[offsets[0]].id, characterIndex: offsets[1]),
+                    .init(runID: runs[offsets[2]].id, characterIndex: offsets[3]))
+        }
+        guard offsets[0] == 0, offsets[2] == 0 else { return nil }
         func position(_ byte: Int) -> AccessibilityRunPosition? {
             guard let line = runs.first(where: { byte < ($0.runMap?.range.upperBound ?? 0) }) ?? runs.last,
                   let map = line.runMap, let lengths = line.characterLengths else { return nil }

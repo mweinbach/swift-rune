@@ -263,7 +263,7 @@ internal final class RenderFrameEngine {
         #endif
         let prepared = try ShaderLibraryCache.makeState(
             named: "shader", source: RenderShaders.shaderMSL,
-            requiredFunction: "vs_springs", on: device, variant: 0
+            requiredFunction: "vs_springs", on: device, variant: 0, pipelineCount: 4
         ) { lib, _ in
             guard let vs = lib.makeFunction(name: "vs"),
                   let vsSprings = lib.makeFunction(name: "vs_springs"),

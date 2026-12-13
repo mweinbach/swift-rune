@@ -1987,7 +1987,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
                runtime.canReuseWindowFrame(frame, wake: admitted) {
                 attempt?.unchanged(presentsAt: nil)
                 surfaceMeter.setPacing(.idle)
-                return try finishWindowFrame(at: now, settled: true)
+                return try finishWindowFrame(at: now, settled: true, outcome: .unchanged)
             }
             settledFrame = nil
             if hold, !changedMaterials, let promoted = renderer?.promotePassiveShapes(runtime) {
@@ -2103,7 +2103,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
                 }
             }
             reports?.inspect(runtime)
-            return try finishWindowFrame(at: now, settled: true)
+            return try finishWindowFrame(at: now, settled: true, outcome: .drawn)
         } catch {
             if error is Win32VisualRecovery.CommitFailed {
                 settledFrame = nil
@@ -2143,11 +2143,15 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
         return Int32(min(Double(Int32.max), max(1, ceil(delay * 1_000))))
     }
 
-    private func finishWindowFrame(at now: Double, settled: Bool = false) throws -> Int32 {
+    private func finishWindowFrame(at now: Double, settled: Bool = false, outcome: FrameOutcome? = nil) throws -> Int32 {
         if windowScript == nil && !gpuStopped && inputPane.syncFocus(runtime, window: window) { wake.post() }
         dragHitSync.publish(runtime, to: window)
         syncNativeCursor()
-        accessibility?.update(runtime)
+        runtime.desktopAccessibilityTurn(outcome, reports: reports,
+            owed: outcome == .unchanged && accessibility?.demandChanged == true) {
+            accessibility?.update(runtime)
+            return false
+        }
         if DesktopPopupRegistry.attachment(handle)?.syncPopupIme() != true {
             imeHost.sync(runtime, window: window, focused: runtime.windowFocused,
                          scale: Win32DpiScale.scaleFactor(forDPI: dpi))

@@ -1447,7 +1447,8 @@ internal protocol NativeHostedWindowEntry: HostedWindowEntry {
     func fireOnWindowReleased()
     #if os(macOS)
     @MainActor func synchronizeAccessibility(runtimeObj: AnyObject, host: MacOSAccessibilityHost, view: NSView,
-                                             force: Bool, callbacks: MacOSAccessibilityCallbacks) -> Bool
+                                             force: Bool, callbacks: MacOSAccessibilityCallbacks,
+                                             outcome: FrameOutcome?, windowMoving: Bool, owed: Bool) -> Bool
     func syncPointerGrab(runtimeObj: AnyObject, grab: inout WindowPointerGrab, focused: Bool)
     func resolvedWindowArgs(inheriting args: ToolingArgs) -> ToolingArgs
     @discardableResult @MainActor func applyMacAppUpdates(
@@ -2384,8 +2385,12 @@ final class TypedHostedWindowEntry<State>: NativeHostedWindowEntry {
 
     #if os(macOS)
     @MainActor func synchronizeAccessibility(runtimeObj: AnyObject, host: MacOSAccessibilityHost, view: NSView,
-                                             force: Bool, callbacks: MacOSAccessibilityCallbacks) -> Bool {
-        host.synchronize(rt(runtimeObj), in: view, force: force, callbacks: callbacks)
+                                             force: Bool, callbacks: MacOSAccessibilityCallbacks,
+                                             outcome: FrameOutcome?, windowMoving: Bool, owed: Bool) -> Bool {
+        let runtime = rt(runtimeObj)
+        return runtime.desktopAccessibilityTurn(outcome, reports: reports, windowMoving: windowMoving, owed: owed) {
+            host.synchronize(runtime, in: view, force: force, callbacks: callbacks)
+        }
     }
 
     func syncPointerGrab(runtimeObj: AnyObject, grab: inout WindowPointerGrab, focused: Bool) {

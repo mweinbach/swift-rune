@@ -3,6 +3,33 @@ import Testing
 
 @Suite("Shaping scratch ownership and rebreaks")
 struct ShapeBufferReuseTests {
+    @Test func activeShapingPublishesScratchBeforeCommitAndTrimCannotBeUndoneByABorrow() {
+        #expect(TextMemory.shaper.name == "rune.text.shaper" && TextMemory.shaper.kind == .heap)
+        let system = TextSystem()
+        let cache = system.featureCache
+        let spans = [TextSpan("Cold ", weight: 700), TextSpan("measurement", monospace: true)]
+        func shape() {
+            _ = system.layoutKeyed(text: "Cold measurement", spans: spans, style: TextStyle(size: 14),
+                                   maxWidth: 220, pixelScale: 1, emitGlyphs: false, keep: .cached)
+        }
+        #expect(cache.scratchGaugeBytes == 0)
+        shape()
+        let cold = cache.scratchGaugeBytes
+        #expect(cold > 0 && TextMemory.shaper.bytes >= cold)
+        shape()
+        #expect(cache.scratchGaugeBytes == cold)
+        cache.withShapeScratch(true) { buffers in
+            buffers?.cuts.reserveCapacity(100)
+            cache.dropShapeScratch()
+        }
+        #expect(cache.scratchGaugeBytes == 0 && cache.shapeScratchID == nil)
+        cache.withShapeScratch(true) { buffers in buffers?.cuts.reserveCapacity(100) }
+        #expect(cache.scratchGaugeBytes >= 100 * MemoryLayout<Int>.stride)
+        cache.clear()
+        #expect(cache.scratchGaugeBytes == 0)
+        #expect(TextMemory.shaper.bytes >= 0)
+    }
+
     // rune-text/layout/shaper_tests.rs
     @Test func scratchIsReusedByColdShapesAndSkippedByRebreaksAndSecrets() throws {
         let system = TextSystem()

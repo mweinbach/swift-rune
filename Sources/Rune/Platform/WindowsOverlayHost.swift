@@ -701,6 +701,11 @@ final class RuneWindowsOverlayHost<State>: Win32Callback, DesktopOverlayHost {
             let focused = event.value != 0
             if !focused { keyboard = Win32Keyboard() }
             handle.deliverNativeFocus(focused, at: now)
+            if !focused && !closed {
+                handle.withLockedRuntime { runtime in
+                    imeHost.sync(runtime, window: window, focused: false, scale: scale)
+                }
+            }
         default: break
         }
         return 0

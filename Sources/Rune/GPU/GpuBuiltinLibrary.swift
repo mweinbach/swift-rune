@@ -97,6 +97,16 @@ final class GpuShaderModuleCache<Key: Hashable, Library>: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var entries: [Key: Record] = [:]
     private var refused: Set<Key> = []
+    private let memory = GpuCpuMemory()
+    private let entryBytes: Int
+    var wgpuCpuLeasedBytes: Int { memory.bytes }
+
+    init(entryBytes: Int = WGPU_CPU_SHADER_MODULE_BYTES) { self.entryBytes = entryBytes }
+
+    private func syncMemory() {
+        let storage = RenderHeapStorage.mapBytes(entries) + refused.capacity * MemoryLayout<Key>.stride
+        memory.sync(backing: storage + entries.count * entryBytes)
+    }
 
     private func record(for key: Key, load: (Bool) throws -> Resolution) throws -> Record {
         let start = lock.withLock { (entries[key], generation, !refused.contains(key)) }
@@ -104,7 +114,10 @@ final class GpuShaderModuleCache<Key: Hashable, Library>: @unchecked Sendable {
         let candidate = try Record(load(start.2))
         let winner = lock.withLock {
             if let hit = entries[key] { return hit }
-            if generation == start.1 { entries[key] = candidate }
+            if generation == start.1 {
+                entries[key] = candidate
+                syncMemory()
+            }
             return candidate
         }
         withExtendedLifetime(candidate) {}
@@ -129,6 +142,7 @@ final class GpuShaderModuleCache<Key: Hashable, Library>: @unchecked Sendable {
                 generation &+= 1
                 entries[key] = nil
                 refused.insert(key)
+                syncMemory()
                 return generation
             }
             do {
@@ -136,7 +150,10 @@ final class GpuShaderModuleCache<Key: Hashable, Library>: @unchecked Sendable {
                 let fallback = try Record(load(false))
                 if let ticket {
                     lock.withLock {
-                        if generation == ticket, entries[key] == nil { entries[key] = fallback }
+                        if generation == ticket, entries[key] == nil {
+                            entries[key] = fallback
+                            syncMemory()
+                        }
                     }
                 }
                 return try build(fallback.result.library, fallback.result.usedPrecompiled)
@@ -153,6 +170,7 @@ final class GpuShaderModuleCache<Key: Hashable, Library>: @unchecked Sendable {
             let old = entries
             entries = old.filter { !matches($0.key) }
             if forgetRefusals { refused = refused.filter { !matches($0) } }
+            syncMemory()
             return old
         }
         withExtendedLifetime(retired) {}

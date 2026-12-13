@@ -274,7 +274,7 @@ struct ElSliceGroup1And4ParityTests {
         #expect(termA11y?.children.count == 2)
         if let line0 = termA11y?.children.first {
             #expect(line0.value == "ls -la  🚀\n")
-            #expect(line0.wordStarts == [0, 3, 8])
+            #expect(line0.wordStarts == [2, 3, 4, 6, 8])
             #expect(line0.characterWidths?.dropLast().last == 16)
             #expect(line0.characterWidths?.last == 0)
         }

@@ -8179,7 +8179,10 @@ public final class OverlayHandle<State>: @unchecked Sendable {
     }
 
     private func deliverFocusLocked(_ focused: Bool, at now: Double, discardClose: Bool) {
-        if !focused { runtime.releaseHeldModifiers(at: now) }
+        if !focused {
+            runtime.releaseHeldModifiers(at: now)
+            runtime.clearHeldHostModifiers()
+        }
         if let focusHandler {
             runtime.enterWindowTurn()
             defer { runtime.leaveWindowTurn() }

@@ -1976,15 +1976,19 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
             }
             surfaceMeter.redraw(paced: inLiveResize || displayLinkDriver.isDeadlineTick)
             var retry = false
+            let accessibilityOutcome: FrameOutcome
             switch result {
             case .closed: return
             case .blocked:
+                accessibilityOutcome = .skipped
                 surfaceMeter.skipped()
                 retry = true
             case .unchanged:
+                accessibilityOutcome = .unchanged
                 feedbackReady = !hiddenLauncher
                 surfaceMeter.skipped()
             case .submitted(let submitted):
+                accessibilityOutcome = .drawn
                 finishWindowSetup(presented: true)
                 feedbackReady = !hiddenLauncher
                 hiddenRefresh.submitted(hidden: hiddenLauncher)
@@ -2012,7 +2016,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
             }
             slot?.host?.drainOpenedWindows()
             pumpPlatformActions()
-            syncPlatformBridges(treeCommitted: entry.viewCommitCount(runtimeObj: runtime) != commitsBefore)
+            syncPlatformBridges(treeCommitted: entry.viewCommitCount(runtimeObj: runtime) != commitsBefore, outcome: accessibilityOutcome)
             let pacing = MacCPUPacing.next(hidden: hiddenLauncher, idle: !retry && !needsNextCPUFrame(),
                                            traceFrames: nativeTrace?.keepsDrawing == true)
             if pacing == .backoff {
@@ -2102,7 +2106,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
             timing?.end()
             slot?.host?.drainOpenedWindows()
             pumpPlatformActions(frame: renderFrame)
-            syncPlatformBridges(treeCommitted: entry.viewCommitCount(runtimeObj: runtime) != commitsBefore)
+            syncPlatformBridges(treeCommitted: entry.viewCommitCount(runtimeObj: runtime) != commitsBefore, outcome: .unchanged)
             if wake == .displayTick { displayLinkDriver.unclaimPacing() }
             sleepUntilRuntimeWake(afterPacedFrame: wake == .displayTick)
             surfaceMeter.setPacing(displayLinkDriver.pacing)
@@ -2247,7 +2251,8 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
             }
             slot?.host?.drainOpenedWindows()
             pumpPlatformActions(frame: renderFrame)
-            syncPlatformBridges(treeCommitted: entry.viewCommitCount(runtimeObj: runtime) != commitsBefore)
+            syncPlatformBridges(treeCommitted: entry.viewCommitCount(runtimeObj: runtime) != commitsBefore,
+                                outcome: submitted != nil ? .drawn : .skipped)
 
 
             if hiddenLauncher && window?.isVisible != true && submitted != nil {
@@ -2469,7 +2474,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
         }
     }
 
-    private func syncPlatformBridges(treeCommitted: Bool) {
+    private func syncPlatformBridges(treeCommitted: Bool, outcome: FrameOutcome? = nil) {
         let focused = window?.isKeyWindow ?? true
         let imeAllowed = entry.hasImeTarget(runtimeObj: runtime) && !entry.hasSecureFocus(runtimeObj: runtime) && focused
         let cancelIme = entry.consumeImeReset(runtimeObj: runtime)
@@ -2491,7 +2496,9 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
 
         entry.syncPointerGrab(runtimeObj: runtime, grab: &pointerGrab, focused: focused)
         windowCursor.sync(runtime, focused: focused, on: self, includeHelp: true)
-        if installedAccessibility?.isActivated == true { syncAccessibilityTree(force: treeCommitted || a11yFollowUp) }
+        if installedAccessibility?.isActivated == true {
+            syncAccessibilityTree(force: treeCommitted || a11yFollowUp, outcome: outcome)
+        }
     }
 
     private lazy var accessibilityCallbacks = MacOSAccessibilityCallbacks(onSelectText: { [weak self] id, range in
@@ -2525,9 +2532,12 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
             }
         })
 
-    private func syncAccessibilityTree(force: Bool = true) {
+    private func syncAccessibilityTree(force: Bool = true, outcome: FrameOutcome? = nil) {
+        let owed = a11yFollowUp
         a11yFollowUp = false
-        let held = entry.synchronizeAccessibility(runtimeObj: runtime, host: accessibilityHost, view: self, force: force, callbacks: accessibilityCallbacks)
+        let held = entry.synchronizeAccessibility(
+            runtimeObj: runtime, host: accessibilityHost, view: self, force: force, callbacks: accessibilityCallbacks,
+            outcome: outcome, windowMoving: windowFrameDriver.isMoving, owed: owed)
         if held { scheduleAccessibilityFollowUp() }
     }
 

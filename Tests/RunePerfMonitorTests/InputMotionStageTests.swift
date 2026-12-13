@@ -27,8 +27,8 @@ import let RunePerf.latencyWindow
     }
 
     @Test func nestedTextChargesNeitherInputNorMotion() throws {
-        #expect(exportStageCount == 20)
-        #expect(Array(stageNames.suffix(3)) == ["input", "motion", "other"])
+        #expect(exportStageCount == 21)
+        #expect(Array(stageNames.suffix(4)) == ["input", "motion", "a11y", "other"])
         #expect(defaultStageGroup(.input) == .host && defaultStageGroup(.motion) == .host)
         var reducer = AttemptReducer()
         let events: [(Double, FrameStage, StageBoundary)] = [

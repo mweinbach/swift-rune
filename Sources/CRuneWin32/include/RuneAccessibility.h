@@ -73,6 +73,11 @@ void rune_uia_text_geometry(RuneUiaHost *host, int32_t id, const RuneUiaTextCell
 int rune_uia_pop_text_selection(RuneUiaHost *host, int32_t *id, int32_t *start, int32_t *end, char **expected, int32_t *byteCount);
 // Without a staged tree, reconcile HWND focus and flush a deferred WM_GETOBJECT publication.
 void rune_uia_commit(RuneUiaHost *host);
+/* The paced host sends targeted UIA events immediately, retaining these root
+   changes for a settled turn. Existing native embedders can still use commit. */
+enum RuneUiaRootEvent { RUNE_UIA_ROOT_REORDER = 1, RUNE_UIA_ROOT_MOVED = 2 };
+uint32_t rune_uia_commit_changes(RuneUiaHost *host);
+void rune_uia_notify_root_changes(RuneUiaHost *host, uint32_t events);
 int rune_uia_pop(RuneUiaHost *host, int32_t *id, int32_t *action, char **text, double *number);
 void rune_uia_free_text(char *text);
 

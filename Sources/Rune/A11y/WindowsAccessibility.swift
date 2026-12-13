@@ -10,6 +10,7 @@ internal final class WindowsAccessibilityHost {
     private var nextID: Int32 = 1
     private var requested: UInt64 = 0
     private var idle = WindowsReaderProbe.inactive
+    private var rootEvents = WindowsRootEvents()
     private var lastFingerprint: AccessibilityFrameStamp?
     private let publishOnDemand: (WindowsAccessibilityHost) -> Void
 
@@ -52,6 +53,7 @@ internal final class WindowsAccessibilityHost {
         while true {
             var scroll = RuneUiaScrollRequest()
             if rune_uia_pop_scroll(host, &scroll) != 0 {
+                runtime.accessibilityActivity.nativeWake = true
                 guard let target = targets[scroll.id] else { continue }
                 if scroll.set_x != 0 || scroll.set_y != 0 {
                     let offsets = AccessibilityViewportOffsets(x: scroll.set_x != 0 ? scroll.x : nil,
@@ -65,6 +67,7 @@ internal final class WindowsAccessibilityHost {
             }
             var start: Int32 = 0, end: Int32 = 0, length: Int32 = 0
             if rune_uia_pop_text_selection(host, &id, &start, &end, &text, &length) != 0 {
+                runtime.accessibilityActivity.nativeWake = true
                 defer { rune_uia_free_text(text) }
                 guard let target = targets[id], let text, let index = runtime.a11yTargetIndex(target),
                       let lens = runtime.flatNodes[index].el.handlers.editLens else { continue }
@@ -80,6 +83,7 @@ internal final class WindowsAccessibilityHost {
                 continue
             }
             guard rune_uia_pop(host, &id, &kind, &text, &number) != 0 else { break }
+            runtime.accessibilityActivity.nativeWake = true
             defer { rune_uia_free_text(text) }
             guard let target = targets[id] else { continue }
             let action: AccessibilityAction
@@ -107,6 +111,11 @@ internal final class WindowsAccessibilityHost {
         return handled
     }
 
+    var demandChanged: Bool {
+        guard let host else { return false }
+        return requested != rune_uia_request_generation(host)
+    }
+
     func update<State>(_ runtime: Runtime<State>) {
         // The HWND answers discovery synchronously at rest. An active reader continues to
         // receive fresh geometry on scroll and animation frames between authored commits.
@@ -130,24 +139,43 @@ internal final class WindowsAccessibilityHost {
         }
         let active = rune_uia_active(host) != 0
         runtime.setAccessibilityActive(active)
-        runtime.accessibilityActivity.scheduleReaderIdle(idle.deadline, hostTime: now,
-                                                          runtimeTime: runtime.currentTime)
+        defer {
+            let due = rootEvents.deadline.map { min($0, idle.deadline ?? .infinity) } ?? idle.deadline
+            runtime.accessibilityActivity.scheduleReaderIdle(due, hostTime: now, runtimeTime: runtime.currentTime)
+        }
         guard active else {
+            rootEvents = WindowsRootEvents()
             runtime.announcementConsumerActive = false
             identifiers.removeAll(keepingCapacity: true)
             targets.removeAll(keepingCapacity: true)
             lastFingerprint = nil
             return
         }
-        guard runtime.commitCount != 0, runtime.shouldSyncDesktopAccessibility() else {
-            rune_uia_commit(host)
-            return
+        var dispatch: (projection: UInt64, started: UInt64)?
+        // Flush latched root events even when the semantic fingerprint is
+        // unchanged or publication is throttled. Native UIA updates still
+        // reach the new tree immediately.
+        defer {
+            let changes = rune_uia_commit_changes(host)
+            let reorder = UInt32(RUNE_UIA_ROOT_REORDER.rawValue)
+            let moved = UInt32(RUNE_UIA_ROOT_MOVED.rawValue)
+            let send = rootEvents.consume(structure: changes & reorder != 0, moved: changes & moved != 0,
+                                          moving: runtime.accessibilityMotionActive, at: now)
+            if send.reorder || send.moved {
+                rune_uia_notify_root_changes(host, (send.reorder ? reorder : 0) | (send.moved ? moved : 0))
+            }
+            // UIA can synchronously run clients during commit. End the
+            // measurement after both the targeted and root notifications.
+            if let dispatch {
+                runtime.finishAccessibilityDispatch(projectingSince: dispatch.projection, started: dispatch.started)
+            }
         }
+        guard runtime.commitCount != 0, runtime.shouldSyncDesktopAccessibility() else { return }
+        let projection = RuneExecutionContext.uptimeNanoseconds
         let announcement = runtime.nextNativeAnnouncement()
         let fingerprint = runtime.accessibilityFrameStamp(title: runtime.windowTitle, announcement: announcement)
         if let fingerprint, fingerprint == lastFingerprint {
             runtime.finishNativeAnnouncement()
-            rune_uia_commit(host)
             return
         }
         var tree = runtime.nativeAccessibilitySnapshot()
@@ -155,9 +183,10 @@ internal final class WindowsAccessibilityHost {
         let scale = Double(runtime.pixelScale)
         let viewport = MotionRect.fromXYWH(0, 0, runtime.viewport.x, runtime.viewport.y)
         var updatedIDs: [AccessibilityIdentity: Int32] = [:]
-        updatedIDs.reserveCapacity(identifiers.count)
+        updatedIDs.reserveCapacity(min(identifiers.count, runtime.flatNodes.count))
         var updatedTargets: [Int32: String] = [:]
-        updatedTargets.reserveCapacity(targets.count)
+        updatedTargets.reserveCapacity(min(targets.count, runtime.flatNodes.count))
+        dispatch = (projection, RuneExecutionContext.uptimeNanoseconds)
         rune_uia_begin(host, runtime.windowTitle ?? "")
 
         func oneBased(_ index: Int?) -> Int32 {
@@ -305,7 +334,6 @@ internal final class WindowsAccessibilityHost {
         targets = updatedTargets
         lastFingerprint = fingerprint
         runtime.finishNativeAnnouncement()
-        rune_uia_commit(host)
     }
 
     private static func toggleState(_ node: AccessibilityNode) -> Int8 {

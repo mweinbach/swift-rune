@@ -72,6 +72,19 @@ final class TextFeatureCache: @unchecked Sendable {
     private var scratchEpoch: UInt64 = 0
     private var reuses: UInt64 = 0
     private let scratchLease = MemoryLease.empty(gauge: TextMemory.shaper)
+    private var lastScratchBytes = 0
+
+    var scratchGaugeBytes: Int64 { scratchLease.bytes }
+
+    // Called under the scratch owner's existing lock. Compare the cached
+    // amount first so an ordinary borrow does not acquire either gauge lock.
+    private func syncScratch(_ buffers: TextShapeScratch?) {
+        guard Procwatch.gaugesEnabled() else { return }
+        let bytes = buffers?.bytes ?? 0
+        guard bytes != lastScratchBytes else { return }
+        lastScratchBytes = bytes
+        scratchLease.set(Int64(bytes))
+    }
 
     var shapeScratchID: ObjectIdentifier? { lock.withLock { scratch.map(ObjectIdentifier.init) } }
     var shapeScratchCapacity: Int { lock.withLock { scratch?.capacity ?? 0 } }
@@ -93,7 +106,7 @@ final class TextFeatureCache: @unchecked Sendable {
         lock.withLock {
             if scratch == nil, epoch == scratchEpoch {
                 scratch = buffers
-                scratchLease.set(Int64(buffers.bytes))
+                syncScratch(buffers)
             }
         }
         return result
@@ -103,7 +116,7 @@ final class TextFeatureCache: @unchecked Sendable {
     private func dropScratchLocked() {
         scratchEpoch &+= 1
         scratch = nil
-        scratchLease.set(0)
+        syncScratch(nil)
     }
 
     func dropShapeScratch() { lock.withLock { dropScratchLocked() } }

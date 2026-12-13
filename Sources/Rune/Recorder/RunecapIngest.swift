@@ -58,10 +58,11 @@ extension Runecap {
         var synthetic: UInt64 = 0
         for element in elements {
             if let index = runtime.captureNodeIndex(element.path) {
-                local.append((ids.intern(runtime.flatNodes[index].nodeId.rawValue), index))
+                let key = RewindStableKey.forPath(element.path, nodeID: runtime.flatNodes[index].nodeId.rawValue)
+                local.append((ids.internKey(key), index))
             } else {
                 synthetic.addClamped(1)
-                local.append((ids.intern(1 << 63 | synthetic), nil))
+                local.append((ids.internKey(.synthetic(synthetic)), nil))
             }
         }
         var nodes: [SemanticNode] = []
@@ -133,10 +134,11 @@ extension Runecap {
             // clipped child absent from the current semantic snapshot.
             let protected = runtime.inputCandidates(\.secureNodes)
             var hidden = Set(protected.compactMap { i in
-                protected.stored != nil || runtime.secureInspectionNode(i) ? runtime.flatNodes[i].nodeId.rawValue : nil
+                protected.stored != nil || runtime.secureInspectionNode(i)
+                    ? RewindStableKey.forPath(runtime.flatNodes[i].path, nodeID: runtime.flatNodes[i].nodeId.rawValue) : nil
             })
             for (id, node) in runtime.exitingSnapshots where node.isInSecureSubtree {
-                hidden.insert(id.rawValue)
+                hidden.insert(.forPath(node.path, nodeID: id.rawValue))
             }
             cap.ingest(clip, ids: &ids, policy: options.privacy, secure: secure, hidden: hidden,
                        deriveIntervals: recorder?.frameIntervals.isEmpty ?? true)
@@ -167,7 +169,7 @@ extension Runecap {
 
     private mutating func ingest(
         _ clip: RewindClip, ids: inout CaptureIDTable, policy: PrivacyPolicy, secure: Set<UInt32>,
-        hidden: Set<UInt64>, deriveIntervals: Bool
+        hidden: Set<RewindStableKey>, deriveIntervals: Bool
     ) {
         privacy.omitted.unmarkedKeys.addClamped(Int(clamping: clip.omittedDynamicNames))
         coverage.droppedOldestFrames = clip.evictedFrames
@@ -186,10 +188,10 @@ extension Runecap {
         remap.reserveCapacity(count)
         timelineElements.reserveCapacity(count)
         for index in 0..<count {
-            let nodeID = clip.nodeID(index)
-            let local = ids.intern(nodeID ?? (1 << 62 | UInt64(index)))
+            let key = clip.stableKey(index)
+            let local = ids.internKey(key ?? .synthetic(1 << 61 | UInt64(index)))
             let name = clip.names[index]
-            let sensitive = secure.contains(local) || nodeID.map(hidden.contains) == true
+            let sensitive = secure.contains(local) || key.map(hidden.contains) == true
             var visible: String?
             if !name.isEmpty {
                 if !sensitive && (clip.isStaticName(index) || policy.allowsKey(name)) { visible = name }
@@ -233,7 +235,7 @@ extension Runecap {
             counts[name] = feature
         }
         for node in runtime.flatNodes {
-            let id = ids.get(node.nodeId.rawValue)
+            let id = ids.getKey(.forPath(node.path, nodeID: node.nodeId.rawValue))
             let view = node.el
             if view.backdropBlur > 0 { add("backdrop_blur", id) }
             if view.blur > 0 { add("layer_blur", id) }

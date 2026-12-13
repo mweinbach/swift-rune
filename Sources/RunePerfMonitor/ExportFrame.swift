@@ -18,8 +18,7 @@ private struct PackedMicroseconds: Equatable, Sendable {
     var value: UInt32 { UInt32(low) | UInt32(middle) << 8 | UInt32(high) << 16 }
 }
 
-// Keep the frame aligned to eight bytes. A SIMD16 or SIMD8<UInt32> would
-// round each 150-byte record up to 160 bytes in a long-running export ring.
+// Keep byte planes aligned to eight bytes alongside the scalar slots.
 private struct StageBytePlane: Equatable, Sendable {
     private var a = SIMD8<UInt8>.zero
     private var b = SIMD8<UInt8>.zero
@@ -48,7 +47,7 @@ public struct ExportFrame: Equatable, Sendable {
     private var span45 = SIMD2<UInt32>.zero
     private var span67 = SIMD2<UInt32>.zero
     // Three byte planes cover the first sixteen stage indices. The final
-    // four use the same three-byte format as the scalar duration fields.
+    // five use the same three-byte format as the scalar duration fields.
     private var low = StageBytePlane()
     private var middle = StageBytePlane()
     private var high = StageBytePlane()
@@ -68,6 +67,7 @@ public struct ExportFrame: Equatable, Sendable {
     private var lastKnown = PackedMicroseconds()
     private var input = PackedMicroseconds()
     private var motion = PackedMicroseconds()
+    private var a11y = PackedMicroseconds()
     private var other = PackedMicroseconds()
 
     public init(seq: UInt64, atUs: UInt64, outcome: FrameOutcome) {
@@ -178,7 +178,8 @@ public struct ExportFrame: Equatable, Sendable {
         case 16: return lastKnown.value
         case 17: return input.value
         case 18: return motion.value
-        case 19: return other.value
+        case 19: return a11y.value
+        case 20: return other.value
         default: return 0
         }
     }
@@ -193,8 +194,22 @@ public struct ExportFrame: Equatable, Sendable {
         case 16: lastKnown = bytes
         case 17: input = bytes
         case 18: motion = bytes
-        case 19: other = bytes
+        case 19: a11y = bytes
+        case 20: other = bytes
         default: break
+        }
+    }
+
+    mutating func addStage(_ stage: FrameStage, duration: Duration, work: Duration?,
+                           breached: Bool, triggerHit: Bool) {
+        let index = stageIndex(stage)
+        let extra = nanosToUsRound(duration.monitorNanoseconds)
+        setStageUs(stageUs(index).addingClamped(extra), at: index)
+        flags |= exportFlagStageValid
+        if let work {
+            workUs = nanosToUsRound(work.monitorNanoseconds)
+            if breached { flags |= exportFlagBreach }
+            if triggerHit { flags |= exportFlagTriggerHit }
         }
     }
 

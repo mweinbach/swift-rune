@@ -42,10 +42,10 @@ internal final class AccessibilityFrameIndex: Equatable {
     }
 
     func rest() {
-        PaintKeep.shrinkArray(&watched, maxCapacity: 16)
-        PaintKeep.shrinkArray(&scrollers, maxCapacity: 16)
-        PaintKeep.shrinkArray(&live, maxCapacity: 16)
-        PaintKeep.shrinkArray(&clips, maxCapacity: 16)
+        AccessibilityBufferTrim.array(&watched, floor: 16)
+        AccessibilityBufferTrim.array(&scrollers, floor: 16)
+        AccessibilityBufferTrim.array(&live, floor: 16)
+        AccessibilityBufferTrim.array(&clips, floor: 16)
     }
 
     /// The flat layout is in preorder. A nested clip is covered by its outer
@@ -58,11 +58,20 @@ internal final class AccessibilityFrameIndex: Equatable {
         clips.removeAll(keepingCapacity: true)
         hasCustomEditor = false
         var outer: Int?
+        var hiddenRoot: Int?
         for i in runtime.flatNodes.indices {
             let node = runtime.flatNodes[i]
             if let start = outer, (node.parentIndex ?? -1) < start {
                 clips.append(start..<i)
                 outer = nil
+            }
+            if let parent = hiddenRoot {
+                if (node.parentIndex ?? -1) >= parent { continue }
+                hiddenRoot = nil
+            }
+            if node.isHidden || node.el.isA11yHidden || node.el.opacity <= 0.01 {
+                hiddenRoot = i
+                continue
             }
             if outer == nil, node.el._cold?.a11yProxy?.clip == true { outer = i }
             let editor = node.el.hasEditLens
@@ -81,6 +90,12 @@ internal final class AccessibilityFrameIndex: Equatable {
             if node.el.liveText != nil || node.el._cold?.liveRangeValueBinding != nil { live.append(i) }
         }
         if let start = outer { clips.append(start..<key.count) }
+        if AccessibilityBufferTrim.oversized(watched.capacity, watched.count)
+            || AccessibilityBufferTrim.oversized(scrollers.capacity, scrollers.count)
+            || AccessibilityBufferTrim.oversized(live.capacity, live.count)
+            || AccessibilityBufferTrim.oversized(clips.capacity, clips.count) {
+            rest()
+        }
     }
 
     func sample<State>(_ runtime: Runtime<State>, title: String?,
@@ -112,7 +127,8 @@ internal final class AccessibilityFrameIndex: Equatable {
         content.combine(runtime.pixelScale)
         content.combine(runtime.windowFocused)
         content.combine(runtime.cxSettings.viewDefaults.webFocus)
-        content.combine(runtime.isAnimating)
+        // Motion itself is not semantic. A paint-only transition settling
+        // without a new presented rect or scale must not force a walk.
         content.combine(runtime.scene.exiting)
         content.combine(title.map(TextUTF8Key.init))
         content.combine(runtime.activeModalPath.map(TextUTF8Key.init))

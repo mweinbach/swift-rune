@@ -9,6 +9,8 @@ final class AccessibilityActivity {
     var lastRevision: SemanticRevision = .none
     var session: SemanticSession?
     var desktop = DesktopAccessibilitySync()
+    var windowMotionMoving = false
+    var nativeWake = false
     /// Native hosts may run their elapsed-time clock at an explicit rate.
     var hostTimeScale: Double = 1
     /// Native idle leases run on the host clock even when animations are slowed.
@@ -61,6 +63,7 @@ extension Runtime {
             accessibilityProjectionCache = nil
             activity.desktop = DesktopAccessibilitySync()
             activity.readerIdleDeadline = nil
+            activity.nativeWake = false
         }
         activity.activationPending = active && (hasPendingHiddenWork || commitCount == 0)
         if activity.reads.changed(in: memo) {

@@ -53,7 +53,12 @@ final class SpellSentenceSession: @unchecked Sendable {
     private let lock = NSLock()
     private var nextId: UInt64 = 1
     private var requests: [Pending] = []
-    private var cache: [[UInt8]: [Range<Int>]] = [:]
+    private var cache = SpellRangeCache<[UInt8]>()
+    private let memory = SpellCacheMemory()
+    private var pendingBytes = 0
+    private var correctionBytes = 0
+    private var learnedBytes = 0
+    internal var gaugeBytes: Int { memory.bytes }
     private var corrections: [[UInt8]: [String]] = [:]
     private var learned: Set<[UInt8]> = []
     private var lastText: [UInt8] = []
@@ -74,12 +79,30 @@ final class SpellSentenceSession: @unchecked Sendable {
         }
     }
 
+    private func syncMemory() {
+        // lastText and lastMarks alias the most recent cache entry.
+        let pending = TextMemory.arrayBytes(requests) + pendingBytes
+        let suggestions = TextLayoutLease.mapBytes(corrections) + correctionBytes
+        memory.sync(cache.bytes + pending + suggestions + SpellCacheMemory.tableBytes(learned) + learnedBytes)
+    }
+
+    private func removePending(_ index: Int) -> Pending {
+        let request = requests.remove(at: index)
+        pendingBytes -= TextMemory.arrayBytes(request.key)
+        return request
+    }
+
     private func reset(clearSuggestions: Bool) {
-        requests.removeAll(keepingCapacity: true)
-        cache.removeAll(keepingCapacity: true)
+        requests = []
+        pendingBytes = 0
+        cache.reset()
         lastText = []
         lastMarks = []
-        if clearSuggestions { corrections.removeAll(keepingCapacity: true) }
+        if clearSuggestions {
+            corrections = [:]
+            correctionBytes = 0
+        }
+        syncMemory()
         Spell.noteChange()
     }
 
@@ -114,18 +137,21 @@ final class SpellSentenceSession: @unchecked Sendable {
             guard let dispatch else { return [] }
             let fallback = preservedPrefix(key)
             if requests.contains(where: { $0.key == key }) { return fallback }
-            if requests.count >= 64 { requests.removeFirst() }
+            if requests.count >= 64 { _ = removePending(0) }
             let id = nextId
             guard id <= 0x3fff_ffff_ffff_ffff else { return [] }
             nextId += 1
             requests.append(Pending(id: id, key: key, receiver: .init(value: wake), previousMarks: !lastMarks.isEmpty))
+            pendingBytes += TextMemory.arrayBytes(key)
+            syncMemory()
             work = (id, dispatch)
             return fallback
         }
         // A checker can deliver synchronously, and wake callbacks may re-enter.
         if let (id, callback) = work, !callback(id, text, SpellChecker.maxSuggestions) {
             lock.withLock {
-                requests.removeAll { $0.id == id }
+                if let i = requests.firstIndex(where: { $0.id == id }) { _ = removePending(i) }
+                syncMemory()
                 lastText = []
                 lastMarks = []
             }
@@ -152,7 +178,7 @@ final class SpellSentenceSession: @unchecked Sendable {
         var wake: SpellArrival?
         let accepted = lock.withLock {
             guard let i = requests.firstIndex(where: { $0.id == id }) else { return false }
-            let request = requests.remove(at: i)
+            let request = removePending(i)
             let index = SpellUTF16Index(String(decoding: request.key, as: UTF8.self))
             var ranges = Set<Range<Int>>()
             for span in spans {
@@ -162,13 +188,22 @@ final class SpellSentenceSession: @unchecked Sendable {
                 ranges.insert(range)
                 let normalized = Self.normalized(span.suggestions, word: word, max: SpellChecker.maxSuggestions)
                 guard !normalized.isEmpty else { continue }
-                if corrections.count >= 512 && corrections[word] == nil { corrections.removeAll(keepingCapacity: true) }
-                corrections[word] = normalized
+                if corrections.count >= 512 && corrections[word] == nil {
+                    corrections = [:]
+                    correctionBytes = 0
+                }
+                if let prior = corrections.updateValue(normalized, forKey: word) {
+                    correctionBytes -= TextMemory.stringsBytes(prior)
+                } else {
+                    correctionBytes += TextMemory.arrayBytes(word)
+                }
+                correctionBytes += TextMemory.stringsBytes(normalized)
             }
             lastText = request.key
             lastMarks = ranges.sorted { ($0.lowerBound, $0.upperBound) < ($1.lowerBound, $1.upperBound) }
-            if cache.count > 256 { cache.removeAll(keepingCapacity: true) }
-            cache[request.key] = lastMarks
+            cache.clearOverflow(limit: 256)
+            cache.insert(lastMarks, for: request.key, keyBytes: TextMemory.arrayBytes(request.key))
+            syncMemory()
             if (!latestOnly || id == nextId - 1) && (request.previousMarks || !lastMarks.isEmpty) {
                 Spell.noteChange()
                 wake = request.receiver.value
@@ -180,7 +215,11 @@ final class SpellSentenceSession: @unchecked Sendable {
     }
 
     func cancel(_ id: UInt64) {
-        lock.withLock { requests.removeAll { $0.id == id } }
+        lock.withLock {
+            guard let i = requests.firstIndex(where: { $0.id == id }) else { return }
+            _ = removePending(i)
+            syncMemory()
+        }
     }
 
     func suggestions(for word: String) -> [String] {
@@ -191,9 +230,14 @@ final class SpellSentenceSession: @unchecked Sendable {
     func learnWord(_ word: String) {
         let key = Array(word.utf8)
         lock.withLock {
-            if learned.count >= 4096 { learned.removeAll(keepingCapacity: true) }
-            learned.insert(key)
-            corrections[key] = nil
+            if learned.count >= 4096 {
+                learned = []
+                learnedBytes = 0
+            }
+            if learned.insert(key).inserted { learnedBytes += TextMemory.arrayBytes(key) }
+            if let prior = corrections.removeValue(forKey: key) {
+                correctionBytes -= TextMemory.stringsBytes(prior) + TextMemory.arrayBytes(key)
+            }
             reset(clearSuggestions: false)
         }
     }

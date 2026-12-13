@@ -70,10 +70,32 @@ struct DesktopFont: Hashable {
         private let lock = NSLock()
         private var fonts: [Request: DesktopFont] = [:]
         private let lease = TextMemory.shaper.track(0)
+        private var payloadBytes = 0
+        private var lastCharge = 0
+
+        private static func payload(_ key: Request, _ font: DesktopFont) -> Int {
+            var bytes = TextMemory.stringBytes(key.stack.source) + TextMemory.stringBytes(key.language.source)
+            bytes += TextMemory.stringBytes(key.features.source) + TextMemory.stringBytes(key.variations.source)
+            if font.family != key.stack.source { bytes += TextMemory.stringBytes(font.family) }
+            if font.features != key.features.source { bytes += TextMemory.stringBytes(font.features) }
+            if font.variations != key.variations.source { bytes += TextMemory.stringBytes(font.variations) }
+            if let settings = font.familySettings {
+                bytes += TextLayoutLease.mapBytes(settings.features) + TextLayoutLease.mapBytes(settings.scales)
+            }
+            #if os(WASI) && RUNE_BROWSER_TEXT
+            if let candidates = key.browserLocalCandidates {
+                bytes += TextMemory.arrayBytes(candidates)
+                for name in candidates { bytes += TextMemory.stringBytes(name.source) }
+            }
+            #endif
+            return bytes
+        }
 
         func clear() {
             lock.withLock {
                 fonts = [:]
+                payloadBytes = 0
+                lastCharge = 0
                 lease.set(0)
             }
         }
@@ -82,9 +104,19 @@ struct DesktopFont: Hashable {
 
         func put(_ descriptor: DesktopFont, for key: Request) {
             lock.withLock {
-                if fonts.count >= 64 { fonts.removeAll(keepingCapacity: true) }
-                fonts[key] = descriptor
-                lease.set(Int64(TextLayoutLease.mapBytes(fonts)))
+                if fonts.count >= 64 {
+                    fonts.removeAll(keepingCapacity: true)
+                    payloadBytes = 0
+                }
+                if let previous = fonts.updateValue(descriptor, forKey: key) {
+                    payloadBytes -= Self.payload(key, previous)
+                }
+                payloadBytes += Self.payload(key, descriptor)
+                let bytes = TextLayoutLease.mapBytes(fonts) + payloadBytes
+                if bytes != lastCharge {
+                    lastCharge = bytes
+                    lease.set(Int64(bytes))
+                }
             }
         }
     }

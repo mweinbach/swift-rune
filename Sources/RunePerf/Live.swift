@@ -61,20 +61,32 @@ public struct LatencyHistogram: Sendable {
     }
 
     public mutating func push(_ duration: Duration) {
+        store(duration, at: head, replacing: count == latencyWindow)
+        if count < latencyWindow { count += 1 }
+        head = (head + 1) % latencyWindow
+    }
+
+    /// Replaces the newest sample in constant time without advancing the
+    /// window. Post-frame work can change both its bin and breach status.
+    @discardableResult
+    public mutating func replaceLatest(_ duration: Duration) -> Bool {
+        guard count > 0 else { return false }
+        store(duration, at: head == 0 ? latencyWindow - 1 : head - 1, replacing: true)
+        return true
+    }
+
+    private mutating func store(_ duration: Duration, at index: Int, replacing: Bool) {
         let work = Swift.max(duration, .zero)
         let ns = Self.nanoseconds(work)
-        let word = head >> 6
-        let bit = UInt64(1) << (head & 63)
-        if count == latencyWindow {
-            let old = samples[head / 100][head / 10 % 10][head % 10]
+        let word = index >> 6
+        let bit = UInt64(1) << (index & 63)
+        if replacing {
+            let old = samples[index / 100][index / 10 % 10][index % 10]
             nanos -= UInt64(old)
             bins[Self.bin(old)] -= 1
             if breachBits[word] & bit != 0 { breaches -= 1 }
-        } else {
-            count += 1
         }
-        samples[head / 100][head / 10 % 10][head % 10] = ns
-        head = (head + 1) % latencyWindow
+        samples[index / 100][index / 10 % 10][index % 10] = ns
         nanos += UInt64(ns)
         bins[Self.bin(ns)] += 1
         if work >= budget {

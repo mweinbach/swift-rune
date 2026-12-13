@@ -17,13 +17,20 @@ final class GLProgramArchive {
     private var entries: [[UInt8]: Binary] = [:]
     private var order: [[UInt8]] = []
     private(set) var byteCount = header
+    private var payloadBytes = 0
+    var retainedBytes: Int {
+        // The key and its order entry share one backing buffer.
+        payloadBytes + RenderHeapStorage.mapBytes(entries) + order.capacity * MemoryLayout<[UInt8]>.stride
+    }
     var count: Int { entries.count }
 
     subscript(_ key: [UInt8]) -> Binary? { entries[key] }
 
     @discardableResult
     func remove(_ key: [UInt8]) -> Bool {
-        guard let prior = entries.removeValue(forKey: key) else { return false }
+        guard let index = entries.index(forKey: key) else { return false }
+        let (storedKey, prior) = entries.remove(at: index)
+        payloadBytes -= storedKey.capacity + prior.bytes.capacity
         byteCount -= Self.entryHeader + prior.bytes.count
         order.removeAll { $0 == key }
         return true
@@ -42,6 +49,7 @@ final class GLProgramArchive {
         }
         order.append(key)
         entries[key] = binary
+        payloadBytes += key.capacity + binary.bytes.capacity
         byteCount += size
         return true
     }
@@ -97,6 +105,16 @@ final class GLDeviceProgramCache: @unchecked Sendable {
     private let policy: PipelineCache.PrunePolicy
     private var handle: PipelineCache.HandleState<GLProgramArchive>
     let coordinator: PipelineCache.SaveCoordinator
+    private let memory = GpuCpuMemory()
+    var wgpuCpuLeasedBytes: Int { memory.bytes }
+
+    private func syncMemory() {
+        if case let .open(archive) = handle {
+            memory.sync(backing: archive.retainedBytes, archiveOpen: true, coordinator: true)
+        } else {
+            memory.sync(coordinator: true)
+        }
+    }
 
     init(directory: URL, key: [UInt8], policy: PipelineCache.PrunePolicy) {
         self.directory = directory
@@ -106,6 +124,7 @@ final class GLDeviceProgramCache: @unchecked Sendable {
         let archive = payload.flatMap { GLProgramArchive.decode($0.bytes) }
         handle = .open(archive ?? GLProgramArchive())
         coordinator = PipelineCache.SaveCoordinator(initialHash: archive == nil ? nil : payload?.hash)
+        syncMemory()
     }
 
     func matchesDevice(_ other: [UInt8]) -> Bool { key == other }
@@ -139,6 +158,7 @@ final class GLDeviceProgramCache: @unchecked Sendable {
             let effect = handle.step(.installReopened(fresh, stale: stale))
             if case .use(let archive, let discard) = effect {
                 if discard == nil {
+                    syncMemory()
                     coordinator.noteReopened(loadedHash: loaded == nil ? nil : payload?.hash,
                                              expectedGeneration: generation, external: false)
                 } else {
@@ -158,7 +178,10 @@ final class GLDeviceProgramCache: @unchecked Sendable {
             guard case .open(let archive) = handle else { return false }
             var changed = invalid && archive.remove(program)
             if let binary, archive.insert(binary, key: program) { changed = true }
-            if changed { coordinator.markDirty() }
+            if changed {
+                coordinator.markDirty()
+                syncMemory()
+            }
             return changed
         }
         if dirty { flush() }
@@ -169,6 +192,7 @@ final class GLDeviceProgramCache: @unchecked Sendable {
         switch coordinator.requestRelease() {
         case .releaseNow:
             let effect = handle.step(.release(canReleaseNow: true))
+            syncMemory()
             lock.unlock()
             withExtendedLifetime(effect) {}
         case .flushThenRelease(let ticket):
@@ -182,6 +206,7 @@ final class GLDeviceProgramCache: @unchecked Sendable {
     private func release(ticket: UInt64) {
         lock.lock()
         let effect = coordinator.canRelease(ticket) ? handle.step(.saveDrained) : .noop
+        syncMemory()
         lock.unlock()
         withExtendedLifetime(effect) {}
     }

@@ -308,7 +308,7 @@ public final class MetalRenderer {
 
         let prepared = try ShaderLibraryCache.makeState(
             named: "legacy_rune", source: Self.mslSource,
-            requiredFunction: "rune_vertex", on: dev, variant: 0
+            requiredFunction: "rune_vertex", on: dev, variant: 0, pipelineCount: 11
         ) { library, _ in
             guard let vertFn = library.makeFunction(name: "rune_vertex"),
                   let fragFn = library.makeFunction(name: "rune_fragment"),

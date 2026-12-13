@@ -1172,7 +1172,7 @@ void announceLive(Provider *provider, const Node &node, RaiseNotification raise)
     UiaRaiseAutomationEvent(provider, UIA_LiveRegionChangedEventId);
 }
 
-void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, const Tree &after, bool focusChanged, bool uiaListening) {
+uint32_t raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, const Tree &after, bool focusChanged, bool uiaListening) {
     bool structureChanged = before.nodes.size() != after.nodes.size();
     bool moved = false;
     size_t addedNodes = 0;
@@ -1398,18 +1398,10 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
         else if (node.live && changedValue) UiaRaiseAutomationEvent(p, UIA_LiveRegionChangedEventId);
         p->Release();
     }
-    if (structureChanged) {
-        if (uiaListening) {
-            Provider *p = new Provider(window, 0);
-            UiaRaiseStructureChangedEvent(p, StructureChangeType_ChildrenInvalidated, nullptr, 0);
-            p->Release();
-        }
-        Snapshot s(*window, 0);
-        if (s.node) NotifyWinEvent(EVENT_OBJECT_REORDER, s.hwnd, OBJID_CLIENT, CHILDID_SELF);
-    }
-    if (moved) {
-        Snapshot s(*window, 0);
-        if (s.node) NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, s.hwnd, OBJID_CLIENT, CHILDID_SELF);
+    if (structureChanged && uiaListening) {
+        Provider *p = new Provider(window, 0);
+        UiaRaiseStructureChangedEvent(p, StructureChangeType_ChildrenInvalidated, nullptr, 0);
+        p->Release();
     }
     if (uiaListening && (focusChanged || after.focused != before.focused))
         raiseFocus(window, after.focused, focusChanged);
@@ -1421,6 +1413,7 @@ void raiseChanges(const std::shared_ptr<Window> &window, const Tree &before, con
         }
     }
     if (!selections.empty()) raiseSelectionChanges(window, after, selections);
+    return (structureChanged ? RUNE_UIA_ROOT_REORDER : 0) | (moved ? RUNE_UIA_ROOT_MOVED : 0);
 }
 } // namespace
 
@@ -1641,11 +1634,11 @@ void rune_uia_text_geometry(RuneUiaHost *host, int32_t id, const RuneUiaTextCell
     field.wordBreaks = wordBreaks;
     field.cells.assign(cells, cells + count);
 }
-void rune_uia_commit(RuneUiaHost *host) {
+uint32_t rune_uia_commit_changes(RuneUiaHost *host) {
     const bool focused = nativeFocus(host->attached);
     if (!host->staging && (!host->beforeActivation || host->answeringDemand)) {
         updateHostFocus(host, focused);
-        return;
+        return 0;
     }
     const auto window = host->window;
     std::shared_ptr<const Tree> before, after = std::move(host->staging);
@@ -1665,7 +1658,7 @@ void rune_uia_commit(RuneUiaHost *host) {
     // WM_GETOBJECT can enter UIA again while it is resolving this window's provider.
     if (host->answeringDemand) {
         host->beforeActivation = std::move(before);
-        return;
+        return 0;
     }
     if (first || host->beforeActivation) focusChanged = focused;
     if (host->beforeActivation) before = std::move(host->beforeActivation);
@@ -1676,9 +1669,25 @@ void rune_uia_commit(RuneUiaHost *host) {
     if (active) {
         const bool uia = UiaClientsAreListening() != FALSE;
         if (uia || IsWinEventHookInstalled(EVENT_OBJECT_REORDER) || IsWinEventHookInstalled(EVENT_OBJECT_LOCATIONCHANGE)) {
-            raiseChanges(window, *before, *after, focusChanged, uia);
+            return raiseChanges(window, *before, *after, focusChanged, uia);
         }
     }
+    return 0;
+}
+void rune_uia_notify_root_changes(RuneUiaHost *host, uint32_t events) {
+    if (!host || !events) return;
+    const auto window = host->window;
+    if (events & RUNE_UIA_ROOT_REORDER) {
+        Snapshot s(*window, 0);
+        if (s.node) NotifyWinEvent(EVENT_OBJECT_REORDER, s.hwnd, OBJID_CLIENT, CHILDID_SELF);
+    }
+    if (events & RUNE_UIA_ROOT_MOVED) {
+        Snapshot s(*window, 0);
+        if (s.node) NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, s.hwnd, OBJID_CLIENT, CHILDID_SELF);
+    }
+}
+void rune_uia_commit(RuneUiaHost *host) {
+    rune_uia_notify_root_changes(host, rune_uia_commit_changes(host));
 }
 int rune_uia_pop_scroll(RuneUiaHost *host, RuneUiaScrollRequest *request) {
     if (!host || !request) return 0;

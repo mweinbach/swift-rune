@@ -144,13 +144,15 @@ struct RewindFullParityTests {
 
     // 5. the_ring_stays_within_its_byte_budget
     @Test func theRingStaysWithinItsByteBudget() {
-        let budget = 4096
+        let budget = 20 * 1024
         let rt = makeApp(rewind: Rewind().maxBytes(budget))
         record(rt)
-        for k in 0..<400 {
+        for k in 0..<1000 {
             jump(rt, y: Float(k % 50))
             _ = rt.frame(at: rt.currentTime + 1.0 / 60.0)
         }
+        #expect(rt.state.rewind.heapBytes <= budget)
+        #expect(rt.state.rewind.snapshotClip().evictedFrames > 0)
         #expect(rt.state.rewind.estimatedBytes <= budget)
         #expect(rt.state.rewind.frameCount > 10)
     }

@@ -15,6 +15,89 @@ extension WindowMonitor {
 
 @Suite("Window monitor")
 struct WindowMonitorTests {
+    @Test func accessibilityWithinRedrawIsExclusiveAndPostFrameCostIsBackfilled() throws {
+        let monitor = try WindowMonitor(.init(workBudget: .milliseconds(5), exportCapacity: 16))
+        monitor.setVisible(true)
+        monitor.setExportRecording(true)
+        monitor.stage(0, .redraw, .begin, 1)
+        monitor.stage(100, .a11y, .begin, 1)
+        monitor.stage(850, .a11y, .end, 1)
+        monitor.stage(1_000, .redraw, .end, 1)
+        monitor.draw(1_250, 1, 4, 2)
+        let times = try #require(monitor.latestFrame?.stages)
+        #expect(times.get(.a11y) == .microseconds(750))
+        #expect(times.get(.redraw) == .microseconds(250))
+        #expect(times.group(.host) == .milliseconds(1))
+        #expect(times.largestNonPacingStage == .a11y)
+        #expect(stageNameToWaterfallIdx("a11y") == 0)
+        #expect(stagePrettyLabel(.a11y) == "A11y")
+        monitor.stage(1_300, .a11y, .begin, 1)
+        monitor.stage(4_800, .a11y, .end, 1)
+        let first = monitor.snapshot(at: 0.005)
+        #expect(first.meanStages?.get(.a11y) == .microseconds(4_250))
+        #expect(first.dominantBreachStage == .a11y)
+        #expect(first.recentBreaches.last?.work == .microseconds(9_500))
+
+        // A draw without a balanced stage observation becomes eligible when
+        // the host sends a complete unsolicited turn.
+        monitor.draw(10_550, 2, 1, 0.5)
+        monitor.stage(10_600, .a11y, .begin, nil)
+        monitor.stage(12_100, .a11y, .end, nil)
+        let second = monitor.snapshot(at: 0.013)
+        #expect(second.eligibleStageFrames == 2)
+        #expect(second.meanStages?.get(.a11y) == .microseconds(2_875))
+        #expect(monitor.latestFrame?.work == .milliseconds(3))
+        #expect(first.eligibleStageFrames == 1)
+        let frames = monitor.exportSource(at: 0.013).frames
+        #expect(frames.map { $0.stageUs(19) } == [4_250, 1_500])
+        #expect(frames.map { $0.workUs } == [9_500, 3_000])
+    }
+
+    @Test func postFrameAccessibilityCanTriggerAFreeze() throws {
+        let monitor = try WindowMonitor(.init(workBudget: .milliseconds(5), exportCapacity: 16))
+        monitor.setVisible(true)
+        monitor.setExportRecording(true)
+        monitor.control(.arm, at: 0)
+        monitor.draw(1_550, 1, 1, 0.5)
+        #expect(monitor.snapshot(at: 0.0016).latency.breaches == 0)
+        monitor.stage(2_000, .a11y, .begin, 1)
+        monitor.stage(57_000, .a11y, .end, 1)
+        let snapshot = monitor.snapshot(at: 0.058)
+        let work = Duration.microseconds(56_500)
+        #expect(snapshot.latency.count == 1 && snapshot.latency.breaches == 1)
+        #expect(snapshot.latency.max == work && snapshot.heldPeak?.work == work)
+        #expect(snapshot.dominantBreachStage == .a11y)
+        #expect(snapshot.recentBreaches.last?.work == work)
+        #expect(monitor.captureState == .frozen)
+        let source = monitor.exportSource(at: 0.058)
+        let frame = try #require(source.frames.first)
+        #expect(frame.workUs == 56_500 && frame.stageUs(19) == 55_000)
+        #expect(frame.isBreach && frame.triggerHit)
+        #expect(source.heldPeak == frame)
+        monitor.stage(58_000, .a11y, .begin, 1)
+        monitor.stage(99_000, .a11y, .end, 1)
+        #expect(monitor.latestFrame?.work == work)
+    }
+
+    @Test func incompleteOrMismatchedTurnsDoNotChargeCurrentFrame() throws {
+        let monitor = try WindowMonitor()
+        monitor.setVisible(true)
+        monitor.setExportRecording(true)
+        monitor.draw(100, 1, 1, 1)
+        monitor.draw(200, 2, 1, 1)
+        monitor.stage(300, .a11y, .begin, 1)
+        monitor.stage(600, .a11y, .end, 1)
+        monitor.stage(700, .a11y, .begin, 1)
+        monitor.stage(800, .a11y, .end, 2)
+        monitor.stage(900, .a11y, .begin, 2)
+        monitor.stage(850, .a11y, .end, 2)
+        monitor.stage(1_000, .a11y, .begin, 2)
+        monitor.observe(.interrupted)
+        monitor.stage(1_200, .a11y, .end, 2)
+        #expect(monitor.latestFrame?.work == .milliseconds(2))
+        #expect(monitor.exportSource(at: 0.002).frames.map { $0.stageUs(19) } == [300, 0])
+    }
+
     @Test func exclusiveStagesUnwindNestedChildrenAndSeparatePacing() throws {
         let counter = ProcessCountingAllocator()
         counter.recordAlloc(size: 0)
@@ -195,9 +278,9 @@ struct WindowMonitorTests {
         for _ in 0...1_000 {
             stats.push(stages: stage, cache: nil, inputToFrame: nil, uiAllocBytes: .max, breached: true)
         }
-        #expect(stats.meanAllocBytes == Double(UInt64.max))
+        #expect(stats.meanAllocBytes == Double(UInt32.max))
         #expect(stats.meanStages?.get(.view) == .nanoseconds(UInt32.max))
-        #expect(MemoryLayout<StageTimes>.size == 80)
+        #expect(MemoryLayout<StageTimes>.size == 84)
         #expect(MemoryLayout<StatsWindow.Slot>.stride <= 112)
         stats.push(stages: stage, cache: nil, inputToFrame: .seconds(5), uiAllocBytes: .max, breached: false)
         #expect(stats.inputToFrameP95 == .nanoseconds(UInt32.max - 1))

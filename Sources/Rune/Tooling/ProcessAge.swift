@@ -11,11 +11,44 @@ import Musl
 import WinSDK
 #endif
 
-// MARK: - process_age on Linux and Windows (`tooling/perf_warn/launch.rs`, `d47072718`)
-// (macOS stays in PerfWarn.swift; the browser page age from `edb36c63f` is S2's `RunePageClock`.)
+// MARK: - Native process age (`tooling/perf_warn/launch.rs`)
 
 extension PerfLaunch {
-    static let maximumDirectPreInitSeconds: Double = 0.05
+    static let maximumDirectPreInitNS: UInt64 = 50_000_000
+    static let maximumDirectPreInitSeconds = Double(maximumDirectPreInitNS) * 1e-9
+
+    static func macOSProcessStartNS(seconds: UInt64, microseconds: UInt64) -> UInt64? {
+        guard microseconds < 1_000_000 else { return nil }
+        let (sec, overflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        let (result, carry) = sec.addingReportingOverflow(microseconds * 1_000)
+        return overflow || carry ? nil : result
+    }
+
+    /// The BSD timestamp is inherited from fork. Include the loader interval
+    /// for direct launches, but exclude a launcher that waited before exec.
+    /// Keep elapsed time monotonic even if the system clock jumps.
+    static func macOSProcessAgeNS(processStart: UInt64?, nowRealtime: UInt64?, nowMonotonic: UInt64?,
+                                  imageRealtime: UInt64?, imageMonotonic: UInt64?) -> UInt64? {
+        func elapsed(_ now: UInt64?, _ start: UInt64?) -> UInt64? {
+            guard let now, let start else { return nil }
+            return max(now, start) - start
+        }
+        let mono = elapsed(nowMonotonic, imageMonotonic)
+        let image = mono ?? elapsed(nowRealtime, imageRealtime)
+        guard let processStart else { return image }
+        if let imageRealtime {
+            let before = max(processStart, imageRealtime) - processStart
+            if before >= maximumDirectPreInitNS { return image }
+            if let mono {
+                let (total, overflow) = before.addingReportingOverflow(mono)
+                return overflow ? .max : total
+            }
+        } else if let mono {
+            return mono
+        }
+        guard let nowRealtime, nowRealtime >= processStart else { return image }
+        return nowRealtime - processStart
+    }
 
     static func linuxStatStartTicks(_ stat: String) -> Double? {
         guard let close = stat.lastIndex(of: ")") else { return nil }
@@ -84,10 +117,25 @@ extension PerfLaunch {
         }
     }
 
-    /// How long this process has run from the system's record of its start on Linux and Windows
-    /// (`system_process_age`); `nil` elsewhere.
     static func systemProcessAge() -> TimeInterval? {
-        #if os(Linux) && (canImport(Glibc) || canImport(Musl))
+        #if os(macOS)
+        func read(_ clock: clockid_t) -> UInt64? {
+            var now = timespec()
+            guard clock_gettime(clock, &now) == 0, now.tv_sec >= 0, (0..<1_000_000_000).contains(now.tv_nsec)
+            else { return nil }
+            let (seconds, overflow) = UInt64(now.tv_sec).multipliedReportingOverflow(by: 1_000_000_000)
+            let (result, carry) = seconds.addingReportingOverflow(UInt64(now.tv_nsec))
+            return overflow || carry ? nil : result
+        }
+        let start = ProcessTimingProbes.macOSProcessStart().flatMap {
+            macOSProcessStartNS(seconds: $0.seconds, microseconds: $0.microseconds)
+        }
+        let image = ProcessTimingProbes.macOSImageStart()
+        let mono = read(CLOCK_MONOTONIC)
+        let real = image.monotonic == nil || mono == nil ? read(CLOCK_REALTIME) : nil
+        return macOSProcessAgeNS(processStart: start, nowRealtime: real, nowMonotonic: mono,
+                                 imageRealtime: image.realtime, imageMonotonic: image.monotonic).map { Double($0) * 1e-9 }
+        #elseif os(Linux) && (canImport(Glibc) || canImport(Musl))
         // Both /proc reads come before the clock, so neither runs past it.
         let stat = try? String(contentsOfFile: "/proc/self/stat", encoding: .utf8)
         let schedstat = try? String(contentsOfFile: "/proc/self/schedstat", encoding: .utf8)

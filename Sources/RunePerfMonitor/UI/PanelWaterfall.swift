@@ -97,7 +97,7 @@ struct WaterfallData: Equatable, Sendable {
 
 func stageNameToWaterfallIdx(_ stage: String?) -> Int? {
     switch stage {
-    case "host", "runtime", "redraw", "input", "motion": 0
+    case "host", "runtime", "redraw", "input", "motion", "a11y": 0
     case "view", "commit": 1
     case "layout", "apply": 2
     case "text", "glyph_atlas", "text_warm", "system_font_fallback": 3

@@ -5,7 +5,7 @@ import Rune
 @Suite("Packed performance monitor storage")
 struct ExportPackingTests {
     @Test func packedFieldsPreserveBoundaryValuesAndFlagOverruns() throws {
-        #expect(MemoryLayout<ExportFrame>.stride <= 152)
+        #expect(MemoryLayout<ExportFrame>.stride <= 160)
         var frame = ExportFrame(seq: 42, atUs: 123_456_789, outcome: .drawn)
         frame.flags = exportFlagStageValid | exportFlagHostValid | exportFlagHasAlloc
         frame.pacingUs = 1_234

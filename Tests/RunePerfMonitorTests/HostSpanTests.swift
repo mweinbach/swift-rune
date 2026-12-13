@@ -11,7 +11,7 @@ struct HostSpanTests {
         func check<T: Sendable>(_: T.Type) {}
         check(WindowMonitor.self)
         check(HostSpanHandle.self)
-        #expect(MemoryLayout<ExportFrame>.stride <= 152)
+        #expect(MemoryLayout<ExportFrame>.stride <= 160)
         #expect(MemoryLayout<FrameCacheCounts>.size == 16)
         #expect(stageNames.count == exportStageCount && stageNames.last == "other")
         #expect(HostSpanId(-1) == nil && HostSpanId(15) != nil && HostSpanId(16) == nil)

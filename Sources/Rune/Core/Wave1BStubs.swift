@@ -1335,6 +1335,8 @@ public enum FrameStage: String, Sendable, Hashable, Codable {
     case input
     /// Step animation, scroll, deferred text and post-paint layout reports.
     case motion
+    /// Diff the accessibility tree and dispatch changes to the native adapter.
+    case a11y
 }
 
 /// Event emitted to `App.onFrameStage` (`rune::FrameStageEvent`).

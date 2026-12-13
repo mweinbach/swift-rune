@@ -948,7 +948,10 @@ public struct TextEdit: Sendable, Equatable {
         }
         set {
             if let newValue, !isSecure {
-                composition = (SecureTextBytes.copy(newValue.text), newValue.cursor)
+                let cursor = newValue.cursor.map {
+                    Self.preeditCursor(in: newValue.text, anchor: $0.lowerBound, focus: $0.upperBound)
+                }
+                composition = (SecureTextBytes.copy(newValue.text), cursor)
             } else {
                 composition = nil
                 if !preeditClauses.isEmpty { preeditClauses.removeAll() }
@@ -1968,19 +1971,13 @@ public struct TextEdit: Sendable, Equatable {
             preedit = nil
             preeditClauses.removeAll()
         } else {
-            let validUTF8 = Self.utf8ScalarBoundarySet(in: preeditText)
-            let clampedCursor = cursorRange.map { r in
-                let lo = min(max(0, r.lowerBound), preeditText.utf8.count)
-                let hi = min(max(lo, r.upperBound), preeditText.utf8.count)
-                return lo..<hi
+            preedit = (preeditText, cursorRange)
+            let fits: (ImeClause) -> Bool = { clause in
+                let range = clause.utf8Range
+                return range.lowerBound < range.upperBound &&
+                    SelectionMath.floorCharBoundary(in: preeditText, offset: range.lowerBound) == range.lowerBound &&
+                    SelectionMath.floorCharBoundary(in: preeditText, offset: range.upperBound) == range.upperBound
             }
-            let fits: (ImeClause) -> Bool = { c in
-                c.utf8Range.lowerBound < c.utf8Range.upperBound &&
-                c.utf8Range.upperBound <= preeditText.utf8.count &&
-                validUTF8.contains(c.utf8Range.lowerBound) &&
-                validUTF8.contains(c.utf8Range.upperBound)
-            }
-            preedit = (preeditText, clampedCursor)
             preeditClauses = clauses.allSatisfy(fits) ? clauses : []
         }
     }
@@ -2013,12 +2010,19 @@ public struct TextEdit: Sendable, Equatable {
     /// UTF-8 interval of the clause being converted, falling back to a
     /// nonempty selection supplied by an input method without target clauses.
     public func preeditTarget() -> Range<Int>? {
-        guard let length = preeditByteCount else { return nil }
-        if let target = preeditClauses.first(where: { $0.isTarget && $0.utf8Range.upperBound <= length }) {
-            return target.utf8Range
+        guard let composition, let bytes = composition.bytes else { return nil }
+        return bytes.withUTF8 { raw -> Range<Int>? in
+            func fits(_ range: Range<Int>) -> Bool {
+                let lo = range.lowerBound, hi = range.upperBound
+                return lo >= 0 && lo < hi && hi <= raw.count &&
+                    raw[lo] & 0xc0 != 0x80 && (hi == raw.count || raw[hi] & 0xc0 != 0x80)
+            }
+            if let target = preeditClauses.first(where: { $0.isTarget && fits($0.utf8Range) }) {
+                return target.utf8Range
+            }
+            guard let cursor = composition.cursor, fits(cursor) else { return nil }
+            return cursor
         }
-        guard let cursor = composition?.cursor, !cursor.isEmpty, cursor.upperBound <= length else { return nil }
-        return cursor
     }
 
     /// Returns effective IME clauses for the active preedit (`Composition::clauses` in `edit/ime.rs`).
@@ -2082,15 +2086,10 @@ public struct TextEdit: Sendable, Equatable {
         }
     }
 
-    private static func utf8ScalarBoundarySet(in s: String) -> Set<Int> {
-        var set = Set<Int>()
-        var offset = 0
-        set.insert(0)
-        for scalar in s.unicodeScalars {
-            offset += scalar.utf8.count
-            set.insert(offset)
-        }
-        return set
+    static func preeditCursor(in text: String, anchor: Int, focus: Int) -> Range<Int> {
+        let a = SelectionMath.floorCharBoundary(in: text, offset: anchor)
+        let b = SelectionMath.floorCharBoundary(in: text, offset: focus)
+        return min(a, b)..<max(a, b)
     }
 
     public enum EditOutcome: Sendable, Equatable {

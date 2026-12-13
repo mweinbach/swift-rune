@@ -47,6 +47,30 @@ void expectHeaders(HRESULT hr, SAFEARRAY *const &items, std::initializer_list<co
     CHECK(SafeArrayDestroy(items) == S_OK);
 }
 
+void checkBoundsOnlyUpdates(RuneUiaHost &host) {
+    Tree before{};
+    auto &label = before.nodes[1];
+    label.id = 1;
+    label.role = L"text";
+    label.field = std::make_shared<RuneUiaTextContent>();
+    label.field->text = L"Hello";
+    label.caret = 2;
+    Tree after = before;
+    after.nodes[1].rect.top += 10;
+    auto providerCount = [&]() {
+        std::lock_guard<std::mutex> lock(host.window->lock);
+        return host.window->providers.size();
+    };
+    const size_t initial = providerCount();
+    CHECK(raiseChanges(host.window, before, after, false, true) == RUNE_UIA_ROOT_MOVED);
+    CHECK(providerCount() == initial);
+    CHECK(raiseChanges(host.window, after, after, false, true) == 0);
+    after.nodes[1].children.push_back(2);
+    CHECK(raiseChanges(host.window, before, after, false, false)
+          == (RUNE_UIA_ROOT_MOVED | RUNE_UIA_ROOT_REORDER));
+    CHECK(providerCount() == initial);
+}
+
 void checkScroll(RuneUiaHost &host) {
     rune_uia_begin(&host, "Scroll");
     RuneUiaNode item{};
@@ -238,6 +262,7 @@ int main() {
     CHECK(hwnd != nullptr);
     {
         RuneUiaHost host(hwnd);
+        checkBoundsOnlyUpdates(host);
         checkScroll(host);
         checkTable(host);
         checkAnnouncements(host);

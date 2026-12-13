@@ -18,12 +18,18 @@ public enum Readiness: Equatable, Sendable {
 public struct FrameSample: Equatable, Sendable {
     public let seq: UInt64
     public let at: Double
-    public let work: Duration?
-    public let stages: StageTimes?
+    public fileprivate(set) var work: Duration?
+    public fileprivate(set) var stages: StageTimes?
     public let inputToFrame: Duration?
     public let uiAlloc: ThreadTraffic?
     public let cache: FrameCacheCounts?
-    public let rollingP995: BinRange?
+    public fileprivate(set) var rollingP995: BinRange?
+
+    fileprivate mutating func addA11y(_ duration: Duration) {
+        var updated = stages ?? StageTimes()
+        updated.addStage(.a11y, duration: duration)
+        stages = updated
+    }
 }
 
 public typealias GaugeReading = (name: String, bytes: UInt64)
@@ -166,7 +172,7 @@ struct MonitorExportSource {
 /// the observations to `observe`. Hidden monitors start with the gate closed.
 public final class WindowMonitor: @unchecked Sendable {
     private struct HeldPeak {
-        let sample: FrameSample
+        var sample: FrameSample
         var frame: ExportFrame?
         var topSystem: String?
         var hostSpans: HostSpanSummary?
@@ -368,7 +374,9 @@ public final class WindowMonitor: @unchecked Sendable {
             guard capture != .frozen else { return }
             switch event {
             case .stage(let stage):
-                attempt.onStage(stage)
+                if let post = attempt.onStage(stage) {
+                    recordPostFrameA11y(seq: post.seq, duration: post.duration)
+                }
                 hostSpans.onStage(stage)
             case .interrupted:
                 attempt.onInterrupted()
@@ -509,6 +517,57 @@ public final class WindowMonitor: @unchecked Sendable {
             accept(at: at, seq: seq, outcome: outcome, updateMs: updateMs, encodeMs: encodeMs,
                    inputToFrame: inputToFrame, cache: cache, gpuStats: gpuStats)
             return (capture == .frozen, outcome == .drawn ? frames.last : nil)
+        }
+    }
+
+    /// Runs under the monitor lock. Only the latest draw owns the current
+    /// latency slot, but a delayed event can still address the export ring
+    /// or a held peak by its original attempt sequence.
+    private func recordPostFrameA11y(seq: UInt64?, duration: Duration) {
+        var updated: FrameSample?
+        var newlyBreached = false
+        var breached = false
+        if var sample = frames.last, seq == nil || seq == sample.seq {
+            sample.addA11y(duration)
+            if let previous = sample.work {
+                let work = previous + duration
+                breached = work >= config.workBudget
+                newlyBreached = breached && previous < config.workBudget
+                sample.work = work
+                latency.replaceLatest(work)
+                sample.rollingP995 = latency.quantile(.p995)
+                stats.addLatestStage(.a11y, duration: duration, nowBreached: breached)
+            }
+            frames.replaceNewest(sample)
+            updated = sample
+        }
+        let target = updated?.seq ?? seq
+        let trigger = newlyBreached && capture == .armedTrigger
+        let ring = exportRing.activeRing
+        let exported = ring?.backfillStage(seq: target, stage: .a11y, duration: duration,
+                                           work: updated?.work, breached: breached, triggerHit: trigger)
+        guard let target else { return }
+        if var last = breaches.last, last.seq == target {
+            if let updated { last = updated } else { last.addA11y(duration) }
+            breaches.replaceNewest(last)
+        } else if newlyBreached, let updated {
+            breaches.push(updated)
+            syncGauge()
+        }
+        if var peak = heldPeak, peak.sample.seq == target {
+            if let updated { peak.sample = updated } else { peak.sample.addA11y(duration) }
+            peak.frame?.addStage(.a11y, duration: duration, work: updated?.work,
+                                 breached: breached, triggerHit: trigger)
+            heldPeak = peak
+        } else if let updated, let work = updated.work,
+                  heldPeak == nil || updated.at >= heldPeak!.expiresAt || work >= (heldPeak?.sample.work ?? .zero) {
+            let spans = frameSpans.last { $0.0 == target }?.1
+            heldPeak = HeldPeak(sample: updated, frame: exported, topSystem: spans?.topSystem,
+                                hostSpans: spans, expiresAt: updated.at + config.peakHold.monitorSeconds)
+        }
+        if trigger, let updated {
+            freeze(at: updated.at)
+            syncGate()
         }
     }
 

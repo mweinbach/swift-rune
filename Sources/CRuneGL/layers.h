@@ -6,6 +6,7 @@
 
 typedef struct RuneGLLayers RuneGLLayers;
 size_t rune_layers_cpu_bytes(const RuneGLLayers *layers);
+size_t rune_layers_program_count(const RuneGLLayers *layers);
 int rune_layers_atlas_resize(RuneGLLayers *layers, size_t pages);
 int rune_layers_atlas_size(RuneGLLayers *layers, size_t index, uint32_t w, uint32_t h,
                            char *error, size_t capacity);

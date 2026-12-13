@@ -5,8 +5,8 @@ import RuneMotion
 /// recorder's own lock and may be shared by multiple windows.
 final class RewindSlotBuffer {
     var changed: [Int] = []
-    var samples: [(UInt64, RewindTape.Quantized, Bool)] = []
-    var absent: [UInt64] = []
+    var samples: [(RewindStableKey, RewindTape.Quantized, Bool)] = []
+    var absent: [RewindStableKey] = []
 
     func clear() {
         changed.removeAll(keepingCapacity: true)
@@ -123,16 +123,17 @@ extension Runtime {
                 guard rewindTagged(index) else { continue }
                 let node = flatNodes[index]
                 let info = reportedElement(at: i)
+                let key = RewindStableKey.forPath(path, nodeID: node.nodeId.rawValue)
                 if let q = rewindQuantized(info, node: node, window: window) {
                     let secure = info.secure || (current
                         ? !protected.isEmpty && node.isInSecureSubtree
                         : secureInspectionNode(index))
-                    buffer.samples.append((node.nodeId.rawValue, q, secure))
+                    buffer.samples.append((key, q, secure))
                 } else {
-                    buffer.absent.append(node.nodeId.rawValue)
+                    buffer.absent.append(key)
                 }
             }
-            recorded = recorder.recordSlotDeltas(writerID: runtimeId, at: time, viewport: viewport,
+            recorded = recorder.recordStableSlotDeltas(writerID: runtimeId, at: time, viewport: viewport,
                                                  deltas: buffer.samples, absent: buffer.absent)
         }
         // Another window can acquire the recorder after eligibility was

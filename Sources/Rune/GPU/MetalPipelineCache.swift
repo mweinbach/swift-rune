@@ -18,6 +18,12 @@ final class MetalArchiveStore<Archive>: @unchecked Sendable {
     private var cached: [UInt8]?
     private var epoch: UInt64 = 0
     private var misses: UInt64 = 0
+    private let memory = GpuCpuMemory()
+    var wgpuCpuLeasedBytes: Int { memory.bytes }
+
+    private func syncMemory() {
+        memory.sync(backing: header.capacity + (cached?.capacity ?? 0), archiveOpen: available)
+    }
 
     var missCount: UInt64 { stateLock.withLock { misses } }
     var available: Bool { archive != nil }
@@ -38,6 +44,7 @@ final class MetalArchiveStore<Archive>: @unchecked Sendable {
                 archive = try open(path)
                 loadedFile = path
                 cached = data
+                syncMemory()
                 return
             } catch {
                 try? FileManager.default.removeItem(at: path)
@@ -51,6 +58,7 @@ final class MetalArchiveStore<Archive>: @unchecked Sendable {
         }
         archive = try? open(nil)
         loadedFile = nil
+        syncMemory()
     }
 
     deinit {
@@ -75,6 +83,7 @@ final class MetalArchiveStore<Archive>: @unchecked Sendable {
                 stateLock.withLock {
                     epoch &+= 1
                     cached = nil
+                    syncMemory()
                 }
             } catch {
                 // Compiling succeeded. A driver can decline to persist
@@ -109,7 +118,10 @@ final class MetalArchiveStore<Archive>: @unchecked Sendable {
         bytes.append(contentsOf: payload)
         // A concurrent add after serialization must keep the cache dirty.
         stateLock.withLock {
-            if epoch == start && cached == nil { cached = bytes }
+            if epoch == start && cached == nil {
+                cached = bytes
+                syncMemory()
+            }
         }
         return bytes
     }

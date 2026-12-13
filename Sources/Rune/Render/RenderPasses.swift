@@ -1720,7 +1720,7 @@ public enum ShaderLibraryCache {
         let lock = NSLock()
         let modules = GpuShaderModuleCache<Key, MTLLibrary>()
         let pipelines = DevicePipelineRegistry()
-        let fullscreen = GpuShaderModuleCache<FullscreenKey, MTLRenderPipelineState>()
+        let fullscreen = GpuShaderModuleCache<FullscreenKey, MTLRenderPipelineState>(entryBytes: WGPU_CPU_PIPELINE_BYTES)
         let allowPrecompiled: Bool
         var observedLoads: Set<Load>?
 
@@ -1841,6 +1841,7 @@ public enum ShaderLibraryCache {
     static func makeState<Value>(
         named name: String, source: String, requiredFunction: String,
         bundle: Bundle? = nil, on device: MTLDevice, variant: AnyHashable? = nil,
+        pipelineCount: Int = 1,
         build: (MTLLibrary, Bool) throws -> Value
     ) throws -> Value {
         let request = Request(named: name, source: source, requiredFunction: requiredFunction,
@@ -1853,7 +1854,8 @@ public enum ShaderLibraryCache {
             return try request.box.pipelines.withShaderBuild(device: request.key.deviceId, make)
         }
         return try request.box.pipelines.resolve(
-            device: request.key.deviceId, family: name, module: request.key, variant: variant, build: make)
+            device: request.key.deviceId, family: name, module: request.key, variant: variant,
+            pipelineCount: pipelineCount, build: make)
     }
 
     /// Shared post-startup pipelines link functions already held by a
@@ -1970,7 +1972,7 @@ public final class LayerBlurPipeline {
         self.pixelFormat = pixelFormat
         let prepared = try ShaderLibraryCache.makeState(
             named: "layer_blur", source: RenderShaders.layerBlurMSL,
-            requiredFunction: "layer_blur_vs", on: device, variant: pixelFormat
+            requiredFunction: "layer_blur_vs", on: device, variant: pixelFormat, pipelineCount: 5
         ) { library, _ in
             guard let vs = library.makeFunction(name: "layer_blur_vs") else {
                 throw MetalRenderer.RendererError.shaderCompileFailed("Missing shader entry points in layer_blur")
@@ -2171,7 +2173,7 @@ public final class BackdropBlurPass {
     public init(device: MTLDevice) throws {
         let blur = try ShaderLibraryCache.makeState(
             named: "backdrop_blur", source: RenderShaders.backdropBlurMSL,
-            requiredFunction: "backdrop_blur_vs", on: device, variant: 0
+            requiredFunction: "backdrop_blur_vs", on: device, variant: 0, pipelineCount: 2
         ) { blurLib, _ in
             guard let blurVS = blurLib.makeFunction(name: "backdrop_blur_vs"),
                   let downFS = blurLib.makeFunction(name: "backdrop_blur_down"),
@@ -2198,7 +2200,7 @@ public final class BackdropBlurPass {
 
         let composite = try ShaderLibraryCache.makeState(
             named: "backdrop_composite", source: RenderShaders.backdropCompositeMSL,
-            requiredFunction: "backdrop_composite_vs", on: device, variant: 0
+            requiredFunction: "backdrop_composite_vs", on: device, variant: 0, pipelineCount: 6
         ) { compLib, _ in
             (compLib, try Self.compile(device, library: compLib,
                                       formats: [.bgra8Unorm, .bgra8Unorm_srgb, .rgba16Float]))

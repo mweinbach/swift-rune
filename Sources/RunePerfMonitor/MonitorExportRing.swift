@@ -166,6 +166,18 @@ final class ExportRing {
         return false
     }
 
+    func backfillStage(seq: UInt64?, stage: FrameStage, duration: Duration, work: Duration?,
+                       breached: Bool, triggerHit: Bool) -> ExportFrame? {
+        for offset in (0..<count).reversed() {
+            let index = (head + offset) % count
+            if seq == nil || seq == items[index].seq {
+                items[index].addStage(stage, duration: duration, work: work, breached: breached, triggerHit: triggerHit)
+                return items[index]
+            }
+        }
+        return nil
+    }
+
     func frames() -> [ExportFrame] {
         var output: [ExportFrame] = []
         output.reserveCapacity(count)

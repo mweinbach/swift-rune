@@ -965,7 +965,11 @@ private func wakeLinuxOverlayLoop(_ context: UnsafeMutableRawPointer?) {
                     owner: pointerOwner, focused: keyboardFocused, outputId: UInt32(exactly: layerState.monitorIndex))
             }
             handle.deliverNativeFocus(keyboardFocused, at: time)
-            if event.active == 0 { modifiers = .none }
+            if event.active == 0 {
+                modifiers = .none
+                syncKeyboard(handle)
+                hostImeSync.clear()
+            }
             rune_overlay_redraw(window)
         case RuneOverlayOutsideConfigure, RuneOverlayOutsideClosed, RuneOverlayOutsideMotion,
              RuneOverlayOutsideLeave, RuneOverlayOutsideButton, RuneOverlayOutsideTouch:

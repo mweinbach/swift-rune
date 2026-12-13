@@ -68,6 +68,14 @@ bool rune_perf_post_local(bool ipv6, uint32_t ipv4_tail, uint16_t port,
    output untouched, so a missing counter cannot look like a first fault. */
 bool rune_perf_thread_major_faults(uint64_t *faults);
 bool rune_perf_image_start_boottime(uint64_t *nanoseconds);
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+/* Clock samples use UINT64_MAX for an unavailable timestamp. */
+void rune_perf_macos_image_start(uint64_t *realtime, uint64_t *monotonic);
+bool rune_perf_macos_process_start(uint64_t *seconds, uint64_t *microseconds);
+#endif
+#endif
 
 #if defined(__APPLE__) && defined(__arm64__)
 #include <TargetConditionals.h>

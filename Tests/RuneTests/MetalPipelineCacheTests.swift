@@ -61,6 +61,8 @@ struct MetalPipelineCacheTests {
 
     @Test func loadedDataRemainsCleanUntilMutationAndTemporaryFilesFollowOwnership() throws {
         let fresh = try Self.make()
+        let openBytes = fresh.wgpuCpuLeasedBytes
+        #expect(openBytes >= WGPU_CPU_PIPELINE_CACHE_BYTES)
         try Self.compile(11, fresh)
         try Self.compile(12, fresh)
         #expect(fresh.missCount == 2)
@@ -73,6 +75,9 @@ struct MetalPipelineCacheTests {
         #expect(!FileManager.default.fileExists(atPath: url.path))
         #expect(bytes.starts(with: "RUNEMPC1".utf8))
         #expect(bytes.count == 40 + 3)
+        #expect(fresh.wgpuCpuLeasedBytes == openBytes + bytes.capacity)
+        try Self.compile(13, fresh)
+        #expect(fresh.wgpuCpuLeasedBytes == openBytes)
         var loadedPath: URL?
         do {
             let cache = try Self.make(bytes)

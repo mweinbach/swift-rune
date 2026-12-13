@@ -390,7 +390,7 @@ final class InspectionSession {
             }
         case let .resize(width, height):
             let size = Vec2(width, height)
-            if let onResize = window.onResize { onResize(size) } else { target.inspectResize(size) }
+            window.resizeExplicitly(size)
             ack(.resize(size))
         case let .appearance(patch):
             target.inspectAppearance(patch, window: window)

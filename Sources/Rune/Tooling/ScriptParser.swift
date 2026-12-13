@@ -780,7 +780,9 @@ extension HeadlessRunner {
                         out.append(ScriptStep(
                             t: t + dur * Double(s) / Double(steps),
                             position: .relative(0, 0),
-                            action: .resizeDelta(dw: dw * eased, dh: dh * eased)
+                            // An overflowing script delta can convert to infinity.
+                            // The first step must still be the exact gesture marker.
+                            action: .resizeDelta(dw: s == 0 ? 0 : dw * eased, dh: s == 0 ? 0 : dh * eased)
                         ))
                     }
                 } else {

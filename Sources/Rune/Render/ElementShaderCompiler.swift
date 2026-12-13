@@ -13,6 +13,24 @@ final class ElementShaderDeviceCache<Pipeline: Sendable>: @unchecked Sendable {
     private var failed: [Key] = []
     private var observers: [Key: [Observer]] = [:]
 
+    private let memory = GpuCpuMemory()
+    private let retainsBase: Bool
+
+    init(retainsBase: Bool = false) {
+        self.retainsBase = retainsBase
+        if retainsBase { syncMemory() }
+    }
+
+    var wgpuCpuLeasedBytes: Int { memory.bytes }
+
+    private func syncMemory() {
+        var storage = entries.retainedBytes + failed.capacity * MemoryLayout<Key>.stride
+        storage += RenderHeapStorage.mapBytes(observers)
+        for list in observers.values { storage += list.capacity * MemoryLayout<Observer>.stride }
+        memory.sync(backing: storage, pipelines: entries.count,
+                    layouts: retainsBase ? 2 : 0, samplers: retainsBase ? 1 : 0)
+    }
+
     var count: Int { lock.withLock { entries.count } }
     var failedCount: Int { lock.withLock { failed.count } }
 
@@ -37,6 +55,7 @@ final class ElementShaderDeviceCache<Pipeline: Sendable>: @unchecked Sendable {
 
     func put(_ key: Key, _ pipeline: Pipeline) {
         let (victim, listeners) = lock.withLock {
+            defer { syncMemory() }
             failed.removeAll { $0 == key }
             return (entries.insert(key, pipeline), observers.removeValue(forKey: key) ?? [])
         }
@@ -47,6 +66,7 @@ final class ElementShaderDeviceCache<Pipeline: Sendable>: @unchecked Sendable {
     func putFailed(_ key: Key) {
         let listeners: [Observer] = lock.withLock {
             guard entries.get(key) == nil else { return [] }
+            defer { syncMemory() }
             failed.removeAll { $0 == key }
             if failed.count == maxShaderPipelines { failed.removeFirst() }
             failed.append(key)
@@ -57,6 +77,8 @@ final class ElementShaderDeviceCache<Pipeline: Sendable>: @unchecked Sendable {
 
     func syncWatchers(format: UInt64, hashes: [UInt64], wake: Waker) {
         lock.withLock {
+            if observers.isEmpty && hashes.isEmpty { return }
+            defer { syncMemory() }
             for key in observers.keys {
                 observers[key]?.removeAll { $0.wake == nil || $0.wake === wake }
                 if observers[key]?.isEmpty == true { observers.removeValue(forKey: key) }

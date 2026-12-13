@@ -2392,7 +2392,14 @@ public final class Runtime<State> {
     internal var presentedRectByPath = FrameGeometry<MotionRect>() {
         didSet { accessibilityProjectionCache?.frameIndex.presentation &+= 1 }
     }
-    internal var presentedScales = PresentedScales()
+    internal var presentedScales = PresentedScales() {
+        didSet {
+            if let index = accessibilityProjectionCache?.frameIndex, index.trackingPresentation,
+               !presentedScales.sameAccessibilityGeometry(as: oldValue) {
+                index.presentation &+= 1
+            }
+        }
+    }
     internal var pickCandidates = RepeatedPickCandidates()
     internal var interactionFrame = InteractionFrame()
     internal var hoverCache = HoverSnapshotCache()
@@ -10916,21 +10923,26 @@ public final class Runtime<State> {
                     flatNodes[index] = node
                 }
             }
-            // Ordinary smoothed bindings expose their resting target directly
-            // through effectiveA11yRange. A tween has a distinct value on each
-            // window's clock, so materialize it on this flat node only.
-            if !rectsOnly, let rangeSource = node.el._cold?.liveRangeValueBinding?.live.source,
-               let linear = rangeSource.linearSpec {
-                let start = attachLiveTween(rangeSource)
-                let sample = linear.sample(to: rangeSource.readSnapshot().lanes, elapsed: currentTime - start)
-                if sample.active { anyTweenOrPulsePending = true }
-                let value = Double(sample.value.l0)
-                if node.el.a11yRange?.value != value {
+            // Smoothed ranges publish the target only. A linear tween uses
+            // each window's clock and can also update between view commits.
+            if !rectsOnly, let rangeBinding = node.el._cold?.liveRangeValueBinding {
+                let rangeSource = rangeBinding.live.source
+                let value: Double?
+                if let linear = rangeSource.linearSpec {
+                    let start = attachLiveTween(rangeSource)
+                    let sample = linear.sample(to: rangeSource.readSnapshot().lanes, elapsed: currentTime - start)
+                    if sample.active { anyTweenOrPulsePending = true }
+                    value = Double(sample.value.l0)
+                } else {
+                    value = rangeBinding.peekF32().map { Double($0) }
+                }
+                if let value, node.el.a11yRange?.value != value {
                     var range = node.el.a11yRange ?? A11yRange(value: 0, min: 0, max: 1)
                     range.value = value
                     node.el.a11yRange = range
                     flatNodes[index] = node
                     accessibilityLiveRevision &+= 1
+                    accessibilityActivity.desktop.textOrCaret &+= 1
                 }
             }
             for b in node.el.liveBindings where !rectsOnly || b.target == .rect {
@@ -10976,7 +10988,7 @@ public final class Runtime<State> {
                 guard prior?.sequence != snap.seq || prior?.target != target else { continue }
                 liveSeenSeq[lk] = (b.source.id, snap.seq, target)
                 if b.target == .scale || b.target == .rect || b.target == .offset
-                    || b.target == .rotation || b.target == .rotateY || b.target == .rotateX || b.target.isSize || b.target == .widthFrac || b.target == .heightFrac {
+                    || b.target == .rotation || b.target == .rotateY || b.target == .rotateX || b.target == .widthFrac || b.target == .heightFrac {
                     accessibilityLiveRevision &+= 1
                 }
 
@@ -20175,27 +20187,29 @@ public final class Runtime<State> {
         guard let rewind = rewindRecorder else { return }
         rewind.recordFrame(at: now, viewport: viewport, writerID: runtimeId) { tape in
             let window = MotionRect.fromXYWH(0, 0, viewport.x, viewport.y)
-            var exitIDs: [String: NodeId] = [:]
-            for (id, snapshot) in exitingSnapshots { exitIDs[snapshot.path] = id }
+            var exitIDs: [TextUTF8Key: NodeId] = [:]
+            for (id, snapshot) in exitingSnapshots { exitIDs[TextUTF8Key(snapshot.path)] = id }
             // A node can become secure in the same commit in which it is
             // clipped or loses its label. Wipe older labels even in that case.
             let protected = inputCandidates(\.secureNodes)
             for i in protected where protected.stored != nil || flatNodes[i].isInSecureSubtree {
-                tape.scrubNodeName(flatNodes[i].nodeId.rawValue)
+                let node = flatNodes[i]
+                tape.scrubName(for: .forPath(node.path, nodeID: node.nodeId.rawValue))
             }
             for (id, node) in exitingSnapshots where node.isInSecureSubtree {
-                tape.scrubNodeName(id.rawValue)
+                tape.scrubName(for: .forPath(node.path, nodeID: id.rawValue))
             }
             for info in lastElements {
                 let node = nodeByPath[info.path].map { flatNodes[$0] }
-                let id = (info.exiting ? exitIDs[info.path] : nil) ?? node?.nodeId ?? NodeId.hash(info.path)
+                let id = (info.exiting ? exitIDs[TextUTF8Key(info.path)] : nil) ?? node?.nodeId ?? NodeId.hash(info.path)
+                let key = RewindStableKey.forPath(info.path, nodeID: id.rawValue)
                 let source = info.exiting ? exitingSnapshots[id] ?? node : node
                 let secure = info.secure || ((!protected.isEmpty || info.exiting) && source?.isInSecureSubtree == true)
                 guard let q = rewindQuantized(info, node: source, window: window) else {
-                    if secure { tape.scrubNodeName(id.rawValue) }
+                    if secure { tape.scrubName(for: key) }
                     continue
                 }
-                tape.sampleTaggedString(nodeID: id.rawValue, q: q, secure: secure,
+                tape.sampleTaggedString(key: key, q: q, secure: secure,
                                   staticName: source?.el.staticTraceNameValue) {
                     info.traceName ?? info.key ?? info.path
                 }
@@ -21476,7 +21490,10 @@ public final class Runtime<State> {
     internal func dispatchFocus(_ focused: Bool, at now: Double?, preservingNativePayloadDrag: Bool) {
         pressActivations.focus.onFocus(focused)
         if !focused { cancelPendingKeySequence(); cancelPendingPastes() }
-        defer { headlessLifecycle?.synchronizeFocus(self, focused: focused) }
+        defer {
+            if !focused { clearHeldHostModifiers() }
+            headlessLifecycle?.synchronizeFocus(self, focused: focused)
+        }
         enterWindowTurn()
         defer { leaveWindowTurn() }
         let t = now ?? currentTime

@@ -3,6 +3,26 @@ import Testing
 
 @Suite("Live performance reducers")
 struct LiveTests {
+    @Test func replacingLatestPreservesWindowOrderBinsAndBreachBits() {
+        var h = LatencyHistogram(budget: .milliseconds(5))
+        #expect(!h.replaceLatest(.milliseconds(10)))
+        h.push(.milliseconds(1))
+        for _ in 1..<latencyWindow { h.push(.milliseconds(2)) }
+        #expect(h.replaceLatest(.milliseconds(7)))
+        #expect(h.count == latencyWindow && h.breaches == 1)
+        #expect(h.mean == .nanoseconds(2_004_000))
+        #expect(h.max == .milliseconds(7))
+        h.push(.milliseconds(2))
+        #expect(h.mean == .nanoseconds(2_005_000))
+        #expect(h.replaceLatest(.milliseconds(5)))
+        #expect(h.breaches == 2)
+        #expect(h.replaceLatest(.zero))
+        #expect(h.breaches == 1)
+        #expect(h.quantile(.p50)?.contains(.milliseconds(2)) == true)
+        h.clear()
+        #expect(!h.replaceLatest(.seconds(1)))
+    }
+
     @Test func latencyHistogramMatchesExactSortedNearestRankThroughEvictions() throws {
         var histogram = LatencyHistogram(budget: .milliseconds(5))
         #expect(histogram.isEmpty && histogram.mean == nil && histogram.max == nil)

@@ -188,6 +188,29 @@ final class InspectionWindow {
     var onEvent: ((ScriptStep) throws -> Bool)?
     var fireMenu: ((String) throws -> Void)?
     var onResize: ((Vec2) -> Void)?
+    private(set) var resizeFrom: Vec2?
+
+    private func applyResize(_ size: Vec2) {
+        onResize?(size)
+        // The OS can defer acknowledging a native resize. The next script
+        // step must observe this size immediately, including on hidden windows.
+        if target.inspectSize != size { target.inspectResize(size) }
+    }
+
+    func resizeExplicitly(_ size: Vec2) {
+        resizeFrom = nil
+        pointer.resizeFrom = size
+        applyResize(size)
+    }
+
+    func resizeStep(dw: Float, dh: Float) {
+        let start = dw == 0 && dh == 0 ? target.inspectSize : resizeFrom ?? target.inspectSize
+        resizeFrom = start
+        func axis(_ base: Float, _ delta: Float) -> Float {
+            min(16_384, max(1, delta.isNaN ? base : base + delta))
+        }
+        applyResize(Vec2(axis(start.x, dw), axis(start.y, dh)))
+    }
     var onRedraw: (() -> Void)?
     var setScheme: ((ColorScheme) -> Void)?
     var foreground: (() -> Void)?

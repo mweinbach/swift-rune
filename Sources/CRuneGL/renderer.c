@@ -741,6 +741,18 @@ void rune_gl_frame_blur_atlas(RuneGL *r, const uint32_t *runs, size_t count, siz
         vertex_count <= PTRDIFF_MAX / 128 ? count : 0;
 }
 
+size_t rune_gl_linked_program_count(const RuneGL *r) {
+    if (!r) return 0;
+    size_t programs = rune_layers_program_count(r->layers)
+        + (r->surfaces != NULL) + (r->program != 0) + (r->corner_program != 0)
+        + (r->production != NULL) + (r->outline_program != NULL) + (r->lcd_program != NULL)
+        + (r->mask_program != NULL) + (r->unit_mask_program != NULL) + (r->common_program != NULL)
+        + (r->atlas_program != NULL) + (r->cutout_program != NULL) + (r->lcd_atlas_program != NULL)
+        + (r->compact.gray.program != 0) + (r->compact.lcd.program != 0);
+    for (unsigned i = 0; i < pin_count; ++i) programs += r->pinned[i] != NULL;
+    return programs;
+}
+
 size_t rune_gl_layer_cpu_bytes(const RuneGL *renderer) {
     return renderer ? rune_layers_cpu_bytes(renderer->layers) : 0;
 }

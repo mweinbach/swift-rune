@@ -160,6 +160,7 @@ extension Runtime {
     public func windowFocus(_ focused: Bool, at now: Double? = nil) {
         pressActivations.focus.onFocus(focused)
         let t = now ?? currentTime
+        defer { if !focused { clearHeldHostModifiers() } }
         // Window blur ends upstream's same-frame lookahead: deferred modifier releases land first.
         if !focused { flushDeferredModifierReleases(at: t) }
         let transitionChanged = kitHooks.windowFocusReportedState != focused

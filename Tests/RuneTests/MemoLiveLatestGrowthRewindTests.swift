@@ -687,13 +687,14 @@ struct RewindAndLiveParityTests {
         #expect(clip.frame(0).count == 2)
 
         // Byte budget respected
-        let budget = 4096
+        let budget = 20 * 1024
         let rtBudget = makeApp(rewind: Rewind().maxBytes(budget))
         attach(rtBudget)
         for k in 0..<120 {
             jump(rtBudget, y: Float(k % 50))
             _ = rtBudget.frame(at: rtBudget.currentTime + 1.0 / 60.0)
         }
+        #expect(rtBudget.state.rewind.heapBytes <= budget)
         #expect(rtBudget.state.rewind.estimatedBytes <= budget)
         #expect(rtBudget.state.rewind.frameCount > 10)
     }

@@ -118,6 +118,7 @@ final class LinuxAccessibilityHost {
     func pump<State>(runtime: Runtime<State>, at now: Double, requestWindowFocus: () -> Void = {}) -> Bool {
         guard window != nil else { return false }
         drain()
+        if !requests.isEmpty { runtime.accessibilityActivity.nativeWake = true }
         defer { requests.removeAll(keepingCapacity: true) }
         guard rune_ax_is_active(window) != 0, !runtime.accessibilityActivity.viewChanged else {
             serviceDemand(runtime: runtime)
@@ -230,6 +231,7 @@ final class LinuxAccessibilityHost {
         // A view that started observing Cx.a11yActive may mount custom proxy nodes.
         // The old frame must not be sent as the initial tree.
         guard runtime.commitCount != 0, runtime.shouldSyncDesktopAccessibility() else { return }
+        let projection = RuneExecutionContext.uptimeNanoseconds
         let announcement = runtime.nextNativeAnnouncement()
         let stamp = runtime.accessibilityFrameStamp(title: title, announcement: announcement)
         if let stamp, stamp == lastFrame {
@@ -242,6 +244,8 @@ final class LinuxAccessibilityHost {
             root.children.append(AccessibilityTreeState.announcerNode(announcement, holdWords: false))
         }
         hasAnnouncements = false
+        let dispatch = RuneExecutionContext.uptimeNanoseconds
+        defer { runtime.finishAccessibilityDispatch(projectingSince: projection, started: dispatch) }
         publish(root, parent: nil, index: 0, clip: .fromXYWH(0, 0, runtime.viewport.x, runtime.viewport.y), place: false)
         for key in published.keys where nextPublished[key] == nil { rune_ax_remove(window, key.source) }
         swap(&published, &nextPublished)

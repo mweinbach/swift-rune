@@ -35,6 +35,20 @@ func withTestGLRenderer(
 struct PortableGLRendererTests {
     private let bounds = SIMD4<Float>(0, 0, 64, 44)
 
+    @Test func linkedProgramGaugeFollowsCompileAndClose() throws {
+        try withTestGLTarget { renderer, _ in
+            let start = renderer.wgpuCpuLeasedBytes
+            #expect(start >= WGPU_CPU_DEVICE_BYTES + WGPU_CPU_PIPELINE_BYTES)
+            try renderer.prepareFrameProgram()
+            let compiled = renderer.wgpuCpuLeasedBytes
+            #expect(compiled >= start + WGPU_CPU_PIPELINE_BYTES)
+            try renderer.prepareFrameProgram()
+            #expect(renderer.wgpuCpuLeasedBytes == compiled)
+            renderer.close()
+            #expect(renderer.wgpuCpuLeasedBytes == 0)
+        }
+    }
+
     @Test("Closing a nested context restores the caller's framebuffer")
     func restoresCurrentContext() throws {
         try withTestGLTarget { renderer, capture in

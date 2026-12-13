@@ -88,6 +88,18 @@ extension RetainedLayoutCoordinator {
 }
 
 extension Runtime {
+    /// Named bindings can be springing between two view commits even if
+    /// the host has not yet updated its aggregate animation flag.
+    var hasLiveSizeSprings: Bool {
+        guard liveStore.isAnimating else { return false }
+        for key in retainedLayout.liveSizes.keys {
+            guard let index = nodeIndexById[key.node] else { continue }
+            let id = LiveKey(path: flatNodes[index].path, target: key.target).id
+            if liveStore.isAnimating(id, key.target.sizeProp) { return true }
+        }
+        return false
+    }
+
     /// Follow only the mounted size bindings. Other live publications, or a
     /// held spring that did not advance, cost no Taffy pass.
     func updateLiveSizes() -> Bool {

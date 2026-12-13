@@ -1854,7 +1854,10 @@ final class LinuxWindowSession<State> {
                 surfaceMeter.setPacing(.idle)
                 syncCursor()
                 syncIme()
-                accessibility.update(runtime: runtime, windowX: windowX, windowY: windowY)
+                runtime.desktopAccessibilityTurn(.unchanged, reports: reports) {
+                    accessibility.update(runtime: runtime, windowX: windowX, windowY: windowY)
+                    return false
+                }
                 scheduleWindowWake(at: now)
                 return
             }
@@ -1902,7 +1905,10 @@ final class LinuxWindowSession<State> {
                     if runtime.serviceGpuResources(renderer, at: now) { waker.wake() }
                     syncCursor()
                     syncIme()
-                    accessibility.update(runtime: runtime, windowX: windowX, windowY: windowY)
+                    runtime.desktopAccessibilityTurn(paint == .unchanged ? .unchanged : .skipped, reports: reports) {
+                        accessibility.update(runtime: runtime, windowX: windowX, windowY: windowY)
+                        return false
+                    }
                     scheduleWindowWake(at: now)
                     if paint == .busy {
                         let retry = now + timeScale / (refresh > 0 ? refresh : 60)
@@ -2016,7 +2022,6 @@ final class LinuxWindowSession<State> {
                 ReadySignal.ready()
                 firstFrame = false
                 handle.setReady(true)
-                accessibility.afterFirstFrame()
             }
             syncCursor()
             syncIme()
@@ -2034,7 +2039,12 @@ final class LinuxWindowSession<State> {
             // WindowHandle.isReady false until we actually draw pixels.
             app.onReadyHook?(handle)
         }
-        accessibility.update(runtime: runtime, windowX: windowX, windowY: windowY)
+        let drawn = size.map { !$0.occluded } ?? false
+        runtime.desktopAccessibilityTurn(drawn ? .drawn : .skipped, reports: reports) {
+            if drawn { accessibility.afterFirstFrame() }
+            accessibility.update(runtime: runtime, windowX: windowX, windowY: windowY)
+            return false
+        }
         if nativeTrace?.reachedLimit == true {
             try nativeTrace?.finish()
             requestedApplicationQuit = true

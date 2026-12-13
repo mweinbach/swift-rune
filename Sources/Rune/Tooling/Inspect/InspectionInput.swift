@@ -320,7 +320,21 @@ extension InspectionSession {
         guard headless else {
             switch event.action {
             case .resize, .resizeDelta:
-                throw InspectionFailure("use window.resize for live window resizing", code: .input)
+                guard !mobile && !target.mobile else {
+                    throw InspectionFailure("resize is not supported on mobile hosts", code: .input)
+                }
+                switch event.action {
+                case let .resizeDelta(dw, dh):
+                    target.resizeStep(dw: dw, dh: dh)
+                case let .resize(size):
+                    guard size.x.isFinite, size.y.isFinite, (1...16_384).contains(size.x),
+                          (1...16_384).contains(size.y) else {
+                        throw InspectionFailure("window size must be between 1 and 16384", code: .input)
+                    }
+                    target.resizeExplicitly(size)
+                default: break
+                }
+                target.requestDraw()
             default: try send(target)
             }
             return

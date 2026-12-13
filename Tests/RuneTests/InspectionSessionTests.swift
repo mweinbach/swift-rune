@@ -86,6 +86,49 @@ private final class InspectionExample {
 
 @Suite("Inspection bridge")
 struct InspectionSessionTests {
+    @Test func scriptedResizeIsCumulativeFromOneLogicalOrigin() throws {
+        for headless in [false, true] {
+            let example = InspectionExample(headless: headless)
+            defer { example.session.shutdown() }
+            var requests: [Vec2] = []
+            if !headless { example.window.onResize = { requests.append($0) } }
+            example.runtime.setViewport(Vec2(400, 300), pixelScale: 2)
+            let events: [Row] = [["type": "resize", "dw": 96, "dh": -54, "dur": 0.25]]
+            _ = try example.send("input", ["events": events, "awaitFrame": false]).result()
+            #expect(example.runtime.windowViewport() == Vec2(496, 246))
+            #expect(example.runtime.pixelScale == 2)
+            if !headless {
+                #expect(requests.count > 2)
+                #expect(requests.first == Vec2(400, 300))
+                #expect(requests.last == Vec2(496, 246))
+                #expect(requests.allSatisfy { (400...496).contains($0.x) && (246...300).contains($0.y) })
+            }
+            _ = try example.send("window.resize", ["width": 640, "height": 480, "awaitFrame": false]).result()
+            #expect(example.window.resizeFrom == nil)
+            #expect(example.window.pointer.resizeFrom == Vec2(640, 480))
+            _ = try example.send("input", ["events": events, "awaitFrame": false]).result()
+            #expect(example.runtime.windowViewport() == Vec2(736, 426))
+        }
+    }
+
+    @Test func scriptedResizeLazilyAnchorsAndBoundsEachAxis() throws {
+        let example = InspectionExample(headless: false)
+        defer { example.session.shutdown() }
+        let window = example.window
+        example.runtime.setViewport(Vec2(300, 180), pixelScale: 1.5)
+        window.resizeStep(dw: 10, dh: .nan)
+        #expect(window.target.inspectSize == Vec2(310, 180))
+        window.resizeStep(dw: .infinity, dh: -.infinity)
+        #expect(window.target.inspectSize == Vec2(16_384, 1))
+        window.resizeStep(dw: 40, dh: 30)
+        #expect(window.target.inspectSize == Vec2(340, 210))
+        let event: Row = ["type": "resize", "dw": 1e100, "dh": -1e100, "dur": 0.05]
+        _ = try example.send("input", ["event": event, "awaitFrame": false]).result()
+        #expect(window.resizeFrom == Vec2(340, 210))
+        #expect(window.target.inspectSize == Vec2(16_384, 1))
+        #expect(window.target.inspectScale == 1.5)
+    }
+
     #if os(macOS) || os(Windows) || os(Linux)
     @Test @MainActor func nativeOverlayDialogStaysVirtualAndAddressableWhileSuspended() throws {
         let example = InspectionExample(headless: false)

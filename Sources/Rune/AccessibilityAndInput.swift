@@ -1266,35 +1266,40 @@ public enum AccessibilityTreeBuilder {
                     places.append((column: col, width: 1))
                 }
             }
-            if let caret = grid.caret, caret.row == k {
-                let charIdx = TerminalGridRow.charAt(
-                    columnPlaces: Array(places.prefix(readCount)),
-                    column: caret.column
-                )
-                selection = [k, charIdx, k, charIdx]
+            let caret = grid.caret.flatMap { caret in
+                caret.row == k ? TerminalGridRow.charAt(columnPlaces: Array(places.prefix(readCount)), column: caret.column) : nil
             }
-            let chars = Array(rowText.unicodeScalars)
-            let lengths: [UInt8] = chars.map { UInt8(clamping: String($0).utf8.count) }
-            let positions: [Float] = places.map { Float($0.column) * cw }
-            let widths: [Float] = places.map { Float($0.width) * cw }
-            var starts: [UInt8] = []
-            for idx in 0..<chars.count {
-                let curWs = chars[idx].properties.isWhitespace
-                let prevWs = (idx == 0) || chars[idx - 1].properties.isWhitespace
-                if !curWs && prevWs {
-                    starts.append(UInt8(min(idx, 255)))
+            let lengths = rowText.unicodeScalars.map { UInt8($0.utf8.count) }
+            let (visible, cells) = A11yPositionedText.stripTrailingBreak(rowText, lengths)
+            var words = TextSegmenter.wordStartsForLengths(visible, lengths: cells)
+            if !children.isEmpty, visible.unicodeScalars.first?.properties.isWhitespace == false,
+               words.first != 0 { words.insert(0, at: 0) }
+            let line = PositionedA11yRun(range: 0..<rowText.utf8.count,
+                rect: [bounds.x, y, Float(grid.columns) * cw, ch], lengths: lengths,
+                positions: places.map { Float($0.column) * cw }, widths: places.map { Float($0.width) * cw },
+                wordStarts: words, continuesLine: false)
+            var offset = 0
+            line.forEachChunk(value: rowText) { chunk, value, _, more in
+                let index = children.count
+                guard index < PositionedA11yRun.maxRuns else { return }
+                let next = more && index + 1 < PositionedA11yRun.maxRuns
+                func id(_ i: Int) -> String { "\(nodeId)/line:\(i)" }
+                var run = AccessibilityNode(id: id(index), role: .text, value: value,
+                    frame: MotionRect.fromXYWH(chunk.rect[0], y, chunk.rect[2], ch),
+                    characterLengths: chunk.lengths, characterPositions: chunk.positions,
+                    characterWidths: chunk.widths, wordStarts: chunk.wordStarts)
+                run.roleNameOverride = "text-run"
+                run.runMap = .init(range: chunk.range, rawOffsets: nil,
+                    previous: chunk.continuesLine ? id(index - 1) : nil, next: next ? id(index + 1) : nil, rtl: false)
+                children.append(run)
+                let end = offset + chunk.lengths.count
+                if let caret, selection == nil, caret < end || !next {
+                    let col = min(caret - offset, chunk.lengths.count)
+                    selection = [index, col, index, col]
                 }
+                offset = end
             }
-            children.append(AccessibilityNode(
-                id: "\(nodeId)/line:\(k)",
-                role: .text,
-                value: rowText,
-                frame: MotionRect.fromXYWH(bounds.x, y, Float(grid.columns) * cw, ch),
-                characterLengths: lengths,
-                characterPositions: positions,
-                characterWidths: widths,
-                wordStarts: starts
-            ))
+            if children.count == PositionedA11yRun.maxRuns { break }
         }
         return (children, selection)
     }
@@ -2183,7 +2188,8 @@ public final class MacOSSpellChecker: DictionarySpellCheckBackend, @unchecked Se
         var automatic: Bool
     }
     private var cachedLanguages: Languages?
-    private var cache: [TextUTF8Key: [Range<Int>]] = [:]
+    private var cache = SpellRangeCache<TextUTF8Key>()
+    private let cacheMemory = SpellCacheMemory()
     private var cachedBytes = 0
     private var observers: [NSObjectProtocol] = []
 
@@ -2241,7 +2247,8 @@ public final class MacOSSpellChecker: DictionarySpellCheckBackend, @unchecked Se
     private func resetRanges() {
         sentences.invalidate()
         generation &+= 1
-        cache.removeAll(keepingCapacity: true)
+        cache.reset()
+        cacheMemory.sync(0)
         cachedBytes = 0
     }
 
@@ -2281,11 +2288,12 @@ public final class MacOSSpellChecker: DictionarySpellCheckBackend, @unchecked Se
             guard checkedGeneration == generation, cache[key] == nil else { return }
             // Most recently edited drafts share this bounded cache across frame draws.
             if cache.count >= 256 || cachedBytes + text.utf8.count > 1_048_576 {
-                cache.removeAll(keepingCapacity: true)
+                cache.reset()
                 cachedBytes = 0
             }
-            cache[key] = found
+            cache.insert(found, for: key, keyBytes: TextMemory.stringBytes(text))
             cachedBytes += text.utf8.count
+            cacheMemory.sync(cache.bytes)
         }
         return found
     }
