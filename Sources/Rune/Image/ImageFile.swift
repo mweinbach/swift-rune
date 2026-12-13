@@ -70,17 +70,22 @@ extension ImageCache {
         _ url: URL, maxBytes: UInt64, tooLargeMessage: String? = nil, id: String? = nil,
         limits: ImageLimits?, maxPx: UInt32?, alive: () -> Bool
     ) throws(DecodeFailure) -> FileContents {
-        try readRegularFileOrTexture(url, maxBytes: maxBytes, tooLargeMessage: tooLargeMessage, id: id,
-                                     limits: limits, maxPx: maxPx, register: nil, alive: alive)
+        guard let data = try readRegularFileOrTexture(url, maxBytes: maxBytes, tooLargeMessage: tooLargeMessage,
+                                                      id: id, limits: limits, maxPx: maxPx, register: nil, alive: alive)
+        else { throw DecodeFailure("unexpected image follower") }
+        return data
     }
 
-    /// Cold cache lookup may inspect only the fixed KTX2 header. Reuse the
-    /// nonblocking regular-file checks, including the post-open type check.
+    /// A nil result means this handle now follows a concurrent KTX2 decode.
+    /// No work or callback runs on the caller of fileScaled.
     static func readRegularFileOrTexture(
         _ url: URL, maxBytes: UInt64, tooLargeMessage: String? = nil, id: String? = nil,
-        limits: ImageLimits?, maxPx: UInt32?, prefixOnly: Bool = false,
+        limits: ImageLimits?, maxPx: UInt32?,
         register: KTX2Codec.Registrar?, alive: () -> Bool
-    ) throws(DecodeFailure) -> FileContents {
+    ) throws(DecodeFailure) -> FileContents? {
+        #if DEBUG && !os(WASI)
+        ImageDecodeCounters.fileOperation()
+        #endif
         let path = url.path
         guard url.isFileURL, !path.utf8.contains(0), !isUNCOrDevicePath(path) else {
             throw DecodeFailure("\(path): UNC and device paths are disallowed")
@@ -131,15 +136,6 @@ extension ImageCache {
             return .bytes(data)
             #else
             var data = Data()
-            if prefixOnly {
-                guard length >= UInt64(KTX2Codec.headerSize) else { return .bytes(data) }
-                while data.count < KTX2Codec.headerSize {
-                    guard let block = try handle.read(upToCount: KTX2Codec.headerSize - data.count),
-                          !block.isEmpty else { break }
-                    data.append(block)
-                }
-                return .bytes(data)
-            }
             if let limits {
                 while data.count < KTX2Codec.signature.count {
                     let missing = KTX2Codec.signature.count - data.count
@@ -180,6 +176,9 @@ extension ImageCache {
             }
             return .bytes(data)
             #endif
+        } catch let follow as KTX2Codec.Follow {
+            follow.canonical.attachFollower(follow.follower)
+            return nil
         } catch let error as ImageError {
             throw DecodeFailure(error.message)
         } catch let error as DecodeFailure {

@@ -21,6 +21,8 @@ public struct ImageUploadThreadCounters: Sendable, Equatable {
     public var texturesAdopted: UInt64 = 0
     public var gpuCopies: UInt64 = 0
     public var uploadPagesVisited: UInt64 = 0
+    public var ringRotations: UInt64 = 0
+    public var ringCatchupBytes: UInt64 = 0
     public init() {}
 
     #if DEBUG && !os(WASI)
@@ -34,9 +36,11 @@ public struct ImageUploadThreadCounters: Sendable, Equatable {
     }
     #endif
     @inline(__always)
-    static func increment(_ field: WritableKeyPath<Self, UInt64>) {
+    static func increment(_ field: WritableKeyPath<Self, UInt64>, by amount: UInt64 = 1) {
         #if DEBUG && !os(WASI)
-        current.value[keyPath: field] &+= 1
+        let box = current
+        let previous = box.value[keyPath: field]
+        box.value[keyPath: field] = previous > UInt64.max - amount ? UInt64.max : previous + amount
         #endif
     }
     fileprivate static func take() -> Self {

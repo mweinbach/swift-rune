@@ -1,6 +1,7 @@
 #if canImport(Metal)
 import Metal
 import RuneRef
+import RuneStaging
 
 extension MetalRenderer {
     /// Publishes an atlas on this device. An in-flight Metal reader keeps
@@ -8,6 +9,11 @@ extension MetalRenderer {
     @discardableResult
     public func uploadImages(_ images: inout ImageAtlas, retainingCPU: Bool = false) throws -> UploadedImages {
         guard !uploader.directImages.binding else { throw ImageUploadError.activeDraw }
+        if usesSharedTextures(device), uploader.frameWritePool == nil {
+            let pool = Staging(backend: MetalStagingBackend(device: device, queue: commandQueue),
+                               direct: { _, _, _ in false })
+            uploader.frameWritePool = (commandQueue, pool)
+        }
         let previous = uploader.directImages.pages
         defer {
             if !uploader.directImages.changedPages.isEmpty || previous != uploader.directImages.pages {
@@ -51,8 +57,8 @@ extension MetalRenderer {
         return hadImages
     }
 
-    public var imageTextureCount: Int { uploader.directImages.textureCount }
-    public var imageTextureBytes: UInt64 { uploader.directImages.textureBytes }
+    public var imageTextureCount: Int { uploader.directImages.textureCount + uploader.imageSpareUsage.count }
+    public var imageTextureBytes: UInt64 { uploader.directImages.textureBytes + uploader.imageSpareUsage.bytes }
     public var hasImages: Bool { imageTextureCount > 0 }
 
     private func invalidateImageTargets(_ pages: Set<Int>?) {

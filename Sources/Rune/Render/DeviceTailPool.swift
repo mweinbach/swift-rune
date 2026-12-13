@@ -5,30 +5,43 @@ import Foundation
 /// on the same device. Never reclaim occupied pixels until their last command
 /// finishes. Appending to a previously unused part of a page is always safe.
 final class DeviceTailReaders: @unchecked Sendable {
+    private let uses = MetalResourceUseCounter()
     private let lock = NSLock()
-    private var readers = 0
     private var fenced = true
 
-    var idle: Bool { lock.withLock { readers == 0 && fenced } }
+    var idle: Bool { uses.activeCount == 0 && lock.withLock { fenced } }
+    func capture() -> SharedTextureFence { uses.captureFence(completionOnly: true) }
+    func complete(_ fence: inout SharedTextureFence) -> Bool {
+        lock.withLock { fenced } && fence.advance(signaled: nil, idle: uses.activeCount == 0)
+    }
 
-    fileprivate func take() { lock.withLock { readers += 1 } }
-    fileprivate func drop() { lock.withLock { readers -= 1 } }
+    fileprivate func take(_ slot: SharedTextureFence.Slot) { uses.beginUse(slot) }
+    fileprivate func drop() { uses.endUse() }
     fileprivate func invalidate() { lock.withLock { fenced = false } }
 }
 
 final class DeviceTailRead: Sendable {
     private let readers: [DeviceTailReaders]
+    private let slot = SharedTextureFence.Slot()
 
-    init?(_ bindings: ImageTextureBindings?) {
+    convenience init?(_ bindings: ImageTextureBindings?) {
         guard let bindings, !bindings.sharedTailReaders.isEmpty else { return nil }
-        readers = Array(bindings.sharedTailReaders.values)
-        for reader in readers { reader.take() }
+        self.init(readers: Array(bindings.sharedTailReaders.values))
+    }
+
+    init(readers: [DeviceTailReaders]) {
+        self.readers = readers
+        for reader in readers { reader.take(slot) }
     }
 
     /// A missing GPU fence cannot prove a read has finished. Avoid recycling
     /// this page's individual slots. Its whole texture still retires normally.
     func invalidate() { for reader in readers { reader.invalidate() } }
-    deinit { for reader in readers { reader.drop() } }
+
+    deinit {
+        slot.finish()
+        for reader in readers { reader.drop() }
+    }
 }
 
 /// One little mip with its original logical footprint and a separate,
@@ -81,7 +94,7 @@ final class DeviceTailPool: @unchecked Sendable {
         let writeLock = NSLock()
         var slots: TailShelfAllocator
         var live = 1
-        var pending: [SIMD3<UInt32>] = []
+        var pending: [(slot: SIMD3<UInt32>, fence: SharedTextureFence)] = []
         var id: UInt64 { texture.sourceId }
 
         init(meta: TailPageMeta, slots: TailShelfAllocator, texture: UploadedImageTexture) {
@@ -94,11 +107,22 @@ final class DeviceTailPool: @unchecked Sendable {
             slots.free(meta, slot.x, slot.y, slot.z, meta.size.x)
         }
 
-        func allocate(_ size: SIMD2<UInt32>) -> SIMD2<UInt32>? {
-            if !pending.isEmpty && texture.tailReaders?.idle == true {
-                for slot in pending { free(slot) }
-                pending.removeAll(keepingCapacity: true)
+        func reclaim() {
+            guard !pending.isEmpty, let readers = texture.tailReaders else { return }
+            for index in pending.indices.reversed() where readers.complete(&pending[index].fence) {
+                free(pending.remove(at: index).slot)
             }
+        }
+
+        func retire(_ slot: SIMD3<UInt32>) {
+            reclaim()
+            guard let readers = texture.tailReaders else { return }
+            var fence = readers.capture()
+            if readers.complete(&fence) { free(slot) }
+            else { pending.append((slot, fence)) }
+        }
+
+        func allocate(_ size: SIMD2<UInt32>) -> SIMD2<UInt32>? {
             guard let (x, y) = slots.allocate(meta, size.x, size.y, meta.size.x, meta.size.y) else { return nil }
             live += 1
             return SIMD2(x, y)
@@ -159,8 +183,7 @@ final class DeviceTailPool: @unchecked Sendable {
                 pages.swapAt(i, pages.count - 1)
                 return pages.removeLast()
             }
-            if page.texture.tailReaders?.idle == true { page.free(slot) }
-            else { page.pending.append(slot) }
+            page.retire(slot)
             return nil
         }
         if let retired { ImageResidency.unregisterDeviceTailPage(deviceKey: key, pageID: retired.id) }
@@ -175,7 +198,13 @@ final class DeviceTailPool: @unchecked Sendable {
         guard let tile = DeviceTailTile(payload, requested: requested,
                                         features: writer.features.subtracting(disabled), limit: limit) else { return false }
         let reserved = lock.withLock { () -> (Page, SIMD2<UInt32>)? in
-            for page in pages where page.meta == tile.meta && page.texture.plan.block == tile.plan.block {
+            // Pack the fullest page first so overflow pages can drain.
+            let candidates = pages.filter { page in
+                guard page.meta == tile.meta, page.texture.plan.block == tile.plan.block else { return false }
+                page.reclaim()
+                return true
+            }
+            for page in candidates.sorted(by: { $0.live > $1.live }) {
                 if let point = page.allocate(tile.size) { return (page, point) }
             }
             return nil

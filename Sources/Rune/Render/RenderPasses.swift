@@ -2686,6 +2686,7 @@ public final class AtlasUploader {
         // sRGB and UNORM views does not need pixelFormatView usage on Metal.
         lazy var plainView: MTLTexture? = texture.makeTextureView(pixelFormat: .rgba8Unorm)
         var readers: [AtlasReader] = []
+        var ring: PageTextureRing<PageUpload>?
         var revision: UInt64?
         var lastChange: (from: UInt64, to: UInt64, region: MTLRegion)?
         // Manually constructed frames may change their bytes without incrementing the revision.
@@ -2811,7 +2812,14 @@ public final class AtlasUploader {
             }
             guard texture !== standInImage else { return 0 }
             usage.add(texture, to: .imageAtlas)
-            return UInt64(texture.width) * UInt64(texture.height) * 4
+            var copies = 1
+            if imageUploads.indices.contains(index), let ring = imageUploads[index].ring {
+                for spare in ring.spares {
+                    usage.add(spare.texture.texture, to: .imageAtlas)
+                    copies += 1
+                }
+            }
+            return UInt64(copies) * UInt64(texture.width) * UInt64(texture.height) * 4
         }
         usage.add(standInImage, to: .imageAtlas)
         for pending in retiringUploads?.payloads ?? [] {
@@ -2860,6 +2868,7 @@ public final class AtlasUploader {
     func demoteQuietUploads(at now: TimeInterval?) -> Bool {
         defer { syncUploadGauge() }
         frameWritePool?.pool.trimOversized()
+        trimImageSpares()
         activeCompact = nil
         imagePromotionScratch.removeAll()
         batches.trimUnused()
@@ -3177,7 +3186,7 @@ public final class AtlasUploader {
                              kind: .rgba8Unorm_srgb, namedPages: !pages.isEmpty, revision: revision,
                              pageRevisions: pageRevisions, patches: pagePatches, deferredPlans: [], fallbackPatch: patch,
                              slots: &imageUploads, textures: &imageTextures, bytesWritten: &imageUploadBytes,
-                             lastRegion: &lastImageUploadRegion)
+                             lastRegion: &lastImageUploadRegion, directWrites: frameWritePool?.pool)
         overlayNativeImages()
         if !retainCPUForHandover {
             ImageTextureBindings.finishTails(in: pages, fallback: fallback, native: nativeImageBindings)
@@ -3192,9 +3201,10 @@ public final class AtlasUploader {
         device: MTLDevice, pages atlases: [Page], empty: Page, kind: MTLPixelFormat, namedPages: Bool, revision: UInt64,
         pageRevisions: [UInt64], patches: [ImageAtlasPatch?], deferredPlans: [OutlineMaskPlan?], fallbackPatch: ImageAtlasPatch?,
         slots: inout [PageUpload], textures: inout [MTLTexture], bytesWritten: inout UInt64, lastRegion: inout MTLRegion?,
-        heights: GlyphTextureRows = GlyphTextureRows()
+        heights: GlyphTextureRows = GlyphTextureRows(), directWrites: Staging? = nil
     ) throws {
         let glyph = kind == .r8Unorm
+        let shared = !glyph && usesSharedTextures(device)
         let channels = glyph ? 1 : 4
         let name = glyph ? "Glyph atlas" : "Image atlas"
         let versioned = pageRevisions.count == atlases.count
@@ -3239,6 +3249,27 @@ public final class AtlasUploader {
                     // prefix when a page is recycled or an old frame replays.
                 } else if current.sparse == nil, current.deferred == deferred,
                           current.matches(revision: pageRevision, runtime: runtime, pixels: atlas.texels) {
+                    continue
+                } else if shared, versioned, current.texture.storageMode == .shared,
+                          let source = (atlas as? RGBA8Atlas)?.sparseImages {
+                    let patch = patches.indices.contains(index) ? patches[index] : nil
+                    let incremental = current.manualPixels == nil && patch != nil &&
+                        current.revision == patch?.fromRevision && !source.pending.isEmpty
+                    let choice = try writableSharedImage(current, disjoint: incremental && source.allDisjoint) {
+                        guard incremental else { return nil }
+                        let writes = source.pending.map(\.rect)
+                        return ImagePatchSet(writes: writes, usedRows: source.usedRows,
+                                             coversAll: source.slotsCovered(by: writes))
+                    }
+                    if choice.page !== current {
+                        uploads[index] = choice.page
+                        replaced = true
+                    }
+                    if choice.preserved, incremental, let e = patch?.edges,
+                       e.x >= 0, e.y >= 0, e.x < e.z, e.y < e.w, e.z <= atlas.width, e.w <= height {
+                        region = MTLRegionMake2D(e.x, e.y, e.z - e.x, e.w - e.y)
+                    }
+                    pending.append((index, region))
                     continue
                 } else if current.sparse == nil, !current.readers.contains(where: \.pending) {
                     let hint = versioned && patches.indices.contains(index) ? patches[index] : (!namedPages ? fallbackPatch : nil)
@@ -3304,11 +3335,19 @@ public final class AtlasUploader {
                                                mipmapLevel: 0, withBytes: base, bytesPerRow: rect.z * 4)
                     }
                     transferred &+= UInt64(bytes.count)
+                    if shared {
+                        directWrites?.recordDirectWrite(UInt64(bytes.count))
+                        ImageUploadThreadCounters.increment(\.textureWrites)
+                    }
                 }
                 if patches.indices.contains(index), let patch = patches[index],
                    upload.manualPixels == nil, upload.revision == patch.fromRevision, !source.pending.isEmpty {
-                    source.uploads(incremental: true) { write($0, bytes: $1) }
+                    source.uploads(incremental: true) {
+                        upload.ring?.record(SIMD4<UInt32>(clamping: $0))
+                        write($0, bytes: $1)
+                    }
                 } else {
+                    upload.ring?.recordFullOverwrite()
                     let rows = max(1, 65536 / (source.width * 4))
                     for start in stride(from: 0, to: source.height, by: rows) {
                         let range = start..<min(start + rows, source.height)
@@ -3322,6 +3361,8 @@ public final class AtlasUploader {
                 lastRegion = region
                 continue
             }
+            // A dense or caller-owned replacement has no sparse predecessor.
+            upload.ring = nil
             atlas.texels.withUnsafeBytes { bytes in
                 guard let base = bytes.baseAddress else { return }
                 upload.texture.replace(
@@ -3453,6 +3494,82 @@ extension AtlasUploader {
         bindingGeneration &+= 1
     }
 
+    private struct ImagePatchSet {
+        let writes: [SIMD4<UInt32>]
+        let usedRows: UInt32
+        let coversAll: Bool
+    }
+
+    /// Rotate only when an actual sample can race a write. Metal binds the
+    /// texture and its sampler separately on every draw. Keeping a spare never
+    /// restores a prior frame's glyph atlas, uniforms or outline bindings.
+    private static func writableSharedImage(
+        _ previous: PageUpload, disjoint: Bool, patches: () -> ImagePatchSet?
+    ) throws -> (page: PageUpload, preserved: Bool) {
+        func idle(_ page: PageUpload) -> Bool { !page.readers.contains(where: \.pending) }
+        if disjoint || idle(previous) {
+            previous.ring?.trimExcess(idle: idle)
+            return (previous, true)
+        }
+        let texture = previous.texture
+        let ring = previous.ring ?? PageTextureRing<PageUpload>(
+            width: UInt32(texture.width), height: UInt32(texture.height))
+        let spare = ring.takeLatest(idle: idle)
+        let next: PageUpload
+        if let spare { next = spare.texture }
+        else {
+            let size = SIMD2(texture.width, texture.height)
+            next = PageUpload(texture: try blankImagePage(device: texture.device, size: size))
+        }
+
+        var preserved = false
+        if let input = patches() {
+            preserved = true
+            let missed = ring.catchup(from: spare?.sequence ?? 0, incoming: input.writes,
+                                      usedRows: input.usedRows, slotsCovered: input.coversAll)
+            for rect in missed {
+                guard copySharedTextureRect(from: texture, to: next.texture, rect: rect, bytesPerPixel: 4) else {
+                    preserved = false
+                    break
+                }
+                ImageUploadThreadCounters.increment(\.ringCatchupBytes, by: UInt64(rect.z) * UInt64(rect.w) * 4)
+            }
+        }
+        // Only the active slot owns the ring. The old texture retains its
+        // command-buffer references until the driver has finished sampling.
+        previous.ring = nil
+        ring.park(previous, idle: idle)
+        next.ring = ring
+        next.readers.removeAll(keepingCapacity: true)
+        next.revision = preserved ? previous.revision : nil
+        next.lastChange = nil
+        next.manualPixels = nil
+        ImageUploadThreadCounters.increment(\.ringRotations)
+        return (next, preserved)
+    }
+
+    @discardableResult
+    func trimImageSpares() -> Bool {
+        var dropped = false
+        for page in imageUploads {
+            guard let ring = page.ring else { continue }
+            if ring.trimIdle(idle: { !$0.readers.contains(where: \.pending) }) { dropped = true }
+            if ring.spares.isEmpty { page.ring = nil }
+        }
+        return dropped
+    }
+
+    var imageSpareUsage: (count: Int, bytes: UInt64) {
+        var count = 0
+        var bytes: UInt64 = 0
+        for page in imageUploads {
+            guard let ring = page.ring else { continue }
+            count += ring.spares.count
+            bytes &+= UInt64(ring.spares.count) * UInt64(ring.width) * UInt64(ring.height) * 4
+        }
+        return (count, bytes)
+    }
+
     private func publishDirect(_ uploads: [PageUpload], incremental: Bool = false) {
         imageUploads = uploads
         if incremental, imageTextures.count == uploads.count {
@@ -3479,6 +3596,7 @@ extension AtlasUploader {
         guard !directImages.binding else { throw ImageUploadError.activeDraw }
         let placeholder = try missingImageTexture(device: device)
         let incremental = directImages.populated
+        let shared = usesSharedTextures(device)
         var next: [PageUpload] = []
         if incremental { swap(&next, &imageUploads) }
         lastImageUploadRegion = nil
@@ -3491,7 +3609,7 @@ extension AtlasUploader {
                     if next.count > count { next.removeLast(next.count - count) }
                     while next.count < count { next.append(PageUpload(texture: placeholder)) }
                 },
-                preparePage: { index, size, action, dirty in
+                preparePage: { index, size, action, atlas in
                     guard let size else {
                         next[index] = PageUpload(texture: placeholder)
                         return false
@@ -3499,12 +3617,27 @@ extension AtlasUploader {
                     let previous = next[index]
                     if action == .keep, previous.texture !== placeholder,
                        previous.texture.device.registryID == device.registryID,
-                       previous.texture.width == size.x, previous.texture.height == size.y,
-                       !dirty || !previous.readers.contains(where: { $0.pending }) {
-                        return true
+                       previous.texture.width == size.x, previous.texture.height == size.y {
+                        guard atlas.pageNeedsUpload(index) else { return true }
+                        if shared && previous.texture.storageMode == .shared {
+                            let choice = try Self.writableSharedImage(
+                                previous, disjoint: atlas.pageWritesAllDisjoint(index)
+                            ) {
+                                var writes: [SIMD4<UInt32>] = []
+                                guard atlas.peekPendingWriteRects(index, &writes) else { return nil }
+                                return ImagePatchSet(writes: writes, usedRows: atlas.pageUsedRows(index),
+                                                     coversAll: atlas.pageSlotsCoveredBy(index, writes))
+                            }
+                            next[index] = choice.page
+                            if !choice.preserved || atlas.pages[index].fullUpload {
+                                choice.page.ring?.recordFullOverwrite()
+                            }
+                            return choice.preserved
+                        }
+                        if !previous.readers.contains(where: \.pending) { return true }
                     }
-                    // Never mutate an outstanding reader's texture. Apple
-                    // replays live slots on growth instead of copying rows.
+                    // A new allocation discards the old ring. Replay every
+                    // live slot on resize, device switch or managed storage.
                     next[index] = PageUpload(texture: try Self.blankImagePage(device: device, size: size))
                     return false
                 },
@@ -3514,6 +3647,9 @@ extension AtlasUploader {
                         next[index].texture.replace(region: region, mipmapLevel: 0,
                                                     withBytes: raw.baseAddress!, bytesPerRow: rect.z * 4)
                     }
+                    next[index].ring?.record(SIMD4<UInt32>(clamping: rect))
+                    ImageUploadThreadCounters.increment(\.textureWrites)
+                    if shared { self.frameWritePool?.pool.recordDirectWrite(UInt64(bytes.count)) }
                     self.lastImageUploadRegion = region
                 })
         } catch {
@@ -3536,7 +3672,8 @@ extension AtlasUploader {
             next[index] = PageUpload(texture: placeholder)
         })
         if dropped || next.count != imageUploads.count { publishDirect(next) }
-        return dropped
+        let trimmed = trimImageSpares()
+        return dropped || trimmed
     }
 
     private static func blankImagePage(device: MTLDevice, size: SIMD2<Int>) throws -> MTLTexture {
@@ -3548,6 +3685,7 @@ extension AtlasUploader {
             throw MetalRenderer.RendererError.textureAllocationFailed(
                 resource: "Image page", width: size.x, height: size.y)
         }
+        ImageUploadThreadCounters.increment(\.texturesCreated)
         // Holes around sparse slots sample transparent. Keep the temporary
         // zero page bounded even for very large standalone images.
         let stride = size.x * 4

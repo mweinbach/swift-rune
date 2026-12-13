@@ -985,37 +985,43 @@ public enum ImageHeaderValidator: Sendable {
 
     /// Return the largest validated declared image, including nested frames and icon entries.
     internal static func probeDimensions(_ bytes: [UInt8], limits: ImageLimits) throws -> (UInt32, UInt32) {
+        try probeWithLimits(bytes, limits: limits).dimensions
+    }
+
+    /// The validated header chooses both the family and the encoded dimensions.
+    internal static func probeWithLimits(_ bytes: [UInt8], limits: ImageLimits) throws
+        -> (format: RasterFormat, dimensions: (UInt32, UInt32)) {
         if bytes.starts(with: OpenEXR.signature) {
-            return try OpenEXR.header(bytes, limits: limits).dimensions
+            return (.exr, try OpenEXR.header(bytes, limits: limits).dimensions)
         }
         if bytes.starts(with: KTX2Codec.signature) {
-            do { return try KTX2Codec.probe(bytes, limits: limits) }
+            do { return (.ktx2, try KTX2Codec.probe(bytes, limits: limits)) }
             catch { throw ImageLoadError(String(describing: error)) }
         }
         if bytes.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-            return try checkPNG(bytes, limits: limits)
+            return (.png, try checkPNG(bytes, limits: limits))
         } else if bytes.starts(with: [0xff, 0xd8]) {
-            return try checkJPEG(bytes, limits: limits)
+            return (.jpeg, try checkJPEG(bytes, limits: limits))
         } else if bytes.starts(with: [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || bytes.starts(with: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]) {
-            return try checkGIF(bytes, limits: limits)
+            return (.gif, try checkGIF(bytes, limits: limits))
         } else if bytes.count >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
                     && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
-            return try checkWebP(bytes, limits: limits)
+            return (.webp, try checkWebP(bytes, limits: limits))
         } else if bytes.starts(with: [0x42, 0x4d]) {
-            return try checkBMP(bytes, limits: limits)
+            return (.bmp, try checkBMP(bytes, limits: limits))
         } else if isICO(bytes) {
-            return try checkICO(bytes, limits: limits)
+            return (.ico, try checkICO(bytes, limits: limits))
         } else if let kind = avifKind(bytes) {
             switch kind {
             case .still:
-                return try AvifLimits.inspectWithDimensions(bytes, limits: limits).dimensions
+                return (.avif, try AvifLimits.inspectWithDimensions(bytes, limits: limits).dimensions)
             case .sequence:
-                return try checkAvis(bytes, limits: limits)
+                return (.avif, try checkAvis(bytes, limits: limits))
             }
         } else if bytes.starts(with: [0xff, 0x0a]) {
-            return try checkJXLCodestream(bytes, limits: limits)
+            return (.jxl, try checkJXLCodestream(bytes, limits: limits))
         } else if bytes.starts(with: jxlContainerSig) {
-            return try checkJXLContainer(bytes, limits: limits)
+            return (.jxl, try checkJXLContainer(bytes, limits: limits))
         } else {
             throw ImageLoadError("unsupported image format (web accepts only formats Chrome decodes)")
         }
@@ -1254,7 +1260,7 @@ public enum ImageHeaderValidator: Sendable {
             let (end, ov) = offset.addingReportingOverflow(size)
             guard !ov && end <= bytes.count else { throw invalid }
             if end - offset >= 8 && bytes[offset..<(offset + 8)].elementsEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
-                dimensions = largest(dimensions, try checkPNG(Array(bytes[offset..<end]), limits: limits))
+                dimensions = largest(dimensions, try checkPNG(Array(bytes[offset..<end].prefix(24)), limits: limits))
             } else {
                 dimensions = largest(dimensions, try checkBMPDIB(bytes, start: offset, end: end, icoHalvedHeight: true, limits: limits))
             }

@@ -619,6 +619,20 @@ public final class Pixels: @unchecked Sendable {
         }
     }
 
+    /// Followers can arrive after the uploader has released the CPU bytes.
+    /// Preserve the image's genuine dimensions and its shared reload source.
+    func storeGPUOnlyFollower(_ owner: GpuOnlyImage, size: SIMD2<UInt32>, image: DecodedImage?) {
+        lock.withLock {
+            ticketValue &+= 1
+            widthValue = size.x
+            heightValue = size.y
+            rgbaBuffer = nil
+            decodedMips = image
+            gpuOnly = owner
+            generationValue &+= 1
+        }
+    }
+
     private static func validatedSize(_ image: DecodedImage) -> (width: UInt32, height: UInt32)? {
         if let info = image.blockInfo { return (info.baseSize.x, info.baseSize.y) }
         guard let base = image.primaryMips.first, base.width > 0, base.height > 0,
@@ -1131,6 +1145,8 @@ internal struct PendingPageWrite: Sendable {
     let h: UInt32
     let bytes: [UInt8]
     let slot: SIMD4<UInt32>
+    /// No previous submission could have referenced this allocation.
+    var disjoint = false
 
     var rect: SIMD4<UInt32> { SIMD4(x, y, w, h) }
     var isPatch: Bool { slot != rect }
@@ -1209,6 +1225,7 @@ public struct ImagePage: Sendable {
     internal var shown: Bool = false
     internal var touched: Bool = false
     internal var liveSlots: Int = 0
+    internal var hasFreedSinceReset = false
 
     public init(width: UInt32, height: UInt32, retainCpu: Bool = true) {
         let (w, h) = Self.initialSize(w: width, h: height)
@@ -1323,6 +1340,7 @@ public struct ImagePage: Sendable {
     internal mutating func freeRect(x: UInt32, y: UInt32, w: UInt32) {
         guard active else { return }
         bumpContentGen()
+        hasFreedSinceReset = true
         if isSharedTailPage { return }
         if let tailMeta {
             tailTiles.removeValue(forKey: SIMD2(x, y))
@@ -1335,6 +1353,7 @@ public struct ImagePage: Sendable {
 
     internal mutating func empty() {
         sparseOnce = false
+        hasFreedSinceReset = false
         tailMeta = nil
         sharedTailRef = nil
         tailTiles.removeAll()
@@ -1402,7 +1421,7 @@ public struct ImagePage: Sendable {
 
     mutating func write(
         _ source: some ContiguousBytes, x: UInt32, y: UInt32, w: UInt32, h: UInt32,
-        slot: SIMD4<UInt32>? = nil
+        slot: SIMD4<UInt32>? = nil, fresh: Bool = false
     ) {
         let rect = SIMD4(x, y, w, h)
         let bounds = slot ?? rect
@@ -1421,20 +1440,21 @@ public struct ImagePage: Sendable {
             }
         } else {
             let copyBytes = source as? [UInt8] ?? source.withUnsafeBytes { Array($0.bindMemory(to: UInt8.self)) }
-            queuePending(PendingPageWrite(x: x, y: y, w: w, h: h, bytes: copyBytes, slot: bounds))
+            queuePending(PendingPageWrite(x: x, y: y, w: w, h: h, bytes: copyBytes, slot: bounds,
+                                          disjoint: fresh && !hasFreedSinceReset && bounds == rect))
         }
         let end = y + h
         dirty = dirty.map { min($0.lowerBound, y)..<max($0.upperBound, end) } ?? y..<end
     }
 
     fileprivate mutating func writeRGBA(
-        _ bytes: [UInt8], slot: SIMD4<UInt32>, changed: [SIMD4<UInt32>]?
+        _ bytes: [UInt8], slot: SIMD4<UInt32>, changed: [SIMD4<UInt32>]?, fresh: Bool = false
     ) {
         // A tiny Swift image is cheaper to stage whole if the patch descriptors
         // alone exceed its payload. Keep single-pixel updates on the patch path.
         guard let changed, !changed.isEmpty,
               changed.count == 1 || changed.count * MemoryLayout<SIMD4<UInt32>>.stride < bytes.count else {
-            write(bytes, x: slot.x, y: slot.y, w: slot.z, h: slot.w)
+            write(bytes, x: slot.x, y: slot.y, w: slot.z, h: slot.w, fresh: fresh)
             return
         }
         for rect in changed {
@@ -1823,6 +1843,7 @@ public struct ImageAtlas: Sendable {
         if slot.generation != snap.generation || slot.frameIndex != snap.frameIndex {
             markPageDirty(slot.page)
             let previous = slot.generation
+            let fresh = previous == 0 && slot.frameIndex == -1
             slot.generation = snap.generation
             slot.uploadRevision = UploadSerial.next()
             slot.gamut = snap.gamut
@@ -1833,11 +1854,11 @@ public struct ImageAtlas: Sendable {
             slot.release = snap.gpuOnly.flatMap { owner in snap.still.map { UploadReceipt(owner, $0) } }
             copies &+= 1
             if let mip {
-                pages[slot.page].write(mip.rgba, x: slot.x, y: slot.y, w: w, h: h)
+                pages[slot.page].write(mip.rgba, x: slot.x, y: slot.y, w: w, h: h, fresh: fresh)
             } else if let frame = snap.frameBytes {
-                pages[slot.page].write(frame, x: slot.x, y: slot.y, w: w, h: h)
+                pages[slot.page].write(frame, x: slot.x, y: slot.y, w: w, h: h, fresh: fresh)
             } else if let buf = snap.rgbaBuffer {
-                pages[slot.page].writeRGBA(buf.bytes, slot: slot.rect, changed: snap.dirtyRects(since: previous))
+                pages[slot.page].writeRGBA(buf.bytes, slot: slot.rect, changed: snap.dirtyRects(since: previous), fresh: fresh)
             }
         }
         slots[key] = slot
@@ -2560,6 +2581,47 @@ public struct ImageAtlas: Sendable {
     /// Total logical texture RGBA8 bytes across all active pages.
     public func totalPixelBytes() -> Int {
         pages.reduce(0) { $0 + $1.pixelBytes }
+    }
+
+    public func pageNeedsUpload(_ index: Int) -> Bool {
+        guard pages.indices.contains(index), pages[index].isActive else { return false }
+        let page = pages[index]
+        return page.dirty != nil || page.fullUpload || page.resized || !page.pending.isEmpty
+    }
+
+    private func canPatch(_ index: Int) -> Bool {
+        guard pages.indices.contains(index) else { return false }
+        let page = pages[index]
+        return page.isActive && page.data.isEmpty && !page.fullUpload && !page.resized && !page.pending.isEmpty
+    }
+
+    /// The GPU can keep sampling previously drawn slots during these writes.
+    public func pageWritesAllDisjoint(_ index: Int) -> Bool {
+        canPatch(index) && pages[index].pending.allSatisfy(\.disjoint)
+    }
+
+    /// Inspect without draining. A false result requires replaying the page.
+    public func peekPendingWriteRects(_ index: Int, _ out: inout [SIMD4<UInt32>]) -> Bool {
+        out.removeAll(keepingCapacity: true)
+        guard canPatch(index) else { return false }
+        out.append(contentsOf: pages[index].pending.lazy.map(\.rect))
+        return true
+    }
+
+    /// The page index already excludes unrelated budgeted and unmanaged slots.
+    public func pageSlotsCoveredBy(_ index: Int, _ rects: [SIMD4<UInt32>]) -> Bool {
+        guard pages.indices.contains(index), pages[index].isActive, !rects.isEmpty else { return false }
+        let bounds = SIMD4<UInt32>(0, 0, pages[index].width, pages[index].height)
+        for key in byPage[index] ?? [] {
+            guard let slot = slots[key], ImageDirtyHistory.contains(bounds, slot.rect) else { continue }
+            if !rects.contains(where: { ImageDirtyHistory.contains($0, slot.rect) }) { return false }
+        }
+        return true
+    }
+
+    public func pageUsedRows(_ index: Int) -> UInt32 {
+        guard pages.indices.contains(index) else { return 0 }
+        return min(pages[index].height, pages[index].shelves.usedRows)
     }
 
     /// Clears pending upload state on an inactive or oversized page.

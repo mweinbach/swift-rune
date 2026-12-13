@@ -50,8 +50,23 @@ public struct ImageLoadError: Error, Equatable, CustomStringConvertible, Sendabl
 public final class CachedImageState: @unchecked Sendable {
     public let id: ImageId
     private let lock = NSCondition()
+    // CPU completion can precede display readiness by an entire device lifetime.
     private var settled = false
+    private var ready = false
     private var publishingTail = false
+    private var tailParked = false
+
+    /// A CPU waiter can clear the budget immediately after returning. Do
+    /// not release it until that operation can find this weak upload ticket.
+    func didParkTail() {
+        lock.withLock {
+            tailParked = true
+            lock.broadcast()
+        }
+    }
+    private struct Follower { weak var pixels: Pixels? }
+    private var followers: [Follower] = []
+    private var following: CachedImage?
     private var decodedImage: DecodedImage?
     private var releasable: GpuOnlyImage?
     private var reloadSource: ImageDecodeInput?
@@ -93,11 +108,8 @@ public final class CachedImageState: @unchecked Sendable {
         return failure?.isNotFound ?? false
     }
 
-    var isReady: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return settled
-    }
+    var isReady: Bool { lock.withLock { ready } }
+    var isDecoded: Bool { lock.withLock { settled } }
 
     var decoded: DecodedImage? {
         lock.lock()
@@ -142,16 +154,23 @@ public final class CachedImageState: @unchecked Sendable {
         publish(result, into: consume pixels, reload: false, onWorker: true)
     }
 
+    /// A budgeted inline decode must first win cache insertion. Its uploader
+    /// is scheduled after that admission and never runs on the calling thread.
+    func resolveForCache(_ result: Result<DecodedImage, DecodeFailure>, into pixels: Pixels) -> Bool {
+        publish(result, into: pixels, reload: false, cache: true)
+    }
+
     private func publish(_ result: Result<DecodedImage, DecodeFailure>, into pixels: consuming Pixels,
-                         reload: Bool, onWorker: Bool = false) -> Bool {
+                         reload: Bool, onWorker: Bool = false, cache: Bool = false) -> Bool {
         lock.lock()
-        guard !publishingTail, reload || !settled else {
+        guard !publishingTail, reload || (!settled && following == nil) else {
             lock.unlock()
             return false
         }
         let cancel = cancelPending
         cancelPending = nil
-        let previous = (decodedImage, releasable)
+        let previous = (decodedImage, releasable, following)
+        following = nil
         switch result {
         case .success(let decoded):
             if let reloadSource, !decoded.isAnimated, decoded.mipCount > 0 {
@@ -169,34 +188,143 @@ public final class CachedImageState: @unchecked Sendable {
         case .failure(let err):
             failure = err
         }
-        var plan: BudgetDecodePlan?
-        if onWorker, case .success(let decoded) = result, ImageResidency.gpuBudgetActive() {
-            let owner = releasable
-            publishingTail = true
-            lock.unlock()
-            plan = BudgetDecodePlan(state: self, pixels: copy pixels, decoded: decoded, gpuOnly: owner)
-            lock.lock()
-            publishingTail = false
+        var deferTail = false
+        #if !os(WASI)
+        if (onWorker || cache), case .success(let decoded) = result,
+           !decoded.isAnimated, decoded.mipCount > 0 {
+            deferTail = ImageResidency.gpuBudgetActive()
         }
+        #endif
         let notifications: (() -> Void)?
-        if case .success = result { notifications = pixels.completionNotifications() }
+        if case .success = result, !deferTail { notifications = pixels.completionNotifications() }
         else { notifications = nil }
         weak let uploadTarget = copy pixels
-        // Wake callbacks may block or re-enter the cache. Drop the decoder's
-        // pixel lease before signaling waiters, then call out without locks.
+        let attached = followers
+        if !deferTail { followers = [] }
+        // Drop the worker's pixel lease before releasing any caller waiting
+        // for the CPU result. A wake can synchronously tear down the window.
         _ = consume pixels
         settled = true
+        ready = !deferTail
         lock.broadcast()
         lock.unlock()
         if reload { cancel?() }
         withExtendedLifetime((cancel, previous)) {}
+        for item in attached { copyToFollower(item) }
+        if deferTail {
+            if onWorker, let uploadTarget {
+                ImageUploaders.shared.publishOnWorker(consume uploadTarget)
+            }
+            return false
+        }
         notifications?()
-        if let plan {
-            plan.enqueueHeads()
-        } else if case .success = result, gpu.warmRequested, let uploadTarget {
+        if case .success = result, gpu.warmRequested, let uploadTarget {
             dispatchGpuUpload(pixels: uploadTarget, targetDevice: nil)
         }
         return true
+    }
+
+    /// Called from a decoder turn, or directly when the budget is removed.
+    /// False means the bytes are ready but no device accepted the tail yet.
+    func publishPendingTail(into pixels: consuming Pixels, forceCPU: Bool) -> Bool {
+        lock.lock()
+        guard settled, !ready, !publishingTail else {
+            lock.unlock()
+            return true
+        }
+        publishingTail = true
+        let owner = releasable
+        let decoded = decodedImage ?? owner?.snapshot
+        lock.unlock()
+        let pending = !forceCPU && ImageResidency.gpuBudgetActive()
+        var plan: BudgetDecodePlan?
+        if pending, let decoded {
+            plan = BudgetDecodePlan(state: self, pixels: copy pixels, decoded: decoded, gpuOnly: owner)
+        }
+        lock.lock()
+        publishingTail = false
+        if pending && plan == nil && decoded != nil && ImageResidency.gpuBudgetActive() {
+            lock.unlock()
+            return false
+        }
+        let attached = followers
+        followers = []
+        let notifications = pixels.completionNotifications()
+        weak let target = copy pixels
+        _ = consume pixels
+        ready = true
+        lock.broadcast()
+        lock.unlock()
+        notifications?()
+        if let plan { plan.enqueueHeads() }
+        else if gpu.warmRequested, let target { dispatchGpuUpload(pixels: target, targetDevice: nil) }
+        for item in attached { copyToFollower(item) }
+        notifyUploader()
+        return true
+    }
+
+    /// Followers hold their canonical handle, while the reverse edge is weak.
+    /// This preserves the mip alias when only a late request remains mounted.
+    fileprivate func attach(_ follower: CachedImage, to owner: CachedImage) {
+        let admitted = follower.state.lock.withLock {
+            guard !follower.state.settled, follower.state.following == nil else { return false }
+            follower.state.following = owner
+            return true
+        }
+        guard admitted else { return }
+        let entry = Follower(pixels: follower.pixels)
+        let decoded = lock.withLock {
+            if !ready { followers.append(entry) }
+            return settled
+        }
+        if decoded { copyToFollower(entry) }
+    }
+
+    private func copyToFollower(_ entry: Follower) {
+        guard let target = entry.pixels, let state = target.imageState else { return }
+        let (image, owner, error, usable) = lock.withLock {
+            (decodedImage, releasable, failure, ready)
+        }
+        let tails = usable ? gpu.liveTails() : []
+        state.lock.lock()
+        guard state.following?.state === self && !state.ready else {
+            state.lock.unlock()
+            return
+        }
+        let newlyDecoded = !state.settled
+        if newlyDecoded {
+            if let owner {
+                owner.attachFollower(target)
+            } else if let image {
+                target.storeDecodedWithoutNotifying(image)
+            }
+            state.decodedImage = image
+            state.releasable = owner
+            state.failure = error
+            state.reloadSource = nil
+            state.settled = true
+        }
+        if usable {
+            for tail in tails {
+                if let shared = tail.copy(generation: target.generation) {
+                    _ = state.gpu.published.publish(shared)
+                }
+            }
+            state.ready = true
+        }
+        state.lock.broadcast()
+        state.lock.unlock()
+        guard usable else {
+            if newlyDecoded && error == nil && ImageUploaders.shared.live(device: nil).isEmpty {
+                target.notifyAll()
+            }
+            return
+        }
+        if error == nil {
+            target.notifyAll()
+            if state.gpu.warmRequested { state.dispatchGpuUpload(pixels: target, targetDevice: nil) }
+        }
+        state.notifyUploader()
     }
 
     func wait(timeout: TimeInterval) -> Result<(UInt32, UInt32), ImageLoadError> {
@@ -219,10 +347,18 @@ public final class CachedImageState: @unchecked Sendable {
         #else
         let deadline = Date().addingTimeInterval(timeout)
         while true {
-            if let res = currentResult() { return res }
-            if !lock.wait(until: deadline) {
-                return currentResult() ?? .failure(ImageLoadError("timed out waiting for image"))
+            if ready, let result = currentResult() { return result }
+            if settled {
+                // CPU-only clients can read the decoded bytes before a device
+                // exists. While a device is live, wait for actual publication.
+                lock.unlock()
+                let live = !ImageUploaders.shared.live(device: nil).isEmpty
+                lock.lock()
+                if ready || (!live && (tailParked || following != nil)), let result = currentResult() { return result }
             }
+            let now = Date()
+            guard now < deadline else { return .failure(ImageLoadError("timed out waiting for image")) }
+            _ = lock.wait(until: settled ? min(deadline, now.addingTimeInterval(0.005)) : deadline)
         }
         #endif
     }
@@ -299,7 +435,11 @@ public final class CachedImage: @unchecked Sendable {
     /// True when this image finished resolving and failed specifically because the requested icon or file was not found (`#1979`).
     public var isNotFound: Bool { state.isNotFound }
 
+    /// True after decode and, under a GPU budget, after publication of the
+    /// first displayable tail. A failure is also a terminal result.
     public var isReady: Bool { state.isReady }
+
+    func attachFollower(_ follower: CachedImage) { state.attach(follower, to: self) }
 
     /// Reads the decoded image back as straight-alpha sRGB RGBA8 (`Image::to_rgba`, `#2315`).
     public func toRGBA() -> (width: UInt32, height: UInt32, rgba: [UInt8])? {
@@ -401,13 +541,23 @@ public final class ImageCache: @unchecked Sendable {
     private func registrar(
         path: Data, limits: ImageLimits, state: CachedImageState, probe: ImageId? = nil
     ) -> KTX2Codec.Registrar {
-        { [weak self, weak state] header, selected in
-            guard let self, let state else { return }
+        { [weak self, weak state] header, selected, stage in
+            // Startup aliases must exist before the body is read. A failed hot
+            // reload, on the other hand, leaves every mounted alias untouched.
+            guard let self, let state, (stage == .header) == (probe != nil) else { return nil }
             let level = Self.fileScaledID(path, px: 0, level: selected, limits: limits)
-            self.lock.withLock {
-                guard self.entries[state.id]?.state === state else { return }
+            return self.lock.withLock {
+                guard self.entries[state.id]?.state === state else { return nil }
+                if probe != nil, let aliases = self.textureHeaders[path]?.owners[level] {
+                    for owner in aliases where owner != state.id {
+                        if let existing = self.cachedLocked(owner), let follower = self.cachedLocked(state.id) {
+                            return KTX2Codec.Follow(canonical: existing, follower: follower)
+                        }
+                    }
+                }
                 self.rememberHeaderLocked(header, for: path, level: level, owner: state.id,
                                           replacing: probe != level)
+                return nil
             }
         }
     }
@@ -840,11 +990,6 @@ public final class ImageCache: @unchecked Sendable {
         #if !os(WASI)
         if path.isFileURL {
             header = lock.withLock { cachedHeaderLocked(for: source) }
-            if header == nil, case .bytes(let prefix)? = try? Self.readRegularFileOrTexture(
-                path, maxBytes: .max, limits: nil, maxPx: nil, prefixOnly: true, register: nil, alive: { true }
-            ) {
-                header = KTX2Codec.headerHint(prefix)
-            }
         }
         #endif
         let id = Self.fileScaledID(source, px: px, level: header?.startLevel(for: px), limits: effective)
@@ -969,7 +1114,7 @@ public final class ImageCache: @unchecked Sendable {
         if immediate || rgbaPixelCount.map({ $0 <= INLINE_RGBA_PIXELS }) == true {
             handle.state.configureUpload(input: nil, wake: wake)
             lock.unlock()
-            if let result = makeInput().decodeCaught() { handle.resolveFailure(with: result) }
+            let completed = makeInput().decodeCaught().map { handle.state.resolveForCache($0, into: pixels) } ?? true
             // A concurrent caller may have published the same image while we built its mips.
             lock.lock()
             if let existing = cachedLocked(id) {
@@ -978,7 +1123,8 @@ public final class ImageCache: @unchecked Sendable {
             }
             insertLocked(handle, source: source)
             lock.unlock()
-            wake()
+            if completed { wake() }
+            else { ImageUploaders.shared.schedule(pixels) }
             return handle
         }
         insertLocked(handle, source: source)
@@ -1080,10 +1226,10 @@ public final class ImageCache: @unchecked Sendable {
         let budget = scaledLimits ?? limits ?? .new()
         do {
             let maxBytes = max(IMAGE_MAX_ALLOC, scaledLimits?.maxSourceAlloc ?? 0)
-            let source = try readRegularFileOrTexture(
+            guard let source = try readRegularFileOrTexture(
                 url, maxBytes: maxBytes, limits: budget, maxPx: scaledLimits == nil ? nil : pixelSize,
                 register: register, alive: alive
-            )
+            ) else { return nil }
             guard alive() else { return nil }
             let data: Data
             switch source {

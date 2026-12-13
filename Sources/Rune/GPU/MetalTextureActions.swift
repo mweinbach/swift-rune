@@ -4,6 +4,9 @@
 final class MetalTextureActions<Resource: AnyObject> {
     typealias Cell = LazyTextureInit.Subresource
     typealias Block = LazyTextureInit.SubresourceRange
+    /// Keep open texture uses with the recording. Queue admission moves this
+    /// list to the submitted serial, while abandoning a recording cancels it.
+    let encodedUses = MetalSubmissionKeep()
     private var writes: [(Resource, Block)] = []
     private var reads: [(Resource, Block)] = []
     private var discarded: [(Resource, Cell)] = []

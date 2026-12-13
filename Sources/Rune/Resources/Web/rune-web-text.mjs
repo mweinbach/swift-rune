@@ -5,6 +5,7 @@ import { isWoff2, maxFontBytes, urlFontDescriptor, woff2Metadata } from './rune-
 import { recordPanic } from './rune-web-panic.mjs';
 import { historyImport } from './rune-web-navigation.mjs';
 import { wakeRuneBrowser } from './rune-web-wake.mjs';
+import { createRuneSpeechImports } from './rune-web-speech.mjs';
 import { createRuneSpellImports } from './rune-web-spell.mjs';
 import { createRuneHighlightImports } from './rune-web-highlights.mjs';
 import { createRuneMermaidImports } from './rune-web-mermaid.mjs';
@@ -1964,6 +1965,7 @@ export async function instantiateRuneBrowser(source, imports, {
         (...result) => instance.exports.rune_web_storage_completed?.(...result),
         (...result) => instance.exports.rune_notify_web_event?.(...result),
         () => instance.exports.rune_web_highlights_ready?.(), () => instance.exports) };
+    namespaces.rune_speech ??= createRuneSpeechImports(() => instance?.exports, doc);
     if (imports?.wasi_snapshot_preview1) {
         namespaces.wasi_snapshot_preview1 = withRunePageClock(imports.wasi_snapshot_preview1, () => instance?.exports.memory);
     }

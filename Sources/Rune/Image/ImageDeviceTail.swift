@@ -110,6 +110,8 @@ final class ImageTailRegistry: @unchecked Sendable {
         }
     }
 
+    func snapshot() -> [PublishedTail] { live { tails } }
+
     func get(_ device: UInt64?, generation: UInt64, level: Int? = nil) -> PublishedTail? {
         live {
             tails.lazy.filter {
@@ -144,6 +146,13 @@ extension SharedTailPageRef {
 }
 
 extension PublishedTail {
+    func copy(generation: UInt64) -> Self? {
+        guard let lifetime = page.lifetime, lifetime.isLive else { return nil }
+        return PublishedTail(deviceKey: deviceKey, generation: generation, level: level, pageID: pageID,
+                             pageSize: pageSize, rect: rect, meta: meta, gamut: gamut, pageTexture: pageTexture,
+                             lease: lease, lifetime: lifetime)
+    }
+
     func canBind(limit: UInt32) -> Bool {
         // Renderer-provided pages may originate in another library. Reject
         // out-of-range rectangles before constructing float texture edges.

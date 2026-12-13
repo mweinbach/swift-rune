@@ -8,12 +8,22 @@ final class SparseImageSnapshot: AtlasByteSource {
     let height: Int
     let slots: [SIMD2<UInt32>: PendingPageWrite]
     let pending: [PendingPageWrite]
+    let usedRows: UInt32
+
+    var allDisjoint: Bool { !pending.isEmpty && pending.allSatisfy(\.disjoint) }
+
+    func slotsCovered(by incoming: [SIMD4<UInt32>]) -> Bool {
+        slots.values.allSatisfy { slot in
+            incoming.contains { ImageDirtyHistory.contains($0, slot.rect) }
+        }
+    }
 
     init(page: ImagePage, slots: [SIMD2<UInt32>: PendingPageWrite]) {
         width = Int(page.width)
         height = Int(page.height)
         self.slots = slots
         pending = page.pending
+        usedRows = min(page.height, page.shelves.usedRows)
     }
 
     var byteCount: Int { width * height * 4 }

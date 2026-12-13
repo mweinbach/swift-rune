@@ -108,3 +108,62 @@ struct RasterProbeTests {
         #expect(throws: ImageLoadError.self) { try RasterProbe(png(80, 40)).webResizeTarget(maxPx: 30, limits: small) }
     }
 }
+
+extension RasterProbeTests {
+    @Test func formatComesFromTheValidatedHeader() throws {
+        let apng = png(80, 40) + chunk("acTL", be32(2) + be32(0)) + chunk("eXIf", exif(6))
+        let frame: [UInt8] = [0, 0, 0, 0, 0, 0, 79, 0, 0, 39, 0, 0, 10, 0, 0, 0]
+        let core = Array("BM".utf8) + [UInt8](repeating: 0, count: 12) + le32(12) + [80, 0, 40, 0, 1, 0, 24, 0]
+        func icon(_ kind: UInt8) -> [UInt8] {
+            let image = png(80, 40)
+            var dir: [UInt8] = [0, 0, kind, 0, 1, 0, 80, 40, 0, 0, 1, 0, 32, 0]
+            dir += le32(UInt32(image.count)) + le32(22)
+            return dir + image
+        }
+        // JPEG XL small dimensions. (4 + 1) * 8 rows, explicit (9 + 1) * 8 columns.
+        let stream: [UInt8] = [255, 10, 9, 18]
+        var jxl = ImageHeaderValidator.jxlContainerSig
+        jxl += be32(20) + Array("ftypjxl \0\0\0\0jxl ".utf8)
+        jxl += be32(12) + Array("jxlc".utf8) + stream
+        let regular = RasterInfo(encodedSize: [80, 40], uprightSize: [80, 40])
+        let rotated = RasterInfo(encodedSize: [80, 40], uprightSize: [40, 80])
+        let unknown = RasterInfo(encodedSize: [80, 40])
+        let cases: [([UInt8], RasterFormat, RasterInfo)] = [
+            (png(80, 40), .png, regular), (apng, .png, rotated),
+            (jpeg([exif(8)]), .jpeg, rotated),
+            (Array("GIF87a".utf8) + [80, 0, 40, 0], .gif, regular),
+            (Array("GIF89a".utf8) + [80, 0, 40, 0], .gif, regular),
+            (webP(2, webPChunk("ANMF", frame)), .webp, regular),
+            (webP(8, webPChunk("EXIF", exif(6))), .webp, rotated),
+            (core, .bmp, regular), (icon(1), .ico, regular), (icon(2), .ico, regular),
+            (stream, .jxl, unknown), (jxl, .jxl, unknown),
+        ]
+        for (bytes, format, info) in cases {
+            let probed = try probeRasterWithFormat(bytes)
+            #expect(probed.format == format && probed.info == info)
+            #expect(try probeRasterWithFormat(Data(bytes)).format == format)
+            #expect(try probeRaster(bytes) == probed.info)
+        }
+        let formats: Set<RasterFormat> = [.png, .jpeg, .webp, .gif, .bmp, .ico, .avif, .jxl, .exr, .ktx2]
+        #expect(formats.count == 10)
+    }
+
+    @Test func formatProbeReturnsTheSameValidationErrors() {
+        let normal = ImageLimits.new()
+        let cases: [([UInt8], ImageLimits)] = [
+            ([], normal), (Array("<svg/>".utf8), normal), ([255, 216], normal),
+            (Array("GIF87a".utf8), normal), (png(0, 4), normal),
+            (png(64, 32), normal.withMaxSide(31)),
+            (png(64, 32), normal.withMaxPixels(2047)),
+            (png(64, 32), normal.withMaxAlloc(8191)),
+        ]
+        for (bytes, limits) in cases {
+            do {
+                _ = try probeRaster(bytes, limits: limits)
+                Issue.record("expected invalid header")
+            } catch let failure as ImageLoadError {
+                #expect(throws: failure) { try probeRasterWithFormat(bytes, limits: limits) }
+            } catch { Issue.record(error) }
+        }
+    }
+}

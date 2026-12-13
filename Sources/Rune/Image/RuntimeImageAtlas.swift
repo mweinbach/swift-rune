@@ -940,6 +940,7 @@ internal enum WindowImageAtlas {
                 published = false
                 return
             }
+            pages[edges.page].pixels.hasFreedSinceReset = true
             pages[edges.page].slots.removeValue(forKey: SIMD2(UInt32(edges.edges.x), UInt32(edges.edges.y)))
             let size = dimensions(edges)
             freeSlots[size, default: []].append(edges)
@@ -1114,9 +1115,11 @@ internal enum WindowImageAtlas {
                 let b = $0.edges
                 return SIMD4<UInt32>(UInt32(b.x), UInt32(b.y), UInt32(b.z - b.x), UInt32(b.w - b.y))
             }
+            let origin = SIMD2(UInt32(rect.x), UInt32(rect.y))
+            let fresh = owner == nil && pages[page].slots[origin] == nil
             pages[page].pixels.write(
-                bytes, x: UInt32(rect.x), y: UInt32(rect.y), w: UInt32(width), h: UInt32(height),
-                slot: slot
+                bytes, x: origin.x, y: origin.y, w: UInt32(width), h: UInt32(height),
+                slot: slot, fresh: fresh
             )
             // Newly allocated or resized textures always replay complete
             // slots. Avoid maintaining a second, linearly searched list of

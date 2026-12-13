@@ -18,13 +18,15 @@ private final class MetalPassResources: @unchecked Sendable {
     private var recent: [Resolved] = []
     private var next = 0
     private var completed = false
+    private let directUses = MetalSubmissionKeep()
 
-    func retain(_ group: MetalBindGroup) throws {
+    func retain(_ group: MetalBindGroup, recording: MetalSharedActions?) throws {
         try lock.withLock {
             guard !completed else { throw GpuValidationError("This Metal pass has already completed") }
             let key = ObjectIdentifier(group)
             if groups[key] != nil { return }
-            for counter in group.uses { counter.increment() }
+            let uses = recording?.encodedUses ?? directUses
+            for counter in group.uses { uses.use(counter) }
             groups[key] = group
         }
     }
@@ -65,10 +67,8 @@ private final class MetalPassResources: @unchecked Sendable {
             groups = [:]
             temporary = []
             completed = true
+            directUses.clearForReuse()
             return old
-        }
-        for group in keep.0.values {
-            for counter in group.uses { counter.decrement() }
         }
         withExtendedLifetime(keep) {}
     }
@@ -226,7 +226,7 @@ public final class MetalPassBindings {
             }
             try group.validateOffsets(offsets)
             try group.prepareForRead(on: commands, clear: clears, actions: textureActions)
-            try keep.retain(group)
+            try keep.retain(group, recording: textureActions)
         } else if !offsets.isEmpty {
             throw GpuValidationError("Dynamic offsets supplied for an unbound group")
         }

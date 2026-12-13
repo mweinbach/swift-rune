@@ -52,6 +52,7 @@ struct OpenEXRTests {
         let main: Box = (-20, -10, 299, 169)
         let rgba = magic() + part(main)
         #expect(try probeRaster(rgba) == RasterInfo(encodedSize: [320, 180], uprightSize: [320, 180]))
+        #expect(try probeRasterWithFormat(rgba).format == .exr)
         let rgb = magic() + part(main, channels: "BGR")
         let rgbOnly = ImageLimits(maxAlloc: 320 * 180 * 12)
         #expect(try probeRaster(rgb, limits: rgbOnly).encodedSize == SIMD2(320, 180))

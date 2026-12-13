@@ -1,5 +1,11 @@
 import Foundation
 
+/// Container family identified by the bounded header probe. APNG and
+/// animated WebP use their parent formats. Windows cursors report ICO.
+public enum RasterFormat: Sendable, Hashable {
+    case png, jpeg, gif, webp, bmp, ico, avif, jxl, exr, ktx2
+}
+
 /// Header metadata without decoding pixels or touching an image cache. Upright dimensions
 /// are absent when the format or a bounded metadata scan cannot determine the orientation.
 public struct RasterInfo: Sendable, Equatable, Hashable {
@@ -14,11 +20,23 @@ public struct RasterInfo: Sendable, Equatable, Hashable {
 
 /// Validate raster headers against the source limits used for scaled decoding.
 public func probeRaster(_ bytes: [UInt8], limits: ImageLimits = .new()) throws -> RasterInfo {
-    try RasterProbe(bytes).metadata(limits: limits)
+    try probeRasterWithFormat(bytes, limits: limits).info
 }
 
 public func probeRaster(_ data: Data, limits: ImageLimits = .new()) throws -> RasterInfo {
     try probeRaster(Array(data), limits: limits)
+}
+
+/// Probe metadata and the detected family under the same limits as
+/// `probeRaster`. A successful probe does not verify the pixel payload.
+public func probeRasterWithFormat(_ bytes: [UInt8], limits: ImageLimits = .new()) throws
+    -> (info: RasterInfo, format: RasterFormat) {
+    try RasterProbe(bytes).metadata(limits: limits)
+}
+
+public func probeRasterWithFormat(_ data: Data, limits: ImageLimits = .new()) throws
+    -> (info: RasterInfo, format: RasterFormat) {
+    try probeRasterWithFormat(Array(data), limits: limits)
 }
 
 internal struct RasterProbe {
@@ -31,25 +49,20 @@ internal struct RasterProbe {
     private var png: Bool { bytes.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) }
     private var gif: Bool { bytes.starts(with: "GIF87a".utf8) || bytes.starts(with: "GIF89a".utf8) }
 
-    func metadata(limits: ImageLimits) throws -> RasterInfo {
-        let (w, h) = try ImageHeaderValidator.probeDimensions(bytes, limits: limits.forProbe)
+    func metadata(limits: ImageLimits) throws -> (info: RasterInfo, format: RasterFormat) {
+        let (format, (w, h)) = try ImageHeaderValidator.probeWithLimits(bytes, limits: limits.forProbe)
         let size = SIMD2(w, h)
         let upright: SIMD2<UInt32>?
-        if png {
-            upright = pngOrientation()?.apply(size)
-        } else if bytes.starts(with: [255, 216]) {
-            upright = jpegHeader()?.orientation.apply(size)
-        } else if bytes.count >= 12, bytes.starts(with: "RIFF".utf8), bytes[8..<12].elementsEqual("WEBP".utf8) {
-            upright = webPOrientation()?.apply(size)
-        } else if AvifLimits.ftypBrand(bytes) == .still {
-            upright = AvifLimits.orientation(bytes)?.uprightSize(size)
-        } else if gif || bytes.starts(with: "BM".utf8) || ImageHeaderValidator.isICO(bytes) ||
-                    bytes.starts(with: OpenEXR.signature) {
-            upright = size
-        } else {
-            upright = nil
+        switch format {
+        case .png: upright = pngOrientation()?.apply(size)
+        case .jpeg: upright = jpegHeader()?.orientation.apply(size)
+        case .webp: upright = webPOrientation()?.apply(size)
+        case .avif:
+            upright = AvifLimits.ftypBrand(bytes) == .still ? AvifLimits.orientation(bytes)?.uprightSize(size) : nil
+        case .gif, .bmp, .ico, .exr: upright = size
+        case .jxl, .ktx2: upright = nil
         }
-        return .init(encodedSize: size, uprightSize: upright)
+        return (RasterInfo(encodedSize: size, uprightSize: upright), format)
     }
 
     var exifOrientation: UInt8 {

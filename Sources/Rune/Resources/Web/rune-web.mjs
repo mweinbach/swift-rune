@@ -38,6 +38,7 @@ import { createRuneMathLoader } from './rune-web-math.mjs';
 import { createRuneWasmWorkers } from './rune-web-wasm-worker.mjs';
 import { createRuneVideoHost } from './rune-web-video.mjs';
 import { createRuneRecorderHost } from './rune-web-recorder.mjs';
+import { disposeRuneSpeech } from './rune-web-speech.mjs';
 import { createRuneSurfaceHost } from './rune-web-surfaces.mjs';
 import { createRuneImageDecoder } from './rune-web-images.mjs';
 import { formatFsaTypes, formatPickerAccept, pickerAriaLabel, pickerRequests } from './rune-web-file-picker.mjs';
@@ -975,6 +976,7 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
         if (islands && !shared) Object.assign(islands.services, {canvas, lotties, math, wasmWorkers, images, fileTransport, video, recorder, externalSurfaces});
     } catch (error) {
         if (!shared) externalSurfaces?.dispose();
+        if (!shared) disposeRuneSpeech(wasm.memory);
         if (!shared) recorder?.dispose();
         if (!shared) video?.dispose();
         wasm.rune_web_dispose?.();
@@ -1001,6 +1003,7 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
     let cpu = backend === 'cpu' ? canvas.getContext('2d', { alpha: transparent }) : null;
     if (backend === 'cpu' && !cpu) {
         if (!shared) externalSurfaces?.dispose();
+        if (!shared) disposeRuneSpeech(wasm.memory);
         if (!shared) recorder?.dispose();
         if (!shared) video?.dispose();
         layout.dispose();
@@ -2127,6 +2130,7 @@ function mountRuneCanvas(canvas, instance, { backend, shaderDirectory, resizeTo,
         if (!shared) {
             images?.dispose();
             externalSurfaces?.dispose();
+            disposeRuneSpeech(wasm.memory);
             recorder?.dispose();
             video?.dispose();
             lotties?.dispose();

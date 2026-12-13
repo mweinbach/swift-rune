@@ -25,7 +25,7 @@ private func rawFrame(_ bytes: [UInt8]) -> [UInt8] {
 
 @Suite("KTX2 image admission and block residency")
 struct KTX2ImageTests {
-    private func fixture(
+    func fixture(
         width: Int = 4, height: Int = 4, count: Int = 1, vk: UInt32 = 158,
         zstd: Bool = false, primaries: UInt8 = 1, transfer: UInt8 = 2,
         premultiplied: Bool = false, orientation: String? = "rd"
@@ -95,6 +95,7 @@ struct KTX2ImageTests {
         #expect(upper.size?.width == 128 && upper.size?.height == 72 && upper.mipCount == 8)
         #expect(only.mipCount == 1 && only.decodedBytes == 64 * 36)
         #expect(try probeRaster(bytes.prefix(80)).encodedSize == [512, 288])
+        #expect(try probeRasterWithFormat(bytes.prefix(80)).format == .ktx2)
         let missing = cache.load(shortened)
         #expect(throws: ImageLoadError.self) { try missing.wait().get() }
         let tight = ImageLimits.new().withMaxSourceSide(512).withMaxSide(64).withMaxAlloc(3_216)
@@ -154,7 +155,7 @@ struct KTX2ImageTests {
     }
 
     #if !os(WASI)
-    @Test func scaledFileIdentityUsesTheSelectedMipEvenBeforeTheWorkerCompletes() throws {
+    @Test func scaledFileIdentityUsesTheSelectedMipAfterWorkerAdmission() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
         try fixture(width: 512, height: 341, count: 10, zstd: true).bytes.write(to: url)
@@ -164,17 +165,28 @@ struct KTX2ImageTests {
             cache.fileScaledWithLimits(url, sizePt: px * 0.5, scale: 2, limits: limits)
         }
 
-        // Do not wait between requests. The shared key must precede the first decode.
+        // Width-specific handles can be returned before the worker has
+        // inspected the header. Their selected levels then share one body.
+        #if DEBUG
+        let bodies = ktx2BodyDecodes(forPath: url.path)
+        defer { ImageDecodeCounters.shared.stopWatching(url.path) }
+        takeFSOpsOnCurrentThread()
+        #endif
         let held = (0..<20).map { step in request(400 + Float(step) * (112 / 19)) }
-        let first = try #require(held.first)
+        #if DEBUG
+        #expect(takeFSOpsOnCurrentThread() == 0)
+        #endif
         for hit in held {
-            #expect(hit === first)
-            #expect(hit.id == first.id)
-            #expect(hit.pixels.id == first.pixels.id)
+            _ = try hit.wait(timeout: 10).get()
+            #expect(hit.isReady)
+            #expect(hit.size?.width == 512 && hit.size?.height == 341)
         }
-        _ = try first.wait(timeout: 10).get()
-        #expect(first.size?.width == 512 && first.size?.height == 341)
-        #expect(cache.liveEntryCount == 1)
+        let first = request(512)
+        #expect(held.contains(where: { $0 === first }))
+        #expect(request(411) === first)
+        #if DEBUG
+        #expect(ktx2BodyDecodes(forPath: url.path) == bodies + 1)
+        #endif
         do {
             let level = request(256)
             _ = try level.wait(timeout: 10).get()

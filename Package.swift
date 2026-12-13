@@ -44,6 +44,7 @@ let package = Package(
         .library(name: "Rune", targets: ["Rune"]),
         .library(name: "RuneKit", targets: ["RuneKit"]),
         .library(name: "RuneNotify", targets: ["RuneNotify"]),
+        .library(name: "RuneSpeech", targets: ["RuneSpeech"]),
         .library(name: "RuneMac", targets: ["RuneMac"]),
         .library(name: "RunePerf", targets: ["RunePerf"]),
         .library(name: "RunePerfMonitor", targets: ["RunePerfMonitor"]),
@@ -212,6 +213,7 @@ let package = Package(
         .default(enabledTraits: ["DesktopMedia"]),
         .trait(name: "BaselineTaffy", description: "Use the reference TaffyTree backend for layout comparisons."),
         .trait(name: "DesktopMedia", description: "Play desktop audio and video and record microphone audio on Linux and Windows."),
+        .trait(name: "Speech", description: "Expose the RuneSpeech text-to-speech queue from Rune."),
         .trait(name: "OggAudio", description: "Decode Ogg Opus, Vorbis and Matroska audio on macOS with FFmpeg."),
         .trait(name: "HeifImages", description: "Decode HEIF and HEIC still images with libheif when available."),
         .trait(name: "RunePsychoScriptRuntimeOnly",
@@ -474,6 +476,7 @@ let package = Package(
                 .target(name: "RuneStaging", condition: .when(platforms: [.macOS, .iOS, .tvOS, .visionOS])),
                 "RuneMotion",
                 "CRuneVoice",
+                .target(name: "RuneSpeech", condition: .when(traits: ["Speech"])),
                 .target(name: "CRuneForeignAudio", condition: .when(platforms: [.macOS], traits: ["OggAudio"])),
                 "RunePreview",
                 "RunePerf",
@@ -527,6 +530,16 @@ let package = Package(
                 .copy("Resources/Math"),
             ]
         ),
+        .target(name: "CRuneBrowserSpeech"),
+        .target(name: "CRuneWindowsSpeech", cxxSettings: windowsCxxSettings, linkerSettings: [
+            .linkedLibrary("ole32", .when(platforms: [.windows])),
+            .linkedLibrary("sapi", .when(platforms: [.windows])),
+            .linkedLibrary("user32", .when(platforms: [.windows])),
+        ]),
+        .target(name: "RuneSpeech", dependencies: [
+            .target(name: "CRuneWindowsSpeech", condition: .when(platforms: [.windows])),
+            .target(name: "CRuneBrowserSpeech", condition: .when(platforms: [.wasi])),
+        ]),
         .target(name: "CRuneNotify", dependencies: [
             .target(name: "CGtk3", condition: .when(platforms: [.linux])),
         ], cxxSettings: windowsCxxSettings, linkerSettings: [
@@ -1370,6 +1383,7 @@ let package = Package(
             dependencies: ["LargeViewFixtures", "RuneKit", "Rune", "RuneI18n", "RuneRef", "RuneHighlights", "RuneMermaid", "RunePerf"],
             path: "Tests/RuneKitTests"
         ),
+        .testTarget(name: "RuneSpeechTests", dependencies: ["RuneSpeech"]),
         .testTarget(
             name: "RuneNotifyTests",
             dependencies: ["RuneNotify", "CRuneNotify"],

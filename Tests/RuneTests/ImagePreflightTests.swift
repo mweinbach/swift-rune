@@ -149,6 +149,8 @@ struct AVIFSequencePreflightTests {
         ]
         for bytes in accepted {
             #expect(try ImageHeaderValidator.probeDimensions(bytes, limits: limits) == (64, 32))
+            let probe = try probeRasterWithFormat(bytes, limits: limits)
+            #expect(probe.format == .avif && probe.info.uprightSize == nil)
         }
         let oversized = track(sampleWidth: 65)
         let refused = [

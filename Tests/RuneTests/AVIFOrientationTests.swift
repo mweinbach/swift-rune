@@ -117,6 +117,7 @@ struct AVIFOrientationTests {
         for angle: UInt8 in 0...3 {
             let data = try fixture([("irot", angle), ("imir", 0)])
             let info = try probeRaster(data)
+            #expect(try probeRasterWithFormat(data).format == .avif)
             #expect(info.encodedSize == [4, 2])
             #expect(info.uprightSize == (angle % 2 == 1 ? [2, 4] : [4, 2]))
         }

@@ -52,17 +52,18 @@ public final class MetalBlitCommands {
 
     private final class References: @unchecked Sendable {
         var textures: [ObjectIdentifier: MetalTextureResource] = [:]
+        let encodedUses = MetalSubmissionKeep()
         var buffers: [MetalBufferStore.Snapshot] = []
 
         func retain(_ texture: MetalTextureResource) {
             let key = ObjectIdentifier(texture)
             guard textures[key] == nil else { return }
-            texture.uses?.increment()
+            if let uses = texture.uses { encodedUses.use(uses) }
             textures[key] = texture
         }
 
         func release() {
-            for texture in textures.values { texture.uses?.decrement() }
+            encodedUses.clearForReuse()
             textures = [:]
             buffers = []
         }
@@ -108,6 +109,7 @@ public final class MetalBlitCommands {
         endBlit()
         active = false
         if !references.buffers.isEmpty || !references.textures.isEmpty {
+            textureActions.encodedUses.append(contentsOf: references.encodedUses)
             commands.addCompletedHandler { [references] _ in references.release() }
         }
     }

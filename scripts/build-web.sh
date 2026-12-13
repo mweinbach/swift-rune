@@ -159,6 +159,8 @@ fi
 flags+=(-Xlinker --export-if-defined=rune_demo_frame)
 # Click and permission callbacks exist only in applications linking RuneNotify.
 flags+=(-Xlinker --export-if-defined=rune_notify_web_event)
+# The Web Speech callback is absent unless the app links RuneSpeech.
+flags+=(-Xlinker --export-if-defined=rune_web_speech_event)
 # These endpoints exist only in applications that link RuneKit.
 for symbol in rune_web_mermaid_ready rune_web_mermaid_reply rune_web_mermaid_measure rune_web_highlights_ready rune_web_highlights_reply rune_web_math_enable rune_web_math_next rune_web_math_event rune_web_math_dispose; do
     flags+=(-Xlinker "--export-if-defined=$symbol")

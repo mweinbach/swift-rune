@@ -77,6 +77,7 @@ private extension GpuPassContext {
 /// trackers and imported backing allocations can outlive the source views.
 private final class MetalPassAttachments: @unchecked Sendable {
     private var owners: [ObjectIdentifier: MetalTextureResource] = [:]
+    private let encodedUses = MetalSubmissionKeep()
     private var writes: [(LazyTextureInit.Tracker, LazyTextureInit.Subresource, Bool)] = []
     private var sharedWrites: [(MetalTextureResource, LazyTextureInit.Subresource, Bool)] = []
 
@@ -88,7 +89,7 @@ private final class MetalPassAttachments: @unchecked Sendable {
                 throw GpuValidationError("Invalid or duplicated tracked render attachment")
             }
             owners[key] = texture
-            texture.uses?.increment()
+            if let uses = texture.uses { encodedUses.use(uses) }
         }
 
         var used = Set<ObjectIdentifier>()
@@ -136,6 +137,7 @@ private final class MetalPassAttachments: @unchecked Sendable {
     }
 
     func encoded(on commands: MTLCommandBuffer, actions: MetalSharedActions) {
+        actions.encodedUses.append(contentsOf: encodedUses)
         for (resource, cell, stored) in sharedWrites {
             if stored {
                 actions.initialize(resource, .single(mip: cell.mip, layer: cell.layer))
@@ -155,7 +157,7 @@ private final class MetalPassAttachments: @unchecked Sendable {
     }
 
     private func release() {
-        for owner in owners.values { owner.uses?.decrement() }
+        encodedUses.clearForReuse()
         owners.removeAll()
     }
 

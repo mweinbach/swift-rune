@@ -64,6 +64,11 @@ public final class GpuResidentSlot: @unchecked Sendable {
         }
     }
 
+    func liveTails() -> [PublishedTail] {
+        let registry = lock.withLock { tailRegistry }
+        return registry?.snapshot() ?? []
+    }
+
     func liveTail(device: UInt64?, generation: UInt64, level: Int? = nil) -> PublishedTail? {
         lock.withLock { tailRegistry }?.get(device, generation: generation, level: level)
     }
@@ -365,10 +370,93 @@ final class ImageUploaders: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [Weak] = []
 
+    // Hold weak tickets only. The registry must never keep an image or a
+    // renderer alive while waiting for the first usable device.
+    private var pending: [ObjectIdentifier: PendingTail] = [:]
+    private var registration: UInt64 = 0
+
+    private struct PendingTail: Sendable {
+        weak var pixels: Pixels?
+    }
+
+    private func park(_ target: PendingTail, since token: UInt64) {
+        guard let pixels = target.pixels else { return }
+        let identity = ObjectIdentifier(pixels)
+        let state = pixels.imageState
+        let changed = lock.withLock {
+            if registration != token { return true }
+            if pending.count > 64 && pending.count.isMultiple(of: 64) {
+                pending = pending.filter { $0.value.pixels != nil }
+            }
+            pending[identity] = target
+            return false
+        }
+        // A CPU waiter may immediately drop its last handle and trim the
+        // image atlas. Release this temporary upgrade before waking it.
+        _ = consume pixels
+        // A registration may have raced a failed publish. Retry it once
+        // on that transition, never in a spin loop on a rejecting device.
+        if changed { schedule(target) }
+        else {
+            state?.didParkTail()
+            if !ImageResidency.gpuBudgetActive() { retryPending() }
+        }
+    }
+
+    func retryPending() {
+        let batch = lock.withLock {
+            let batch = pending
+            pending = [:]
+            return batch
+        }
+        for target in batch.values { schedule(target) }
+    }
+
+    func schedule(_ pixels: Pixels) { schedule(PendingTail(pixels: pixels)) }
+
+    private func schedule(_ target: PendingTail) {
+        #if !os(WASI)
+        guard target.pixels != nil else { return }
+        let epoch = lock.withLock { registration }
+        if !ImageResidency.gpuBudgetActive() {
+            publish(target, forceCPU: true)
+        } else if live(device: nil).isEmpty {
+            park(target, since: epoch)
+        } else {
+            #if DEBUG
+            let context = ImageResidency.testCoordinator
+            #endif
+            let run: @Sendable (Bool) -> Void = { [self] forceCPU in
+                #if DEBUG
+                ImageResidency.$testCoordinator.withValue(context) { publish(target, forceCPU: forceCPU) }
+                #else
+                publish(target, forceCPU: forceCPU)
+                #endif
+            }
+            ImageDecoderPool.shared.enqueue({ run(false) }, unavailable: { run(true) })
+        }
+        #endif
+    }
+
+    func publishOnWorker(_ pixels: consuming Pixels) {
+        publish(PendingTail(pixels: consume pixels), forceCPU: false)
+    }
+
+    private func publish(_ target: PendingTail, forceCPU: Bool) {
+        let epoch = lock.withLock { registration }
+        guard let pixels = target.pixels, let state = pixels.imageState else { return }
+        if !state.publishPendingTail(into: consume pixels, forceCPU: forceCPU) {
+            park(target, since: epoch)
+        }
+    }
+
     func replace(device: UInt64, with uploader: (any GpuImageUploader)?) {
         lock.withLock {
             entries.removeAll { $0.key == device || $0.uploader == nil }
-            if let uploader { entries.append(Weak(key: device, uploader: uploader)) }
+            if let uploader {
+                registration &+= 1
+                entries.append(Weak(key: device, uploader: uploader))
+            }
         }
     }
 
@@ -382,7 +470,9 @@ final class ImageUploaders: @unchecked Sendable {
 }
 
 public func registerGpuUploader(_ uploader: any GpuImageUploader) {
-    ImageUploaders.shared.replace(device: uploader.deviceKey, with: uploader)
+    let registry = ImageUploaders.shared
+    registry.replace(device: uploader.deviceKey, with: uploader)
+    registry.retryPending()
 }
 
 public func unregisterGpuUploader(_ deviceKey: UInt64) {
@@ -413,7 +503,10 @@ struct BudgetDecodePlan {
         let payload = GpuUploadPayload(state: state, pixels: pixels, generation: pixels.generation,
                                        decoded: decoded, gpuOnly: gpuOnly, wakeCache: false)
         var any = false
-        for uploader in uploaders where uploader.publishTailSync(payload) { any = true }
+        if ImageResidency.firstTailLevel(baseSize: size, mipCount: decoded.mipCount) != nil {
+            for uploader in uploaders where uploader.publishTailSync(payload) { any = true }
+            guard any else { return nil }
+        }
         published = any
         request = payload.forHead(wakeCache: !any)
     }

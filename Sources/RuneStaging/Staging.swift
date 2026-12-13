@@ -441,6 +441,15 @@ public final class Staging: @unchecked Sendable {
         return _lost
     }
 
+    /// Includes shared texture writes issued directly by an atlas owner.
+    public func recordDirectWrite(_ bytes: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        _stats.direct &+= 1
+        _stats.writes &+= 1
+        _stats.bytes &+= bytes
+    }
+
     /// Snapshot of staging statistics.
     public var stats: StagingStats {
         lock.lock()
@@ -489,11 +498,7 @@ public final class Staging: @unchecked Sendable {
     public func writeBuffer(_ buffer: any StagingBufferHandle, offset: Int, data: UnsafeRawBufferPointer) {
         guard !data.isEmpty else { return }
         if let direct = customDirect ?? globalDirectRegistry.get(), direct(buffer, offset, data) {
-            lock.lock()
-            _stats.direct += 1
-            _stats.writes += 1
-            _stats.bytes += UInt64(data.count)
-            lock.unlock()
+            recordDirectWrite(UInt64(data.count))
             return
         }
         lock.lock()
@@ -597,11 +602,7 @@ public final class Staging: @unchecked Sendable {
                     wrote = false
                 }
                 if wrote {
-                    lock.lock()
-                    _stats.direct += 1
-                    _stats.writes += 1
-                    _stats.bytes += UInt64(byteLen)
-                    lock.unlock()
+                    recordDirectWrite(UInt64(byteLen))
                     return
                 }
             }

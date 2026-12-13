@@ -159,7 +159,10 @@ public extension ImageResidency {
     static func gpuBudgetActive() -> Bool { shared.active }
     static func gpuBudget() -> GpuBudget? { shared.gpuBudget }
     static func gpuStats() -> GpuStats { shared.stats }
-    static func setGpuBudget(_ budget: GpuBudget?) { shared.setBudget(budget) }
+    static func setGpuBudget(_ budget: GpuBudget?) {
+        shared.setBudget(budget)
+        if budget == nil { ImageUploaders.shared.retryPending() }
+    }
 
     @discardableResult
     static func registerHead(_ registration: HeadRegistration) -> UInt64 {

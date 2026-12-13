@@ -27,12 +27,15 @@ enum KTX2Codec {
         }
     }
 
-    typealias Registrar = @Sendable (FileHeader, Int) -> Void
-
-    static func headerHint(_ prefix: Data) -> FileHeader? {
-        guard prefix.count == headerSize, let parsed = try? Header(Array(prefix)) else { return nil }
-        return parsed.hint
+    /// A second width may discover a level already claimed by another decoder.
+    /// Transfer it to the canonical decode before reading the index or any body.
+    struct Follow: Error {
+        let canonical: CachedImage
+        let follower: CachedImage
     }
+
+    enum Stage { case header, success }
+    typealias Registrar = @Sendable (FileHeader, Int, Stage) -> Follow?
 
     private struct Header {
         var hint: FileHeader { FileHeader(width: width, height: height, levels: levels) }
@@ -215,6 +218,10 @@ enum KTX2Codec {
         guard alive() else { throw ImageError("image decode cancelled") }
         let header = try Header(read(0, headerSize, "header"))
         let selected = try header.selectedLevels(maxPx: maxPx, limits: limits)
+        if let follow = register?(header.hint, selected.lowerBound, .header) { throw follow }
+        #if DEBUG && !os(WASI)
+        if maxFileBytes != nil { ImageDecodeCounters.shared.decodingBody(id) }
+        #endif
         let index = try read(UInt64(headerSize), header.levels * 24, "level index")
         let dfd = header.dfd.count == 0 ? [] : try read(header.dfd.offset, header.dfd.count, "DFD")
         let color = try color(dfd, defaultSRGB: header.srgb)
@@ -258,7 +265,7 @@ enum KTX2Codec {
         let blocks = Blocks(format: header.format, size: header.size(selected.lowerBound), levels: levels,
                             gamut: color.gamut, srgb: color.srgb, premultiplied: color.premultiplied)
         let decoded = try DecodedImage(id: id, blocks: blocks, limits: limits)
-        register?(header.hint, selected.lowerBound)
+        _ = register?(header.hint, selected.lowerBound, .success)
         return decoded
     }
 }

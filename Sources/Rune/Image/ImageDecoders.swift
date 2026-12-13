@@ -171,9 +171,9 @@ final class ImageDecoderPool: @unchecked Sendable {
             self.pixels = pixels
         }
         var isWanted: Bool {
+            if let reload { return reload.isReloading && reload.hasClient }
             guard pixels != nil, let state else { return false }
-            if let reload { return state.gpuOnly === reload && reload.isReloading }
-            return !state.isReady
+            return !state.isDecoded
         }
 
         func onAbandon(_ cancel: @escaping @Sendable () -> Void) {

@@ -81,26 +81,14 @@ public final class MetalUploadQueue {
     }
 
     private final class Lifetime: @unchecked Sendable {
-        private(set) var counters: [ObjectIdentifier: MetalResourceUseCounter] = [:]
+        let encodedUses = MetalSubmissionKeep()
         var buffers: [MetalBufferStore.Snapshot] = []
         var textures: [MetalTextureBinding] = []
 
         func retain(_ view: MetalTextureBinding) {
             textures.append(view)
-            guard let uses = view.uses else { return }
-            let key = ObjectIdentifier(uses)
-            if counters[key] == nil {
-                counters[key] = uses
-                uses.increment()
-            }
+            if let uses = view.uses { encodedUses.use(uses) }
         }
-
-        func releaseUses() {
-            for counter in counters.values { counter.decrement() }
-            counters = [:]
-        }
-
-        deinit { releaseUses() }
     }
 
     private final class Pending {
@@ -148,6 +136,7 @@ public final class MetalUploadQueue {
         self.queue = queue
         self.errorScopes = scopes
         self.clear = MetalTextureClearEncoder(device: queue.device)
+        MetalSharedQueues.shared.register(retirement, device: queue.device)
     }
 
     /// Scope a single allocation, recording or submission. Unscoped calls
@@ -369,12 +358,12 @@ public final class MetalUploadQueue {
 
     private func commit(
         _ buffer: MTLCommandBuffer, keeping lifetime: Lifetime? = nil,
-        surfaceID: UInt64? = nil, externalWait: Bool = false, uses recordingUses: [MetalResourceUseCounter] = []
+        surfaceID: UInt64? = nil, externalWait: Bool = false, uses: [MetalResourceUseCounter] = [],
+        encoded: MetalSubmissionKeep? = nil
     ) {
-        let uses = lifetime.map { Array($0.counters.values) } ?? recordingUses
         let serial = retirement.recordSubmission(keep: uses, retaining: lifetime,
-                                                 surfaceID: surfaceID, externalWait: externalWait)
-        lifetime?.releaseUses()
+                                                 surfaceID: surfaceID, externalWait: externalWait,
+                                                 encoded: encoded ?? lifetime?.encodedUses)
         buffer.addCompletedHandler { [retirement] completed in
             let reason = completed.status == .error
                 ? completed.error?.localizedDescription ?? "Metal command buffer failed"
@@ -441,7 +430,7 @@ public final class MetalUploadQueue {
             let uses = try prepareShared(item.textureActions)
             item.markSubmitted()
             commit(item.commandBuffer, surfaceID: item === recordings.last ? surfaceID : nil,
-                   externalWait: item.hasExternalWait, uses: uses)
+                   externalWait: item.hasExternalWait, uses: uses, encoded: item.textureActions.encodedUses)
         }
         let serial = lastSerial
         _ = retirement.retire()

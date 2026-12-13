@@ -206,6 +206,11 @@ public enum GpuStagingMath {
 public final class MetalResourceUseCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count: Int = 0
+    private var submissions: [SharedTextureFence.Slot] = []
+    // Manual holds are also used by imported resources without an encoder.
+    // Allocate their completion cell only if a fence is actually requested.
+    private var manual = 0
+    private var manualFence: SharedTextureFence.Slot?
 
     public init() {}
 
@@ -214,11 +219,60 @@ public final class MetalResourceUseCounter: @unchecked Sendable {
     }
 
     public func increment() {
-        lock.withLock { count += 1 }
+        lock.withLock { count += 1; manual += 1 }
     }
 
     public func decrement() {
-        lock.withLock { count = max(0, count - 1) }
+        lock.withLock {
+            guard manual > 0 else { return }
+            manual -= 1
+            count -= 1
+            if manual == 0 {
+                manualFence?.finish()
+                manualFence = nil
+            }
+        }
+    }
+
+    func beginUse(_ slot: SharedTextureFence.Slot) {
+        lock.withLock {
+            count += 1
+            if !submissions.contains(slot) { submissions.append(slot) }
+        }
+    }
+
+    func endUse() {
+        lock.withLock {
+            count -= 1
+            submissions.removeAll { $0.serial == .max }
+        }
+    }
+
+    /// For an imported or multi-queue texture no single serial is authoritative.
+    /// In that case carry the individual slots through command completion.
+    func captureFence(completionOnly: Bool = false) -> SharedTextureFence {
+        lock.withLock {
+            if count == 0 { return .idle }
+            var pending: [SharedTextureFence.Slot] = []
+            var last: UInt64 = 0
+            for slot in submissions {
+                let serial = slot.serial
+                if serial == .max { continue }
+                if serial == 0 || completionOnly { pending.append(slot) }
+                else { last = max(last, serial) }
+            }
+            if manual != 0 {
+                let slot = manualFence ?? SharedTextureFence.Slot()
+                manualFence = slot
+                pending.append(slot)
+            }
+            if !pending.isEmpty { return .pendingEncode(baseSerial: last, slots: pending) }
+            return last == 0 ? .idle : .submission(last)
+        }
+    }
+
+    func isFenceComplete(signaled: UInt64, fence: inout SharedTextureFence) -> Bool {
+        fence.advance(signaled: signaled, idle: activeCount == 0)
     }
 
     /// True when no recorded or in-flight command buffer holds this resource; calls `reap()`
@@ -236,6 +290,7 @@ public final class MetalResourceUseCounter: @unchecked Sendable {
 final class MetalSubmissionKeep {
     private var objects: [AnyObject] = []
     private var counters: [MetalResourceUseCounter] = []
+    private var submissions: [SharedTextureFence.Slot] = []
     private var smallObjectRuns: UInt8 = 0
     private var smallCounterRuns: UInt8 = 0
 
@@ -255,13 +310,16 @@ final class MetalSubmissionKeep {
         precondition(source !== self)
         objects.append(contentsOf: source.objects)
         counters.append(contentsOf: source.counters)
+        submissions.append(contentsOf: source.submissions)
+        source.submissions.removeAll(keepingCapacity: true)
         source.objects.removeAll(keepingCapacity: true)
         source.counters.removeAll(keepingCapacity: true)
     }
 
     func use(_ counter: MetalResourceUseCounter) {
         guard !counters.suffix(8).contains(where: { $0 === counter }) else { return }
-        counter.increment()
+        if submissions.isEmpty { submissions.append(.init()) }
+        counter.beginUse(submissions[0])
         counters.append(counter)
     }
 
@@ -285,13 +343,23 @@ final class MetalSubmissionKeep {
         entries.removeAll(keepingCapacity: true)
     }
 
+    func stampSubmit(_ serial: UInt64) {
+        for slot in submissions { slot.stamp(serial) }
+    }
+
+    private func releaseUses() {
+        for slot in submissions { slot.finish() }
+        submissions.removeAll(keepingCapacity: true)
+        for counter in counters { counter.endUse() }
+    }
+
     func clearForReuse() {
-        for counter in counters { counter.decrement() }
+        releaseUses()
         Self.clear(&counters, smallRuns: &smallCounterRuns)
         Self.clear(&objects, smallRuns: &smallObjectRuns)
     }
 
-    deinit { for counter in counters { counter.decrement() } }
+    deinit { releaseUses() }
 }
 
 public final class MetalCommandRetirementQueue: @unchecked Sendable {
@@ -363,11 +431,12 @@ public final class MetalCommandRetirementQueue: @unchecked Sendable {
     /// dispatches callbacks once the complete batch has reached the queue.
     func recordSubmission(
         keep resources: [MetalResourceUseCounter] = [], retaining object: AnyObject? = nil,
-        surfaceID: UInt64? = nil, externalWait: Bool = false
+        surfaceID: UInt64? = nil, externalWait: Bool = false, encoded: MetalSubmissionKeep? = nil
     ) -> UInt64 {
         var keep: MetalSubmissionKeep?
-        if !resources.isEmpty || object != nil {
+        if !resources.isEmpty || object != nil || encoded != nil {
             let list = lock.withLock { spareKeeps.popLast() } ?? MetalSubmissionKeep()
+            if let encoded { list.append(contentsOf: encoded) }
             for counter in resources { list.use(counter) }
             if let object { list.append(object) }
             keep = list
@@ -375,6 +444,7 @@ public final class MetalCommandRetirementQueue: @unchecked Sendable {
         return lock.withLock {
             let serial = nextSerial
             nextSerial &+= 1
+            keep?.stampSubmit(serial)
             pending.append(PendingSubmission(serial: serial, completed: false, keep: keep, externalWait: externalWait))
             if let surfaceID, failure == nil { frames.append(Frame(surfaceID: surfaceID, serial: serial)) }
             return serial
@@ -596,6 +666,7 @@ public final class MetalCommandRetirementQueue: @unchecked Sendable {
             return submitted >= active ? last : nil
         }
         guard let target else { return false }
+        if target != 0 { noteSharedTextureWait() }
         _ = waiter.wait(for: target, timeout: nil, reap: { self.reap() })
         return uses.activeCount == 0
     }

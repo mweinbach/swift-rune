@@ -48,6 +48,8 @@ final class GpuOnlyImage: @unchecked Sendable {
     private let wake: @Sendable () -> Void
     private weak var state: CachedImageState?
     private weak var pixels: Pixels?
+    private struct Follower { weak var pixels: Pixels? }
+    private var followers: [Follower] = []
     private var reloading = false
     private var cancel: (@Sendable () -> Void)?
 
@@ -75,15 +77,46 @@ final class GpuOnlyImage: @unchecked Sendable {
         if !needed { body() }
     }
 
-    func releaseCPU(_ uploaded: DecodedImage) {
-        pixels?.releaseCPU(uploaded, owner: self)
-        lock.withLock {
-            if current?.primaryMips === uploaded.primaryMips { current = nil }
+    func attachFollower(_ target: Pixels) {
+        let (size, image) = lock.withLock {
+            followers.removeAll { $0.pixels == nil }
+            if !followers.contains(where: { $0.pixels === target }) {
+                followers.append(Follower(pixels: target))
+            }
+            return (metadata.size, current)
+        }
+        // A Pixels read can consult the metadata lock. Never take those two
+        // locks in the opposite order, even for a newly attached follower.
+        target.storeGPUOnlyFollower(self, size: size, image: image)
+        var previous = image
+        while true {
+            let now = snapshot
+            if previous?.primaryMips === now?.primaryMips { return }
+            if let now { _ = target.restoreCPU(now, owner: self) }
+            else if let previous { target.releaseCPU(previous, owner: self) }
+            previous = now
         }
     }
 
+    private func clientsLocked() -> [Pixels] {
+        followers.removeAll { $0.pixels == nil }
+        var targets = followers.compactMap(\.pixels)
+        if let pixels { targets.append(pixels) }
+        return targets
+    }
+
+    func releaseCPU(_ uploaded: DecodedImage) {
+        let targets = lock.withLock {
+            if current?.primaryMips === uploaded.primaryMips { current = nil }
+            return clientsLocked()
+        }
+        for target in targets { target.releaseCPU(uploaded, owner: self) }
+    }
+
     func requestReload() {
-        guard let state, let pixels else { return }
+        let targets = lock.withLock { clientsLocked() }
+        guard let pixels = targets.first(where: { $0.imageState?.gpuOnly === self }),
+              let state = pixels.imageState else { return }
         let start = lock.withLock {
             guard current == nil && !reloading else { return false }
             reloading = true
@@ -93,27 +126,36 @@ final class GpuOnlyImage: @unchecked Sendable {
         ImageDecoderPool.shared.submit(.init(reload: self, state: state, pixels: pixels, input: source, wake: wake))
     }
 
+    var hasClient: Bool {
+        let targets = lock.withLock { clientsLocked() }
+        return targets.contains { $0.imageState?.gpuOnly === self }
+    }
+
     @discardableResult
     func finishReload(_ result: Result<DecodedImage, DecodeFailure>) -> Bool {
-        guard case .success(let decoded) = result, !decoded.isAnimated, decoded.mipCount > 0,
-              let state, state.gpuOnly === self, let pixels else {
+        guard case .success(let decoded) = result, !decoded.isAnimated, decoded.mipCount > 0 else {
             lock.withLock { reloading = false; cancel = nil }
             return false
         }
-        lock.withLock {
+        let targets = lock.withLock {
             reloading = false
             cancel = nil
             current = decoded
             metadata = GpuOnlyMeta(decoded)
+            return clientsLocked()
         }
-        guard pixels.restoreCPU(decoded, owner: self) else { return false }
-        pixels.notifyAll()
-        if let target = state.gpu.takePendingReloadDevice() {
-            state.dispatchGpuUpload(pixels: pixels, targetDevice: target)
-        } else if state.gpu.warmRequested && !state.gpu.isResident {
-            state.dispatchGpuUpload(pixels: pixels, targetDevice: nil)
+        // Restore all views before any inline upload can release their shared bytes.
+        let restored = targets.filter { $0.restoreCPU(decoded, owner: self) }
+        for target in restored {
+            guard let state = target.imageState, state.gpuOnly === self else { continue }
+            target.notifyAll()
+            if let device = state.gpu.takePendingReloadDevice() {
+                state.dispatchGpuUpload(pixels: target, targetDevice: device)
+            } else if state.gpu.warmRequested && !state.gpu.isResident {
+                state.dispatchGpuUpload(pixels: target, targetDevice: nil)
+            }
         }
-        return true
+        return !restored.isEmpty
     }
 }
 

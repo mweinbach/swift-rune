@@ -261,12 +261,12 @@ final class ImagePageUploads {
                    preparePage: { i, size, action, _ in try prepare(i, size, action) }, write: write)
     }
 
-    /// A retained texture may still have in-flight readers. Pass its dirty
-    /// bit with the visit, avoiding a snapshot of the entire atlas.
+    /// Lend the atlas to the preparation callback before draining this page.
+    /// A busy shared texture can inspect pending writes without consuming them.
     func upload(
         _ images: inout ImageAtlas, limit: Int, retainingCPU: Bool,
         native: ImageTextureBindings? = nil, resize: (Int) throws -> Void,
-        preparePage: (Int, Size?, Preparation, Bool) throws -> Bool,
+        preparePage: (Int, Size?, Preparation, ImageAtlas) throws -> Bool,
         write: (Int, SIMD4<Int>, [UInt8]) throws -> Void
     ) throws -> UploadedImages {
         guard !binding else { throw ImageUploadError.activeDraw }
@@ -340,7 +340,7 @@ final class ImagePageUploads {
                       let h = Int(exactly: images.pages[index].height),
                       w > 0, h > 0, w <= limit, h <= limit else {
                     if index >= oldCount || !sameSource || pages[index] != nil {
-                        _ = try preparePage(index, nil, .discard, false)
+                        _ = try preparePage(index, nil, .discard, images)
                         changedPages.insert(index)
                         pages[index] = nil
                     }
@@ -357,7 +357,7 @@ final class ImagePageUploads {
                     // The view is owned by the immutable chain. Retire any
                     // prior sparse allocation without reading dense pixels.
                     if !sameSource || priorImmutable == nil {
-                        _ = try preparePage(index, nil, .discard, false)
+                        _ = try preparePage(index, nil, .discard, images)
                         changedPages.insert(index)
                     }
                     pages[index] = immutable[index] == nil ? nil : size
@@ -373,9 +373,7 @@ final class ImagePageUploads {
                 } else {
                     action = .replace
                 }
-                let needsWrite = images.pages[index].dirty != nil || images.pages[index].fullUpload ||
-                    !images.pages[index].pending.isEmpty || images.pages[index].resized
-                let preserved = try preparePage(index, size, action, needsWrite)
+                let preserved = try preparePage(index, size, action, images)
                 if !preserved || action != .keep { changedPages.insert(index) }
                 if preserved, case .grow(let rows) = action {
                     copied &+= UInt64(w) * UInt64(rows) * 4
