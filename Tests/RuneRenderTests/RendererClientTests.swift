@@ -263,6 +263,7 @@ extension RendererClientTests {
                             case .one: 1
                             case .dst: d[i]
                             case .dstAlpha: d.w
+                            case .srcAlpha: s.w
                             case .oneMinusSrc: 1 - s[i]
                             case .oneMinusSrcAlpha: 1 - s.w
                             case .oneMinusDstAlpha: 1 - d.w

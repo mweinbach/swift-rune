@@ -1985,6 +1985,7 @@ final class Win32Session<State>: Win32Callback, DesktopWindowSession {
             var candidate = snapshot(frame)
             if let candidate, candidate.unchanged(since: settledFrame), !wake.isPending, !videoNeedsFrame,
                runtime.canReuseWindowFrame(frame, wake: admitted) {
+                candidate.restoreUnchangedUpload(since: settledFrame)
                 attempt?.unchanged(presentsAt: nil)
                 surfaceMeter.setPacing(.idle)
                 return try finishWindowFrame(at: now, settled: true, outcome: .unchanged)

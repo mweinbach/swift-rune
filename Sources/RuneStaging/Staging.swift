@@ -501,18 +501,27 @@ public final class Staging: @unchecked Sendable {
             recordDirectWrite(UInt64(data.count))
             return
         }
-        lock.lock()
-        defer { unlockAfterRetirement() }
         if backend.isQueuePassthrough {
             backend.writeQueueBuffer(buffer, offset: offset, data: data)
             return
         }
+        lock.lock()
+        defer { unlockAfterRetirement() }
         let size = data.count
         let (src, at) = stageLocked(size: size, align: backend.mapAlignment) { dstSpan in
             guard let srcBase = data.baseAddress, let dstBase = dstSpan.baseAddress else { return }
             dstBase.copyMemory(from: srcBase, byteCount: size)
         }
-        pending.append(.write(src: src, offset: at, size: size, destination: .buffer(buffer, offset)))
+        // A Metal handle accounts for its own in-flight uses. Coalesce only
+        // identical handles and never bridge a padding gap or texture write.
+        if case let .write(previous, start, bytes, .buffer(destination, destStart)) = pending.last,
+           previous === src, destination === buffer, start + bytes == at,
+           destStart <= Int.max - bytes, destStart + bytes == offset {
+            pending[pending.count - 1] = .write(src: src, offset: start, size: bytes + size,
+                                               destination: .buffer(buffer, destStart))
+        } else {
+            pending.append(.write(src: src, offset: at, size: size, destination: .buffer(buffer, offset)))
+        }
     }
 
     public func writeBuffer(_ buffer: any StagingBufferHandle, offset: Int, data: [UInt8]) {
@@ -608,8 +617,6 @@ public final class Staging: @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        defer { unlockAfterRetirement() }
         if backend.isQueuePassthrough {
             backend.writeQueueTextureRect(
                 texture,
@@ -622,6 +629,8 @@ public final class Staging: @unchecked Sendable {
             )
             return
         }
+        lock.lock()
+        defer { unlockAfterRetirement() }
         let rowAlign = backend.rowAlignment
         let padded = alignUp(rowBytes, to: rowAlign)
         let (size, overflow) = padded.multipliedReportingOverflow(by: height)
@@ -815,6 +824,12 @@ public final class Staging: @unchecked Sendable {
 
     // MARK: - Internal Locked Operations
 
+    internal func debugPendingCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.count
+    }
+
     internal func debugTextureOffsets() -> [Int] {
         lock.lock()
         defer { lock.unlock() }
@@ -965,6 +980,13 @@ public final class Staging: @unchecked Sendable {
                 } else {
                     _stats.chunks += 1
                     let cap = max(Self.chunkSize, nextPowerOfTwoCount(size))
+                    if cap >= StagingRing.largeChunk {
+                        let hasLarge = active.contains {
+                            let size = $0.buffer.length
+                            return size >= StagingRing.largeChunk && size <= Self.keepChunkMax
+                        } || free.contains { $0.buffer.length >= StagingRing.largeChunk }
+                        StagingRing.consolidate(&free, keepSmallest: !hasLarge, retired: &retired)
+                    }
                     let buf = backend.createStagingChunk(size: cap)
                     chunk = ChunkState(buffer: buf, recyclable: true)
                 }

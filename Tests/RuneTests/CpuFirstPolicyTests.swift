@@ -21,12 +21,14 @@ struct CpuFirstPolicyTests {
         #expect(child.cpuFirst.resolve("auto") == .auto)
     }
 
-    @Test func guaranteedHandoverIncludesSoftwareAdapters() {
+    @Test func preferGpuDefersPooledSoftwareExceptPinned() {
         #expect(CpuFirst.off.resolve("  PrEfer-GPU ") == .gpu)
         #expect(CpuFirst.auto.resolve("GPU") == .gpu)
         #expect(CpuFirst.gpu.resolve("off") == .off)
         #expect(CpuFirst.gpu.mobileAutoPrewarm(hasGPU: false))
-        #expect(!CpuFirst.gpu.opensOnCPU(policy: .automatic, transparent: false, hasGPU: false, poolGPU: .cpu))
+        #expect(CpuFirst.gpu.opensOnCPU(policy: .automatic, transparent: false, hasGPU: false, poolGPU: .cpu))
+        #expect(!CpuFirst.gpu.opensOnCPU(policy: .pinned, transparent: false, hasGPU: false, poolGPU: .cpu))
+        #expect(!CpuFirst.gpu.opensOnCPU(policy: .automatic, transparent: true, hasGPU: false, poolGPU: .cpu))
         #expect(CpuFirst.gpu.macOSOpensOnCPU(policy: .automatic, hasGPU: false, hasMetalDevice: false))
         let start = WebStart.resolve(cpuFirst: .gpu, embedded: false, document: false)
         #expect(start == .cpuFirstGpu && start.isCpuFirst)

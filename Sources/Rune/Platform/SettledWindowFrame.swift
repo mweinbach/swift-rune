@@ -57,6 +57,15 @@ struct PresentedSurfaceRevisions {
 /// this cache never extends the lifetime of a drawable, video buffer or view.
 struct SettledWindowFrame: Equatable {
     private let surface: PresentedSurface
+    private let resumption: UploadResumption?
+    private let generation: UInt64
+    private let paint: UInt64
+
+    /// Call only on the branch that skips presentation after an exact match.
+    func restoreUnchangedUpload(since previous: Self?) {
+        guard let previous, let resumption, previous.resumption === resumption else { return }
+        resumption.record(skipped: generation, submitted: previous.generation, paint: previous.paint)
+    }
     private let width: Int
     private let height: Int
     private let scale: Float
@@ -93,6 +102,9 @@ struct SettledWindowFrame: Equatable {
         guard !composed, frame.elidedLayers.isEmpty, !frame.marks.contains(where: { $0 != 0 }),
               !frame.instances.contains(where: { $0.params.y == KIND_EFFECT }) else { return nil }
         self.surface = surface
+        resumption = frame.instanceStream?.resumption
+        generation = frame.instanceStream?.generation ?? 0
+        paint = frame.instanceStream?.paint ?? 0
         width = frame.width
         height = frame.height
         self.scale = scale
@@ -160,6 +172,11 @@ enum DesktopRestingFrame {
     var comparable: Bool {
         if case .pixels = self { return true }
         return false
+    }
+
+    func restoreUnchangedUpload(since previous: Self?) {
+        guard case let .pixels(now) = self, case let .pixels(last) = previous else { return }
+        now.restoreUnchangedUpload(since: last)
     }
 
     func unchanged(since previous: Self?) -> Bool {

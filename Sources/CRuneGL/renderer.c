@@ -97,7 +97,7 @@ struct RuneGL {
     size_t instance_capacities[instance_ring_slots];
     RuneGLUploadCooldown instance_cooldown[instance_ring_slots];
     RuneGLUploadCooldown fill_cooldown, compact_cooldown;
-    size_t last_instance_bytes, last_fill_bytes;
+    size_t last_instance_bytes;
     unsigned instance_slot;
     int instance_slot_orphaned;
     RuneGLInstanceReceipt receipt;
@@ -133,6 +133,7 @@ struct RuneGL {
         int present_count;
         int32_t present[32];
         const RuneGLDamageRun *runs;
+        const int32_t *run_clips;
         size_t run_count, instance_count;
         int supplied_runs, layer_runs, surface_plan;
         uint64_t backdrop_epoch;
@@ -1019,11 +1020,17 @@ int rune_gl_frame_damage_runs(RuneGL *r, const RuneGLDamageRun *runs, size_t cou
         rect = run.rect;
         end = (size_t)run.first + run.count;
     }
+    r->damage_plan.run_clips = NULL;
     r->damage_plan.runs = runs;
     r->damage_plan.run_count = count;
     r->damage_plan.instance_count = instance_count;
     r->damage_plan.supplied_runs = 1;
     return 1;
+}
+
+void rune_gl_frame_damage_run_clips(RuneGL *r, const int32_t *clips, size_t count) {
+    if (!r || r->drawing || !r->damage_plan.supplied_runs || count != r->damage_plan.run_count) return;
+    r->damage_plan.run_clips = clips;
 }
 
 void rune_gl_end_damage_plan(RuneGL *r, int success) {
@@ -1224,8 +1231,9 @@ static int resize_upload_slots(RuneGL *r, size_t demand, int trimming) {
 
 int rune_gl_trim_upload_buffers(RuneGL *r) {
     if (!r || r->drawing) return 0;
-    size_t target = rune_upload_trim(&r->fill_cooldown, r->glyph_fill_capacity, r->last_fill_bytes, 4096);
-    r->last_fill_bytes = 0;
+    /* Glyph fills have already been submitted. Their instance contents
+     * are never re-used, unlike the live main pass baseline. */
+    size_t target = rune_upload_trim(&r->fill_cooldown, r->glyph_fill_capacity, 0, 64 * 128);
     if (target) {
         r->gl.BindBuffer(GL_ARRAY_BUFFER, r->glyph_fill_buffer);
         r->gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)target, NULL, GL_STREAM_DRAW);
@@ -1274,7 +1282,7 @@ void rune_gl_reset_drawn_frame_buffers(RuneGL *r) {
     r->receipt.generation++;
     memset(r->instance_cooldown, 0, sizeof(r->instance_cooldown));
     r->fill_cooldown = r->compact_cooldown = (RuneGLUploadCooldown){0};
-    r->last_instance_bytes = r->last_fill_bytes = 0;
+    r->last_instance_bytes = 0;
     r->instance_slot_orphaned = 0;
     for (int i = 0; i < instance_ring_slots; ++i) {
         if (r->instance_buffers[i] && r->instance_capacities[i]) {
@@ -1847,15 +1855,12 @@ int rune_gl_fill_outline_masks_for_profile(RuneGL *r, size_t page, int width, in
     if (!r->glyph_fill_buffer) gl->GenBuffers(1, &r->glyph_fill_buffer);
     gl->BindBuffer(GL_ARRAY_BUFFER, r->glyph_fill_buffer);
     size_t fill_bytes = count * 128;
-    r->last_fill_bytes = fill_bytes;
     size_t shrunk = rune_upload_demand(&r->fill_cooldown, r->glyph_fill_capacity, fill_bytes);
     if (shrunk) {
         gl->BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)shrunk, NULL, GL_STREAM_DRAW);
         r->glyph_fill_capacity = shrunk;
     } else if (fill_bytes > r->glyph_fill_capacity) {
-        size_t cap = r->glyph_fill_capacity ? r->glyph_fill_capacity : 4096;
-        while (cap < fill_bytes && cap <= (size_t)PTRDIFF_MAX / 2) cap *= 2;
-        if (cap < fill_bytes) cap = fill_bytes;
+        size_t cap = rune_upload_instance_growth(r->glyph_fill_capacity, fill_bytes);
         gl->BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap, NULL, GL_STREAM_DRAW);
         r->glyph_fill_capacity = cap;
     }
@@ -2214,7 +2219,19 @@ static void draw_visible_batch(RuneGL *r, const void *instances, int production,
         while (first < end && lo < r->page_batch_count) {
             const uint32_t *entry = r->page_batches + 4 * lo++;
             size_t stop = entry[1] < end ? entry[1] : end;
-            GLuint g = page_texture(&r->glyph_pages, entry[2], glyph, glyph);
+            GLuint g = entry[2] && entry[2] >= r->glyph_pages.count ? 0
+                : page_texture(&r->glyph_pages, entry[2], glyph, 0);
+            if (!g && entry[2]) {
+                /* A solid run can inherit a released glyph page. It
+                 * may use the base binding. Actual glyphs must never do so. */
+                int has_glyph = !instances;
+                for (size_t i = first; !has_glyph && i < stop; ++i) {
+                    const float *entry_instance = (const float *)((const uint8_t *)instances + i * 128);
+                    has_glyph = entry_instance[17] == 2;
+                }
+                if (has_glyph) { first = stop; continue; }
+                g = glyph;
+            }
             RuneGLImageView img = image_view(r, production, entry[3],
                 page_texture(&r->image_pages, entry[3], image.texture, r->empty_image));
             draw_bound_batch(r, instances, g, img, production, width, height, srgb_blend, in_layer, first, stop - first);
@@ -2231,6 +2248,13 @@ static void draw_visible_batch(RuneGL *r, const void *instances, int production,
             const AtlasPages *table = is_glyph ? &r->glyph_pages : &r->image_pages;
             if (!table->count && (is_glyph || !r->image_view_count)) continue;
             float page = instance[is_glyph && production ? 18 : 16];
+            if (is_glyph && page >= 1.0f &&
+                ((double)page >= (double)table->count || !table->extra[(size_t)page - 1].texture)) {
+                if (i > first)
+                    draw_bound_batch(r, instances, glyph, image, production, width, height, srgb_blend, in_layer, first, i - first);
+                first = i + 1;
+                continue;
+            }
             GLuint base = is_glyph ? r->glyphs.texture : r->images.texture;
             GLuint wanted = is_glyph || page < 1.0f ? base : r->empty_image;
             if (page >= 1.0f && (double)page < (double)table->count) {
@@ -2807,9 +2831,7 @@ static int render(RuneGL *r, int production, int width, int height, const float 
             }
         } else {
             if (needed > r->instance_capacities[r->instance_slot]) {
-                size_t cap = r->instance_capacities[r->instance_slot] ? r->instance_capacities[r->instance_slot] : 4096;
-                while (cap < needed && cap <= (size_t)PTRDIFF_MAX / 2) cap *= 2;
-                if (cap < needed) cap = needed;
+                size_t cap = rune_upload_instance_growth(r->instance_capacities[r->instance_slot], needed);
                 gl->BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap, NULL, GL_STREAM_DRAW);
                 r->instance_capacities[r->instance_slot] = cap;
             }
@@ -2876,7 +2898,19 @@ static int render(RuneGL *r, int production, int width, int height, const float 
             }
             if (r->damage_plan.supplied_runs) {
                 while (next_run < r->damage_plan.run_count && r->damage_plan.runs[next_run].rect == (uint32_t)i) {
+                    RuneDamageRect rect = rects[i];
                     RuneGLDamageRun run = r->damage_plan.runs[next_run++];
+                    if (r->damage_plan.run_clips) {
+                        const int32_t *clip = r->damage_plan.run_clips + (next_run - 1) * 4;
+                        if (clip[0] > rect.left) rect.left = clip[0];
+                        if (clip[1] > rect.top) rect.top = clip[1];
+                        if (clip[2] < rect.right) rect.right = clip[2];
+                        if (clip[3] < rect.bottom) rect.bottom = clip[3];
+                        if (rect.right <= rect.left || rect.bottom <= rect.top) continue;
+                        gl->Scissor(rect.left, height - rect.bottom, rect.right - rect.left, rect.bottom - rect.top);
+                        if (r->damage_plan.layer_runs)
+                            rune_layers_damage_clip(r->layers, rect.left, rect.top, rect.right, rect.bottom);
+                    }
                     if (r->damage_plan.layer_runs) {
                         success = draw_damage_layer_run(r, instances, run, NULL, 0, width, height, srgb_blend,
                                                         rect, error, size);

@@ -21,6 +21,7 @@
 #include "CRuneWin32.h"
 #include "SystemLibrary.hpp"
 #include "DXGIFactory.hpp"
+#include "PresentGuard.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -314,8 +315,11 @@ extern "C" int32_t rune_win_dxgi_has_hardware_adapter(void) {
         if (FAILED(result) || !adapter) return -1;
         DXGI_ADAPTER_DESC1 description{};
         if (FAILED(adapter->GetDesc1(&description))) return -1;
-        if (!(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-            !(description.VendorId == 0x1414 && description.DeviceId == 0x008c)) return 1;
+        // Legacy Haswell adapters cannot provide the D3D feature level
+        // needed for hardware handover, even if DXGI marks them as hardware.
+        if (rune_dxgi_guard(description.VendorId, description.DeviceId, 0,
+                            (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) == RUNE_DXGI_PARTIAL)
+            return 1;
     }
 }
 

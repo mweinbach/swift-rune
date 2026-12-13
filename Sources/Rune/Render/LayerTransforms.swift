@@ -198,13 +198,25 @@ extension RenderInstance {
     }
 
     public var layerBlend: RenderBlend { layerFlags & 1 == 0 ? .sourceOver : .plusLighter }
-    public var layerBlendMode: BlendMode { BlendMode(rawValue: UInt8(truncatingIfNeeded: layerFlags >> 1)) ?? .normal }
+    public var layerBlendMode: BlendMode { BlendMode(rawValue: UInt8((layerFlags >> 1) & 0x7f)) ?? .normal }
     public func withBlendMode(_ mode: BlendMode) -> Self {
         guard params.y == KIND_LAYER else { return self }
         var result = self
-        result.params.x = Float((layerFlags & 1) | (UInt16(mode.rawValue) << 1))
+        result.params.x = Float((layerFlags & 0x101) | (UInt16(mode.rawValue) << 1))
         return result
     }
+
+    /// Keeps a transparent backing even for an otherwise inline layer.
+    public var layerIsolated: Bool { layerFlags & 0x100 != 0 }
+
+    public func withIsolated(_ isolated: Bool) -> Self {
+        guard params.y == KIND_LAYER else { return self }
+        var result = self
+        result.params.x = Float(isolated ? layerFlags | 0x100 : layerFlags & ~0x100)
+        return result
+    }
+
+    public func isolated() -> Self { withIsolated(true) }
 
     /// Tangent of an effect slot's horizontal lean, in the same coordinate
     /// system as the signed distance field used for the element's box.

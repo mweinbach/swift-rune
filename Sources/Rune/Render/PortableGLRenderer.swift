@@ -200,6 +200,7 @@ internal final class PortableGLRenderer {
         }
     }
     private var maskFillsRefused = false
+    private(set) var isSoftwareAdapter = false
     private var filledPages: [Int: FilledPage] = [:]
     private(set) var gpuMaskFillCount = 0
     private struct FilledPage {
@@ -366,6 +367,7 @@ internal final class PortableGLRenderer {
         if GpuAdapterPicker.isSoftwareInfo(candidate, driver: adapter.version ?? "") {
             candidate.deviceType = .cpu
         }
+        isSoftwareAdapter = candidate.deviceType == .cpu
         replayGate.policy = .forAdapterInfo(candidate)
         rune_gl_integrated_spares(handle, candidate.deviceType == .integratedGpu ? 1 : 0)
         if let writer = GLImageWriter(handle: handle, allowWorkers: registerUploader) {
@@ -500,8 +502,14 @@ internal final class PortableGLRenderer {
             if first { self.attachText(atlas) }
             return ready
         }
+        if isSoftwareAdapter {
+            // Drain pending reservations before switching backing. Direct
+            // outline glyphs can still be drawn by the main frame shader.
+            atlas.flushAllFillsOnCPU()
+            atlas.ensureCPUOutlines()
+        }
         let wasDeferring = runtime.textSystem.glyphAtlas.defersOutlineMasks
-        runtime.textSystem.glyphAtlas.defersOutlineMasks = !retainCPUForHandover && !maskFillsRefused
+        runtime.textSystem.glyphAtlas.defersOutlineMasks = !isSoftwareAdapter && !retainCPUForHandover && !maskFillsRefused
             && grayscaleOutlinesReady != false && rune_gl_outline_eligible(handle) != 0
         if runtime.textSystem.glyphAtlas.defersOutlineMasks {
             runtime.textSystem.glyphAtlas.releaseCPUPages()
@@ -1158,12 +1166,16 @@ internal final class PortableGLRenderer {
                 }
                 if request.replayEpoch != 0 { rune_gl_frame_damage_backdrop(handle, request.replayEpoch) }
                 var table: [RuneGLDamageRun] = []
+                var runClips: [SIMD4<Int32>] = []
                 if let cull = request.runs {
                     if cull.layersReached { rune_gl_frame_damage_layers(handle) }
                     for (index, row) in cull.runs.enumerated() {
                         for run in row {
                             table.append(RuneGLDamageRun(rect: UInt32(index), first: UInt32(run.lowerBound),
                                                          count: UInt32(run.count)))
+                            if !cull.inlineClips.isEmpty {
+                                runClips.append(cull.inlineClips[run.lowerBound] ?? SIMD4(0, 0, .max, .max))
+                            }
                         }
                     }
                 }
@@ -1186,7 +1198,12 @@ internal final class PortableGLRenderer {
                     if request.runs != nil {
                         _ = rune_gl_frame_damage_runs(handle, ranges.baseAddress, ranges.count, frame.instances.count)
                     }
-                    try draw()
+                    try runClips.withUnsafeBytes { bytes in
+                        if !bytes.isEmpty {
+                            rune_gl_frame_damage_run_clips(handle, bytes.bindMemory(to: Int32.self).baseAddress, ranges.count)
+                        }
+                        try draw()
+                    }
                     success = true
                 }
             }

@@ -10,7 +10,7 @@ final class PortableGLLayerCache {
 
     func syncGauge(_ handle: OpaquePointer) {
         var bytes = Int(clamping: rune_gl_layer_cpu_bytes(handle))
-        bytes += RenderHeapStorage.mapBytes(monolithic)
+        bytes += blurPlanning.cpuBytes + RenderHeapStorage.mapBytes(monolithic)
         bytes += RenderHeapStorage.mapBytes(retained) + RenderHeapStorage.mapBytes(tiled)
         if let scan = keptPlan?.scan {
             bytes += DamageMemory.bytes(scan.scopes) + DamageMemory.bytes(scan.effects)
@@ -32,7 +32,11 @@ final class PortableGLLayerCache {
     }
     private var keptPlan: KeptPlan?
     private(set) var keptFrames: UInt64 = 0
-    func discardPlan() { keptPlan = nil }
+    private var blurPlanning = BlurAtlasPlan.Scratch()
+    func discardPlan() {
+        keptPlan = nil
+        blurPlanning = .init()
+    }
 
     var precision: LayerPrecision = .matchSurface
     var srgbBlend = true
@@ -277,7 +281,7 @@ extension PortableGLLayerCache {
               ShaderSourceRegistry.shared.override(named: "frame_blur.frag") == nil else { return try draw() }
         let positions = frame.surfaces.map { $0.beforeInstance }
         let plan = BlurAtlasPlan(scopes: scan.scopes, effects: scan.effects, surfacePositions: positions,
-                                 maxDimension: rune_gl_layer_limits(handle).dimension)
+                                 maxDimension: rune_gl_layer_limits(handle).dimension, scratch: &blurPlanning)
         guard !plan.pages.isEmpty else { return try draw() }
         let ready = rune_gl_prepare_blur_atlas(handle, nil, nil)
         if ready != 1 {

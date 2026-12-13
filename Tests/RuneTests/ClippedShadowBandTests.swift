@@ -106,6 +106,44 @@ struct ClippedShadowBandTests {
         }
     }
 
+    @Test func selfClippedRoundedSheetKeepsExteriorShadowBands() throws {
+        for continuous in [false, true] {
+            let runtime = Runtime(state: (), viewport: Vec2(480, 380), pixelScale: 1) { _, _ in
+                el().size(480, 380).child(
+                    el().absolute(x: 40, y: 40).size(400, 300).rounded(16)
+                        .continuousCorners(continuous).clipRounded(16).bg(.black)
+                        .boxShadow(Shadow(x: 2, y: 5, blur: 18, color: Color.white.alpha(0.5)))
+                )
+            }
+            let draws = runtime.renderFrame(at: 0).instances
+            let bands = draws.filter { $0.params.y == KIND_SHADOW }
+            try #require(bands.count == 4)
+            #expect(bands.allSatisfy { $0.uv.z < 0 })
+            var whole = bands[0]
+            whole.uv = .zero
+            let merged = [whole] + draws.filter { $0.params.y != KIND_SHADOW }
+            func render(_ draws: [RenderInstance]) throws -> [UInt8] {
+                try pixels(CpuBootScene(instances: draws, size: (480, 380), clear: [0, 0, 0, 1]))
+            }
+            let actual = try render(draws)
+            let expected = try render(merged)
+            #expect(actual.elementsEqual(expected))
+        }
+    }
+
+    @Test func tighterMaskKeepsTheWholeShadow() {
+        let runtime = Runtime(state: (), viewport: Vec2(480, 380), pixelScale: 1) { _, _ in
+            el().size(480, 380).child(
+                el().absolute(x: 40, y: 40).size(400, 300).rounded(4)
+                    .clipRounded(tl: 24, tr: 24, br: 24, bl: 24).bg(.black)
+                    .boxShadow(Shadow(x: 2, y: 5, blur: 18, color: Color.white.alpha(0.5)))
+            )
+        }
+        let shadows = runtime.renderFrame(at: 0).instances.filter { $0.params.y == KIND_SHADOW }
+        #expect(shadows.count == 1)
+        #expect(shadows.first?.uv == .zero)
+    }
+
     @Test func ownRoundedClipDoesNotPunchAHoleThroughTheCaster() throws {
         let runtime = Runtime(state: (), viewport: Vec2(240, 200), pixelScale: 1) { _, _ in
             el().size(240, 200).bg(.black).child(

@@ -159,7 +159,7 @@ struct LayerScopeScan {
                     fade: inst.fade, fadeStops: inst.layerFadeStops,
                     opacity: opacity,
                     blend: inst.layerBlend,
-                    blendMode: inst.layerBlendMode,
+                    blendMode: inst.layerBlendMode, isolated: inst.layerIsolated,
                     blur: sigma,
                     support: parentSupport + ceilf(3.0 * sigma) + ceilf(max(reach.x, reach.y)) + shadow.max(),
                     cache: cacheKey,

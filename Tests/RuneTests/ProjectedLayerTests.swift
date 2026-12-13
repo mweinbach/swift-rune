@@ -108,15 +108,16 @@ struct ProjectedLayerTests {
         #expect(frame.pixel(x: 5, y: 5) == SIMD4(255, 0, 0, 255))
         #expect(frame.pixel(x: 22, y: 5) == SIMD4(0, 255, 0, 255))
         #expect(frame.pixel(x: 29, y: 5) == SIMD4(0, 0, 0, 255))
-        stream = [RenderInstance(rect: SIMD4(0,0,64,32), fill: red)]
+        stream = [RenderInstance(rect: SIMD4(0,0,72,32), fill: red)]
         for mode in BlendMode.allCases {
             let rect = SIMD4<Float>(Float(mode.rawValue) * 6 + 1, 2, 4, 8)
             group(rect, green, .beginLayer(bounds: rect, clip: NO_CLIP).withBlendMode(mode))
         }
-        let mixed = try renderer.renderOffscreen(RenderFrame(width: 64, height: 32, srgbBlend: true, instances: stream))
+        let mixed = try renderer.renderOffscreen(RenderFrame(width: 72, height: 32, srgbBlend: true, instances: stream))
         let expected: [SIMD4<UInt8>] = [
             .init(0,255,0,255), .init(255,255,0,255), .init(0,0,0,255), .init(255,255,0,255), .init(0,0,0,255),
             .init(255,255,0,255), .init(255,0,0,255), .init(0,255,0,255), .zero, .zero,
+            .init(0,255,0,255), .init(255,0,0,255),
         ]
         for (i, value) in expected.enumerated() {
             #expect(mixed.pixel(x: 6*i+3, y: 5) == value)

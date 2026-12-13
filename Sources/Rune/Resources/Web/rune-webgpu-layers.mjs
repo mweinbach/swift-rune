@@ -171,7 +171,7 @@ export class RuneWebGPUFrame {
         if (strip) {
             for (const format of [this.driver.format, this.driver.srgbFormat, this.driver.layerFormat]) {
                 for (const additive of [false, true]) prepare(format, 'fs', additive);
-                if (name === 'composite' || name === 'shadow') for (let mode = 2; mode <= 9; ++mode) prepare(format, 'fs', mode);
+                if (name === 'composite' || name === 'shadow') for (let mode = 2; mode <= 11; ++mode) prepare(format, 'fs', mode);
             }
         } else if (name === 'shadow-alpha') {
             prepare('r8unorm');

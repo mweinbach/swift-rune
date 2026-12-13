@@ -226,6 +226,32 @@ struct IdlePaintTests {
         #expect(rt.paintCount == 1)
     }
 
+    @Test func consumedLiveWakeWithoutMutationKeepsTheQuietFrame() {
+        let opacity = Live<Float>(0.8), label = LiveText("stationary")
+        let runtime = Runtime(state: (), viewport: Vec2(240, 80), pixelScale: 1) { _, _ in
+            col().sizeFull()
+                .child(el().size(40, 20).bg(.white).liveOpacity(opacity.binding))
+                .child(text("").size(200, 30).liveText(label))
+        }
+        let first = held(runtime, at: 0)
+        _ = held(runtime, at: 0.02)
+        let paints = runtime.paintCount, skips = runtime.idleBuildSkips
+        _ = opacity.set(0.8)
+        runtime.liveLane.waker.notify()
+        let quiet = held(runtime, at: 0.04)
+        same(quiet, first)
+        #expect(runtime.paintCount == paints)
+        #expect(runtime.idleBuildSkips == skips + 1)
+        _ = label.set("new value")
+        let changed = held(runtime, at: 0.06)
+        #expect(changed.instances != quiet.instances)
+        #expect(runtime.paintCount == paints + 1)
+        _ = opacity.set(0.4)
+        let dimmed = held(runtime, at: 0.08)
+        #expect(dimmed.instances != changed.instances)
+        #expect(runtime.paintCount == paints + 2)
+    }
+
     @Test func latePixelsAndNewLiveContentInvalidateHeldOutput() {
         let px = Pixels()
         let label = LiveText("old")

@@ -71,9 +71,36 @@ internal func nextPowerOfTwoCount(_ value: Int) -> Int {
     return Int(v + 1)
 }
 
+/// Keep small buffers in power-of-two buckets. Large allocations use a 1.5×
+/// step, aligned to a multiple of 256 items and at least 32 KiB per step.
+package func grownBufferCapacity(current: Int, count: Int, stride: Int) -> Int {
+    guard stride > 0, count > 0, count < Int.max / stride,
+          count <= 1 << (Int.bitWidth - 2) else { return count }
+    let power = nextPowerOfTwoCount(count)
+    let ceiling = min(power, Int.max / stride)
+    let large = current > ((512 << 10) - 1) / stride
+    if !large && power <= (1 << 20) / stride { return ceiling }
+
+    let quantum = (((32 << 10) - 1) / stride / 256 + 1) * 256
+    func aligned(_ capacity: Int) -> Int {
+        let addition = (quantum - capacity % quantum) % quantum
+        return capacity > ceiling - addition ? ceiling : capacity + addition
+    }
+    if !large {
+        let mid = aligned(power / 2 + power / 4)
+        return count <= mid ? mid : ceiling
+    }
+    var capacity = current
+    while capacity < count {
+        let step = max(capacity / 2, 1)
+        guard capacity <= ceiling - step else { return ceiling }
+        capacity = aligned(capacity + step)
+    }
+    return min(capacity, ceiling)
+}
+
 #if canImport(Metal)
-/// A non-generic growable Metal buffer holding fixed-stride items that grows to the next power
-/// of two when `ensure(device:count:)` sees a count past its current capacity.
+/// A non-generic growable Metal buffer holding fixed-stride items.
 ///
 /// Mirrors `rune_staging::GrowBuffer`: on the steady path `ensure` is a single comparison and
 /// allocates nothing. When it returns `true`, the underlying `MTLBuffer` was replaced and
@@ -120,13 +147,13 @@ public struct GrowBuffer: @unchecked Sendable {
     }
 
     /// Ensures room for at least `count` items. Returns `true` if growth was triggered
-    /// (capacity grows to the next power of two >= `count`, or keeps `count` past the largest
-    /// representable power of two). If the saturated byte size exceeds what the device can
+    /// using size-aware growth. If the saturated byte size exceeds what the device can
     /// allocate, `allocationFailed` becomes `true` and the previous backing buffer stays intact.
     @inline(__always)
     public mutating func ensure(device: MTLDevice, count: Int) -> Bool {
         if count > capacity {
-            return reallocate(device: device, capacity: nextPowerOfTwoCount(count))
+            return reallocate(device: device, capacity: grownBufferCapacity(
+                current: capacity, count: count, stride: stride))
         }
         if let target = cooldown.demand(
             count: count, currentBytes: byteLength, stride: stride, allocationFloor: minBytes

@@ -27,6 +27,7 @@ public struct LayerPlanScope: Sendable, Equatable {
     public var opacity: Float
     public var blend: RenderBlend
     public var blendMode: BlendMode
+    public var isolated: Bool
     public var blur: Float
     public var support: Float
     public var cache: (UInt64, UInt64)?
@@ -67,6 +68,7 @@ public struct LayerPlanScope: Sendable, Equatable {
         opacity: Float = 1.0,
         blend: RenderBlend = .sourceOver,
         blendMode: BlendMode = .normal,
+        isolated: Bool = false,
         blur: Float = 0.0,
         support: Float = 0.0,
         cache: (UInt64, UInt64)? = nil,
@@ -90,6 +92,7 @@ public struct LayerPlanScope: Sendable, Equatable {
         self.opacity = opacity
         self.blend = blend
         self.blendMode = blendMode
+        self.isolated = isolated
         self.blur = blur
         self.support = support
         self.cache = cache
@@ -114,7 +117,7 @@ public struct LayerPlanScope: Sendable, Equatable {
         lhs.fade == rhs.fade && lhs.fadeStops == rhs.fadeStops &&
         lhs.opacity == rhs.opacity &&
         lhs.blend == rhs.blend &&
-        lhs.blendMode == rhs.blendMode &&
+        lhs.blendMode == rhs.blendMode && lhs.isolated == rhs.isolated &&
         lhs.blur == rhs.blur &&
         lhs.support == rhs.support &&
         lhs.cache?.0 == rhs.cache?.0 &&
@@ -550,6 +553,16 @@ public struct LayerPlanner: @unchecked Sendable {
         initialSpares = pools.spare.count
         parked.reset(initialSpares)
 
+        // A blend child samples the direct parent's transparent backing,
+        // even when that parent is an opaque, integer-aligned clip.
+        var blendParents = Set<Int>()
+        var overflowed = Set<Int>()
+        for layer in plan where !layer.blendMode.isNormal && layer.planned != .hidden {
+            if let parent = layer.parent, layer.edges.z > layer.edges.x, layer.edges.w > layer.edges.y {
+                blendParents.insert(parent)
+            }
+        }
+
         var active: UInt64 = 0
         var activeCount = 0
         // Claim resident cache hits first so existing on-screen caches never thrash under a tight budget.
@@ -568,14 +581,15 @@ public struct LayerPlanner: @unchecked Sendable {
         }
 
         for (index, layer) in plan.enumerated() {
-            if case .cached = dispositions[index] { continue }
+            let parentOverflowed = !layer.blendMode.isNormal && layer.parent.map(overflowed.contains) == true
+            if !parentOverflowed, case .cached = dispositions[index] { continue }
             let rect = LayerPlannerConstants.rectOf(layer.edges)
             let parentDisp = layer.parent.map { dispositions[$0] }
             let parentBlocked: Bool = switch parentDisp {
             case .some(.skip), .some(.cached): true
             default: false
             }
-            if layer.planned == .hidden || rect.z == 0 || rect.w == 0 || parentBlocked {
+            if layer.planned == .hidden || rect.z == 0 || rect.w == 0 || parentBlocked || parentOverflowed {
                 dispositions[index] = .skip
                 if !rangesIncludeContents { parkSlot(index, pools: pools) }
                 continue
@@ -625,7 +639,7 @@ public struct LayerPlanner: @unchecked Sendable {
                 abs(layer.clip.w - round(layer.clip.w)) < 1e-3
             )
             if cache == nil &&
-                !layer.shader &&
+                !layer.shader && !layer.isolated && !blendParents.contains(index) &&
                 layer.opacity == 1.0 &&
                 layer.blend == .sourceOver && layer.blendMode == .normal &&
                 !additiveParent &&
@@ -640,12 +654,22 @@ public struct LayerPlanner: @unchecked Sendable {
                 continue
             }
 
+            if cache == nil && (b.width > maxTarget || b.height > maxTarget) {
+                let visible = LayerPlannerConstants.rectOf(layer.vis)
+                let clipped = LayerPlannerConstants.bucketOf(visible)
+                if clipped.width > 0, clipped.height > 0, clipped.width <= maxTarget, clipped.height <= maxTarget {
+                    bounds = visible
+                    b = clipped
+                }
+            }
             if b.width == 0 || b.height == 0 {
                 dispositions[index] = .skip
                 if !rangesIncludeContents { parkSlot(index, pools: pools) }
                 continue
             }
             if b.width > maxTarget || b.height > maxTarget {
+                // Do not let the blend child use the opaque ancestor as its destination.
+                if blendParents.contains(index) { overflowed.insert(index) }
                 // No texture that size can be made: drawn unisolated beats failing the frame (`b5d991dda`, `419e0c3a5`).
                 LayerPlannerConstants.logOverLimitInlineFallbackOnce(bucket: [b.width, b.height], maxTarget: maxTarget)
                 dispositions[index] = .inline

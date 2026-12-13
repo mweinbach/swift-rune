@@ -28,6 +28,33 @@ struct BlurAtlasTests {
         return BlurAtlasBatch(plan: plan, scopes: scan.scopes, instances: frame.instances)
     }
 
+    @Test func planningScratchTracksPeaksAndReleasesOnRest() {
+        var scratch = BlurAtlasPlan.Scratch()
+        func scopes(_ frame: RenderFrame) -> [LayerPlanScope] {
+            LayerScopeScan(instances: frame.instances, viewport: [Float(frame.width), Float(frame.height)]).scopes
+        }
+        var flat = scopes(grid(16))
+        for i in flat.indices { flat[i].blur = 0 }
+        let empty = BlurAtlasPlan(scopes: flat, scratch: &scratch)
+        #expect(empty.isEmpty)
+        #expect(scratch.cpuBytes == 0)
+
+        let batch = scopes(grid(256))
+        let first = BlurAtlasPlan(scopes: batch, scratch: &scratch)
+        #expect(first == BlurAtlasPlan(scopes: batch))
+        let peak = scratch.cpuBytes
+        #expect(peak > 0)
+        let small = scopes(grid(16))
+        let repeated = BlurAtlasPlan(scopes: small, scratch: &scratch)
+        #expect(repeated == BlurAtlasPlan(scopes: small))
+        #expect(scratch.cpuBytes == peak)
+        let last = BlurAtlasPlan(scopes: batch, scratch: &scratch)
+        #expect(last == first)
+        #expect(scratch.cpuBytes == peak)
+        scratch = .init()
+        #expect(scratch.cpuBytes == 0)
+    }
+
     @Test func tierBoundariesAndPacking() throws {
         #expect(MemoryLayout<BlurAtlasBatch.Run>.stride == 48)
         #expect(blurTier(1.33, size: [48, 32]) == .small)

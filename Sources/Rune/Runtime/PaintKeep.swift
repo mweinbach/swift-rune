@@ -627,9 +627,13 @@ public struct PaintKeep: Sendable {
                     (0..<4).contains(where: { abs(previous.paintClip[$0]) >= PaintReclip.open }) { return nil }
             }
             if sr.flags.contains(.innerClip) {
-                // Inherited soft-edge fades stay safe when `safe` keeps the subtree clear of them;
-                // only inherited rounded clip masks couple radii to inner clips (`f3713f11d`).
-                if inh.roundedMask != nil { return nil }
+                // The inset below keeps both poses clear of stationary corner arcs.
+                // A moving mask or a nested layer still needs a fresh clip walk.
+                if inh.roundedMask != nil || previous.roundedMask != nil {
+                    guard !sr.flags.contains(.hasLayer), clipAxes == 0,
+                          previous.roundedMask?.rect == inh.roundedMask?.rect,
+                          previous.roundedMask?.radii == inh.roundedMask?.radii else { return nil }
+                }
                 if sr.flags.contains(.clipHit) && (shiftX != ddxPx || shiftY != ddyPx) {
                     return nil
                 }

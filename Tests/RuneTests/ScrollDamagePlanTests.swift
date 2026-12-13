@@ -145,6 +145,48 @@ struct ScrollDamagePlanTests {
         if case .all = changed {} else { Issue.record("An upload under a blur needs a full render") }
     }
 
+    @Test func stationaryMiddleBlurCarvesCopyAndChecksAllRepairs() {
+        let footer = F(940,620,260,60)
+        func build(_ offset: Float, _ blur: F?, wide: Bool = false) -> [RenderInstance] {
+            let clip = F(0,48,1280,720)
+            var result = [rect(0,0,1280,48,0,F(0.1,0.1,0.12,1)), rect(0,48,1280,672,0,clear)]
+            for row in 0..<40 {
+                let y = Float(48 + row * 24) - offset
+                if y + 24 <= 48 || y >= 720 { continue }
+                let shade: Float = 0.12 + Float(row % 5) * 0.02
+                result.append(rect(16,y + 2,row < 20 || wide ? 1228 : 864,20,4,F(shade,0.14,0.18,1),clip))
+                for col in 0..<4 {
+                    result.append(glyph(Float(32 + col * 160), y + 5, Float(row * 10 + col), clip))
+                }
+            }
+            if let blur {
+                result.append(RenderInstance(rect: blur, params: F(4,KIND_BACKDROP_BLUR,0,1), clip: NO_CLIP))
+            }
+            result.append(rect(1268,80 + offset,8,48,3,F(0.45,0.48,0.55,1)))
+            return result
+        }
+
+        let old = build(0, footer), next = build(24, footer)
+        let outcome = plan(old, next)
+        guard case let .scrollBlit(blit, draw, _) = outcome else {
+            Issue.record("Expected a copy clear of the footer blur, got \(outcome)")
+            return
+        }
+        #expect(blit.delta() == (0, -24))
+        #expect(blit.dstY + blit.height <= 581)
+        #expect(blit.srcY + blit.height <= 605)
+        for r in draw {
+            let repair = SIMD4(r.x, r.y, r.x+r.z, r.y+r.w)
+            #expect(FrameDamage.intersectRect(repair, SIMD4(925,605,1215,695)) == nil)
+        }
+        let center = F(520,320,240,40)
+        for (a, b) in [(build(0, footer, wide: true), build(24, footer, wide: true)),
+                       (old, build(24, F(940,621,260,60))), (build(0, nil), next),
+                       (build(0, center), build(24, center))] {
+            if case .scrollBlit = plan(a, b) { Issue.record("Unsafe copy across a sampling hazard") }
+        }
+    }
+
     @Test func stationaryControlsAreCarvedOutOfTheCopy() {
         let controls = [
             rect(0,48,1280,48,0,F(0.14,0.15,0.18,1)),

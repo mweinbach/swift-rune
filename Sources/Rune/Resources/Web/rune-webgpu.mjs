@@ -350,7 +350,7 @@ export class RuneWebGPU {
         }
         const pass = encoder.beginRenderPass({colorAttachments: [{view: target.view, loadOp: 'load', storeOp: 'store'}]});
         if (scissor) pass.setScissorRect(...scissor);
-        let lastCompact = null;
+        let lastCompact = null, lastAtlas = null, lastStyleBlock = null;
         const draw = (start, length, imagePage, glyphPage, compactStart, block) => {
             const compact = compactStart !== undefined;
             const direct = !compact && outline;
@@ -361,7 +361,10 @@ export class RuneWebGPU {
                 pass.setVertexBuffer(0, compact ? this.compactVertices : atlasBuffer ?? this.instances);
                 lastCompact = compact;
             }
-            if (compact) pass.setBindGroup(1, this.styleGroup, [block * compactStyleBlockBytes]);
+            if (compact && lastStyleBlock !== block) {
+                pass.setBindGroup(1, this.styleGroup, [block * compactStyleBlockBytes]);
+                lastStyleBlock = block;
+            }
             const glyph = this.glyphPages[glyphPage]?.view ?? this.emptyPageView;
             const image = this.imagePages[imagePage]?.view ?? this.emptyPageView;
             const groups = direct ? outlineGroups : standardGroups;
@@ -381,7 +384,10 @@ export class RuneWebGPU {
                 group = d.createBindGroup({layout: programs.layout, entries});
                 images.set(image, group);
             }
-            pass.setBindGroup(0, group);
+            if (lastAtlas !== group) {
+                pass.setBindGroup(0, group);
+                lastAtlas = group;
+            }
             pass.draw(4, length, 0, compactStart ?? start);
         };
         if (imageRun === undefined) this.instanceUploads.forEachRun(first, count, draw);

@@ -34,8 +34,23 @@ struct InstanceBatchTests {
         #expect(sameBatches && sameEffects)
         #expect(tables.firstLayer == full.firstLayer)
         #expect(tables.firstMissingImage == full.firstMissingImage)
+        #expect(tables.firstMissingGlyph == full.firstMissingGlyph)
         #expect(tables.kinds == full.kinds)
         #expect(tables.packed == full.packed)
+    }
+
+    @Test func releasedGlyphPageDoesNotSampleThePrimaryPage() {
+        let kinds: [RunKind] = [.atlasGlyph, .lcdGlyph, .outlineGlyph, .lcdOutlineGlyph, .rect, .other]
+        for i in 0..<4 {
+            #expect(RunKind.resolveGlyphPage(1, available: 1, kinds: kinds, span: i..<(i + 1)) == nil)
+        }
+        #expect(RunKind.resolveGlyphPage(1, available: 1, kinds: kinds, span: 4..<6) == 0)
+        #expect(RunKind.resolveGlyphPage(1, available: 2, kinds: kinds, span: 0..<6) == 1)
+        var tables = InstanceBatchTables()
+        tables.batch([item(KIND_RECT), item(KIND_GLYPH, page: 1)], counts: SIMD2(1, 1))
+        #expect(tables.firstMissingGlyph == 1)
+        tables.batch([item(KIND_RECT), item(KIND_GLYPH, page: 1)], counts: SIMD2(2, 1))
+        #expect(tables.firstMissingGlyph == nil)
     }
 
     @Test func everyCutAndSuffixMatchesFullBindingAndEffectDiscovery() {

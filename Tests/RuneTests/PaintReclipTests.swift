@@ -64,6 +64,23 @@ struct PaintReclipTests {
         #expect(plan(a, b) == nil)
     }
 
+    @Test func roundedSheetAllowsInteriorClipsButNeverMovesOuterArcs() {
+        var before = state(outer), after = state(outer, SIMD2(0, -4))
+        before.roundedMask = (outer, Rect(repeating: 16))
+        after.roundedMask = before.roundedMask
+        let flags: PaintShiftFlags = [.anySeen, .shiftVis, .innerClip, .innerRound]
+        #expect(plan(before, after, flags) != nil)
+        #expect(plan(before, after, flags, bounds: Rect(0, 19, 110, 140)) == nil)
+        #expect(plan(before, after, flags.union(.hasLayer)) == nil)
+        after.roundedMask?.radii.x = 17
+        #expect(plan(before, after, flags) == nil)
+        after.roundedMask = before.roundedMask
+        after.paintClip.w -= 1
+        #expect(plan(before, after, flags) == nil)
+        let offscreen = Rect(10, 300, 130, 340)
+        #expect(plan(state(outer), state(outer, SIMD2(0, -4)), [.shiftOff, .innerRound], bounds: offscreen) != nil)
+    }
+
     @Test func onlyChangedAxesNeedRoomAndSignedZeroCounts() {
         var a = state(larger)
         a.clip.z = 280

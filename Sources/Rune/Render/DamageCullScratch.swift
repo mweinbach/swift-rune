@@ -75,6 +75,7 @@ struct DamageCullScratch: Sendable {
             if containsLayer && item.primitiveKind == .layer {
                 h0 = lane(h0, item.fill, k2)
                 h1 = lane(h1, item.border, k3)
+                if DamageCull.plainInline(item) { h2 ^= k2 }
             }
         }
         let a = mix(h0 ^ rotate(h2, 17), k0) ^ mix(rotate(h1, 29) ^ h3, k1)
@@ -161,6 +162,9 @@ struct DamageCullScratch: Sendable {
         while runs.count < rects.count { runs.append(spare.popLast() ?? []) }
         for i in runs.indices { runs[i].removeAll(keepingCapacity: true) }
         var foundLayer = false
+        var clips: [DamageCull.Edges] = []
+        var inlineClips: [Int: DamageCull.Edges] = [:]
+        let full = DamageCull.Edges(0, 0, Int32(clamping: size.0), Int32(clamping: size.1))
         for base in stride(from: 0, to: rects.count, by: 64) {
             let end = min(base + 64, rects.count)
             var cursor = 0
@@ -168,13 +172,26 @@ struct DamageCullScratch: Sendable {
             for unit in units {
                 let at = unit.range.lowerBound
                 let kind = items[at].primitiveKind
+                if unit.range.count == 1 && (kind == .layer || kind == .layerEnd) {
+                    if kind == .layer {
+                        let c = items[at].clip
+                        let rounded = SIMD4(c.x.rounded(), c.y.rounded(), c.z.rounded(), c.w.rounded())
+                        let rect = c == NO_CLIP ? full : DamageCull.paddedEdges(rounded, pad: 0, size: size) ?? .zero
+                        clips.append(DamageCull.intersection(clips.last ?? full, rect))
+                    } else {
+                        _ = clips.popLast()
+                    }
+                    canBridge = 0
+                    continue
+                }
                 while cursor < always.count, UInt64(always[cursor]) < UInt64(at) { cursor += 1 }
                 let required = cursor < always.count && UInt64(always[cursor]) < UInt64(unit.range.upperBound)
                 let barrier = kind == .layer || kind == .effect || kind == .backdropBlur
-                let visible = !DamageCull.empty(unit.bounds)
+                let bounds = clips.last.map { DamageCull.intersection($0, unit.bounds) } ?? unit.bounds
+                let visible = !DamageCull.empty(bounds)
                 for i in base..<end {
                     let bit = UInt64(1) << (i - base)
-                    if !required && (!visible || !DamageCull.reaches(unit.bounds, rects[i])) {
+                    if !required && (!visible || !DamageCull.reaches(bounds, rects[i])) {
                         if barrier { canBridge &= ~bit }
                         continue
                     }
@@ -184,11 +201,12 @@ struct DamageCullScratch: Sendable {
                         runs[i][index] = last.lowerBound..<unit.range.upperBound
                     } else {
                         runs[i].append(unit.range)
+                        if let clip = clips.last, clip != full { inlineClips[at] = clip }
                     }
                     canBridge |= bit
                 }
             }
         }
-        return SharedDamageRuns(runs: runs, layersReached: foundLayer)
+        return SharedDamageRuns(runs: runs, layersReached: foundLayer, inlineClips: inlineClips)
     }
 }

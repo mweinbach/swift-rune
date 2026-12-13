@@ -3,7 +3,7 @@ import Testing
 
 @Suite("Windows CPU to GPU promotion")
 struct WindowsGPUHandoverTests {
-    @Test func probeChoosesDirectWarpForSoftwareOnlyAndRetainsThePinnedDevice() {
+    @Test func idleAutomaticDefersSoftwareAndRetainsThePinnedDevice() {
         for hardware: Bool? in [nil, true, false] {
             var calls = 0
             func plan(_ mode: CpuFirst, _ policy: GpuFallbackPolicy,
@@ -21,8 +21,8 @@ struct WindowsGPUHandoverTests {
             #expect(automatic.action == (hardware == false ? .deferSoftware : .start(deferSoftware: true)))
             #expect(!automatic.directWarpHwnd && calls == 1)
             let gpu = plan(.gpu, .automatic)
-            #expect(gpu.action == .start(deferSoftware: false))
-            #expect(gpu.directWarpHwnd == (hardware == false) && calls == 2)
+            #expect(gpu == automatic)
+            #expect(!gpu.directWarpHwnd && calls == 2)
         }
     }
 

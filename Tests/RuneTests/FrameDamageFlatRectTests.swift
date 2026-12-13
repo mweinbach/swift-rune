@@ -191,3 +191,55 @@ extension FrameDamageFlatRectTests {
         if case .rects(let r) = compare(a, b) { #expect(covered(r, 900, 600)) }
     }
 }
+
+extension FrameDamageFlatRectTests {
+    @Test func denseGlyphUpdatesStayLocalAroundAnOpaqueResizingPanel() {
+        let left = panel(252,40,1600,1000,10,fill), right = panel(240,40,1612,1000,10,fill)
+        var a = [left], b = [right]
+        for i in 0..<1100 {
+            let x = Float(280 + (i % 40) * 10), y = Float(80 + (i / 40) * 28)
+            a.append(glyph(x,y,Float(i)))
+            b.append(glyph(x - 12,y,Float(i)))
+        }
+        var scratch = FrameDamageScratch()
+        func changed(_ old: [RenderInstance], _ new: [RenderInstance]) -> FrameDamageArea {
+            FrameDamage.changed(oldFull: old, newFull: new, size: size, scratch: &scratch)
+        }
+        guard case let .rects(rects) = changed(a, b) else {
+            Issue.record("Dense text and a resizing opaque panel need only local repairs")
+            return
+        }
+        let area = rects.reduce(UInt64(0)) { $0 + FrameDamage.area64($1) }
+        #expect(area * 100 < 35 * 1920 * 1080)
+        #expect(rects.allSatisfy { FrameDamage.intersectRect($0, R(750,80,1820,1000)) == nil })
+
+        var otherOld = left, otherNew = right
+        otherOld.fill.x = 0.22
+        otherNew.fill.x = 0.22
+        #expect(changed(a + [otherOld], [otherNew] + b) == .many)
+        #expect(changed([blur] + a + [end], [blur] + b + [end]) == .all)
+        a[0].fill.w = 0.6
+        b[0].fill.w = 0.6
+        #expect(changed(a, b) == .many)
+    }
+
+    @Test func twoSmallTextPocketsAvoidAWindowSpanningUnion() {
+        var a = [RenderInstance](), b = [RenderInstance]()
+        for i in 0..<1100 {
+            let j = i % 550
+            let x = Float((i < 550 ? 40 : 1520) + (j % 25) * 9)
+            let y = Float((i < 550 ? 40 : 800) + (j / 25) * (i < 550 ? 10 : 8))
+            a.append(glyph(x, y, Float(i)))
+            b.append(glyph(x, y, Float(5000+i)))
+        }
+        var scratch = FrameDamageScratch()
+        guard case let .rects(rects) = FrameDamage.changed(oldFull: a, newFull: b, size: size, scratch: &scratch)
+        else {
+            Issue.record("Both text pockets should remain separate")
+            return
+        }
+        let area = rects.reduce(UInt64(0)) { $0 + FrameDamage.area64($1) }
+        #expect(area * 100 < 15 * 1920 * 1080)
+        #expect(covered(rects, 41, 41) && covered(rects, 1521, 801))
+    }
+}

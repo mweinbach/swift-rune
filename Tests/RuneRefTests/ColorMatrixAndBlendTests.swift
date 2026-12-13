@@ -52,7 +52,9 @@ struct ColorMatrixAndBlendTests {
             (.dstOver, SIMD4(0.0625, 0.28125, 0.5, 0.875)),
             (.srcAtop, SIMD4(0.1875, 0.21875, 0.25, 0.75)),
             (.dstOut, SIMD4(0, 0.125, 0.25, 0.375)),
-            (.xor, SIMD4(0.0625, 0.15625, 0.25, 0.5))
+            (.xor, SIMD4(0.0625, 0.15625, 0.25, 0.5)),
+            (.srcIn, SIMD4(0.1875, 0.09375, 0, 0.375)),
+            (.dstIn, SIMD4(0, 0.125, 0.25, 0.375))
         ]
         #expect(expected.count == BlendMode.allCases.count)
         for (mode, value) in expected {

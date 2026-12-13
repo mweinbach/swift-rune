@@ -596,7 +596,7 @@ public enum CpuBootBin {
                     let additiveParent = parent.map { plans[$0].additive } ?? false
                     let hole = cache ? SIMD4<Float>.zero : i.radii
                     let qt = quarterTurn(i)
-                    let flat = qt == nil && !cache && i.layerFadeStops == nil && opacity == 1.0 && !additive && !additiveParent && blendMode.isNormal && i.fade.w == 0
+                    let flat = qt == nil && !cache && !i.layerIsolated && i.layerFadeStops == nil && opacity == 1.0 && !additive && !additiveParent && blendMode.isNormal && i.fade.w == 0
                         && isScissorClip(i.clip, fade: i.fade) && hole.w == 0.0
                     let show: LayerShow = hidden ? .hidden : (flat ? .flat : .render)
                     scope[UInt32(idx)] = UInt32(plans.count)
@@ -615,6 +615,14 @@ public enum CpuBootBin {
                     let e = o.edges
                     plans[o.at].end = UInt32(idx)
                     guard plans[o.at].show != .hidden else { continue }
+                    // A visible non-normal child turns its direct scope into a
+                    // transparent group. Do this after clip and turn rejection.
+                    defer {
+                        if let parent = open.last?.at, plans[parent].show == .flat,
+                           plans[o.at].show != .hidden, !plans[o.at].blendMode.isNormal {
+                            plans[parent].show = .render
+                        }
+                    }
                     if let qt = o.turn {
                         let winClip = SIMD4<Float>(
                             max(0.0, max(o.clip.x, o.limit.x)),

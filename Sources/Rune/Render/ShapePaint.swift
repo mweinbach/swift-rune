@@ -258,15 +258,31 @@ extension Runtime {
                 let pad = (quantize && rawPad < 131_072.0) ? (ceil(rawPad * 64.0) / 64.0) : rawPad
                 let col = premulSIMD4(applyPressColor(pressTint.color, to: color, frac: pressTint.frac), opacity: localOpacity, srgb: srgbBlend)
                 guard col.w > 0.0005, ox.isFinite, oy.isFinite else { continue }
+                func window(_ p: SIMD2<Float>) -> SIMD2<Float> {
+                    let q = SIMD2(ox + p.x, oy + p.y)
+                    guard let (sin, cos, pivot) = turnSC else { return q }
+                    return ShapeGradientPaint.rotPx(q, pivot, sin, cos)
+                }
+                func vertex(_ p: Vec2) -> SIMD2<Float> { window(SIMD2(p.x, p.y)) }
+                if localOpacity >= 1, col.w >= 1, activeFade == .zero,
+                   let shiftable = op.opaqueDashes(scale: strokeScale, k: SIMD2(sx, sy), quantize: quantize,
+                       segment: { a, b, _, round in
+                           instances.append(segment(window(a), window(b), halfWidth: hw, pad: pad, round: round, fill: col))
+                           marks.append(0)
+                       }, corner: { mesh in
+                           ShapeSolidPaint.push(mesh.vertices, mesh.triangles, at: vertex, fill: col,
+                                                clip: activeClip, fade: activeFade, instances: &instances, marks: &marks)
+                       }) {
+                    if !shiftable {
+                        unshiftable = true
+                        opUnquantized = true
+                    }
+                    continue
+                }
                 if let (mesh, ink) = op.strokeMesh(scale: strokeScale, color: col, k: SIMD2(sx, sy),
                                                   quantize: quantize, cache: strokeMeshCache) {
                     unshiftable = true
                     opUnquantized = true
-                    func vertex(_ p: Vec2) -> SIMD2<Float> {
-                        let q = SIMD2(ox + p.x, oy + p.y)
-                        guard let (sin, cos, pivot) = turnSC else { return q }
-                        return ShapeGradientPaint.rotPx(q, pivot, sin, cos)
-                    }
                     ShapeSolidPaint.push(mesh.vertices, mesh.triangles, at: vertex, fill: ink,
                                          clip: activeClip, fade: activeFade, instances: &instances, marks: &marks)
                     continue

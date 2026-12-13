@@ -172,17 +172,16 @@ extension RenderTierTests {
         #expect(requests == 1 && checks == 1 && enumerations == 2)
     }
 
-    @Test func preferGpuBypassesIdleDeferralEvenForSoftwareAdapters() {
+    @Test func preferGpuDefersSoftwareOnAutomaticDesktopAdapters() {
         var probed = false
         let choice = Win32CpuHandover.idleHandover(mode: .gpu, policy: .automatic, readyAndDue: true) {
             probed = true
             return false
         }
-        #expect(choice == .start(deferSoftware: false))
-        // Probe to choose a plain HWND for WARP, without skipping the job.
+        #expect(choice == .deferSoftware)
         #expect(probed)
-        #expect(!LinuxCpuHandover.defersSoftware(mode: .gpu, policy: .automatic))
-        #expect(!CpuFirst.gpu.opensOnCPU(policy: .automatic, transparent: false,
+        #expect(LinuxCpuHandover.defersSoftware(mode: .gpu, policy: .automatic))
+        #expect(CpuFirst.gpu.opensOnCPU(policy: .automatic, transparent: false,
                                          hasGPU: false, poolGPU: .cpu))
         #expect(CpuFirst.auto.opensOnCPU(policy: .automatic, transparent: false,
                                          hasGPU: false, poolGPU: .cpu))

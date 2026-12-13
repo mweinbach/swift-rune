@@ -64,6 +64,16 @@ extension Shape.Op {
         scale: Float, color: SIMD4<Float>, clip: SIMD4<Float>, primitives: inout [Primitive],
         origin: SIMD2<Float>, k: SIMD2<Float>, quantize: Bool, cache: StrokeMeshCache
     ) -> Bool {
+        if color.w >= 1, origin.x.isFinite, origin.y.isFinite,
+           opaqueDashes(scale: scale, k: k, quantize: quantize, segment: { a, b, width, round in
+               primitives.append(.segment(from: origin + a, to: origin + b, width: width,
+                                          color: color, roundCap: round, clip: clip))
+           }, corner: { mesh in
+               ShapeSolidPaint.triangles(mesh.vertices, mesh.triangles, at: { origin + SIMD2($0.x, $0.y) },
+                                         fill: { _ in color }) { a, b, c, mask, ink in
+                   primitives.append(.triangle(v0: a, v1: b, v2: c, aaMask: UInt8(mask), color: ink, clip: clip))
+               }
+           }) != nil { return true }
         guard let (mesh, ink) = strokeMesh(scale: scale, color: color, k: k, quantize: quantize, cache: cache) else { return false }
         guard origin.x.isFinite && origin.y.isFinite else { return true }
         ShapeSolidPaint.triangles(mesh.vertices, mesh.triangles, at: { origin + SIMD2($0.x, $0.y) },

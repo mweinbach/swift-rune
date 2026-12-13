@@ -1028,6 +1028,8 @@ static void composite_blend(const RuneGLAPI *gl, int mode, int additive) {
         case 7: rgb_src = GL_DST_ALPHA; alpha_src = GL_ZERO; alpha_dst = GL_ONE; break;
         case 8: rgb_src = alpha_src = GL_ZERO; break;
         case 9: rgb_src = alpha_src = GL_ONE_MINUS_DST_ALPHA; break;
+        case 10: rgb_src = alpha_src = GL_DST_ALPHA; rgb_dst = alpha_dst = GL_ZERO; break;
+        case 11: rgb_src = alpha_src = GL_ZERO; rgb_dst = alpha_dst = GL_SRC_ALPHA; break;
         default: if (additive) rgb_dst = alpha_dst = GL_ONE; break;
     }
     gl->BlendEquationSeparate(equation, GL_FUNC_ADD);
@@ -1279,8 +1281,8 @@ static FrameStyle unpack_style(const RuneGLLayers *layers, int kind, const void 
     if (kind == 8 && lanes[16] >= 0 && lanes[16] <= 65535 && truncf(lanes[16]) == lanes[16]) {
         unsigned flags = (unsigned)lanes[16];
         style.additive = (int)(flags & 1u);
-        style.blend_mode = (int)((flags >> 1) & 255u);
-        if (style.blend_mode > 9) style.blend_mode = 0;
+        style.blend_mode = (int)((flags >> 1) & 127u);
+        if (style.blend_mode > 11) style.blend_mode = 0;
     }
     // params.w: 1 = El.cache layer, 2 = El.shader layer.
     style.cached = kind == 8 && lanes[19] >= 0.5f && lanes[19] < 1.5f;

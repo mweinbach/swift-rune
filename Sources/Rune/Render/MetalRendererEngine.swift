@@ -943,7 +943,7 @@ internal final class RenderFrameEngine {
         if !hasPlan(for: frame, viewport: (targetW, targetH)) || !canRepeatCutouts(format: target.pixelFormat) {
             prepareLayersForFrame(frame: frame, viewport: (targetW, targetH), surface: target.pixelFormat)
         }
-        if let range, layersPool.splitsLayer(range) {
+        if let range, layersPool.splitsLayer(range, restoringInlineClips: rootScissor != nil) {
             return .failure(RenderFrameInputError("drawRange cannot split a layer scope"))
         }
         if rootScissor == nil { backdropBlur?.beginFrame() }
@@ -1047,7 +1047,8 @@ internal final class RenderFrameEngine {
         let sliceRange = range?.clamped(to: 0..<instances.count) ?? (0..<instances.count)
 
         let springsActive: Bool
-        if let bindings = springBindings, !bindings.nodes.isEmpty, bindings.ids.count >= instances.count {
+        if let bindings = springBindings, !bindings.nodes.isEmpty, bindings.ids.count >= instances.count,
+           bindings.nodesBuffer != nil, bindings.idsBuffer != nil {
             springsActive = true
         } else {
             springsActive = false
@@ -1246,20 +1247,18 @@ internal final class RenderFrameEngine {
                 enc.setVertexBytes(&g, length: MemoryLayout<RenderGlobals>.stride, index: 1)
                 enc.setFragmentBytes(&g, length: MemoryLayout<RenderGlobals>.stride, index: 1)
             }
-            enc.setFragmentTexture(glyphTex, index: 0)
+            var pass = PassRenderState()
+            pass.bindTexture(glyphTex, index: 0, to: enc)
             let layer = scope.isLayer
             let flags: UInt32 = (layer ? 2 : 0) | (springsActive ? 8 : 0)
-            var compactBound = false
-            enc.setRenderPipelineState(widePipeline)
             func drawWide(_ range: Range<Int>) {
-                if compactBound {
-                    enc.setRenderPipelineState(widePipeline)
-                    compactBound = false
-                }
-                enc.setVertexBuffer(instanceBuffer, offset: range.lowerBound * MemoryLayout<RenderInstance>.stride, index: 0)
-                if springsActive, let bindings = springBindings {
-                    enc.setVertexBuffer(bindings.nodesBuffer, offset: 0, index: 2)
-                    enc.setVertexBuffer(bindings.idsBuffer, offset: range.lowerBound * MemoryLayout<UInt32>.stride, index: 3)
+                pass.bindPipeline(widePipeline, to: enc)
+                pass.bindVertex(instanceBuffer, offset: range.lowerBound * MemoryLayout<RenderInstance>.stride,
+                                index: 0, to: enc)
+                if springsActive, let nodes = springBindings?.nodesBuffer, let ids = springBindings?.idsBuffer {
+                    pass.bindVertex(nodes, offset: 0, index: 2, to: enc)
+                    pass.bindVertex(ids, offset: range.lowerBound * MemoryLayout<UInt32>.stride,
+                                    index: 3, to: enc)
                 }
                 observation?.observe(range, flags: flags)
                 frameDraws.addDraws()
@@ -1275,8 +1274,7 @@ internal final class RenderFrameEngine {
                         case .compact(let wide, let packed, let block, let isLCD):
                             observation?.observe(wide, flags: flags | 1 | (isLCD ? 4 : 0))
                             frameDraws.addDraws()
-                            compact.draw(packed, styleBlock: block, isLCD: isLCD, encoder: enc)
-                            compactBound = true
+                            compact.draw(packed, styleBlock: block, isLCD: isLCD, encoder: enc, pass: &pass)
                         }
                     }
                 }
@@ -1285,11 +1283,13 @@ internal final class RenderFrameEngine {
                 ShaderSourceRegistry.shared.override(named: cutouts == nil ? "extended_paint" : "inline_cutout") == nil
             func bindImage(_ image: MTLTexture, page: Int = 0) {
                 let plain = usePlainView ? uploader.plainImageView(image, page: page) : nil
-                enc.setFragmentTexture(plain ?? image, index: 1)
+                pass.bindTexture(plain ?? image, index: 1, to: enc)
                 if extendedPaint {
                     // Native block pages retain their own transfer format.
                     var transfer: UInt32 = plain != nil ? 2 : (image.pixelFormat == .rgba8Unorm_srgb ? 1 : 0)
-                    enc.setFragmentBytes(&transfer, length: MemoryLayout<UInt32>.stride, index: 3)
+                    if pass.changeTransfer(transfer) {
+                        enc.setFragmentBytes(&transfer, length: MemoryLayout<UInt32>.stride, index: 3)
+                    }
                 }
             }
             if let cutouts {
@@ -1305,7 +1305,7 @@ internal final class RenderFrameEngine {
                     let leaf = Int(draw.leafInstance)
                     drawWide(leaf..<(leaf + 1))
                 }
-            } else if !imageRuns.isEmpty && (imagePages.count > 1 || glyphPages.count > 1 || missingPage != nil) {
+            } else if !imageRuns.isEmpty && (imagePages.count > 1 || glyphPages.count > 1 || missingPage != nil || uploader.usesMissingGlyphPage) {
                 while runCursor < imageRuns.count && imageRuns[runCursor].0.upperBound <= start { runCursor += 1 }
                 var next = runCursor
                 while next < imageRuns.count && imageRuns[next].0.lowerBound < end {
@@ -1317,12 +1317,13 @@ internal final class RenderFrameEngine {
                     let boundTex: MTLTexture?
                     switch bind {
                     case .image(let p):
-                        enc.setFragmentTexture(glyphTex, index: 0)
+                        pass.bindTexture(glyphTex, index: 0, to: enc)
                         imageIndex = p
                         boundTex = p < imagePages.count ? imagePages[p] : missingPage
                     case .glyph(let p):
-                        let index = p + 1 // RenderBatchBind indexes Rust's overflow pages, excluding page zero.
-                        enc.setFragmentTexture(glyphPages.indices.contains(index) ? glyphPages[index] : glyphTex, index: 0)
+                        guard let index = RunKind.resolveGlyphPage(p + 1, available: glyphPages.count,
+                                                                   kinds: uploader.batchKinds, span: lo..<hi) else { continue }
+                        pass.bindTexture(glyphPages[index], index: 0, to: enc)
                         boundTex = imageTex
                     }
                     if let bt = boundTex { bindImage(bt, page: imageIndex) }
@@ -1639,17 +1640,11 @@ internal final class RenderFrameEngine {
                         let top = stack[stack.count - 1]
                         let tw = top.texture.width
                         let th = top.texture.height
-                        var x0 = min(max(Int(floorf(inst.clip.x) - top.origin.x), 0), tw)
-                        var y0 = min(max(Int(floorf(inst.clip.y) - top.origin.y), 0), th)
-                        var x1 = min(max(Int(ceilf(inst.clip.z) - top.origin.x), 0), tw)
-                        var y1 = min(max(Int(ceilf(inst.clip.w) - top.origin.y), 0), th)
-                        if let outer = scissorStack.last ?? nil {
-                            x0 = max(x0, outer.x)
-                            y0 = max(y0, outer.y)
-                            x1 = min(x1, outer.x + outer.width)
-                            y1 = min(y1, outer.y + outer.height)
+                        let outer = (scissorStack.last ?? nil).map {
+                            SIMD4(Int32($0.x), Int32($0.y), Int32($0.x + $0.width), Int32($0.y + $0.height))
                         }
-                        if x1 <= x0 || y1 <= y0 {
+                        guard let clipped = DamageCull.inlineScissor(inst.clip, origin: top.origin,
+                                                                      size: (UInt32(tw), UInt32(th)), parent: outer) else {
                             let matchEnd = findMatchingLayerEnd(from: i)
                             while surfaceCursor < frame.surfaces.count && Int(frame.surfaces[surfaceCursor].beforeInstance) <= matchEnd {
                                 surfaceCursor += 1
@@ -1658,7 +1653,8 @@ internal final class RenderFrameEngine {
                             i = matchEnd + 1
                             continue
                         }
-                        scissorStack.append(MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0))
+                        scissorStack.append(MTLScissorRect(x: Int(clipped.x), y: Int(clipped.y),
+                            width: Int(clipped.z - clipped.x), height: Int(clipped.w - clipped.y)))
                         layerScopeStack.append(.inline(pushedScissor: true))
                     } else {
                         layerScopeStack.append(.inline(pushedScissor: false))
@@ -3425,7 +3421,13 @@ internal extension RenderFrameEngine {
 
         damageLock.lock()
         let cached: (rects: [SIMD4<UInt32>], runs: SharedDamageRuns)?
-        if let key = damage.cycleCacheKey,
+        if indices.contains(where: { instances.indices.contains(Int($0)) && instances[Int($0)].primitiveKind == .layer }) {
+            // A cycle can cross the opaque-to-faded threshold without moving
+            // a vertex. Its old inline runs no longer describe the new scope.
+            damage.cycleCacheKey = nil
+            damage.cycleCacheValue = nil
+            cached = nil
+        } else if let key = damage.cycleCacheKey,
            key.paint == paint && key.width == size.0 && key.height == size.1 && key.indices == indices {
             cached = damage.cycleCacheValue
         } else {
@@ -3690,6 +3692,13 @@ internal extension RenderFrameEngine {
 
                 if let runs, rectIdx < runs.runs.count {
                     for run in runs.runs[rectIdx] {
+                        var runScissor = scissor
+                        if let clip = runs.inlineClips[run.lowerBound] {
+                            let b = DamageCull.intersection(clip, DamageCull.edges(rect))
+                            if DamageCull.empty(b) { continue }
+                            runScissor = MTLScissorRect(x: Int(b.x), y: Int(b.y),
+                                                       width: Int(b.z - b.x), height: Int(b.w - b.y))
+                        }
                         if case .failure(let err) = draw(
                             frame: frame,
                             into: workingTexture,
@@ -3699,7 +3708,7 @@ internal extension RenderFrameEngine {
                             backdropHook: nil,
                             range: run,
                             defaultUI: true,
-                            rootScissor: scissor,
+                            rootScissor: runScissor,
                             loadExisting: true, backdropReplay: replay
                         ) {
                             drawFailure = err

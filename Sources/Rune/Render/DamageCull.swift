@@ -218,29 +218,84 @@ enum DamageCull {
         }
     }
 
+    /// Plain integer clips can be restored directly on a damage draw. Additive,
+    /// transformed and filtered parents are collapsed before reaching a child.
+    static func plainInline(_ item: RenderInstance) -> Bool {
+        let c = item.clip
+        guard item.primitiveKind == .layer, item.params.x == 0, item.params.w == 0,
+              item.fill.w == 1, item.radii.w == 0, item.fade == .zero,
+              item.layerTransform == nil, layerBlurSigma(item.params.z) == 0,
+              c.z > c.x, c.w > c.y else { return false }
+        return CpuBootBin.Bins.isScissorClip(c, fade: item.fade)
+    }
+
+    static func intersection(_ a: Edges, _ b: Edges) -> Edges {
+        Edges(max(a.x, b.x), max(a.y, b.y), min(a.z, b.z), min(a.w, b.w))
+    }
+
+    static func inlineScissor(_ clip: SIMD4<Float>, origin: SIMD2<Float>, size: Size, parent: Edges?) -> Edges? {
+        guard origin.x.isFinite, origin.y.isFinite else { return nil }
+        let local = clip - SIMD4(origin.x, origin.y, origin.x, origin.y)
+        guard let bounds = paddedEdges(local, pad: 0, size: size) else { return nil }
+        let result = parent.map { intersection(bounds, $0) } ?? bounds
+        return empty(result) ? nil : result
+    }
+
     static func buildUnits(_ instances: [RenderInstance], size: Size,
                            into units: inout [Unit]) throws(LoopDamageDecline) {
         units.removeAll(keepingCapacity: true)
-        var index = 0
-        while index < instances.count {
-            let start = index
-            var depth = 0
-            var r = Edges.zero
-            repeat {
-                guard index < instances.count else {
-                    units.removeAll(keepingCapacity: true)
-                    throw LoopDamageDecline("open layer")
-                }
+        let balanced = withUnsafeTemporaryAllocation(of: Int.self, capacity: 64) { stack in
+            var open = 0
+            var spill: [Int] = []
+            func pop() -> Int? {
+                if let value = spill.popLast() { return value }
+                guard open > 0 else { return nil }
+                open -= 1
+                return stack[open]
+            }
+            var index = 0
+            while index < instances.count {
+                var start = index
                 let item = instances[index]
-                r = union(r, bounds(item, size: size))
-                switch item.primitiveKind {
-                case .layer: depth += 1
-                case .layerEnd: depth -= 1
-                default: break
+                if item.primitiveKind == .layer {
+                    if plainInline(item) {
+                        if open < stack.count { stack[open] = units.count; open += 1 }
+                        else { spill.append(units.count) }
+                        units.append(Unit(range: index..<(index + 1), bounds: .zero))
+                        index += 1
+                        continue
+                    }
+                    // A blend child makes the enclosing plain layer an
+                    // isolated group. Include its earlier siblings too.
+                    if !item.layerBlendMode.isNormal, let parent = pop() {
+                        start = units[parent].range.lowerBound
+                        units.removeLast(units.count - parent)
+                        index = start
+                    }
+                    var depth = 0, edges = Edges.zero
+                    repeat {
+                        guard index < instances.count else { return false }
+                        let child = instances[index]
+                        edges = union(edges, bounds(child, size: size))
+                        switch child.primitiveKind {
+                        case .layer: depth += 1
+                        case .layerEnd: depth -= 1
+                        default: break
+                        }
+                        index += 1
+                    } while depth > 0
+                    units.append(Unit(range: start..<index, bounds: edges))
+                } else {
+                    if item.primitiveKind == .layerEnd && pop() == nil { return false }
+                    index += 1
+                    units.append(Unit(range: start..<index, bounds: bounds(item, size: size)))
                 }
-                index += 1
-            } while depth > 0
-            units.append(Unit(range: start..<index, bounds: r))
+            }
+            return open == 0 && spill.isEmpty
+        }
+        if !balanced {
+            units.removeAll(keepingCapacity: true)
+            throw LoopDamageDecline("open layer")
         }
     }
 

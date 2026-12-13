@@ -186,3 +186,68 @@ extension FrameDamage {
         }
     }
 }
+
+// crates/rune/src/window/surface/damage/diff/many_flat.rs
+extension FrameDamage {
+    struct ManyPair {
+        let oldIndex, newIndex: Int
+        let interior: PixelRect
+        let identical: Bool
+    }
+
+    /// Split an otherwise dense edit at a few large, uniquely styled opaque
+    /// panels. Their interiors subtract damage from the panels alone, never
+    /// from other content drawn above them.
+    static func manyFlatPairs(_ old: ArraySlice<RenderInstance>, _ new: ArraySlice<RenderInstance>,
+                              prefix: ArraySlice<RenderInstance>, size: (UInt32, UInt32)) -> [ManyPair] {
+        struct Panel {
+            let index, layer: Int
+            var repeated = false
+        }
+        func collect(_ stream: ArraySlice<RenderInstance>) -> [UInt64: Panel] {
+            var result = [UInt64: Panel]()
+            var layer = 0
+            for i in stream.indices {
+                let q = stream[i]
+                if q.params.y == KIND_LAYER || q.params.y == KIND_LAYER_END { layer += 1; continue }
+                guard q.params.y == KIND_RECT, q.rect.z * q.rect.w >= 4096, flatOpaque(q),
+                      let bounds = instanceBounds(q, size: size), area64(bounds) >= 4096 else { continue }
+                let key = ScrollDamage.flatStyleHash(q)
+                if result[key] != nil { result[key]?.repeated = true }
+                else if result.count < 32 { result[key] = Panel(index: i, layer: layer) }
+            }
+            return result
+        }
+        let a = collect(old)
+        guard !a.isEmpty else { return [] }
+        let b = collect(new)
+        guard !b.isEmpty, middleLayersSafe(prefix: prefix, old: old, new: new) else { return [] }
+        func isLayer(_ q: RenderInstance) -> Bool { q.params.y == KIND_LAYER || q.params.y == KIND_LAYER_END }
+        guard old.lazy.filter(isLayer).elementsEqual(new.lazy.filter(isLayer), by: instancesBitEqual) else {
+            return []
+        }
+        var candidates = [ManyPair]()
+        for (key, left) in a where !left.repeated {
+            guard let right = b[key], !right.repeated, right.layer == left.layer else { continue }
+            let i = left.index, j = right.index
+            guard sameFlatStyle(old[i], new[j]) else { continue }
+            let identical = instancesBitEqual(old[i], new[j])
+            if identical && old.count == new.count && i - old.startIndex == j - new.startIndex { continue }
+            guard let common = sharedOpaqueInterior(old[i], new[j], size: size), area64(common) >= 4096
+            else { continue }
+            candidates.append(ManyPair(oldIndex: i, newIndex: j, interior: common, identical: identical))
+        }
+        candidates.sort {
+            let x = area64($0.interior), y = area64($1.interior)
+            return x == y ? $0.oldIndex < $1.oldIndex : x > y
+        }
+        var selected = [ManyPair]()
+        for pair in candidates {
+            if selected.allSatisfy({ ($0.oldIndex < pair.oldIndex) == ($0.newIndex < pair.newIndex) }) {
+                selected.append(pair)
+                if selected.count == 8 { break }
+            }
+        }
+        return selected.sorted { $0.oldIndex < $1.oldIndex }
+    }
+}

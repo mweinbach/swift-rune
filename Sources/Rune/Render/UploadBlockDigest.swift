@@ -160,7 +160,12 @@ struct InstanceDiffOutcome: Equatable {
                     if !layerStructureChanged && Self.changesLayerStructure(before, item) { layerStructureChanged = true }
                     if complete { return scan.truncated(at: offset) }
                     scan.observe(offset: offset, instance: item)
-                    if invalidateOcclusion && layersTouched { continue }
+                    // Once coverage is invalidated, a flat non-marker can no
+                    // longer contribute any new outcome flags. Keep the page
+                    // and image classifications above, skip its byte compare.
+                    if invalidateOcclusion && (layersTouched || (scopes.isEmpty
+                        && before.params.y != KIND_LAYER && before.params.y != KIND_LAYER_END
+                        && item.params.y != KIND_LAYER && item.params.y != KIND_LAYER_END)) { continue }
                     if InstanceBytes.same(a, b, index) { continue }
                     if !invalidateOcclusion && !InstanceOcclusion.preservesOcclusion(old: before, new: item) {
                         invalidateOcclusion = true

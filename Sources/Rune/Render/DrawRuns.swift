@@ -103,6 +103,22 @@ public enum RunKind: UInt8, Equatable, Sendable {
 
     case rectFast, rectFastLarge, rectOpaqueFlat, rectOpaqueFlatLarge
 
+    var isGlyph: Bool {
+        switch self {
+        case .atlasGlyph, .outlineGlyph, .lcdGlyph, .lcdOutlineGlyph: true
+        default: false
+        }
+    }
+
+    /// Missing secondary atlas bindings never fall back to page zero for
+    /// glyph draws. Non-glyph runs sharing the binding can still render.
+    static func resolveGlyphPage(_ page: Int, available: Int, kinds: [RunKind], span: Range<Int>) -> Int? {
+        if page >= 0 && page < available { return page }
+        guard available > 0, span.lowerBound >= 0, span.upperBound <= kinds.count,
+              !kinds[span].contains(where: { $0.isGlyph }) else { return nil }
+        return 0
+    }
+
     public var isRect: Bool {
         switch self {
         case .rect, .rectLarge, .rectFast, .rectFastLarge, .rectOpaqueFlat, .rectOpaqueFlatLarge: true

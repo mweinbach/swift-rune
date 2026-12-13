@@ -394,9 +394,9 @@ public enum LinuxCpuHandover {
         !life.isShown || minimized || (!owed && !life.isUncovered)
     }
 
-    /// Whether an idle handover defers a software GPU (`CpuFirst.auto` + automatic adapter).
+    /// Whether an idle handover defers a software GPU (automatic adapter, CPU-first launch).
     public static func defersSoftware(mode: CpuFirst, policy: AdapterPolicy) -> Bool {
-        mode == .auto && policy == .automatic
+        (mode == .auto || mode == .gpu) && policy == .automatic
     }
 
     /// Action produced by `watchStep` at the start of an event-loop turn.

@@ -316,10 +316,12 @@ extension DamageHazards {
         guard !blurs.isEmpty else { return (cull, false) }
         var output: [[Range<Int>]] = []
         var samples = false
+        var clips = cull.inlineClips
         for (row, rect) in zip(cull.runs, rects) {
             var ranges: [Range<Int>] = []
             var index = 0
             for run in row {
+                let begin = ranges.count
                 var start = run.lowerBound
                 while index < blurs.count, blurs[index].at < run.upperBound {
                     let blur = blurs[index]
@@ -333,10 +335,13 @@ extension DamageHazards {
                     start = blur.at + 1
                 }
                 if start < run.upperBound { ranges.append(start..<run.upperBound) }
+                if let clip = cull.inlineClips[run.lowerBound] {
+                    for part in ranges[begin...] { clips[part.lowerBound] = clip }
+                }
             }
             output.append(ranges)
         }
-        return (SharedDamageRuns(runs: output, layersReached: cull.layersReached), samples)
+        return (SharedDamageRuns(runs: output, layersReached: cull.layersReached, inlineClips: clips), samples)
     }
 }
 

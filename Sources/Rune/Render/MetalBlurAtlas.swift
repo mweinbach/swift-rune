@@ -35,6 +35,7 @@ final class MetalBlurAtlas {
 
     func clearRendered() { rendered.removeAll(keepingCapacity: true) }
     private var plan = BlurAtlasPlan()
+    private var planning = BlurAtlasPlan.Scratch()
     private var scopes: [LayerPlanScope] = []
     private var draws: [Int: SavedDraw] = [:]
     private var batch: BlurAtlasBatch?
@@ -51,7 +52,7 @@ final class MetalBlurAtlas {
     }
 
     var cpuBytes: Int {
-        var total = DamageMemory.bytes(scopes) + DamageMemory.bytes(plan.pages)
+        var total = planning.cpuBytes + DamageMemory.bytes(scopes) + DamageMemory.bytes(plan.pages)
         for page in plan.pages { total += DamageMemory.bytes(page.tiles) }
         total += RenderHeapStorage.mapBytes(targets) + RenderHeapStorage.mapBytes(draws)
         if let batch { total += DamageMemory.bytes(batch.instances) + DamageMemory.bytes(batch.commands) }
@@ -69,6 +70,7 @@ final class MetalBlurAtlas {
 
     func clear(shaders: Bool = false) {
         reset()
+        planning = .init()
         targets.removeAll()
         clearRendered()
         lastRead = nil
@@ -132,7 +134,7 @@ final class MetalBlurAtlas {
         guard enabled else { return [] }
         let limit = min(BlurAtlasPlan.maxDimension, GpuDeviceLimits.metalTextureDimension(device))
         let candidate = BlurAtlasPlan(scopes: input, effects: effects, surfacePositions: surfacePositions,
-                                    maxDimension: limit)
+                                    maxDimension: limit, scratch: &planning)
         guard !candidate.pages.isEmpty else { return [] }
         guard preparePipeline(device, format: format, composite: true),
               preparePipeline(device, format: root, composite: true) else { return [] }
@@ -399,6 +401,9 @@ extension RenderFrameEngine {
                 image = imagePages.indices.contains(index) ? imagePages[index] : (index == 0 ? defaultImage : missing)
             case .glyph(let index):
                 let i = index + 1
+                if !glyphPages.indices.contains(i), records[range].contains(where: { $0.params.y == KIND_GLYPH }) {
+                    return
+                }
                 encoder.setFragmentTexture(glyphPages.indices.contains(i) ? glyphPages[i] : glyphPages.first, index: 0)
                 image = defaultImage
             }

@@ -64,6 +64,7 @@ internal struct InstanceUploadBaseline {
     var lastUsed: TimeInterval
     var occlusion = InstanceOcclusion()
     var scopes: [ClosedRange<Int>] = []
+    var exclusions: [Range<Int>] = []
 
     var shadow: [RenderInstance]? {
         if case let .shadow(held) = content { return held }
@@ -72,6 +73,7 @@ internal struct InstanceUploadBaseline {
 
     var heapBytes: Int {
         let ranges = scopes.capacity * MemoryLayout<ClosedRange<Int>>.stride
+            + exclusions.capacity * MemoryLayout<Range<Int>>.stride
         switch content {
         case let .shadow(held): return ranges + held.capacity * InstanceBytes.stride
         case let .hashes(blocks): return ranges + blocks.capacity * MemoryLayout<InstanceBlockDigest>.stride
@@ -175,32 +177,41 @@ internal struct InstanceUploadBaseline {
             return .rejected(.surfaceOrEnvChanged, checked: 0)
         }
         guard env.glyphEpoch == stamp.glyphEpoch, env.glyphResets == stamp.glyphResets,
-              env.glyphPageCount == stamp.glyphPageCount, env.glyphRevisions == stamp.glyphRevisions,
-              env.glyphOverwriteEpochs == stamp.glyphOverwriteEpochs, env.matchesGlyphBindings(stamp),
+              env.matchesGlyphBindings(stamp),
               env.lcd == stamp.lcd, env.subpixel == stamp.subpixel, proof.textEmitKey == stream.textEmitKey else {
             return .rejected(.atlasEpochChanged, checked: 0)
         }
-        guard env.imageEpoch == stamp.imageEpoch, env.imagePageCount == stamp.imagePageCount,
-              env.imageRevisions == stamp.imageRevisions else {
+        guard env.matchesImageBindings(stamp) else {
             return .rejected(.imageEpochChanged, checked: 0)
         }
         let spans = proof.cleanSpans
         if !previous.flat {
-            guard !previous.scopes.isEmpty,
+            guard !previous.scopes.isEmpty || !previous.exclusions.isEmpty,
                   UploadLayerLayout.split(prefix, crossing: previous.scopes) == nil,
                   suffix == 0 || UploadLayerLayout.split(end, crossing: previous.scopes) == nil,
-                  proof.prefixHasLayers || previous.scopes[0].lowerBound >= prefix else {
+                  proof.prefixHasLayers || ((previous.scopes.first?.lowerBound ?? .max) >= prefix
+                     && (suffix == 0 || (previous.scopes.last?.upperBound ?? -1) < end)),
+                  !previous.exclusions.contains(where: {
+                      $0.lowerBound < prefix || (suffix > 0 && $0.upperBound > end)
+                  }) else {
                 return .rejected(.layerOrEffectActive, checked: 0)
             }
         }
         // Carry depth across gaps. An interior range below depth zero must
         // be balanced on its own and strictly inside one old top-level scope.
-        func step(_ range: Range<Int>, depth: inout Int) -> Bool {
+        var openEffect = false, openCleanSpan = false
+        func step(_ range: Range<Int>, depth: inout Int, gap: Bool = true) -> Bool {
             for instance in instances[range] {
                 let k = instance.params.y
                 if k == KIND_LAYER { depth += 1 }
-                else if k == KIND_LAYER_END { depth -= 1 }
-                if depth < 0 || k == KIND_EFFECT || k == KIND_BACKDROP_BLUR { return false }
+                else if k == KIND_LAYER_END {
+                    depth -= 1
+                    if depth < 0 { return false }
+                    if gap && depth == 0 { openEffect = false; openCleanSpan = false }
+                } else if k == KIND_EFFECT || k == KIND_BACKDROP_BLUR {
+                    guard gap, proof.hasEffectGaps, !openCleanSpan else { return false }
+                    if depth > 0 { openEffect = true }
+                }
             }
             return true
         }
@@ -211,7 +222,12 @@ internal struct InstanceUploadBaseline {
                 return .rejected(.layerOrEffectActive, checked: 0)
             }
             cursor = stop
-            if stop > firstCustom && start < lastCustom { return .rejected(.surfaceOrEnvChanged, checked: 0) }
+            if env.crossesCustomDraw(start..<stop) || stamp.crossesCustomDraw(start..<stop) {
+                return .rejected(.surfaceOrEnvChanged, checked: 0)
+            }
+            if previous.exclusions.contains(where: { $0.overlaps(start..<stop) }) {
+                return .rejected(.layerOrEffectActive, checked: 0)
+            }
             let enclosing = UploadLayerLayout.split(start, crossing: previous.scopes)
             if enclosing == nil && UploadLayerLayout.split(stop, crossing: previous.scopes) == nil {
                 guard depth == 0,
@@ -220,10 +236,11 @@ internal struct InstanceUploadBaseline {
                 }
             } else {
                 var local = 0
-                guard proof.prefixHasLayers, depth > 0, let enclosing, stop <= enclosing.upperBound,
-                      step(start..<stop, depth: &local), local == 0 else {
+                guard !openEffect, proof.prefixHasLayers, depth > 0, let enclosing, stop <= enclosing.upperBound,
+                      step(start..<stop, depth: &local, gap: false), local == 0 else {
                     return .rejected(.layerOrEffectActive, checked: 0)
                 }
+                openCleanSpan = true
             }
         }
         guard step(cursor..<end, depth: &depth), depth == 0 else {
@@ -326,8 +343,15 @@ internal struct InstanceWritePlan {
                 if retainHashes { baseline.content = .hashes(InstanceBlockDigest.blocks(instances)) }
             }
             if !flat {
-                baseline.scopes = !outcome.layerStructureChanged && compatible
-                    ? previous?.scopes ?? [] : InstanceDiffOutcome.scopes(instances)
+                if compatible, !outcome.layerStructureChanged, !outcome.layersTouched, let previous {
+                    baseline.scopes = previous.scopes
+                    baseline.exclusions = previous.exclusions
+                } else if let layout = UploadLayerLayout(instances) {
+                    baseline.scopes = layout.scopes
+                    baseline.exclusions = layout.exclusions
+                } else {
+                    baseline.scopes = InstanceDiffOutcome.scopes(instances)
+                }
             }
             baseline.occlusion.update(previous: compatible ? previous : nil, instances: instances,
                                       spans: spans, fences: environment.surfaceFences,

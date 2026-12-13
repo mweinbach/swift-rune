@@ -224,6 +224,9 @@ void rune_gl_frame_damage_layers(RuneGL *renderer);
 
 int rune_gl_frame_damage_runs(RuneGL *renderer, const RuneGLDamageRun *runs, size_t count,
                               size_t instance_count);
+/* Optional top-left (left,top,right,bottom) scissor per submitted run.
+ * Storage is borrowed with the corresponding rune_gl_frame_damage_runs. */
+void rune_gl_frame_damage_run_clips(RuneGL *renderer, const int32_t *clips, size_t count);
 void rune_gl_end_damage_plan(RuneGL *renderer, int success);
 /* Give back the root backing and invalidate its damage history, preserving
  * whether damage is enabled and keeping all other atlas/layer caches. */

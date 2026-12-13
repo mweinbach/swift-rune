@@ -255,4 +255,106 @@ struct UploadCleanSpansTests {
         #expect(frame.uploadPrefixProof?.cleanSpans.isEmpty == true)
         #expect(publish(row, &tracker).uploadPrefixProof?.cleanSpans.isEmpty == true)
     }
+
+    @Test func unsubmittedUnchangedBuildsRestoreTheDisplayedBaseline() throws {
+        var tracker = UploadPrefixTracker(), paint: UInt64 = 0
+        func build(_ row: [RenderInstance]) -> RenderFrame {
+            paint += 1
+            var frame = RenderFrame(width: 1024, height: 64, instances: row)
+            tracker.finish(&frame, paint: paint, scale: 1, viewport: SIMD2(1024, 64),
+                           textEmitKey: 1, glyphResets: 0, eligible: true, strict: true, retained: true)
+            return frame
+        }
+        var row = items()
+        let first = build(row), initial = plan(first)
+        let presented = try #require(SettledWindowFrame(first, scale: 1))
+        for _ in 0..<2 {
+            let skipped = build(row)
+            let candidate = try #require(SettledWindowFrame(skipped, scale: 1))
+            try #require(candidate == presented)
+            candidate.restoreUnchangedUpload(since: presented)
+        }
+        row[row.count - 1].rect.x += 1
+        let next = build(row)
+        #expect(next.uploadPrefixProof?.basePaint == 1)
+        #expect(next.uploadPrefixProof?.baseStreamGen == first.instanceStream?.generation)
+        let result = plan(next, initial)
+        #expect(result.skippedTotal == row.count - 1)
+        #expect(result.uploadedInstances == 1)
+    }
+
+    @Test func glyphOverflowAppendPreservesBindingsButRetirementRejects() {
+        var tracker = UploadPrefixTracker()
+        let row = items()
+        func packet(_ pages: Int) -> RenderFrame {
+            var frame = publish(row, &tracker)
+            frame.glyphPages = Array(repeating: R8Atlas(), count: pages)
+            frame.glyphGlobalClock = 17
+            frame.glyphPageEpochs = (0..<pages).map { 21 + UInt64($0) }
+            frame.glyphOverwriteEpochs = Array(repeating: 0, count: pages)
+            return frame
+        }
+        let first = plan(packet(1))
+        let appended = plan(packet(2), first)
+        #expect(appended.skippedTotal == row.count)
+        #expect(plan(packet(1), appended).decision == .rejected(.atlasEpochChanged, checked: 0))
+    }
+
+    @Test func appendToImageShelfKeepsUVsButResizeAndOwnerChangesReject() throws {
+        var tracker = UploadPrefixTracker(), atlas = Runtime<Int>.ImageAtlasPacker()
+        let row = items()
+        func add(_ value: UInt8) {
+            _ = atlas.insert(RGBA8Atlas(width: 8, height: 8, texels: [UInt8](repeating: value, count: 256)))
+        }
+        func packet() -> RenderFrame {
+            var frame = publish(row, &tracker)
+            frame.images = atlas.atlas
+            frame.imageRevision = atlas.revision
+            atlas.publish(into: &frame)
+            return frame
+        }
+        add(1)
+        let first = plan(packet())
+        add(2)
+        let next = packet()
+        let appended = plan(next, first)
+        #expect(first.baseline.environment.imageEpoch != appended.baseline.environment.imageEpoch)
+        #expect(appended.skippedTotal == row.count)
+        let proof = try #require(next.uploadPrefixProof)
+        var changed = env(next)
+        changed.imageBindingSizes[0].x += 1
+        #expect(InstanceUploadBaseline.validate(proof, against: first.baseline, instances: row,
+                                               environment: changed, strict: true) == .rejected(.imageEpochChanged, checked: 0))
+        atlas = Runtime<Int>.ImageAtlasPacker()
+        add(3)
+        #expect(plan(packet(), appended).decision == .rejected(.imageEpochChanged, checked: 0))
+    }
+
+    @Test func certifiesBetweenCustomScopesAndOutsideEffectGaps() throws {
+        var tracker = UploadPrefixTracker()
+        var row = items()
+        for i in [2, 210] {
+            row[i] = .beginLayer(bounds: SIMD4(0, 0, 1024, 64), clip: NO_CLIP)
+            row[i].params.w = layerMaskParam
+            row[i + 2] = .endLayer()
+        }
+        row[83].params.y = KIND_EFFECT
+        row[153].params.y = KIND_BACKDROP_BLUR
+        let first = plan(publish(row, &tracker))
+        row[83].params.x = 12
+        let next = publish(row, &tracker)
+        let proof = try #require(next.uploadPrefixProof)
+        #expect(Array(proof.cleanSpans) == [.init(5, 83), .init(84, 153), .init(154, 210)])
+        var sites = env(next)
+        sites.firstCustom = 2
+        sites.lastCustomEnd = 211
+        sites.customSites = [2, 210]
+        let valid = InstanceUploadBaseline.validate(proof, against: first.baseline, instances: row,
+                                                    environment: sites, strict: true)
+        #expect(valid == .admitted(prefix: 2, checked: 0, suffix: 11))
+        sites.customSites.append(110)
+        #expect(InstanceUploadBaseline.validate(proof, against: first.baseline, instances: row,
+                                               environment: sites, strict: true) == .rejected(.surfaceOrEnvChanged, checked: 0))
+    }
+
 }

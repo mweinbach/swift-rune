@@ -15,6 +15,7 @@ struct InstanceBatchTables: Sendable {
     private(set) var effects: [(Int, RenderInstance)] = []
     private(set) var firstLayer: Int?
     private(set) var firstMissingImage: Int?
+    private(set) var firstMissingGlyph: Int?
     private(set) var resumedAt = 0
     private(set) var pageCounts = SIMD2<Int>.zero
     private(set) var valid = false
@@ -45,6 +46,7 @@ struct InstanceBatchTables: Sendable {
         valid = false
         firstLayer = nil
         firstMissingImage = nil
+        firstMissingGlyph = nil
         kinds.removeAll(keepingCapacity: true)
         imageBatches.removeAll(keepingCapacity: true)
         effects.removeAll(keepingCapacity: true)
@@ -130,6 +132,7 @@ struct InstanceBatchTables: Sendable {
         effects.removeLast(effects.count - keepEffects)
         if let firstLayer, firstLayer >= cut { self.firstLayer = nil }
         if let firstMissingImage, firstMissingImage >= cut { self.firstMissingImage = nil }
+        if let firstMissingGlyph, firstMissingGlyph >= cut { self.firstMissingGlyph = nil }
         appendTail(instances, from: cut, start: range.lowerBound, bind: bind)
         return true
     }
@@ -176,6 +179,7 @@ struct InstanceBatchTables: Sendable {
                     if case .image = current { continue }
                     next = .image(0)
                 } else {
+                    if page >= pageCounts.x, firstMissingGlyph == nil { firstMissingGlyph = i }
                     next = .glyph(page - 1)
                 }
             default:

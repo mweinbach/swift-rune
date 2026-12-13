@@ -2377,6 +2377,7 @@ internal final class RuneMetalHostView<State>: NSView, @MainActor NSTextInputCli
             nativeTrace == nil && inspection == nil && runtime.retainedHostSubmission == nil
         if blendReady, quietStepped, let restingFrame, restingFrame.unchanged(since: settledFrame),
            runtime.canReuseWindowFrame(renderFrame, wake: wake) {
+            restingFrame.restoreUnchangedUpload(since: settledFrame)
             feedbackReady = !hiddenLauncher
             attempt?.unchanged(presentsAt: targetTimestamp)
             attempt?.end()

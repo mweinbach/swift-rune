@@ -136,7 +136,7 @@ public struct BlurAtlasPlan: Sendable, Equatable {
         return (tiles.map { ($0.layerIndex, $0.position, $0.size) }, packed.size)
     }
 
-    private struct Input {
+    fileprivate struct Input: Sendable {
         let index: Int
         let size: SIMD2<UInt32>
         let tier: BlurTier
@@ -271,25 +271,55 @@ public struct BlurAtlasPlan: Sendable, Equatable {
         }
     }
 
+    /// Temporary planning arrays belong to the renderer, not to the plan
+    /// retained by an in-flight batch. Rest releases all high-water capacity.
+    struct Scratch: Sendable {
+        fileprivate var blocked = [Bool]()
+        fileprivate var accepted = [Input?]()
+        fileprivate var depths = [Int]()
+        fileprivate var byDepth = [[Input]]()
+
+        var cpuBytes: Int {
+            DamageMemory.bytes(blocked) + DamageMemory.bytes(accepted) + DamageMemory.bytes(depths)
+                + DamageMemory.bytes(byDepth) + byDepth.reduce(0) { $0 + DamageMemory.bytes($1) }
+        }
+
+        fileprivate mutating func prepare(_ count: Int) {
+            blocked.removeAll(keepingCapacity: true)
+            accepted.removeAll(keepingCapacity: true)
+            depths.removeAll(keepingCapacity: true)
+            blocked.append(contentsOf: repeatElement(false, count: count))
+            accepted.append(contentsOf: repeatElement(nil, count: count))
+            depths.append(contentsOf: repeatElement(0, count: count))
+            for depth in byDepth.indices { byDepth[depth].removeAll(keepingCapacity: true) }
+        }
+    }
+
     public init(scopes: [LayerPlanScope], effects: [UInt32] = [], surfacePositions: [UInt32] = [],
                 maxDimension: UInt32 = Self.maxDimension, isolate: Bool = true) {
+        var scratch = Scratch()
+        self.init(scopes: scopes, effects: effects, surfacePositions: surfacePositions, maxDimension: maxDimension,
+                  isolate: isolate, scratch: &scratch)
+    }
+
+    init(scopes: [LayerPlanScope], effects: [UInt32] = [], surfacePositions: [UInt32] = [],
+         maxDimension: UInt32 = Self.maxDimension, isolate: Bool = true, scratch: inout Scratch) {
         #if DEBUG
         let cap = min(Self.maxDimension, maxDimension, Self.limitForTest ?? .max)
         #else
         let cap = min(Self.maxDimension, maxDimension)
         #endif
-        guard isolate, cap > 0, scopes.contains(where: { $0.blur > 0 }) else { return }
+        guard isolate, cap > 0, scopes.contains(where: { $0.planned == .inline && $0.blur > 0 && $0.blur.isFinite }) else { return }
         // Propagate ancestor exclusions once, then decide descendants before
         // parents so a nested blur can act as a single atlas composite.
-        var blocked = [Bool](repeating: false, count: scopes.count)
-        var accepted = [Input?](repeating: nil, count: scopes.count)
+        scratch.prepare(scopes.count)
         for (index, scope) in scopes.enumerated() {
             if let parent = scope.parent {
-                blocked[index] = parent < 0 || parent >= index || blocked[parent] ||
+                scratch.blocked[index] = parent < 0 || parent >= index || scratch.blocked[parent] ||
                     scopes[parent].planned != .inline || scopes[parent].blend == .plusLighter
             }
         }
-        for index in scopes.indices.reversed() where !blocked[index] {
+        for index in scopes.indices.reversed() where !scratch.blocked[index] {
             let item = scopes[index]
             guard item.planned == .inline, item.blur > 0, item.blur.isFinite,
                   item.cache == nil, !item.shader, item.fadeStops == nil,
@@ -306,14 +336,14 @@ public struct BlurAtlasPlan: Sendable, Equatable {
             while j < scopes.count && scopes[j].begin < item.end {
                 let child = scopes[j]
                 guard child.end < item.end else { valid = false; break }
-                if accepted[j] != nil {
+                if scratch.accepted[j] != nil {
                     j += 1
                     while j < scopes.count && scopes[j].begin < child.end { j += 1 }
                     continue
                 }
                 if child.planned != .hidden && !(child.cache == nil && !child.shader &&
                     child.opacity == 1 && child.blend == .sourceOver && child.blendMode == .normal &&
-                    child.blur == 0 && child.fade.w == 0 && child.fadeStops == nil &&
+                    !child.isolated && child.blur == 0 && child.fade.w == 0 && child.fadeStops == nil &&
                     CpuBootBin.Bins.isScissorClip(child.clip, fade: child.fade) &&
                     child.transform == nil && child.hole.w == 0 && child.inlineCutout == .none) {
                     valid = false
@@ -323,18 +353,19 @@ public struct BlurAtlasPlan: Sendable, Equatable {
             }
             guard valid else { continue }
             let size = SIMD2(UInt32(rect.z), UInt32(rect.w))
-            accepted[index] = Input(index: index, size: size, tier: blurTier(item.blur, size: size))
+            scratch.accepted[index] = Input(index: index, size: size, tier: blurTier(item.blur, size: size))
         }
-        var byDepth: [[Input]] = []
-        var depths = [Int](repeating: 0, count: scopes.count)
-        for (index, item) in scopes.enumerated() where !blocked[index] {
-            if let parent = item.parent { depths[index] = depths[parent] + (accepted[parent] == nil ? 0 : 1) }
-            guard let input = accepted[index] else { continue }
-            if depths[index] == byDepth.count { byDepth.append([]) }
-            byDepth[depths[index]].append(input)
+        var used = 0
+        for (index, item) in scopes.enumerated() where !scratch.blocked[index] {
+            if let parent = item.parent { scratch.depths[index] = scratch.depths[parent] + (scratch.accepted[parent] == nil ? 0 : 1) }
+            guard let input = scratch.accepted[index] else { continue }
+            let depth = scratch.depths[index]
+            if depth == scratch.byDepth.count { scratch.byDepth.append([]) }
+            scratch.byDepth[depth].append(input)
+            used = max(used, depth + 1)
         }
-        for depth in byDepth.indices.reversed() {
-            append(byDepth[depth], depth: depth, cap: cap, scopes: scopes)
+        for depth in (0..<used).reversed() {
+            append(scratch.byDepth[depth], depth: depth, cap: cap, scopes: scopes)
         }
     }
 }

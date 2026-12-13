@@ -142,7 +142,7 @@ public struct InstanceOcclusion: Sendable {
                 if kind == .layer {
                     let end = layerEnds.popLast() ?? instances.count - 1
                     let tag = instance.params.w
-                    if !isEmpty && (instance.layerBlend == .plusLighter || instance.layerBlendMode != .normal
+                    if !isEmpty && (instance.layerIsolated || instance.layerBlend == .plusLighter || instance.layerBlendMode != .normal
                         || tag == layerShaderParam || tag == layerMaskParam || tag == layerMotionBlurParam
                         || tag == layerScrollFadeBlurParam || tag == layerDropShadowParam) {
                         for j in i...end where occludedBy[j] != Self.visible {

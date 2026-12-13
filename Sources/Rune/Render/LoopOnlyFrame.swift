@@ -991,7 +991,16 @@ public final class SharedDamageRuns: @unchecked Sendable {
     public let runs: [[Range<Int>]]
     public let layersReached: Bool
 
-    public init(runs: [[Range<Int>]], layersReached: Bool) {
+    // A row may be split at backdrop markers. Record the inherited scissor
+    // by first instance so all rows sharing a run can use the same entry.
+    let inlineClips: [Int: SIMD4<Int32>]
+
+    public convenience init(runs: [[Range<Int>]], layersReached: Bool) {
+        self.init(runs: runs, layersReached: layersReached, inlineClips: [:])
+    }
+
+    init(runs: [[Range<Int>]], layersReached: Bool, inlineClips: [Int: SIMD4<Int32>]) {
+        self.inlineClips = inlineClips
         self.runs = runs
         self.layersReached = layersReached
     }

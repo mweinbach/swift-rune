@@ -62,7 +62,7 @@ extension CpuFirst {
             if cosmetic && self == .only {
                 return NeedsGpuPolicy(paint: .paintDegraded, escalation: .stayOnCpu)
             }
-            let probe = cosmetic && self == .auto && policy == .automatic
+            let probe = cosmetic && (self == .auto || self == .gpu) && policy == .automatic
             return NeedsGpuPolicy(paint: pending, escalation: probe ? .probeHardwareOnly : .escalateAllowSoftware)
         }
     }
@@ -98,7 +98,7 @@ extension CpuFirst {
 
     func opensOnCPU(policy: GpuFallbackPolicy, transparent: Bool,
                     hasGPU: Bool, poolGPU: GpuDeviceType?) -> Bool {
-        let deferSoftware = self == .auto && policy == .automatic && poolGPU == .cpu
+        let deferSoftware = (self == .auto || self == .gpu) && policy == .automatic && poolGPU == .cpu
         return opensOnCPU(transparent: transparent, hasGPU: hasGPU, livePoolGPU: poolGPU != nil && !deferSoftware)
     }
 

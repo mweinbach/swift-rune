@@ -93,8 +93,8 @@ extension FrameDamage {
         return visible
     }
 
-    static func tooLarge(_ rects: [PixelRect], size: (UInt32, UInt32)) -> Bool {
-        let budget = mostShare * Float(UInt64(size.0) * UInt64(size.1))
+    static func tooLarge(_ rects: [PixelRect], size: (UInt32, UInt32), share: Float = 1) -> Bool {
+        let budget = share * mostShare * Float(UInt64(size.0) * UInt64(size.1))
         var total: UInt64 = 0
         for rect in rects {
             let (sum, overflow) = total.addingReportingOverflow(area64(rect))
@@ -202,6 +202,7 @@ extension FrameDamage {
     static func clusteredMiddle(
         old: ArraySlice<RenderInstance>, new: ArraySlice<RenderInstance>, size: (UInt32, UInt32),
         suffix: ArraySlice<RenderInstance> = [], prefix: PixelRect? = nil, prefixDepth: Int = 0,
+        leading: ArraySlice<RenderInstance> = [],
         fallback: FrameDamageArea = .many, occluders: [PixelRect], scratch: inout [PixelRect]
     ) -> FrameDamageArea? {
         var scanned = old.count + new.count
@@ -209,8 +210,11 @@ extension FrameDamage {
         var walk = ClusterWalk(prefix: prefix, grid: Grid(size: size))
         let unequal = old.count != new.count
         var budget = 4_096
-        var i = old.startIndex, j = new.startIndex
-        do {
+        var holes = [PixelRect](), strips = [PixelRect]()
+        let pairs = manyFlatPairs(old, new, prefix: leading, size: size)
+        func segment(_ old: ArraySlice<RenderInstance>, _ new: ArraySlice<RenderInstance>) throws(ClusterStop) {
+            var i = old.startIndex, j = new.startIndex
+            let unequal = old.count != new.count
             while i < old.endIndex && j < new.endIndex {
                 if walk.synced, instancesBitEqual(old[i], new[j]) {
                     try walk.skip(old[i])
@@ -230,6 +234,28 @@ extension FrameDamage {
             }
             for q in old[i...] { try walk.consume(q, old: true) }
             for q in new[j...] { try walk.consume(q, old: false) }
+        }
+        do {
+            var i = old.startIndex, j = new.startIndex
+            for pair in pairs {
+                try segment(old[i..<pair.oldIndex], new[j..<pair.newIndex])
+                guard walk.oldClips == walk.newClips else { return .all }
+                walk.syncedDepth = walk.oldClips.count
+                let active = walk.oldClips.last ?? prefix ?? PixelRect(0, 0, size.0, size.1)
+                let interior = intersectRect(pair.interior, active)
+                if let interior { addHole(interior, to: &holes) }
+                if !pair.identical {
+                    for q in [old[pair.oldIndex], new[pair.newIndex]] {
+                        guard let b = instanceBounds(q, size: size), let r = intersectRect(b, active) else { continue }
+                        if let interior { difference(r, interior) { strips.append($0) } }
+                        else { strips.append(r) }
+                    }
+                    walk.geometry += 2
+                }
+                i = pair.oldIndex + 1
+                j = pair.newIndex + 1
+            }
+            try segment(old[i...], new[j...])
             guard walk.oldClips.count == walk.newClips.count else { return .all }
             var tail = suffix.startIndex
             while !walk.oldClips.isEmpty {
@@ -269,9 +295,15 @@ extension FrameDamage {
         let stream = (unequal || reordered) && (walk.skipped >= 16 || (unequal && reordered))
             && geometry + other > 0
         var rects: [PixelRect]
-        if stream || (manyShapes && (!reordered || geometry >= 16)) {
+        let dense = stream || (manyShapes && (!reordered || geometry >= 16))
+        let compactText = !reordered && !old.isEmpty && !new.isEmpty && other > geometry * 8
+        if dense || compactText {
             rects = walk.grid.merged()
-        } else if unequal {
+            if !strips.isEmpty {
+                rects.append(contentsOf: strips)
+                rects = finishRects(&rects, holes: holes, size: size)
+            }
+        } else if unequal && pairs.isEmpty {
             // The unequal-length union must use the same alignment as clustering.
             rects = walk.union.map { [$0] } ?? []
         } else { return nil }
@@ -286,6 +318,7 @@ extension FrameDamage {
             }
             rects = collapsed
         }
+        if !dense && compactText && tooLarge(rects, size: size, share: 0.45) { return nil }
         if tooLarge(rects, size: size) { return fallback }
         return .rects(rects.sorted { ($0.y, $0.x, $0.w, $0.z) < ($1.y, $1.x, $1.w, $1.z) })
     }
@@ -318,7 +351,7 @@ extension FrameDamage {
         } else { s.suffixOccluders.removeAll(keepingCapacity: true) }
         if let area = clusteredMiddle(old: old[start..<(old.count - end)], new: new[start..<(new.count - end)],
                                       size: size, suffix: old.suffix(end), prefix: prefix, prefixDepth: s.clipStack.count,
-                                      fallback: fallback, occluders: s.suffixOccluders, scratch: &s.subtraction) {
+                                      leading: old.prefix(start), fallback: fallback, occluders: s.suffixOccluders, scratch: &s.subtraction) {
             return area
         }
 

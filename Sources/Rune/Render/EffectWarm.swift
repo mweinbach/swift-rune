@@ -232,7 +232,7 @@ public func neededLayerFeatures(_ instances: [RenderInstance]) -> PrewarmEffects
         let filtered = tag == layerShaderParam || tag == layerMaskParam ||
             tag == layerMotionBlurParam || tag == layerScrollFadeBlurParam || tag == layerDropShadowParam
         if tag == 1 || filtered || item.fill.w < 1 || additive || parent & 2 != 0 ||
-            item.layerBlendMode != .normal || sigma > 0 || item.fade.w != 0 ||
+            item.layerIsolated || item.layerBlendMode != .normal || sigma > 0 || item.fade.w != 0 ||
             item.clip != NO_CLIP || item.layerTransform != nil || item.radii.w != 0 {
             wanted.insert(.isolation)
         }

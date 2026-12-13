@@ -1849,6 +1849,7 @@ final class LinuxWindowSession<State> {
             var candidate = snapshot(frame)
             if !firstFrame, let candidate, candidate.unchanged(since: settledFrame), !appWakeGate.isPending,
                !runtime.windowEffects.wayland.commitPending, runtime.canReuseWindowFrame(frame, wake: wake) {
+                candidate.restoreUnchangedUpload(since: settledFrame)
                 nativeViews.sync(runtime, in: window, scale: runtime.windowScale())
                 attempt?.unchanged(presentsAt: nil)
                 surfaceMeter.setPacing(.idle)

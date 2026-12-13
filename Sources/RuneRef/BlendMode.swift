@@ -1,13 +1,13 @@
 /// Fixed-function blend modes for compositing a premultiplied layer onto its parent.
 /// These equations also define the portable CPU fallback and the render ABI codes.
 public enum BlendMode: UInt8, CaseIterable, Sendable, Hashable {
-    case normal, plusLighter, multiply, screen, darken, lighten, dstOver, srcAtop, dstOut, xor
+    case normal, plusLighter, multiply, screen, darken, lighten, dstOver, srcAtop, dstOut, xor, srcIn, dstIn
 
     public static let srcOver = Self.normal
     public static let add = Self.plusLighter
 
     public var isNormal: Bool { self == .normal }
-    public var preservesTransparentSource: Bool { self != .darken }
+    public var preservesTransparentSource: Bool { self != .darken && self != .srcIn && self != .dstIn }
 
     public var name: String {
         switch self {
@@ -21,6 +21,8 @@ public enum BlendMode: UInt8, CaseIterable, Sendable, Hashable {
         case .srcAtop: "src-atop"
         case .dstOut: "dst-out"
         case .xor: "xor"
+        case .srcIn: "src-in"
+        case .dstIn: "dst-in"
         }
     }
 
@@ -44,6 +46,8 @@ public enum BlendMode: UInt8, CaseIterable, Sendable, Hashable {
             return out
         case .dstOut: return d * invS
         case .xor: return s * invD + d * invS
+        case .srcIn: return s * d.w
+        case .dstIn: return d * s.w
         }
     }
 
@@ -78,6 +82,8 @@ public enum BlendMode: UInt8, CaseIterable, Sendable, Hashable {
             case .srcAtop: out = c == 3 ? d[c] : s[c] * da + d[c] * invS
             case .dstOut: out = d[c] * invS
             case .xor: out = s[c] * invD + d[c] * invS
+            case .srcIn: out = s[c] * da
+            case .dstIn: out = d[c] * (s.w / 255)
             }
             dst[c] = UInt8(step(out))
         }

@@ -1404,29 +1404,45 @@ extension Runtime {
                 return
             }
             let count = instances.count
-            let layerOpacity: Float = start < count ? instances[start].fill.w : 1.0
+            let primitives = count - start - 1
+            if (2...8).contains(primitives), instances[start].fill.w == 1,
+               cyclePaint.movesLayerContents(after: start)
+                || commands?.scrolls.contains(where: { $0.start > start || $0.end > start }) == true
+                || (publishesRetained && (retainedPaint?.pending.last?.instEnd ?? 0) > start) {
+                // Preserve moving and retained spans whose geometry can change
+                // before the next proof that all children are disjoint.
+                instances.append(.endLayer())
+                if marks.indices.contains(start) { marks.append(marks[start]) }
+                return
+            }
+            let layerOpacity = instances[start].fill.w
             foldEndLayer(instances: &instances, surfaces: &newSurfaces, marks: &marks,
                          start: start, surfaceStart: surfaceStart)
-            if instances.count < count {
-                shapePaint?.discardFoldedLayer(start: start)
-                if count == start + 2 && instances.count == start + 1 {
-                    selectionRects.shift(from: start + 1, by: -1)
-                    cpuOwners?.layerFolded(at: start)
-                } else {
-                    selectionRects.truncate(at: instances.count)
-                    cpuOwners?.truncate(at: instances.count)
-                }
+            guard instances.count < count else { return }
+            shapePaint?.discardFoldedLayer(start: start)
+            guard primitives > 0 else {
+                selectionRects.truncate(at: instances.count)
+                cpuOwners?.truncate(at: instances.count)
+                return
             }
-            // Folding a single draw removes its preceding layer marker.
-            // Keep the pending atlas conversion and loop slots attached to the surviving draw.
-            if instances.count < count && count == start + 2 {
-                if glyphFixups.last?.index == start + 1 { glyphFixups[glyphFixups.count - 1].index = start }
-                if imageFixups.last?.index == start + 1 { imageFixups[imageFixups.count - 1].index = start }
-                cyclePaint.layerFolded(start: start, opacity: layerOpacity)
-                if let last = dotPaint.slots.indices.last, dotPaint.slots[last].first == start + 1 {
-                    dotPaint.slots[last].first = start
-                    dotPaint.slots[last].opacity *= layerOpacity
-                }
+            selectionRects.shift(from: start + 1, by: -1)
+            cpuOwners?.layerFolded(at: start, primitives: primitives)
+            commands?.layerFolded(at: start)
+            // Every surviving child loses the scope header, including
+            // glyphs awaiting normalization against the final atlas height.
+            for i in glyphFixups.indices.reversed() {
+                guard glyphFixups[i].index > start else { break }
+                glyphFixups[i].index -= 1
+            }
+            for i in imageFixups.indices.reversed() {
+                guard imageFixups[i].index > start else { break }
+                imageFixups[i].index -= 1
+            }
+            cyclePaint.layerFolded(start: start, opacity: layerOpacity, primitives: primitives)
+            for i in dotPaint.slots.indices.reversed() {
+                guard dotPaint.slots[i].first > start else { break }
+                dotPaint.slots[i].first -= 1
+                dotPaint.slots[i].opacity *= layerOpacity
             }
         }
 
@@ -3096,8 +3112,10 @@ extension Runtime {
                 return m.red.w == 0 && m.green.w == 0 && m.blue.w == 0 &&
                     m.alpha.w.isFinite && m.offset.w.isFinite && m.alpha.w + m.offset.w >= 1
             } ?? true
-            let canOccludeShadow = opaqueMatrix && ownRound == nil && ownFadePx == .zero &&
-                parentClip.roundedMask == nil && parentClip.fadeWidth == .zero && activeFade == .zero
+            let canOccludeShadow = opaqueMatrix && ownFadePx == .zero &&
+                parentClip.roundedMask == nil && parentClip.fadeWidth == .zero &&
+                activeFade.x == 0 && activeFade.y == 0 && activeFade.z == 0 &&
+                PaintBands.ownRoundPreservesOpaqueCaster(rectPx, radii: radiiPx, own: ownRound)
             paintHeaderBoxDecorationsAndEffect(
                 canOccludeShadow: canOccludeShadow,
                 boxSnap: inheritedSnap,
@@ -8333,6 +8351,13 @@ extension Runtime {
                             clip: nextChildClip.clipPx, rect: origin, own: widths)
             }
             nextChildClip.fade = packFade(width: nextChildClip.fadeWidth, origin: nextChildClip.fadeOrigin, clip: nextChildClip.clipPx)
+        }
+        // A scrollport or a lifted fold can now clear the last inherited arc.
+        // Keep this child's own coverage intact and only trim its descendants.
+        if nextChildClip.roundedMask != nil {
+            RoundedClipGeometry.trim(&nextChildClip.roundedMask, clip: &nextChildClip.clipPx, narrow: true)
+            nextChildClip.fade = packFade(width: nextChildClip.fadeWidth, origin: nextChildClip.fadeOrigin,
+                                          clip: nextChildClip.clipPx)
         }
         nextChildClip.withoutScrollWidth = withoutScrollWidth
         nextChildClip.withoutScrollOrigin = withoutScrollOrigin

@@ -1188,7 +1188,7 @@ public func unpackU64F32(_ a: SIMD4<Float>) -> UInt64 {
         | ((UInt64(a.w) & 0xFFFF) << 48)
 }
 
-/// Closes a runtime scope, folding empty/single-draw groups back into the direct path (`render::end_layer`).
+/// Closes a runtime scope, folding empty, single-draw and disjoint groups back into the direct path (`render::end_layer`).
 public func foldEndLayer(
     instances: inout [RenderInstance],
     surfaces: inout [SurfaceDraw],
@@ -1243,6 +1243,9 @@ public func foldEndLayer(
         if marks.count > start {
             marks.remove(at: start)
         }
+    } else if videos == 0, primitives >= 2,
+              DisjointLayerFold.apply(&instances, start: start, count: primitives) {
+        if marks.indices.contains(start) { marks.remove(at: start) }
     } else {
         instances.append(.endLayer())
         if start < marks.count {
@@ -1474,9 +1477,15 @@ public struct RenderFrame: Sendable {
     // The atlas owner and its residency scope travel with value copies. Replay and
     // overlay submissions must keep head textures pinned until command handoff.
     internal var imageAtlasID: UInt64?
+    /// Unbudgeted atlases also publish a structural identity. A same-layout
+    /// shelf write can change pixels without changing instance UV addresses.
+    internal var imageLayoutSource: UInt64?
+    internal var imageLayoutGeneration: UInt64?
     internal var imageBudgetScope: UInt64?
     private mutating func invalidateImagePatches() {
         imagePatch = nil
+        imageLayoutSource = nil
+        imageLayoutGeneration = nil
         imagePageRevisions = []
         imagePagePatches = []
         imageDamage = .whole

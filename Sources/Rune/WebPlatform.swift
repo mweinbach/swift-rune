@@ -1375,6 +1375,7 @@ public final class WebAppHost<State> {
                                             alphaMode: config.transparent ? .premultiplied : .opaque)
             var candidate = eligible ? runtime.restingWindowFrame(frame, surface: identity) : nil
             if quiet, let candidate, candidate == presentation.lastPresented {
+                candidate.restoreUnchangedUpload(since: presentation.lastPresented)
                 presentation.skipped = true
                 attempt?.unchanged(presentsAt: nil)
                 return frame

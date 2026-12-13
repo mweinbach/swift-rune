@@ -19,6 +19,16 @@ final class NativePaintCommands {
     let shapes = ShapeCommandKeep()
     var scrollMasks: [NodeId: ScrollGlyphPhases] = [:]
 
+    /// The command samples are captured after folding. Keep a child track
+    /// attached to its own material when its enclosing marker disappears.
+    func layerFolded(at start: Int) {
+        for i in opacity.indices.reversed() {
+            let range = opacity[i].range
+            guard range.lowerBound > start else { break }
+            opacity[i].range = (range.lowerBound - 1)..<(range.upperBound - 1)
+        }
+    }
+
     /// Only storage travels across paints. IDs, snap origins, phase masks
     /// and eligibility checks always belong to this viewport and this paint.
     struct ScrollStorage {
@@ -90,7 +100,7 @@ struct OpacitySlot {
     let source: Source
     let material: Material
     let element: Int
-    let range: Range<Int>
+    var range: Range<Int>
     let inherited: Float
     let layer: Float
     let alpha: Float

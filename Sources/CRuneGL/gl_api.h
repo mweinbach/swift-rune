@@ -96,6 +96,7 @@ typedef char GLchar;
 #define GL_MIN 0x8007
 #define GL_MAX 0x8008
 #define GL_ONE_MINUS_SRC_COLOR 0x0301
+#define GL_SRC_ALPHA 0x0302
 #define GL_DST_ALPHA 0x0304
 #define GL_ONE_MINUS_DST_ALPHA 0x0305
 #define GL_DST_COLOR 0x0306

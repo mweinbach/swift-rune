@@ -29,7 +29,9 @@ struct DesktopGpuPolicyTests {
                     let auto = CpuFirst.auto.needsGpuPolicy(policy: .automatic, gpuState: state,
                                                             firstFrameReady: ready, reason: reason)
                     #expect(auto == NeedsGpuPolicy(paint: paint, escalation: .probeHardwareOnly))
-                    for (mode, policy) in [(CpuFirst.gpu, GpuFallbackPolicy.automatic),
+                    #expect(CpuFirst.gpu.needsGpuPolicy(policy: .automatic, gpuState: state,
+                                                       firstFrameReady: ready, reason: reason) == auto)
+                    for (mode, policy) in [(CpuFirst.gpu, GpuFallbackPolicy.pinned),
                                            (.off, .automatic), (.auto, .pinned)] {
                         let gpu = mode.needsGpuPolicy(policy: policy, gpuState: state,
                                                        firstFrameReady: ready, reason: reason)
@@ -114,18 +116,20 @@ struct DesktopGpuPolicyTests {
             }
         }
         let software = decide(.waiting, .filteredLayer, false)
+        let preferGpu = decide(.waiting, .filteredLayer, false, mode: .gpu)
+        #expect(preferGpu.1 && preferGpu.0 == software.0)
         #expect(software.1 && software.0 == NeedsGpuPolicy(paint: .paintDegraded, escalation: .stayOnCpu))
         for info: Bool? in [true, nil] {
             let other = decide(.waiting, .filteredLayer, info)
             #expect(!other.1 && other.0.escalation == .probeHardwareOnly)
         }
-        #expect(probes == 3)
+        #expect(probes == 4)
         _ = decide(.waiting, .layerMask, false)
         _ = decide(.building, .filteredLayer, false)
         _ = decide(.waiting, .filteredLayer, false, mode: .only)
         _ = decide(.waiting, .filteredLayer, false, policy: .pinned)
         _ = decide(.softwareDeferred, .filteredLayer, true)
-        #expect(probes == 3)
+        #expect(probes == 4)
     }
 
     @Test func metalDeviceDiscoveryIsLazy() {

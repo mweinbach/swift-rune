@@ -21,7 +21,6 @@ final class IdlePaint {
     var imageRevision: UInt64 = 0
     var unkeepableImage = false
     var hadInput = false
-    var liveWoke = false
     // Survives idle invalidation so continuous pressure cannot spin the host.
     var prevFrameMissedGlyphs = false
     var idleSkips: UInt64 = 0
@@ -178,6 +177,16 @@ extension Runtime {
             h.combine(wideScrollLayouts[path]?.origin)
             h.combine(slice2State.scrollExtraYByPath[path])
         }
+        for keep in scrollRequestsState.keeps {
+            h.combine(keep.path)
+            h.combine(keep.viewport)
+            h.combine(keep.was.bitPattern)
+            h.combine(keep.explicit)
+            h.combine(keep.hold?.path)
+            h.combine(keep.hold?.inset.bitPattern)
+            h.combine(keep.hold?.justFinishedGive)
+            h.combine(keep.hold?.justFinishedShut)
+        }
         // Live bindings and fields can be edited without committing a view.
         // Inspect only the indexed inputs. A Pixels wake need not have changed
         // any of them, so an unchanged binding still permits an atlas refresh.
@@ -250,6 +259,40 @@ extension Runtime {
             handlers.farFromBottomReport != nil
     }
 
+    /// A stationary keep can outlive motion while its bottom slack is held.
+    /// Use the same drawn-space comparison as followKeeps before borrowing
+    /// the previous frame. Missing or moving anchors require a regular paint.
+    internal func scrollKeepsPassiveAndUnchanged() -> Bool {
+        guard scrollRequestsState.hasKeeps else { return true }
+        guard scrollRequestsState.activeGlide == nil, scrollRequestsState.reveals.isEmpty,
+              pendingScrollReveals.isEmpty, !isTouchScrollActive, !hasActiveWheelGlides else { return false }
+        for keep in scrollRequestsState.keeps {
+            if let hold = keep.hold {
+                guard !hold.justFinishedGive, !hold.justFinishedShut, !foldHeaderShutting(hold.path),
+                      !foldHeaders.contains(where: {
+                          $0.value == hold.path && growthRows[$0.key]?.track.give != nil
+                      }) else { return false }
+            }
+            let path = keep.viewport
+            guard let i = nodeByPath[keep.path], let viewport = flatNodes[i].enclosingVScrollIndex,
+                  flatNodes[viewport].path == path,
+                  let item = scrollKeepBounds(keep.path), let port = scrollKeepBounds(path),
+                  let slack = slice2State.scrollSlacks[path], !slack.moving, slack.height != 0,
+                  slack.holdWakeAt.map({ $0 > t }) ?? true,
+                  scrollNudges[path]?.due() == nil,
+                  !scrollGlidingPaths.contains(path) else { return false }
+            if let mode = slice2State.scrollModes[path] {
+                guard !mode.hand.scrolling, !mode.hand.direct, mode.coast() == 0 else { return false }
+                if case .glide = mode { return false }
+            }
+            let scale = presentedScales[path]?.y ?? flatNodes[viewport].inheritedScale
+            guard scale > 1e-4, scale.isFinite else { return false }
+            let delta = (item.top - port.top) / scale - keep.was
+            guard delta.isFinite, abs(delta) < 1.0 / 64.0 else { return false }
+        }
+        return true
+    }
+
     private func idlePaintBaseEligible(allowPulse: Bool = false) -> Bool {
         // A jump can arm a deadline without a hovered target. The frame
         // that spends the hold still has to run the post-paint hover tick.
@@ -269,7 +312,7 @@ extension Runtime {
               !scene.store.running, !liveStore.isAnimating, !scrollStore.isAnimating,
               frameMovedScrollPaths.isEmpty, frameLandingHoldIds.isEmpty,
               !wordRevealStore.fading, !hasMovingScaleSettle, !pixelSnapGlides.isEasing,
-              !elSliceRenderState.cacheScaleFramePending, !scrollRequestsState.hasKeeps,
+              !elSliceRenderState.cacheScaleFramePending, scrollKeepsPassiveAndUnchanged(),
               hostDotCycles.isEmpty, allowPulse || cyclePaint.caretPulse == nil,
               !hasOtherPaintDeadline, !textFillDue, !idlePaint.unkeepableImage, !idleDynamicPixels,
               !hasPullVideoSurface, paintElementShaders.isEmpty, paintLayerFilters.isEmpty, !paintShaderClocksActive,
@@ -329,7 +372,9 @@ extension Runtime {
                       passiveShapeMode == .hold || !hasDirtyPassiveShape() else { return nil }
                 change = .shapes(active: true)
             } else {
-                guard !idlePaint.liveWoke, !livePending else { return nil }
+                // A consumed wake is not proof of a mutation. The paint
+                // stamp below includes the sampled lanes and live revisions.
+                guard !livePending else { return nil }
                 if passiveShapeMode == .live && hasDirtyPassiveShape() {
                     guard idlePaint.frame != nil, !hasPendingCommit else { return nil }
                     change = .shapes(active: false)
@@ -373,7 +418,7 @@ extension Runtime {
             let dirtyShapes = hasDirtyShapeForMode()
             guard let previous = idlePaint.stamp, !frameHadCommitted, !lastWasSettled, !idlePaint.hadInput,
                   !hasPendingCommit, !dirtyShapes || rewindRecorder == nil,
-                  (!idlePaint.liveWoke && !livePending) || (dirtyShapes && hasDirtyActiveShape()),
+                  !livePending || (dirtyShapes && hasDirtyActiveShape()),
                   idlePaint.imageRevision == imagePacker.revision, allShownPixelsCurrent,
                   serial == cyclePaint.serial, quietLoopSlotsEligible, idlePaintBaseEligible(allowPulse: true),
                   output.changed.allSatisfy({ ownsSlideNode($0.id) }),

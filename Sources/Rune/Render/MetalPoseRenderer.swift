@@ -106,7 +106,9 @@ final class MetalPoseStorage {
                 glyph = glyphs[0]
                 image = images.indices.contains(page) ? images[page] : try uploader.missingImageTexture(device: device)
             case .glyph(let page):
-                glyph = glyphs.indices.contains(page + 1) ? glyphs[page + 1] : glyphs[0]
+                guard let resolved = RunKind.resolveGlyphPage(page + 1, available: glyphs.count,
+                                                               kinds: uploader.batchKinds, span: span) else { return nil }
+                glyph = glyphs[resolved]
                 image = images[0]
             }
             var index = span.lowerBound

@@ -192,15 +192,16 @@ struct MetalCompactGlyphBinding {
     let styles: MTLBuffer
     let runs: [CompactGlyphRun]
 
-    func draw(_ span: Range<Int>, styleBlock: UInt32, isLCD: Bool, encoder: MTLRenderCommandEncoder) {
+    func draw(_ span: Range<Int>, styleBlock: UInt32, isLCD: Bool, encoder: MTLRenderCommandEncoder,
+              pass: inout PassRenderState) {
         // The upload plan only excludes LCD ranges after this format has
         // both the dual-source state and the matching outline fragment.
         if isLCD {
             guard let lcd = pipeline.lcd else { preconditionFailure("LCD compact run without pipeline") }
-            encoder.setRenderPipelineState(lcd)
-        } else { encoder.setRenderPipelineState(pipeline.gray) }
-        encoder.setVertexBuffer(vertices, offset: span.lowerBound * COMPACT_GLYPH_BYTES, index: 0)
-        encoder.setVertexBuffer(styles, offset: Int(styleBlock) * COMPACT_STYLE_BLOCK_BYTES, index: 2)
+            pass.bindPipeline(lcd, to: encoder)
+        } else { pass.bindPipeline(pipeline.gray, to: encoder) }
+        pass.bindVertex(vertices, offset: span.lowerBound * COMPACT_GLYPH_BYTES, index: 0, to: encoder)
+        pass.bindVertex(styles, offset: Int(styleBlock) * COMPACT_STYLE_BLOCK_BYTES, index: 2, to: encoder)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: span.count)
     }
 }

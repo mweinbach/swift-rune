@@ -431,6 +431,7 @@ public final class RuneOverlayMetalView<State>: NSView {
         let canRest = materialHost?.canRest(draws: result.frame.materials, scale: CGFloat(scale),
                                             mode: materialMode) ?? result.frame.materials.isEmpty
         lastFrameWasUnchanged = quietTimer && canRest && candidate != nil && candidate == settledFrame
+        if lastFrameWasUnchanged { candidate?.restoreUnchangedUpload(since: settledFrame) }
         let inheritedTransaction = RuneMaterialHost.prepareForDrawable(
             host: &materialHost, draws: result.frame.materials, in: self, layer: metalLayer, scale: CGFloat(scale),
             mode: materialMode, limit: maxNativeMaterials)

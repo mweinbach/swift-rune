@@ -38,7 +38,7 @@ public enum Win32CpuHandover {
                                  firstFrameReady: Bool, reason: NeedsGpu,
                                  probe: () -> Bool?) -> (policy: NeedsGpuPolicy, deferSoftwareNow: Bool) {
         let deferNow = reason.isCosmeticModifier && gpuState == .waiting &&
-            mode == .auto && policy == .automatic && probe() == false
+            (mode == .auto || mode == .gpu) && policy == .automatic && probe() == false
         let effective: CpuGpuState = deferNow ? .softwareDeferred : gpuState
         return (mode.needsGpuPolicy(policy: policy, gpuState: effective,
                                     firstFrameReady: firstFrameReady, reason: reason), deferNow)
@@ -66,9 +66,6 @@ public enum Win32CpuHandover {
         let hardware = LaunchMarks.timed(("startup.dxgi_probe.begin", "startup.dxgi_probe.end"), probe)
         LaunchMarks.spanNote("startup.dxgi_probe",
             hardware.map { $0 ? "hardware" : "software_only" } ?? "unavailable")
-        if mode == .gpu {
-            return .init(action: .start(deferSoftware: false), directWarpHwnd: hardware == false)
-        }
         return .init(action: hardware == false ? .deferSoftware : .start(deferSoftware: true))
     }
 

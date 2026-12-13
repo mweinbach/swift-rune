@@ -125,7 +125,9 @@ extension ScrollDamage {
             guard let tag = s.oldTags[i] else { continue }
             let j = tag.partner, end = s.oldLayerEnd[i], next = s.newLayerEnd[j]
             guard end >= i, next >= j else { return false }
-            if tag.kind == .stationary {
+            let q = old[i]
+            let enclosing = q.params.w == 0 && q.params.z == 0 && q.params.x == 0 && q.radii == .zero
+            if tag.kind == .stationary && !enclosing {
                 var hits = false
                 guard visit(old, i, end, size, stack: &s.clips, budget: &budget, emit: { r in
                     if FrameDamage.intersectRect(r, dst) != nil || FrameDamage.intersectRect(r, src) != nil {
@@ -170,6 +172,63 @@ extension ScrollDamage {
             j += 1
         }
         return true
+    }
+
+    /// Every node within a non-scrollable scope must retain its exact
+    /// painter-order partner. A changed enclosing transform invalidates the
+    /// proof even if the filter command itself still matches.
+    static func stationaryObstacles(_ obstacles: [Obstacle], _ current: [Obstacle],
+                                    _ old: [RenderInstance], _ new: [RenderInstance],
+                                    _ s: inout Scratch) -> Bool {
+        guard obstacles.count == current.count else { return false }
+        if obstacles.isEmpty { return true }
+        s.oldStack.removeAll(keepingCapacity: true)
+        var cursor = 0
+        for (a, b) in zip(obstacles, current) {
+            guard a.bounds == b.bounds, a.range.count == b.range.count else { return false }
+            while cursor < a.range.lowerBound {
+                let kind = old[cursor].params.y
+                if kind == KIND_LAYER { s.oldStack.append(cursor) }
+                if kind == KIND_LAYER_END, s.oldStack.popLast() == nil { return false }
+                cursor += 1
+            }
+            guard s.oldStack.allSatisfy({ s.oldTags[$0]?.kind == .stationary }) else { return false }
+            for (i, j) in zip(a.range, b.range) {
+                guard s.oldTags[i]?.kind == .stationary, s.oldTags[i]?.partner == j,
+                      s.newTags[j]?.kind == .stationary, s.newTags[j]?.partner == i,
+                      FrameDamage.instancesBitEqual(old[i], new[j]) else { return false }
+            }
+            cursor = a.range.upperBound + 1
+        }
+        return true
+    }
+
+    /// Trim the least costly edge so the filter and its displaced ghost
+    /// stay outside both halves of the copy. A central filter is too costly.
+    static func carveObstacles(_ obstacles: [Obstacle], _ initial: Rect, _ delta: Delta, _ size: Size) -> Rect? {
+        var dst = initial
+        let inverse = Delta(-delta.x, -delta.y)
+        for filter in obstacles {
+            guard let b = filter.bounds else { continue }
+            let obstacle = shift(b, delta, size).map { FrameDamage.joinRect(b, $0) } ?? b
+            guard let h = FrameDamage.intersectRect(obstacle, dst) else { continue }
+            var best: Rect?
+            var area = FrameDamage.area64(dst) / 2
+            func consider(_ r: Rect) {
+                let pixels = FrameDamage.area64(r)
+                if pixels > area { best = r; area = pixels }
+            }
+            consider(Rect(dst.x, h.w, dst.z, dst.w))
+            consider(Rect(dst.x, dst.y, dst.z, h.y))
+            consider(Rect(h.z, dst.y, dst.z, dst.w))
+            consider(Rect(dst.x, dst.y, h.x, dst.w))
+            guard let next = best, let src = shift(next, inverse, size),
+                  FrameDamage.intersectRect(b, next) == nil, FrameDamage.intersectRect(b, src) == nil else {
+                return nil
+            }
+            dst = next
+        }
+        return dst
     }
 
     /// Prefer cutting a large, stationary header or gutter off the copy

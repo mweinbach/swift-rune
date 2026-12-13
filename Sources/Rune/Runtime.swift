@@ -4138,7 +4138,6 @@ public final class Runtime<State> {
         }
         let livePending = liveWoke || liveLane.pending()
             || (!livePulseRelease.isEmpty && livePulseRelease.values.contains { $0.releaseAt <= animNow })
-        idlePaint.liveWoke = livePending
         let textReflow = livePending ? changedLiveTextInstant() : nil
         var liveActive: Bool
         if liveLane.latchBegin(can: livePending, hasSubs: !liveSubscriptions.isEmpty) {
@@ -21374,7 +21373,7 @@ public final class Runtime<State> {
         }
         textSystem.touchGlyphCacheLayouts(nodeTextLayouts.values.lazy.map(\.box))
         textSystem.touchGlyphCacheLayouts(exitingTextLayouts.values.lazy.map(\.box))
-        textSystem.rest()
+        if textSystem.restReclaimingGlyphPages() { invalidateReclaimedGlyphPaint() }
         if unseenBudgeted {
             imagePacker.restUnseen()
         } else {

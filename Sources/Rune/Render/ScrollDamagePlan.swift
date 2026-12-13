@@ -48,21 +48,20 @@ extension ScrollDamage {
         func worthwhile(_ r: Rect) -> Bool {
             r.z - r.x >= 32 && r.w - r.y >= 32 && scaled(FrameDamage.area64(r), 6) >= viewport
         }
-        guard let initial = clampDestination(winner.bounds, d, size), worthwhile(initial),
-              let initialSrc = shift(initial, inverse, size) else { return nil }
+        guard let initial = clampDestination(winner.bounds, d, size), worthwhile(initial) else { return nil }
         let (prefix, suffix) = FrameDamage.trimCommonEdges(old, new, skipPrefix: 0)
-        let active = FrameDamage.joinRect(initial, initialSrc)
-        guard let prior = validate(old, active: active, size: size, prefix: prefix, suffixStart: old.count - suffix),
-              let current = validate(new, active: active, size: size, prefix: prefix, suffixStart: new.count - suffix)
-        else { return nil }
+        guard let prior = inspect(old, size: size), let current = inspect(new, size: size),
+              prior.obstacles.count == current.obstacles.count else { return nil }
         match(old, new, d, initial, size, prefix: prefix, suffix: suffix, &s)
         var budget = layerScopeLimit
-        if prior.layers || current.layers {
-            guard verifyLayers(old, new, initial, initialSrc, size, budget: &budget, &s) else { return nil }
-        }
-        guard let dst = carve(old, s.oldTags, initial, d, size), worthwhile(dst),
+        guard let cleared = carveObstacles(prior.obstacles, initial, d, size),
+              let dst = carve(old, s.oldTags, cleared, d, size), worthwhile(dst),
               let src = shift(dst, inverse, size), src.z - src.x == dst.z - dst.x,
               src.w - src.y == dst.w - dst.y else { return nil }
+        if prior.layers || current.layers {
+            guard verifyLayers(old, new, dst, src, size, budget: &budget, &s) else { return nil }
+        }
+        guard stationaryObstacles(prior.obstacles, current.obstacles, old, new, &s) else { return nil }
         let blit = ScrollBlit(srcX: src.x, srcY: src.y, dstX: dst.x, dstY: dst.y,
                               width: dst.z - dst.x, height: dst.w - dst.y)
         guard blit.isValidFor(size) else { return nil }
@@ -171,9 +170,10 @@ extension ScrollDamage {
             pixels = sum
         }
         guard scaled(pixels, 100) < scaled(viewport, 45), pixels < FrameDamage.area64(dst) else { return nil }
-        if prior.edgeHazards || current.edgeHazards {
-            guard disjointEdgeHazardsClear(old, regions: rects, size: size, prefix: prefix,
-                                          suffixStart: old.count - suffix) else { return nil }
+        for obstacle in prior.obstacles {
+            guard let bounds = obstacle.bounds else { continue }
+            guard FrameDamage.intersectRect(dst, bounds) == nil, FrameDamage.intersectRect(src, bounds) == nil,
+                  !rects.contains(where: { FrameDamage.intersectRect($0, bounds) != nil }) else { return nil }
         }
         var present = [dst]
         for r in rects { FrameDamage.addRect(&present, r) }

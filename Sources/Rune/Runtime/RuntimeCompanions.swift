@@ -241,7 +241,11 @@ public extension Runtime {
         presentBridge?.trimUnused()
         textSystem.touchGlyphCacheLayouts(nodeTextLayouts.values.lazy.map(\.box))
         textSystem.touchGlyphCacheLayouts(exitingTextLayouts.values.lazy.map(\.box))
-        if cold { textSystem.trimAfterViewClose() } else { textSystem.trimUnused() }
+        if cold {
+            if textSystem.trimClosedGlyphPages() { invalidateReclaimedGlyphPaint() }
+        } else {
+            textSystem.trimUnused()
+        }
         strokeMeshCache.trimUnused()
         trimImageShelves(atRest: false)
         scene.shrinkToLive()

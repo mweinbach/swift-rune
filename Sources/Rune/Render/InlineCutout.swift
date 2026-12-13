@@ -110,7 +110,7 @@ public func detectInlineCutouts(
                 && scope.begin == outer.begin + offset && scope.end == outer.end - offset
                 && (cursor == index || scope.parent == cursor - 1)
                 && scope.cache == nil && !scope.shader && scope.opacity == 1 && scope.blend == .sourceOver
-                && scope.blendMode.isNormal && scope.blur == 0 && scope.transform == nil && !excluding.contains(scope.begin)
+                && scope.blendMode.isNormal && !scope.isolated && scope.blur == 0 && scope.transform == nil && !excluding.contains(scope.begin)
         }) else { continue }
         plan[index].inlineCutout = .root(UInt32(out.count))
         out.append(draw)

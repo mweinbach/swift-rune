@@ -836,8 +836,18 @@ public final class LayersPool {
         releaseInUse()
     }
 
-    func splitsLayer(_ range: Range<Int>) -> Bool {
-        LayerScopeScan.splitsLayer(range, scopes: preparedScopes)
+    func splitsLayer(_ range: Range<Int>, restoringInlineClips: Bool = false) -> Bool {
+        guard restoringInlineClips else { return LayerScopeScan.splitsLayer(range, scopes: preparedScopes) }
+        for (i, layer) in preparedScopes.enumerated() {
+            let begin = Int(layer.begin), end = Int(layer.end)
+            let enters = begin < range.lowerBound && range.lowerBound <= end
+            let leaves = begin < range.upperBound && range.upperBound <= end
+            if enters || leaves {
+                guard enters && leaves, planner.dispositions.indices.contains(i),
+                      planner.dispositions[i] == .inline else { return true }
+            }
+        }
+        return false
     }
 
     public func scopeIndex(forBeginInstance index: Int) -> Int? {
@@ -2747,6 +2757,7 @@ public final class AtlasUploader {
     var batchKinds: [RunKind] { batches.kinds }
     var firstLayer: Int? { batches.firstLayer }
     var usesMissingImagePage: Bool { batches.usesMissingImagePage }
+    var usesMissingGlyphPage: Bool { batches.firstMissingGlyph != nil }
     private var lastBatchInstances: [RenderInstance]?
     private var standInImage: MTLTexture?
 
@@ -3020,7 +3031,10 @@ public final class AtlasUploader {
             }
             buffer = instanceUploads[reusable].buffer
         } else {
-            let capacity = max(needed, index.map { instanceUploads[$0].buffer.length * 2 } ?? 0)
+            let stride = MemoryLayout<RenderInstance>.stride
+            let current = index.map { instanceUploads[$0].buffer.length / stride } ?? 0
+            let capacity = grownBufferCapacity(current: current, count: max(1, instances.count),
+                                               stride: stride) * stride
             guard let created = device.makeBuffer(length: capacity, options: .storageModeShared) else { return nil }
             created.label = "rune.render.instances"
             buffer = created

@@ -155,3 +155,65 @@ extension StrokeExpansion {
         return groups
     }
 }
+
+extension StrokeExpansion {
+    /// A two-point line is the common case for chart and grid dashes. Walk its
+    /// ink intervals directly, without building per-dash point or vertex arrays.
+    /// The general walker handles patterns close to the segment budget.
+    static func straightDashes(_ a: Point, _ b: Point, style: StrokeStyle,
+                               emit: (Point, Point) -> Void) -> Bool {
+        let dash = style.dashArray
+        let period = dash.reduce(0.0) { $0 + Double($1) }
+        let delta = b - a, length = hypot(delta.x, delta.y)
+        guard length > epsilon, period > 0 else { return false }
+        let offset = Double(style.dashOffset).truncatingRemainder(dividingBy: period)
+        let phase = offset < 0 ? offset + period : offset
+        let cycles = ceil((length + phase) / period) + 1
+        guard cycles * Double(dash.count / 2) <= Double(StrokeStyle.maxDashSegments) else { return false }
+        var cycle = -phase
+        var pending: (Double, Double)?
+        func point(_ distance: Double) -> Point {
+            if distance == 0 { return a }
+            if distance == length { return b }
+            return a + delta * (distance / length)
+        }
+        for _ in 0..<Int(cycles) {
+            var start = cycle
+            for i in stride(from: 0, to: dash.count, by: 2) {
+                let end = start + Double(dash[i])
+                let lo = max(0, start), hi = min(length, end)
+                let dot = dash[i] == 0 && style.cap == .round && start >= 0 && start <= length
+                if hi > lo || dot {
+                    if let previous = pending, abs(previous.1 - lo) <= 1e-12 {
+                        pending = (previous.0, hi)
+                    } else {
+                        if let previous = pending { emit(point(previous.0), point(previous.1)) }
+                        pending = (lo, hi)
+                    }
+                }
+                start = end + Double(dash[i + 1])
+            }
+            cycle += period
+            if cycle > length { break }
+        }
+        if let pending { emit(point(pending.0), point(pending.1)) }
+        return true
+    }
+
+    static func straightPiece(_ points: [Point]) -> Bool {
+        guard points.count > 2, let first = points.first, let last = points.last else { return true }
+        let delta = last - first, length = hypot(delta.x, delta.y)
+        guard length > epsilon else { return false }
+        let direction = delta / length
+        var previous = first
+        for point in points.dropFirst() {
+            let d = point - previous, size = hypot(d.x, d.y)
+            if size > epsilon && (abs(cross(direction, d / size)) > epsilon || dot(direction, d) <= 0) {
+                return false
+            }
+            guard abs(cross(point - first, direction)) <= 1e-6 else { return false }
+            previous = point
+        }
+        return true
+    }
+}

@@ -263,21 +263,38 @@ struct CyclePaint {
         }
     }
 
-    /// A scope opened at instance `start` with layer opacity `opacity` folded into its one
-    /// primitive (`foldEndLayer`), removing the marker and shifting the primitive at `start + 1`
-    /// down to `start` (and scaling cycle slot opacity by `opacity`) (`cbe95190f` + `09ca21f22`).
-    mutating func layerFolded(start: Int, opacity: Float) {
-        if let lastIdx = slots.indices.last, slots[lastIdx].index == start + 1 {
-            slots[lastIdx].index = start
-            slots[lastIdx].scale *= opacity
+    /// A retained geometry edit could move two disjoint draws on top of
+    /// one another. Keep their enclosing layer stable for the whole run.
+    func movesLayerContents(after start: Int) -> Bool {
+        rotations.contains { $0.index > start } || iconSlots.contains { $0.index > start }
+            || slides.indices.contains { i in
+                let range = slides[i].instances
+                return range.lowerBound > start || (i != openSlideIndex && range.upperBound > start)
+            }
+    }
+
+    /// Removing the marker shifts every slot in the tail by one.
+    mutating func layerFolded(start: Int, opacity: Float, primitives: Int = 1) {
+        for i in slots.indices.reversed() {
+            if slots[i].index < start { break }
+            if slots[i].index == start {
+                if primitives > 1 { slots[i].patch?.disjointFold = true }
+                break
+            }
+            slots[i].index -= 1
+            slots[i].scale *= opacity
         }
-        if let lastIdx = rotations.indices.last, rotations[lastIdx].index == start + 1 {
-            rotations[lastIdx].index = start
+        if primitives > 1 {
+            _ = caretPulse?.remap { $0 > start ? $0 - 1 : $0 }
+        } else {
+            if let i = rotations.indices.last, rotations[i].index == start + 1 {
+                rotations[i].index = start
+            }
+            if let i = iconSlots.indices.last, iconSlots[i].index == start + 1 {
+                iconSlots[i].index = start
+            }
+            if caretPulse?.fold(start: start, opacity: opacity) == false { caretPulse = nil }
         }
-        if let lastIdx = iconSlots.indices.last, iconSlots[lastIdx].index == start + 1 {
-            iconSlots[lastIdx].index = start
-        }
-        if caretPulse?.fold(start: start, opacity: opacity) == false { caretPulse = nil }
         for k in slides.indices {
             var lo = slides[k].instances.lowerBound
             var hi = slides[k].instances.upperBound

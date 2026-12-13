@@ -48,19 +48,35 @@ struct StagingRingTests {
         let staging = Staging(backend: InMemoryStagingBackend())
         let initial = [4096, 512 << 10, mib].map { staged($0, on: staging) }
         initial.forEach { $0.finishAndRun() }
-        let burst = [chunk, 512 << 10, mib]
+        // The second large return retires the 128 KiB stepping stone.
+        let burst = [512 << 10, mib]
         for _ in 0..<11 { staged(4096, on: staging).finishAndRun() }
         #expect(staging.debugNormalRing().sizes == burst)
         staged(256 << 10, on: staging).finishAndRun()
         for _ in 0..<11 { staged(4096, on: staging).finishAndRun() }
         #expect(staging.debugNormalRing().sizes == burst)
         staged(4096, on: staging).finishAndRun()
-        #expect(staging.debugNormalRing().sizes == [chunk, 512 << 10])
+        #expect(staging.debugNormalRing().sizes == [512 << 10])
         staging.trimOversized()
-        #expect(staging.debugNormalRing().sizes == [chunk])
+        #expect(staging.debugNormalRing().sizes == [512 << 10])
         let allocations = staging.stats.chunks
         staged(4096, on: staging).finishAndRun()
         #expect(staging.stats.chunks == allocations)
+    }
+
+    @Test func consolidateSteppingStonesAndKeepOnlyOneCompanion() {
+        let staging = Staging(backend: InMemoryStagingBackend())
+        let initial = [256 << 10, chunk, chunk].map { staged($0, on: staging) }
+        initial.forEach { $0.finishAndRun() }
+        #expect(staging.debugNormalRing().sizes == [chunk, chunk, 256 << 10])
+        let firstLarge = staged(512 << 10, on: staging)
+        #expect(staging.debugNormalRing().sizes == [chunk])
+        firstLarge.finishAndRun()
+        #expect(staging.debugNormalRing().sizes == [chunk, 512 << 10])
+        let secondLarge = staged(mib, on: staging)
+        #expect(staging.debugNormalRing().sizes == [512 << 10])
+        secondLarge.finishAndRun()
+        #expect(staging.debugNormalRing().sizes == [512 << 10, mib])
     }
 
     @Test func intermittentMegabyteFramesKeepBothWarmBuffers() {

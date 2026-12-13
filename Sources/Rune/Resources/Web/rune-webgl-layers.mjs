@@ -118,8 +118,8 @@ export function projectedBounds(edges, rows) {
 }
 
 export function layerBlendMode(marker, additive) {
-    const mode = marker[16] >>> 1;
-    return mode >= 1 && mode <= 9 ? mode : additive ? 1 : 0;
+    const mode = (marker[16] >>> 1) & 0x7f;
+    return mode >= 1 && mode <= 11 ? mode : additive ? 1 : 0;
 }
 
 export function webGLBlend(gl, mode) {
@@ -134,6 +134,8 @@ export function webGLBlend(gl, mode) {
         case 7: src = gl.DST_ALPHA; srcA = gl.ZERO; dstA = gl.ONE; break;
         case 8: src = srcA = gl.ZERO; break;
         case 9: src = srcA = gl.ONE_MINUS_DST_ALPHA; break;
+        case 10: src = srcA = gl.DST_ALPHA; dst = dstA = gl.ZERO; break;
+        case 11: src = srcA = gl.ZERO; dst = dstA = gl.SRC_ALPHA; break;
     }
     gl.blendEquationSeparate(op, gl.FUNC_ADD);
     gl.blendFuncSeparate(src, dst, srcA, dstA);
@@ -157,6 +159,14 @@ export function webGPUBlend(mode) {
         case 7: color.srcFactor = 'dst-alpha'; alpha.srcFactor = 'zero'; alpha.dstFactor = 'one'; break;
         case 8: color.srcFactor = alpha.srcFactor = 'zero'; break;
         case 9: color.srcFactor = alpha.srcFactor = 'one-minus-dst-alpha'; break;
+        case 10:
+            color.srcFactor = alpha.srcFactor = 'dst-alpha';
+            color.dstFactor = alpha.dstFactor = 'zero';
+            break;
+        case 11:
+            color.srcFactor = alpha.srcFactor = 'zero';
+            color.dstFactor = alpha.dstFactor = 'src-alpha';
+            break;
     }
     return { color, alpha };
 }

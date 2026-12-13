@@ -17,6 +17,26 @@ static inline size_t rune_upload_power_of_two(size_t needed) {
     return cap >= needed ? cap : needed;
 }
 
+/* Byte counterpart of RuneStaging.grownBufferCapacity for 128-byte
+ * instances. The caller validates needed <= PTRDIFF_MAX before allocating. */
+static inline size_t rune_upload_instance_growth(size_t current, size_t needed) {
+    const size_t quantum = 32u << 10;
+    size_t ceiling = rune_upload_power_of_two(needed > 4096 ? needed : 4096);
+    if (ceiling > (size_t)PTRDIFF_MAX) ceiling = (size_t)PTRDIFF_MAX;
+    if (current < (512u << 10)) {
+        if (ceiling <= (1u << 20)) return ceiling;
+        size_t mid = ceiling / 2 + ceiling / 4;
+        mid = (mid + quantum - 1) & ~(quantum - 1);
+        return needed <= mid ? mid : ceiling;
+    }
+    while (current < needed) {
+        size_t step = current / 2;
+        if (step >= ceiling - current) return ceiling;
+        current = (current + step + quantum - 1) & ~(quantum - 1);
+    }
+    return current < ceiling ? current : ceiling;
+}
+
 static inline size_t rune_upload_trim(RuneGLUploadCooldown *state, size_t current,
                                       size_t used, size_t minimum) {
     size_t needed = used > minimum ? used : minimum;

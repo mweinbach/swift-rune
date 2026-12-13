@@ -28,7 +28,7 @@ extension El {
 }
 
 /// An isolated layer is patched at its marker only. A layer folded into
-/// one command or a leaf with several commands retains unscaled ink from
+/// disjoint commands or a leaf with several commands retains unscaled ink from
 /// the completed paint to avoid accumulating error on repeated steps.
 final class CyclePatch {
     let value: Float
@@ -39,6 +39,7 @@ final class CyclePatch {
     /// carries paint opacity in params.w, even when other fills also emit rects.
     private let ring: Range<Int>
     var length: Int
+    var disjointFold = false
     var reason: String?
     var keyed = false
     var reports: [OpacitySlot.Report] = []
@@ -59,7 +60,7 @@ final class CyclePatch {
     func capture(_ instances: [RenderInstance], at start: Int) -> Bool {
         guard length >= 0, start >= 0, start + length <= instances.count else { return false }
         let end = start + length
-        if isolated && length > 1 {
+        if isolated && length > 1 && !disjointFold {
             let layer = instances[start]
             guard layer.params.y == KIND_LAYER, instances[end - 1].params.y == KIND_LAYER_END,
                   layer.params.z == 0, layer.params.w == 0, layer.border.y == 0 else { return false }

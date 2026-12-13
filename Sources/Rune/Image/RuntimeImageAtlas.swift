@@ -164,6 +164,8 @@ internal enum WindowImageAtlas {
             frame.imageBudgetScope = budgeted ? budgetScope : nil
             let snapshot = tables()
             if pages.count > 1 { frame.imagePages = snapshot.atlases }
+            frame.imageLayoutSource = atlasID
+            frame.imageLayoutGeneration = layoutGen
             frame.imagePageRevisions = snapshot.revisions
             frame.imagePagePatches = snapshot.patches
             frame.imageDamage = snapshot.damage

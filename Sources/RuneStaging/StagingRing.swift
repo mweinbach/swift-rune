@@ -2,6 +2,7 @@
 /// after a sustained run of lightweight frames. Padding between writes does
 /// not count toward a frame's demand.
 enum StagingRing {
+    static let largeChunk = 512 << 10
     static let activeSmallFlushBytes = Staging.chunkSize
     static let activeSmallFlushes = 12
     static let activeSmallKeepBytes = 1 << 20
@@ -46,6 +47,19 @@ enum StagingRing {
         return nil
     }
 
+    /// Drop stepping-stone buffers as the working set grows. One small
+    /// companion avoids churn when a frame alternates large and small writes.
+    static func consolidate(_ free: inout [ChunkState], keepSmallest: Bool,
+                            retired: inout [ChunkState]) {
+        let keep = keepSmallest
+            ? free.indices.min(by: { free[$0].buffer.length < free[$1].buffer.length })
+            : nil
+        for i in free.indices.reversed() where i != keep && free[i].buffer.length < largeChunk {
+            free.swapAt(i, free.count - 1)
+            retired.append(free.removeLast())
+        }
+    }
+
     /// Retirements are released after unlocking the staging pool. A native
     /// buffer can own completion callbacks that re-enter the uploader.
     static func insertFree(_ chunk: ChunkState, in free: inout [ChunkState], state: State,
@@ -53,6 +67,10 @@ enum StagingRing {
         let size = chunk.buffer.length
         let budget = state.keepBytes
         guard size <= budget else { retired.append(chunk); return }
+        if size >= largeChunk && !state.preferSmallest {
+            let hasLarge = free.contains { $0.buffer.length >= largeChunk }
+            consolidate(&free, keepSmallest: !hasLarge, retired: &retired)
+        }
         var kept = free.reduce(0) { $0 + $1.buffer.length }
         while !free.isEmpty && (free.count >= Staging.keepChunks || kept + size > budget) {
             let index: Int

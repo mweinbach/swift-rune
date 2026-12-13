@@ -228,7 +228,8 @@ struct LayerRenderReuse {
                 digest.mix(child.edges)
             }
             digest.mix(child.blur.bitPattern)
-            digest.mix(UInt32(child.blendMode.rawValue) << 1 | (child.blend == .plusLighter ? 1 : 0))
+            let mode = UInt32(child.blendMode.rawValue) << 1
+            digest.mix(mode | (child.blend == .plusLighter ? 1 : 0) | (child.isolated ? 0x100 : 0))
         }
         let contents = frame.instances[(Int(scope.begin) + 1)..<Int(scope.end)]
         var hasGlyphs = false, hasOutlines = false

@@ -2101,6 +2101,7 @@ private final class RuneHostedMetalView: NSView, @MainActor NSTextInputClient, M
             nativeTrace == nil && inspection == nil && !entry.hasRetainedHostDraw(runtimeObj: runtime)
         if blendReady, quietStepped, let restingFrame, restingFrame.unchanged(since: settledFrame),
            quietSource?.canReuseWindowFrame(renderFrame, wake: wake) == true {
+            restingFrame.restoreUnchangedUpload(since: settledFrame)
             feedbackReady = !hiddenLauncher
             timing?.unchanged(presentsAt: targetTimestamp)
             timing?.end()

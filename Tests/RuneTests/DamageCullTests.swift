@@ -84,7 +84,7 @@ struct DamageCullTests {
         items[400].rect.x = 144
         try scratch.sync(items, size: size)
         #expect(scratch.patchedBlocks == 1 && scratch.units[400].bounds.x > 140)
-        items[320] = .beginLayer(bounds: SIMD4(0, 0, 20, 20), clip: NO_CLIP)
+        items[320] = .beginLayer(bounds: SIMD4(0, 0, 20, 20), clip: NO_CLIP, spec: LayerSpec(opacity: 0.8))
         items[570] = .endLayer()
         try scratch.sync(items, size: size)
         #expect(scratch.fullRebuilds == 2 && scratch.units[320].range == 320..<571)
@@ -145,7 +145,8 @@ struct DamageCullTests {
                 var item = rect(Float(random(190)), y: Float(random(100)))
                 switch random(18) {
                 case 0:
-                    items.append(.beginLayer(bounds: item.rect, clip: NO_CLIP))
+                    items.append(.beginLayer(bounds: item.rect, clip: NO_CLIP,
+                                             spec: LayerSpec(opacity: items.count.isMultiple(of: 2) ? 1 : 0.8)))
                     items.append(item)
                     items.append(.endLayer())
                     continue
@@ -168,6 +169,10 @@ struct DamageCullTests {
                 var barrier = false
                 for unit in scratch.units {
                     let kind = items[unit.range.lowerBound].primitiveKind
+                    if unit.range.count == 1 && (kind == .layer || kind == .layerEnd) {
+                        barrier = true
+                        continue
+                    }
                     let needed = forced.contains { unit.range.contains(Int($0)) }
                     let box = unit.bounds
                     let visible = box.z > box.x && box.w > box.y && box.x <= damage.z &&
@@ -206,5 +211,54 @@ struct DamageCullTests {
         effect.params = SIMD4(1, KIND_EFFECT, 4, 0)
         #expect(!DamageCull.backdropEffectsFitPresent([(1, effect)], rects: [Edges(10, 10, 18, 18)], size: size))
         #expect(DamageCull.backdropEffectsFitPresent([(1, effect)], rects: [Edges(0, 0, 50, 50)], size: size))
+    }
+}
+
+extension DamageCullTests {
+    @Test func plainScopesCullInteriorsAndRestoreNestedScissors() throws {
+        let group = RenderInstance.beginLayer(bounds: [0, 0, 160, 50], clip: [12, 4, 140, 36])
+        let nested = RenderInstance.beginLayer(bounds: [0, 0, 160, 50], clip: [30, 0, 100, 22])
+        let stream: [RenderInstance] = [group, rect(15), nested, rect(41), rect(125), .endLayer(), rect(149), .endLayer()]
+        var scratch = DamageCullScratch()
+        let result = try scratch.cull(stream, size: size,
+                                      rects: [[12, 0, 20, 20], [40, 2, 64, 18], [120, 0, 160, 35]])
+        #expect(result.runs == [[1..<2], [3..<4], []])
+        #expect(!result.layersReached)
+        #expect(result.inlineClips[1] == Edges(12, 4, 140, 36))
+        #expect(result.inlineClips[3] == Edges(30, 4, 100, 22))
+        #expect(scratch.units.count == stream.count)
+        for change in 0..<3 {
+            var altered = stream
+            switch change {
+            case 0: altered[0].fill.w = 0.9
+            case 1: altered[0].fade.x = 1
+            default: altered[0].radii.w = 4
+            }
+            let all = try scratch.cull(altered, size: size, rects: [[40, 2, 64, 18]])
+            #expect(all.layersReached && all.runs == [[0..<8]])
+            try scratch.sync(stream, size: size)
+            #expect(scratch.units.count == stream.count)
+        }
+    }
+
+    @Test func plainParentOfBlendChildStaysAnIndivisibleUnit() throws {
+        let group = RenderInstance.beginLayer(bounds: [0, 0, 160, 50], clip: NO_CLIP)
+        let child = group.withBlendMode(.srcAtop)
+        let stream: [RenderInstance] = [group, rect(8), child, rect(94), .endLayer(), .endLayer()]
+        var scratch = DamageCullScratch()
+        let result = try scratch.cull(stream, size: size, rects: [[90, 2, 105, 18]])
+        #expect(result.layersReached && result.runs == [[0..<6]])
+        #expect(scratch.units.count == 1)
+        let deep = Array(repeating: group, count: 80) + stream + Array(repeating: .endLayer(), count: 80)
+        let deepResult = try scratch.cull(deep, size: size, rects: [[90, 2, 105, 18]])
+        #expect(deepResult.runs == [[80..<86]])
+    }
+
+    @Test func inlineScissorsRejectNonfiniteAndDisjointBoundsBeforeUnsignedConversion() {
+        let parent = Edges(10, 10, 50, 50)
+        #expect(DamageCull.inlineScissor([51, 0, 80, 50], origin: .zero, size: size, parent: parent) == nil)
+        #expect(DamageCull.inlineScissor([0, 0, .nan, 50], origin: .zero, size: size, parent: parent) == nil)
+        #expect(DamageCull.inlineScissor([24, 0, 60, 20], origin: [4, 2], size: size, parent: parent)
+                == Edges(20, 10, 50, 18))
     }
 }

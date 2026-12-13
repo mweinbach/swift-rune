@@ -9,6 +9,21 @@ internal enum PaintBands {
     /// Minimum hole width and height (device pixels) before splitting into 4 bands pays.
     static let minHole: Float = 96.0
 
+    /// A coincident rounded mask can hide only the part already missing
+    /// from the caster. The hole stays inside its fully opaque interior.
+    static func ownRoundPreservesOpaqueCaster(_ rect: SIMD4<Float>, radii: SIMD4<Float>,
+                                              own: RoundedClipMask?) -> Bool {
+        guard let (edges, mask) = own else { return true }
+        guard finite(rect), finite(radii), finite(mask), rect.z > 0, rect.w > 0,
+              SIMD4(rect.x, rect.y, rect.x + rect.z, rect.y + rect.w) == edges else { return false }
+        let limit = min(rect.z, rect.w) * 0.5
+        for i in 0..<4 where mask[i] != 0 {
+            guard mask[i].sign == radii[i].sign,
+                  min(limit, abs(radii[i])) + 0.0001 >= min(limit, abs(mask[i])) else { return false }
+        }
+        return true
+    }
+
     /// Pushes the outer shadow `inst` of an opaque box at `casterRel` (`[x - inst.rect.x, y -
     /// inst.rect.y, w, h]` in device px) with corner `radii` (negative for Apple continuous corners).
     /// Taking the relative offset directly keeps band `uv`s position-invariant across f32 binades (`59471bc8e`).
@@ -20,8 +35,12 @@ internal enum PaintBands {
         radii: SIMD4<Float>
     ) {
         // Fractional clipping can uncover a shadow even behind an opaque fill.
-        // A rounded or faded mask can lower coverage anywhere inside its bounds.
-        guard inst.fade == .zero, finite(inst.clip), finite(inst.rect), finite(casterRel) else {
+        // Recheck the actual quantized mask when re-cutting a retained band.
+        guard inst.fade.x == 0, inst.fade.y == 0, inst.fade.z == 0,
+              finite(inst.clip), finite(inst.rect), finite(casterRel),
+              inst.fade.w == 0 || ownRoundPreservesOpaqueCaster(
+                SIMD4(inst.rect.x + casterRel.x, inst.rect.y + casterRel.y, casterRel.z, casterRel.w),
+                radii: radii, own: (inst.clip, unpackClipRadii(inst.fade.w))) else {
             instances.append(inst)
             marks.append(0)
             return

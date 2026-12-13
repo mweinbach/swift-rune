@@ -37,7 +37,7 @@ struct TiledFramePlan: Sendable {
             if child.begin > layer.end { break }
             if child.end >= layer.end { return false }
             if child.planned == .hidden { continue }
-            guard child.cache == nil, !child.shader, child.opacity == 1,
+            guard child.cache == nil, !child.shader, !child.isolated, child.opacity == 1,
                   child.blend == .sourceOver, child.blendMode == .normal, child.blur == 0,
                   child.fade.w == 0, CpuBootBin.Bins.isScissorClip(child.clip, fade: child.fade),
                   child.transform == nil, child.hole.w == 0 else { return false }

@@ -6,7 +6,7 @@ import Metal
 
 /// Factors used by Rune's premultiplied color and alpha equations.
 public enum RenderBlendFactor: Sendable, Equatable {
-    case zero, one, dst, dstAlpha, oneMinusSrc, oneMinusSrcAlpha, oneMinusDstAlpha
+    case zero, one, dst, dstAlpha, srcAlpha, oneMinusSrc, oneMinusSrcAlpha, oneMinusDstAlpha
 }
 
 public enum RenderBlendOperation: Sendable, Equatable {
@@ -54,6 +54,8 @@ public func blendModeState(_ mode: BlendMode) -> RenderBlendState {
     case .srcAtop: return .init(color: .init(.dstAlpha, .oneMinusSrcAlpha), alpha: .init(.zero, .one))
     case .dstOut: return both(.init(.zero, .oneMinusSrcAlpha))
     case .xor: return both(.init(.oneMinusDstAlpha, .oneMinusSrcAlpha))
+    case .srcIn: return both(.init(.dstAlpha, .zero))
+    case .dstIn: return both(.init(.zero, .srcAlpha))
     }
 }
 
@@ -70,6 +72,7 @@ extension RenderBlendState {
             case .one: .one
             case .dst: .destinationColor
             case .dstAlpha: .destinationAlpha
+            case .srcAlpha: .sourceAlpha
             case .oneMinusSrc: .oneMinusSourceColor
             case .oneMinusSrcAlpha: .oneMinusSourceAlpha
             case .oneMinusDstAlpha: .oneMinusDestinationAlpha

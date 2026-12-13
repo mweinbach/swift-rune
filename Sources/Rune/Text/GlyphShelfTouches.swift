@@ -11,6 +11,7 @@ final class GlyphShelfTouches {
     private(set) var packed: UInt32 = 0
     private(set) var live: UInt32 = 0
     private(set) var previousLive: UInt32 = 0
+    private(set) var lastActive: UInt32 = 0
 
     init(width: Int) {
         wordsPerRow = (max(1, width) - 1) / 128 + 1
@@ -67,6 +68,7 @@ final class GlyphShelfTouches {
         packed = 0
         live = 0
         previousLive = 0
+        lastActive = 0
     }
 
     func trimUnused() {
@@ -79,6 +81,7 @@ final class GlyphShelfTouches {
     func endFrame() {
         previousLive = live
         guard live != 0 else { return }
+        lastActive = live
         live = 0
         for i in touched.indices { touched[i] = 0 }
     }

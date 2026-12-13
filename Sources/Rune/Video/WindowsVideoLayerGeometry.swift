@@ -126,7 +126,7 @@ extension WindowsVideoLayerGeometry {
                     let effect = instance.params.w
                     let isolates = effect == 1 || effect == layerShaderParam || effect == layerMaskParam ||
                         effect == layerMotionBlurParam || effect == layerScrollFadeBlurParam || effect == layerDropShadowParam ||
-                        instance.fill.w < 1 || additive || instance.layerBlendMode != .normal ||
+                        instance.fill.w < 1 || additive || instance.layerIsolated || instance.layerBlendMode != .normal ||
                         stack.last?.additive == true || instance.params.z > 0 || instance.fade.w != 0 ||
                         !CpuBootBin.Bins.isScissorClip(instance.clip, fade: instance.fade) ||
                         instance.layerTransform != nil || instance.radii.w != 0

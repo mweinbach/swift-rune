@@ -42,7 +42,16 @@ final class CpuFrameOwners {
         if let index = spans.indices.last, spans[index].end > count { spans[index].end = count }
     }
 
-    func layerFolded(at start: Int) {
+    func layerFolded(at start: Int, primitives: Int = 1) {
+        if primitives > 1 {
+            for i in spans.indices.reversed() {
+                guard spans[i].end > start else { break }
+                if spans[i].start > start { spans[i].start -= 1 }
+                spans[i].end -= 1
+                if spans[i].start == spans[i].end { spans.remove(at: i) }
+            }
+            return
+        }
         if let last = spans.last, last.end == start + 2, last.start <= start + 1 {
             truncate(at: start)
             record(last.node, slot: last.slot, from: start, to: start + 1, surface: false)

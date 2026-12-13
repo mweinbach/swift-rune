@@ -20,6 +20,8 @@ public struct UploadPrefixProof: Sendable, Equatable {
     public let strictVerify: Bool
     /// Sorted, disjoint unchanged ranges between the optional prefix and suffix.
     public var cleanSpans = UploadCleanSpans.empty
+    // Set only by the structural scan of both immutable streams.
+    var hasEffectGaps = false
 }
 
 internal enum UploadSerial {
@@ -59,7 +61,35 @@ private final class UploadCertification: @unchecked Sendable {
     }
 }
 
+/// The desktop and web hosts can redraw the same records and skip submission.
+/// A byte-exact resting-frame match lets the next upload name the last frame
+/// that reached the renderer. Store only its identity, never another array.
+internal final class UploadResumption: @unchecked Sendable {
+    private let lock = NSLock()
+    private var match: (skipped: UInt64, submitted: UInt64, paint: UInt64)?
+
+    func record(skipped: UInt64, submitted: UInt64, paint: UInt64) {
+        guard submitted != 0, submitted != skipped else { return }
+        lock.withLock { match = (skipped, submitted, paint) }
+    }
+
+    func resolve(_ stream: inout InstanceStream) {
+        lock.withLock {
+            guard let match, match.skipped == stream.generation else { return }
+            stream.generation = match.submitted
+            stream.paint = match.paint
+        }
+    }
+}
+
 internal struct InstanceStream: Sendable {
+    var resumption: UploadResumption?
+    func resumingAfterQuietFrame() -> Self {
+        var copy = self
+        resumption?.resolve(&copy)
+        return copy
+    }
+
     var paint: UInt64
     var generation: UInt64
     var scaleBits: UInt32
@@ -133,6 +163,21 @@ internal struct UploadLayerLayout {
     var firstCustom = Int.max
     var lastCustomEnd = 0
 
+    var exclusions: [Range<Int>] = []
+    var hasEffects = false
+
+    /// Each effect excludes its enclosing top-level scope. A bounded
+    /// overflow merges the remaining islands into one conservative gap.
+    private mutating func exclude(_ span: Range<Int>) {
+        firstCustom = min(firstCustom, span.lowerBound)
+        lastCustomEnd = span.upperBound
+        if let last = exclusions.last, last.upperBound == span.lowerBound || exclusions.count >= 64 {
+            exclusions[exclusions.count - 1] = last.lowerBound..<span.upperBound
+        } else {
+            exclusions.append(span)
+        }
+    }
+
     init?(_ items: [RenderInstance]) {
         var depth = 0, start = 0
         var custom = false
@@ -149,9 +194,12 @@ internal struct UploadLayerLayout {
                 depth -= 1
                 if depth == 0 {
                     scopes.append(start...i)
-                    if custom { firstCustom = min(firstCustom, start); lastCustomEnd = i + 1 }
+                    if custom { exclude(start..<(i + 1)) }
                 }
-            } else if kind == KIND_BACKDROP_BLUR || kind == KIND_EFFECT { return nil }
+            } else if kind == KIND_BACKDROP_BLUR || kind == KIND_EFFECT {
+                hasEffects = true
+                if depth == 0 { exclude(i..<(i + 1)) } else { custom = true }
+            }
         }
         if depth != 0 { return nil }
     }
@@ -192,10 +240,12 @@ internal struct UploadPrefixTracker {
     private var previous: InstanceStream?
     private var instances: [RenderInstance] = []
     private var precedingPatch: Range<Int>?
+    private var resumption: UploadResumption?
 
     mutating func invalidate() {
         previous = nil
         precedingPatch = nil
+        resumption = nil
         instances = []
     }
 
@@ -281,16 +331,20 @@ internal struct UploadPrefixTracker {
                         guard InstanceBytes.same(a, b, i) else { break }
                     }
                 }
-                var cursor = start, open = start, steps = 0
+                var exclusions = old.exclusions + new.exclusions
+                if limit < floor { exclusions.append(limit..<floor) }
+                exclusions.sort { $0.lowerBound < $1.lowerBound }
+                var cursor = start, open = start, steps = 0, gap = 0
                 while cursor < end && steps < 4096 {
                     steps += 1
-                    if cursor >= limit && cursor < floor {
+                    while gap < exclusions.count && exclusions[gap].upperBound <= cursor { gap += 1 }
+                    if gap < exclusions.count && cursor >= exclusions[gap].lowerBound {
                         record(open, cursor)
-                        cursor = min(end, floor)
+                        cursor = min(end, exclusions[gap].upperBound)
                         open = cursor
                         continue
                     }
-                    let cap = cursor < limit ? min(limit, end) : end
+                    let cap = gap < exclusions.count ? min(exclusions[gap].lowerBound, end) : end
                     let length = min(InstanceBytes.block, cap - cursor)
                     if InstanceBytes.same(a, b, cursor, length) {
                         compared &+= UInt64(length)
@@ -321,7 +375,7 @@ internal struct UploadPrefixTracker {
                                 balanced: Bool, trustedPatch: Bool) -> UploadPrefixProof {
         var prefix = 0, suffix = 0
         var compared: UInt64 = 0
-        var layered = false
+        var layered = false, hasEffects = false
         var spans = UploadCleanSpans()
         func proof() -> UploadPrefixProof {
             let candidate = prefix > 0 || suffix > 0 || !spans.isEmpty
@@ -330,10 +384,12 @@ internal struct UploadPrefixTracker {
                 baseLen: candidate ? previous.count : 0, nextStreamGen: current.generation,
                 prefixLen: prefix, suffixLen: suffix, prefixHasLayers: layered,
                 scaleBits: current.scaleBits, paintVPBits: current.viewportBits, textEmitKey: current.textEmitKey,
-                proofComparedInstances: compared, strictVerify: strict, cleanSpans: spans)
+                proofComparedInstances: compared, strictVerify: strict, cleanSpans: spans, hasEffectGaps: hasEffects)
         }
         guard let old = UploadLayerLayout(previous), let new = UploadLayerLayout(items),
-              balanced || (old.scopes.isEmpty && new.scopes.isEmpty) else { return proof() }
+              balanced || (old.scopes.isEmpty && new.scopes.isEmpty && !old.hasEffects && !new.hasEffects)
+        else { return proof() }
+        hasEffects = old.hasEffects || new.hasEffects
         let limit = max(0, min(prefixLimit, previous.count, items.count, old.firstCustom, new.firstCustom))
         let floor = max(suffixFloor, old.lastCustomEnd, new.lastCustomEnd)
         previous.withUnsafeBytes { a in
@@ -391,10 +447,11 @@ internal struct UploadPrefixTracker {
         }
         if balanced && !trustedPatch {
             spans = interior(previous, items, old: old, new: new, start: prefix,
-                             end: min(items.count - suffix, previous.count), limit: limit, floor: floor,
+                             end: min(items.count - suffix, previous.count), limit: prefixLimit, floor: suffixFloor,
                              compared: &compared)
         }
         layered = new.scopes.first.map { $0.lowerBound < prefix } ?? false
+        if suffix > 0, let last = new.scopes.last, last.upperBound >= items.count - suffix { layered = true }
         for i in spans.indices where !layered {
             let span = spans[i]
             let pos = new.scopes.partitionPoint(before: Int(span.start))
@@ -420,7 +477,12 @@ internal struct UploadPrefixTracker {
         let reusable = frame.elidedLayers.isEmpty && frame.materials.isEmpty &&
             !frame.marks.contains(where: { $0 != 0 }) && !frame.instances.isEmpty &&
             (!retained || frame.instances.count >= Self.minimumRuntimeCount)
-        if eligible, reusable, let previous, previous.generation != 0, previous.scaleBits == scale.bitPattern,
+        if reusable && retained {
+            if resumption == nil { resumption = UploadResumption() }
+            current.resumption = resumption
+        }
+        if eligible, reusable, let previous = previous?.resumingAfterQuietFrame(),
+           previous.generation != 0, previous.scaleBits == scale.bitPattern,
            previous.viewportBits == vp, previous.textEmitKey == textEmitKey {
             let old = instances, new = frame.instances
             let limit = min(prefixLimit, precedingPatch?.lowerBound ?? .max)
@@ -443,13 +505,14 @@ internal struct UploadPrefixTracker {
     /// copy of the old instance buffer while the loop mutates it.
     mutating func finishPatch(_ frame: inout RenderFrame, base: InstanceStream?,
                               indices: [UInt32], strict: Bool) {
-        guard var stream = base else { invalidate(); return }
+        guard var stream = base?.resumingAfterQuietFrame() else { invalidate(); return }
+        var prior = stream
         stream.recordPatch(indices)
         let stamp = stream
         let items = frame.instances
         let reusable = items.count >= Self.minimumRuntimeCount &&
             frame.elidedLayers.isEmpty && frame.materials.isEmpty && !frame.marks.contains(where: { $0 != 0 })
-        if reusable, var prior = base, let first = indices.first, let last = indices.last,
+        if reusable, let first = indices.first, let last = indices.last,
            let start = Int(exactly: first), let end = Int(exactly: last), start <= end, end < items.count {
             prior.proof = nil
             let before = prior
@@ -482,6 +545,7 @@ internal struct UploadEnvironment: Equatable {
     var hasSurfaces: Bool
     var surfaceFences: [UInt32]
     var hasCustomDraws: Bool
+    var customSites: [Int] = []
     var firstCustom = Int.max
     var lastCustomEnd = 0
     var glyphEpoch: UInt64
@@ -495,6 +559,8 @@ internal struct UploadEnvironment: Equatable {
     var imageEpoch: UInt64
     var imagePageCount: Int
     var imageRevisions: [UInt64]
+    var imageStructure: SIMD2<UInt64>?
+    var imageBindingSizes: [SIMD2<Int>] = []
 
     init(_ frame: RenderFrame, device: UInt64, bufferGen: UInt64, bufferSize: Int,
          viewport: SIMD2<Int>? = nil, targetFormat: UInt64 = 0, lcd: Bool? = nil,
@@ -509,8 +575,9 @@ internal struct UploadEnvironment: Equatable {
         hasSurfaces = !frame.surfaces.isEmpty
         surfaceFences = frame.surfaces.map(\.beforeInstance)
         hasCustomDraws = !frame.materials.isEmpty || !frame.elidedLayers.isEmpty
-        var first = Int.max, last = 0
+        var first = Int.max, last = 0, sites: [Int] = []
         func note(_ index: UInt32) {
+            if sites.count <= 64 { sites.append(Int(clamping: index)) }
             first = min(first, Int(clamping: index))
             last = max(last, Int(clamping: UInt64(index) + 1))
         }
@@ -521,6 +588,7 @@ internal struct UploadEnvironment: Equatable {
         for draw in frame.filters.layerScrollFadeBlurs { note(draw.layerInstance) }
         firstCustom = first
         lastCustomEnd = last
+        if sites.count <= 64 { customSites = sites }
         glyphResets = frame.instanceStream?.glyphResets ?? 0
         glyphPageCount = max(1, frame.baseGlyphPages.count)
         glyphBindings = glyphTextureRows?.pages ?? []
@@ -542,12 +610,51 @@ internal struct UploadEnvironment: Equatable {
         imageEpoch = frame.imageRevision
         imagePageCount = max(1, frame.imagePages.count)
         imageRevisions = frame.imagePageRevisions
+        if let source = frame.imageLayoutSource, let generation = frame.imageLayoutGeneration {
+            imageStructure = SIMD2(source, generation)
+            if frame.imagePages.isEmpty {
+                imageBindingSizes = [SIMD2(frame.images.width, frame.images.height)]
+            } else {
+                imageBindingSizes = frame.imagePages.map { SIMD2($0.width, $0.height) }
+            }
+        }
     }
 
-    func matchesGlyphBindings(_ current: UploadEnvironment) -> Bool {
-        guard glyphBindings.count == current.glyphBindings.count else { return false }
-        for i in glyphBindings.indices {
-            let a = glyphBindings[i], b = current.glyphBindings[i]
+    func crossesCustomDraw(_ span: Range<Int>) -> Bool {
+        guard span.upperBound > firstCustom && span.lowerBound < lastCustomEnd else { return false }
+        return customSites.isEmpty || customSites.contains(where: span.contains)
+    }
+
+    func matchesImageBindings(_ old: UploadEnvironment) -> Bool {
+        guard imagePageCount == old.imagePageCount else { return false }
+        if imageStructure != nil || old.imageStructure != nil {
+            return imageStructure == old.imageStructure && imageBindingSizes == old.imageBindingSizes
+        }
+        // Publicly edited frames lack a trusted layout witness.
+        return imageEpoch == old.imageEpoch && imageRevisions == old.imageRevisions
+    }
+
+    func matchesGlyphBindings(_ old: UploadEnvironment) -> Bool {
+        guard glyphPageCount >= old.glyphPageCount, glyphBindings.count >= old.glyphBindings.count,
+              glyphRevisions.starts(with: old.glyphRevisions),
+              glyphOverwriteEpochs.starts(with: old.glyphOverwriteEpochs) else { return false }
+        if glyphPageCount > old.glyphPageCount {
+            // Only runtime receipts can prove an append. Every old shelf and
+            // existing binding must retain its generation and dimensions.
+            guard old.glyphPageCount == old.glyphRevisions.count,
+                  old.glyphPageCount == old.glyphOverwriteEpochs.count,
+                  glyphPageCount == glyphRevisions.count,
+                  glyphPageCount == glyphOverwriteEpochs.count,
+                  old.glyphBindings.isEmpty ? glyphBindings.isEmpty
+                      : old.glyphPageCount == old.glyphBindings.count && glyphPageCount == glyphBindings.count
+            else { return false }
+        } else {
+            guard glyphBindings.count == old.glyphBindings.count,
+                  glyphRevisions.count == old.glyphRevisions.count,
+                  glyphOverwriteEpochs.count == old.glyphOverwriteEpochs.count else { return false }
+        }
+        for i in old.glyphBindings.indices {
+            let a = glyphBindings[i], b = old.glyphBindings[i]
             if a.width != b.width || a.height != b.height { return false }
         }
         return true

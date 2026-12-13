@@ -98,7 +98,9 @@ public enum ColorScheme: String, Sendable, Hashable, Codable {
 /// CPU-first launch rasterization policy (`rune::CpuFirst`).
 public enum CpuFirst: String, Sendable, Hashable, Codable {
     case auto
-    /// Start on the CPU and hand over even when the only available GPU adapter is software.
+    /// Start on the CPU and hand over to hardware in the background.
+    /// Automatic Linux and Windows selection defers idle software GPUs.
+    /// Pinned adapters and surfaces requiring a GPU still hand over.
     case gpu
     case only
     case off

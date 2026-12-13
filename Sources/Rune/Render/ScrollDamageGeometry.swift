@@ -23,14 +23,18 @@ enum ScrollDamage {
         v.x.isFinite && v.y.isFinite && v.z.isFinite && v.w.isFinite
     }
 
-    /// A mask or blur in an unchanged sidebar need not block a scroll in
-    /// another pane. Check the filter support and all enclosed geometry
-    /// against both the initial blit and the final copy and repaint regions.
-    private static func validateRegions(
-        _ instances: [RenderInstance], regions: [Rect], size: Size, prefix: Int, suffixStart: Int
-    ) -> (layers: Bool, edgeHazards: Bool)? {
-        guard prefix >= 0, prefix <= suffixStart, suffixStart <= instances.count else { return nil }
-        func clear(_ b: SIMD4<Float>, pad: Float) -> Bool {
+    struct Obstacle {
+        let range: ClosedRange<Int>
+        let bounds: Rect?
+    }
+
+    /// Geometry alone cannot certify a middle-slice filter. Collect each
+    /// non-scrollable scope with its entire sampling footprint, then check
+    /// unchanged painter order and enclosing layers after matching.
+    static func inspect(_ instances: [RenderInstance], size: Size) -> (layers: Bool, obstacles: [Obstacle])? {
+        var obstacles: [Obstacle] = []
+        var envelope: Rect?
+        func include(_ b: SIMD4<Float>, pad: Float) -> Bool {
             guard finite(b), pad >= 0, pad.isFinite else { return false }
             if b.z <= b.x || b.w <= b.y { return true }
             func pixel(_ v: Float, _ limit: UInt32) -> UInt32 {
@@ -38,59 +42,79 @@ enum ScrollDamage {
             }
             let expanded = Rect(pixel(floorf(b.x - pad), size.0), pixel(floorf(b.y - pad), size.1),
                                 pixel(ceilf(b.z + pad), size.0), pixel(ceilf(b.w + pad), size.1))
-            return !regions.contains { FrameDamage.intersectRect($0, expanded) != nil }
+            if expanded.z > expanded.x && expanded.w > expanded.y {
+                envelope = envelope.map { FrameDamage.joinRect($0, expanded) } ?? expanded
+            }
+            return true
         }
-        func clearFilter(_ q: RenderInstance, pad: Float) -> Bool {
+        func includeFilter(_ q: RenderInstance, pad: Float) -> Bool {
             let r = q.rect, c = q.clip
-            guard finite(r), finite(c) else { return false }
+            guard finite(r), finite(c), (r.x+r.z).isFinite, (r.y+r.w).isFinite else { return false }
             let visible = SIMD4(max(r.x, c.x), max(r.y, c.y), min(r.x+r.z, c.z), min(r.y+r.w, c.w))
-            return clear(visible, pad: pad + 1)
+            return include(visible, pad: pad + 1)
         }
-        var depth = 0, hasLayers = false, hazards = false
-        var hazardDepth: Int?
+        var depth = 0, hasLayers = false
+        var scope: (depth: Int, begin: Int)?
         var pad: Float = 0
         for (i, q) in instances.enumerated() {
-            if i == prefix, hazardDepth != nil { return nil }
-            let edge = i < prefix || i >= suffixStart
             switch q.primitiveKind {
             case .layer:
                 guard finite(q.rect), finite(q.clip), finite(q.radii), finite(q.fill),
                       q.params.z.isFinite, q.params.z >= 0, q.border.y == 0,
                       !q.isAffineLayer, !q.isPerspectiveLayer else { return nil }
                 let plain = q.params.w == 0 || q.params.w == 1
-                if hazardDepth != nil || !plain || q.params.z > 0 {
-                    guard edge, plain || q.params.w == layerMaskParam || q.params.w == layerFadeStopsParam
+                if scope != nil || !plain || q.params.z > 0 || q.params.x != 0 {
+                    guard plain || q.params.w == layerMaskParam || q.params.w == layerFadeStopsParam
                     else { return nil }
                     pad += ceilf(3 * q.params.z) + 2
-                    guard clearFilter(q, pad: pad) else { return nil }
-                    if hazardDepth == nil { hazardDepth = depth }
-                    hazards = true
+                    guard includeFilter(q, pad: pad) else { return nil }
+                    if scope == nil { scope = (depth, i) }
                 }
                 depth += 1
                 hasLayers = true
             case .layerEnd:
                 guard depth > 0 else { return nil }
                 depth -= 1
-                if hazardDepth == depth {
-                    hazardDepth = nil
+                if let open = scope, open.depth == depth {
+                    obstacles.append(Obstacle(range: open.begin...i, bounds: envelope))
+                    scope = nil
+                    envelope = nil
                     pad = 0
                 }
             case .backdropBlur:
-                guard edge, q.params.x.isFinite, q.params.x >= 0,
-                      clearFilter(q, pad: pad + ceilf(3 * q.params.x) + 2) else { return nil }
-                hazards = true
+                guard q.params.x.isFinite, q.params.x >= 0,
+                      includeFilter(q, pad: pad + ceilf(3 * q.params.x) + 2) else { return nil }
+                if scope == nil {
+                    obstacles.append(Obstacle(range: i...i, bounds: envelope))
+                    envelope = nil
+                }
             case .effect, nil: return nil
             default:
                 guard finite(q.rect), finite(q.clip) else { return nil }
                 if q.params.y == KIND_RECT || q.params.y == KIND_SHADOW, !finite(q.uv) { return nil }
-                if hazardDepth != nil {
+                if scope != nil {
                     guard let quad = q.damageQuadBounds(), finite(quad) else { return nil }
                     if let b = FrameDamage.boundsFromQuad(quad, clip: q.clip, size: size),
-                       !clear(SIMD4<Float>(b), pad: pad) { return nil }
+                       !include(SIMD4<Float>(b), pad: pad) { return nil }
                 }
             }
         }
-        return depth == 0 ? (hasLayers, hazards) : nil
+        return depth == 0 ? (hasLayers, obstacles) : nil
+    }
+
+    /// A caller without stream matches may only rely on common-edge hazards.
+    private static func validateRegions(
+        _ instances: [RenderInstance], regions: [Rect], size: Size, prefix: Int, suffixStart: Int
+    ) -> (layers: Bool, edgeHazards: Bool)? {
+        guard prefix >= 0, prefix <= suffixStart, suffixStart <= instances.count,
+              let info = inspect(instances, size: size) else { return nil }
+        for obstacle in info.obstacles {
+            guard obstacle.range.upperBound < prefix || obstacle.range.lowerBound >= suffixStart else { return nil }
+            if let b = obstacle.bounds, regions.contains(where: { FrameDamage.intersectRect($0, b) != nil }) {
+                return nil
+            }
+        }
+        return (info.layers, !info.obstacles.isEmpty)
     }
 
     static func validate(

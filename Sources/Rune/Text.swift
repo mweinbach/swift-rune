@@ -2657,6 +2657,46 @@ public final class GlyphAtlas: @unchecked Sendable {
         } || hasOutlineRecords
     }
 
+    /// Reclaim untouched overflow shelves after a view closes or the window
+    /// rests. Keep the primary shelf unless it is tall and less than ⅛ live.
+    /// A pending fill, borrowed external page or undrained write always wins.
+    @discardableResult
+    internal func reclaimIdlePages() -> Bool {
+        lock.withLock {
+            func busy(_ page: Int) -> Bool {
+                acceptSparseUploadsLocked(page)
+                let state = sparseMasks.pages[page]
+                return state.external || state.pendingWork || !state.pendingFills.isEmpty
+                    || dirtyRowsLocked(page) != nil
+                    || outlineMaskFills.contains { Int($0.rect.y) / targetHeight == page }
+            }
+            var reclaimed = false
+            for i in overflowPages.indices {
+                let shelf = overflowPages[i].shelf
+                if shelf.used == .idle && shelf.nonEmpty && !busy(i + 1) {
+                    evictPageLocked(i + 1)
+                    reclaimed = true
+                }
+            }
+            while let last = overflowPages.last, last.shelf.used == .idle, !last.shelf.nonEmpty,
+                  !busy(overflowPages.count) {
+                pageChanges.removeValue(forKey: overflowPages.count)
+                overflowPages.removeLast()
+                sparseMasks.removeLast()
+                discardMaskSnapshotsLocked()
+                reclaimed = true
+            }
+            if page0Shelf.used == .idle, let rows = page0Shelf.usedRows()?.1, rows >= 1024,
+               UInt64(max(page0Shelf.liveTexels, page0Shelf.occupancy?.lastActive ?? 0)) * 8
+                  < UInt64(rows) * UInt64(targetWidth), !busy(0) {
+                evictPageLocked(0)
+                reclaimed = true
+            }
+            if reclaimed { syncMaskGaugeLocked() }
+            return reclaimed
+        }
+    }
+
     /// Release excess CPU storage without invalidating referenced UVs, upload revisions
     /// or active glyphs. Growth after an eviction keeps up to two times the live rows.
     public func trimUnused() {
@@ -4973,14 +5013,32 @@ extension GlyphAtlas {
         lock.withLock { flushCPUOnlyFillsLocked() }
     }
 
+    /// Produce uploadable R8 pixels for all deferred jobs when a software
+    /// adapter would otherwise run the more expensive GPU fill pipeline.
     @discardableResult
-    private func flushCPUOnlyFillsLocked() -> Bool {
-        guard hasBGRFills else { return false }
+    public func flushAllFillsOnCPU() -> Bool {
+        lock.withLock { flushCPUOnlyFillsLocked(all: true) }
+    }
+
+    /// Returning from GPU-backed outlines can drop records whose only copy
+    /// was already uploaded. Invalidate placements that used those records.
+    @discardableResult
+    public func ensureCPUOutlines() -> Bool {
+        lock.withLock {
+            guard outlineLock.withLock({ outlineStorage?.store.setBacking(.cpu) == true }) else { return false }
+            forgetOutlineMasksLocked()
+            return true
+        }
+    }
+
+    @discardableResult
+    private func flushCPUOnlyFillsLocked(all: Bool = false) -> Bool {
+        guard all ? !outlineMaskFills.isEmpty : hasBGRFills else { return false }
         let start = RuneExecutionContext.uptimeNanoseconds
         var flushed: [(page: Int, job: QueuedOutlineFill, bytes: [UInt8])] = []
         var evicted: [Int: [SIMD2<Int>: Int]] = [:]
         withOutlineStore { store in
-            for var job in outlineMaskFills where job.fill.isLCDBGR {
+            for var job in outlineMaskFills where all || job.fill.isLCDBGR {
                 let page = Int(job.rect.y) / targetHeight
                 job.rect.y %= UInt32(targetHeight)
                 let key = SIMD2(job.rect.x, job.rect.y)
@@ -4996,7 +5054,7 @@ extension GlyphAtlas {
         guard !flushed.isEmpty || !evicted.isEmpty else { return false }
         let covered = RuneExecutionContext.uptimeNanoseconds
         outlineMaskFills.removeAll { item in
-            guard item.fill.isLCDBGR else { return false }
+            guard all || item.fill.isLCDBGR else { return false }
             let page = Int(item.rect.y) / targetHeight
             let key = SIMD2(item.rect.x, item.rect.y % UInt32(targetHeight))
             return !sparseMasks.pages[page].pendingFills.contains(key)
@@ -6956,11 +7014,14 @@ public final class TextSystem: @unchecked Sendable {
     /// Window at rest (`TextSystem::rest`, `#905`): evicts layout/shape/measure/elision/typesetter
     /// entries the last commit did not use, forgets their glyph runs, and drops orphan glyph
     /// cache entries.
-    public func rest() {
+    public func rest() { _ = restReclaimingGlyphPages() }
+
+    internal func restReclaimingGlyphPages() -> Bool {
         resetShapingCaches()
-        releaseStaleLayouts(atRest: true)
+        let reclaimed = releaseStaleLayouts(atRest: true)
         SystemFontPrewarm.trimIdle()
         SystemFontFiles.shared.trimIdle()
+        return reclaimed
     }
 
     /// Sweep unused layouts while retaining speculative preparation and
@@ -6969,14 +7030,17 @@ public final class TextSystem: @unchecked Sendable {
 
     /// Reclaim stale, unmounted text immediately after closing a view.
     /// Active nodes and the last committed layouts stay ready for reuse.
-    public func trimAfterViewClose() {
+    public func trimAfterViewClose() { _ = trimClosedGlyphPages() }
+
+    internal func trimClosedGlyphPages() -> Bool {
         releaseStaleLayouts(atRest: false, coldTrim: true)
     }
 
     /// Worker sweeps preserve held layouts and the active fallback itself.
     internal func trimUnusedLocal() { releaseStaleLayouts(atRest: false, localMeasurer: true) }
 
-    private func releaseStaleLayouts(atRest: Bool, localMeasurer: Bool = false, coldTrim: Bool = false) {
+    @discardableResult
+    private func releaseStaleLayouts(atRest: Bool, localMeasurer: Bool = false, coldTrim: Bool = false) -> Bool {
         let keepWarm = !atRest && !localMeasurer && ParagraphState.keepsWarmLayouts
         if atRest { glyphEmission?.effects?.trim() }
         featureCache.dropShapeScratch()
@@ -7067,10 +7131,12 @@ public final class TextSystem: @unchecked Sendable {
         paragraphState.rest(keepHeld: !atRest, keepWarm: keepWarm, coldTrim: coldTrim)
         runCellLayouts.trim(keepHeld: !atRest, keepWarm: keepWarm, coldTrim: coldTrim)
         glyphAtlas.dropOrphans(atRest: atRest)
+        let reclaimed = (atRest || coldTrim) && glyphAtlas.reclaimIdlePages()
         glyphAtlas.trimUnused()
         if atRest { glyphAtlas.restOutlines() }
         glyphAtlas.trimMasks(idle: atRest)
         if !localMeasurer { TextMeasure.rest() }
+        return reclaimed
     }
 
     /// Resolves and caches the primary font's `trak` table for `(family, weight, italic)`,

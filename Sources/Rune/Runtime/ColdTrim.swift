@@ -38,6 +38,18 @@ extension Runtime: WindowColdTrimTarget {
 
     internal func takeColdTrim() -> Bool { companions.takeColdTrim() }
 
+    /// Only a placement-changing trim invalidates the painted frame.
+    /// Ordinary quiet sweeps continue to leave the mounted view untouched.
+    internal func invalidateReclaimedGlyphPaint() {
+        cyclePaint.bumpPaint()
+        paintCommands = nil
+        idlePaint.invalidate()
+        versionedShapeState?.output = nil
+        uploadPrefixTracker.invalidate()
+        clearRetainedPaint()
+        dirtyCommit(at: currentTime, external: false)
+    }
+
     internal func trimAfterViewClose() {
         trimActiveCaches(afterViewClose: true)
     }
