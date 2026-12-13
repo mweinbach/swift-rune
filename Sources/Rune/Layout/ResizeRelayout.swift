@@ -400,7 +400,9 @@ extension Runtime {
     /// Validates that mounted virtual list ranges remain valid after a resize-only relayout,
     /// anchoring scroll offsets by the height delta above the first visible row (`anchor_virtuals` +
     /// `anchor_delta`). Returns `(ok, lists, anchoredScrollYs)`.
-    internal func updateAndCheckVirtualRelayout(_ pass: MeasurePassResult) -> (
+    internal func updateAndCheckVirtualRelayout(
+        _ pass: MeasurePassResult, rewindowed: Set<String> = []
+    ) -> (
         ok: Bool,
         lists: [String: RuntimeVirtualListState],
         anchoredScrollYs: [String: Float]
@@ -476,6 +478,15 @@ extension Runtime {
             }
             // `windows_move`: the list's own offset within its window (`VirtualList::at`).
             let (offsetY, pinned) = vState.at(scrollY, pinned: info.stickyPin, total: total)
+            if rewindowed.contains(listPath) {
+                // A retained builder already rebuilt this interior window.
+                // It must cover the solved viewport now. Remaining overscan
+                // follows the normal fill budget on subsequent remounts.
+                guard info.scrollIdx != nil,
+                      !vState.leavesVisibleGap(offset: offsetY, viewport: info.vpH, prefix: prefix, pinned: pinned)
+                else { return (false, tempLists, [:]) }
+                continue
+            }
             if vState.spare(offset: offsetY, viewport: info.vpH, prefix: prefix, count: vState.lastKeys.count, pinned: pinned) > info.vpH {
                 return (false, tempLists, [:])
             }
@@ -508,6 +519,7 @@ extension Runtime {
         commitColorSpring: Spring?,
         commitCut: Bool,
         prevMountedIds: Dictionary<NodeId, Int>.Keys,
+        rewindowed: Set<String> = [],
         observeLiveLayout: ((_ readsMoved: Bool, _ retryViewports: [String: Vec2]?) -> Void)? = nil,
         rejectRetainedLayout: ((MeasurePassResult) -> Bool)? = nil
     ) -> MeasurePassResult? {
@@ -548,7 +560,7 @@ extension Runtime {
         )
         pass.reads = cached.reads
 
-        let (virtualOk, measuredLists, anchoredScrollYs) = updateAndCheckVirtualRelayout(pass)
+        let (virtualOk, measuredLists, anchoredScrollYs) = updateAndCheckVirtualRelayout(pass, rewindowed: rewindowed)
         let readsMoved = (!cached.reads.isEmpty && evaluateLayoutMoved(reads: cached.reads, nodes: pass.nodes, force: false))
             || caretMovedDuringRelayout(nodes: pass.nodes)
             || fieldSelectionReadsMoved(in: pass.nodes)

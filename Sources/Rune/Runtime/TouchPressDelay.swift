@@ -49,7 +49,9 @@ extension Runtime {
         touchPressVisualDue = nil
         if pressVisualActive {
             redrawPressFeedback()
-            syncPressScale(at: cxSettings.scaledTime(at: now), cut: false)
+            // The input phase precedes the motion step. Start on the previous
+            // scene sample so this wake already advances the pressed tracks.
+            syncPressScale(at: scene.now, cut: false)
         }
     }
 

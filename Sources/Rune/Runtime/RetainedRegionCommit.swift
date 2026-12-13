@@ -188,6 +188,7 @@ extension Runtime {
         var undo: (() -> Void)?
         defer { undo?() }
         var changedWindows = false
+        var rewindowed: Set<String> = []
         let scope = MemoBuildScope(cache: memo, envHash: lastViewMemoEnvHash, geometry: currentMemoGeometry(),
                                    pass: memo.currentPass)
         #if DEBUG
@@ -226,9 +227,11 @@ extension Runtime {
                             discardRetainedWindows(plan.path, in: &expansion)
                             if hasVirtual {
                                 let allowed = !commitCut && !commitKind.snaps && !commitKind.lands && !reducedMotion
+                                let start = expansion.listMeta.count
                                 guard windowRetainedChild(&childTree, plan: plan, root: expanded,
                                                           reorder: allowed, context: &expansion)
                                 else { return .unsupportedSubtree }
+                                for meta in expansion.listMeta[start...] { rewindowed.insert(meta.listPath) }
                                 // The builder may have supplied an editor, portal, nested
                                 // region or an unscrolled list inside a generated row.
                                 if let reason = Self.retainedSubtreeBlocker(childTree) { return reason }
@@ -256,6 +259,7 @@ extension Runtime {
         guard let result = tryRelayoutPass(
             at: now, cut: cut, commitKind: commitKind, commitMotion: commitMotion,
             commitColorSpring: commitColorSpring, commitCut: commitCut, prevMountedIds: prevMountedIds,
+            rewindowed: rewindowed,
             rejectRetainedLayout: { !self.retainedBoundsHold(plans, $0) }
         ) else {
             cached.expandedRootEl = previous

@@ -122,6 +122,29 @@ struct RetainedVirtualSpliceTests {
         }
     }
 
+    @Test func aDirtyInteriorWindowFinishesOverscanWithoutTheOuterView() throws {
+        let rt = make(mode: 0)
+        advance(rt)
+        let views = rt.state.views
+        rt.updateRetained { model, tx in
+            model.count = 240
+            model.revision += 1
+            model.region.invalidate()
+            tx.instant()
+        }
+        advance(rt, 1)
+        let first = try #require(rt.virtualLists.values.first)
+        #expect(first.lastMountedRange.contains(0) && first.lastMountedRange.contains(5))
+        #expect(first.deferredOverscan && first.wantsMoreFrames)
+        #expect(rt.retainedStats().splices == 1)
+        advance(rt)
+        let ready = try #require(rt.virtualLists.values.first)
+        #expect(ready.lastMountedRange.count > first.lastMountedRange.count)
+        #expect(!ready.deferredOverscan)
+        #expect(rt.state.views == views)
+        #expect(rt.retainedStats().fallbacks == 0)
+    }
+
     @Test func generatedEditorRollsBackBothWindowsBeforeFallback() throws {
         let rt = make(mode: 0, other: true)
         advance(rt)

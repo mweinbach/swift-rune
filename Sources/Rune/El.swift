@@ -4504,7 +4504,7 @@ public struct El<State> {
         return copy
     }
 
-    /// Mirrors this element horizontally in RTL (e.g. directional icons or rotations).
+    /// Mirrors this element horizontally in RTL, including directional icons, rotations and looped slides.
     public func mirrorInRtl(_ enabled: Bool = true) -> Self {
         var copy = self
         copy.mirrorInRtl = enabled

@@ -85,10 +85,30 @@ struct TouchPressDelayTests {
         #expect(rt.touchPressDelayDeadline == nil)
         #expect(rt.wakeDeadline() == 0.55)
         #expect(rt.pressVisualActive)
+        let shown = try tracks(rt)
+        #expect(shown.x > 0 && shown.y < 1)
         _ = rt.frame(at: 0.55)
         #expect(rt.state.holds == 1)
         rt.touch(phase: .ended, at: point, time: 0.59)
         #expect(rt.state.taps.isEmpty)
+    }
+
+    @Test(arguments: [TouchPhase.ended, .cancelled])
+    func promotedPressLiftsOrCancelsWithoutAnotherWake(_ phase: TouchPhase) throws {
+        let rt = rig()
+        rt.touch(phase: .started, at: point, time: 0.25)
+        _ = rt.frame(at: 0.36)
+        #expect(rt.wakeDeadline() == 0.37)
+        _ = rt.frame(at: 0.37)
+        _ = rt.frame(at: 0.47)
+        let pressed = try tracks(rt)
+        #expect(pressed.x > 0.9 && pressed.y < 1)
+        rt.touch(phase: phase, at: point, time: 0.48)
+        _ = rt.frame(at: 0.49)
+        #expect(rt.wakeDeadline() == nil)
+        #expect(rt.state.taps == (phase == .ended ? [4] : []))
+        for tick in 1...60 { _ = rt.frame(at: 0.49 + Double(tick) / 60) }
+        #expect(try tracks(rt) == SIMD4(0, 1, 0, 0))
     }
 
     @Test func tapFlashesOnLiftAndReleaseReturnsToRest() throws {
